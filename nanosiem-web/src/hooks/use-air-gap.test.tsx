@@ -39,7 +39,7 @@ afterEach(() => {
 describe('useDeploymentFlags / useAirGap (NAN-5724)', () => {
   it('reads /api/system/deployment, not /api/system/config', async () => {
     const { result } = renderHook(() => useDeploymentFlags(), { wrapper });
-    await waitFor(() => expect(result.current).toEqual({ airGap: false, managed: true }));
+    await waitFor(() => expect(result.current).toEqual({ airGap: false, managed: true, aiGateway: undefined }));
     expect(getSystemConfig).not.toHaveBeenCalled();
   });
 

@@ -24,10 +24,15 @@ export const INGEST_CREDENTIALS_PATH = '/ingestion/log-sources/credentials';
 export const ADD_DATA_PATH = '/ingestion/log-sources/new';
 export const ADD_DATA_SOURCE_PARAM = 'source';
 
-/** Building the parser of an existing source edits it; other arrivals create a source. */
+/**
+ * Building the parser of an existing source, or reviewing it (NAN-6112: a
+ * saved session resumes there), edits it; other arrivals create a source.
+ */
 export function sourceOnboardingPermission(search: string): 'log_sources:edit' | 'log_sources:create' {
   const params = new URLSearchParams(search);
-  return params.get('stage') === 'parse' && !!params.get('source_id')
+  // NAN-6118: `stage_hint` (Log Sources' guess) can open the same steps.
+  const stage = params.get('stage') ?? params.get('stage_hint');
+  return (stage === 'parse' || stage === 'review') && !!params.get('source_id')
     ? 'log_sources:edit' : 'log_sources:create';
 }
 

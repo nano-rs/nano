@@ -17,7 +17,7 @@
 // drop the entire `ai_providers` surface; the OpenAPI spec lists the same
 // endpoints only on the enterprise build.
 #[cfg(feature = "enterprise")]
-mod ai_providers;
+pub(crate) mod ai_providers;
 // NAN-3226: "Internal domains" (enterprise overlay migration 9000074).
 #[cfg(feature = "enterprise")]
 mod internal_domains;
@@ -118,6 +118,8 @@ impl utoipa::OpenApi for SettingsApiDoc {
                 ai_providers::validate_ai_provider,
                 ai_providers::discover_provider_models,
                 ai_providers::list_agent_model_configs,
+                ai_providers::get_recommended_agent_models,
+                ai_providers::reset_agent_models_to_recommended,
                 ai_providers::get_agent_model_config,
                 ai_providers::update_agent_model_config,
                 ai_providers::list_available_models,
@@ -185,6 +187,9 @@ impl utoipa::OpenApi for SettingsApiDoc {
                     ai_providers::DiscoverModelsRequest,
                     ai_providers::DiscoverModelsResponse,
                     ai_providers::AgentModelConfigResponse,
+                    ai_providers::RecommendedAgentModelsResponse,
+                    ai_providers::RecommendedAgentTierResponse,
+                    ai_providers::ResetAgentModelsResponse,
                     ai_providers::UpdateAgentModelConfigRequest,
                     ai_providers::AvailableModelResponse,
                     ai_providers::CreateAvailableModelRequest,

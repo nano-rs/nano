@@ -9,6 +9,8 @@ export interface DeploymentFlagsState {
   /** `undefined` until the flags load (or while the read is failing). */
   airGap: boolean | undefined;
   managed: boolean | undefined;
+  /** NAN-6108: whether the managed AI gateway is configured. */
+  aiGateway: boolean | undefined;
 }
 
 /**
@@ -27,7 +29,7 @@ export function useDeploymentFlags(): DeploymentFlagsState {
     gcTime: Infinity,
     retry: 2,
   });
-  return { airGap: data?.air_gap, managed: data?.managed };
+  return { airGap: data?.air_gap, managed: data?.managed, aiGateway: data?.ai_gateway };
 }
 
 /**

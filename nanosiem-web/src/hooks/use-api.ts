@@ -1320,6 +1320,16 @@ export function useUpdateAgentModelConfig() {
   );
 }
 
+/** NAN-6110: the catalog's recommended model per tier for the active provider. */
+export function useRecommendedAgentModels() {
+  return useQuery(() => api.getRecommendedAgentModels(), []);
+}
+
+/** NAN-6110: Reset to recommended. */
+export function useResetAgentModelsToRecommended() {
+  return useMutation(() => api.resetAgentModelsToRecommended());
+}
+
 // ============================================================================
 // Available Models Hooks
 // ============================================================================

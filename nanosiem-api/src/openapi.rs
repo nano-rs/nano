@@ -197,6 +197,8 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::inputlookup_allowlist::InputLookupAllowlistApiDoc::openapi(),
         handlers::ingest_tokens::IngestTokensApiDoc::openapi(),
         handlers::log_source_connect::LogSourceConnectApiDoc::openapi(),
+        // NAN-6112: saved Add Feed progress (open core).
+        handlers::add_feed_sessions::AddFeedSessionsApiDoc::openapi(),
         handlers::log_source_health_series::LogSourceHealthSeriesApiDoc::openapi(),
         handlers::onboarding::OnboardingApiDoc::openapi(),
         handlers::siem_health::SiemHealthApiDoc::openapi(),
@@ -973,8 +975,11 @@ mod tests {
         // …/connection-test/{test_id}) and the gates' 2 internal ones
         // (/api/internal/agentlane/gate-config, …/gate-status): 799.
         // NAN-5903 adds /api/connector-feeds/plan to both editions: 800 / 429.
+        // NAN-6112 adds the saved Add Feed session templates to both editions
+        // (/api/log-sources/add-feed-sessions and …/{id}): 802 / 431.
+        // NAN-6110 adds the enterprise agent-models recommended + reset: 804.
         #[cfg(feature = "enterprise")]
-        let min_paths = 800;
+        let min_paths = 804;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -992,7 +997,9 @@ mod tests {
         // NAN-5724's /api/system/deployment: 427.
         // NAN-5810 review P1-1's install-lease/v3 template: 428.
         // NAN-5903's /api/connector-feeds/plan: 429.
-        let min_paths = 429;
+        // NAN-6112's two saved Add Feed session templates: 431.
+        let min_paths = 431;
+        // NAN-6110's agent-models recommended + reset are enterprise-only.
 
         assert!(
             path_count >= min_paths,

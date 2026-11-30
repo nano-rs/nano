@@ -589,13 +589,13 @@ impl SearchState {
     /// Create an AI Pipe agent backed by the config registry.
     /// The agent re-reads the DB config on each query, so model changes
     /// made in the Settings UI are picked up without restarting the service.
-    /// Returns Err if Cloudflare AI Gateway is not configured — this is expected in many deployments.
     #[cfg(feature = "enterprise")]
     async fn create_ai_pipe_agent(dual_pool: &DualPool) -> Result<AiPipeAgent, String> {
-        let ai_gateway_url = std::env::var("CLOUDFLARE_AI_GATEWAY_URL").map_err(|_| {
-            "CLOUDFLARE_AI_GATEWAY_URL not set — AI pipe agent requires Cloudflare AI Gateway"
-                .to_string()
-        })?;
+        // NAN-6108: the gateway is optional. Without it, each request goes to
+        // the provider's own base URL or, for a vendor key on a non-air-gapped
+        // install, the vendor's public API (resolved in AiGatewayClient). A
+        // provider with neither fails per request with that cause.
+        let ai_gateway_url = nanosiem_core::ai_provider::managed_gateway_url().unwrap_or_default();
 
         // Build CF AI Gateway metadata for per-org analytics
         let cf_aig_metadata = {

@@ -25,6 +25,8 @@ import type {
   DiscoverModelsResponse,
   AgentModelConfig,
   UpdateAgentModelConfigRequest,
+  RecommendedAgentModels,
+  ResetAgentModelsResult,
   AvailableModel,
   CreateAvailableModelRequest,
   UpdateAvailableModelRequest,
@@ -164,6 +166,12 @@ export class MelodApi {
     _agentId: string,
     _request: UpdateAgentModelConfigRequest,
   ): Promise<AgentModelConfig> {
+    return ENTERPRISE_ONLY();
+  }
+  getRecommendedAgentModels(): Promise<RecommendedAgentModels> {
+    return ENTERPRISE_ONLY();
+  }
+  resetAgentModelsToRecommended(): Promise<ResetAgentModelsResult> {
     return ENTERPRISE_ONLY();
   }
   listAvailableModels(): Promise<AvailableModel[]> {

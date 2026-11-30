@@ -78,3 +78,20 @@ fn vendor_error_message_is_kept_short_and_clean() {
     let s = summarize_upstream_error(500, "<html>internal</html>", None);
     assert_eq!(s, "API error (HTTP 500): the endpoint returned a server error");
 }
+
+/// NAN-6108: an empty 404 is a wrong address, not a missing model.
+#[test]
+fn empty_404_points_at_the_address() {
+    assert_eq!(
+        summarize_upstream_error(404, "", Some("api.anthropic.com")),
+        "api.anthropic.com answered HTTP 404: the endpoint address is probably wrong (check it ends in /v1)"
+    );
+    assert_eq!(
+        summarize_upstream_error(404, " \n", None),
+        "API error (HTTP 404): the endpoint address is probably wrong (check it ends in /v1)"
+    );
+    assert_eq!(
+        summarize_upstream_error(404, "not found", Some("h")),
+        "h answered HTTP 404: check the endpoint path, deployment and model"
+    );
+}

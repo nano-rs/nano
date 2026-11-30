@@ -38,7 +38,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { TimezonePicker } from '@/components/log-sources/TimezonePicker';
 import { timezoneDisplay } from '@/lib/source-timezones';
@@ -128,8 +128,41 @@ import type {
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { vrlErrorToastDescription } from '@/lib/vrl-error-toast';
-import { VrlEditor } from '@/components/editor/VrlEditor';
+import {
+  MAX_REPAIR_ATTEMPTS,
+  parserCheckPasses,
+  parserCheckProblems,
+  runParserRepair,
+  testParserVrl,
+  validateParserVrl,
+  type ParserCheck,
+  type RepairPhase,
+  type RepairResult,
+} from '@/lib/parser-repair';
+import { VrlEditor, type VrlEditorRef } from '@/components/editor/VrlEditor';
 import { Term } from '@/components/ui/term';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Checkbox } from '@/components/ui/checkbox';
+import { addFeedSessionsApi, useAddFeedAutosave, type AutosaveStatus } from '@/components/add-data/use-add-feed-autosave';
+import {
+  LINEAR_ORDER,
+  SESSION_PARAM,
+  STAGE_HINT_PARAM,
+  SNAPSHOT_VERSION,
+  STAGE_LABEL,
+  STAGE_STEP,
+  STEP_STAGE,
+  isResumable,
+  parseSnapshot,
+  restorePosition,
+  forgetLocalSamples,
+  trimSamples,
+  withLocalSamples,
+  type AddFeedSnapshot,
+} from '@/lib/add-feed-session';
+import { ADD_FEED_SESSIONS_QUERY_KEY } from '@/lib/api/add-feed-sessions';
+import type { AddFeedSession, AddFeedSessionSummary } from '@/lib/api/add-feed-sessions';
+import { formatRelativeCompact } from '@/lib/date-utils';
 
 // ------------------------------------------------------------------
 // Constants — lifted verbatim from design-ref/shadcn/add-feed-view.jsx
@@ -193,6 +226,8 @@ function rawParserSample(event: Record<string, unknown>): string {
   return JSON.stringify(event);
 }
 
+/** NAN-6118: a guessed stage, used only when no saved progress says otherwise. */
+
 /** The readable column every step but an open Sample & parse keeps (NAN-4945). */
 const READABLE_COLUMN = 'w-full max-w-3xl mx-auto';
 
@@ -200,13 +235,21 @@ const READABLE_COLUMN = 'w-full max-w-3xl mx-auto';
 // NAN-4922 (main's linear "Add source" flow): internal step ids are stable
 // (they key the engine's effects); the display order is LINEAR_ORDER.
 // 1 Source → 6 Details → 5 Transport → 2 Connect → 3 Parse → 4 Review.
-const STAGE_STEP: Record<string, number> = { source: 1, details: 6, transport: 5, connect: 2, parse: 3, review: 4 };
-const STEP_STAGE: Record<number, string> = { 1: 'source', 6: 'details', 5: 'transport', 2: 'connect', 3: 'parse', 4: 'review' };
-const LINEAR_ORDER = [1, 6, 5, 2, 3, 4];
-/** Gate rows name the step that fixes them; renumber them for the linear flow. */
+/**
+ * Gate rows name the step that fixes them. deploy-gate.ts numbers steps for
+ * the old flow; name the real step of the linear flow instead (NAN-6118: the
+ * rows, the links and the "Blocked" line must all point at the same step).
+ */
+const GATE_STEP_NAME: Record<string, string> = { '1': 'Details', '2': 'Connect', '3': 'Sample & parse', '4': 'Review' };
 function linearGateLabel(label: string): string {
-  return label.replace(/step (\d)/g, (_m, d: string) => `step ${({ '1': '2', '2': '4', '3': '5', '4': '6' } as Record<string, string>)[d] ?? d}`);
+  return label.replace(/\bstep (\d)\b/g, (m, d: string) => (GATE_STEP_NAME[d] ? `the ${GATE_STEP_NAME[d]} step` : m));
 }
+/** The fix links under the gate rows, named like the rows. */
+const GATE_ACTION_LABEL: Partial<Record<GateAction, string>> = {
+  step1: 'Go to Details',
+  connect: 'Go to Connect',
+  step2: 'Go to Sample & parse',
+};
 
 function formatEventsCount(n: number | null | undefined): string | null {
   if (n === null || n === undefined) return null;
@@ -240,14 +283,80 @@ const SOURCE_TYPE_LABEL: Record<string, string> = {
 // ------------------------------------------------------------------
 type SourceConfigWithEvents = SourceConfiguration & { events_24h?: number | null };
 
+/** A pivt chat answer and the parser it was asked about (NAN-6109). */
+type PivtSuggestion = { response: MelodEditParserResponse; baseVrl: string };
+/** The check that runs right after a chat suggestion is applied. */
+type ApplyCheck =
+  | { status: 'checking' }
+  | { status: 'done'; passes: boolean; problems: string[]; passing: number; total: number };
+/** The "Fix with pivt" loop (NAN-6109). */
+type RepairState =
+  | { status: 'idle' }
+  | { status: 'running'; attempt: number; phase: RepairPhase['phase']; beforeVrl: string }
+  | { status: 'done'; beforeVrl: string; result: RepairResult };
+
+/**
+ * NAN-6112: Start over remounts the wizard on a clean address, so no state
+ * from the abandoned setup (refs, timers, cached choices) carries over.
+ *
+ * NAN-6114: React Router applies the navigation in a transition, so the
+ * remount renders before the address is clean. The new wizard is told which
+ * address it must not read (`staleSearch`), so it never resumes the setup the
+ * user just left (or GETs the draft they just deleted).
+ */
 export function AddFeed() {
+  const [generation, setGeneration] = useState(0);
+  const [staleSearch, setStaleSearch] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const searchRef = useRef(location.search);
+  searchRef.current = location.search;
+  const startOver = useCallback(() => {
+    setStaleSearch(searchRef.current);
+    navigate('/ingestion/log-sources/new', { replace: true });
+    setGeneration((n) => n + 1);
+  }, [navigate]);
+  // Once the address has moved on, the old one is no longer in the way.
+  useEffect(() => {
+    if (staleSearch !== null && location.search !== staleSearch) setStaleSearch(null);
+  }, [location.search, staleSearch]);
+  // After Start over, go straight to a fresh wizard: no "pick up" prompt for another saved setup.
+  return <AddFeedWizard key={generation} onStartOver={startOver} offerResume={generation === 0} staleSearch={staleSearch} />;
+}
+
+/** How long "Checking for saved progress" may show before the wizard opens fresh. */
+const RESTORE_TIMEOUT_MS = 10_000;
+const RESTORE_FAILED_NOTE = 'We could not open your saved setup. It may have been deleted. You can start a new one here.';
+/** NAN-6114: only a 404/410 means the saved setup or its draft is gone for good. */
+function isGone(err: unknown): boolean {
+  const status = (err as { status?: number } | null)?.status;
+  return status === 404 || status === 410;
+}
+
+function AddFeedWizard({
+  onStartOver,
+  offerResume,
+  staleSearch = null,
+}: {
+  onStartOver: () => void;
+  offerResume: boolean;
+  /** NAN-6114: an address left over from Start over; read as empty until it changes. */
+  staleSearch?: string | null;
+}) {
   useDocumentTitle('Add source');
   const navigate = useNavigate();
   const { toast } = useToast();
   const { hasPermission } = useAuth();
   const { capabilities } = useCapabilities();
   const canUseParserAi = capabilities.melod && hasPermission('melod:parser');
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [routerSearchParams, setSearchParams] = useSearchParams();
+  const searchParams = useMemo(
+    () =>
+      staleSearch !== null && new URLSearchParams(staleSearch).toString() === routerSearchParams.toString()
+        ? new URLSearchParams()
+        : routerSearchParams,
+    [routerSearchParams, staleSearch],
+  );
   // How data arrives: pushed with an ingest token (the token decides the
   // source) or routed by a source configuration (pull / listener transports).
   const [transport, setTransport] = useState<'push' | 'pull'>('push');
@@ -332,8 +441,30 @@ export function AddFeed() {
   const sessionIdRef = useRef<string>(`add-feed-${Date.now()}`);
   const [pivtMessage, setPivtMessage] = useState('');
   const [pivtPending, setPivtPending] = useState(false);
-  const [pivtSuggestion, setPivtSuggestion] = useState<MelodEditParserResponse | null>(null);
+  const [pivtSuggestion, setPivtSuggestion] = useState<PivtSuggestion | null>(null);
+  // NAN-6109: what happened after a chat suggestion was applied.
+  const [pivtApplyCheck, setPivtApplyCheck] = useState<ApplyCheck | null>(null);
   const editParserJob = useMelodJob<MelodEditParserResponse>();
+  // NAN-6109: the "Fix with pivt" loop (apply, re-check, retry).
+  const [repair, setRepair] = useState<RepairState>({ status: 'idle' });
+  const repairControllerRef = useRef<AbortController | null>(null);
+  const repairing = repair.status === 'running';
+  // Bumped to move keyboard focus into the VRL editor.
+  const [editorFocus, setEditorFocus] = useState(0);
+  // NAN-6109: checks finish out of order (a slow validate of an older parser
+  // must not overwrite the result for the parser now in the editor).
+  const validateSeqRef = useRef(0);
+  const testSeqRef = useRef(0);
+  // The parser + samples whose check is already running or done, so the
+  // debounced auto-check does not repeat a check the repair loop just ran.
+  const checkedKeyRef = useRef<string | null>(null);
+  // NAN-6109: bumped by every action that supersedes an applied suggestion's
+  // check (a new apply, a new chat request, a repair, an editor change).
+  const applySeqRef = useRef(0);
+  // The samples a running repair is testing against.
+  const repairSamplesKeyRef = useRef<string | null>(null);
+  // The parser the last applied suggestion put in the editor.
+  const appliedVrlRef = useRef<string | null>(null);
 
   // ------------ Step 3 state ------------
   const [acceptWarnings, setAcceptWarnings] = useState(false);
@@ -358,6 +489,10 @@ export function AddFeed() {
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [deploying, setDeploying] = useState(false);
+  // NAN-6112: drops this page's saved progress (set once autosave exists, below).
+  const discardSessionRef = useRef<() => Promise<void>>(async () => undefined);
+  const progressSavedRef = useRef(false);
+  const unsavedCheckRef = useRef<() => boolean>(() => true);
   // For new-feed creation, "reachability" really means "is the transport
   // ready to accept events?" — i.e. is the source config enabled + deployed.
   // The backend's `reachable` flag also requires the target log source to
@@ -447,6 +582,11 @@ export function AddFeed() {
   const passingTests = tests.filter((t) => t.status === 'pass').length;
   const failingTests = tests.length - passingTests;
   const testsRun = tests.length > 0;
+  // NAN-6109: something for "Fix with pivt" to fix.
+  const parserHasProblems = Boolean(vrl.trim()) && (validation.syntaxValid === false || errors > 0 || failingTests > 0);
+  // The model each agent uses is picked on the Agent Models tab, which needs
+  // settings:agent_models (other AI grants land on a different tab).
+  const canOpenAiSettings = hasPermission('settings:agent_models');
 
   const sourceConfig = sourceConfigs.find((c) => c.id === sourceConfigId);
   // NAN-6036: the wizard adds a routing rule to the chosen source configuration
@@ -521,110 +661,97 @@ export function AddFeed() {
     namespaceError: namespaceCheck?.error,
     acknowledged: acceptWarnings,
   });
-  const deployGate = { ...rawDeployGate, checks: rawDeployGate.checks.map((check) => ({ ...check, label: linearGateLabel(check.label) })) };
-  const canDeploy = deployGate.canDeploy;
+  const relabel = (check: (typeof rawDeployGate.checks)[number]) => ({ ...check, label: linearGateLabel(check.label) });
+  const deployGate = {
+    ...rawDeployGate,
+    checks: rawDeployGate.checks.map(relabel),
+    warnings: rawDeployGate.warnings.map(relabel),
+    blocker: rawDeployGate.blocker && relabel(rawDeployGate.blocker),
+    status: linearGateLabel(rawDeployGate.status),
+  };
+  // NAN-6109: no publish while "Fix with pivt" may still replace the parser.
+  const canDeploy = deployGate.canDeploy && !repairing;
 
   // ------------ Validation runner ------------
-  const runValidate = useCallback(
-    async (showToast = false): Promise<boolean> => {
-      if (!vrl.trim()) {
-        setValidation({ diagnostics: [], syntaxValid: null, errorMessages: ['VRL is empty'] });
-        return false;
-      }
-      setIsValidating(true);
-      try {
-        const result = await api.validateLogSourceVrl(vrl);
-        const diagnostics: VrlDiagnostic[] =
-          result.diagnostics ??
-          // Fallback: synthesize "error" diagnostics from `errors` strings if
-          // backend hasn't shipped /diagnostics yet (NAN-522 backend change).
-          result.errors.map((message) => ({ severity: 'error' as const, message }));
-        setValidation({
-          diagnostics,
-          syntaxValid: result.valid,
-          errorMessages: result.errors,
-        });
-        if (showToast) {
-          if (result.valid) {
-            toast({ title: 'VRL valid', description: 'Parser syntax is correct' });
-          } else {
-            // The toast only summarizes: show the full errors in Diagnostics.
-            setSidePane('diag');
-            setDiagReveal((n) => n + 1);
-            toast({
-              title: 'VRL invalid',
-              description: vrlErrorToastDescription(result.errors),
-              variant: 'destructive',
-            });
-          }
-        }
-        return result.valid;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Validation failed';
-        setValidation({
-          diagnostics: [{ severity: 'error', message }],
-          syntaxValid: false,
-          errorMessages: [message],
-        });
-        if (showToast) {
-          toast({ title: 'Validation failed', description: message, variant: 'destructive' });
-        }
-        return false;
-      } finally {
-        setIsValidating(false);
-      }
-    },
-    [toast, vrl],
-  );
+  // NAN-6109: every check runs on an explicit parser and publishes its result
+  // only if it is still the newest one, so what the panes show always
+  // belongs to the parser in the editor.
+  const validateNow = useCallback(async (code: string) => {
+    const seq = ++validateSeqRef.current;
+    setIsValidating(true);
+    try {
+      const result = await validateParserVrl(code);
+      if (seq === validateSeqRef.current) setValidation(result);
+      return result;
+    } finally {
+      if (seq === validateSeqRef.current) setIsValidating(false);
+    }
+  }, []);
 
-  // ------------ Per-sample tests runner ------------
-  const runTests = useCallback(async () => {
-    const samples = splitSamples(sampleText);
-    if (!vrl.trim() || samples.length === 0) {
+  const testNow = useCallback(async (code: string, samples: string[]) => {
+    const seq = ++testSeqRef.current;
+    if (!code.trim() || samples.length === 0) {
       setTests([]);
-      return;
+      setIsTesting(false);
+      return [];
     }
     setIsTesting(true);
     try {
-      const results = await Promise.all(
-        samples.map(async (sample, i) => {
-          try {
-            const r = await api.testLogSourceVrl(vrl, sample);
-            const extracted =
-              r.extracted_field_count ??
-              (r.output ? Object.keys(r.output).length : 0);
-            return {
-              name: `sample ${i + 1}`,
-              status: r.success ? ('pass' as const) : ('fail' as const),
-              extracted,
-              error: r.error,
-            };
-          } catch (err) {
-            return {
-              name: `sample ${i + 1}`,
-              status: 'fail' as const,
-              extracted: 0,
-              error: err instanceof Error ? err.message : 'Test failed',
-            };
-          }
-        }),
-      );
-      setTests(results);
+      const results = await testParserVrl(code, samples);
+      if (seq === testSeqRef.current) setTests(results);
+      return results;
     } finally {
-      setIsTesting(false);
+      if (seq === testSeqRef.current) setIsTesting(false);
     }
-  }, [sampleText, vrl]);
+  }, []);
+
+  // The samples that count as tests (expert mode sends none).
+  const testSamples = useMemo(() => (entryPath === 'manual' ? [] : splitSamples(sampleText)), [entryPath, sampleText]);
+
+  /** Validate + test one parser now, and show the result. */
+  const checkNow = useCallback(
+    async (code: string): Promise<ParserCheck> => {
+      checkedKeyRef.current = `${code}\u0000${testSamples.join('\n')}`;
+      const [result, testResults] = await Promise.all([validateNow(code), testNow(code, testSamples)]);
+      return { validation: result, tests: testResults };
+    },
+    [testNow, testSamples, validateNow],
+  );
+
+  const runValidate = useCallback(
+    async (showToast = false): Promise<boolean> => {
+      const result = await validateNow(vrl);
+      if (showToast) {
+        if (result.syntaxValid) {
+          toast({ title: 'VRL valid', description: 'Parser syntax is correct' });
+        } else {
+          // The toast only summarizes: show the full errors in Diagnostics.
+          setSidePane('diag');
+          setDiagReveal((n) => n + 1);
+          toast({
+            title: 'VRL invalid',
+            description: vrlErrorToastDescription(result.errorMessages),
+            variant: 'destructive',
+          });
+        }
+      }
+      return result.syntaxValid === true;
+    },
+    [toast, validateNow, vrl],
+  );
 
   // Run validate + tests automatically when VRL settles (small debounce).
   useEffect(() => {
-    if (!vrl || genState === 'streaming') return;
+    // The repair loop runs its own checks; one here would race them.
+    if (!vrl || genState === 'streaming' || repairing) return;
+    const key = `${vrl}\u0000${testSamples.join('\n')}`;
+    if (checkedKeyRef.current === key) return;
     const t = setTimeout(() => {
-      void runValidate();
-      void runTests();
+      void checkNow(vrl);
     }, 600);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vrl, sampleText, genState]);
+  }, [vrl, testSamples, genState, repairing]);
 
   // ------------ Streaming parser generation ------------
   const handleRegenerate = useCallback(async () => {
@@ -717,9 +844,28 @@ export function AddFeed() {
   }, []);
 
   // ------------ PIVT edit-parser submit ------------
+  /** One pivt edit job on an explicit parser (the chat and the repair loop share it). */
+  const askPivt = useCallback(
+    (code: string, message: string) => {
+      if (!draftId) return Promise.reject(new Error('Save the draft first.'));
+      return editParserJob.start(
+        () =>
+          api.melodEditParser({
+            parser_id: draftId,
+            current_vrl: code,
+            message,
+            sample_logs: testSamples,
+            session_id: sessionIdRef.current,
+          }),
+        { maxWaitMs: PARSER_JOB_MAX_WAIT_MS },
+      );
+    },
+    [draftId, editParserJob, testSamples],
+  );
+
   const sendPivtMessage = useCallback(
     async (message: string) => {
-      if (!canUseParserAi) return;
+      if (!canUseParserAi || repairing) return;
       if (!message.trim() || !vrl.trim()) {
         toast({
           title: 'Need a parser',
@@ -730,20 +876,12 @@ export function AddFeed() {
       }
       setPivtPending(true);
       setPivtSuggestion(null);
+      applySeqRef.current++;
+      setPivtApplyCheck(null);
+      const baseVrl = vrl;
       try {
-        const samples = splitSamples(sampleText);
-        const result = await editParserJob.start(() =>
-          api.melodEditParser({
-            // Drafts have no id — pass empty string; backend treats as unsaved.
-            parser_id: draftId ?? '',
-            current_vrl: vrl,
-            message,
-            sample_logs: samples,
-            session_id: sessionIdRef.current,
-          }),
-          { maxWaitMs: PARSER_JOB_MAX_WAIT_MS },
-        );
-        setPivtSuggestion(result);
+        const result = await askPivt(baseVrl, message);
+        setPivtSuggestion({ response: result, baseVrl });
         setPivtMessage('');
       } catch (err) {
         toast({
@@ -755,8 +893,126 @@ export function AddFeed() {
         setPivtPending(false);
       }
     },
-    [canUseParserAi, draftId, editParserJob, sampleText, toast, vrl],
+    [askPivt, canUseParserAi, repairing, toast, vrl],
   );
+
+  // NAN-6109: Apply writes the suggestion into the wizard's parser (the one
+  // validate, tests, Save draft and Publish all read) and checks it at once,
+  // so the result shows in place instead of on another tab.
+  const applyPivtSuggestion = useCallback(async () => {
+    const updated = pivtSuggestion?.response.updated_vrl;
+    if (!canUseParserAi || repairing || !updated?.trim()) return;
+    const seq = ++applySeqRef.current;
+    appliedVrlRef.current = updated;
+    setVrl(updated);
+    setPivtSuggestion(null);
+    setPivtApplyCheck({ status: 'checking' });
+    const result = await checkNow(updated);
+    // Superseded while checking: never put an old verdict over newer state.
+    if (seq !== applySeqRef.current) return;
+    setPivtApplyCheck({
+      status: 'done',
+      passes: parserCheckPasses(result, testSamples.length),
+      problems: parserCheckProblems(result),
+      passing: result.tests.filter((t) => t.status === 'pass').length,
+      total: result.tests.length,
+    });
+  }, [canUseParserAi, checkNow, pivtSuggestion, repairing, testSamples.length]);
+
+  // ------------ NAN-6109: Fix with pivt (apply, re-check, retry) ------------
+  const startRepair = useCallback(async () => {
+    if (!canUseParserAi || !draftId || repairing || !vrl.trim() || repairControllerRef.current) return;
+    const controller = new AbortController();
+    repairControllerRef.current = controller;
+    const beforeVrl = vrl;
+    repairSamplesKeyRef.current = testSamples.join('\n');
+    setPivtSuggestion(null);
+    applySeqRef.current++;
+    setPivtApplyCheck(null);
+    setSidePane('ai');
+    setRepair({ status: 'running', attempt: 1, phase: 'checking', beforeVrl });
+    try {
+      // Measure first: repair what the checker sees now, not a stale result.
+      const startCheck = await checkNow(beforeVrl);
+      if (controller.signal.aborted) return;
+      if (parserCheckPasses(startCheck, testSamples.length)) {
+        setRepair({
+          status: 'done',
+          beforeVrl,
+          result: { status: 'passed', attempts: [], vrl: beforeVrl, check: startCheck },
+        });
+        return;
+      }
+      const result = await runParserRepair({
+        vrl: beforeVrl,
+        check: startCheck,
+        sampleCount: testSamples.length,
+        askPivt,
+        checkParser: checkNow,
+        onApply: (code) => {
+          if (!controller.signal.aborted) setVrl(code);
+        },
+        onPhase: (phase: RepairPhase) => {
+          if (!controller.signal.aborted) setRepair({ status: 'running', ...phase, beforeVrl });
+        },
+        signal: controller.signal,
+      });
+      if (repairControllerRef.current !== controller) return;
+      setRepair({ status: 'done', beforeVrl, result });
+    } finally {
+      if (repairControllerRef.current === controller) repairControllerRef.current = null;
+    }
+  }, [askPivt, canUseParserAi, checkNow, draftId, repairing, testSamples, vrl]);
+
+  const cancelRepair = useCallback(() => {
+    const controller = repairControllerRef.current;
+    if (!controller) return;
+    controller.abort();
+    repairControllerRef.current = null;
+    editParserJob.cancel();
+    setRepair((prev) =>
+      prev.status === 'running'
+        ? {
+            status: 'done',
+            beforeVrl: prev.beforeVrl,
+            result: { status: 'cancelled', attempts: [], vrl: '', check: { validation, tests } },
+          }
+        : prev,
+    );
+  }, [editParserJob, tests, validation]);
+
+  // NAN-6109: a repair tests against the samples it started with. If they
+  // change anyway (mode switch, a received-events load), stop it rather than
+  // report a verdict for samples no longer on screen.
+  useEffect(() => {
+    if (repairControllerRef.current && repairSamplesKeyRef.current !== testSamples.join('\n')) cancelRepair();
+  }, [cancelRepair, testSamples]);
+
+  // An editor change after Apply makes that Apply's check result stale.
+  useEffect(() => {
+    if (appliedVrlRef.current !== null && vrl !== appliedVrlRef.current) {
+      appliedVrlRef.current = null;
+      applySeqRef.current++;
+      setPivtApplyCheck(null);
+    }
+  }, [vrl]);
+
+  /** Put back the parser from before "Fix with pivt" ran. */
+  const undoRepair = useCallback(() => {
+    if (repair.status !== 'done') return;
+    setVrl(repair.beforeVrl);
+    setRepair({ status: 'idle' });
+  }, [repair]);
+
+  /** Expert mode, in place: the editor keeps pivt's latest try and the samples keep testing it. */
+  const editRepairYourself = useCallback(() => {
+    setRepair({ status: 'idle' });
+    setSidePane('diag');
+    setDiagReveal((n) => n + 1);
+    setEditorFocus((n) => n + 1);
+  }, []);
+
+  useEffect(() => () => repairControllerRef.current?.abort(), []);
 
   // ------------ Step 3 helpers — namespace + reachability ------------
   // Re-check namespace + reachability when entering / state changes.
@@ -837,6 +1093,8 @@ export function AddFeed() {
 
   // ------------ Save draft ------------
   const handleSaveDraft = useCallback(async () => {
+    // NAN-6109: never persist a repair's in-between attempt.
+    if (repairing) return;
     if (!feedId || !name) {
       toast({
         title: 'Missing fields',
@@ -886,7 +1144,7 @@ export function AddFeed() {
     } finally {
       setSavingDraft(false);
     }
-  }, [matchValuesFor, category, description, feedId, name, namespaceFull, product, savedSourceType, settleAutoPersist, sourceConfigId, timezone, toast, transport, vendor, vrl]);
+  }, [matchValuesFor, category, description, feedId, name, namespaceFull, product, repairing, savedSourceType, settleAutoPersist, sourceConfigId, timezone, toast, transport, vendor, vrl]);
 
   // ------------ Auto-persist draft (NAN-1920) ------------
   // Persist the in-progress feed as a `lifecycle_status='draft'` log source as
@@ -956,7 +1214,8 @@ export function AddFeed() {
     const hasUnsavedWork =
       !draftId && (Boolean(feedId) || Boolean(name) || Boolean(vrl.trim()) || Boolean(sampleText.trim()));
     const handler = (e: BeforeUnloadEvent) => {
-      if (!hasUnsavedWork) return;
+      // NAN-6112: nothing to lose once the latest change is saved to the server.
+      if (!hasUnsavedWork || (progressSavedRef.current && !unsavedCheckRef.current())) return;
       e.preventDefault();
       e.returnValue = '';
     };
@@ -1082,6 +1341,8 @@ export function AddFeed() {
         }
       }
 
+      // NAN-6112: published, so this setup is finished; drop its saved progress.
+      if (createdId && !parserDeployFailed) await discardSessionRef.current();
       if (!parserDeployFailed && !parserDeployPending) toast({ title: 'Source published', description: `${name} is now parsed.` });
       if (createdId) {
         navigate(`/ingestion/log-sources/${createdId}`);
@@ -1249,8 +1510,13 @@ export function AddFeed() {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.delete(ADD_DATA_SOURCE_PARAM);
-      next.set('source_id', target.logSource!.id);
-      next.set('stage', 'connect');
+      // NAN-6118: a link that names the draft and its stage already says where to go.
+      if (next.get('source_id') !== target.logSource!.id) {
+        next.set('source_id', target.logSource!.id);
+        next.set('stage', 'connect');
+      } else if (!next.get('stage')) {
+        next.set('stage', 'connect');
+      }
       return next;
     }, { replace: true });
   }, [addSources, registryQuery.isLoading, requestedSource, setSearchParams, statusesQuery.isLoading]);
@@ -1294,22 +1560,211 @@ export function AddFeed() {
   const receivedAutoLoaded = useRef(false);
   const receivedEvents = connectDetail.data?.events_24h ?? 0;
   useEffect(() => {
-    if (activeStep !== 3 || receivedAutoLoaded.current || sampleText.trim() || receivedEvents === 0 || !feedId) return;
+    if (activeStep !== 3 || repairing || receivedAutoLoaded.current || sampleText.trim() || receivedEvents === 0 || !feedId) return;
     receivedAutoLoaded.current = true;
     void loadReceivedSamples();
-  }, [activeStep, feedId, loadReceivedSamples, receivedEvents, sampleText]);
+  }, [activeStep, feedId, loadReceivedSamples, receivedEvents, repairing, sampleText]);
+
+  // ------------ NAN-6112: saved progress (save + resume) ------------
+  // The wizard saves itself to the server as the user goes (see
+  // use-add-feed-autosave). On load it restores, in this order: the session
+  // named in `?session=`; the session attached to `?source_id=`; otherwise it
+  // offers the newest unfinished session ("Pick up where you left off?").
+  const resumeSourceId = searchParams.get('source_id');
+  const sessionsApi = useMemo(() => addFeedSessionsApi(), []);
+  const canSaveProgress =
+    !!sessionsApi && hasPermission('log_sources:view') && (hasPermission('log_sources:create') || hasPermission('log_sources:edit'));
+  const canDeleteSources = hasPermission('log_sources:delete');
+  const sessionParam = searchParams.get(SESSION_PARAM);
+  const [sessionId, setSessionId] = useState<string | null>(sessionParam);
+  const savedSessionIdRef = useRef<string | null>(sessionParam);
+  savedSessionIdRef.current = sessionId;
+  const [restoredRevision, setRestoredRevision] = useState<number | null>(null);
+  // A deep link says what to set up: no "pick up where you left off" prompt.
+  const deepLinked = !offerResume || Boolean(searchParams.get('type') || searchParams.get(ADD_DATA_SOURCE_PARAM));
+  const [restore, setRestore] = useState<'checking' | 'prompt' | 'ready' | 'failed'>(() =>
+    canSaveProgress && (resumeSourceId || sessionParam || !deepLinked) ? 'checking' : 'ready',
+  );
+  const [promptSession, setPromptSession] = useState<AddFeedSessionSummary | null>(null);
+  // Bumped with every finished restore, in the same update, so autosave takes
+  // the restored screen as already saved (restoring alone never writes).
+  const [restoreKey, setRestoreKey] = useState(0);
+  const finishRestore = useCallback(() => {
+    setRestore('ready');
+    setRestoreKey((n) => n + 1);
+  }, []);
+  // NAN-6109: a repair that was running when the user left is never resumed;
+  // the parser from before it is kept so they can go back to it.
+  const [repairNotice, setRepairNotice] = useState<string | null>(null);
+
+  /** Put a saved snapshot back into the wizard. */
+  const applySnapshot = useCallback(
+    (snap: AddFeedSnapshot, { hasDraft, identity }: { hasDraft: boolean; identity: boolean }) => {
+      if (identity) {
+        nameTouched.current = snap.nameTouched;
+        identifierTouched.current = snap.identifierTouched;
+        extraMatchValues.current = snap.extraMatchValues;
+        setFeedId(snap.feedId);
+        setName(snap.name);
+        const prefix = NAMESPACE_PREFIXES.find((item) => item.id === snap.nsPrefix);
+        setNsPrefix(prefix?.id ?? 'default');
+        setNsSuffix(prefix && prefix.id !== 'default' ? snap.nsSuffix : '');
+        setCategory(snap.category);
+        setVendor(snap.vendor);
+        setProduct(snap.product);
+        setDescription(snap.description);
+        setTransport(snap.transport);
+        setSourceConfigId(snap.sourceConfigId);
+        setVrl(snap.vrl);
+        setTimezone(snap.timezone);
+      }
+      setCatalogType(snap.catalogType);
+      setRepositoryDeployed(snap.repositoryDeployed);
+      if ((DIRECT_PROTOCOLS as readonly string[]).includes(snap.protocol)) setProtocol(snap.protocol as DirectProtocol);
+      setOtlpSignal(snap.otlpSignal);
+      setEntryPath(snap.entryPath);
+      setSampleText(snap.sampleText);
+      // Restored samples are the user's: do not replace them with received events.
+      if (snap.sampleText.trim()) receivedAutoLoaded.current = true;
+      if (snap.repairInterrupted && snap.beforeRepairVrl !== null && snap.beforeRepairVrl !== snap.vrl) {
+        setRepairNotice(snap.beforeRepairVrl);
+      }
+      const position = restorePosition(snap, hasDraft);
+      setRevealedStep(position.revealedStep);
+      setActiveStep(position.activeStep);
+    },
+    [],
+  );
+
+  // The restore effects below run once per target and must not be cancelled
+  // by an unrelated re-render, so they read these through refs.
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+  const queryClientRef = useRef(queryClient);
+  queryClientRef.current = queryClient;
+
+  // NAN-6114: a restore never spins forever.
+  // - Gone (404/410): open the fresh wizard with a short note (giveUpRestore).
+  // - Any other error, or about 10 s: keep the address and the saved session,
+  //   and offer "Try again" or "Start fresh" (failRestore).
+  // Each give-up or failure bumps the epoch, so a late answer from the
+  // abandoned attempt is ignored.
+  const [restoreNote, setRestoreNote] = useState<string | null>(null);
+  const [restoreFailure, setRestoreFailure] = useState<'error' | 'timeout' | null>(null);
+  const restoreEpochRef = useRef(0);
+  const restoreRef = useRef(restore);
+  restoreRef.current = restore;
+  /** Re-runs the restore that is in progress; each restore path sets it when it starts. */
+  const retryRestoreRef = useRef<(() => void) | null>(null);
+  // The source the resume effect last started on (declared here for giveUpRestore).
+  const resumedRef = useRef<string | null>(null);
+  const failRestore = useCallback((kind: 'error' | 'timeout') => {
+    restoreEpochRef.current += 1;
+    setRestoreFailure(kind);
+    setRestore('failed');
+  }, []);
+  const giveUpRestore = useCallback(
+    (note: string | null) => {
+      restoreEpochRef.current += 1;
+      retryRestoreRef.current = null;
+      resumedRef.current = null; // the same draft can be tried again later
+      setRestoreFailure(null);
+      setSessionId(null);
+      setRestoredRevision(null);
+      setPromptSession(null);
+      setRestoreNote(note);
+      setSearchParamsRef.current((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('source_id');
+        next.delete('stage');
+        next.delete(STAGE_HINT_PARAM);
+        next.delete(SESSION_PARAM);
+        return next;
+      }, { replace: true });
+      finishRestore();
+    },
+    [finishRestore],
+  );
+  const retryRestore = useCallback(() => {
+    const retry = retryRestoreRef.current;
+    setRestoreFailure(null);
+    if (retry) retry();
+    else giveUpRestore(null);
+  }, [giveUpRestore]);
+  useEffect(() => {
+    if (restore !== 'checking') return;
+    const timer = setTimeout(() => failRestore('timeout'), RESTORE_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [failRestore, restore]);
 
   // ------------ Resume (NAN-4800 / NAN-2946): ?source_id=&stage= ------------
-  const resumeSourceId = searchParams.get('source_id');
-  const resumedRef = useRef<string | null>(null);
+  // NAN-6118: `?stage=` is where the link wants to go and beats the saved
+  // step. `?stage_hint=` is only a guess (Log Sources' "Continue setup" when
+  // it knows of no saved progress), used when there is nothing saved.
+  const stageParamRef = useRef(searchParams.get('stage'));
+  stageParamRef.current = searchParams.get('stage');
+  const stageHintRef = useRef(searchParams.get(STAGE_HINT_PARAM));
+  stageHintRef.current = searchParams.get(STAGE_HINT_PARAM);
+  const [resumeRetry, setResumeRetry] = useState(0);
   useEffect(() => {
-    if (!resumeSourceId || resumedRef.current === resumeSourceId) return;
+    if (!resumeSourceId) {
+      // NAN-6114 review P2-2: the address lost `?source_id=` while its resume
+      // was running or had failed (the user went to the clean page). The
+      // cleanup below cancelled that resume, so open the fresh wizard now.
+      if (resumedRef.current !== null && (restoreRef.current === 'checking' || restoreRef.current === 'failed')) {
+        resumedRef.current = null;
+        restoreEpochRef.current += 1;
+        retryRestoreRef.current = null;
+        setRestoreFailure(null);
+        finishRestore();
+      }
+      return;
+    }
+    if (resumedRef.current === resumeSourceId) return;
     resumedRef.current = resumeSourceId;
     let cancelled = false;
+    const epoch = restoreEpochRef.current;
+    const abandoned = () => cancelled || restoreEpochRef.current !== epoch;
+    let settled = false;
+    retryRestoreRef.current = () => {
+      resumedRef.current = null;
+      setRestore('checking');
+      setResumeRetry((n) => n + 1);
+    };
+    if (canSaveProgress) setRestore('checking');
     void (async () => {
       try {
         const source = await api.getLogSource(resumeSourceId);
-        if (cancelled) return;
+        if (abandoned()) return;
+        // NAN-6112: this user's saved progress on the draft, if any.
+        let saved: AddFeedSession | null = null;
+        if (canSaveProgress && sessionsApi) {
+          try {
+            const known = savedSessionIdRef.current;
+            if (known) saved = await sessionsApi.get(known);
+            if (!saved || saved.log_source_id !== source.id) {
+              saved = null;
+              const mine = await sessionsApi.list({ logSourceId: source.id });
+              const latest = mine.sessions[0];
+              if (latest) saved = await sessionsApi.get(latest.id);
+            }
+          } catch {
+            saved = null; // no saved progress: open from the source alone
+          }
+          if (abandoned()) return;
+        }
+        // NAN-6112 review P1-2: saved progress is for drafts. A source
+        // published since has no setup left: drop the stale copy and open the
+        // source's own page instead of laying old draft state over it.
+        if (saved && source.lifecycle_status && source.lifecycle_status !== 'draft') {
+          void sessionsApi?.discard(saved.id).catch(() => undefined);
+          void queryClientRef.current.invalidateQueries({ queryKey: ADD_FEED_SESSIONS_QUERY_KEY });
+          setSessionId(null);
+          navigateRef.current(`/ingestion/log-sources/${encodeURIComponent(source.id)}`, { replace: true });
+          return;
+        }
         draftIdRef.current = source.id;
         setDraftId(source.id);
         nameTouched.current = true;
@@ -1333,50 +1788,297 @@ export function AddFeed() {
         } else {
           setTransport('push');
         }
-        // A resumed source exists already: Source, Details and Transport are behind it.
-        setRevealedStep(LINEAR_ORDER.indexOf(5));
-        setActiveStep(STAGE_STEP[searchParams.get('stage') ?? ''] ?? 2);
-      } catch (err) {
-        if (!cancelled) {
-          toast({
-            title: 'Could not open the source',
-            description: err instanceof Error ? err.message : 'Unknown error',
-            variant: 'destructive',
-          });
+        const snap = saved ? parseSnapshot(saved.state) : null;
+        if (saved && snap) {
+          // The source is the truth for what it is. The saved copy adds where
+          // the user was, their samples and mode, and (when it is newer than
+          // the source) the parser and details they had not saved to it yet.
+          const savedIsNewer = !source.updated_at || Date.parse(saved.updated_at) >= Date.parse(source.updated_at);
+          const restored = withLocalSamples(snap, saved.id);
+          applySnapshot(
+            savedIsNewer ? { ...restored, transport: source.dispatch_source_config_id ? 'pull' : 'push', sourceConfigId: source.dispatch_source_config_id ?? '' } : restored,
+            { hasDraft: true, identity: savedIsNewer },
+          );
+          setSessionId(saved.id);
+          setRestoredRevision(saved.revision);
+          // NAN-6118: an explicit `?stage=` (a link to "Sample & parse", say)
+          // beats the step the saved copy was on.
+          const requested = STAGE_STEP[stageParamRef.current ?? ''];
+          if (requested !== undefined) {
+            setActiveStep(requested);
+            setRevealedStep((revealed) => Math.max(revealed, LINEAR_ORDER.indexOf(requested)));
+          }
+        } else {
+          // A resumed source exists already: Source, Details and Transport are behind it.
+          setRevealedStep(LINEAR_ORDER.indexOf(5));
+          setActiveStep(STAGE_STEP[stageParamRef.current ?? stageHintRef.current ?? ''] ?? 2);
         }
+      } catch (err) {
+        // NAN-6114: deleted (e.g. by Start over in another tab), or a failure worth retrying.
+        if (!abandoned()) {
+          settled = true;
+          if (isGone(err)) giveUpRestore(RESTORE_FAILED_NOTE);
+          else failRestore('error');
+        }
+      } finally {
+        if (!abandoned() && !settled) finishRestore();
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [resumeSourceId, searchParams, toast]);
+  }, [applySnapshot, canSaveProgress, failRestore, finishRestore, giveUpRestore, resumeRetry, resumeSourceId, sessionsApi]);
 
-  // Keep the address resumable once the draft exists (replace, no history entry).
+  // NAN-6112: no `?source_id=`: restore `?session=`, or offer the newest unfinished one.
+  // Runs once, on mount (a later `?source_id=` is the resume effect's job).
+  const initialRestoreRef = useRef({ restore, resumeSourceId, sessionParam, deepLinked });
+  const restoreSession = useCallback(
+    async (sessionParam: string | null, deepLinked: boolean, isCancelled: () => boolean) => {
+      if (!sessionsApi) return;
+      const epoch = restoreEpochRef.current;
+      const abandoned = () => isCancelled() || restoreEpochRef.current !== epoch;
+      retryRestoreRef.current = () => {
+        setRestore('checking');
+        void restoreSession(sessionParam, deepLinked, () => false);
+      };
+      try {
+        if (sessionParam) {
+          const saved = await sessionsApi.get(sessionParam);
+          if (abandoned()) return;
+          if (saved.log_source_id && isResumable(saved)) {
+            // Its draft exists: the source resume above restores it.
+            setSearchParamsRef.current((prev) => {
+              const next = new URLSearchParams(prev);
+              next.set('source_id', saved.log_source_id as string);
+              return next;
+            }, { replace: true });
+            return;
+          }
+          const snap = saved.log_source_id ? null : parseSnapshot(saved.state);
+          if (snap) {
+            applySnapshot(withLocalSamples(snap, saved.id), { hasDraft: false, identity: true });
+            setRestoredRevision(saved.revision);
+          } else {
+            // Published since, or from a build that saved something else.
+            void sessionsApi.discard(saved.id).catch(() => undefined);
+            void queryClientRef.current.invalidateQueries({ queryKey: ADD_FEED_SESSIONS_QUERY_KEY });
+            setSessionId(null);
+            setSearchParamsRef.current((prev) => {
+              const next = new URLSearchParams(prev);
+              next.delete(SESSION_PARAM);
+              return next;
+            }, { replace: true });
+          }
+          finishRestore();
+          return;
+        }
+        if (deepLinked) {
+          finishRestore();
+          return;
+        }
+        const { sessions } = await sessionsApi.list();
+        if (abandoned()) return;
+        // A session whose source was published since is finished: drop it.
+        for (const done of sessions.filter((s) => !isResumable(s))) void sessionsApi.discard(done.id).catch(() => undefined);
+        const open = sessions.find(isResumable);
+        if (open) {
+          setPromptSession(open);
+          setRestore('prompt');
+        } else {
+          finishRestore();
+        }
+      } catch (err) {
+        if (abandoned()) return;
+        if (!sessionParam) finishRestore(); // only the "pick up" offer failed: nothing to tell
+        else if (isGone(err)) giveUpRestore(RESTORE_FAILED_NOTE); // discarded in another tab
+        else failRestore('error');
+      }
+    },
+    [applySnapshot, failRestore, finishRestore, giveUpRestore, sessionsApi],
+  );
   useEffect(() => {
-    if (!draftId || activeRank < LINEAR_ORDER.indexOf(2)) return;
-    if (resumeSourceId && resumedRef.current !== resumeSourceId) return; // a pending resume owns the URL
-    const stage = STEP_STAGE[activeStep];
-    if (searchParams.get('source_id') === draftId && searchParams.get('stage') === stage) return;
-    resumedRef.current = draftId;
+    const initial = initialRestoreRef.current;
+    if (initial.restore !== 'checking' || initial.resumeSourceId || !sessionsApi) return;
+    let cancelled = false;
+    void restoreSession(initial.sessionParam, initial.deepLinked, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [restoreSession, sessionsApi]);
+
+  /** Open a session picked on the prompt (also its "Try again"). */
+  const openPromptedRef = useRef<(chosen: AddFeedSessionSummary) => Promise<void>>(async () => {});
+  const openPrompted = useCallback(async (chosen: AddFeedSessionSummary) => {
+    if (!sessionsApi) return;
+    setPromptSession(null);
+    setSessionId(chosen.id);
+    if (chosen.log_source_id) {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.set(SESSION_PARAM, chosen.id);
+        next.set('source_id', chosen.log_source_id as string);
+        return next;
+      }, { replace: true });
+      setRestore('checking');
+      return;
+    }
+    setRestore('checking');
+    const epoch = restoreEpochRef.current;
+    retryRestoreRef.current = () => void openPromptedRef.current(chosen);
+    try {
+      const saved = await sessionsApi.get(chosen.id);
+      if (restoreEpochRef.current !== epoch) return; // gave up already (NAN-6114)
+      const snap = parseSnapshot(saved.state);
+      if (snap) {
+        applySnapshot(withLocalSamples(snap, saved.id), { hasDraft: false, identity: true });
+        setRestoredRevision(saved.revision);
+      }
+    } catch (err) {
+      if (restoreEpochRef.current !== epoch) return;
+      // NAN-6114 review P2-1: same as the other restores. Gone: fresh with a
+      // note. Anything else: keep it, offer Try again.
+      if (isGone(err)) giveUpRestore(RESTORE_FAILED_NOTE);
+      else failRestore('error');
+      return;
+    }
+    if (restoreEpochRef.current === epoch) finishRestore();
+  }, [applySnapshot, failRestore, finishRestore, giveUpRestore, sessionsApi, setSearchParams]);
+  openPromptedRef.current = openPrompted;
+  /** "Resume" on the prompt. */
+  const resumePrompted = useCallback(async () => {
+    if (promptSession) await openPrompted(promptSession);
+  }, [openPrompted, promptSession]);
+
+  // Keep the address resumable (replace, no history entry): `?source_id=&stage=`
+  // once the draft exists, and NAN-6112's `?session=` once progress is saved.
+  // One effect writes both, so two same-tick updates cannot overwrite each other.
+  useEffect(() => {
+    const want: Array<[string, string]> = [];
+    if (sessionId && restore === 'ready') want.push([SESSION_PARAM, sessionId]);
+    const pendingResume = Boolean(resumeSourceId && resumedRef.current !== resumeSourceId); // a pending resume owns the URL
+    if (draftId && activeRank >= LINEAR_ORDER.indexOf(2) && !pendingResume) {
+      want.push(['source_id', draftId], ['stage', STEP_STAGE[activeStep]]);
+    }
+    const writesStage = want.some(([key]) => key === 'stage');
+    // Once the real stage is in the address, the guess is spent.
+    const dropHint = writesStage && searchParams.has(STAGE_HINT_PARAM);
+    if (!dropHint && want.every(([key, value]) => searchParams.get(key) === value)) return;
+    if (want.some(([key]) => key === 'source_id')) resumedRef.current = draftId;
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
-        next.set('source_id', draftId);
-        next.set('stage', stage);
+        for (const [key, value] of want) next.set(key, value);
+        if (writesStage) next.delete(STAGE_HINT_PARAM);
         return next;
       },
       { replace: true },
     );
-  }, [activeRank, activeStep, draftId, resumeSourceId, searchParams, setSearchParams]);
+  }, [activeRank, activeStep, draftId, restore, resumeSourceId, searchParams, sessionId, setSearchParams]);
+
+  // ------------ NAN-6112: autosave ------------
+  const snapshot = useMemo((): AddFeedSnapshot => {
+    const samples = trimSamples(sampleText);
+    return {
+      v: SNAPSHOT_VERSION,
+      activeStep,
+      revealedStep,
+      catalogType,
+      feedId,
+      name,
+      nameTouched: nameTouched.current,
+      identifierTouched: identifierTouched.current,
+      extraMatchValues: extraMatchValues.current,
+      nsPrefix,
+      nsSuffix,
+      category,
+      vendor,
+      product,
+      description,
+      transport,
+      protocol,
+      otlpSignal,
+      sourceConfigId,
+      entryPath,
+      sampleText: samples.text,
+      samplesTrimmed: samples.trimmed,
+      vrl,
+      timezone,
+      persistedSourceType,
+      repositoryDeployed,
+      draftId,
+      // An interrupted repair stays recorded until the user picks Keep or
+      // "Use the parser from before" (NAN-6112 review P2-2).
+      repairInterrupted: repair.status === 'running' || repairNotice !== null,
+      beforeRepairVrl: repair.status === 'running' ? repair.beforeVrl : repairNotice,
+    };
+  }, [activeStep, catalogType, category, description, draftId, entryPath, feedId, name, nsPrefix, nsSuffix, otlpSignal, persistedSourceType, product, protocol, repair, repairNotice, repositoryDeployed, revealedStep, sampleText, sourceConfigId, timezone, transport, vendor, vrl]);
+  const onNewSessionId = useCallback((id: string) => setSessionId(id), []);
+  const autosave = useAddFeedAutosave({
+    enabled: canSaveProgress && restore === 'ready' && !deploying,
+    snapshot,
+    sessionId,
+    onSessionId: onNewSessionId,
+    initialRevision: restoredRevision,
+    restoreKey,
+  });
+  discardSessionRef.current = autosave.discard;
+  unsavedCheckRef.current = autosave.hasUnsavedChanges;
+  // Nothing to lose on close only when the latest change is on the server.
+  progressSavedRef.current = canSaveProgress && autosave.status === 'saved' && !autosave.hasUnsavedChanges();
+
+  // ------------ NAN-6112: Start over ------------
+  type StartOverTarget = { sessionId: string | null; draftId: string | null; draftName: string; fromPrompt: boolean };
+  const [startOverTarget, setStartOverTarget] = useState<StartOverTarget | null>(null);
+  const [deleteDraftToo, setDeleteDraftToo] = useState(false);
+  const [startingOver, setStartingOver] = useState(false);
+  const askStartOver = useCallback((target: StartOverTarget) => {
+    setDeleteDraftToo(false);
+    setStartOverTarget(target);
+  }, []);
+  const confirmStartOver = useCallback(async () => {
+    const target = startOverTarget;
+    if (!target) return;
+    setStartingOver(true);
+    try {
+      if (target.fromPrompt) {
+        if (target.sessionId && sessionsApi) await sessionsApi.discard(target.sessionId).catch(() => undefined);
+        if (target.sessionId) forgetLocalSamples(target.sessionId);
+        void queryClient.invalidateQueries({ queryKey: ADD_FEED_SESSIONS_QUERY_KEY });
+      } else {
+        await autosave.discard();
+      }
+      if (deleteDraftToo && target.draftId) {
+        try {
+          await api.deleteLogSource(target.draftId);
+          void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
+        } catch (err) {
+          toast({
+            title: 'Could not delete the draft source',
+            description: err instanceof Error ? err.message : 'It is still in Log Sources.',
+            variant: 'destructive',
+          });
+        }
+      }
+    } finally {
+      setStartingOver(false);
+      setStartOverTarget(null);
+    }
+    if (target.fromPrompt) {
+      setPromptSession(null);
+      finishRestore();
+    } else {
+      onStartOver();
+    }
+  }, [autosave, deleteDraftToo, finishRestore, onStartOver, queryClient, sessionsApi, startOverTarget, toast]);
 
   const onGateAction = useCallback(
     (action: GateAction) => {
       if (action === 'step1') setActiveStep(6);
       else if (action === 'connect') setActiveStep(transport === 'push' ? 2 : 5);
       else if (action === 'step2') setActiveStep(3);
-      else void runTests();
+      else void testNow(vrl, testSamples);
     },
-    [runTests, transport],
+    [testNow, testSamples, transport, vrl],
   );
 
   // ------------ Render (main's linear "Add source" flow, NAN-4922) ------------
@@ -1388,12 +2090,68 @@ export function AddFeed() {
   const parseWide = activeStep === 3 && needsParserWork;
   return (
     <div className="col-start-2 row-start-2 min-h-0 relative flex flex-col bg-background">
-      <AddFeedHero feedId={feedId} transport={transport} protocol={protocol} sourceConfig={sourceConfig} hostname={endpointQuery.data?.hostname} />
+      <AddFeedHero
+        feedId={feedId}
+        transport={transport}
+        protocol={protocol}
+        sourceConfig={sourceConfig}
+        hostname={endpointQuery.data?.hostname}
+        saveStatus={canSaveProgress && restore === 'ready' ? autosave.status : null}
+      />
 
       <div className="flex-1 min-h-0 overflow-auto scrollbar-thin">
         {/* NAN-4945: the column is full width. Steps keep a readable width; Sample & parse
             uses the whole page while it is open (three panes: samples | VRL | diagnostics). */}
         <div className="w-full px-6 py-5 space-y-4" data-testid="add-feed-linear" data-parse-wide={parseWide || undefined}>
+          {restore === 'checking' && (
+            <div className={cn(READABLE_COLUMN, 'text-[11.5px] text-muted-foreground')} role="status" data-testid="add-feed-restoring">
+              Checking for saved progress…
+            </div>
+          )}
+          {restore === 'prompt' && promptSession && (
+            <div className={READABLE_COLUMN}>
+              <ResumePrompt
+                session={promptSession}
+                onResume={() => void resumePrompted()}
+                onStartOver={() =>
+                  askStartOver({
+                    sessionId: promptSession.id,
+                    draftId: promptSession.log_source_id && promptSession.log_source_lifecycle_status === 'draft' ? promptSession.log_source_id : null,
+                    draftName: promptSession.log_source_name ?? promptSession.title,
+                    fromPrompt: true,
+                  })
+                }
+              />
+            </div>
+          )}
+          {autosave.status === 'source_gone' && (
+            <div className={cn(READABLE_COLUMN, 'rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px]')} role="alert" data-testid="add-feed-source-gone">
+              <span className="text-foreground">This source was deleted. </span>
+              <span className="text-muted-foreground">Your progress here can no longer be saved. Start over to set it up again.</span>
+            </div>
+          )}
+          {restore === 'failed' && (
+            <div className={cn(READABLE_COLUMN, 'rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px] flex items-center gap-3 flex-wrap')} role="alert" data-testid="add-feed-restore-failed">
+              <span className="flex-1 min-w-0">
+                <span className="text-foreground">
+                  {restoreFailure === 'timeout' ? 'Loading your saved setup is taking too long. ' : 'We could not load your saved setup right now. '}
+                </span>
+                <span className="text-muted-foreground">Your progress is still saved.</span>
+              </span>
+              <Button size="sm" variant="outline" className="h-7 text-[11.5px]" onClick={retryRestore} data-testid="add-feed-restore-retry">
+                Try again
+              </Button>
+              <Button size="sm" variant="ghost" className="h-7 text-[11.5px]" onClick={() => giveUpRestore(null)} data-testid="add-feed-restore-fresh">
+                Start fresh
+              </Button>
+            </div>
+          )}
+          {restore === 'ready' && restoreNote && (
+            <div className={cn(READABLE_COLUMN, 'rounded-md border border-border bg-card/40 px-3 py-2 text-[11.5px] text-muted-foreground')} role="status" data-testid="add-feed-restore-note">
+              {restoreNote}
+            </div>
+          )}
+          {restore === 'ready' && (<>
           <div className={READABLE_COLUMN}>
           <SourceStep
             locked={connectionLocked}
@@ -1496,7 +2254,10 @@ export function AddFeed() {
               onContinue={needsParserWork ? goParse : undefined}
               onFinish={() => {
                 void queryClient.invalidateQueries({ queryKey: CONNECT_STATUS_QUERY_KEY });
-                navigate(finishHref);
+                // NAN-6112: a library source is live already, so its setup is done. A custom
+                // source keeps its saved progress: "Finish setup" brings the user back to parse.
+                if (needsParserWork) navigate(finishHref);
+                else void discardSessionRef.current().finally(() => navigate(finishHref));
               }}
               // Main waited for the parser here because a hosted token was only issued once the
               // source was enrolled. A draft receives as soon as it exists, so Finish only needs
@@ -1511,6 +2272,20 @@ export function AddFeed() {
           )}
           {revealedStep >= 4 && needsParserWork && (
             <div className={parseWide ? 'w-full' : READABLE_COLUMN} data-testid="parse-step-column">
+            {repairNotice !== null && !repairing && (
+              <div className="mb-2 rounded-md border border-border bg-card/40 px-3 py-2 text-[11.5px] flex items-center gap-3 flex-wrap" role="status" data-testid="repair-interrupted">
+                <span className="flex-1 min-w-0 text-muted-foreground">
+                  <span className="text-foreground">pivt was still fixing this parser when you left. </span>
+                  This is its latest try. It did not keep going.
+                </span>
+                <Button size="sm" variant="outline" className="h-7 text-[11.5px]" onClick={() => { setVrl(repairNotice); setRepairNotice(null); }}>
+                  Use the parser from before
+                </Button>
+                <Button size="sm" variant="ghost" className="h-7 text-[11.5px]" onClick={() => setRepairNotice(null)}>
+                  Keep this one
+                </Button>
+              </div>
+            )}
             <Step2Parse
               canUseParserAi={canUseParserAi}
               expanded={activeStep === 3}
@@ -1546,12 +2321,18 @@ export function AddFeed() {
               setPivtMessage={setPivtMessage}
               onSendPivt={sendPivtMessage}
               pivtPending={pivtPending}
-              pivtSuggestion={pivtSuggestion}
-              applyPivtSuggestion={() => {
-                if (canUseParserAi && pivtSuggestion?.updated_vrl) {
-                  setVrl(pivtSuggestion.updated_vrl);
-                  setPivtSuggestion(null);
-                }
+              assist={{
+                suggestion: pivtSuggestion,
+                applySuggestion: () => void applyPivtSuggestion(),
+                applyCheck: pivtApplyCheck,
+                repair,
+                hasProblems: parserHasProblems,
+                onRepair: () => void startRepair(),
+                onCancelRepair: cancelRepair,
+                onUndoRepair: undoRepair,
+                onEditYourself: editRepairYourself,
+                canOpenAiSettings,
+                editorFocus,
               }}
               draftSaved={!!draftId}
             />
@@ -1594,6 +2375,7 @@ export function AddFeed() {
               setAcceptWarnings={setAcceptWarnings}
               canDeploy={canDeploy}
               onSaveDraft={handleSaveDraft}
+              repairing={repairing}
               onDeploy={handleDeploy}
               savingDraft={savingDraft}
               deploying={deploying}
@@ -1616,9 +2398,61 @@ export function AddFeed() {
           >
             Cancel
           </Button>
+          {canSaveProgress && (sessionId || draftId) && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ml-2"
+              disabled={credentialBusy || deploying}
+              data-testid="add-feed-start-over"
+              onClick={() =>
+                askStartOver({
+                  sessionId,
+                  // A library source is live once imported; only a custom draft is offered for deletion.
+                  draftId: draftId && !repositorySource ? draftId : null,
+                  draftName: name || feedId,
+                  fromPrompt: false,
+                })
+              }
+            >
+              Start over
+            </Button>
+          )}
           </div>
+          </>)}
         </div>
       </div>
+      <ConfirmDialog
+        open={startOverTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !startingOver) setStartOverTarget(null);
+        }}
+        title="Start over?"
+        description="This clears the progress saved for this setup. You can't undo this."
+        confirmLabel="Start over"
+        variant="warning"
+        loading={startingOver}
+        onConfirm={() => void confirmStartOver()}
+      >
+        {startOverTarget?.draftId && (
+          canDeleteSources ? (
+            <label className="flex items-start gap-2 text-[11.5px] text-foreground cursor-pointer" data-testid="start-over-delete-draft">
+              <Checkbox
+                className="mt-0.5"
+                checked={deleteDraftToo}
+                onCheckedChange={(checked) => setDeleteDraftToo(checked === true)}
+              />
+              <span>
+                Also delete the draft source <span className="font-mono">{startOverTarget.draftName}</span>. It was never published.
+              </span>
+            </label>
+          ) : (
+            <p className="text-[11.5px] text-muted-foreground">
+              The draft source <span className="font-mono text-foreground">{startOverTarget.draftName}</span> stays in Log Sources.
+            </p>
+          )
+        )}
+      </ConfirmDialog>
     </div>
   );
 }
@@ -1634,6 +2468,7 @@ function AddFeedHero({
   protocol,
   sourceConfig,
   hostname,
+  saveStatus,
 }: {
   feedId: string;
   transport: 'push' | 'pull';
@@ -1641,6 +2476,8 @@ function AddFeedHero({
   sourceConfig?: SourceConfigWithEvents;
   /** This deployment's ingest host (`GET /api/log-sources/ingest-endpoint`). */
   hostname?: string;
+  /** NAN-6112: autosave state, or null when progress is not saved. */
+  saveStatus: AutosaveStatus | null;
 }) {
   return (
     <div className="shrink-0 border-b border-border bg-card/40 px-5 py-4 flex items-center gap-4">
@@ -1653,6 +2490,7 @@ function AddFeedHero({
           <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px whitespace-nowrap">
             Wizard
           </span>
+          {saveStatus && saveStatus !== 'idle' && <SaveIndicator status={saveStatus} />}
         </div>
       </div>
       <div className="hidden md:flex items-center gap-3 shrink-0">
@@ -1667,6 +2505,60 @@ function AddFeedHero({
             {transport === 'push' ? `${PROTOCOL_LABEL[protocol]} · ${hostname ?? '—'}` : sourceConfig ? sourceConfig.name : '—'}
           </span>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** NAN-6112: quiet "Saved" / "Saving…" next to the title. */
+const SAVE_LABEL: Record<Exclude<AutosaveStatus, 'idle'>, string> = {
+  saving: 'Saving…',
+  saved: 'Saved',
+  error: 'Not saved. Retrying when you make a change.',
+  conflict: 'Saved. This setup is also open in another tab, and this tab saved last.',
+  source_gone: 'Not saved',
+};
+function SaveIndicator({ status }: { status: Exclude<AutosaveStatus, 'idle'> }) {
+  const warn = status === 'error' || status === 'conflict' || status === 'source_gone';
+  return (
+    <span
+      role="status"
+      aria-live="polite"
+      data-testid="add-feed-save-status"
+      data-status={status}
+      className={cn('text-[10.5px] font-mono', warn ? 'text-warning' : 'text-muted-foreground')}
+    >
+      {SAVE_LABEL[status]}
+    </span>
+  );
+}
+
+/** NAN-6112: "Pick up where you left off?" */
+function ResumePrompt({
+  session,
+  onResume,
+  onStartOver,
+}: {
+  session: AddFeedSessionSummary;
+  onResume: () => void;
+  onStartOver: () => void;
+}) {
+  const title = session.log_source_name || session.title;
+  return (
+    <div className="rounded-md border border-primary/30 bg-card px-4 py-3" role="region" aria-label="Saved setup" data-testid="add-feed-resume-prompt">
+      <div className="text-[13px] font-semibold text-foreground">Pick up where you left off?</div>
+      <p className="mt-1 text-[11.5px] text-muted-foreground">
+        You started setting up {title ? <span className="font-mono text-foreground">{title}</span> : 'a new source'}
+        {' '}and stopped on <span className="text-foreground">{STAGE_LABEL[session.step] ?? session.step}</span>.
+        {' '}Saved <span className="font-mono">{formatRelativeCompact(session.updated_at).replace(/^Just now$/, 'just now')}</span>.
+      </p>
+      <div className="mt-3 flex items-center gap-2">
+        <Button size="sm" className="h-7 text-[11.5px]" onClick={onResume} data-testid="add-feed-resume">
+          Resume
+        </Button>
+        <Button size="sm" variant="outline" className="h-7 text-[11.5px]" onClick={onStartOver} data-testid="add-feed-resume-start-over">
+          Start over
+        </Button>
       </div>
     </div>
   );
@@ -2438,8 +3330,7 @@ type Step2Props = {
   setPivtMessage: (v: string) => void;
   onSendPivt: (msg: string) => void;
   pivtPending: boolean;
-  pivtSuggestion: MelodEditParserResponse | null;
-  applyPivtSuggestion: () => void;
+  assist: ParserAssist;
   draftSaved: boolean;
   /** Events the source received (24h): offered as samples. */
   receivedEvents: number;
@@ -2479,13 +3370,13 @@ function Step2Parse(props: Step2Props) {
     setPivtMessage,
     onSendPivt,
     pivtPending,
-    pivtSuggestion,
-    applyPivtSuggestion,
+    assist,
     draftSaved,
     receivedEvents,
     loadingReceived,
     onLoadReceived,
   } = props;
+  const repairing = assist.repair.status === 'running';
 
   const errors = validation.diagnostics.filter((d) => d.severity === 'error').length;
   const warnings = validation.diagnostics.filter((d) => d.severity === 'warn').length;
@@ -2565,16 +3456,20 @@ function Step2Parse(props: Step2Props) {
             <span className="font-mono text-foreground/80">source_type={feedId}</span>
           </span>
           <div className="flex-1" />
-          <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" disabled={loadingReceived} onClick={onLoadReceived}>
+          <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" disabled={loadingReceived || repairing} onClick={onLoadReceived}>
             {loadingReceived ? 'Loading…' : 'Use the 10 most recent as samples'}
           </Button>
         </div>
       )}
-      <SegmentedPath value={entryPath} onChange={setEntryPath} canUseParserAi={canUseParserAi} />
+      {/* NAN-6109: the samples are the repair's tests. While "Fix with pivt"
+          runs they stay as they were when it started. */}
+      <fieldset disabled={repairing} className="contents" data-testid="parse-samples-lock">
+        <SegmentedPath value={entryPath} onChange={setEntryPath} canUseParserAi={canUseParserAi} />
+      </fieldset>
       {/* NAN-4945: samples take a bounded share (300-560px); the VRL editor and its
           collapsible diagnostics / tests / pivt pane take the rest of the page. */}
       <div className="grid grid-cols-1 lg:grid-cols-[clamp(300px,28%,560px)_32px_minmax(0,1fr)] gap-y-4 mt-3" data-testid="parse-panes">
-        <div className="flex flex-col min-w-0">
+        <fieldset disabled={repairing} className="flex flex-col min-w-0 min-h-0 m-0 p-0 border-0">
           {entryPath === 'paste' && (
             <SamplesPaste sampleText={sampleText} setSampleText={setSampleText} sampleCount={sampleCount} />
           )}
@@ -2582,7 +3477,7 @@ function Step2Parse(props: Step2Props) {
             <SamplesExisting feedId={feedId} setSampleText={setSampleText} setFeedId={undefined} />
           )}
           {entryPath === 'manual' && <SamplesManual feedId={feedId} />}
-        </div>
+        </fieldset>
 
         {/* "samples → parser" arrow indicator. Pulses primary while generating. */}
         <div className="hidden lg:flex items-center justify-center pointer-events-none" aria-hidden="true">
@@ -2625,8 +3520,7 @@ function Step2Parse(props: Step2Props) {
             setPivtMessage={setPivtMessage}
             onSendPivt={onSendPivt}
             pivtPending={pivtPending}
-            pivtSuggestion={pivtSuggestion}
-            applyPivtSuggestion={applyPivtSuggestion}
+            assist={assist}
             draftSaved={draftSaved}
           />
         </div>
@@ -2979,6 +3873,23 @@ function SamplesManual({ feedId }: { feedId: string }) {
 // ==================================================================
 // VrlPanel — toolbar + (optional) progress + editor + side tabs
 // ==================================================================
+/** NAN-6109: everything the Parse step needs to show and drive pivt repair. */
+type ParserAssist = {
+  suggestion: PivtSuggestion | null;
+  applySuggestion: () => void;
+  applyCheck: ApplyCheck | null;
+  repair: RepairState;
+  /** The parser has errors or failing samples. */
+  hasProblems: boolean;
+  onRepair: () => void;
+  onCancelRepair: () => void;
+  onUndoRepair: () => void;
+  onEditYourself: () => void;
+  canOpenAiSettings: boolean;
+  /** Bumped to move focus into the editor. */
+  editorFocus: number;
+};
+
 type VrlPanelProps = {
   canUseParserAi: boolean;
   vrl: string;
@@ -3001,8 +3912,7 @@ type VrlPanelProps = {
   setPivtMessage: (v: string) => void;
   onSendPivt: (msg: string) => void;
   pivtPending: boolean;
-  pivtSuggestion: MelodEditParserResponse | null;
-  applyPivtSuggestion: () => void;
+  assist: ParserAssist;
   draftSaved: boolean;
 };
 
@@ -3028,10 +3938,14 @@ function VrlPanel(props: VrlPanelProps) {
     setPivtMessage,
     onSendPivt,
     pivtPending,
-    pivtSuggestion,
-    applyPivtSuggestion,
+    assist,
     draftSaved,
   } = props;
+  const repairing = assist.repair.status === 'running';
+  const editorRef = useRef<VrlEditorRef>(null);
+  useEffect(() => {
+    if (assist.editorFocus > 0) editorRef.current?.focus();
+  }, [assist.editorFocus]);
   const [sidePaneCollapsed, setSidePaneCollapsedState] = useState<boolean>(
     () => typeof window !== 'undefined' && localStorage.getItem('add-feed-side-pane-collapsed') === '1',
   );
@@ -3051,6 +3965,10 @@ function VrlPanel(props: VrlPanelProps) {
   useEffect(() => {
     if (diagReveal > 0) setSidePaneCollapsedState(false);
   }, [diagReveal]);
+  // The repair result shows in the pivt pane: make sure it is open.
+  useEffect(() => {
+    if (assist.repair.status !== 'idle') setSidePaneCollapsedState(false);
+  }, [assist.repair.status]);
 
   const tabs: Array<{
     id: 'diag' | 'tests' | 'ai';
@@ -3098,10 +4016,23 @@ function VrlPanel(props: VrlPanelProps) {
             size="sm"
             className="h-6 gap-1 text-[10.5px]"
             onClick={onRegenerate}
-            disabled={genState === 'streaming'}
+            disabled={genState === 'streaming' || repairing}
           >
             <PivtIcon className="w-3 h-3" />
             {genState === 'streaming' ? 'Generating…' : vrl.trim() ? 'Regenerate' : 'Generate with pivt'}
+          </Button>
+        )}
+        {canUseParserAi && draftSaved && assist.hasProblems && (
+          <Button
+            variant="default"
+            size="sm"
+            className="h-6 gap-1 text-[10.5px]"
+            onClick={assist.onRepair}
+            disabled={repairing || genState === 'streaming' || pivtPending}
+            data-testid="parser-fix-with-pivt"
+          >
+            <PivtIcon className="w-3 h-3" />
+            {repairing ? 'Fixing…' : 'Fix with pivt'}
           </Button>
         )}
         <Button variant="outline" size="sm" className="h-6 gap-1 text-[10.5px]" onClick={() => void onValidate()} disabled={isValidating || !vrl.trim()}>
@@ -3151,7 +4082,13 @@ function VrlPanel(props: VrlPanelProps) {
         )}
       >
         <div className="min-h-0 min-w-0 bg-background">
-          <VrlEditor value={vrl} onChange={setVrl} placeholder="# Generated VRL will appear here" />
+          <VrlEditor
+            ref={editorRef}
+            value={vrl}
+            onChange={setVrl}
+            readOnly={repairing}
+            placeholder="# Generated VRL will appear here"
+          />
         </div>
         <div className="flex flex-col min-h-0 bg-card/40 overflow-hidden">
           {sidePaneCollapsed ? (
@@ -3246,8 +4183,8 @@ function VrlPanel(props: VrlPanelProps) {
                   setMessage={setPivtMessage}
                   onSend={onSendPivt}
                   pending={pivtPending}
-                  suggestion={pivtSuggestion}
-                  applySuggestion={applyPivtSuggestion}
+                  assist={assist}
+                  vrl={vrl}
                   draftSaved={draftSaved}
                 />
               )}
@@ -3364,16 +4301,16 @@ function AiPane({
   setMessage,
   onSend,
   pending,
-  suggestion,
-  applySuggestion,
+  assist,
+  vrl,
   draftSaved,
 }: {
   message: string;
   setMessage: (v: string) => void;
   onSend: (msg: string) => void;
   pending: boolean;
-  suggestion: MelodEditParserResponse | null;
-  applySuggestion: () => void;
+  assist: ParserAssist;
+  vrl: string;
   draftSaved: boolean;
 }) {
   const STARTERS = [
@@ -3382,7 +4319,13 @@ function AiPane({
     'Redact sensitive fields',
     'Find redundant logic',
   ];
-  const disabled = pending || !draftSaved;
+  const repairing = assist.repair.status === 'running';
+  const disabled = pending || !draftSaved || repairing;
+  const suggestion = assist.suggestion?.response ?? null;
+  // The editor changed after pivt was asked: applying would drop those edits.
+  const stale = Boolean(assist.suggestion && assist.suggestion.baseVrl !== vrl);
+  const serverFailing =
+    suggestion?.validation?.valid === false || (suggestion?.test_results ?? []).some((t) => !t.success);
   return (
     <div className="flex flex-col flex-1 min-h-0">
       <div className="px-3 py-3 space-y-3 flex-1 overflow-auto scrollbar-thin">
@@ -3401,6 +4344,7 @@ function AiPane({
             </div>
           </div>
         )}
+        <RepairStatus assist={assist} draftSaved={draftSaved} pending={pending} />
         <div className="space-y-1.5">
           {STARTERS.map((q) => (
             <button
@@ -3415,16 +4359,39 @@ function AiPane({
           ))}
         </div>
         {suggestion && (
-          <div className="rounded-md border border-border bg-card p-2.5 space-y-2">
-            <div className="text-[10.5px] text-muted-foreground leading-relaxed">{suggestion.message}</div>
-            {suggestion.updated_vrl && (
-              <Button size="sm" variant="default" className="h-6 gap-1 text-[10.5px] w-full" onClick={applySuggestion}>
-                <Check className="w-3 h-3" />
-                Apply to editor
-              </Button>
+          <div className="rounded-md border border-border bg-card p-2.5 space-y-2" data-testid="pivt-suggestion">
+            <div className="text-[10.5px] text-muted-foreground leading-relaxed whitespace-pre-wrap break-words">{suggestion.message}</div>
+            {suggestion.updated_vrl ? (
+              <>
+                {serverFailing && (
+                  <div className="text-[10.5px] text-amber-500 leading-relaxed" data-testid="pivt-suggestion-failing">
+                    pivt's own check says this version still has problems. You can apply it and keep fixing, or ask again.
+                  </div>
+                )}
+                {stale && (
+                  <div className="text-[10.5px] text-amber-500 leading-relaxed" data-testid="pivt-suggestion-stale">
+                    You changed the parser after asking. Applying this replaces those changes.
+                  </div>
+                )}
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="h-6 gap-1 text-[10.5px] w-full"
+                  onClick={assist.applySuggestion}
+                  disabled={repairing}
+                >
+                  <Check className="w-3 h-3" />
+                  {stale ? 'Apply anyway' : 'Apply to editor'}
+                </Button>
+              </>
+            ) : (
+              <div className="text-[10.5px] text-muted-foreground/80" data-testid="pivt-suggestion-no-code">
+                pivt answered without changing the parser. The editor still has your current version.
+              </div>
             )}
           </div>
         )}
+        {assist.applyCheck && <ApplyCheckResult check={assist.applyCheck} onRepair={assist.onRepair} canRepair={draftSaved && !repairing} />}
       </div>
       <div className="shrink-0 p-2 border-t border-border">
         <div className="flex items-end gap-1.5">
@@ -3432,7 +4399,7 @@ function AiPane({
             rows={2}
             value={message}
             onChange={(e) => setMessage(e.target.value)}
-            disabled={!draftSaved}
+            disabled={!draftSaved || repairing}
             placeholder={draftSaved ? 'Ask pivt to edit, explain, or add fields…' : 'Save draft to enable pivt chat…'}
             className="flex-1 resize-none px-2 py-1.5 rounded border border-border bg-card text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none disabled:opacity-50"
           />
@@ -3446,6 +4413,182 @@ function AiPane({
             {pending ? <Zap className="w-3 h-3 animate-pulse" /> : <ArrowRight className="w-3 h-3" />}
           </Button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** The result of checking an applied chat suggestion, shown where it was applied. */
+function ApplyCheckResult({ check, onRepair, canRepair }: { check: ApplyCheck; onRepair: () => void; canRepair: boolean }) {
+  if (check.status === 'checking') {
+    return (
+      <div className="rounded-md border border-border bg-card p-2.5 text-[10.5px] text-muted-foreground" role="status" data-testid="pivt-apply-check">
+        Applied. Checking the parser…
+      </div>
+    );
+  }
+  if (check.passes) {
+    return (
+      <div className="rounded-md border border-emerald-500/30 bg-emerald-500/[0.06] p-2.5 text-[10.5px] text-foreground" role="status" data-testid="pivt-apply-check">
+        Applied. The VRL is valid
+        {check.total > 0 ? (
+          <>
+            {' '}and <span className="font-mono tabular-nums">{check.passing}/{check.total}</span> samples pass.
+          </>
+        ) : (
+          '. There are no samples to test it with.'
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-md border border-destructive/30 bg-destructive/[0.06] p-2.5 space-y-1.5" role="status" data-testid="pivt-apply-check">
+      <div className="text-[10.5px] text-foreground">Applied, but the parser still has problems:</div>
+      <ProblemList problems={check.problems} />
+      {canRepair && (
+        <Button size="sm" variant="outline" className="h-6 gap-1 text-[10.5px] w-full" onClick={onRepair}>
+          <PivtIcon className="w-3 h-3" />
+          Fix with pivt
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function ProblemList({ problems }: { problems: string[] }) {
+  if (problems.length === 0) return null;
+  return (
+    <ul className="space-y-1" data-testid="repair-problems">
+      {problems.map((p, i) => (
+        <li key={i} className="text-[10.5px] font-mono text-destructive break-words leading-snug">
+          {p}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * NAN-6109: the "Fix with pivt" loop, in place. While it runs it says which
+ * try it is on; when it ends it says plainly whether the parser now passes,
+ * what still fails, which model answered, and what to do next.
+ */
+function RepairStatus({ assist, draftSaved, pending }: { assist: ParserAssist; draftSaved: boolean; pending: boolean }) {
+  const { repair } = assist;
+  if (repair.status === 'idle') {
+    if (!assist.hasProblems || !draftSaved) return null;
+    return (
+      <div className="rounded-md border border-destructive/30 bg-destructive/[0.04] p-2.5 space-y-2" data-testid="repair-offer">
+        <div className="text-[10.5px] text-foreground/80 leading-relaxed">
+          The parser has errors or failing samples. pivt can try to fix them. It checks each fix and tries up to{' '}
+          {MAX_REPAIR_ATTEMPTS} times.
+        </div>
+        <Button size="sm" variant="default" className="h-6 gap-1 text-[10.5px] w-full" onClick={assist.onRepair} disabled={pending}>
+          <PivtIcon className="w-3 h-3" />
+          Fix with pivt
+        </Button>
+      </div>
+    );
+  }
+  if (repair.status === 'running') {
+    return (
+      <div className="rounded-md border border-primary/30 bg-primary/[0.06] p-2.5 space-y-2" role="status" data-testid="repair-running">
+        <div className="flex items-center gap-2">
+          <PivtIcon className="w-3 h-3 text-primary animate-pulse" />
+          <span className="text-[10.5px] text-foreground">
+            Try <span className="font-mono tabular-nums">{repair.attempt}</span> of{' '}
+            <span className="font-mono tabular-nums">{MAX_REPAIR_ATTEMPTS}</span>:{' '}
+            {repair.phase === 'asking' ? 'pivt is writing a fix' : 'checking the parser'}
+          </span>
+        </div>
+        <div className="text-[10px] text-muted-foreground">Each try can take a few minutes. The editor is locked until it ends.</div>
+        <Button size="sm" variant="outline" className="h-6 text-[10.5px] w-full" onClick={assist.onCancelRepair}>
+          Stop
+        </Button>
+      </div>
+    );
+  }
+  const { result } = repair;
+  const changed = result.attempts.some((a) => a.outcome === 'passed' || a.outcome === 'failed');
+  const undo = changed && (
+    <Button size="sm" variant="ghost" className="h-6 text-[10.5px] w-full" onClick={assist.onUndoRepair} data-testid="repair-undo">
+      Undo pivt's changes
+    </Button>
+  );
+  if (result.status === 'passed') {
+    const total = result.check.tests.length;
+    return (
+      <div className="rounded-md border border-emerald-500/30 bg-emerald-500/[0.06] p-2.5 space-y-1.5" role="status" data-testid="repair-passed">
+        <div className="text-[10.5px] text-foreground">
+          {result.attempts.length === 0 ? 'The parser already passes.' : 'Fixed.'} The VRL is valid
+          {total > 0 ? (
+            <>
+              {' '}and <span className="font-mono tabular-nums">{total}/{total}</span> samples pass.
+            </>
+          ) : (
+            '. There are no samples to test it with.'
+          )}
+        </div>
+        {undo}
+      </div>
+    );
+  }
+  if (result.status === 'cancelled') {
+    return (
+      <div className="rounded-md border border-border bg-card p-2.5 space-y-1.5" role="status" data-testid="repair-cancelled">
+        <div className="text-[10.5px] text-foreground">Stopped. The editor has the latest version pivt wrote, if any.</div>
+        <Button size="sm" variant="ghost" className="h-6 text-[10.5px] w-full" onClick={assist.onUndoRepair} data-testid="repair-undo">
+          Go back to the parser from before
+        </Button>
+      </div>
+    );
+  }
+  const problems = parserCheckProblems(result.check);
+  const tries = result.attempts.length;
+  return (
+    <div className="rounded-md border border-destructive/30 bg-destructive/[0.06] p-2.5 space-y-2" role="alert" data-testid="repair-failed">
+      <div className="text-[11px] font-medium text-foreground">pivt could not fix this parser</div>
+      <div className="text-[10.5px] text-foreground/80 leading-relaxed">
+        {result.aiError ? (
+          <>The AI request failed: <span className="font-mono">{result.aiError}</span></>
+        ) : changed ? (
+          <>It tried {tries} {tries === 1 ? 'time' : 'times'}. The editor has its latest try, and it still fails the checks.</>
+        ) : (
+          <>pivt did not send back a changed parser. The editor still has your version.</>
+        )}
+      </div>
+      {problems.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground/70 font-mono">First problems</div>
+          <ProblemList problems={problems} />
+        </div>
+      )}
+      <div className="text-[10.5px] text-foreground/80 leading-relaxed" data-testid="repair-model-hint">
+        A stronger model usually fixes this. Parser repair works best on the strongest model you have, such as an
+        Opus-class model.
+        {result.model && (
+          <>
+            {' '}Model in use: <span className="font-mono text-foreground" data-testid="repair-model">{result.model}</span>.
+          </>
+        )}{' '}
+        {assist.canOpenAiSettings ? (
+          <Link to="/settings/ai?tab=agents" className="text-primary hover:underline" data-testid="repair-ai-settings">
+            Change it in AI &amp; pivt settings
+          </Link>
+        ) : (
+          <>Ask an admin to pick a stronger model in AI &amp; pivt settings.</>
+        )}
+      </div>
+      <div className="flex flex-col gap-1">
+        <Button size="sm" variant="default" className="h-6 text-[10.5px] w-full" onClick={assist.onEditYourself} data-testid="repair-edit-yourself">
+          <Code className="w-3 h-3" />
+          Edit the VRL yourself
+        </Button>
+        <Button size="sm" variant="outline" className="h-6 gap-1 text-[10.5px] w-full" onClick={assist.onRepair}>
+          <PivtIcon className="w-3 h-3" />
+          Try again
+        </Button>
+        {undo}
       </div>
     </div>
   );
@@ -3474,6 +4617,8 @@ type Step3Props = {
   setAcceptWarnings: (v: boolean) => void;
   canDeploy: boolean;
   onSaveDraft: () => void;
+  /** NAN-6109: "Fix with pivt" is running; its in-between parser is not saved. */
+  repairing: boolean;
   onDeploy: () => void;
   savingDraft: boolean;
   deploying: boolean;
@@ -3500,6 +4645,7 @@ function Step3Deploy(props: Step3Props) {
     setAcceptWarnings,
     canDeploy,
     onSaveDraft,
+    repairing,
     onDeploy,
     savingDraft,
     deploying,
@@ -3533,7 +4679,7 @@ function Step3Deploy(props: Step3Props) {
               : 'Creates the parser + routing rule, then deploys both.'}
           </span>
           <div className="flex-1" />
-          <Button variant="outline" size="sm" className="h-8" onClick={onSaveDraft} disabled={savingDraft}>
+          <Button variant="outline" size="sm" className="h-8" onClick={onSaveDraft} disabled={savingDraft || repairing}>
             {savingDraft ? 'Saving…' : 'Save draft'}
           </Button>
           <Button variant="default" size="sm" className="h-8 gap-1.5" disabled={!canDeploy || deploying} onClick={onDeploy}>
@@ -3586,6 +4732,7 @@ function Step3Deploy(props: Step3Props) {
         <div className="col-span-12 lg:col-span-5">
           <DeployGatePanel
             gate={gate}
+            actionLabels={GATE_ACTION_LABEL}
             acknowledged={acceptWarnings}
             setAcknowledged={setAcceptWarnings}
             onAction={onGateAction}

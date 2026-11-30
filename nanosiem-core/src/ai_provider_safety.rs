@@ -120,6 +120,10 @@ pub fn azure_chat_url(
     Ok(url)
 }
 
+/// What an empty-bodied HTTP 404 from an AI endpoint most likely means
+/// (NAN-6108).
+pub const EMPTY_404_HINT: &str = "the endpoint address is probably wrong (check it ends in /v1)";
+
 /// What a non-2xx answer tells the caller.
 ///
 /// * `operator_host: Some(host)` — a target the operator configured (a direct
@@ -130,6 +134,10 @@ pub fn azure_chat_url(
 ///   control characters and capped at 200 characters.
 pub fn summarize_upstream_error(status: u16, body: &str, operator_host: Option<&str>) -> String {
     let hint = match status {
+        // NAN-6108: an empty 404 is the server saying "no such path", not
+        // "no such model" (a bare https://api.anthropic.com). Point at the
+        // address, which is what is wrong.
+        404 if body.trim().is_empty() => EMPTY_404_HINT,
         401 | 403 => "the API key was rejected",
         404 => "check the endpoint path, deployment and model",
         408 | 504 => "the endpoint timed out",

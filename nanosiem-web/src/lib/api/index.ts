@@ -67,6 +67,7 @@ import { TierApi } from './tier';
 import { IpAllowlistApi } from './ip-allowlist';
 import { IngestTokensApi } from './ingest-tokens';
 import { LogSourceConnectApi } from './log-source-connect';
+import { AddFeedSessionsApi } from './add-feed-sessions';
 import { OnboardingApi } from './onboarding';
 import { DemoApi } from './demo';
 import { SiemHealthApi } from './siem-health';
@@ -325,6 +326,7 @@ class ApiClient {
   private _ipAllowlist: IpAllowlistApi;
   private _ingestTokens: IngestTokensApi;
   private _logSourceConnect: LogSourceConnectApi;
+  private _addFeedSessions: AddFeedSessionsApi;
   private _onboarding: OnboardingApi;
   private _demo: DemoApi;
   private _siemHealth: SiemHealthApi;
@@ -420,6 +422,7 @@ class ApiClient {
     this._ipAllowlist = new IpAllowlistApi(this.request.bind(this));
     this._ingestTokens = new IngestTokensApi(this.request.bind(this));
     this._logSourceConnect = new LogSourceConnectApi(this.request.bind(this));
+    this._addFeedSessions = new AddFeedSessionsApi(this.request.bind(this));
     this._onboarding = new OnboardingApi(this.request.bind(this));
     this._demo = new DemoApi(this.request.bind(this));
     this._siemHealth = new SiemHealthApi(this.request.bind(this));
@@ -550,6 +553,11 @@ class ApiClient {
 
   get logSourceConnect(): LogSourceConnectApi {
     return this._logSourceConnect;
+  }
+
+  /** NAN-6112: saved Add Feed progress. */
+  get addFeedSessions(): AddFeedSessionsApi {
+    return this._addFeedSessions;
   }
 
   get ipAllowlist(): IpAllowlistApi {
@@ -1377,6 +1385,14 @@ class ApiClient {
 
   async updateAgentModelConfig(agentId: string, request: import('./types').UpdateAgentModelConfigRequest): Promise<import('./types').AgentModelConfig> {
     return this._melod.updateAgentModelConfig(agentId, request);
+  }
+
+  async getRecommendedAgentModels(): Promise<import('./types').RecommendedAgentModels> {
+    return this._melod.getRecommendedAgentModels();
+  }
+
+  async resetAgentModelsToRecommended(): Promise<import('./types').ResetAgentModelsResult> {
+    return this._melod.resetAgentModelsToRecommended();
   }
 
   // Available Models

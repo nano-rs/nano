@@ -1216,6 +1216,17 @@ pub fn create_router(state: AppState) -> Router {
             "/api/log-sources/{id}/health-series",
             get(handlers::log_source_health_series::get_health_series),
         )
+        // NAN-6112: saved Add Feed progress (save + resume).
+        .route(
+            "/api/log-sources/add-feed-sessions",
+            get(handlers::add_feed_sessions::list_add_feed_sessions),
+        )
+        .route(
+            "/api/log-sources/add-feed-sessions/{id}",
+            get(handlers::add_feed_sessions::get_add_feed_session)
+                .put(handlers::add_feed_sessions::save_add_feed_session)
+                .delete(handlers::add_feed_sessions::delete_add_feed_session),
+        )
         // NAN-4912: connect-first onboarding (state, unassigned, convert)
         .route(
             "/api/log-sources/connect-status",
@@ -2038,6 +2049,15 @@ pub fn create_router(state: AppState) -> Router {
             .route(
                 "/api/settings/agent-models",
                 get(handlers::list_agent_model_configs),
+            )
+            // NAN-6110: static segments win over `{agent_id}` in axum.
+            .route(
+                "/api/settings/agent-models/recommended",
+                get(handlers::get_recommended_agent_models),
+            )
+            .route(
+                "/api/settings/agent-models/reset",
+                post(handlers::reset_agent_models_to_recommended),
             )
             .route(
                 "/api/settings/agent-models/{agent_id}",

@@ -533,6 +533,11 @@ pub struct DeploymentFlags {
     pub air_gap: bool,
     /// True on a managed deployment (AI and some settings are run by nano).
     pub managed: bool,
+    /// True when the managed AI gateway (`CLOUDFLARE_AI_GATEWAY_URL`) is set.
+    /// Without it, a vendor key with no base URL calls the vendor's own API
+    /// (unless air-gapped), so the AI provider cards word the base-URL field
+    /// from this (NAN-6108).
+    pub ai_gateway: bool,
 }
 
 /// Get the deployment's air-gap and managed flags.
@@ -560,6 +565,7 @@ pub async fn get_deployment_flags(
     Json(DeploymentFlags {
         air_gap: state.config.airgap,
         managed: state.config.deployment_mode.is_managed(),
+        ai_gateway: nanosiem_core::ai_provider::managed_gateway_url().is_some(),
     })
 }
 

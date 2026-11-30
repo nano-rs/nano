@@ -370,6 +370,9 @@ pub const LOG_SOURCE_OCSF_UNATTESTED_SYSTEM_INSTALL: &str =
 pub const LOG_SOURCE_REVERTED: &str = "log_source_reverted";
 /// All log sources were deployed
 pub const LOG_SOURCE_DEPLOY_ALL: &str = "log_source_deploy_all";
+/// NAN-6112: an unfinished Add Feed session (saved wizard progress) was
+/// discarded, by its owner or by an admin on someone else's behalf.
+pub const ADD_FEED_SESSION_DISCARDED: &str = "add_feed_session_discarded";
 /// Nano Pipe (NAN-4919): recent stored events read as preview samples
 pub const PIPE_RECENT_EVENTS_READ: &str = "pipe_recent_events_read";
 /// Nano Pipe (NAN-4919): a draft pipeline was previewed in the sandbox
@@ -998,6 +1001,8 @@ pub const AI_PROVIDER_UPDATED: &str = "ai_provider_updated";
 pub const AI_PROVIDER_VALIDATED: &str = "ai_provider_validated";
 /// Agent model configuration was updated
 pub const AGENT_MODEL_CONFIG_UPDATED: &str = "agent_model_config_updated";
+/// Every agent model was reset to the catalog's recommended defaults (NAN-6110)
+pub const AGENT_MODELS_RESET: &str = "agent_models_reset";
 /// Available model was created
 pub const AVAILABLE_MODEL_CREATED: &str = "available_model_created";
 /// Available model was updated

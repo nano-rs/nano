@@ -2092,6 +2092,9 @@ export interface ProviderCredentials {
   config: Record<string, unknown>;
   last_validated_at?: string;
   validation_error?: string;
+  /** NAN-6108: the row can serve a request right now (same rule as
+   *  /api/settings/ai-availability). Optional for older APIs. */
+  servable?: boolean;
 }
 
 /** NAN-5136: list the models a provider's own endpoint serves. */
@@ -2128,6 +2131,40 @@ export interface AgentModelConfig {
   enabled: boolean;
   /** `low` | `medium` | `high`; null runs on the model's default. */
   reasoning_effort?: string | null;
+  /**
+   * NAN-6110: `custom` = a model an admin picked (catalog syncs never change
+   * it); `upstream` / `migration` = follows the catalog's recommended model.
+   */
+  source?: string;
+}
+
+/** NAN-6110: one tier of the catalog's recommended agent models. */
+export interface RecommendedAgentTier {
+  /** `capable` | `mid` | `fast` | `_default` */
+  tier: string;
+  /** The model agents on this tier get (NAN-6111: preferred when it applies). */
+  model_id: string;
+  display_name?: string | null;
+  /** The tier's plain model (what older nano versions use). */
+  base_model_id: string;
+  preferred_applied: boolean;
+}
+
+/** NAN-6110: GET /api/settings/agent-models/recommended */
+export interface RecommendedAgentModels {
+  provider?: string | null;
+  catalog_available: boolean;
+  catalog_commit?: string | null;
+  tiers: RecommendedAgentTier[];
+  /** Agent id to tier key. */
+  agents: Record<string, string>;
+}
+
+/** NAN-6110: POST /api/settings/agent-models/reset */
+export interface ResetAgentModelsResult {
+  provider: string;
+  agents_reset: number;
+  custom_cleared: number;
 }
 
 export interface UpdateAgentModelConfigRequest {
@@ -2932,6 +2969,8 @@ export interface MelodEditParserResponse {
     output?: Record<string, unknown>;
     error?: string;
   }>;
+  /** NAN-6109: the model that answered, when the server names it. */
+  model?: string;
 }
 
 // System metrics types
@@ -2971,6 +3010,9 @@ export interface SystemConfig {
 export interface DeploymentFlags {
   air_gap: boolean;
   managed: boolean;
+  /** NAN-6108: the managed AI gateway URL is set. Optional so an older API
+   *  that omits it reads as unknown. */
+  ai_gateway?: boolean;
 }
 
 export interface SearchSummary {

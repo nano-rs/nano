@@ -19,6 +19,7 @@ pub use nanosiem_api_lib::AuditExt;
 // (`handlers::agent_enrichment::list_providers`, etc.) continue to resolve.
 #[cfg(feature = "enterprise")]
 pub use nanosiem_enterprise::handlers::agent_enrichment;
+pub mod add_feed_sessions;
 pub mod alerts;
 pub mod api_keys;
 pub mod audit;

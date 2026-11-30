@@ -6,6 +6,7 @@
 //! VRL transformation, and metadata into a single entity.
 
 pub mod activation;
+pub mod add_feed_sessions;
 pub mod cadence;
 pub mod change_batch;
 #[cfg(test)]

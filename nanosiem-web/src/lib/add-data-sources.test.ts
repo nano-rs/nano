@@ -19,7 +19,11 @@ function status(partial: Partial<LogSourceConnectStatus>): LogSourceConnectStatu
 
 it('requires edit for an existing source parser and create for other onboarding routes', () => {
   expect(sourceOnboardingPermission('?stage=parse&source_id=lsrc_existing')).toBe('log_sources:edit');
-  for (const search of ['', '?stage=parse', '?stage=parse&source_id=', '?source_id=lsrc_existing', '?stage=connect&source_id=lsrc_existing']) {
+  expect(sourceOnboardingPermission('?session=s1&source_id=lsrc_existing&stage=review')).toBe('log_sources:edit');
+  // NAN-6118: Log Sources' guessed stage opens the same steps.
+  expect(sourceOnboardingPermission('?source_id=lsrc_existing&stage_hint=parse')).toBe('log_sources:edit');
+  expect(sourceOnboardingPermission('?source_id=lsrc_existing&stage_hint=connect')).toBe('log_sources:create');
+  for (const search of ['', '?stage=parse', '?stage=parse&source_id=', '?source_id=lsrc_existing', '?stage=connect&source_id=lsrc_existing', '?stage=review', '?session=s1&stage=parse']) {
     expect(sourceOnboardingPermission(search)).toBe('log_sources:create');
   }
 });

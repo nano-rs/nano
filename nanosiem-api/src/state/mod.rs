@@ -13,7 +13,7 @@ mod lifecycle;
 #[cfg(feature = "enterprise")]
 mod license_workers;
 #[cfg(feature = "enterprise")]
-mod melod;
+pub(crate) mod melod;
 pub(crate) mod schedulers;
 mod vector_config;
 

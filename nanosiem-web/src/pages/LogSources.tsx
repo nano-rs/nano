@@ -68,6 +68,9 @@ import { ADD_DATA_PATH } from '@/lib/add-data-sources';
 import { formatCompactNumber, formatRelativeCompact } from '@/lib/date-utils';
 import { logSourceSlugLabel, receivingWithoutParser } from '@/lib/log-source-lanes';
 import { UnassignedSources } from '@/components/log-sources/UnassignedSources';
+import { InProgressSetups } from '@/components/add-data/InProgressSetups';
+import { resumeHref, useMyAddFeedSessions } from '@/components/add-data/add-feed-session-links';
+import type { AddFeedSessionSummary } from '@/lib/api/add-feed-sessions';
 import {
   CONNECT_STATE_LABEL,
   CONNECT_STATUS_QUERY_KEY,
@@ -167,6 +170,15 @@ export function LogSources() {
     () => deliveryAttentionBySource(logSources ?? [], sourceConfigs, connectorFeeds),
     [logSources, sourceConfigs, connectorFeeds],
   );
+
+  // NAN-6112: the user's saved Add Feed progress, so a draft's "Finish setup"
+  // returns to the exact step instead of guessing one.
+  const { data: savedSessions } = useMyAddFeedSessions();
+  const savedSessionBySource = useMemo(() => {
+    const bySource = new Map<string, AddFeedSessionSummary>();
+    for (const s of savedSessions?.sessions ?? []) if (s.log_source_id && !bySource.has(s.log_source_id)) bySource.set(s.log_source_id, s);
+    return bySource;
+  }, [savedSessions]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterId>('all');
@@ -376,6 +388,7 @@ export function LogSources() {
         />
 
         <div className="overflow-x-auto" data-testid="log-sources-table-region">
+          <InProgressSetups />
           <UnassignedSources />
           {loading ? (
             <div className="flex items-center justify-center py-16">
@@ -393,6 +406,7 @@ export function LogSources() {
               rows={filtered}
               connectById={connectById}
               attentionBySource={attentionBySource}
+              savedSessionBySource={savedSessionBySource}
               restrictedSet={restrictedSet}
               canEdit={canEdit}
               canDeploy={canDeploy}
@@ -600,6 +614,7 @@ function LogSourceTable({
   rows,
   connectById,
   attentionBySource,
+  savedSessionBySource,
   restrictedSet,
   canEdit,
   canDeploy,
@@ -612,6 +627,7 @@ function LogSourceTable({
   rows: LogSource[];
   connectById: Map<string, LogSourceConnectStatus>;
   attentionBySource?: Map<string, DeliveryAttention[]>;
+  savedSessionBySource?: Map<string, AddFeedSessionSummary>;
   restrictedSet: Set<string>;
   canEdit: boolean;
   canDeploy: boolean;
@@ -654,6 +670,7 @@ function LogSourceTable({
               source={ls}
               connect={connectById.get(ls.id)}
               attention={attentionBySource?.get(ls.id)}
+              savedSession={savedSessionBySource?.get(ls.id)}
               restricted={restrictedSet.has(ls.source_type)}
               canEdit={canEdit}
               canDeploy={canDeploy}
@@ -674,6 +691,7 @@ function LogSourceRow({
   source,
   connect,
   attention,
+  savedSession,
   restricted,
   canEdit,
   canDeploy,
@@ -686,6 +704,8 @@ function LogSourceRow({
   source: LogSource;
   connect?: LogSourceConnectStatus;
   attention?: DeliveryAttention[];
+  /** NAN-6112: this user's saved Add Feed progress on the draft. */
+  savedSession?: AddFeedSessionSummary;
   restricted: boolean;
   canEdit: boolean;
   canDeploy: boolean;
@@ -835,12 +855,16 @@ function LogSourceRow({
         {connect && <ConnectLine connect={connect} />}
         {status === 'draft' && (
           <Link
-            to={`/ingestion/log-sources/new?source_id=${encodeURIComponent(source.id)}&stage=${connect && connect.events_24h > 0 ? 'parse' : 'connect'}`}
+            to={
+              savedSession
+                ? resumeHref(savedSession)
+                : `/ingestion/log-sources/new?source_id=${encodeURIComponent(source.id)}&stage_hint=${connect && connect.events_24h > 0 ? 'parse' : 'connect'}`
+            }
             onClick={(e) => e.stopPropagation()}
             className="block mt-1 text-[10.5px] text-primary hover:underline"
             data-testid="continue-setup"
           >
-            Continue setup →
+            Finish setup →
           </Link>
         )}
       </td>

@@ -385,6 +385,26 @@ async fn async_main() -> Result<()> {
         tracing::info!("OIDC auth-transaction cleanup task started (15m interval)");
     }
 
+    // NAN-6112: saved Add Feed progress can hold pasted log samples. Delete
+    // sessions nobody saved for RETENTION_DAYS (hourly; idempotent, so every
+    // jobs replica may run it).
+    {
+        let sessions = nanosiem_core::log_sources::add_feed_sessions::AddFeedSessionRepository::new(state.pool.clone());
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                match sessions.delete_expired().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(cleaned = n, "Add Feed saved-session retention sweep completed"),
+                    Err(e) => tracing::warn!(error = %e, "Add Feed saved-session retention sweep failed"),
+                }
+            }
+        });
+        state.add_task_handle(handle).await;
+        tracing::info!("Add Feed saved-session retention sweep started (1h interval)");
+    }
+
     // Demo cleanup task
     if let Some(ref demo_service) = state.demo_service {
         let demo_svc = demo_service.clone();

@@ -46,6 +46,7 @@ function GateIcon({ check, acknowledged }: { check: GateCheck; acknowledged: boo
 export function DeployGatePanel({
   gate,
   parserStep = 3,
+  actionLabels,
   acknowledged,
   setAcknowledged,
   onAction,
@@ -53,6 +54,8 @@ export function DeployGatePanel({
 }: {
   gate: DeployGate;
   parserStep?: number;
+  /** Link text per fix action, when the host names its steps differently. */
+  actionLabels?: Partial<Record<GateAction, string>>;
   acknowledged: boolean;
   setAcknowledged: (v: boolean) => void;
   onAction: (action: GateAction) => void;
@@ -77,7 +80,7 @@ export function DeployGatePanel({
                   onClick={() => onAction(check.action!)}
                   className="ml-auto text-[10.5px] font-mono text-primary hover:underline shrink-0"
                 >
-                  {check.action === 'step2' ? `Go to step ${parserStep}` : ACTION_LABEL[check.action]}
+                  {actionLabels?.[check.action] ?? (check.action === 'step2' ? `Go to step ${parserStep}` : ACTION_LABEL[check.action])}
                 </button>
               )}
             </div>
