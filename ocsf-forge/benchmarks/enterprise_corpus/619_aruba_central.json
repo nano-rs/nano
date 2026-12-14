@@ -1,0 +1,23 @@
+{
+  "id": "aruba_central",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "HPE Aruba Networking Central",
+  "description": "Google SecOps [ARUBA_CENTRAL] (SYSLOG , JSON) — HPE Aruba Networking Central wireless and switch JSON telemetry",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T11:30:01Z\", \"customer_id\": \"cust-corp-01\", \"device_serial\": \"CNK0012340\", \"device_name\": \"aruba-ap-fl3-01\", \"site\": \"HQ-Building-A\", \"event_type\": \"CLIENT_CONNECTED\", \"severity\": \"INFO\", \"client_mac\": \"aa:bb:cc:11:22:01\", \"client_ip\": \"10.30.10.42\", \"ssid\": \"Corp-WiFi-8021X\", \"username\": \"ekim@corp.example\", \"vlan\": 110, \"ap_ip\": \"10.30.0.21\"}",
+    "{\"timestamp\": \"2026-11-15T11:30:29Z\", \"customer_id\": \"cust-corp-01\", \"device_serial\": \"CNK0012341\", \"device_name\": \"aruba-ap-fl3-02\", \"site\": \"HQ-Building-A\", \"event_type\": \"CLIENT_AUTH_FAILED\", \"severity\": \"WARNING\", \"client_mac\": \"aa:bb:cc:11:22:02\", \"client_ip\": \"10.30.10.43\", \"ssid\": \"Corp-WiFi-8021X\", \"username\": \"unknown@corp.example\", \"vlan\": 110, \"ap_ip\": \"10.30.0.22\"}",
+    "{\"timestamp\": \"2026-11-15T11:31:14Z\", \"customer_id\": \"cust-corp-01\", \"device_serial\": \"CNK0012342\", \"device_name\": \"aruba-sw-core01\", \"site\": \"HQ-Building-A\", \"event_type\": \"PORT_LINK_UP\", \"severity\": \"INFO\", \"client_mac\": \"aa:bb:cc:11:22:03\", \"client_ip\": \"10.30.12.15\", \"ssid\": \"Wired-Corp\", \"username\": \"mchen@corp.example\", \"vlan\": 120, \"ap_ip\": \"10.30.0.1\"}",
+    "{\"timestamp\": \"2026-11-15T11:31:48Z\", \"customer_id\": \"cust-corp-01\", \"device_serial\": \"CNK0012343\", \"device_name\": \"aruba-ap-fl2-04\", \"site\": \"HQ-Building-A\", \"event_type\": \"ROGUE_AP_DETECTED\", \"severity\": \"CRITICAL\", \"client_mac\": \"de:ad:be:ef:00:01\", \"client_ip\": \"10.30.0.24\", \"ssid\": \"Free-Guest-Fake\", \"username\": \"system\", \"vlan\": 0, \"ap_ip\": \"10.30.0.24\"}",
+    "{\"timestamp\": \"2026-11-15T11:32:22Z\", \"customer_id\": \"cust-corp-01\", \"device_serial\": \"CNK0012344\", \"device_name\": \"aruba-ap-fl1-01\", \"site\": \"HQ-Building-A\", \"event_type\": \"CLIENT_ROAMED\", \"severity\": \"INFO\", \"client_mac\": \"aa:bb:cc:11:22:01\", \"client_ip\": \"10.30.10.42\", \"ssid\": \"Corp-WiFi-8021X\", \"username\": \"ekim@corp.example\", \"vlan\": 110, \"ap_ip\": \"10.30.0.11\"}",
+    "{\"timestamp\": \"2026-11-15T11:33:08Z\", \"customer_id\": \"cust-corp-01\", \"device_serial\": \"CNK0012345\", \"device_name\": \"aruba-gw-hq01\", \"site\": \"HQ-Building-A\", \"event_type\": \"TUNNEL_ESTABLISHED\", \"severity\": \"INFO\", \"client_mac\": \"aa:bb:cc:11:22:10\", \"client_ip\": \"10.30.0.2\", \"ssid\": \"SD-Branch-WAN\", \"username\": \"netadmin@corp.example\", \"vlan\": 10, \"ap_ip\": \"203.0.113.5\"}",
+    "{\"timestamp\": \"2026-11-15T11:33:45Z\", \"customer_id\": \"cust-corp-01\", \"device_serial\": \"CNK0012346\", \"device_name\": \"aruba-ap-fl3-01\", \"site\": \"HQ-Building-A\", \"event_type\": \"CLIENT_DISCONNECTED\", \"severity\": \"INFO\", \"client_mac\": \"aa:bb:cc:11:22:04\", \"client_ip\": \"10.30.10.48\", \"ssid\": \"Corp-WiFi-8021X\", \"username\": \"alvarez@corp.example\", \"vlan\": 110, \"ap_ip\": \"10.30.0.21\"}"
+  ]
+}

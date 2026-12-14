@@ -1,0 +1,24 @@
+{
+  "id": "yubico_otp",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Yubico OTP",
+  "description": "Google SecOps [YUBICO_OTP] (SYSLOG, JSON, CSV) — Yubico OTP Validation Server JSON hardware token verification events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T14:40:00Z\",\"service\":\"yubico-otp\",\"host\":\"yubival01.corp.internal\",\"action\":\"verify\",\"user\":\"alice@corp.example\",\"public_id\":\"ccccccbcguja\",\"src_ip\":\"198.51.100.11\",\"status\":\"OK\",\"otp_counter\":42,\"session_counter\":1}",
+    "{\"timestamp\":\"2026-11-15T14:42:00Z\",\"service\":\"yubico-otp\",\"host\":\"yubival01.corp.internal\",\"action\":\"verify\",\"user\":\"bob@corp.example\",\"public_id\":\"ccccccbcgujb\",\"src_ip\":\"198.51.100.12\",\"status\":\"REPLAYED_OTP\",\"otp_counter\":42,\"session_counter\":1}",
+    "{\"timestamp\":\"2026-11-15T14:44:00Z\",\"service\":\"yubico-otp\",\"host\":\"yubival01.corp.internal\",\"action\":\"verify\",\"user\":\"carol@corp.example\",\"public_id\":\"ccccccbcgujc\",\"src_ip\":\"198.51.100.13\",\"status\":\"OK\",\"otp_counter\":108,\"session_counter\":3}",
+    "{\"timestamp\":\"2026-11-15T14:46:00Z\",\"service\":\"yubico-otp\",\"host\":\"yubival01.corp.internal\",\"action\":\"verify\",\"user\":\"dave@corp.example\",\"public_id\":\"ccccccbcgujd\",\"src_ip\":\"198.51.100.14\",\"status\":\"BAD_OTP\",\"otp_counter\":0,\"session_counter\":0}",
+    "{\"timestamp\":\"2026-11-15T14:48:00Z\",\"service\":\"yubico-otp\",\"host\":\"yubival01.corp.internal\",\"action\":\"verify\",\"user\":\"eve@corp.example\",\"public_id\":\"ccccccbcguje\",\"src_ip\":\"198.51.100.15\",\"status\":\"OK\",\"otp_counter\":65,\"session_counter\":2}",
+    "{\"timestamp\":\"2026-11-15T14:50:00Z\",\"service\":\"yubico-otp\",\"host\":\"yubival01.corp.internal\",\"action\":\"verify\",\"user\":\"frank@corp.example\",\"public_id\":\"ccccccbcgujf\",\"src_ip\":\"198.51.100.16\",\"status\":\"REPLAYED_REQUEST\",\"otp_counter\":65,\"session_counter\":2}",
+    "{\"timestamp\":\"2026-11-15T14:52:00Z\",\"service\":\"yubico-otp\",\"host\":\"yubival01.corp.internal\",\"action\":\"verify\",\"user\":\"grace@corp.example\",\"public_id\":\"ccccccbcgujg\",\"src_ip\":\"198.51.100.17\",\"status\":\"OK\",\"otp_counter\":91,\"session_counter\":4}"
+  ]
+}

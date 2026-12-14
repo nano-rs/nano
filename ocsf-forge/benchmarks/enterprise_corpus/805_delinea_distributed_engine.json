@@ -1,0 +1,25 @@
+{
+  "id": "delinea_distributed_engine",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Delinea Distributed Engine",
+  "description": "Google SecOps [DELINEA_DISTRIBUTED_ENGINE] (SYSLOG) — Delinea Secret Server Distributed Engine syslog rotation and proxy logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3001,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:30:00 de-node01.corp.internal DelineaDistributedEngine[2100]: [INFO] Time=\"2026-11-15T09:30:00Z\" Engine=\"DE-US-East-01\" Event=\"PasswordRotation\" SecretId=4410 TargetHost=\"srv-web-01.corp.internal\" User=\"svc_rotator\" SrcIP=\"10.14.2.11\" Status=\"Success\" Message=\"Rotated service credential\"",
+    "<134>Nov 15 09:33:00 de-node01.corp.internal DelineaDistributedEngine[2101]: [INFO] Time=\"2026-11-15T09:33:00Z\" Engine=\"DE-US-East-01\" Event=\"Heartbeat\" SecretId=4411 TargetHost=\"de-node01.corp.internal\" User=\"system\" SrcIP=\"10.14.2.12\" Status=\"Success\" Message=\"Distributed engine healthy\"",
+    "<134>Nov 15 09:36:00 de-node01.corp.internal DelineaDistributedEngine[2102]: [INFO] Time=\"2026-11-15T09:36:00Z\" Engine=\"DE-US-East-01\" Event=\"DiscoveryScan\" SecretId=4412 TargetHost=\"10.20.3.0/24\" User=\"svc_discovery\" SrcIP=\"10.14.2.13\" Status=\"Success\" Message=\"Completed Unix account discovery\"",
+    "<134>Nov 15 09:39:00 de-node01.corp.internal DelineaDistributedEngine[2103]: [INFO] Time=\"2026-11-15T09:39:00Z\" Engine=\"DE-US-East-01\" Event=\"PasswordVerify\" SecretId=4413 TargetHost=\"db-02.corp.internal\" User=\"svc_db_ro\" SrcIP=\"10.14.2.14\" Status=\"Success\" Message=\"Credential verification passed\"",
+    "<134>Nov 15 09:42:00 de-node01.corp.internal DelineaDistributedEngine[2104]: [INFO] Time=\"2026-11-15T09:42:00Z\" Engine=\"DE-US-East-01\" Event=\"PasswordRotation\" SecretId=4414 TargetHost=\"srv-app-04.corp.internal\" User=\"svc_deploy\" SrcIP=\"10.14.2.15\" Status=\"Failure\" Message=\"Target host unreachable\"",
+    "<134>Nov 15 09:45:00 de-node01.corp.internal DelineaDistributedEngine[2105]: [INFO] Time=\"2026-11-15T09:45:00Z\" Engine=\"DE-US-East-01\" Event=\"SessionProxy\" SecretId=4415 TargetHost=\"srv-pay-02.corp.internal\" User=\"root\" SrcIP=\"10.14.2.16\" Status=\"Success\" Message=\"Proxied SSH session closed\"",
+    "<134>Nov 15 09:48:00 de-node01.corp.internal DelineaDistributedEngine[2106]: [INFO] Time=\"2026-11-15T09:48:00Z\" Engine=\"DE-US-East-01\" Event=\"CredentialCheckout\" SecretId=4416 TargetHost=\"srv-api-01.corp.internal\" User=\"svc_api\" SrcIP=\"10.14.2.17\" Status=\"Success\" Message=\"Checkout synced to site\""
+  ]
+}

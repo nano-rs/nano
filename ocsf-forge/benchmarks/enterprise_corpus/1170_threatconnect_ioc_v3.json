@@ -1,0 +1,24 @@
+{
+  "id": "threatconnect_ioc_v3",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "ThreatConnect IOC V3",
+  "description": "Google SecOps [THREATCONNECT_IOC_V3] (JSON) — ThreatConnect v3 API indicator with CAL score JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":7702000,\"type\":\"Address\",\"summary\":\"192.0.2.77\",\"ownerId\":14,\"ownerName\":\"Corp_CTI_V3\",\"dateAdded\":\"2026-11-15T22:00:05Z\",\"lastModified\":\"2026-11-15T23:00:05Z\",\"rating\":4.6,\"confidence\":91,\"calScore\":842,\"calStatus\":\"active\",\"active\":true,\"privateFlag\":false,\"tags\":{\"data\":[{\"name\":\"C2\"},{\"name\":\"APT\"}]}}",
+    "{\"id\":7702001,\"type\":\"Host\",\"summary\":\"login-verify-sso.bad.example\",\"ownerId\":14,\"ownerName\":\"Corp_CTI_V3\",\"dateAdded\":\"2026-11-16T22:10:18Z\",\"lastModified\":\"2026-11-16T23:10:18Z\",\"rating\":4.4,\"confidence\":87,\"calScore\":795,\"calStatus\":\"active\",\"active\":true,\"privateFlag\":false,\"tags\":{\"data\":[{\"name\":\"Phishing\"},{\"name\":\"SSO\"}]}}",
+    "{\"id\":7702002,\"type\":\"File\",\"summary\":\"f5581b5cf601e42f8a071b6e7eeb98ad8596f678d4e72e486a01c53fbd8bda76\",\"ownerId\":14,\"ownerName\":\"Corp_CTI_V3\",\"dateAdded\":\"2026-11-17T22:20:31Z\",\"lastModified\":\"2026-11-17T23:20:31Z\",\"rating\":5.0,\"confidence\":96,\"calScore\":940,\"calStatus\":\"active\",\"active\":true,\"privateFlag\":false,\"tags\":{\"data\":[{\"name\":\"Ransomware\"},{\"name\":\"Loader\"}]}}",
+    "{\"id\":7702003,\"type\":\"URL\",\"summary\":\"https://invoice-download.bad.example/download/doc.zip\",\"ownerId\":14,\"ownerName\":\"Corp_CTI_V3\",\"dateAdded\":\"2026-11-18T22:30:44Z\",\"lastModified\":\"2026-11-18T23:30:44Z\",\"rating\":4.1,\"confidence\":85,\"calScore\":760,\"calStatus\":\"active\",\"active\":true,\"privateFlag\":false,\"tags\":{\"data\":[{\"name\":\"MalwareDelivery\"}]}}",
+    "{\"id\":7702004,\"type\":\"Address\",\"summary\":\"192.0.2.91\",\"ownerId\":14,\"ownerName\":\"Corp_CTI_V3\",\"dateAdded\":\"2026-11-19T22:40:57Z\",\"lastModified\":\"2026-11-19T23:40:57Z\",\"rating\":3.8,\"confidence\":79,\"calScore\":640,\"calStatus\":\"active\",\"active\":true,\"privateFlag\":false,\"tags\":{\"data\":[{\"name\":\"Scanner\"},{\"name\":\"Exploit\"}]}}",
+    "{\"id\":7702005,\"type\":\"Host\",\"summary\":\"patch-mirror-01.bad.example\",\"ownerId\":14,\"ownerName\":\"Corp_CTI_V3\",\"dateAdded\":\"2026-11-15T22:50:11Z\",\"lastModified\":\"2026-11-15T23:50:11Z\",\"rating\":4.7,\"confidence\":92,\"calScore\":880,\"calStatus\":\"active\",\"active\":true,\"privateFlag\":false,\"tags\":{\"data\":[{\"name\":\"DNS_Tunnel\"},{\"name\":\"Exfil\"}]}}",
+    "{\"id\":7702006,\"type\":\"CIDR\",\"summary\":\"198.51.100.0/24\",\"ownerId\":14,\"ownerName\":\"Corp_CTI_V3\",\"dateAdded\":\"2026-11-16T22:01:24Z\",\"lastModified\":\"2026-11-16T23:01:24Z\",\"rating\":3.5,\"confidence\":75,\"calScore\":610,\"calStatus\":\"active\",\"active\":true,\"privateFlag\":false,\"tags\":{\"data\":[{\"name\":\"BulletproofHosting\"}]}}"
+  ]
+}

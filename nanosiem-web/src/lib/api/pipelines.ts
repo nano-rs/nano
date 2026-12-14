@@ -120,8 +120,10 @@ export interface PipeTapResponse {
   seconds: number;
   events: Array<{ event: unknown; input: string | null }>;
   dropped_oversize: number;
-  /** `deadline`, `max_events`, `max_bytes` or `stream_closed`. */
+  /** `deadline`, `max_events`, `max_bytes`, `stream_closed`, or `partial_failure`. */
   ended: string;
+  /** Number of ingest relays that failed during a multi-node tap. */
+  relay_failures?: number;
 }
 
 /** Recent-events bounds; the server clamps to 1–100. */

@@ -1,0 +1,24 @@
+{
+  "id": "pingfederate_audit_pipe_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Ping Federate",
+  "description": "Google SecOps [PING_FEDERATE] (CSV) — PingFederate IdP pipe-delimited SSO/OAuth audit.log",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "timestamp|trackingid|event|subject|ip|app|connectionid|protocol|pfhost|role|status|adapterid|description|responsetime",
+    "2026-11-28 14:22:01,112|tid:pf0001|SSO|alice@example.com|198.51.100.44|https://workday.example.com|urn:corp:workday|SAML20|pf-node-01.corp.example.com|IdP|success|HTMLFormAdapter|Assertion issued|42",
+    "2026-11-28 14:22:07,405|tid:pf0002|AUTHN_ATTEMPT|bob@example.com|203.0.113.77|https://portal.example.com|urn:corp:portal|OIDC|pf-node-01.corp.example.com|IdP|failure|HTMLFormAdapter|Invalid password|18",
+    "2026-11-28 14:22:13,819|tid:pf0003|OAuth|carol@example.com|198.51.100.18|https://api.example.com|client_mobile_app|OAuth20|pf-node-02.corp.example.com|AS|success|PingIDAdapter|Access token granted|35",
+    "2026-11-28 14:22:19,204|tid:pf0004|SLO|dave@example.com|10.20.2.25|https://crm.example.com|urn:corp:crm|SAML20|pf-node-02.corp.example.com|IdP|success|HTMLFormAdapter|Single logout completed|27",
+    "2026-11-28 14:22:25,612|tid:pf0005|AUTHN_ATTEMPT|eve@example.com|192.0.2.88|https://admin.example.com|urn:corp:admin|SAML20|pf-node-01.corp.example.com|IdP|failure|PingIDAdapter|MFA denied by user|64",
+    "2026-11-28 14:22:31,905|tid:pf0006|SSO|frank@example.com|198.51.100.61|https://git.example.com|urn:corp:git|OIDC|pf-node-02.corp.example.com|IdP|success|KerberosAdapter|SSO completed|21",
+    "2026-11-28 14:22:38,310|tid:pf0007|STS|svc_api@example.com|10.20.3.12|https://erp.example.com|urn:corp:erp|WS-Trust|pf-node-01.corp.example.com|IdP|success|TokenProcessor|Token exchanged|15"
+  ]
+}

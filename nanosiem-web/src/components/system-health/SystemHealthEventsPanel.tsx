@@ -13,10 +13,10 @@ import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
 
 const SEVERITY_CLASS: Record<string, string> = {
-  critical: 'border-red-500/30 bg-red-500/10 text-red-400',
-  high: 'border-orange-500/30 bg-orange-500/10 text-orange-400',
-  medium: 'border-yellow-500/25 bg-yellow-500/10 text-yellow-400',
-  low: 'border-blue-500/25 bg-blue-500/10 text-blue-400',
+  critical: 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400',
+  high: 'border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-400',
+  medium: 'border-yellow-500/25 bg-yellow-500/10 text-amber-700 dark:text-yellow-400',
+  low: 'border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-400',
   informational: 'border-border bg-muted/40 text-muted-foreground',
 };
 
@@ -95,7 +95,7 @@ function EventRow({ event, canManage }: { event: SystemHealthEvent; canManage: b
               </div>
               <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-muted-foreground">
                 <span>{event.category}</span><span>·</span><span>{event.resource_type}</span><span>·</span><span>{event.source}</span>
-                {event.acknowledged_at && <><span>·</span><span className="text-emerald-400">acknowledged</span></>}
+                {event.acknowledged_at && <><span>·</span><span className="text-emerald-700 dark:text-emerald-400">acknowledged</span></>}
               </div>
               {canManage && event.status === 'active' && (
                 <div className="flex gap-2 pt-1">
@@ -118,7 +118,7 @@ function EventRow({ event, canManage }: { event: SystemHealthEvent; canManage: b
                 {deliveries.data?.map(delivery => (
                   <div key={delivery.id} className="flex items-center justify-between gap-2 font-mono text-[10px]">
                     <span className="truncate text-muted-foreground">{delivery.webhook_name} · {delivery.event_action}</span>
-                    <span title={delivery.last_error ?? undefined} className={delivery.status === 'delivered' ? 'text-emerald-400' : delivery.status === 'dead' ? 'text-red-400' : 'text-yellow-400'}>
+                    <span title={delivery.last_error ?? undefined} className={delivery.status === 'delivered' ? 'text-emerald-700 dark:text-emerald-400' : delivery.status === 'dead' ? 'text-red-700 dark:text-red-400' : 'text-amber-700 dark:text-yellow-400'}>
                       {delivery.status}{delivery.attempt_count > 0 ? ` · ${delivery.attempt_count}` : ''}
                     </span>
                   </div>

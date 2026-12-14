@@ -1,0 +1,26 @@
+{
+  "id": "oracle_fusion",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Oracle Fusion",
+  "description": "Google SecOps [ORACLE_FUSION] (JSON) — Oracle Fusion Cloud ERP/HCM REST audit API JSON financial and identity change events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.email_addr",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"auditId\":\"ofc-20261117-01\",\"eventDate\":\"2026-11-17T14:05:18.400Z\",\"product\":\"Oracle Fusion Cloud ERP\",\"module\":\"Financials\",\"businessObjectType\":\"SupplierBankAccount\",\"eventType\":\"UPDATE\",\"userName\":\"ap.manager@corp.example\",\"sessionId\":\"sess-992010\",\"clientIp\":\"198.51.100.51\",\"status\":\"SUCCESS\",\"oldValue\":\"Routing:021000021\",\"newValue\":\"Routing:026009593\",\"description\":\"Supplier bank account routing modified for Vendor V-8812\"}",
+    "{\"auditId\":\"ofc-20261117-02\",\"eventDate\":\"2026-11-17T14:13:44.112Z\",\"product\":\"Oracle Fusion Cloud ERP\",\"module\":\"SecurityConsole\",\"businessObjectType\":\"UserRoleAssignment\",\"eventType\":\"CREATE\",\"userName\":\"erp.admin@corp.example\",\"sessionId\":\"sess-992011\",\"clientIp\":\"10.10.2.18\",\"status\":\"SUCCESS\",\"oldValue\":\"NONE\",\"newValue\":\"ORA_AP_ACCOUNTS_PAYABLE_MANAGER_JOB\",\"description\":\"Assigned Accounts Payable Manager role to temp.clerk@corp.example\"}",
+    "{\"auditId\":\"ofc-20261117-03\",\"eventDate\":\"2026-11-17T14:22:09.805Z\",\"product\":\"Oracle Fusion Cloud ERP\",\"module\":\"HCM\",\"businessObjectType\":\"EmployeeDirectDeposit\",\"eventType\":\"UPDATE\",\"userName\":\"hr.payroll@corp.example\",\"sessionId\":\"sess-992012\",\"clientIp\":\"198.51.100.64\",\"status\":\"SUCCESS\",\"oldValue\":\"Acct:***4412\",\"newValue\":\"Acct:***9918\",\"description\":\"Employee direct deposit bank account updated\"}",
+    "{\"auditId\":\"ofc-20261117-04\",\"eventDate\":\"2026-11-17T14:30:51.229Z\",\"product\":\"Oracle Fusion Cloud ERP\",\"module\":\"Financials\",\"businessObjectType\":\"PaymentBatch\",\"eventType\":\"APPROVE\",\"userName\":\"cfo.delegate@corp.example\",\"sessionId\":\"sess-992013\",\"clientIp\":\"198.51.100.72\",\"status\":\"SUCCESS\",\"oldValue\":\"PENDING\",\"newValue\":\"APPROVED\",\"description\":\"Approved wire payment batch PB-20261117-04 totaling 485000 USD\"}",
+    "{\"auditId\":\"ofc-20261117-05\",\"eventDate\":\"2026-11-17T14:39:18.614Z\",\"product\":\"Oracle Fusion Cloud ERP\",\"module\":\"Authentication\",\"businessObjectType\":\"UserSession\",\"eventType\":\"LOGIN\",\"userName\":\"fin.analyst@corp.example\",\"sessionId\":\"sess-992014\",\"clientIp\":\"203.0.113.188\",\"status\":\"FAILURE\",\"oldValue\":\"\",\"newValue\":\"\",\"description\":\"Failed Fusion Cloud login attempt from unrecognized geographic region\"}",
+    "{\"auditId\":\"ofc-20261117-06\",\"eventDate\":\"2026-11-17T14:47:44.908Z\",\"product\":\"Oracle Fusion Cloud ERP\",\"module\":\"Procurement\",\"businessObjectType\":\"PurchaseOrder\",\"eventType\":\"DELETE\",\"userName\":\"buyer.ops@corp.example\",\"sessionId\":\"sess-992015\",\"clientIp\":\"198.51.100.83\",\"status\":\"FAILURE\",\"oldValue\":\"OPEN\",\"newValue\":\"OPEN\",\"description\":\"Unauthorized attempt to delete approved purchase order PO-88412\"}",
+    "{\"auditId\":\"ofc-20261117-07\",\"eventDate\":\"2026-11-17T14:56:22.331Z\",\"product\":\"Oracle Fusion Cloud ERP\",\"module\":\"BI_Publisher\",\"businessObjectType\":\"DataExport\",\"eventType\":\"EXPORT\",\"userName\":\"fin.controller@corp.example\",\"sessionId\":\"sess-992016\",\"clientIp\":\"198.51.100.91\",\"status\":\"SUCCESS\",\"oldValue\":\"\",\"newValue\":\"gl_trial_balance_q4.csv\",\"description\":\"Exported General Ledger trial balance report via BI Publisher\"}"
+  ]
+}

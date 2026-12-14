@@ -1,0 +1,22 @@
+{
+  "id": "zscaler_nss_kv",
+  "category": "proxies_swg_waf",
+  "vendor": "Zscaler Nss KV",
+  "description": "Enterprise proxies swg waf telemetry (KV) for Zscaler Nss KV [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 zscaler-nss-01 zscaler-nss: datetime=\"2026-11-28 14:22:01\" user=\"alice@corp.example.com\" department=\"Engineering\" clientip=\"10.20.1.15\" serverip=\"198.51.100.44\" action=\"Allowed\" reason=\"Allowed\" url=\"https://api.example.com/v1/users\" hostname=\"api.example.com\" reqmethod=\"GET\" respcode=\"200\" reqsize=\"512\" respsize=\"4821\" urlcategory=\"Business\" appname=\"General Browsing\" useragent=\"Mozilla/5.0\"",
+    "<132>Nov 28 14:22:05 zscaler-nss-01 zscaler-nss: datetime=\"2026-11-28 14:22:05\" user=\"bob@corp.example.com\" department=\"Finance\" clientip=\"10.20.1.16\" serverip=\"203.0.113.88\" action=\"Blocked\" reason=\"Malware\" url=\"https://malware.example.net/dropper.exe\" hostname=\"malware.example.net\" reqmethod=\"GET\" respcode=\"403\" reqsize=\"310\" respsize=\"0\" urlcategory=\"Malware\" appname=\"Unknown\" useragent=\"curl/8.7.1\"",
+    "<134>Nov 28 14:22:10 zscaler-nss-01 zscaler-nss: datetime=\"2026-11-28 14:22:10\" user=\"charlie@corp.example.com\" department=\"Operations\" clientip=\"10.20.1.18\" serverip=\"198.51.100.12\" action=\"Allowed\" reason=\"Allowed\" url=\"https://portal.example.com/api/upload\" hostname=\"portal.example.com\" reqmethod=\"POST\" respcode=\"201\" reqsize=\"1024\" respsize=\"18420\" urlcategory=\"Information Technology\" appname=\"Corp Portal\" useragent=\"Mozilla/5.0\"",
+    "<132>Nov 28 14:22:15 zscaler-nss-02 zscaler-nss: datetime=\"2026-11-28 14:22:15\" user=\"dave@corp.example.com\" department=\"Sales\" clientip=\"10.20.2.25\" serverip=\"192.0.2.66\" action=\"Blocked\" reason=\"Phishing\" url=\"http://phish.example.org/signin\" hostname=\"phish.example.org\" reqmethod=\"GET\" respcode=\"403\" reqsize=\"280\" respsize=\"0\" urlcategory=\"Phishing\" appname=\"Unknown\" useragent=\"Mozilla/5.0\"",
+    "<134>Nov 28 14:22:20 zscaler-nss-02 zscaler-nss: datetime=\"2026-11-28 14:22:20\" user=\"frank@corp.example.com\" department=\"Legal\" clientip=\"10.20.1.40\" serverip=\"198.51.100.90\" action=\"Allowed\" reason=\"Allowed\" url=\"https://docs.example.com/handbook.pdf\" hostname=\"docs.example.com\" reqmethod=\"GET\" respcode=\"200\" reqsize=\"420\" respsize=\"88200\" urlcategory=\"Business\" appname=\"Docs\" useragent=\"Mozilla/5.0\"",
+    "<132>Nov 28 14:22:25 zscaler-nss-01 zscaler-nss: datetime=\"2026-11-28 14:22:25\" user=\"eve@corp.example.com\" department=\"Marketing\" clientip=\"10.20.8.41\" serverip=\"203.0.113.199\" action=\"Blocked\" reason=\"ATP\" url=\"http://c2.example.net/beacon\" hostname=\"c2.example.net\" reqmethod=\"POST\" respcode=\"403\" reqsize=\"210\" respsize=\"0\" urlcategory=\"Command and Control\" appname=\"Unknown\" useragent=\"Python-urllib/3.11\""
+  ]
+}

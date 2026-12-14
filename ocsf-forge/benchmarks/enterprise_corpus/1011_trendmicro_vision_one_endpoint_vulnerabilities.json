@@ -1,0 +1,25 @@
+{
+  "id": "trendmicro_vision_one_endpoint_vulnerabilities",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Trend Micro Vision One Endpoint Vulnerabilities",
+  "description": "Google SecOps [TRENDMICRO_VISION_ONE_ENDPOINT_VULNERABILITIES] (JSON) — Trend Micro Vision One Attack Surface Risk Management endpoint vulnerability findings JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "vulnerabilities"
+  ],
+  "samples": [
+    "{\"id\":\"v1-vuln-881201\",\"cveId\":\"CVE-2026-20815\",\"cvssScore\":9.1,\"severity\":\"critical\",\"globalExploitActivity\":\"high\",\"exploitAttemptCount\":12,\"firstDetectedDateTime\":\"2026-11-10T03:00:00Z\",\"lastDetectedDateTime\":\"2026-11-16T22:40:00Z\",\"endpoint\":{\"agentGuid\":\"758d9542-3184-4f10-a2fa-61c942efec09\",\"endpointName\":\"SRV-MAIL-02.corp.internal\",\"ips\":[\"10.12.2.12\"],\"osName\":\"Windows Server 2022\"},\"affectedProduct\":\"Microsoft Exchange Server 2019\",\"affectedVersion\":\"CU14\",\"patchAvailable\":true,\"remediation\":\"Update Microsoft Exchange Server 2019 to patched version addressing CVE-2026-20815\",\"riskScore\":94}",
+    "{\"id\":\"v1-vuln-881202\",\"cveId\":\"CVE-2026-21890\",\"cvssScore\":9.8,\"severity\":\"critical\",\"globalExploitActivity\":\"high\",\"exploitAttemptCount\":28,\"firstDetectedDateTime\":\"2026-11-10T03:00:00Z\",\"lastDetectedDateTime\":\"2026-11-16T22:45:00Z\",\"endpoint\":{\"agentGuid\":\"d1731d85-b853-4a8f-a947-e73a1d20d679\",\"endpointName\":\"prod-web-01.corp.internal\",\"ips\":[\"10.31.1.11\"],\"osName\":\"Ubuntu 24.04\"},\"affectedProduct\":\"OpenSSL\",\"affectedVersion\":\"3.0.11\",\"patchAvailable\":true,\"remediation\":\"Update OpenSSL to patched version addressing CVE-2026-21890\",\"riskScore\":97}",
+    "{\"id\":\"v1-vuln-881203\",\"cveId\":\"CVE-2026-22211\",\"cvssScore\":8.8,\"severity\":\"high\",\"globalExploitActivity\":\"medium\",\"exploitAttemptCount\":5,\"firstDetectedDateTime\":\"2026-11-10T03:00:00Z\",\"lastDetectedDateTime\":\"2026-11-16T22:50:00Z\",\"endpoint\":{\"agentGuid\":\"5ef9c1f2-3348-4572-a6a7-94cbda5f76bf\",\"endpointName\":\"WKS-FIN-041.corp.internal\",\"ips\":[\"10.24.4.41\"],\"osName\":\"Windows 11 Enterprise\"},\"affectedProduct\":\"Google Chrome\",\"affectedVersion\":\"129.0.6668.58\",\"patchAvailable\":true,\"remediation\":\"Update Google Chrome to patched version addressing CVE-2026-22211\",\"riskScore\":82}",
+    "{\"id\":\"v1-vuln-881204\",\"cveId\":\"CVE-2026-21504\",\"cvssScore\":8.8,\"severity\":\"high\",\"globalExploitActivity\":\"high\",\"exploitAttemptCount\":9,\"firstDetectedDateTime\":\"2026-11-10T03:00:00Z\",\"lastDetectedDateTime\":\"2026-11-16T22:55:00Z\",\"endpoint\":{\"agentGuid\":\"236e3983-75ba-4fe2-a83e-c8fa0f44122d\",\"endpointName\":\"DC01.corp.internal\",\"ips\":[\"10.10.1.10\"],\"osName\":\"Windows Server 2022\"},\"affectedProduct\":\"Microsoft Windows Kerberos\",\"affectedVersion\":\"10.0.20348\",\"patchAvailable\":true,\"remediation\":\"Update Microsoft Windows Kerberos to patched version addressing CVE-2026-21504\",\"riskScore\":91}",
+    "{\"id\":\"v1-vuln-881205\",\"cveId\":\"CVE-2026-21940\",\"cvssScore\":8.6,\"severity\":\"high\",\"globalExploitActivity\":\"medium\",\"exploitAttemptCount\":3,\"firstDetectedDateTime\":\"2026-11-10T03:00:00Z\",\"lastDetectedDateTime\":\"2026-11-16T23:00:00Z\",\"endpoint\":{\"agentGuid\":\"f7df8a80-b1a6-4c69-ad26-a43bba439392\",\"endpointName\":\"k8s-worker-04.corp.internal\",\"ips\":[\"10.33.4.14\"],\"osName\":\"Ubuntu 24.04\"},\"affectedProduct\":\"runc\",\"affectedVersion\":\"1.1.12\",\"patchAvailable\":true,\"remediation\":\"Update runc to patched version addressing CVE-2026-21940\",\"riskScore\":85}",
+    "{\"id\":\"v1-vuln-881206\",\"cveId\":\"CVE-2026-21301\",\"cvssScore\":7.8,\"severity\":\"high\",\"globalExploitActivity\":\"low\",\"exploitAttemptCount\":1,\"firstDetectedDateTime\":\"2026-11-10T03:00:00Z\",\"lastDetectedDateTime\":\"2026-11-16T23:05:00Z\",\"endpoint\":{\"agentGuid\":\"7e7cff2c-5724-4b0d-ae07-e39fec3fd8b3\",\"endpointName\":\"WKS-ENG-072.corp.internal\",\"ips\":[\"10.20.7.72\"],\"osName\":\"Windows 11 Enterprise\"},\"affectedProduct\":\"7-Zip\",\"affectedVersion\":\"23.01\",\"patchAvailable\":true,\"remediation\":\"Update 7-Zip to patched version addressing CVE-2026-21301\",\"riskScore\":74}",
+    "{\"id\":\"v1-vuln-881207\",\"cveId\":\"CVE-2026-20612\",\"cvssScore\":9.0,\"severity\":\"critical\",\"globalExploitActivity\":\"high\",\"exploitAttemptCount\":17,\"firstDetectedDateTime\":\"2026-11-10T03:00:00Z\",\"lastDetectedDateTime\":\"2026-11-16T23:10:00Z\",\"endpoint\":{\"agentGuid\":\"e9637d56-f37c-4a5a-ab60-5db52af14849\",\"endpointName\":\"prod-bastion-01.corp.internal\",\"ips\":[\"10.10.9.11\"],\"osName\":\"RHEL 9.4\"},\"affectedProduct\":\"OpenSSH\",\"affectedVersion\":\"9.6p1\",\"patchAvailable\":true,\"remediation\":\"Update OpenSSH to patched version addressing CVE-2026-20612\",\"riskScore\":93}"
+  ]
+}

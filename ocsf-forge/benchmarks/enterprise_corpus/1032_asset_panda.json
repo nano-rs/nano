@@ -1,0 +1,25 @@
+{
+  "id": "asset_panda",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Asset Panda",
+  "description": "Google SecOps [ASSET_PANDA] (JSON) — Asset Panda SaaS IT asset management audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3004,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":910200,\"created_at\":\"2026-11-15T19:00:05Z\",\"account_id\":\"acct_corp_991\",\"action\":\"create\",\"entity_type\":\"asset\",\"entity_id\":\"AST-10421\",\"entity_name\":\"MacBook Pro 16 M4\",\"user_id\":500,\"user_email\":\"a.morgan@corp.example\",\"ip_address\":\"192.0.2.63\",\"changes\":\"Assigned to Engineering\"}",
+    "{\"id\":910201,\"created_at\":\"2026-11-16T19:05:18Z\",\"account_id\":\"acct_corp_991\",\"action\":\"update\",\"entity_type\":\"asset\",\"entity_id\":\"AST-10219\",\"entity_name\":\"Dell Latitude 7450\",\"user_id\":501,\"user_email\":\"b.patel@corp.example\",\"ip_address\":\"192.0.2.77\",\"changes\":\"Status changed from Available to Checked Out\"}",
+    "{\"id\":910202,\"created_at\":\"2026-11-17T19:10:31Z\",\"account_id\":\"acct_corp_991\",\"action\":\"delete\",\"entity_type\":\"asset\",\"entity_id\":\"AST-08911\",\"entity_name\":\"Cisco IP Phone 8841\",\"user_id\":502,\"user_email\":\"c.rivera@corp.example\",\"ip_address\":\"192.0.2.91\",\"changes\":\"Decommissioned and recycled\"}",
+    "{\"id\":910203,\"created_at\":\"2026-11-18T19:15:44Z\",\"account_id\":\"acct_corp_991\",\"action\":\"login\",\"entity_type\":\"user\",\"entity_id\":\"USR-412\",\"entity_name\":\"Web Console\",\"user_id\":503,\"user_email\":\"d.kim@corp.example\",\"ip_address\":\"192.0.2.104\",\"changes\":\"SSO authentication succeeded\"}",
+    "{\"id\":910204,\"created_at\":\"2026-11-19T19:20:57Z\",\"account_id\":\"acct_corp_991\",\"action\":\"export\",\"entity_type\":\"report\",\"entity_id\":\"RPT-991\",\"entity_name\":\"All Active Endpoints\",\"user_id\":504,\"user_email\":\"e.vance@corp.example\",\"ip_address\":\"192.0.2.118\",\"changes\":\"Exported 1842 asset records\"}",
+    "{\"id\":910205,\"created_at\":\"2026-11-15T19:25:11Z\",\"account_id\":\"acct_corp_991\",\"action\":\"update\",\"entity_type\":\"group\",\"entity_id\":\"GRP-IT-OPS\",\"entity_name\":\"IT Asset Managers\",\"user_id\":505,\"user_email\":\"f.okonkwo@corp.example\",\"ip_address\":\"192.0.2.131\",\"changes\":\"Modified edit permissions for Locations\"}",
+    "{\"id\":910206,\"created_at\":\"2026-11-16T19:30:24Z\",\"account_id\":\"acct_corp_991\",\"action\":\"audit\",\"entity_type\":\"asset\",\"entity_id\":\"AST-10550\",\"entity_name\":\"ThinkPad X1 Carbon\",\"user_id\":506,\"user_email\":\"g.chen@corp.example\",\"ip_address\":\"192.0.2.149\",\"changes\":\"Physical inventory scan verified\"}"
+  ]
+}

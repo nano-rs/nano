@@ -1,0 +1,23 @@
+{
+  "id": "zeek_x509_ssl_json",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Zeek X509 Ssl",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (JSON) for Zeek X509 Ssl [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"ts\":1795875721.123456,\"uid\":\"Cssl000001\",\"id.orig_h\":\"10.20.1.15\",\"id.orig_p\":51422,\"id.resp_h\":\"198.51.100.44\",\"id.resp_p\":443,\"version\":\"TLSv13\",\"cipher\":\"TLS_AES_256_GCM_SHA384\",\"curve\":\"x25519\",\"server_name\":\"api.example.com\",\"resumed\":false,\"established\":true,\"ssl_history\":\"CsxknI\",\"subject\":\"CN=api.example.com,O=Example Corp,C=US\",\"issuer\":\"CN=Example Root CA,O=Example Trust,C=US\",\"validation_status\":\"ok\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,0\",\"ja3s\":\"771,4866,51-43\"}",
+    "{\"ts\":1795875725.234567,\"uid\":\"Cssl000002\",\"id.orig_h\":\"10.20.8.41\",\"id.orig_p\":50100,\"id.resp_h\":\"203.0.113.199\",\"id.resp_p\":443,\"version\":\"TLSv12\",\"cipher\":\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\",\"curve\":\"secp256r1\",\"server_name\":\"c2.example.net\",\"resumed\":false,\"established\":true,\"ssl_history\":\"CsxGti\",\"subject\":\"CN=c2.example.net\",\"issuer\":\"CN=c2.example.net\",\"validation_status\":\"self signed certificate\",\"ja3\":\"a0e9f5d64349fb13191bc781f81f42e1\",\"ja3s\":\"fd4bc6cea4877646ccd62f0792ec0b62\"}",
+    "{\"ts\":1795875730.345678,\"uid\":\"Cssl000003\",\"id.orig_h\":\"10.20.1.18\",\"id.orig_p\":53011,\"id.resp_h\":\"198.51.100.12\",\"id.resp_p\":443,\"version\":\"TLSv13\",\"cipher\":\"TLS_AES_128_GCM_SHA256\",\"curve\":\"x25519\",\"server_name\":\"docs.example.com\",\"resumed\":true,\"established\":true,\"ssl_history\":\"CsxI\",\"subject\":\"CN=docs.example.com,O=Example Corp,C=US\",\"issuer\":\"CN=Example Root CA,O=Example Trust,C=US\",\"validation_status\":\"ok\",\"ja3\":\"b32309a26951912be7dba376398abc3b\",\"ja3s\":\"eb1d94daa7e0344597e756a1fb6e7054\"}",
+    "{\"ts\":1795875735.456789,\"uid\":\"Cssl000004\",\"id.orig_h\":\"10.20.2.25\",\"id.orig_p\":49102,\"id.resp_h\":\"192.0.2.66\",\"id.resp_p\":443,\"version\":\"TLSv12\",\"cipher\":\"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256\",\"curve\":\"secp256r1\",\"server_name\":\"phish.example.org\",\"resumed\":false,\"established\":true,\"ssl_history\":\"CsxGti\",\"subject\":\"CN=phish.example.org\",\"issuer\":\"CN=Test CA,O=Test,C=US\",\"validation_status\":\"unable to get local issuer certificate\",\"ja3\":\"cd08e31494f9531f560d64c695473da9\",\"ja3s\":\"e35df3e00ca4ef31d42b34bebaa2f86e\"}",
+    "{\"ts\":1795875740.56789,\"uid\":\"Cssl000005\",\"id.orig_h\":\"10.20.1.25\",\"id.orig_p\":55210,\"id.resp_h\":\"198.51.100.88\",\"id.resp_p\":8443,\"version\":\"TLSv13\",\"cipher\":\"TLS_CHACHA20_POLY1305_SHA256\",\"curve\":\"x25519\",\"server_name\":\"registry.example.com\",\"resumed\":false,\"established\":true,\"ssl_history\":\"CsxknI\",\"subject\":\"CN=registry.example.com,O=Example Corp,C=US\",\"issuer\":\"CN=Example Root CA,O=Example Trust,C=US\",\"validation_status\":\"ok\",\"ja3\":\"579ccef312d18482fc42e2b822ca2430\",\"ja3s\":\"f4febc55ea12b31ae17cfb7e614afda8\"}",
+    "{\"ts\":1795875745.678901,\"uid\":\"Cssl000006\",\"id.orig_h\":\"203.0.113.77\",\"id.orig_p\":51422,\"id.resp_h\":\"198.51.100.10\",\"id.resp_p\":443,\"version\":\"TLSv10\",\"cipher\":\"TLS_RSA_WITH_AES_128_CBC_SHA\",\"curve\":\"\",\"server_name\":\"app.example.com\",\"resumed\":false,\"established\":false,\"ssl_history\":\"CsAd\",\"subject\":\"CN=app.example.com,O=Example Corp,C=US\",\"issuer\":\"CN=Example Root CA,O=Example Trust,C=US\",\"validation_status\":\"certificate expired\",\"ja3\":\"e7d705a3286e19ea42f587b344ee6865\",\"ja3s\":\"00000000000000000000000000000000\"}",
+    "{\"ts\":1795875750.789012,\"uid\":\"Cssl000007\",\"id.orig_h\":\"10.20.1.40\",\"id.orig_p\":55321,\"id.resp_h\":\"198.51.100.90\",\"id.resp_p\":443,\"version\":\"TLSv13\",\"cipher\":\"TLS_AES_256_GCM_SHA384\",\"curve\":\"x25519\",\"server_name\":\"storage.example.net\",\"resumed\":false,\"established\":true,\"ssl_history\":\"CsxknI\",\"subject\":\"CN=storage.example.net,O=Example Storage,C=US\",\"issuer\":\"CN=Example Root CA,O=Example Trust,C=US\",\"validation_status\":\"ok\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,0\",\"ja3s\":\"771,4866,51-43\"}"
+  ]
+}

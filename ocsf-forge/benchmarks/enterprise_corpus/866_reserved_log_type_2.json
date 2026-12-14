@@ -1,0 +1,25 @@
+{
+  "id": "reserved_log_type_2",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Reserved LogType2",
+  "description": "Google SecOps [RESERVED_LOG_TYPE_2] (JSON) — Reserved LogType2 LDAP directory service JSON access and bind logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T12:50:00Z\",\"service\":\"ldap-directory\",\"host\":\"ldap02.corp.internal\",\"connection_id\":7820,\"operation\":\"BIND\",\"bind_dn\":\"uid=alice,ou=users,dc=corp,dc=example\",\"source_ip\":\"10.14.2.11\",\"result_code\":0,\"result\":\"SUCCESS\",\"duration_ms\":3}",
+    "{\"timestamp\":\"2026-11-15T12:52:00Z\",\"service\":\"ldap-directory\",\"host\":\"ldap02.corp.internal\",\"connection_id\":7821,\"operation\":\"SEARCH\",\"bind_dn\":\"uid=bob,ou=users,dc=corp,dc=example\",\"source_ip\":\"10.14.2.12\",\"result_code\":0,\"result\":\"SUCCESS\",\"duration_ms\":4}",
+    "{\"timestamp\":\"2026-11-15T12:54:00Z\",\"service\":\"ldap-directory\",\"host\":\"ldap02.corp.internal\",\"connection_id\":7822,\"operation\":\"BIND\",\"bind_dn\":\"uid=carol,ou=users,dc=corp,dc=example\",\"source_ip\":\"10.14.2.13\",\"result_code\":49,\"result\":\"INVALID_CREDENTIALS\",\"duration_ms\":5}",
+    "{\"timestamp\":\"2026-11-15T12:56:00Z\",\"service\":\"ldap-directory\",\"host\":\"ldap02.corp.internal\",\"connection_id\":7823,\"operation\":\"MODIFY\",\"bind_dn\":\"uid=dave,ou=users,dc=corp,dc=example\",\"source_ip\":\"10.14.2.14\",\"result_code\":0,\"result\":\"SUCCESS\",\"duration_ms\":6}",
+    "{\"timestamp\":\"2026-11-15T12:58:00Z\",\"service\":\"ldap-directory\",\"host\":\"ldap02.corp.internal\",\"connection_id\":7824,\"operation\":\"ADD\",\"bind_dn\":\"uid=eve,ou=users,dc=corp,dc=example\",\"source_ip\":\"10.14.2.15\",\"result_code\":0,\"result\":\"SUCCESS\",\"duration_ms\":7}",
+    "{\"timestamp\":\"2026-11-15T13:00:00Z\",\"service\":\"ldap-directory\",\"host\":\"ldap02.corp.internal\",\"connection_id\":7825,\"operation\":\"MODIFY_DN\",\"bind_dn\":\"uid=frank,ou=users,dc=corp,dc=example\",\"source_ip\":\"10.14.2.16\",\"result_code\":0,\"result\":\"SUCCESS\",\"duration_ms\":8}",
+    "{\"timestamp\":\"2026-11-15T13:02:00Z\",\"service\":\"ldap-directory\",\"host\":\"ldap02.corp.internal\",\"connection_id\":7826,\"operation\":\"UNBIND\",\"bind_dn\":\"uid=grace,ou=users,dc=corp,dc=example\",\"source_ip\":\"10.14.2.17\",\"result_code\":0,\"result\":\"SUCCESS\",\"duration_ms\":9}"
+  ]
+}

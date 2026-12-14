@@ -1,0 +1,22 @@
+{
+  "id": "kea_dhcp",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Kea DHCP",
+  "description": "Google SecOps [KEA_DHCP] (SYSLOG) — ISC Kea DHCPv4 server lease allocation and renewal syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 08:55:01 kea-dhcp01 kea-dhcp4[5112]: INFO  DHCP4_LEASE_ALLOC [hwtype=1 00:50:56:9c:11:01], cid=[01:00:50:56:9c:11:01], tid=0x4a2f1c01: lease 10.18.4.50 has been allocated for 3600 seconds",
+    "<134>Nov 15 08:55:18 kea-dhcp01 kea-dhcp4[5112]: INFO  DHCP4_LEASE_ADVERT [hwtype=1 00:50:56:9c:11:02], cid=[01:00:50:56:9c:11:02], tid=0x4a2f1c02: lease 10.18.4.51 will be advertised",
+    "<134>Nov 15 08:56:04 kea-dhcp01 kea-dhcp4[5112]: INFO  DHCP4_LEASE_ALLOC [hwtype=1 00:50:56:9c:11:02], cid=[01:00:50:56:9c:11:02], tid=0x4a2f1c03: lease 10.18.4.51 has been allocated for 3600 seconds",
+    "<134>Nov 15 08:56:42 kea-dhcp01 kea-dhcp4[5112]: INFO  DHCP4_LEASE_RENEW [hwtype=1 00:50:56:9c:11:03], cid=[01:00:50:56:9c:11:03], tid=0x4a2f1c04: lease 10.18.4.52 has been renewed for 3600 seconds",
+    "<134>Nov 15 08:57:15 kea-dhcp01 kea-dhcp4[5112]: INFO  DHCP4_RELEASE [hwtype=1 00:50:56:9c:11:04], cid=[01:00:50:56:9c:11:04], tid=0x4a2f1c05: address 10.18.4.53 was released properly",
+    "<134>Nov 15 08:58:09 kea-dhcp01 kea-dhcp4[5112]: WARN  DHCP4_DECLINE_LEASE [hwtype=1 00:50:56:9c:11:05], cid=[01:00:50:56:9c:11:05], tid=0x4a2f1c06: Received DHCPDECLINE for addr 10.18.4.54",
+    "<134>Nov 15 08:59:02 kea-dhcp01 kea-dhcp4[5112]: WARN  DHCP4_PACKET_NAK_0001 [hwtype=1 00:50:56:9c:11:06], cid=[01:00:50:56:9c:11:06], tid=0x4a2f1c07: failed to select a subnet for incoming packet, src 10.18.9.25"
+  ]
+}

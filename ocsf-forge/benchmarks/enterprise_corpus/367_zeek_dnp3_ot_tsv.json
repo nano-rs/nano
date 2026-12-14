@@ -1,0 +1,26 @@
+{
+  "id": "zeek_dnp3_ot_tsv",
+  "category": "wire_format_edge_cases",
+  "vendor": "Zeek DNP3 OT",
+  "description": "Enterprise wire format edge cases telemetry (TSV/CSV/Pipe/ELFF) for Zeek DNP3 OT [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tfc_request\tfc_reply\tiin",
+    "#types\ttime\tstring\taddr\tport\taddr\tport\tstring\tstring\tcount",
+    "1795875721.112000\tCdnp00001\t10.20.81.5\t52110\t10.20.81.20\t20000\tREAD\tRESPONSE\t0",
+    "1795875725.223000\tCdnp00002\t10.20.81.5\t52111\t10.20.81.20\t20000\tSELECT\tRESPONSE\t0",
+    "1795875729.334000\tCdnp00003\t10.20.81.5\t52112\t10.20.81.20\t20000\tOPERATE\tRESPONSE\t0",
+    "1795875733.445000\tCdnp00004\t10.20.81.99\t49880\t10.20.81.21\t20000\tCOLD_RESTART\tRESPONSE\t128",
+    "1795875737.556000\tCdnp00005\t10.20.81.99\t49881\t10.20.81.21\t20000\tDISABLE_UNSOLICITED\tRESPONSE\t0",
+    "1795875741.667000\tCdnp00006\t10.20.81.99\t49882\t10.20.81.22\t20000\tDIRECT_OPERATE\tRESPONSE\t16",
+    "1795875745.778000\tCdnp00007\t10.20.81.6\t53010\t10.20.81.20\t20000\tSTOP_APPL\tRESPONSE\t4"
+  ]
+}

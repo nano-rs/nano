@@ -425,6 +425,11 @@ pub async fn remove_grant(
     ensure_permission(&auth, permissions::SOURCE_SCOPES_MANAGE)?;
 
     let source_type = normalize_source_type(&source_type)?;
+    // Carbon-22 P1-2: match `add_grant` / `set_grants` — caller must be permitted to mutate
+    // this source_type (prevents strip-then-takeover chain).
+    crate::handlers::grant_authz::ensure_can_mutate_source(&auth, &state.pool, &source_type)
+        .await
+        .map_err(map_grant_err)?;
     let grant_stamp = crate::handlers::grant_authz::ensure_can_grant_permissions(
         &auth,
         &state.pool,

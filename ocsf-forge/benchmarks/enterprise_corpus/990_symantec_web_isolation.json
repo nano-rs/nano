@@ -1,0 +1,25 @@
+{
+  "id": "symantec_web_isolation",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Symantec Web Isolation",
+  "description": "Google SecOps [SYMANTEC_WEB_ISOLATION] (JSON) — Symantec Web Isolation (RBI) JSON remote browser isolation, CDR, and phishing block events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.url.url_string"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T14:05:02.188Z\",\"eventType\":\"URL_ISOLATED\",\"sessionId\":\"rbi-sess-99210\",\"username\":\"m.turner@corp.example\",\"clientIp\":\"10.22.6.104\",\"destinationIp\":\"203.0.113.54\",\"url\":\"https://docs-share.phish-test.example/login\",\"domain\":\"docs-share.phish-test.example\",\"httpMethod\":\"GET\",\"httpStatus\":200,\"category\":\"Uncategorized\",\"policyName\":\"Corp-RBI-ZeroTrust-Web\",\"action\":\"ISOLATE_READ_ONLY\",\"threatRiskLevel\":7,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\",\"fileAction\":\"BLOCKED_DOWNLOAD\",\"fileName\":\"report.pdf\"}",
+    "{\"timestamp\":\"2026-11-15T14:13:19.401Z\",\"eventType\":\"CREDENTIAL_SUBMIT_BLOCKED\",\"sessionId\":\"rbi-sess-99211\",\"username\":\"j.miller@corp.example\",\"clientIp\":\"10.24.1.14\",\"destinationIp\":\"198.51.100.132\",\"url\":\"https://sso-auth-verify.phish-test.example/signin\",\"domain\":\"sso-auth-verify.phish-test.example\",\"httpMethod\":\"POST\",\"httpStatus\":403,\"category\":\"Phishing\",\"policyName\":\"Corp-RBI-ZeroTrust-Web\",\"action\":\"BLOCK_FORM_POST\",\"threatRiskLevel\":9,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\",\"fileAction\":\"NONE\",\"fileName\":\"\"}",
+    "{\"timestamp\":\"2026-11-15T14:21:44.712Z\",\"eventType\":\"FILE_SANITIZED\",\"sessionId\":\"rbi-sess-99212\",\"username\":\"a.patel@corp.example\",\"clientIp\":\"10.22.2.22\",\"destinationIp\":\"203.0.113.81\",\"url\":\"https://vendor-docs.partner.example/invoice_q4.docx\",\"domain\":\"vendor-docs.partner.example\",\"httpMethod\":\"GET\",\"httpStatus\":200,\"category\":\"Business\",\"policyName\":\"Corp-RBI-ZeroTrust-Web\",\"action\":\"CDR_SANITIZE_PDF\",\"threatRiskLevel\":4,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\",\"fileAction\":\"SANITIZED_TO_PDF\",\"fileName\":\"invoice_q4.docx\"}",
+    "{\"timestamp\":\"2026-11-15T14:30:11.092Z\",\"eventType\":\"MALWARE_DOWNLOAD_BLOCKED\",\"sessionId\":\"rbi-sess-99213\",\"username\":\"k.brooks@corp.example\",\"clientIp\":\"10.26.3.33\",\"destinationIp\":\"198.51.100.177\",\"url\":\"https://cdn-files.maltest.example/setup.zip\",\"domain\":\"cdn-files.maltest.example\",\"httpMethod\":\"GET\",\"httpStatus\":403,\"category\":\"Malware\",\"policyName\":\"Corp-RBI-ZeroTrust-Web\",\"action\":\"BLOCK\",\"threatRiskLevel\":10,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\",\"fileAction\":\"BLOCKED_MALWARE\",\"fileName\":\"setup.zip\"}",
+    "{\"timestamp\":\"2026-11-15T14:38:50.551Z\",\"eventType\":\"CLIPBOARD_BLOCKED\",\"sessionId\":\"rbi-sess-99214\",\"username\":\"s.davis@corp.example\",\"clientIp\":\"10.22.1.18\",\"destinationIp\":\"203.0.113.109\",\"url\":\"https://paste-drop.untrusted.example/new\",\"domain\":\"paste-drop.untrusted.example\",\"httpMethod\":\"POST\",\"httpStatus\":200,\"category\":\"File Storage\",\"policyName\":\"Corp-RBI-ZeroTrust-Web\",\"action\":\"ISOLATE_NO_PASTE\",\"threatRiskLevel\":6,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\",\"fileAction\":\"NONE\",\"fileName\":\"\"}",
+    "{\"timestamp\":\"2026-11-15T14:47:28.319Z\",\"eventType\":\"URL_ISOLATED\",\"sessionId\":\"rbi-sess-99215\",\"username\":\"d.kim@corp.example\",\"clientIp\":\"10.20.4.41\",\"destinationIp\":\"198.51.100.61\",\"url\":\"https://newly-reg-promo.untrusted.example/offer\",\"domain\":\"newly-reg-promo.untrusted.example\",\"httpMethod\":\"GET\",\"httpStatus\":200,\"category\":\"Newly Registered Domain\",\"policyName\":\"Corp-RBI-ZeroTrust-Web\",\"action\":\"ISOLATE\",\"threatRiskLevel\":6,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\",\"fileAction\":\"NONE\",\"fileName\":\"\"}",
+    "{\"timestamp\":\"2026-11-15T14:56:04.880Z\",\"eventType\":\"MALICIOUS_SCRIPT_CONTAINED\",\"sessionId\":\"rbi-sess-99216\",\"username\":\"h.clark@corp.example\",\"clientIp\":\"10.25.1.19\",\"destinationIp\":\"203.0.113.164\",\"url\":\"https://news-media.badhost.example/article\",\"domain\":\"news-media.badhost.example\",\"httpMethod\":\"GET\",\"httpStatus\":200,\"category\":\"Compromised Sites\",\"policyName\":\"Corp-RBI-ZeroTrust-Web\",\"action\":\"ISOLATE_AND_TERMINATE\",\"threatRiskLevel\":8,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\",\"fileAction\":\"NONE\",\"fileName\":\"\"}"
+  ]
+}

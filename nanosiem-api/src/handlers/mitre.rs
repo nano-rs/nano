@@ -272,12 +272,23 @@ pub async fn get_mitre_coverage(
     // NAN-1801 / NAN-5850: the viewer's effective deny set scopes both the
     // readiness probe and the mapped `source_types` each data source lists.
     let deny_set = auth.effective_source_deny_set();
+    let now = chrono::Utc::now();
     let telemetry = if configured_source_types.is_empty() {
         TelemetryReadinessSnapshot::observed(
             configured_source_types,
             std::collections::HashMap::new(),
-            chrono::Utc::now(),
+            now,
         )
+    } else if let Some(ref nano) = state.nano_ocsf {
+        // NAN-6081: Zero-ClickHouse readiness probe against `nanostore` segment metadata
+        // (O(segments), RBAC-scoped by the viewer's effective deny set).
+        nanostore_mitre_telemetry_snapshot(
+            nano.for_tenant(auth.explicit_tenant_id()),
+            configured_source_types,
+            &deny_set,
+            now,
+        )
+        .await
     } else {
         let requested_sources: Vec<String> = configured_source_types.iter().cloned().collect();
         // NAN-1801 (P3 side-doors): the readiness probe reads the
@@ -331,12 +342,10 @@ pub async fn get_mitre_coverage(
                 TelemetryReadinessSnapshot::observed(
                     configured_source_types,
                     last_seen_by_source_type,
-                    chrono::Utc::now(),
+                    now,
                 )
             }
-            None => {
-                TelemetryReadinessSnapshot::unavailable(configured_source_types, chrono::Utc::now())
-            }
+            None => TelemetryReadinessSnapshot::unavailable(configured_source_types, now),
         }
     }
     .with_denied_source_types(&deny_set);
@@ -441,6 +450,66 @@ pub async fn get_quarantined_mappings(
     }))
 }
 
+/// Build a MITRE ATT&CK [`TelemetryReadinessSnapshot`] directly from `nanostore`
+/// segment metadata (`O(segments)` header-only scan, fail-closed `ScopeSet` RBAC).
+pub(crate) async fn nanostore_mitre_telemetry_snapshot(
+    nano: std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    configured_source_types: std::collections::HashSet<String>,
+    deny_set: &std::collections::BTreeSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> TelemetryReadinessSnapshot {
+    let requested_sources: Vec<String> = configured_source_types.iter().cloned().collect();
+    let scope = nanosiem_core::auth::ScopeSet::from_denied(deny_set.clone());
+    let requested_len = requested_sources.len();
+
+    let activity = match tokio::time::timeout(
+        TELEMETRY_READINESS_QUERY_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            nano.source_activity(
+                Some(&requested_sources),
+                TELEMETRY_READINESS_LOOKBACK_HOURS,
+                &scope,
+                now,
+            )
+        }),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => Some(rows),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                error = %error,
+                configured_source_count = requested_len,
+                "Nanostore MITRE telemetry readiness worker failed; returning unknown readiness"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                configured_source_count = requested_len,
+                timeout_seconds = TELEMETRY_READINESS_QUERY_TIMEOUT.as_secs(),
+                "Nanostore MITRE telemetry readiness timed out; returning unknown readiness"
+            );
+            None
+        }
+    };
+
+    match activity {
+        Some(rows) => {
+            let last_seen_by_source_type = rows
+                .into_iter()
+                .filter_map(|row| row.last_seen.map(|ts| (row.route_key, ts)))
+                .collect();
+            TelemetryReadinessSnapshot::observed(
+                configured_source_types,
+                last_seen_by_source_type,
+                now,
+            )
+        }
+        None => TelemetryReadinessSnapshot::unavailable(configured_source_types, now),
+    }
+}
+
 /// OpenAPI documentation for MITRE ATT&CK endpoints
 pub struct MitreApiDoc;
 
@@ -520,5 +589,96 @@ mod tests {
         assert_eq!(unknown_json["connected"], false);
         // NAN-5850: the mapped source types ride along on every source.
         assert_eq!(active_json["source_types"], serde_json::json!(["windows_sysmon"]));
+    }
+
+    #[tokio::test]
+    async fn mitre_coverage_nanostore_readiness_tracks_active_stale_and_enforces_rbac() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::collections::{BTreeSet, HashSet};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("nano_mitre_cov_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let ts = (now - Duration::minutes(5)).timestamp_millis();
+        let make = |st: &str, rand: u64| {
+            let payload = serde_json::json!({
+                "class_uid": 1007,
+                "message": "process created",
+                "time": ts,
+            });
+            OcsfRecord {
+                id: mint_uuidv8(ts, 1007, 1, rand),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: deterministic_source_type_id(st),
+                source_type: st.to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("mitre.seg"),
+            vec![make("windows_sysmon", 1), make("restricted_feed", 2)],
+            WriterConfig {
+                segment_id: "mitre".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "mitre.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let configured: HashSet<String> = [
+            "windows_sysmon".to_string(),
+            "silent_firewall".to_string(),
+            "restricted_feed".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let deny_set: BTreeSet<String> = ["restricted_feed".to_string()].into_iter().collect();
+
+        let snapshot =
+            nanostore_mitre_telemetry_snapshot(Arc::clone(&nano), configured, &deny_set, now)
+                .await
+                .with_denied_source_types(&deny_set);
+
+        let (active_cfg, active_readiness, active_seen) =
+            snapshot.readiness_for(&["windows_sysmon"]);
+        assert!(active_cfg);
+        assert_eq!(active_readiness, DataSourceReadiness::Active);
+        assert!(active_seen.is_some());
+
+        let (stale_cfg, stale_readiness, stale_seen) =
+            snapshot.readiness_for(&["silent_firewall"]);
+        assert!(stale_cfg);
+        assert_eq!(stale_readiness, DataSourceReadiness::Stale);
+        assert!(stale_seen.is_none());
+
+        // Denied source must never leak its configuration or last_seen timestamp.
+        let (denied_cfg, denied_readiness, denied_seen) =
+            snapshot.readiness_for(&["restricted_feed"]);
+        assert!(!denied_cfg);
+        assert_eq!(denied_readiness, DataSourceReadiness::Unknown);
+        assert!(denied_seen.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

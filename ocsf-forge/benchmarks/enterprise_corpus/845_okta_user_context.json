@@ -1,0 +1,24 @@
+{
+  "id": "okta_user_context",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Okta User Context",
+  "description": "Google SecOps [OKTA_USER_CONTEXT] (JSON) — Okta Users API JSON identity directory user context records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5003,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":\"00u1000001xyz\",\"status\":\"ACTIVE\",\"created\":\"2024-03-10T09:00:00.000Z\",\"activated\":\"2024-03-10T09:05:00.000Z\",\"lastLogin\":\"2026-11-15T11:30:00.125Z\",\"lastUpdated\":\"2026-11-15T11:30:00.125Z\",\"profile\":{\"firstName\":\"Alice\",\"lastName\":\"Rivera\",\"email\":\"alice@corp.example\",\"login\":\"alice@corp.example\",\"department\":\"Engineering\",\"title\":\"Staff Engineer\",\"employeeNumber\":\"EMP-1040\"},\"credentials\":{\"provider\":{\"type\":\"OKTA\",\"name\":\"OKTA\"}}}",
+    "{\"id\":\"00u1000002xyz\",\"status\":\"ACTIVE\",\"created\":\"2024-03-10T09:00:00.000Z\",\"activated\":\"2024-03-10T09:05:00.000Z\",\"lastLogin\":\"2026-11-15T11:32:00.125Z\",\"lastUpdated\":\"2026-11-15T11:32:00.125Z\",\"profile\":{\"firstName\":\"Bob\",\"lastName\":\"Chen\",\"email\":\"bob@corp.example\",\"login\":\"bob@corp.example\",\"department\":\"Finance\",\"title\":\"Financial Analyst\",\"employeeNumber\":\"EMP-1041\"},\"credentials\":{\"provider\":{\"type\":\"OKTA\",\"name\":\"OKTA\"}}}",
+    "{\"id\":\"00u1000003xyz\",\"status\":\"ACTIVE\",\"created\":\"2024-03-10T09:00:00.000Z\",\"activated\":\"2024-03-10T09:05:00.000Z\",\"lastLogin\":\"2026-11-15T11:34:00.125Z\",\"lastUpdated\":\"2026-11-15T11:34:00.125Z\",\"profile\":{\"firstName\":\"Carol\",\"lastName\":\"Patel\",\"email\":\"carol@corp.example\",\"login\":\"carol@corp.example\",\"department\":\"Security\",\"title\":\"Security Engineer\",\"employeeNumber\":\"EMP-1042\"},\"credentials\":{\"provider\":{\"type\":\"OKTA\",\"name\":\"OKTA\"}}}",
+    "{\"id\":\"00u1000004xyz\",\"status\":\"PASSWORD_EXPIRED\",\"created\":\"2024-03-10T09:00:00.000Z\",\"activated\":\"2024-03-10T09:05:00.000Z\",\"lastLogin\":\"2026-11-15T11:36:00.125Z\",\"lastUpdated\":\"2026-11-15T11:36:00.125Z\",\"profile\":{\"firstName\":\"Dave\",\"lastName\":\"Kim\",\"email\":\"dave@corp.example\",\"login\":\"dave@corp.example\",\"department\":\"IT\",\"title\":\"Systems Administrator\",\"employeeNumber\":\"EMP-1043\"},\"credentials\":{\"provider\":{\"type\":\"OKTA\",\"name\":\"OKTA\"}}}",
+    "{\"id\":\"00u1000005xyz\",\"status\":\"ACTIVE\",\"created\":\"2024-03-10T09:00:00.000Z\",\"activated\":\"2024-03-10T09:05:00.000Z\",\"lastLogin\":\"2026-11-15T11:38:00.125Z\",\"lastUpdated\":\"2026-11-15T11:38:00.125Z\",\"profile\":{\"firstName\":\"Eve\",\"lastName\":\"Morales\",\"email\":\"eve@corp.example\",\"login\":\"eve@corp.example\",\"department\":\"Sales\",\"title\":\"Account Executive\",\"employeeNumber\":\"EMP-1044\"},\"credentials\":{\"provider\":{\"type\":\"OKTA\",\"name\":\"OKTA\"}}}",
+    "{\"id\":\"00u1000006xyz\",\"status\":\"LOCKED_OUT\",\"created\":\"2024-03-10T09:00:00.000Z\",\"activated\":\"2024-03-10T09:05:00.000Z\",\"lastLogin\":\"2026-11-15T11:40:00.125Z\",\"lastUpdated\":\"2026-11-15T11:40:00.125Z\",\"profile\":{\"firstName\":\"Frank\",\"lastName\":\"Okafor\",\"email\":\"frank@corp.example\",\"login\":\"frank@corp.example\",\"department\":\"Legal\",\"title\":\"Legal Counsel\",\"employeeNumber\":\"EMP-1045\"},\"credentials\":{\"provider\":{\"type\":\"OKTA\",\"name\":\"OKTA\"}}}",
+    "{\"id\":\"00u1000007xyz\",\"status\":\"SUSPENDED\",\"created\":\"2024-03-10T09:00:00.000Z\",\"activated\":\"2024-03-10T09:05:00.000Z\",\"lastLogin\":\"2026-11-15T11:42:00.125Z\",\"lastUpdated\":\"2026-11-15T11:42:00.125Z\",\"profile\":{\"firstName\":\"Grace\",\"lastName\":\"Lindqvist\",\"email\":\"grace@corp.example\",\"login\":\"grace@corp.example\",\"department\":\"HR\",\"title\":\"People Partner\",\"employeeNumber\":\"EMP-1046\"},\"credentials\":{\"provider\":{\"type\":\"OKTA\",\"name\":\"OKTA\"}}}"
+  ]
+}

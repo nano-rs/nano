@@ -1,0 +1,25 @@
+{
+  "id": "linkshadow_ndr",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Linkshadow NDR",
+  "description": "Google SecOps [LINKSHADOW_NDR] (SYSLOG + KV) — LinkShadow NDR behavioral anomaly syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:50:01 ls-ndr01.corp.internal LinkShadow: timestamp=\"2026-11-15T22:50:01Z\" alert_id=\"LS-49100\" anomaly=\"DNS Tunneling Suspected\" severity=\"High\" score=\"87\" src_ip=\"10.14.7.33\" dst_ip=\"198.51.100.53\" dst_port=\"53\" proto=\"UDP\" user=\"jdoe\" action=\"Alert\" mitre_technique=\"T1071.004\"",
+    "<134>Nov 15 22:50:29 ls-ndr01.corp.internal LinkShadow: timestamp=\"2026-11-15T22:50:29Z\" alert_id=\"LS-49101\" anomaly=\"Lateral SMB Reconnaissance\" severity=\"Critical\" score=\"93\" src_ip=\"10.14.6.32\" dst_ip=\"10.10.0.10\" dst_port=\"445\" proto=\"TCP\" user=\"rjohnson\" action=\"Alert\" mitre_technique=\"T1021.002\"",
+    "<134>Nov 15 22:51:14 ls-ndr01.corp.internal LinkShadow: timestamp=\"2026-11-15T22:51:14Z\" alert_id=\"LS-49102\" anomaly=\"Beaconing to High-Risk ASN\" severity=\"High\" score=\"85\" src_ip=\"10.14.4.18\" dst_ip=\"192.0.2.144\" dst_port=\"443\" proto=\"TCP\" user=\"mchen\" action=\"Alert\" mitre_technique=\"T1071.001\"",
+    "<134>Nov 15 22:51:48 ls-ndr01.corp.internal LinkShadow: timestamp=\"2026-11-15T22:51:48Z\" alert_id=\"LS-49103\" anomaly=\"Anomalous Outbound Data Transfer\" severity=\"High\" score=\"82\" src_ip=\"10.14.3.19\" dst_ip=\"198.51.100.180\" dst_port=\"443\" proto=\"TCP\" user=\"alvarez\" action=\"Alert\" mitre_technique=\"T1041\"",
+    "<134>Nov 15 22:52:22 ls-ndr01.corp.internal LinkShadow: timestamp=\"2026-11-15T22:52:22Z\" alert_id=\"LS-49104\" anomaly=\"SSH Brute Force Internal\" severity=\"Medium\" score=\"71\" src_ip=\"10.14.9.18\" dst_ip=\"10.20.1.10\" dst_port=\"22\" proto=\"TCP\" user=\"ekim\" action=\"Alert\" mitre_technique=\"T1110.001\"",
+    "<134>Nov 15 22:53:08 ls-ndr01.corp.internal LinkShadow: timestamp=\"2026-11-15T22:53:08Z\" alert_id=\"LS-49105\" anomaly=\"Kerberos AS-REP Roasting\" severity=\"Critical\" score=\"95\" src_ip=\"10.14.5.31\" dst_ip=\"10.10.0.10\" dst_port=\"88\" proto=\"TCP\" user=\"mgarcia\" action=\"Alert\" mitre_technique=\"T1558.004\"",
+    "<134>Nov 15 22:53:45 ls-ndr01.corp.internal LinkShadow: timestamp=\"2026-11-15T22:53:45Z\" alert_id=\"LS-49106\" anomaly=\"ICMP Covert Channel Anomaly\" severity=\"Medium\" score=\"68\" src_ip=\"10.14.8.15\" dst_ip=\"198.51.100.195\" dst_port=\"0\" proto=\"ICMP\" user=\"lpatel\" action=\"Alert\" mitre_technique=\"T1095\""
+  ]
+}

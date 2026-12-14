@@ -5,9 +5,11 @@ import { api } from '@/lib/api';
 import type { TimeRange } from '@/lib/api/types';
 import {
   PrevalenceScatterPlot,
+  type PrevalenceScatterArtifactType,
   type PrevalenceScatterData,
   type PrevalenceScatterPoint,
 } from '@/components/prevalence/PrevalenceScatterPlot';
+import { allScatterPoints } from '@/components/prevalence/scatter-helpers';
 import { Term } from '@/components/ui/term';
 
 interface AssetPrevalenceCardProps {
@@ -17,8 +19,8 @@ interface AssetPrevalenceCardProps {
   timeRange: TimeRange | undefined;
   /** When focus mode is on, show the "focus mode" stamp in the header. */
   focus: boolean;
-  /** Drill into the asset's events for a clicked artifact (hash/domain). */
-  onArtifactClick?: (artifact: string, artifactType: 'hash' | 'domain') => void;
+  /** Drill into the asset's events for a clicked artifact. */
+  onArtifactClick?: (artifact: string, artifactType: PrevalenceScatterArtifactType) => void;
 }
 
 const DEFAULT_MAX_HOSTS = 100;
@@ -33,6 +35,8 @@ export function AssetPrevalenceCard({
 }: AssetPrevalenceCardProps) {
   const [data, setData] = useState<PrevalenceScatterData | null>(null);
   const [loading, setLoading] = useState(false);
+  // NAN-6140: a failed lookup is said, never shown as "no prevalence data".
+  const [error, setError] = useState<string | null>(null);
   const [maxHostCount, setMaxHostCount] = useState(DEFAULT_MAX_HOSTS);
 
   useEffect(() => {
@@ -41,6 +45,7 @@ export function AssetPrevalenceCard({
     // NAN-3077: a superseded entity / window (or unmount) aborts the request.
     const controller = new AbortController();
     setLoading(true);
+    setError(null);
     api
       .getAssetArtifacts({
         identifier_field: identifierField,
@@ -51,31 +56,35 @@ export function AssetPrevalenceCard({
       }, { signal: controller.signal })
       .then((resp) => {
         if (cancelled) return;
-        const hashMap = new Map<string, { host: number; isRare: boolean; score: number; firstSeen: Date }>();
-        for (const p of resp.hash_prevalence) {
-          hashMap.set(p.artifact.toLowerCase(), {
-            host: p.host_count,
-            isRare: p.is_rare,
-            score: p.prevalence_score,
-            firstSeen: new Date(p.first_seen),
-          });
-        }
-        const domainMap = new Map<string, { host: number; isRare: boolean; score: number; firstSeen: Date }>();
-        for (const p of resp.domain_prevalence) {
-          domainMap.set(p.artifact.toLowerCase(), {
-            host: p.host_count,
-            isRare: p.is_rare,
-            score: p.prevalence_score,
-            firstSeen: new Date(p.first_seen),
-          });
-        }
+        type PrevMeta = { host: number; isRare: boolean; score: number; firstSeen: Date };
+        const toMap = (items: typeof resp.hash_prevalence | undefined) => {
+          const map = new Map<string, PrevMeta>();
+          for (const p of items ?? []) {
+            map.set(p.artifact.toLowerCase(), {
+              host: p.host_count,
+              isRare: p.is_rare,
+              score: p.prevalence_score,
+              firstSeen: new Date(p.first_seen),
+            });
+          }
+          return map;
+        };
+
+        const hashMap = toMap(resp.hash_prevalence);
+        const domainMap = toMap(resp.domain_prevalence);
+        const ipMap = toMap(resp.ip_prevalence);
+        const regDomainMap = toMap(resp.registered_domain_prevalence);
+        const srcIpMap = toMap(resp.src_ip_prevalence);
+        const webSrcIpMap = toMap(resp.web_src_ip_prevalence);
+        const processMap = toMap(resp.process_prevalence);
+        const parentChildMap = toMap(resp.parent_child_prevalence);
 
         const toPoint = (
-          type: 'hash' | 'domain',
-          occs: typeof resp.hashes,
-          map: typeof hashMap
+          type: PrevalenceScatterArtifactType,
+          occs: typeof resp.hashes | undefined,
+          map: Map<string, PrevMeta>,
         ): PrevalenceScatterPoint[] =>
-          occs.map((o) => {
+          (occs ?? []).map((o) => {
             const meta = map.get(o.artifact.toLowerCase());
             const ts = new Date(o.timestamp);
             return {
@@ -93,23 +102,36 @@ export function AssetPrevalenceCard({
             };
           });
 
-        const allHostCounts = [
-          ...resp.hash_prevalence.map((p) => p.host_count),
-          ...resp.domain_prevalence.map((p) => p.host_count),
+        const allPrevalence = [
+          ...resp.hash_prevalence,
+          ...resp.domain_prevalence,
+          ...(resp.ip_prevalence ?? []),
+          ...(resp.registered_domain_prevalence ?? []),
+          ...(resp.src_ip_prevalence ?? []),
+          ...(resp.web_src_ip_prevalence ?? []),
+          ...(resp.process_prevalence ?? []),
+          ...(resp.parent_child_prevalence ?? []),
         ];
+        const allHostCounts = allPrevalence.map((p) => p.host_count);
 
         setData({
           hashPoints: toPoint('hash', resp.hashes, hashMap),
           domainPoints: toPoint('domain', resp.domains, domainMap),
+          ipPoints: toPoint('ip', resp.ips, ipMap),
+          registeredDomainPoints: toPoint('registered_domain', resp.registered_domains, regDomainMap),
+          srcIpPoints: toPoint('src_ip', resp.src_ips, srcIpMap),
+          webSrcIpPoints: toPoint('web_src_ip', resp.web_src_ips, webSrcIpMap),
+          processPoints: toPoint('process_name', resp.processes, processMap),
+          parentChildPoints: toPoint('parent_child_process', resp.parent_child_processes, parentChildMap),
           rarityThreshold: resp.rarity_threshold,
           maxArtifactHostCount: allHostCounts.length ? Math.max(...allHostCounts) : undefined,
-          totalUnfilteredArtifacts:
-            resp.hash_prevalence.length + resp.domain_prevalence.length || undefined,
+          totalUnfilteredArtifacts: allPrevalence.length || undefined,
         });
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (cancelled) return;
-        setData({ hashPoints: [], domainPoints: [], rarityThreshold: 0 });
+        setData(null);
+        setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
         if (cancelled) return;
@@ -121,9 +143,7 @@ export function AssetPrevalenceCard({
     };
   }, [identifierField, identifierValue, identities, timeRange, maxHostCount]);
 
-  const rareCount =
-    (data?.hashPoints.filter((p) => p.isRare).length ?? 0) +
-    (data?.domainPoints.filter((p) => p.isRare).length ?? 0);
+  const rareCount = data ? allScatterPoints(data).filter((p) => p.isRare).length : 0;
 
   return (
     <div className="bg-card border border-border rounded-lg overflow-hidden">
@@ -148,7 +168,14 @@ export function AssetPrevalenceCard({
         )}
       </div>
       <div className="px-3 py-3">
-        {data ? (
+        {error ? (
+          <div
+            role="alert"
+            className="h-[120px] flex items-center justify-center px-4 text-center text-[11.5px] text-destructive font-mono"
+          >
+            Could not load prevalence for this entity: {error}
+          </div>
+        ) : data ? (
           <PrevalenceScatterPlot
             data={data}
             height={220}

@@ -1,0 +1,24 @@
+{
+  "id": "duo_user_context",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Duo User Context",
+  "description": "Google SecOps [DUO_USER_CONTEXT] (JSON) — Duo User Context JSON directory user enrollment and group inventory",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5003,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"user_id\":\"DU100001\",\"username\":\"alice\",\"realname\":\"Alice Rivera\",\"email\":\"alice@corp.example\",\"status\":\"active\",\"is_enrolled\":true,\"created\":1791729600,\"last_login\":1794737400,\"timestamp\":\"2026-11-15T10:10:00Z\",\"groups\":[{\"group_id\":\"DG1001\",\"name\":\"Engineering\"}],\"phones\":[{\"phone_id\":\"DP1001\",\"number\":\"+15550100111\",\"platform\":\"Apple iOS\",\"activated\":true}]}",
+    "{\"user_id\":\"DU100002\",\"username\":\"bob\",\"realname\":\"Bob Chen\",\"email\":\"bob@corp.example\",\"status\":\"active\",\"is_enrolled\":true,\"created\":1791735600,\"last_login\":1794737520,\"timestamp\":\"2026-11-15T10:12:00Z\",\"groups\":[{\"group_id\":\"DG1002\",\"name\":\"Finance\"}],\"phones\":[{\"phone_id\":\"DP1002\",\"number\":\"+15550100112\",\"platform\":\"Apple iOS\",\"activated\":true}]}",
+    "{\"user_id\":\"DU100003\",\"username\":\"carol\",\"realname\":\"Carol Patel\",\"email\":\"carol@corp.example\",\"status\":\"active\",\"is_enrolled\":true,\"created\":1791741600,\"last_login\":1794737640,\"timestamp\":\"2026-11-15T10:14:00Z\",\"groups\":[{\"group_id\":\"DG1003\",\"name\":\"Security\"}],\"phones\":[{\"phone_id\":\"DP1003\",\"number\":\"+15550100113\",\"platform\":\"Apple iOS\",\"activated\":true}]}",
+    "{\"user_id\":\"DU100004\",\"username\":\"dave\",\"realname\":\"Dave Kim\",\"email\":\"dave@corp.example\",\"status\":\"bypass\",\"is_enrolled\":true,\"created\":1791747600,\"last_login\":1794737760,\"timestamp\":\"2026-11-15T10:16:00Z\",\"groups\":[{\"group_id\":\"DG1004\",\"name\":\"IT\"}],\"phones\":[{\"phone_id\":\"DP1004\",\"number\":\"+15550100114\",\"platform\":\"Apple iOS\",\"activated\":true}]}",
+    "{\"user_id\":\"DU100005\",\"username\":\"eve\",\"realname\":\"Eve Morales\",\"email\":\"eve@corp.example\",\"status\":\"active\",\"is_enrolled\":true,\"created\":1791753600,\"last_login\":1794737880,\"timestamp\":\"2026-11-15T10:18:00Z\",\"groups\":[{\"group_id\":\"DG1005\",\"name\":\"Sales\"}],\"phones\":[{\"phone_id\":\"DP1005\",\"number\":\"+15550100115\",\"platform\":\"Apple iOS\",\"activated\":true}]}",
+    "{\"user_id\":\"DU100006\",\"username\":\"frank\",\"realname\":\"Frank Okafor\",\"email\":\"frank@corp.example\",\"status\":\"locked out\",\"is_enrolled\":true,\"created\":1791759600,\"last_login\":1794738000,\"timestamp\":\"2026-11-15T10:20:00Z\",\"groups\":[{\"group_id\":\"DG1006\",\"name\":\"Legal\"}],\"phones\":[{\"phone_id\":\"DP1006\",\"number\":\"+15550100116\",\"platform\":\"Apple iOS\",\"activated\":true}]}",
+    "{\"user_id\":\"DU100007\",\"username\":\"grace\",\"realname\":\"Grace Lindqvist\",\"email\":\"grace@corp.example\",\"status\":\"disabled\",\"is_enrolled\":false,\"created\":1791765600,\"last_login\":1794738120,\"timestamp\":\"2026-11-15T10:22:00Z\",\"groups\":[{\"group_id\":\"DG1007\",\"name\":\"HR\"}],\"phones\":[{\"phone_id\":\"DP1007\",\"number\":\"+15550100117\",\"platform\":\"Apple iOS\",\"activated\":true}]}"
+  ]
+}

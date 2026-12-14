@@ -127,6 +127,18 @@ impl SearchService {
         dataset: Option<&str>,
         scope: &ScopeSet,
     ) -> Result<FieldStatsOutcome, SearchError> {
+        if let Some(ref external_executor) = self.external_executor {
+            let (query, dataset_owned) =
+                crate::search::query_processing::resolve_dataset_selector(query, dataset)?;
+            let dataset = dataset_owned.as_deref();
+            super::check_dataset_access(scope, dataset, &query)?;
+            let (query, time_range) =
+                super::apply_query_time_bounds_at(&query, time_range, chrono::Utc::now())?;
+            return external_executor
+                .get_field_stats(&query, &time_range, requested_columns, dataset, scope)
+                .await;
+        }
+
         // Only supported for ClickHouse backend
         if self.backend != SearchBackend::ClickHouse {
             return Ok(FieldStatsOutcome::default());
@@ -168,7 +180,7 @@ impl SearchService {
         // generated against `logs` and the companion enumerated UDM columns,
         // producing ClickHouse 47 `Unknown expression identifier`. Logs unchanged.
         let base_sql = self
-            .dataset_generator(dataset, &query, scope.deny_set())
+            .dataset_generator(dataset, &query, scope)
             .await
             .generate(&base_query, &tr)
             .map_err(|e| SearchError::SqlGenError(e.to_string()))?;
@@ -315,6 +327,18 @@ impl SearchService {
         dataset: Option<&str>,
         scope: &ScopeSet,
     ) -> Result<Vec<FieldValueInfo>, SearchError> {
+        if let Some(ref external_executor) = self.external_executor {
+            let (query, dataset_owned) =
+                crate::search::query_processing::resolve_dataset_selector(query, dataset)?;
+            let dataset = dataset_owned.as_deref();
+            super::check_dataset_access(scope, dataset, &query)?;
+            let (query, time_range) =
+                super::apply_query_time_bounds_at(&query, time_range, chrono::Utc::now())?;
+            return external_executor
+                .get_field_values(field, &query, &time_range, limit, dataset, scope)
+                .await;
+        }
+
         // Only supported for ClickHouse backend
         if self.backend != SearchBackend::ClickHouse {
             return Ok(Vec::new());
@@ -351,7 +375,7 @@ impl SearchService {
         // sidebar field drill-in on a spans/metrics search reads the right table
         // and column. Logs unchanged.
         let generator = self
-            .dataset_generator(dataset, &query, scope.deny_set())
+            .dataset_generator(dataset, &query, scope)
             .await;
 
         // Generate base SQL for the query
@@ -412,6 +436,12 @@ impl SearchService {
         source_type: Option<&str>,
         scope: &ScopeSet,
     ) -> Result<Option<serde_json::Value>, SearchError> {
+        if let Some(ref external_executor) = self.external_executor {
+            return external_executor
+                .fetch_log_by_id(id, time_range, source_type, scope)
+                .await;
+        }
+
         // Profile-aware (NAN-1241): resolve the active schema's logs table
         // (`ocsf_logs` under OCSF) and re-add that profile's materialized columns,
         // not the UDM set. UDM behavior is unchanged (same key, same columns).
@@ -457,6 +487,78 @@ impl SearchService {
         };
 
         Ok(results.into_iter().next())
+    }
+
+    /// Dataset-aware row-expand fetch (NAN-6140): `POST /api/search/log` with the
+    /// `dataset` the search ran against, so expanding a row of a `signals` /
+    /// `spans` / `risk` result resolves instead of always probing `logs`.
+    ///
+    /// - `logs` / `risk`: the logs table (risk rows aggregate the findings stored
+    ///   there).
+    /// - `signals`: the scheduled finding in the logs table first (the
+    ///   `source_type` hint is the MATCHED log's source there, so it is dropped),
+    ///   then the real-time `signals` table by `id`, both under the caller's
+    ///   source-scope deny-set.
+    /// - `spans`: `otel_spans` by `span_id`, only inside the caller's time range
+    ///   (span_id has no index; an unbounded probe would scan the table). OTLP
+    ///   tables carry no `source_type`, so the deny-set does not apply (as for
+    ///   every other spans read).
+    /// - `metrics`: points carry no id; always `None`.
+    ///
+    /// The external executor (nano_ocsf) has no signals / spans tables: it serves
+    /// the logs-table lookup only.
+    #[instrument(skip(self, scope))]
+    pub async fn fetch_log_by_id_in_dataset(
+        &self,
+        id: &str,
+        time_range: Option<&TimeRangeInput>,
+        source_type: Option<&str>,
+        dataset: crate::query::Dataset,
+        scope: &ScopeSet,
+    ) -> Result<Option<serde_json::Value>, SearchError> {
+        use crate::query::Dataset;
+        match dataset {
+            Dataset::Logs | Dataset::Risk => {
+                self.fetch_log_by_id(id, time_range, source_type, scope).await
+            }
+            Dataset::Metrics => Ok(None),
+            Dataset::Signals => {
+                if let Some(row) = self.fetch_log_by_id(id, time_range, None, scope).await? {
+                    return Ok(Some(row));
+                }
+                if self.external_executor.is_some() {
+                    return Ok(None);
+                }
+                let Some(ch_executor) = self.ch_executor.as_ref() else {
+                    return Ok(None);
+                };
+                let table = self.table_names.read("signals");
+                let sql = build_fetch_signal_sql(&table, id, time_range, scope.deny_set());
+                debug!("Fetching signal by ID: {}", sql);
+                let rows = ch_executor
+                    .with_source_scope(scope.deny_set())
+                    .execute_sql_to_json(&sql)
+                    .await?;
+                Ok(rows.into_iter().next())
+            }
+            Dataset::Spans => {
+                if self.external_executor.is_some() {
+                    return Ok(None);
+                }
+                let (Some(tr), Some(ch_executor)) = (time_range, self.ch_executor.as_ref()) else {
+                    return Ok(None);
+                };
+                let table = if self.table_names.is_clustered() {
+                    "nanosiem.otel_spans_distributed".to_string()
+                } else {
+                    "nanosiem.otel_spans".to_string()
+                };
+                let sql = build_fetch_span_sql(&table, id, tr);
+                debug!("Fetching span by ID: {}", sql);
+                let rows = ch_executor.execute_sql_to_json(&sql).await?;
+                Ok(rows.into_iter().next())
+            }
+        }
     }
 
     /// Query logs by a specific UDM field value
@@ -524,6 +626,10 @@ impl SearchService {
 
         let execution_time_ms = start_time.elapsed().as_millis() as u64;
 
+        let truncated = request.offset.unwrap_or(0) == 0
+            && request.limit.is_none()
+            && (results.len() as u64) < total_count;
+
         // UDM field queries don't get cost analysis (they're simple field lookups)
         // Display type is always Events for UDM field queries
         Ok(SearchResponse {
@@ -544,6 +650,7 @@ impl SearchService {
             cost_score: None,
             display_type: Some(DisplayType::Events),
             column_order: None, // UDM field queries don't have column order
+            truncated,
         })
     }
 
@@ -677,6 +784,15 @@ impl SearchService {
         scope: &ScopeSet,
         query_id: Option<&str>,
     ) -> Result<DynamicFieldInventory, SearchError> {
+        if let Some(ref external_executor) = self.external_executor {
+            if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+                super::check_dataset_access(scope, None, q)?;
+            }
+            return external_executor
+                .get_dynamic_field_inventory(bucket, query, time_range, scope)
+                .await;
+        }
+
         if self.backend != SearchBackend::ClickHouse {
             return Ok(DynamicFieldInventory::complete(Vec::new()));
         }
@@ -1477,10 +1593,76 @@ fn build_fetch_log_sql(
     }
 }
 
+/// Real-time `signals` row by `id` (NAN-6140). `id` is a UUID column: the
+/// literal goes through `toUUIDOrZero` so a non-UUID id matches nothing instead
+/// of failing the query. The deny-set gate is the bound NAN-5793 predicate on
+/// the signals table's own `source_type` (the matched log's source).
+fn build_fetch_signal_sql(
+    table: &str,
+    id: &str,
+    time_range: Option<&TimeRangeInput>,
+    deny_set: &BTreeSet<String>,
+) -> String {
+    let escaped_id = escape_sql_string(id.trim());
+    let scope_filter = source_scope_bound_predicate("source_type", deny_set)
+        .map(|pred| format!(" AND {pred}"))
+        .unwrap_or_default();
+    let window = time_range
+        .map(|tr| {
+            format!(
+                " AND timestamp BETWEEN '{}' AND '{}'",
+                crate::sql_hygiene::format_ch_bound_micros(&tr.start),
+                crate::sql_hygiene::format_ch_bound_micros(&tr.end),
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "SELECT * FROM {table} WHERE id = toUUIDOrZero('{escaped_id}'){window}{scope_filter} LIMIT 1"
+    )
+}
+
+/// One `otel_spans` row by `span_id` inside the caller's window (NAN-6140).
+/// Span ids are stored lowercased hex, so the literal is lowercased.
+fn build_fetch_span_sql(table: &str, id: &str, time_range: &TimeRangeInput) -> String {
+    let escaped_id = escape_sql_string(&id.trim().to_ascii_lowercase());
+    format!(
+        "SELECT * FROM {table} WHERE start_time BETWEEN '{}' AND '{}' AND span_id = '{escaped_id}' LIMIT 1",
+        crate::sql_hygiene::format_ch_bound_micros(&time_range.start),
+        crate::sql_hygiene::format_ch_bound_micros(&time_range.end),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn fetch_signal_sql_is_uuid_safe_scoped_and_windowed() {
+        let tr = TimeRangeInput {
+            start: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap(),
+        };
+        let deny: BTreeSet<String> = ["audit".to_string()].into_iter().collect();
+        let sql = build_fetch_signal_sql("nanosiem.signals", "x' OR '1'='1", Some(&tr), &deny);
+        assert!(sql.starts_with("SELECT * FROM nanosiem.signals WHERE id = toUUIDOrZero('x'' OR ''1''=''1')"), "{sql}");
+        assert!(sql.contains("AND timestamp BETWEEN '"), "{sql}");
+        assert!(sql.contains("lower(source_type) NOT IN {nano_source_deny:Array(String)}"), "{sql}");
+        assert!(!sql.contains("PREWHERE") && sql.ends_with(" LIMIT 1"), "{sql}");
+        let open = build_fetch_signal_sql("nanosiem.signals", "abc", None, &BTreeSet::new());
+        assert!(!open.contains("source_type") && !open.contains("BETWEEN"), "{open}");
+    }
+
+    #[test]
+    fn fetch_span_sql_is_windowed_and_lowercases_the_id() {
+        let tr = TimeRangeInput {
+            start: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap(),
+        };
+        let sql = build_fetch_span_sql("nanosiem.otel_spans", "ABCDEF0123", &tr);
+        assert!(sql.contains("WHERE start_time BETWEEN '"), "{sql}");
+        assert!(sql.contains("AND span_id = 'abcdef0123' LIMIT 1"), "{sql}");
+    }
 
     /// The UDM profile's `default_view_renames` (NAN-2208). Kept as a literal
     /// rather than reaching for the profile so these stay pure SQL-shape tests;

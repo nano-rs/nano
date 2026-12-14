@@ -18,13 +18,31 @@ import { matchSearchUrl } from './search-window';
 interface LogicTabProps {
   rule: DetectionRule;
   match?: MatchView | null;
+  /** `detections:edit` — shows Edit. */
+  canEdit?: boolean;
 }
 
-export function LogicTab({ rule, match }: LogicTabProps) {
+function ConfigItem({ label, value, title }: { label: string; value: React.ReactNode; title?: string }) {
+  return (
+    <span title={title}>
+      {label}: <span className="text-foreground">{value}</span>
+    </span>
+  );
+}
+
+export function LogicTab({ rule, match, canEdit = false }: LogicTabProps) {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const { data: versions, loading: versionsLoading } = useRuleVersions(rule.id);
+  const { data: versions, loading: versionsLoading, error: versionsError } = useRuleVersions(rule.id);
   const topVersions = (versions || []).slice(0, 5);
+  const editable = canEdit && !rule.archived;
+  const lastRun = rule.last_run_at
+    ? (() => {
+      const iso = rule.last_run_at.endsWith('Z') || /[+-]\d{2}:?\d{2}$/.test(rule.last_run_at) ? rule.last_run_at : `${rule.last_run_at}Z`;
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? null : d;
+    })()
+    : null;
 
   const copyQuery = async () => {
     try {
@@ -49,17 +67,19 @@ export function LogicTab({ rule, match }: LogicTabProps) {
               <Copy className="w-3 h-3" strokeWidth={2} />
               Copy
             </button>
+            {editable && (
+              <button
+                type="button"
+                onClick={() => navigate(`/rules/editor/${rule.id}`)}
+                className="h-6 px-2 rounded text-[10.5px] text-muted-foreground hover:text-foreground hover:bg-foreground/5 font-mono flex items-center gap-1"
+              >
+                <Pencil className="w-3 h-3" strokeWidth={2} />
+                Edit
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => navigate(`/rules/editor/${rule.id}`)}
-              className="h-6 px-2 rounded text-[10.5px] text-muted-foreground hover:text-foreground hover:bg-foreground/5 font-mono flex items-center gap-1"
-            >
-              <Pencil className="w-3 h-3" strokeWidth={2} />
-              Edit
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate(matchSearchUrl(rule.query, match, rule.lookback_minutes))}
+              onClick={() => navigate(matchSearchUrl(rule.query, match, rule.lookback_minutes, rule.dataset))}
               className="h-6 px-2 rounded bg-primary/90 text-[var(--brand-ink)] text-[10.5px] font-mono font-medium flex items-center gap-1"
             >
               <Play className="w-3 h-3" strokeWidth={2} />
@@ -73,6 +93,23 @@ export function LogicTab({ rule, match }: LogicTabProps) {
         >
           <QueryHighlight code={rule.query} />
         </pre>
+        <div
+          className="px-3 py-1.5 border-t border-border flex items-center gap-3 flex-wrap font-mono text-[10.5px] text-muted-foreground"
+          data-testid="rule-config-strip"
+        >
+          <ConfigItem label="dataset" value={rule.dataset || 'logs'} />
+          <ConfigItem label="alert mode" value={rule.alert_mode === 'per_event' ? 'per event' : 'grouped'} />
+          <ConfigItem label="schedule" value={rule.schedule_cron || '—'} />
+          <ConfigItem
+            label={'lookback'}
+            value={rule.lookback_minutes != null ? `${rule.lookback_minutes}m` : '—'}
+          />
+          <ConfigItem
+            label="last run"
+            value={lastRun ? relTime(lastRun) : 'never'}
+            title={lastRun ? lastRun.toISOString() : undefined}
+          />
+        </div>
       </div>
 
       <div className="mt-4 grid grid-cols-2 @max-[800px]:grid-cols-1 gap-3">
@@ -89,6 +126,10 @@ export function LogicTab({ rule, match }: LogicTabProps) {
           </div>
           {versionsLoading && topVersions.length === 0 ? (
             <p className="text-[11px] text-muted-foreground/70 leading-[1.55]">Loading versions…</p>
+          ) : versionsError && topVersions.length === 0 ? (
+            <p className="text-[11px] text-muted-foreground leading-[1.55]" role="alert">
+              Version history could not be loaded.
+            </p>
           ) : topVersions.length === 0 ? (
             <p className="text-[11px] text-muted-foreground leading-[1.55]">
               No prior versions. Created{' '}
@@ -110,7 +151,7 @@ export function LogicTab({ rule, match }: LogicTabProps) {
                   <li key={v.id}>
                     <button
                       type="button"
-                      onClick={() => navigate(`/rules/editor/${rule.id}`)}
+                      onClick={() => navigate(`/rules/editor/${rule.id}?version=${encodeURIComponent(String(v.id))}`)}
                       title={v.change_reason || `Open v${v.version_number} in editor`}
                       className="w-full h-7 flex items-center gap-2 px-1.5 -mx-1.5 rounded text-left hover:bg-foreground/5 group"
                     >

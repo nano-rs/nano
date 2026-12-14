@@ -1,0 +1,28 @@
+{
+  "id": "tenzir_openai_events",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Openai Events (Tenzir Library)",
+  "description": "Sanitized real vendor test fixtures imported from tenzir/library (openai/events, Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "tenzir/library",
+  "source_license": "Apache-2.0",
+  "source_commit": "1833cd32bc6d530eded3e7ef25f3f85db9cf1f5d",
+  "source_path": "openai/tests/inputs",
+  "samples": [
+    "{\"attributes\":{\"endpoint\":\"/models\",\"event.name\":\"codex.api_request\",\"http.response.status_code\":503,\"success\":false},\"body\":{\"kind\":\"empty\"},\"flags\":null,\"observed_time\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"host.name\":\"test-host\",\"service.name\":\"codex_cli_rs\",\"service.version\":\"0.144.3\"}},\"scope\":{\"name\":\"codex_otel.log_only\",\"version\":null},\"severity_number\":null,\"severity_text\":null,\"span_id\":null,\"time\":\"2026-07-29T09:20:00Z\",\"trace_id\":null}",
+    "{\"attributes\":{},\"end_time\":\"2026-07-29T09:21:43Z\",\"flags\":null,\"kind_id\":null,\"name\":\"append_items\",\"parent_span_id\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"service.name\":\"codex_exec\",\"service.version\":\"0.144.3\"}},\"scope\":{\"name\":\"codex_exec\",\"version\":null},\"span_id\":\"bbbbbbbbbbbbbbbb\",\"start_time\":\"2026-07-29T09:21:42Z\",\"status\":{\"code_id\":0,\"message\":null},\"trace_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+    "{\"attributes\":{\"http.request.method\":\"GET\",\"http.response.status_code\":\"200\",\"server.address\":\"127.0.0.1\",\"server.port\":8080},\"end_time\":\"2026-07-29T09:21:41Z\",\"flags\":null,\"kind_id\":null,\"name\":\"codex.exec_server.http_request\",\"parent_span_id\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"service.name\":\"codex_exec\",\"service.version\":\"0.144.3\"}},\"scope\":{\"name\":\"codex_exec\",\"version\":null},\"span_id\":\"aaaaaaaaaaaaaaaa\",\"start_time\":\"2026-07-29T09:21:40Z\",\"status\":{\"code_id\":1,\"message\":null},\"trace_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+    "{\"attributes\":{\"call_id\":\"trace-shell\",\"full_command\":\"git status --short\",\"span.type\":\"tool\",\"tool_name\":\"exec_command\"},\"end_time\":\"2026-07-29T09:21:45Z\",\"flags\":null,\"kind_id\":null,\"name\":\"codex.turn.tool.call\",\"parent_span_id\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"service.name\":\"codex_exec\",\"service.version\":\"0.144.3\"}},\"scope\":{\"name\":\"codex_exec\",\"version\":null},\"span_id\":\"cccccccccccccccc\",\"start_time\":\"2026-07-29T09:21:44Z\",\"status\":{\"code_id\":1,\"message\":null},\"trace_id\":\"cccccccccccccccccccccccccccccccc\"}",
+    "{\"attributes\":{},\"end_time\":\"2026-07-29T09:21:47Z\",\"flags\":null,\"kind_id\":null,\"name\":\"ignored\",\"parent_span_id\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"service.name\":\"unrelated-service\"}},\"scope\":{\"name\":\"other\",\"version\":null},\"span_id\":\"dddddddddddddddd\",\"start_time\":\"2026-07-29T09:21:46Z\",\"status\":{\"code_id\":null,\"message\":null},\"trace_id\":\"dddddddddddddddddddddddddddddddd\"}",
+    "{\"attributes\":{\"event.name\":\"codex.startup_phase\",\"startup.phase\":\"configuration\",\"startup.status\":\"ready\"},\"body\":{\"kind\":\"empty\"},\"flags\":null,\"observed_time\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"host.name\":\"test-host\",\"service.name\":\"codex_cli_rs\",\"service.version\":\"0.144.3\"}},\"scope\":{\"name\":\"codex_otel.log_only\",\"version\":null},\"severity_number\":null,\"severity_text\":null,\"span_id\":null,\"time\":\"2026-07-29T09:20:01Z\",\"trace_id\":null}",
+    "{\"attributes\":{\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\",\"call_id\":\"call-shell\",\"event.name\":\"codex.tool_result\",\"tool_name\":\"exec_command\"},\"body\":{\"kind\":\"empty\"},\"flags\":null,\"observed_time\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"host.name\":\"test-host\",\"service.name\":\"codex_cli_rs\",\"service.version\":\"0.144.3\"}},\"scope\":{\"name\":\"codex_otel.log_only\",\"version\":null},\"severity_number\":null,\"severity_text\":null,\"span_id\":null,\"time\":\"2026-07-29T09:20:02Z\",\"trace_id\":null}",
+    "{\"attributes\":{\"arguments\":\"*** Add File: /workspace/new.txt\\n+hello\",\"call_id\":\"call-add\",\"event.name\":\"codex.tool_result\",\"tool_name\":\"apply_patch\"},\"body\":{\"kind\":\"empty\"},\"flags\":null,\"observed_time\":null,\"receiver\":{\"transport\":\"http\"},\"resource\":{\"attributes\":{\"host.name\":\"test-host\",\"service.name\":\"codex_cli_rs\",\"service.version\":\"0.144.3\"}},\"scope\":{\"name\":\"codex_otel.log_only\",\"version\":null},\"severity_number\":null,\"severity_text\":null,\"span_id\":null,\"time\":\"2026-07-29T09:20:03Z\",\"trace_id\":null}"
+  ]
+}

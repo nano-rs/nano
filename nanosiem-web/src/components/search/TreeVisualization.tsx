@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import { SEMANTIC_FIELDS } from '@/lib/schema-fields';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
 import { Term } from '@/components/ui/term';
@@ -770,9 +771,12 @@ function TreeDetail({
               label={copiedHash ? 'Hash copied' : 'Copy hash'}
               onClick={(e) => {
                 e.stopPropagation();
-                navigator.clipboard?.writeText(display.hashRaw ?? '');
-                setCopiedHash(true);
-                window.setTimeout(() => setCopiedHash(false), 1200);
+                void copyText(display.hashRaw ?? '').then((ok) => {
+                  if (ok) {
+                    setCopiedHash(true);
+                    window.setTimeout(() => setCopiedHash(false), 1200);
+                  }
+                });
               }}
             />
           )}
@@ -781,9 +785,12 @@ function TreeDetail({
             label={copiedShare ? 'Link copied' : 'Share node'}
             onClick={(e) => {
               e.stopPropagation();
-              navigator.clipboard?.writeText(window.location.href);
-              setCopiedShare(true);
-              window.setTimeout(() => setCopiedShare(false), 1200);
+              void copyText(window.location.href).then((ok) => {
+                if (ok) {
+                  setCopiedShare(true);
+                  window.setTimeout(() => setCopiedShare(false), 1200);
+                }
+              });
             }}
           />
         </div>

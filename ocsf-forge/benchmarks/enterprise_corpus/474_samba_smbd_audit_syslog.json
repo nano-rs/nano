@@ -1,0 +1,23 @@
+{
+  "id": "samba_smbd_audit_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Samba SMBD",
+  "description": "Google SecOps [SMBD] (SYSLOG) — Samba smbd vfs_full_audit pipe-delimited share access syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 smb-fs-01.corp.example.com smbd_audit[4812]: alice|10.20.1.15|WKSTN-ALICE|Finance|open|ok|r|Q4/budget_2026.xlsx",
+    "<134>Nov 28 14:22:07 smb-fs-01.corp.example.com smbd_audit[4815]: bob|10.20.2.21|WKSTN-BOB|HR|pwrite|ok|Employees/roster_2026.csv",
+    "<132>Nov 28 14:22:13 smb-fs-01.corp.example.com smbd_audit[4820]: eve|10.20.8.41|WKSTN-EVE|Finance|unlink|ok|Archive/audit_2025.pdf",
+    "<132>Nov 28 14:22:19 smb-fs-01.corp.example.com smbd_audit[4820]: eve|10.20.8.41|WKSTN-EVE|Legal|rename|ok|Contracts/msa.docx|Contracts/msa.docx.enc",
+    "<132>Nov 28 14:22:25 smb-fs-01.corp.example.com smbd_audit[4824]: dave|10.20.2.25|WKSTN-DAVE|Executive|open|fail (Permission denied)|r|Board/minutes.pdf",
+    "<134>Nov 28 14:22:31 smb-fs-01.corp.example.com smbd_audit[4829]: carol|10.20.1.18|WKSTN-CAROL|Engineering|mkdir|ok|Releases/v4.2",
+    "<134>Nov 28 14:22:38 smb-fs-01.corp.example.com smbd_audit[4833]: frank|10.20.4.12|WKSTN-FRANK|Shared|open|ok|w|Reports/daily_metrics.csv"
+  ]
+}

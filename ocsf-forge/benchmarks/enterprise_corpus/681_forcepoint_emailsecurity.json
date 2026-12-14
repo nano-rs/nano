@@ -1,0 +1,22 @@
+{
+  "id": "forcepoint_emailsecurity",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Forcepoint Email Security",
+  "description": "Google SecOps [FORCEPOINT_EMAILSECURITY] (JSON) — Forcepoint Email Security anti-phishing, AV, and DLP JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T17:30:01Z\", \"message_id\": \"<msg-20261115-01@partner.example>\", \"sender\": \"billing@external-vendor.example\", \"recipient\": \"finance@corp.example\", \"subject\": \"Updated Wire Instructions\", \"src_ip\": \"198.51.100.61\", \"action\": \"QUARANTINE\", \"threat_type\": \"Phishing\", \"spam_score\": 8.9, \"direction\": \"inbound\", \"policy\": \"Inbound-AntiPhish\", \"tls_used\": true, \"attachment_count\": 1}",
+    "{\"timestamp\": \"2026-11-15T17:30:29Z\", \"message_id\": \"<msg-20261115-02@partner.example>\", \"sender\": \"newsletter@partner.example\", \"recipient\": \"jdoe@corp.example\", \"subject\": \"November Product Digest\", \"src_ip\": \"198.51.100.32\", \"action\": \"DELIVER\", \"threat_type\": \"Clean\", \"spam_score\": 0.4, \"direction\": \"inbound\", \"policy\": \"Default-Inbound\", \"tls_used\": true, \"attachment_count\": 0}",
+    "{\"timestamp\": \"2026-11-15T17:31:14Z\", \"message_id\": \"<msg-20261115-03@partner.example>\", \"sender\": \"spoof@bad-domain.example\", \"recipient\": \"exec@corp.example\", \"subject\": \"Urgent Invoice Attached\", \"src_ip\": \"192.0.2.144\", \"action\": \"DROP\", \"threat_type\": \"Malware\", \"spam_score\": 9.8, \"direction\": \"inbound\", \"policy\": \"Inbound-AV-Sandbox\", \"tls_used\": true, \"attachment_count\": 1}",
+    "{\"timestamp\": \"2026-11-15T17:31:48Z\", \"message_id\": \"<msg-20261115-04@partner.example>\", \"sender\": \"rjohnson@corp.example\", \"recipient\": \"external@partner.example\", \"subject\": \"Exported Accounts CSV\", \"src_ip\": \"10.14.3.19\", \"action\": \"BLOCK\", \"threat_type\": \"DLP_Violation\", \"spam_score\": 0.0, \"direction\": \"outbound\", \"policy\": \"Outbound-DLP-PII\", \"tls_used\": true, \"attachment_count\": 1}",
+    "{\"timestamp\": \"2026-11-15T17:32:22Z\", \"message_id\": \"<msg-20261115-05@partner.example>\", \"sender\": \"promo@bulk-sender.example\", \"recipient\": \"sales@corp.example\", \"subject\": \"Limited Offer Discount\", \"src_ip\": \"198.51.100.99\", \"action\": \"QUARANTINE\", \"threat_type\": \"Spam\", \"spam_score\": 7.4, \"direction\": \"inbound\", \"policy\": \"Inbound-AntiSpam\", \"tls_used\": true, \"attachment_count\": 0}",
+    "{\"timestamp\": \"2026-11-15T17:33:08Z\", \"message_id\": \"<msg-20261115-06@partner.example>\", \"sender\": \"hr@corp.example\", \"recipient\": \"newhire@vendor.example\", \"subject\": \"Onboarding Welcome Packet\", \"src_ip\": \"10.20.3.12\", \"action\": \"DELIVER\", \"threat_type\": \"Clean\", \"spam_score\": 0.1, \"direction\": \"outbound\", \"policy\": \"Default-Outbound\", \"tls_used\": true, \"attachment_count\": 2}",
+    "{\"timestamp\": \"2026-11-15T17:33:45Z\", \"message_id\": \"<msg-20261115-07@partner.example>\", \"sender\": \"alerts@security-vendor.example\", \"recipient\": \"secops@corp.example\", \"subject\": \"Weekly Advisory Summary\", \"src_ip\": \"203.0.113.25\", \"action\": \"DELIVER\", \"threat_type\": \"Clean\", \"spam_score\": 0.2, \"direction\": \"inbound\", \"policy\": \"Allow-Security-Feeds\", \"tls_used\": true, \"attachment_count\": 0}"
+  ]
+}

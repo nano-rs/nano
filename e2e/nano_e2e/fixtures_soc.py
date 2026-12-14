@@ -25,7 +25,7 @@ def soc(stack: Stack) -> Iterator[soc_seed.SocData]:
     if not schema.is_ocsf():
         pytest.skip("the deep workflows seed OCSF events; this stack runs the legacy udm profile")
     if stack.target == "existing":
-        pytest.skip("the deep workflows seed through the stack's own ClickHouse (a throwaway stack only)")
+        pytest.skip("the deep workflows seed a throwaway stack only (not --target existing)")
     tag = hashlib.sha256(stack.run_id.encode()).hexdigest()[:8]
     anchor = soc_seed.existing_anchor(stack, tag)
     data, rows = soc_seed.build(tag, now=anchor)
@@ -34,10 +34,10 @@ def soc(stack: Stack) -> Iterator[soc_seed.SocData]:
     nano = Nano(stack.api_url, stack.search_url, {"X-API-Key": stack.api_key}, Journal(None))
     try:
         eventually(
-            lambda: {s: soc_count(nano, data, f'source_type="{s}"') for s in data.sources},
+            lambda: {s: soc_count(nano, data, f'metadata.log_source="{s}"') for s in data.sources},
             timeout=120,
             interval=3,
-            desc=f"the {data.total} seeded OCSF events searchable per source type",
+            desc=f"the {data.total} seeded OCSF events searchable per log source",
             ok=lambda got: got == data.by_source,
         )
         yield data

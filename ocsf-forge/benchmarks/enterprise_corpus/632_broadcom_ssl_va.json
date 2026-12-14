@@ -1,0 +1,24 @@
+{
+  "id": "broadcom_ssl_va",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Broadcom SSL Visibility Appliance",
+  "description": "Google SecOps [BROADCOM_SSL_VA] (SYSLOG) — Broadcom SSL Visibility Appliance TLS inspection syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 16:25:01 sslva01.corp.internal sslv_session: 2026-11-15T16:25:01Z src_ip=10.14.3.22 src_port=52910 dst_ip=198.51.100.41 dst_port=443 sni=\"api.partner.example\" tls_version=\"TLSv1.3\" cipher=\"TLS_AES_256_GCM_SHA384\" action=\"DECRYPT\" rule=\"Inspect-External\" cert_status=\"VALID\"",
+    "<134>Nov 15 16:25:29 sslva01.corp.internal sslv_session: 2026-11-15T16:25:29Z src_ip=10.14.3.35 src_port=54120 dst_ip=198.51.100.50 dst_port=443 sni=\"bank.finance.example\" tls_version=\"TLSv1.3\" cipher=\"TLS_AES_128_GCM_SHA256\" action=\"CUT_THROUGH\" rule=\"Bypass-Finance\" cert_status=\"VALID\"",
+    "<134>Nov 15 16:26:14 sslva01.corp.internal sslv_session: 2026-11-15T16:26:14Z src_ip=10.14.4.18 src_port=59011 dst_ip=192.0.2.144 dst_port=443 sni=\"c2-selfsigned.bad.example\" tls_version=\"TLSv1.2\" cipher=\"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\" action=\"DROP\" rule=\"Block-Untrusted-Cert\" cert_status=\"SELF_SIGNED\"",
+    "<134>Nov 15 16:26:48 sslva01.corp.internal sslv_session: 2026-11-15T16:26:48Z src_ip=10.14.5.29 src_port=51400 dst_ip=198.51.100.64 dst_port=443 sni=\"updates.vendor.example\" tls_version=\"TLSv1.3\" cipher=\"TLS_AES_256_GCM_SHA384\" action=\"DECRYPT\" rule=\"Inspect-External\" cert_status=\"VALID\"",
+    "<134>Nov 15 16:27:22 sslva01.corp.internal sslv_session: 2026-11-15T16:27:22Z src_ip=10.14.6.12 src_port=60211 dst_ip=198.51.100.91 dst_port=8443 sni=\"expired-host.bad.example\" tls_version=\"TLSv1.2\" cipher=\"TLS_RSA_WITH_AES_256_CBC_SHA\" action=\"REJECT\" rule=\"Block-Expired-Cert\" cert_status=\"EXPIRED\"",
+    "<134>Nov 15 16:28:08 sslva01.corp.internal sslv_session: 2026-11-15T16:28:08Z src_ip=10.14.7.15 src_port=53810 dst_ip=198.51.100.70 dst_port=443 sni=\"mail.saas.example\" tls_version=\"TLSv1.3\" cipher=\"TLS_CHACHA20_POLY1305_SHA256\" action=\"DECRYPT\" rule=\"Inspect-SaaS\" cert_status=\"VALID\"",
+    "<134>Nov 15 16:28:45 sslva01.corp.internal sslv_session: 2026-11-15T16:28:45Z src_ip=10.14.8.40 src_port=55410 dst_ip=203.0.113.55 dst_port=443 sni=\"health.corp.example\" tls_version=\"TLSv1.3\" cipher=\"TLS_AES_256_GCM_SHA384\" action=\"CUT_THROUGH\" rule=\"Bypass-Healthcare\" cert_status=\"VALID\""
+  ]
+}

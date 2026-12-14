@@ -26,7 +26,7 @@ from typing import Any
 HEX64 = re.compile(r"[0-9a-f]{64}")
 SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
-SEMVER = re.compile(r"v?\d+\.\d+\.\d+")
+SEMVER = re.compile(r"v?\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?")
 EPOCH = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 ROLE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 TABLE = re.compile(r"[A-Za-z0-9_.-]{1,200}")

@@ -1,0 +1,25 @@
+{
+  "id": "kaspersky_endpoint",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Kaspersky Endpoint",
+  "description": "Google SecOps [KASPERSKY_ENDPOINT] (SYSLOG) — Kaspersky Security Center / Endpoint Security RFC 5424 structured-data syslog threat events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>1 2026-11-15T06:05:11.000Z ksc01.corp.internal KES 12.6 - GNRL_EV_VIRUS_FOUND [event@23668 p1=\"C:\\Users\\m.lee\\Downloads\\dropper.exe\" p2=\"Trojan-Dropper.Win32.Agent.gen\" p3=\"wks-ops-09.corp.internal\" p4=\"10.21.4.9\" p5=\"CORP\\m.lee\" p6=\"Quarantined\" etdn=\"Malicious object detected\" hdn=\"wks-ops-09.corp.internal\" hip=\"10.21.4.9\" sha256=\"f03bc6c3a4421d0fb05ad69da12be851338df352b29345cb2d6dcebedea5cfc8\"] Event type: Malicious object detected; Result: Quarantined; Object: C:\\Users\\m.lee\\Downloads\\dropper.exe; Threat: Trojan-Dropper.Win32.Agent.gen; User: CORP\\m.lee",
+    "<134>1 2026-11-15T06:14:22.000Z ksc01.corp.internal KES 12.6 - GNRL_EV_ATTACK_DETECTED [event@23668 p1=\"198.51.100.122\" p2=\"Intrusion.Win.MS17-010.exploit\" p3=\"srv-file-03.corp.internal\" p4=\"10.40.3.13\" p5=\"NT AUTHORITY\\SYSTEM\" p6=\"Blocked\" etdn=\"Network attack blocked\" hdn=\"srv-file-03.corp.internal\" hip=\"10.40.3.13\" sha256=\"96401d62a5e2776a17a72784da520e1efedbd13365b071205a7b447016572e6d\"] Event type: Network attack blocked; Result: Blocked; Object: 198.51.100.122; Threat: Intrusion.Win.MS17-010.exploit; User: NT AUTHORITY\\SYSTEM",
+    "<134>1 2026-11-15T06:23:05.000Z ksc01.corp.internal KES 12.6 - GNRL_EV_SUSPICIOUS_OBJECT_FOUND [event@23668 p1=\"C:\\Temp\\enc_svc.exe\" p2=\"PDM:Trojan.Win32.Generic\" p3=\"wks-fin-42.corp.internal\" p4=\"10.24.4.42\" p5=\"CORP\\j.miller\" p6=\"Terminated and rolled back\" etdn=\"Suspicious ransomware behavior detected\" hdn=\"wks-fin-42.corp.internal\" hip=\"10.24.4.42\" sha256=\"be4a9783f399435a83ad50b4ab706620de82b2741832ae2551dc73feb49877fa\"] Event type: Suspicious ransomware behavior detected; Result: Terminated and rolled back; Object: C:\\Temp\\enc_svc.exe; Threat: PDM:Trojan.Win32.Generic; User: CORP\\j.miller",
+    "<134>1 2026-11-15T06:31:49.000Z ksc01.corp.internal KES 12.6 - GNRL_EV_OBJECT_BLOCKED [event@23668 p1=\"https://login-check.phish-test.example/auth\" p2=\"HEUR:Trojan.Script.Phish\" p3=\"wks-hr-15.corp.internal\" p4=\"10.22.1.15\" p5=\"CORP\\s.patel\" p6=\"Blocked\" etdn=\"Phishing URL blocked by Web Threat Protection\" hdn=\"wks-hr-15.corp.internal\" hip=\"10.22.1.15\" sha256=\"05d6cc180c1a1b98e86a4f2f99d9b0d4c12c36cbd5d40f181da2d04351ae5a38\"] Event type: Phishing URL blocked by Web Threat Protection; Result: Blocked; Object: https://login-check.phish-test.example/auth; Threat: HEUR:Trojan.Script.Phish; User: CORP\\s.patel",
+    "<134>1 2026-11-15T06:40:18.000Z ksc01.corp.internal KES 12.6 - GNRL_EV_VIRUS_FOUND [event@23668 p1=\"C:\\Users\\k.brooks\\AppData\\Local\\Temp\\mimi.dll\" p2=\"HackTool.Win64.Mimikatz.gen\" p3=\"wks-it-11.corp.internal\" p4=\"10.10.1.11\" p5=\"CORP\\k.brooks\" p6=\"Deleted\" etdn=\"Malicious object deleted\" hdn=\"wks-it-11.corp.internal\" hip=\"10.10.1.11\" sha256=\"7ca46f0b4fef845864178611dd9418ddea15001cca1b3a52df6f9fce06ce54c0\"] Event type: Malicious object deleted; Result: Deleted; Object: C:\\Users\\k.brooks\\AppData\\Local\\Temp\\mimi.dll; Threat: HackTool.Win64.Mimikatz.gen; User: CORP\\k.brooks",
+    "<134>1 2026-11-15T06:49:33.000Z ksc01.corp.internal KES 12.6 - GNRL_EV_DEVICE_BLOCKED [event@23668 p1=\"USB\\VID_0781&PID_5581\" p2=\"RemovableDrivePolicy\" p3=\"wks-eng-64.corp.internal\" p4=\"10.20.6.64\" p5=\"CORP\\m.chen\" p6=\"Blocked\" etdn=\"Unauthorized USB storage device blocked\" hdn=\"wks-eng-64.corp.internal\" hip=\"10.20.6.64\" sha256=\"16a6210572ed2c841b3083a45bde8c7ae63162f3c64956d2ab7974469ed31fcb\"] Event type: Unauthorized USB storage device blocked; Result: Blocked; Object: USB\\VID_0781&PID_5581; Threat: RemovableDrivePolicy; User: CORP\\m.chen",
+    "<134>1 2026-11-15T06:58:02.000Z ksc01.corp.internal KES 12.6 - GNRL_EV_VIRUS_FOUND [event@23668 p1=\"/tmp/.systemd-helper\" p2=\"Trojan.Linux.Mirai.bc\" p3=\"prod-api-09.corp.internal\" p4=\"10.31.9.19\" p5=\"www-data\" p6=\"Quarantined\" etdn=\"Linux malware object quarantined\" hdn=\"prod-api-09.corp.internal\" hip=\"10.31.9.19\" sha256=\"679b9b092225a6c173494fde0d0b9903db4b79a92974962bb117b0313793f1f7\"] Event type: Linux malware object quarantined; Result: Quarantined; Object: /tmp/.systemd-helper; Threat: Trojan.Linux.Mirai.bc; User: www-data"
+  ]
+}

@@ -65,6 +65,9 @@ pub struct IngestEndpoint {
     pub scheme: String,
     /// HTTP JSON through the edge: `{base_url}/ingest` (`Authorization: Bearer <token>`).
     pub nano_https_url: String,
+    /// Direct OCSF 1.x ingestion through the edge: `{base_url}/v1/direct-ocsf`
+    /// (`Authorization: Bearer <direct_ocsf_token>`).
+    pub direct_ocsf_url: String,
     /// OTLP/HTTP through the edge's `auth_request`: `{base_url}/otlp/v1/logs`.
     pub otlp_logs_url: String,
     pub otlp_traces_url: String,
@@ -90,6 +93,9 @@ pub struct IngestEndpointConfig {
     pub base_url: Option<String>,
     pub hec_port: Option<String>,
     pub hec_scheme: Option<String>,
+    /// True on `nano/spool` (`nanostore`), where the HEC listener defaults to `:18080`
+    /// instead of ClickHouse/Vector's `:8088`.
+    pub nano_ocsf_mode: bool,
 }
 
 impl IngestEndpointConfig {
@@ -100,6 +106,7 @@ impl IngestEndpointConfig {
             base_url: var(ENV_BASE_URL),
             hec_port: var(ENV_HEC_PORT),
             hec_scheme: var(ENV_HEC_SCHEME),
+            nano_ocsf_mode: nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode(),
         }
     }
 }
@@ -213,9 +220,17 @@ pub fn derive_ingest_endpoint(
         Some(s) if s == "https" => "https",
         _ => "http",
     };
-    let hec_url = format!("{hec_scheme}://{hostname}:{}", port(config.hec_port.as_deref(), 8088));
+    let default_hec_port = if config.nano_ocsf_mode
+        || nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode()
+    {
+        18080
+    } else {
+        8088
+    };
+    let hec_url = format!("{hec_scheme}://{hostname}:{}", port(config.hec_port.as_deref(), default_hec_port));
     IngestEndpoint {
         nano_https_url: format!("{base_url}/ingest"),
+        direct_ocsf_url: format!("{base_url}/v1/direct-ocsf"),
         otlp_logs_url: format!("{base_url}/otlp/v1/logs"),
         otlp_traces_url: format!("{base_url}/otlp/v1/traces"),
         otlp_metrics_url: format!("{base_url}/otlp/v1/metrics"),
@@ -253,8 +268,12 @@ pub async fn get_ingest_endpoint(
         forwarded_host: header("x-forwarded-host"),
         forwarded_proto: header("x-forwarded-proto"),
     };
+    let mut config = IngestEndpointConfig::from_env();
+    if state.nano_ocsf.is_some() {
+        config.nano_ocsf_mode = true;
+    }
     Ok(Json(derive_ingest_endpoint(
-        &IngestEndpointConfig::from_env(),
+        &config,
         &request,
         state.ingest_token_service.delivery(),
     )))
@@ -281,6 +300,39 @@ fn series_unavailable(error: String) -> ApiError {
     ApiError::ServiceUnavailable("Source health is unavailable (ClickHouse)".into())
 }
 
+async fn health_series_nano_ocsf(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    sources: &[nanosiem_core::log_sources::LogSource],
+    window_hours: i64,
+    scope: &nanosiem_core::auth::ScopeSet,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<LogSourceHealthSeries>, ApiError> {
+    use nanosiem_core::log_sources::health_series::{
+        build_all_series, read_hours, source_route_keys, HealthPolicy,
+    };
+
+    let keys: Vec<String> = sources
+        .iter()
+        .filter(|s| s.kind != "enrichment")
+        .flat_map(source_route_keys)
+        .collect();
+    let (counts, data_start) = if keys.is_empty() {
+        (Vec::new(), now)
+    } else {
+        nano.hourly_source_counts(Some(keys), read_hours(window_hours), now, scope)
+            .await
+            .map_err(|e| ApiError::ServiceUnavailable(format!("Source health failed: {e}")))?
+    };
+    Ok(build_all_series(
+        sources,
+        &counts,
+        data_start,
+        window_hours,
+        now,
+        &HealthPolicy::default(),
+    ))
+}
+
 /// Health series for every log source.
 #[utoipa::path(
     get,
@@ -301,8 +353,17 @@ pub async fn list_health_series(
 ) -> Result<Json<Vec<LogSourceHealthSeries>>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let sources = state.log_source_service.list(None).await?;
+    let window_hours = query.hours.unwrap_or(DEFAULT_SERIES_HOURS);
+    let scope = auth.effective_viewer_scope();
+    if let Some(ref nano) = state.nano_ocsf {
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        let series =
+            health_series_nano_ocsf(&scoped_nano, &sources, window_hours, &scope, chrono::Utc::now())
+                .await?;
+        return Ok(Json(series));
+    }
     let series = reader(&state)
-        .series(&sources, query.hours.unwrap_or(DEFAULT_SERIES_HOURS), &auth.effective_viewer_scope())
+        .series(&sources, window_hours, &scope)
         .await
         .map_err(series_unavailable)?;
     Ok(Json(series))
@@ -330,10 +391,24 @@ pub async fn get_health_series(
 ) -> Result<Json<Vec<LogSourceHealthSeries>>, ApiError> {
     ensure_permission(&auth, permissions::LOG_SOURCES_VIEW)?;
     let source = state.log_source_service.get(*id).await?;
-    let series = reader(&state)
-        .series(std::slice::from_ref(&source), query.hours.unwrap_or(DEFAULT_SERIES_HOURS), &auth.effective_viewer_scope())
-        .await
-        .map_err(series_unavailable)?;
+    let window_hours = query.hours.unwrap_or(DEFAULT_SERIES_HOURS);
+    let scope = auth.effective_viewer_scope();
+    let series = if let Some(ref nano) = state.nano_ocsf {
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        health_series_nano_ocsf(
+            &scoped_nano,
+            std::slice::from_ref(&source),
+            window_hours,
+            &scope,
+            chrono::Utc::now(),
+        )
+        .await?
+    } else {
+        reader(&state)
+            .series(std::slice::from_ref(&source), window_hours, &scope)
+            .await
+            .map_err(series_unavailable)?
+    };
     if series.is_empty() {
         return Err(ApiError::NotFound("Enrichment sources have no health series".into()));
     }

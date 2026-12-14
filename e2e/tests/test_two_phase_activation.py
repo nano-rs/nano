@@ -28,6 +28,7 @@ from nano_e2e.stack import Stack
 from nano_e2e.waits import INGEST_VISIBLE, eventually
 
 pytestmark = [
+    pytest.mark.clickhouse_only("inspects Vector dynamic config tree on disk"),
     pytest.mark.skipif(
         os.environ.get("NANO_E2E_TWO_PHASE") != "1",
         reason="needs a stack with VECTOR_FANIN_SLOTS=on (NANO_E2E_TWO_PHASE=1)",

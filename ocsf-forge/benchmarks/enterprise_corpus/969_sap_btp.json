@@ -1,0 +1,26 @@
+{
+  "id": "sap_btp",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Sap Business Technology Platform",
+  "description": "Google SecOps [SAP_BTP] (JSON) — SAP Business Technology Platform (BTP) Audit Log Service API JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002,
+    3005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.email_addr",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"message_uuid\":\"885ced2b-eaf2-4bde-a130-229fb04d8d12\",\"time\":\"2026-11-19T12:05:22.184Z\",\"subaccount\":\"corp-btp-prod\",\"org_id\":\"org-4412\",\"space_id\":\"spc-erp-prod\",\"category\":\"audit.security-events\",\"user\":\"admin.btp@corp.example\",\"ip\":\"198.51.100.68\",\"action\":\"role_collection_assignment\",\"object\":\"Subaccount Administrator\",\"target\":\"j.contractor@corp.example\",\"status\":\"SUCCESS\",\"service\":\"xsuaa\",\"message\":\"SAP BTP audit.security-events: role_collection_assignment on Subaccount Administrator (j.contractor@corp.example) by admin.btp@corp.example - SUCCESS\"}",
+    "{\"message_uuid\":\"d10d26b6-faa7-43af-ac6f-19bc57aab45f\",\"time\":\"2026-11-19T12:13:44.401Z\",\"subaccount\":\"corp-btp-prod\",\"org_id\":\"org-4412\",\"space_id\":\"spc-erp-prod\",\"category\":\"audit.security-events\",\"user\":\"unknown@external.example\",\"ip\":\"203.0.113.144\",\"action\":\"user_login\",\"object\":\"BTP Cockpit\",\"target\":\"unknown@external.example\",\"status\":\"FAILURE\",\"service\":\"ias\",\"message\":\"SAP BTP audit.security-events: user_login on BTP Cockpit (unknown@external.example) by unknown@external.example - FAILURE\"}",
+    "{\"message_uuid\":\"33464320-aeae-495e-a4f8-a4e86bf10685\",\"time\":\"2026-11-19T12:22:09.812Z\",\"subaccount\":\"corp-btp-prod\",\"org_id\":\"org-4412\",\"space_id\":\"spc-erp-prod\",\"category\":\"audit.configuration\",\"user\":\"cloud.ops@corp.example\",\"ip\":\"10.10.2.18\",\"action\":\"destination_update\",\"object\":\"S4HANA_RFC_DEST\",\"target\":\"S4P_100\",\"status\":\"SUCCESS\",\"service\":\"connectivity\",\"message\":\"SAP BTP audit.configuration: destination_update on S4HANA_RFC_DEST (S4P_100) by cloud.ops@corp.example - SUCCESS\"}",
+    "{\"message_uuid\":\"cd51ce2a-82c1-46e2-ae77-7a864dda55ed\",\"time\":\"2026-11-19T12:30:51.229Z\",\"subaccount\":\"corp-btp-prod\",\"org_id\":\"org-4412\",\"space_id\":\"spc-erp-prod\",\"category\":\"audit.data-access\",\"user\":\"fin.analyst@corp.example\",\"ip\":\"198.51.100.74\",\"action\":\"personal_data_read\",\"object\":\"EmployeeCompensation\",\"target\":\"batch_4412\",\"status\":\"SUCCESS\",\"service\":\"hcm-api\",\"message\":\"SAP BTP audit.data-access: personal_data_read on EmployeeCompensation (batch_4412) by fin.analyst@corp.example - SUCCESS\"}",
+    "{\"message_uuid\":\"10cf10cd-2851-48fe-a5f9-1a1651a828bc\",\"time\":\"2026-11-19T12:39:18.614Z\",\"subaccount\":\"corp-btp-prod\",\"org_id\":\"org-4412\",\"space_id\":\"spc-erp-prod\",\"category\":\"audit.security-events\",\"user\":\"admin.btp@corp.example\",\"ip\":\"198.51.100.68\",\"action\":\"service_key_create\",\"object\":\"hana-cloud-prod\",\"target\":\"svc_key_ext_01\",\"status\":\"SUCCESS\",\"service\":\"service-manager\",\"message\":\"SAP BTP audit.security-events: service_key_create on hana-cloud-prod (svc_key_ext_01) by admin.btp@corp.example - SUCCESS\"}",
+    "{\"message_uuid\":\"c73041c9-cc21-4062-ab6e-05413bccca85\",\"time\":\"2026-11-19T12:47:44.908Z\",\"subaccount\":\"corp-btp-prod\",\"org_id\":\"org-4412\",\"space_id\":\"spc-erp-prod\",\"category\":\"audit.configuration\",\"user\":\"sec.admin@corp.example\",\"ip\":\"10.10.2.15\",\"action\":\"trust_config_update\",\"object\":\"Corp-Okta-IdP\",\"target\":\"saml2-trust\",\"status\":\"SUCCESS\",\"service\":\"xsuaa\",\"message\":\"SAP BTP audit.configuration: trust_config_update on Corp-Okta-IdP (saml2-trust) by sec.admin@corp.example - SUCCESS\"}",
+    "{\"message_uuid\":\"0eb457ff-09ba-4994-a75c-02cea14ab1b0\",\"time\":\"2026-11-19T12:56:22.331Z\",\"subaccount\":\"corp-btp-prod\",\"org_id\":\"org-4412\",\"space_id\":\"spc-erp-prod\",\"category\":\"audit.data-modification\",\"user\":\"hr.admin@corp.example\",\"ip\":\"198.51.100.82\",\"action\":\"personal_data_delete\",\"object\":\"CandidateProfile\",\"target\":\"cand_88412\",\"status\":\"SUCCESS\",\"service\":\"recruiting\",\"message\":\"SAP BTP audit.data-modification: personal_data_delete on CandidateProfile (cand_88412) by hr.admin@corp.example - SUCCESS\"}"
+  ]
+}

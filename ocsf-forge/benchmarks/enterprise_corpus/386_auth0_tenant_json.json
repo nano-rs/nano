@@ -1,0 +1,23 @@
+{
+  "id": "auth0_tenant_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Auth0",
+  "description": "Google SecOps [AUTH_ZERO] (JSON) — Okta Auth0 tenant authentication and MFA log stream JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"date\":\"2026-11-28T14:22:01.214Z\",\"type\":\"s\",\"description\":\"Successful login\",\"connection\":\"Username-Password-Authentication\",\"client_name\":\"Corp Web App\",\"ip\":\"198.51.100.44\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"auth0|6500112201\",\"user_name\":\"alice@example.com\",\"log_id\":\"900202611280001\"}",
+    "{\"date\":\"2026-11-28T14:22:07.405Z\",\"type\":\"fp\",\"description\":\"Wrong email or password\",\"connection\":\"Username-Password-Authentication\",\"client_name\":\"Corp Web App\",\"ip\":\"203.0.113.77\",\"user_agent\":\"curl/8.7.1\",\"user_id\":\"auth0|6500112202\",\"user_name\":\"bob@example.com\",\"log_id\":\"900202611280002\"}",
+    "{\"date\":\"2026-11-28T14:22:13.819Z\",\"type\":\"gd_auth_succeed\",\"description\":\"MFA authentication succeeded\",\"connection\":\"enterprise-saml\",\"client_name\":\"Admin Portal\",\"ip\":\"198.51.100.18\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"samlp|6500112203\",\"user_name\":\"carol@example.com\",\"log_id\":\"900202611280003\"}",
+    "{\"date\":\"2026-11-28T14:22:19.224Z\",\"type\":\"gd_auth_rejected\",\"description\":\"MFA push rejected by user\",\"connection\":\"Username-Password-Authentication\",\"client_name\":\"Corp Web App\",\"ip\":\"192.0.2.88\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"auth0|6500112204\",\"user_name\":\"dave@example.com\",\"log_id\":\"900202611280004\"}",
+    "{\"date\":\"2026-11-28T14:22:25.630Z\",\"type\":\"limit_wc\",\"description\":\"Blocked account due to brute force\",\"connection\":\"Username-Password-Authentication\",\"client_name\":\"Corp Web App\",\"ip\":\"203.0.113.199\",\"user_agent\":\"python-requests/2.31\",\"user_id\":\"auth0|6500112205\",\"user_name\":\"eve@example.com\",\"log_id\":\"900202611280005\"}",
+    "{\"date\":\"2026-11-28T14:22:31.015Z\",\"type\":\"seacft\",\"description\":\"Successful exchange of authorization code for access token\",\"connection\":\"enterprise-oidc\",\"client_name\":\"Mobile App\",\"ip\":\"198.51.100.61\",\"user_agent\":\"MobileApp/4.1\",\"user_id\":\"oidc|6500112206\",\"user_name\":\"frank@example.com\",\"log_id\":\"900202611280006\"}",
+    "{\"date\":\"2026-11-28T14:22:38.901Z\",\"type\":\"slo\",\"description\":\"User successfully logged out\",\"connection\":\"Username-Password-Authentication\",\"client_name\":\"Corp Web App\",\"ip\":\"198.51.100.44\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"auth0|6500112201\",\"user_name\":\"alice@example.com\",\"log_id\":\"900202611280007\"}"
+  ]
+}

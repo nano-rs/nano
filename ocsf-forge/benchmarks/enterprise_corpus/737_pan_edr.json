@@ -1,0 +1,23 @@
+{
+  "id": "pan_edr",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Palo Alto Networks Traps",
+  "description": "Google SecOps [PAN_EDR] (CSV + KV) — Palo Alto Networks Traps / Cortex EDR prevention CSV logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2004,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "Timestamp,Event Type,Severity,Action,Endpoint Name,Endpoint IP,User Name,Process Name,File Hash,Module Name,Prevention Details",
+    "2026-11-15T23:25:01Z,Malware Prevention,High,Blocked,wkstn-sales-12.corp.internal,10.14.6.32,CORP\\rjohnson,invoice_macro.exe,a1b2c3d4e5f60123456789abcdef0123456789abcdef0123456789abcdef0123,Local Analysis,Malicious PE blocked before execution",
+    "2026-11-15T23:25:29Z,Exploit Prevention,Critical,Terminated,wkstn-eng-14.corp.internal,10.14.4.18,CORP\\mchen,chrome.exe,b2c3d4e5f60123456789abcdef0123456789abcdef0123456789abcdef012345,ROP Mitigation,Return-Oriented Programming chain stopped",
+    "2026-11-15T23:26:14Z,Behavioral Threat,Critical,Blocked,wkstn-fin-09.corp.internal,10.14.3.19,CORP\\alvarez,powershell.exe,c3d4e5f60123456789abcdef0123456789abcdef0123456789abcdef01234567,BTP,Credential dumping from LSASS prevented",
+    "2026-11-15T23:26:48Z,Ransomware Protection,Critical,Terminated,wkstn-hr-08.corp.internal,10.14.5.31,CORP\\mgarcia,encryptor.exe,d4e5f60123456789abcdef0123456789abcdef0123456789abcdef0123456789,Anti-Ransomware,Mass file modification blocked",
+    "2026-11-15T23:27:22Z,Child Process Protection,Medium,Alerted,srv-web-01.corp.internal,10.20.1.10,IIS_USER,cmd.exe,e5f60123456789abcdef0123456789abcdef0123456789abcdef0123456789ab,Exploit Protection,Web server spawned shell process",
+    "2026-11-15T23:28:08Z,WildFire Verdict,High,Quarantined,wkstn-mkt-04.corp.internal,10.14.8.15,CORP\\lpatel,promo_tool.dll,f60123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd,WildFire,Cloud verdict malware quarantined"
+  ]
+}

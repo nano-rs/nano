@@ -40,7 +40,7 @@ describe('DeployJobProgress', () => {
     const strip = screen.getByTestId('deploy-job-progress');
     expect(strip.dataset.state).toBe('running');
     expect(strip.textContent).toContain('Deploying');
-    expect(screen.getByTestId('deploy-job-phase').textContent).toBe('Reloading Vector');
+    expect(screen.getByTestId('deploy-job-phase').textContent).toBe('Reloading ingest pipeline');
     expect(strip.textContent).toMatch(/1[12]s/);
   });
 
@@ -50,7 +50,7 @@ describe('DeployJobProgress', () => {
         job={job({ message: 'Vector is compiling the new config (340 KiB); waited 52s of up to 180s for its verdict' })}
       />,
     );
-    expect(screen.getByTestId('deploy-job-phase').textContent).toBe('Reloading Vector');
+    expect(screen.getByTestId('deploy-job-phase').textContent).toBe('Reloading ingest pipeline');
     expect(screen.getByTestId('deploy-job-substatus').textContent).toContain('waited 52s of up to 180s');
   });
 

@@ -1,0 +1,22 @@
+{
+  "id": "crowdstrike_falcon_json",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Crowdstrike Falcon JSON",
+  "description": "Enterprise endpoint os hypervisor telemetry (JSON) for Crowdstrike Falcon JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "samples": [
+    "{\"event_simpleName\": \"ProcessRollup2\", \"ContextTimeStamp\": \"1795875721.123\", \"aid\": \"aid0001\", \"ComputerName\": \"WIN-WKSTN-01\", \"UserName\": \"alice\", \"TargetProcessId\": \"4120\", \"ParentProcessId\": \"1820\", \"ImageFileName\": \"\\\\Device\\\\HarddiskVolume3\\\\Windows\\\\System32\\\\cmd.exe\", \"CommandLine\": \"cmd.exe /c whoami /all\", \"SHA256HashData\": \"1111111111111111111111111111111111111111111111111111111111111111\", \"LocalAddressIP4\": \"10.20.1.15\"}",
+    "{\"event_simpleName\": \"ProcessRollup2\", \"ContextTimeStamp\": \"1795875725.234\", \"aid\": \"aid0002\", \"ComputerName\": \"WIN-WKSTN-02\", \"UserName\": \"diana\", \"TargetProcessId\": \"5192\", \"ParentProcessId\": \"4120\", \"ImageFileName\": \"\\\\Device\\\\HarddiskVolume3\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\", \"CommandLine\": \"powershell.exe -NoP -Enc SQBFAFgA\", \"SHA256HashData\": \"2222222222222222222222222222222222222222222222222222222222222222\", \"LocalAddressIP4\": \"10.20.5.33\"}",
+    "{\"event_simpleName\": \"NetworkConnectIP4\", \"ContextTimeStamp\": \"1795875730.345\", \"aid\": \"aid0003\", \"ComputerName\": \"WIN-WKSTN-03\", \"UserName\": \"eve\", \"ContextProcessId\": \"6102\", \"LocalAddressIP4\": \"10.20.8.41\", \"LocalPort\": \"50100\", \"RemoteAddressIP4\": \"203.0.113.199\", \"RemotePort\": \"8080\", \"Protocol\": \"6\", \"ConnectionDirection\": \"0\"}",
+    "{\"event_simpleName\": \"DnsRequest\", \"ContextTimeStamp\": \"1795875735.456\", \"aid\": \"aid0003\", \"ComputerName\": \"WIN-WKSTN-03\", \"UserName\": \"eve\", \"ContextProcessId\": \"6102\", \"DomainName\": \"c2.example.net\", \"RequestType\": \"1\", \"IP4Records\": \"203.0.113.199\"}",
+    "{\"event_simpleName\": \"UserLogon\", \"ContextTimeStamp\": \"1795875740.567\", \"aid\": \"aid0001\", \"ComputerName\": \"WIN-WKSTN-01\", \"UserName\": \"alice\", \"LogonDomain\": \"CORP\", \"LogonType\": \"10\", \"RemoteAddressIP4\": \"10.20.1.5\", \"LocalAddressIP4\": \"10.20.1.15\"}",
+    "{\"event_simpleName\": \"PeFileWritten\", \"ContextTimeStamp\": \"1795875745.678\", \"aid\": \"aid0002\", \"ComputerName\": \"WIN-WKSTN-02\", \"UserName\": \"diana\", \"ContextProcessId\": \"5192\", \"TargetFileName\": \"\\\\Device\\\\HarddiskVolume3\\\\Users\\\\diana\\\\AppData\\\\Local\\\\Temp\\\\payload.dll\", \"Size\": \"84992\", \"SHA256HashData\": \"3333333333333333333333333333333333333333333333333333333333333333\"}"
+  ]
+}

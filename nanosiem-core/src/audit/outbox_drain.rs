@@ -133,6 +133,11 @@ impl AuditOutboxDrainer {
                     return self.reschedule(tx, &all_ids, e.to_string(), outcome).await;
                 }
             };
+            let mut delivered_udm_ids: Vec<Uuid> = need_udm
+                .iter()
+                .filter(|p| present.contains(&udm_row_id(&p.event)))
+                .map(|p| p.event_id)
+                .collect();
             let to_insert: Vec<AuditEvent> = events
                 .iter()
                 .filter(|e| !present.contains(&udm_row_id(e)))
@@ -141,11 +146,62 @@ impl AuditOutboxDrainer {
             outcome.already_present = events.len() - to_insert.len();
             if !to_insert.is_empty() {
                 if let Err(e) = self.emitter.deliver_udm(&to_insert).await {
-                    return self.reschedule(tx, &all_ids, e.to_string(), outcome).await;
+                    let error = e.to_string();
+                    if !super::outbox::is_deterministic_poison_error(&error) {
+                        if !delivered_udm_ids.is_empty() {
+                            SecurityAuditOutbox::mark_udm_delivered(&mut tx, &delivered_udm_ids)
+                                .await?;
+                        }
+                        let retry_ids: Vec<Uuid> = to_insert.iter().map(|ev| ev.event_id).collect();
+                        return self.reschedule(tx, &retry_ids, error, outcome).await;
+                    }
+                    // Deterministic payload/schema error: isolate rows individually so healthy
+                    // sibling rows deliver immediately and only proven poison rows quarantine.
+                    let mut transient_ids = Vec::new();
+                    let mut failed_count = 0usize;
+                    let mut last_err = Some(error);
+                    for ev in &to_insert {
+                        match self.emitter.deliver_udm(std::slice::from_ref(ev)).await {
+                            Ok(()) => delivered_udm_ids.push(ev.event_id),
+                            Err(single_err) => {
+                                let single_msg = single_err.to_string();
+                                failed_count += 1;
+                                if super::outbox::is_deterministic_poison_error(&single_msg) {
+                                    SecurityAuditOutbox::quarantine_poison_row(
+                                        &mut tx,
+                                        ev.event_id,
+                                        &single_msg,
+                                    )
+                                    .await?;
+                                } else {
+                                    transient_ids.push(ev.event_id);
+                                }
+                                last_err = Some(single_msg);
+                            }
+                        }
+                    }
+                    if !transient_ids.is_empty() {
+                        SecurityAuditOutbox::record_retry(
+                            &mut tx,
+                            &transient_ids,
+                            last_err.as_deref().unwrap_or("transient delivery error"),
+                        )
+                        .await?;
+                    }
+                    if !delivered_udm_ids.is_empty() {
+                        SecurityAuditOutbox::mark_udm_delivered(&mut tx, &delivered_udm_ids).await?;
+                    }
+                    outcome.failed += failed_count;
+                    if failed_count > 0 {
+                        outcome.error = last_err;
+                    }
+                } else {
+                    delivered_udm_ids.extend(to_insert.iter().map(|ev| ev.event_id));
+                    SecurityAuditOutbox::mark_udm_delivered(&mut tx, &delivered_udm_ids).await?;
                 }
+            } else if !delivered_udm_ids.is_empty() {
+                SecurityAuditOutbox::mark_udm_delivered(&mut tx, &delivered_udm_ids).await?;
             }
-            let ids: Vec<Uuid> = need_udm.iter().map(|p| p.event_id).collect();
-            SecurityAuditOutbox::mark_udm_delivered(&mut tx, &ids).await?;
         }
 
         // OCSF mirror half.
@@ -164,7 +220,18 @@ impl AuditOutboxDrainer {
                         let error = e.to_string();
                         SecurityAuditOutbox::record_retry(&mut tx, &ids, &error).await?;
                         outcome.failed = ids.len();
-                        outcome.error = Some(error);
+                        outcome.error = Some(error.clone());
+                        let target = if self.emitter.uses_nano_ocsf() {
+                            "nano/spool"
+                        } else {
+                            "ClickHouse"
+                        };
+                        tracing::warn!(
+                            rows = ids.len(),
+                            error = %error,
+                            target,
+                            "Security-critical audit events still undeliverable; retry scheduled"
+                        );
                         outcome.delivered =
                             SecurityAuditOutbox::finalize_delivered(&mut tx, &all_ids, ocsf_required)
                                 .await?;
@@ -172,6 +239,11 @@ impl AuditOutboxDrainer {
                         return Ok(outcome);
                     }
                 };
+                let mut delivered_ocsf_ids: Vec<Uuid> = need_ocsf
+                    .iter()
+                    .filter(|p| present.contains(&p.event_id))
+                    .map(|p| p.event_id)
+                    .collect();
                 let to_insert: Vec<AuditEvent> = events
                     .iter()
                     .filter(|e| !present.contains(&e.event_id))
@@ -187,11 +259,77 @@ impl AuditOutboxDrainer {
                     Ok(()) => SecurityAuditOutbox::mark_ocsf_delivered(&mut tx, &ids).await?,
                     Err(e) => {
                         // The UDM stamps above still commit; only the mirror
-                        // half is retried.
+                        // half is retried or isolated per-row on poison errors.
                         let error = e.to_string();
-                        SecurityAuditOutbox::record_retry(&mut tx, &ids, &error).await?;
-                        outcome.failed = ids.len();
-                        outcome.error = Some(error);
+                        let target = if self.emitter.uses_nano_ocsf() {
+                            "nano/spool"
+                        } else {
+                            "ClickHouse"
+                        };
+                        if !super::outbox::is_deterministic_poison_error(&error) {
+                            if !delivered_ocsf_ids.is_empty() {
+                                SecurityAuditOutbox::mark_ocsf_delivered(
+                                    &mut tx,
+                                    &delivered_ocsf_ids,
+                                )
+                                .await?;
+                            }
+                            let retry_ids: Vec<Uuid> =
+                                to_insert.iter().map(|ev| ev.event_id).collect();
+                            SecurityAuditOutbox::record_retry(&mut tx, &retry_ids, &error).await?;
+                            tracing::warn!(
+                                rows = retry_ids.len(),
+                                error = %error,
+                                target,
+                                "Security-critical audit events still undeliverable; retry scheduled"
+                            );
+                            outcome.failed += retry_ids.len();
+                            outcome.error = Some(error);
+                        } else {
+                            let mut transient_ids = Vec::new();
+                            let mut failed_count = 0usize;
+                            let mut last_err = Some(error);
+                            for ev in &to_insert {
+                                match self.emitter.deliver_ocsf(std::slice::from_ref(ev)).await {
+                                    Ok(()) => delivered_ocsf_ids.push(ev.event_id),
+                                    Err(single_err) => {
+                                        let single_msg = single_err.to_string();
+                                        failed_count += 1;
+                                        if super::outbox::is_deterministic_poison_error(&single_msg)
+                                        {
+                                            SecurityAuditOutbox::quarantine_poison_row(
+                                                &mut tx,
+                                                ev.event_id,
+                                                &single_msg,
+                                            )
+                                            .await?;
+                                        } else {
+                                            transient_ids.push(ev.event_id);
+                                        }
+                                        last_err = Some(single_msg);
+                                    }
+                                }
+                            }
+                            if !transient_ids.is_empty() {
+                                SecurityAuditOutbox::record_retry(
+                                    &mut tx,
+                                    &transient_ids,
+                                    last_err.as_deref().unwrap_or("transient delivery error"),
+                                )
+                                .await?;
+                            }
+                            if !delivered_ocsf_ids.is_empty() {
+                                SecurityAuditOutbox::mark_ocsf_delivered(
+                                    &mut tx,
+                                    &delivered_ocsf_ids,
+                                )
+                                .await?;
+                            }
+                            outcome.failed += failed_count;
+                            if failed_count > 0 {
+                                outcome.error = last_err;
+                            }
+                        }
                     }
                 }
             }
@@ -201,10 +339,16 @@ impl AuditOutboxDrainer {
             SecurityAuditOutbox::finalize_delivered(&mut tx, &all_ids, ocsf_required).await?;
         tx.commit().await?;
         if outcome.delivered > 0 {
+            let target = if self.emitter.uses_nano_ocsf() {
+                "nano/spool"
+            } else {
+                "ClickHouse"
+            };
             tracing::info!(
                 delivered = outcome.delivered,
                 already_present = outcome.already_present,
-                "Delivered deferred security-critical audit events to ClickHouse"
+                target,
+                "Delivered deferred security-critical audit events"
             );
             metrics::counter!("nanosiem_audit_outbox_delivered_total").increment(outcome.delivered);
         }
@@ -220,10 +364,16 @@ impl AuditOutboxDrainer {
     ) -> Result<DrainOutcome, sqlx::Error> {
         SecurityAuditOutbox::record_retry(&mut tx, ids, &error).await?;
         tx.commit().await?;
+        let target = if self.emitter.uses_nano_ocsf() {
+            "nano/spool"
+        } else {
+            "ClickHouse"
+        };
         tracing::warn!(
             rows = ids.len(),
             error = %error,
-            "Security-critical audit events still undeliverable to ClickHouse; retry scheduled"
+            target,
+            "Security-critical audit events still undeliverable; retry scheduled"
         );
         outcome.failed = ids.len();
         outcome.error = Some(error);
@@ -263,7 +413,9 @@ impl AuditOutboxDrainer {
             return;
         }
 
-        let severity = if stats.oldest_pending_age_secs.unwrap_or(0) >= CRITICAL_BACKLOG_AGE_SECS {
+        let severity = if stats.dead_lettered > 0
+            || stats.oldest_pending_age_secs.unwrap_or(0) >= CRITICAL_BACKLOG_AGE_SECS
+        {
             HealthSeverity::Critical
         } else {
             HealthSeverity::High
@@ -277,7 +429,7 @@ impl AuditOutboxDrainer {
         if !due {
             return;
         }
-        let event = backlog_health_event(stats, severity);
+        let event = backlog_health_event_for_target(stats, severity, self.emitter.uses_nano_ocsf());
         match self.health.publish(&event).await {
             Ok(_) => {
                 state.active = true;
@@ -292,18 +444,20 @@ impl AuditOutboxDrainer {
     /// delivered rows past retention.
     pub fn start(self: Arc<Self>, shutdown: ShutdownToken) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut last_prune = std::time::Instant::now() - Duration::from_secs(3600);
+            // Carbon-32 P0-2: never subtract 3600s from `Instant::now()` (panics on fresh hosts
+            // with kernel monotonic uptime < 1 hour).
+            let mut last_prune: Option<std::time::Instant> = None;
             loop {
                 if let Err(e) = self.tick().await {
                     tracing::warn!(error = %e, "Audit outbox drain tick failed");
                 }
-                if last_prune.elapsed() >= Duration::from_secs(3600) {
+                if last_prune.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
                     match self.outbox.prune_delivered().await {
                         Ok(n) if n > 0 => tracing::info!(rows = n, "Pruned delivered security audit outbox rows past retention"),
                         Ok(_) => {}
                         Err(e) => tracing::warn!(error = %e, "Audit outbox prune failed"),
                     }
-                    last_prune = std::time::Instant::now();
+                    last_prune = Some(std::time::Instant::now());
                 }
                 if shutdown
                     .run_until_cancelled(tokio::time::sleep(self.interval))
@@ -319,16 +473,43 @@ impl AuditOutboxDrainer {
 
 /// The `system_health_events` condition for an undelivered backlog.
 pub fn backlog_health_event(stats: &AuditOutboxStats, severity: HealthSeverity) -> PublishHealthEvent {
+    backlog_health_event_for_target(stats, severity, false)
+}
+
+/// Target-aware variant of [`backlog_health_event`] (`nano/spool` vs `ClickHouse`).
+pub fn backlog_health_event_for_target(
+    stats: &AuditOutboxStats,
+    severity: HealthSeverity,
+    uses_nano_ocsf: bool,
+) -> PublishHealthEvent {
     let age_min = stats.oldest_pending_age_secs.unwrap_or(0) / 60;
+    let target = if uses_nano_ocsf { "nano/spool" } else { "ClickHouse" };
+    let remediation = if uses_nano_ocsf {
+        "Check nano/spool health (memory limit, disk pressure, ingest availability). \
+         Delivery resumes on its own once nano/spool accepts writes."
+    } else {
+        "Check ClickHouse health (memory limit / MEMORY_LIMIT_EXCEEDED, disk, availability). \
+         Delivery resumes on its own once ClickHouse accepts inserts."
+    };
+    let dead_letter_note = if stats.dead_lettered > 0 {
+        format!(
+            " {} row(s) exhausted the {} attempt dead-letter cap and were quarantined from \
+             automatic retries (retained durably in PostgreSQL).",
+            stats.dead_lettered,
+            super::outbox::MAX_OUTBOX_ATTEMPTS,
+        )
+    } else {
+        String::new()
+    };
     let mut event = PublishHealthEvent::new(
         BACKLOG_HEALTH_DEDUP_KEY,
         HealthCategory::Storage,
         severity,
-        "Security audit events are not reaching ClickHouse",
+        format!("Security audit events are not reaching {target}"),
         format!(
             "{} security-critical audit event(s) are recorded in PostgreSQL but not yet in \
-             ClickHouse (oldest {} min). They are safe and will be delivered automatically; \
-             until then audit search and the audit page are missing them. Last ClickHouse \
+             {target} (oldest {} min). They are safe and will be delivered automatically; \
+             until then audit search and the audit page are missing them.{dead_letter_note} Last {target} \
              error: {}",
             stats.overdue,
             age_min,
@@ -339,10 +520,6 @@ pub fn backlog_health_event(stats: &AuditOutboxStats, severity: HealthSeverity) 
     );
     event.resource_name = Some("security_audit_events".to_string());
     event.diagnostic_context = serde_json::to_value(stats).unwrap_or_default();
-    event.remediation = Some(
-        "Check ClickHouse health (memory limit / MEMORY_LIMIT_EXCEEDED, disk, availability). \
-         Delivery resumes on its own once ClickHouse accepts inserts."
-            .to_string(),
-    );
+    event.remediation = Some(remediation.to_string());
     event
 }

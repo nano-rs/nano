@@ -1,0 +1,23 @@
+{
+  "id": "delinea_pam_syslog_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Delinea PAM",
+  "description": "Google SecOps [DELINEA_PAM] (SYSLOG + CSV) — Delinea PAM privileged vault authentication and checkout syslog+CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 delinea-ss-01 DelineaPAM: 2026-11-28T14:22:01Z,SecretServer,LoginSuccess,alice@example.com,10.20.1.15,Vault-Prod,Portal,SUCCESS,MFA Verified",
+    "<132>Nov 28 14:22:07 delinea-ss-01 DelineaPAM: 2026-11-28T14:22:07Z,SecretServer,LoginFailed,bob@example.com,203.0.113.77,Vault-Prod,Portal,FAILURE,Invalid Credentials",
+    "<134>Nov 28 14:22:13 delinea-ss-01 DelineaPAM: 2026-11-28T14:22:13Z,SecretServer,SecretCheckout,adm_carol@example.com,10.20.0.45,Vault-Prod,Root-SSH-DB01,SUCCESS,Ticket INC-4410",
+    "<134>Nov 28 14:22:19 delinea-ss-01 DelineaPAM: 2026-11-28T14:22:19Z,SecretServer,SecretViewed,adm_dave@example.com,10.20.0.42,Vault-Prod,AWS-BreakGlass-Admin,SUCCESS,Dual Control Approved",
+    "<132>Nov 28 14:22:25 delinea-ss-01 DelineaPAM: 2026-11-28T14:22:25Z,SecretServer,AccessDenied,eve@example.com,10.20.8.41,Vault-Prod,Domain-Admin-Cred,DENIED,Insufficient Permissions",
+    "<134>Nov 28 14:22:31 delinea-ss-01 DelineaPAM: 2026-11-28T14:22:31Z,SecretServer,PasswordRotated,svc_rotator@example.com,10.20.0.20,Vault-Prod,Root-SSH-DB01,SUCCESS,Auto-Rotation Completed",
+    "<134>Nov 28 14:22:38 delinea-ss-01 DelineaPAM: 2026-11-28T14:22:38Z,SecretServer,SessionEnded,adm_carol@example.com,10.20.0.45,Vault-Prod,Root-SSH-DB01,SUCCESS,SSH Proxy Session Closed"
+  ]
+}

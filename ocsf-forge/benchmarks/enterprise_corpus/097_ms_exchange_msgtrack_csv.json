@@ -1,0 +1,26 @@
+{
+  "id": "ms_exchange_msgtrack_csv",
+  "category": "email_mta",
+  "vendor": "Microsoft Exchange Msgtrack",
+  "description": "Enterprise email mta telemetry (TSV/CSV/Pipe/ELFF) for Microsoft Exchange Msgtrack [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "#Software: Microsoft Exchange Server",
+    "#Version: 15.02.1544.004",
+    "#Log-type: Message Tracking Log",
+    "#Fields: date-time,client-ip,client-hostname,server-ip,server-hostname,source-context,connector-id,source,event-id,internal-message-id,message-id,network-message-id,recipient-address,recipient-status,total-bytes,recipient-count,related-recipient-address,reference,message-subject,sender-address,return-path,message-info,directionality,tenant-id,original-client-ip,original-server-ip,custom-data",
+    "2026-11-28T14:22:01.123Z,203.0.113.25,mail.vendor.example.org,10.20.3.10,EXCH-MBX-01,08DC1234,Default Frontend EXCH-MBX-01,SMTP,RECEIVE,10001,<msg01@vendor.example.org>,11111111-0001-0001-0001-000000000001,alice@corp.example.com,,14820,1,,,Q4 Contract Review,partner@vendor.example.org,partner@vendor.example.org,,Incoming,,203.0.113.25,10.20.3.10,S:InboundProxyProbeName=none",
+    "2026-11-28T14:22:02.234Z,10.20.3.10,EXCH-MBX-01,10.20.3.10,EXCH-MBX-01,08DC1234,,STOREDRIVER,DELIVER,10001,<msg01@vendor.example.org>,11111111-0001-0001-0001-000000000001,alice@corp.example.com,,14820,1,,,Q4 Contract Review,partner@vendor.example.org,partner@vendor.example.org,,Incoming,,203.0.113.25,10.20.3.10,S:MailboxDatabaseName=MDB01",
+    "2026-11-28T14:22:08.345Z,10.20.3.11,EXCH-MBX-02,198.51.100.30,mx.external.example.com,08DC1235,Outbound Internet,SMTP,SEND,10002,<msg02@corp.example.com>,11111111-0001-0001-0001-000000000002,client@external.example.com,250 2.0.0 Ok,8910,1,,,Project Update,charlie@corp.example.com,charlie@corp.example.com,,Originating,,10.20.1.18,10.20.3.11,S:TlsProtocol=TLS1_3",
+    "2026-11-28T14:22:12.456Z,192.0.2.77,unknown,10.20.3.10,EXCH-MBX-01,08DC1236,Default Frontend EXCH-MBX-01,SMTP,FAIL,10003,<msg03@phish.example.net>,11111111-0001-0001-0001-000000000003,bob@corp.example.com,550 5.7.1 Message rejected as spam,4210,1,,,Urgent Wire,spoof@phish.example.net,spoof@phish.example.net,,Incoming,,192.0.2.77,10.20.3.10,S:SpamVerdict=High",
+    "2026-11-28T14:22:18.567Z,10.20.1.15,LAPTOP-ALICE,10.20.3.10,EXCH-MBX-01,08DC1237,,STOREDRIVER,SUBMIT,10004,<msg04@corp.example.com>,11111111-0001-0001-0001-000000000004,dave@corp.example.com,,3120,1,,,Weekly Standup Notes,alice@corp.example.com,alice@corp.example.com,,Originating,,10.20.1.15,10.20.3.10,S:ItemEntryId=0001",
+    "2026-11-28T14:22:24.678Z,10.20.3.10,EXCH-MBX-01,10.20.3.10,EXCH-MBX-01,08DC1238,,AGENT,DROP,10005,<msg05@malware.example.net>,11111111-0001-0001-0001-000000000005,eve@corp.example.com,550 5.7.509 Malware detected,65400,1,,,Shipment.zip,bad@malware.example.net,bad@malware.example.net,,Incoming,,203.0.113.88,10.20.3.10,S:MalwareName=Trojan.Gen"
+  ]
+}

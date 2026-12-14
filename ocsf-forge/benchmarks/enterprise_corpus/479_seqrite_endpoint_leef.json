@@ -1,0 +1,23 @@
+{
+  "id": "seqrite_endpoint_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "Seqrite Endpoint Security (EPS)",
+  "description": "Google SecOps [SEQRITE_ENDPOINT] (LEEF) — Seqrite Endpoint Security EPS antivirus and DLP alert LEEF 1.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 eps-srv-01.corp.example.com LEEF:1.0|Seqrite|Endpoint Security|8.2|MalwareDetected|devTime=Nov 28 2026 14:22:01\tsev=8\tcat=AntiVirus\tsrc=10.20.1.18\tidentHostName=WKSTN-CAROL03\tusrName=CORP\\carol\tfileName=crack_keygen.exe\tfilePath=C:\\Users\\carol\\Downloads\\crack_keygen.exe\tact=Quarantined\tthreatName=Trojan.GenericKD.44120\tmsg=Real-time scanner quarantined malicious file",
+    "<130>Nov 28 14:22:07 eps-srv-01.corp.example.com LEEF:1.0|Seqrite|Endpoint Security|8.2|RansomwareBlocked|devTime=Nov 28 2026 14:22:07\tsev=10\tcat=AntiRansomware\tsrc=10.20.8.41\tidentHostName=WKSTN-EVE05\tusrName=CORP\\eve\tfileName=crypt_svc.exe\tfilePath=C:\\Temp\\crypt_svc.exe\tact=Blocked\tthreatName=Ransom.Behavioral.Encryptor\tmsg=Mass file encryption behavior terminated",
+    "<132>Nov 28 14:22:13 eps-srv-01.corp.example.com LEEF:1.0|Seqrite|Endpoint Security|8.2|IDSAlert|devTime=Nov 28 2026 14:22:13\tsev=7\tcat=IDS\tsrc=203.0.113.77\tdst=10.20.2.10\tidentHostName=SRV-WEB-01\tusrName=SYSTEM\tact=Blocked\tthreatName=TCP_Port_Scan\tmsg=Inbound TCP port scan blocked by host firewall",
+    "<132>Nov 28 14:22:19 eps-srv-01.corp.example.com LEEF:1.0|Seqrite|Endpoint Security|8.2|PhishingBlocked|devTime=Nov 28 2026 14:22:19\tsev=6\tcat=WebSecurity\tsrc=10.20.2.21\tidentHostName=WKSTN-BOB02\tusrName=CORP\\bob\turl=http://phish.example.org/login\tact=Blocked\tthreatName=Phishing.URL.Match\tmsg=Web protection blocked phishing domain",
+    "<134>Nov 28 14:22:25 eps-srv-01.corp.example.com LEEF:1.0|Seqrite|Endpoint Security|8.2|USBBlocked|devTime=Nov 28 2026 14:22:25\tsev=5\tcat=DeviceControl\tsrc=10.20.2.25\tidentHostName=WKSTN-DAVE04\tusrName=CORP\\dave\tfileName=USB_MASS_STORAGE\tact=Blocked\tthreatName=UnauthorizedRemovableMedia\tmsg=USB mass storage device blocked by policy",
+    "<132>Nov 28 14:22:31 eps-srv-01.corp.example.com LEEF:1.0|Seqrite|Endpoint Security|8.2|MalwareDetected|devTime=Nov 28 2026 14:22:31\tsev=9\tcat=AntiVirus\tsrc=10.20.4.12\tidentHostName=WKSTN-FRANK06\tusrName=CORP\\frank\tfileName=macro_invoice.xlsm\tfilePath=C:\\Users\\frank\\Downloads\\macro_invoice.xlsm\tact=Deleted\tthreatName=VBA.Downloader.Agent\tmsg=Malicious spreadsheet deleted during scan",
+    "<132>Nov 28 14:22:38 eps-srv-01.corp.example.com LEEF:1.0|Seqrite|Endpoint Security|8.2|BehavioralDetection|devTime=Nov 28 2026 14:22:38\tsev=8\tcat=BehaviorDetection\tsrc=10.20.1.32\tidentHostName=WKSTN-GRACE07\tusrName=CORP\\grace\tfileName=powershell.exe\tfilePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\tact=Blocked\tthreatName=Suspicious.Script.Execution\tmsg=Encoded PowerShell script blocked"
+  ]
+}

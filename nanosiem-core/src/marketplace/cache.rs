@@ -73,6 +73,23 @@ const COVERAGE_CACHE_KEY_PREFIX: &str = "marketplace:coverage:v3";
 /// version.
 const COVERAGE_CAPABILITY_CONTEXT: &str = "enrichments:view+search:execute";
 
+/// Bound on one Redis round trip. While Valkey is down the
+/// `ConnectionManager` parks every command on its reconnect future (about
+/// 12 s with the default 6 retries); without this bound the coverage hero
+/// stalled for the whole outage instead of treating it as a cache miss.
+const REDIS_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+
+async fn bounded<T>(
+    op: impl std::future::Future<Output = redis::RedisResult<T>>,
+) -> redis::RedisResult<T> {
+    tokio::time::timeout(REDIS_OP_TIMEOUT, op).await.unwrap_or_else(|_| {
+        Err(redis::RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "marketplace_coverage_cache: Redis command timed out",
+        )))
+    })
+}
+
 /// Build a Redis-safe, stable partition key from the caller's canonical
 /// effective source deny-set. `BTreeSet` iteration is stable, and each source is
 /// length-prefixed before hashing so delimiter-bearing names cannot collide.
@@ -125,16 +142,26 @@ impl MarketplaceCoverageCache {
     /// be established. Mirrors `PresenceTracker::try_with_redis_url` so the
     /// `nanosiem-api` startup code stays out of the redis crate's surface.
     pub async fn try_with_redis_url(redis_url: &str) -> Self {
+        let redacted = redact_redis_url_for_log(redis_url);
         match redis::Client::open(redis_url) {
-            Ok(client) => match ConnectionManager::new(client).await {
-                Ok(conn) => Self::with_redis(conn),
-                Err(err) => {
-                    warn!(redis_url, error = %err, "marketplace_coverage_cache: Redis ConnectionManager failed; cache disabled");
+            Ok(client) => match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                ConnectionManager::new(client),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => Self::with_redis(conn),
+                Ok(Err(err)) => {
+                    warn!(redis_url = %redacted, error = %err, "marketplace_coverage_cache: Redis ConnectionManager failed; cache disabled");
+                    Self::new()
+                }
+                Err(_) => {
+                    warn!(redis_url = %redacted, "marketplace_coverage_cache: Redis ConnectionManager timed out after 5s; cache disabled");
                     Self::new()
                 }
             },
             Err(err) => {
-                warn!(redis_url, error = %err, "marketplace_coverage_cache: invalid Redis URL; cache disabled");
+                warn!(redis_url = %redacted, error = %err, "marketplace_coverage_cache: invalid Redis URL; cache disabled");
                 Self::new()
             }
         }
@@ -152,8 +179,9 @@ impl MarketplaceCoverageCache {
         }
 
         let redis = self.redis.as_ref()?;
-        let mut conn = redis.lock().await;
-        let payload: Option<String> = match conn.get(&key).await {
+        // Clone the multiplexed manager so callers never queue on the lock.
+        let mut conn = redis.lock().await.clone();
+        let payload: Option<String> = match bounded(conn.get(&key)).await {
             Ok(p) => p,
             Err(err) => {
                 debug!(error = %err, key, "marketplace_coverage_cache: GET failed");
@@ -191,9 +219,9 @@ impl MarketplaceCoverageCache {
                 return;
             }
         };
-        let mut conn = redis.lock().await;
-        let result: redis::RedisResult<()> = conn.set_ex(&key, json, COVERAGE_CACHE_TTL_SECS).await;
-        drop(conn);
+        let mut conn = redis.lock().await.clone();
+        let result: redis::RedisResult<()> =
+            bounded(conn.set_ex(&key, json, COVERAGE_CACHE_TTL_SECS)).await;
         if let Err(err) = result {
             warn!(error = %err, key, "marketplace_coverage_cache: SETEX failed");
         }
@@ -212,12 +240,21 @@ impl MarketplaceCoverageCache {
         let Some(redis) = self.redis.as_ref() else {
             return;
         };
-        let mut conn = redis.lock().await;
-        let result: redis::RedisResult<()> = conn.del(&key).await;
-        drop(conn);
+        let mut conn = redis.lock().await.clone();
+        let result: redis::RedisResult<()> = bounded(conn.del(&key)).await;
         if let Err(err) = result {
             warn!(error = %err, key, "marketplace_coverage_cache: DEL failed");
         }
+    }
+}
+
+fn redact_redis_url_for_log(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, host_part)) => format!("{scheme}://***@{host_part}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
     }
 }
 

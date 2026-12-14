@@ -1,0 +1,24 @@
+{
+  "id": "mikrotik_routeros_firewall_syslog",
+  "category": "mikrotik_routeros",
+  "vendor": "Mikrotik Routeros Firewall",
+  "description": "Enterprise mikrotik routeros telemetry (Syslog prose) for Mikrotik Routeros Firewall [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 rb5009-edge-01 firewall,info forward: in:ether1 out:bridge, connection-state:new src-mac 00:11:22:33:44:55, proto TCP (SYN), 10.20.1.15:51422->198.51.100.44:443, len 60",
+    "<132>Nov 28 14:22:05 rb5009-edge-01 firewall,info drop-wan-in input: in:sfp-sfpplus1 out:(unknown 0), connection-state:new src-mac aa:bb:cc:dd:ee:01, proto TCP (SYN), 203.0.113.77:44100->198.51.100.1:22, len 60",
+    "<134>Nov 28 14:22:10 rb5009-edge-01 firewall,info forward: in:bridge-lan out:sfp-sfpplus1, connection-state:established,snat src-mac 00:11:22:33:44:66, proto TCP (ACK,FIN), 10.20.1.25:55210->198.51.100.88:8443, NAT (10.20.1.25:55210->192.0.2.10:55210)->198.51.100.88:8443, len 52",
+    "<134>Nov 28 14:22:15 rb5009-edge-01 firewall,info forward: in:bridge-lan out:ether1, connection-state:new src-mac 00:11:22:33:44:77, proto UDP, 10.20.1.18:53011->192.0.2.53:53, len 74",
+    "<132>Nov 28 14:22:20 rb5009-edge-01 firewall,info block-lateral forward: in:vlan20-corp out:vlan90-db, connection-state:new src-mac 00:11:22:33:44:88, proto TCP (SYN), 10.20.5.33:49880->10.20.9.5:445, len 60",
+    "<134>Nov 28 14:22:25 rb5009-edge-01 firewall,info input: in:ether1 out:(unknown 0), connection-state:new src-mac aa:bb:cc:dd:ee:02, proto ICMP (type 8, code 0), 192.0.2.88->198.51.100.1, len 84",
+    "<132>Nov 28 14:22:30 rb5009-edge-01 firewall,info drop-c2-egress forward: in:vlan20-corp out:sfp-sfpplus1, connection-state:new,snat src-mac 00:11:22:33:44:99, proto TCP (SYN), 10.20.8.41:50100->203.0.113.199:8080, NAT (10.20.8.41:50100->192.0.2.10:50100)->203.0.113.199:8080, len 60",
+    "<134>Nov 28 14:22:35 rb5009-edge-01 firewall,info output: in:(unknown 0) out:sfp-sfpplus1, connection-state:new proto UDP, 198.51.100.1:41902->192.0.2.123:123, len 76"
+  ]
+}

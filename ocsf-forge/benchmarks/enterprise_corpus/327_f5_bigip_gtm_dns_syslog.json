@@ -1,0 +1,23 @@
+{
+  "id": "f5_bigip_gtm_dns_syslog",
+  "category": "proxies_waf_sase",
+  "vendor": "F5 BIG-IP Gtm",
+  "description": "Enterprise proxies waf sase telemetry (Syslog prose) for F5 BIG-IP Gtm [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 f5-gtm-01.corp.example.com tmm[2100]: 2026-11-28 14:22:01 f5-gtm-01 qid 41021 from 203.0.113.50#51234: view external: query: api.example.com IN A +E (198.51.100.53%0)",
+    "<134>Nov 28 14:22:01 f5-gtm-01.corp.example.com tmm[2100]: 2026-11-28 14:22:01 f5-gtm-01 qid 41021 to 203.0.113.50#51234: [NOERROR qr aa rd] response: api.example.com. 60 IN A 198.51.100.44;",
+    "<134>Nov 28 14:22:06 f5-gtm-01.corp.example.com tmm[2100]: 2026-11-28 14:22:06 f5-gtm-01 qid 41022 from 192.0.2.88#48811: view external: query: cdn.example.org IN AAAA +E (198.51.100.53%0)",
+    "<134>Nov 28 14:22:06 f5-gtm-01.corp.example.com tmm[2100]: 2026-11-28 14:22:06 f5-gtm-01 qid 41022 to 192.0.2.88#48811: [NOERROR qr aa] response: cdn.example.org. 120 IN AAAA 2001:db8::10;",
+    "<132>Nov 28 14:22:12 f5-gtm-01.corp.example.com tmm[2100]: 2026-11-28 14:22:12 f5-gtm-01 qid 41023 from 203.0.113.77#44100: view external: query: nonexistent.example.net IN A + (198.51.100.53%0)",
+    "<132>Nov 28 14:22:12 f5-gtm-01.corp.example.com tmm[2100]: 2026-11-28 14:22:12 f5-gtm-01 qid 41023 to 203.0.113.77#44100: [NXDOMAIN qr aa] response: ;",
+    "<134>Nov 28 14:22:18 f5-gtm-02.corp.example.com tmm[2101]: 2026-11-28 14:22:18 f5-gtm-02 qid 41024 from 10.20.1.15#53011: view internal: query: app.corp.example.com IN A +E (10.20.0.53%0)"
+  ]
+}

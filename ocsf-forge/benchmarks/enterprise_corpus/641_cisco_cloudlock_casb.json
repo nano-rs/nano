@@ -1,0 +1,23 @@
+{
+  "id": "cisco_cloudlock_casb",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Cisco CloudLock",
+  "description": "Google SecOps [CISCO_CLOUDLOCK_CASB] (JSON) — Cisco CloudLock CASB DLP and cloud UEBA incident JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    6001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\": \"cl-inc-88410\", \"created_at\": \"2026-11-15T16:45:01Z\", \"updated_at\": \"2026-11-15T16:45:04Z\", \"severity\": \"HIGH\", \"incident_status\": \"NEW\", \"platform\": \"Google Drive\", \"policy_name\": \"PCI-Card-Data-Exposure\", \"actor_email\": \"alvarez@corp.example\", \"actor_ip\": \"10.14.2.50\", \"entity_name\": \"Q4_Billing_Export.xlsx\", \"exposure\": \"PUBLIC\", \"action\": \"QUARANTINE\"}",
+    "{\"id\": \"cl-inc-88411\", \"created_at\": \"2026-11-15T16:45:29Z\", \"updated_at\": \"2026-11-15T16:45:32Z\", \"severity\": \"CRITICAL\", \"incident_status\": \"NEW\", \"platform\": \"Microsoft 365\", \"policy_name\": \"UEBA-Impossible-Travel\", \"actor_email\": \"rjohnson@corp.example\", \"actor_ip\": \"198.51.100.91\", \"entity_name\": \"O365-Login-Session\", \"exposure\": \"EXTERNAL\", \"action\": \"ALERT\"}",
+    "{\"id\": \"cl-inc-88412\", \"created_at\": \"2026-11-15T16:46:14Z\", \"updated_at\": \"2026-11-15T16:46:17Z\", \"severity\": \"MEDIUM\", \"incident_status\": \"OPEN\", \"platform\": \"Salesforce\", \"policy_name\": \"Bulk-Report-Download\", \"actor_email\": \"mchen@corp.example\", \"actor_ip\": \"10.14.4.18\", \"entity_name\": \"All_Accounts_2026.csv\", \"exposure\": \"INTERNAL\", \"action\": \"NOTIFY\"}",
+    "{\"id\": \"cl-inc-88413\", \"created_at\": \"2026-11-15T16:46:48Z\", \"updated_at\": \"2026-11-15T16:46:51Z\", \"severity\": \"HIGH\", \"incident_status\": \"RESOLVED\", \"platform\": \"Box\", \"policy_name\": \"External-Share-Sensitive\", \"actor_email\": \"mgarcia@corp.example\", \"actor_ip\": \"10.14.6.12\", \"entity_name\": \"Employee_Roster.pdf\", \"exposure\": \"EXTERNAL\", \"action\": \"REVOKE_SHARE\"}",
+    "{\"id\": \"cl-inc-88414\", \"created_at\": \"2026-11-15T16:47:22Z\", \"updated_at\": \"2026-11-15T16:47:25Z\", \"severity\": \"LOW\", \"incident_status\": \"NEW\", \"platform\": \"Slack\", \"policy_name\": \"Unsanctioned-OAuth-App\", \"actor_email\": \"ekim@corp.example\", \"actor_ip\": \"10.14.7.21\", \"entity_name\": \"ThirdParty-Bot-App\", \"exposure\": \"EXTERNAL\", \"action\": \"REVIEW\"}",
+    "{\"id\": \"cl-inc-88415\", \"created_at\": \"2026-11-15T16:48:08Z\", \"updated_at\": \"2026-11-15T16:48:11Z\", \"severity\": \"CRITICAL\", \"incident_status\": \"NEW\", \"platform\": \"Google Workspace\", \"policy_name\": \"Admin-Role-Elevation\", \"actor_email\": \"secadmin@corp.example\", \"actor_ip\": \"10.10.2.40\", \"entity_name\": \"SuperAdmin-Role\", \"exposure\": \"INTERNAL\", \"action\": \"ALERT\"}",
+    "{\"id\": \"cl-inc-88416\", \"created_at\": \"2026-11-15T16:48:45Z\", \"updated_at\": \"2026-11-15T16:48:48Z\", \"severity\": \"MEDIUM\", \"incident_status\": \"OPEN\", \"platform\": \"Dropbox\", \"policy_name\": \"Confidential-Upload\", \"actor_email\": \"lpatel@corp.example\", \"actor_ip\": \"10.14.8.33\", \"entity_name\": \"Roadmap_Draft.pptx\", \"exposure\": \"EXTERNAL\", \"action\": \"QUARANTINE\"}"
+  ]
+}

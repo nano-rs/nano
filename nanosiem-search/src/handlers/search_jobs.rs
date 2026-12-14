@@ -67,23 +67,36 @@ pub async fn get_search_job(
     // (settings:system) still bypass ownership below.
     super::require_search_execute(&auth)?;
 
+    let caller_tenant = auth.explicit_tenant_id();
+
     // NAN-4915: durable background job. Same gates (ownership unless admin,
     // NAN-2096 scope re-check, uniform 404); the inline `result` is the first
     // page of the stored rows so legacy pollers keep working, and the rest is
     // paged from `/results`.
     if is_durable_job_id(&job_id) {
         let job = super::background_jobs::load_readable_job(&state, &auth, &job_id).await?;
-        let inline = state
-            .background_jobs
-            .inline_result(
-                &job,
-                params
-                    .limit
-                    .or(job.page_limit.map(|l| l.max(1) as u64))
-                    .unwrap_or(1_000),
+        let inline_limit = params
+            .limit
+            .or(job.page_limit.map(|l| l.max(1) as u64))
+            .unwrap_or(1_000);
+        let mut inline = if let Some(ref nano) = state.nano_ocsf {
+            nano.background_jobs().inline_result(&job, inline_limit)?
+        } else {
+            state
+                .background_jobs
+                .inline_result(&job, inline_limit)
+                .await
+                .map_err(SearchError::from)?
+        };
+        // A6.1: re-redact stored job results on read so pre-erasure jobs cannot leak
+        // PII erased after the job completed.
+        if let Some(ref mut resp) = inline {
+            nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+                resp,
+                caller_tenant.as_deref(),
             )
-            .await
-            .map_err(SearchError::from)?;
+            .await;
+        }
         return Ok(Json(job.status_response(inline)));
     }
 
@@ -119,7 +132,16 @@ pub async fn get_search_job(
     }
 
     match state.search.get_job_status(&job_id).await {
-        Some(status) => Ok(Json(status)),
+        Some(mut status) => {
+            if let Some(ref mut resp) = status.result {
+                nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+                    resp,
+                    caller_tenant.as_deref(),
+                )
+                .await;
+            }
+            Ok(Json(status))
+        }
         None => Err(SearchError::NotFound(format!("Job not found: {}", job_id))),
     }
 }
@@ -188,11 +210,15 @@ pub async fn cancel_search_job(
             Err(SearchError::NotFound(_)) => return Ok(Json(CancelJobResponse { cancelled: false })),
             Err(e) => return Err(e),
         };
-        let cancelled = state
-            .background_jobs
-            .cancel(job.id)
-            .await
-            .map_err(SearchError::from)?;
+        let cancelled = if let Some(ref nano) = state.nano_ocsf {
+            nano.background_jobs().cancel_async(job.id).await
+        } else {
+            state
+                .background_jobs
+                .cancel(job.id)
+                .await
+                .map_err(SearchError::from)?
+        };
         return Ok(Json(CancelJobResponse { cancelled }));
     }
 
@@ -256,11 +282,16 @@ pub async fn list_search_jobs(
     // NAN-4915: durable background jobs (the caller's own, newest 50) — same
     // not-scope-filtered rationale: the owner must always be able to see and
     // cancel their own running job.
-    let durable = state
-        .background_jobs
-        .list_for_owner(user_id, 50)
-        .await
-        .map_err(SearchError::from)?;
+    let durable = if let Some(ref nano) = state.nano_ocsf {
+        nano.background_jobs()
+            .list_for_owner(user_id, auth.explicit_tenant_id().as_deref(), 50)
+    } else {
+        state
+            .background_jobs
+            .list_for_owner(user_id, 50)
+            .await
+            .map_err(SearchError::from)?
+    };
     jobs.extend(durable.iter().map(|job| job.summary()));
     jobs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
     Ok(Json(jobs))
@@ -326,15 +357,28 @@ pub async fn admin_list_search_jobs(
     let viewer_scope = super::search::effective_scope(&auth);
     // NAN-4915: durable jobs, filtered by the SAME predicate the read route
     // applies, so the list never advertises a job the admin could not open.
-    let durable = state
-        .background_jobs
-        .list_recent(200)
-        .await
-        .map_err(SearchError::from)?;
+    let durable = if let Some(ref nano) = state.nano_ocsf {
+        nano.background_jobs()
+            .list_recent(auth.explicit_tenant_id().as_deref(), 200)
+    } else {
+        state
+            .background_jobs
+            .list_recent(200)
+            .await
+            .map_err(SearchError::from)?
+    };
     jobs.extend(
         durable
             .iter()
-            .filter(|job| job.result_visible_under(viewer_scope.deny_set()))
+            .filter(|job| {
+                if let Some(ref nano) = state.nano_ocsf {
+                    // Carbon-37 P0-1: enforce all 3 RBAC halves (`deny_set`, `signals_denied`,
+                    // `artifact_deny_set`) on admin list, matching `get_search_job`.
+                    nano.background_jobs().is_visible_under(job.id, &viewer_scope)
+                } else {
+                    job.result_visible_under(viewer_scope.deny_set())
+                }
+            })
             .map(|job| job.admin_summary()),
     );
     jobs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
@@ -419,11 +463,31 @@ pub async fn admin_cancel_search_job(
 
     let cancelled = if is_durable_job_id(&job_id) {
         match nanosiem_core::search::background::decode_job_id(&job_id) {
-            Some(id) => state
-                .background_jobs
-                .cancel(id)
-                .await
-                .map_err(SearchError::from)?,
+            Some(id) => {
+                if let Some(ref nano) = state.nano_ocsf {
+                    let allowed = match (
+                        auth.explicit_tenant_id(),
+                        nano.background_jobs().get_with_tenant(id),
+                    ) {
+                        (Some(caller_t), Some((_, job_t))) => {
+                            job_t.as_deref() == Some(caller_t.as_str())
+                        }
+                        (_, Some(_)) => true,
+                        (_, None) => false,
+                    };
+                    if allowed {
+                        nano.background_jobs().cancel_async(id).await
+                    } else {
+                        false
+                    }
+                } else {
+                    state
+                        .background_jobs
+                        .cancel(id)
+                        .await
+                        .map_err(SearchError::from)?
+                }
+            }
             None => false,
         }
     } else {

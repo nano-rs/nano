@@ -1,0 +1,23 @@
+{
+  "id": "aws_macie_finding_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "AWS Macie",
+  "description": "Google SecOps [AWS_MACIE] (JSON) — AWS Macie S3 sensitive data discovery and policy finding JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"schemaVersion\":\"2.0\",\"id\":\"macie-find-0001\",\"accountId\":\"111122223333\",\"region\":\"us-east-1\",\"type\":\"SensitiveData:S3Object/Financial\",\"title\":\"The S3 object contains financial information\",\"description\":\"Macie detected payment card numbers in an S3 object\",\"severity\":{\"score\":3,\"description\":\"High\"},\"createdAt\":\"2026-11-28T14:22:01Z\",\"resourcesAffected\":{\"s3Bucket\":{\"name\":\"corp-finance-staging-example\"},\"s3Object\":{\"key\":\"exports/q4_billing.csv\",\"size\":284912}},\"category\":\"CLASSIFICATION\",\"count\":14}",
+    "{\"schemaVersion\":\"2.0\",\"id\":\"macie-find-0002\",\"accountId\":\"111122223333\",\"region\":\"us-east-1\",\"type\":\"Policy:IAMUser/S3BucketPublic\",\"title\":\"S3 bucket public access enabled\",\"description\":\"Public read access was enabled on a corporate bucket\",\"severity\":{\"score\":3,\"description\":\"High\"},\"createdAt\":\"2026-11-28T14:22:07Z\",\"resourcesAffected\":{\"s3Bucket\":{\"name\":\"corp-public-drop-example\"},\"s3Object\":{\"key\":\"policy\",\"size\":0}},\"category\":\"POLICY\",\"count\":1}",
+    "{\"schemaVersion\":\"2.0\",\"id\":\"macie-find-0003\",\"accountId\":\"111122223333\",\"region\":\"us-west-2\",\"type\":\"SensitiveData:S3Object/Personal\",\"title\":\"The S3 object contains personal information\",\"description\":\"Macie detected synthetic HR identity records in object\",\"severity\":{\"score\":2,\"description\":\"Medium\"},\"createdAt\":\"2026-11-28T14:22:13Z\",\"resourcesAffected\":{\"s3Bucket\":{\"name\":\"corp-hr-backups-example\"},\"s3Object\":{\"key\":\"archive/roster_2026.parquet\",\"size\":1048576}},\"category\":\"CLASSIFICATION\",\"count\":42}",
+    "{\"schemaVersion\":\"2.0\",\"id\":\"macie-find-0004\",\"accountId\":\"111122223333\",\"region\":\"us-east-1\",\"type\":\"SensitiveData:S3Object/Credentials\",\"title\":\"The S3 object contains credentials\",\"description\":\"Macie detected private key material in S3 object\",\"severity\":{\"score\":3,\"description\":\"High\"},\"createdAt\":\"2026-11-28T14:22:19Z\",\"resourcesAffected\":{\"s3Bucket\":{\"name\":\"corp-devops-artifacts-example\"},\"s3Object\":{\"key\":\"terraform/state_backup.json\",\"size\":65536}},\"category\":\"CLASSIFICATION\",\"count\":3}",
+    "{\"schemaVersion\":\"2.0\",\"id\":\"macie-find-0005\",\"accountId\":\"111122223333\",\"region\":\"eu-west-1\",\"type\":\"Policy:IAMUser/S3BucketEncryptionDisabled\",\"title\":\"S3 bucket default encryption disabled\",\"description\":\"Server-side encryption was removed from bucket configuration\",\"severity\":{\"score\":2,\"description\":\"Medium\"},\"createdAt\":\"2026-11-28T14:22:25Z\",\"resourcesAffected\":{\"s3Bucket\":{\"name\":\"corp-eu-logs-example\"},\"s3Object\":{\"key\":\"config\",\"size\":0}},\"category\":\"POLICY\",\"count\":1}",
+    "{\"schemaVersion\":\"2.0\",\"id\":\"macie-find-0006\",\"accountId\":\"111122223333\",\"region\":\"us-east-1\",\"type\":\"SensitiveData:S3Object/Multiple\",\"title\":\"The S3 object contains multiple types of sensitive data\",\"description\":\"Macie detected financial and personal records in archive\",\"severity\":{\"score\":3,\"description\":\"High\"},\"createdAt\":\"2026-11-28T14:22:31Z\",\"resourcesAffected\":{\"s3Bucket\":{\"name\":\"corp-analytics-lake-example\"},\"s3Object\":{\"key\":\"raw/customers_2026.zip\",\"size\":4821900}},\"category\":\"CLASSIFICATION\",\"count\":88}",
+    "{\"schemaVersion\":\"2.0\",\"id\":\"macie-find-0007\",\"accountId\":\"111122223333\",\"region\":\"us-west-2\",\"type\":\"Policy:IAMUser/S3BucketSharedExternally\",\"title\":\"S3 bucket shared with external AWS account\",\"description\":\"Bucket policy grants read permission to external principal\",\"severity\":{\"score\":3,\"description\":\"High\"},\"createdAt\":\"2026-11-28T14:22:38Z\",\"resourcesAffected\":{\"s3Bucket\":{\"name\":\"corp-partner-exchange-example\"},\"s3Object\":{\"key\":\"policy\",\"size\":0}},\"category\":\"POLICY\",\"count\":1}"
+  ]
+}

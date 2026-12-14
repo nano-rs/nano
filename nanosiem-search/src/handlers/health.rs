@@ -14,8 +14,12 @@ use crate::SearchState;
 /// disclosure to unauthenticated users.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct HealthResponse {
-    /// Service status: "healthy", "degraded", or "unhealthy"
+    /// Service status: "healthy", "degraded", "unhealthy", or "ok" (nano-ocsf mode)
     pub status: String,
+    /// Optional nano-ocsf store summary (populated only when `NANO_OCSF_DATA_DIR` is active)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(inline)]
+    pub nano_ocsf: Option<crate::nano_ocsf::NanoOcsfHealthSummary>,
 }
 
 /// Health check endpoint
@@ -31,6 +35,14 @@ pub struct HealthResponse {
     )
 )]
 pub async fn health(State(state): State<SearchState>) -> Json<HealthResponse> {
+    if let Some(ref nano) = state.nano_ocsf {
+        let summary = nano.health_summary();
+        return Json(HealthResponse {
+            status: "ok".to_string(),
+            nano_ocsf: Some(summary),
+        });
+    }
+
     let health_status = state.dual_pool.health_check().await;
 
     let status = if health_status.is_healthy() {
@@ -44,6 +56,7 @@ pub async fn health(State(state): State<SearchState>) -> Json<HealthResponse> {
 
     Json(HealthResponse {
         status: status.to_string(),
+        nano_ocsf: None,
     })
 }
 
@@ -55,6 +68,10 @@ pub async fn health(State(state): State<SearchState>) -> Json<HealthResponse> {
 pub struct ReadyResponse {
     /// Whether the service is ready to accept traffic
     pub ready: bool,
+    /// Optional nano-ocsf store summary (populated only when `NANO_OCSF_DATA_DIR` is active)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(inline)]
+    pub nano_ocsf: Option<crate::nano_ocsf::NanoOcsfHealthSummary>,
 }
 
 /// Readiness check endpoint
@@ -75,13 +92,29 @@ pub struct ReadyResponse {
     )
 )]
 pub async fn ready(State(state): State<SearchState>) -> impl axum::response::IntoResponse {
+    if let Some(ref nano) = state.nano_ocsf {
+        let ready = state.is_leader();
+        let body = Json(ReadyResponse {
+            ready,
+            nano_ocsf: Some(nano.health_summary()),
+        });
+        return if ready {
+            (axum::http::StatusCode::OK, body)
+        } else {
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, body)
+        };
+    }
+
     let health_status = state.dual_pool.health_check().await;
     let is_leader = state.is_leader();
 
     // Ready only if: leader + ClickHouse available
     let ready = is_leader && health_status.clickhouse_healthy;
 
-    let body = Json(ReadyResponse { ready });
+    let body = Json(ReadyResponse {
+        ready,
+        nano_ocsf: None,
+    });
 
     if ready {
         (axum::http::StatusCode::OK, body)
@@ -108,5 +141,6 @@ pub async fn ready(State(state): State<SearchState>) -> impl axum::response::Int
 pub async fn livez() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "alive".to_string(),
+        nano_ocsf: None,
     })
 }

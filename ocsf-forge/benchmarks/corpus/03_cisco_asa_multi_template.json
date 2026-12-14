@@ -1,0 +1,27 @@
+{
+  "id": "cisco_asa_multi_template",
+  "category": "cat1_syslog_network",
+  "vendor": "Cisco ASA",
+  "description": "Multiplexed Cisco ASA unstructured prose templates mixing %ASA-6-302013, %ASA-6-302014, %ASA-4-106023, %ASA-6-113004, %ASA-6-113005, and %ASA-5-111008 admin command execution.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "status_id"
+  ],
+  "samples": [
+    "<166>Nov 27 09:54:00 fw-asa-01 %ASA-6-302013: Built outbound TCP connection 412345 for outside:198.51.100.10/443 (198.51.100.10/443) to inside:10.1.2.3/54321 (10.1.2.3/54321)",
+    "<166>Nov 27 09:54:04 fw-asa-01 %ASA-6-302013: Built inbound TCP connection 412346 for dmz:10.2.0.15/8443 (192.0.2.15/8443) to outside:203.0.113.18/51102 (203.0.113.18/51102)",
+    "<166>Nov 27 09:54:09 fw-asa-01 %ASA-6-302014: Teardown TCP connection 412345 for outside:198.51.100.10/443 to inside:10.1.2.3/54321 duration 0:00:09 bytes 14280 TCP FINs",
+    "<164>Nov 27 09:54:12 fw-asa-01 %ASA-4-106023: Deny tcp src outside:203.0.113.99/55555 dst inside:10.1.2.3/22 by access-group \"outside_in\" [0x0, 0x0]",
+    "<164>Nov 27 09:54:15 fw-asa-01 %ASA-4-106023: Deny udp src outside:203.0.113.88/40112 dst dmz:10.2.0.20/53 by access-group \"outside_in\" [0x0, 0x0]",
+    "<166>Nov 27 09:54:20 fw-asa-01 %ASA-6-113004: AAA user authentication Successful : server = 10.0.0.10 : user = alice : user IP = 198.51.100.12",
+    "<166>Nov 27 09:54:22 fw-asa-01 %ASA-6-113005: AAA user authentication Rejected : reason = AAA failure : server = 10.0.0.10 : user = bob : user IP = 203.0.113.55",
+    "<165>Nov 27 09:54:30 fw-asa-01 %ASA-5-111008: User 'ops-admin' executed the 'configure terminal' command."
+  ]
+}

@@ -224,6 +224,63 @@ impl ClickHouseLookupRepository {
         Ok(())
     }
 
+    /// Build the live-row read query with EVERY caller-supplied value bound.
+    ///
+    /// Mythos f038: the key filter used to interpolate escaped key literals
+    /// (`key_lc IN ('a?b')`) into the template handed to `Client::query`.
+    /// clickhouse-rs parses that template for `?` / `?fields` placeholders
+    /// BEFORE any bind, string literals included, so a log/lookup value
+    /// containing `?` (URLs with query strings, regexes, `what?`) became an
+    /// extra placeholder: the query failed with "unbound query argument", or a
+    /// later bind was spliced into the literal. `lookup`, `lookup_batch`
+    /// (search-time lookup enrichment), `list_rows`, `sample_rows` and the
+    /// backfill verifier all funnel through here, so every key is now a
+    /// separate bound `?` (escaped by the client) and no user text ever reaches
+    /// the template.
+    pub(crate) fn live_rows_query(
+        ch: &clickhouse::Client,
+        table_name: &str,
+        key_values: Option<&[serde_json::Value]>,
+        case_insensitive: bool,
+    ) -> clickhouse::query::Query {
+        let keys: Option<Vec<String>> = key_values.map(|vals| {
+            vals.iter()
+                .map(|v| {
+                    let s = Self::key_to_string(v);
+                    if case_insensitive {
+                        s.to_lowercase()
+                    } else {
+                        s
+                    }
+                })
+                .collect()
+        });
+
+        let key_filter = keys.as_ref().map(|ks| {
+            if ks.is_empty() {
+                // `IN ()` is a syntax error; an empty key set matches nothing.
+                return "0".to_string();
+            }
+            let col = if case_insensitive {
+                "key_lc"
+            } else {
+                "key_raw"
+            };
+            let placeholders = vec!["?"; ks.len()].join(", ");
+            format!("{col} IN ({placeholders})")
+        });
+
+        let sql = Self::deduped_read_sql("row_id, key_raw, cols_json", key_filter.as_deref());
+
+        // Bind order follows placeholder order: the table name in the inner
+        // WHERE, then each key in the outer IN list.
+        let mut query = ch.query(&sql).bind(table_name);
+        for key in keys.iter().flatten() {
+            query = query.bind(key.as_str());
+        }
+        query
+    }
+
     /// Read all live (deduped, non-deleted) rows for a logical table, optionally
     /// restricted to a set of key values (raw or lowercased per `case_insensitive`).
     async fn read_live_rows(
@@ -232,34 +289,7 @@ impl ClickHouseLookupRepository {
         key_values: Option<&[serde_json::Value]>,
         case_insensitive: bool,
     ) -> Result<Vec<LiveRow>, LookupRepositoryError> {
-        // Build the optional key filter as an IN list of literals. The values
-        // are user-supplied lookup keys; CH string-literal-escape them.
-        let key_filter = key_values.map(|vals| {
-            let col = if case_insensitive {
-                "key_lc"
-            } else {
-                "key_raw"
-            };
-            let list = vals
-                .iter()
-                .map(|v| {
-                    let mut s = Self::key_to_string(v);
-                    if case_insensitive {
-                        s = s.to_lowercase();
-                    }
-                    format!("'{}'", crate::sql_hygiene::escape_sql_string(&s))
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{col} IN ({list})")
-        });
-
-        let sql = Self::deduped_read_sql("row_id, key_raw, cols_json", key_filter.as_deref());
-
-        let mut cursor = self
-            .ch
-            .query(&sql)
-            .bind(table_name)
+        let mut cursor = Self::live_rows_query(&self.ch, table_name, key_values, case_insensitive)
             .fetch_bytes("JSONEachRow")
             .map_err(Self::ch_err)?;
 
@@ -1060,6 +1090,101 @@ impl LookupStore for ClickHouseLookupRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------ f038
+    // clickhouse-rs treats every `?` in the query template as a placeholder,
+    // even inside string literals. These tests drive the real client SQL
+    // builder (`sql_display`) without a server.
+
+    /// Bind one extra sentinel: if every placeholder is already bound the
+    /// builder fails ("all arguments are already bound") and the sentinel never
+    /// appears; a stray `?` left in the template would swallow it instead.
+    fn assert_fully_bound(q: &clickhouse::query::Query) {
+        let probe = q.clone().bind("F038_SENTINEL").sql_display().to_string();
+        assert!(
+            !probe.contains("F038_SENTINEL"),
+            "query had an unbound placeholder: {probe}"
+        );
+        assert!(probe.contains("already bound"), "{probe}");
+    }
+
+    #[test]
+    fn f038_question_mark_in_lookup_key_is_bound_not_a_placeholder() {
+        let ch = clickhouse::Client::default();
+        let keys = [
+            serde_json::json!("https://evil.test/a?b=c"),
+            serde_json::json!("what?"),
+            serde_json::json!("x?fields"),
+            serde_json::json!("??"),
+        ];
+        let q = ClickHouseLookupRepository::live_rows_query(&ch, "ioc_urls", Some(&keys), false);
+        let sql = q.sql_display().to_string();
+        assert!(
+            sql.contains(
+                "WHERE d = 0 AND key_raw IN ('https://evil.test/a?b=c', 'what?', 'x?fields', '??')"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("WHERE lookup_table_name = 'ioc_urls'"),
+            "{sql}"
+        );
+        assert_fully_bound(&q);
+    }
+
+    #[test]
+    fn f038_case_insensitive_keys_are_lowered_then_bound() {
+        let ch = clickhouse::Client::default();
+        let keys = [serde_json::json!("WHO?Is"), serde_json::json!(42)];
+        let q = ClickHouseLookupRepository::live_rows_query(&ch, "t", Some(&keys), true);
+        let sql = q.sql_display().to_string();
+        assert!(sql.contains("AND key_lc IN ('who?is', '42')"), "{sql}");
+        assert_fully_bound(&q);
+    }
+
+    #[test]
+    fn f038_quotes_and_backslashes_in_keys_stay_inside_their_literal() {
+        let ch = clickhouse::Client::default();
+        let keys = [
+            serde_json::json!("a') OR 1=1 --?"),
+            serde_json::json!("c:\\x?"),
+        ];
+        let q = ClickHouseLookupRepository::live_rows_query(&ch, "t", Some(&keys), false);
+        let sql = q.sql_display().to_string();
+        assert!(
+            sql.contains(r"key_raw IN ('a\') OR 1=1 --?', 'c:\\x?')"),
+            "{sql}"
+        );
+        assert_fully_bound(&q);
+    }
+
+    #[test]
+    fn f038_unfiltered_and_empty_key_reads_are_fully_bound() {
+        let ch = clickhouse::Client::default();
+        let all = ClickHouseLookupRepository::live_rows_query(&ch, "t?x", None, false);
+        let sql = all.sql_display().to_string();
+        assert!(sql.ends_with("WHERE d = 0"), "{sql}");
+        assert!(sql.contains("lookup_table_name = 't?x'"), "{sql}");
+        assert_fully_bound(&all);
+
+        let none = ClickHouseLookupRepository::live_rows_query(&ch, "t", Some(&[]), false);
+        let sql = none.sql_display().to_string();
+        assert!(sql.ends_with("WHERE d = 0 AND 0"), "{sql}");
+        assert_fully_bound(&none);
+    }
+
+    #[test]
+    fn f038_old_literal_interpolation_was_broken_by_question_marks() {
+        // Documents the bug: an interpolated literal's `?` is a placeholder,
+        // and a value bound there lands as its own quoted literal, breaking
+        // out of the surrounding string.
+        let ch = clickhouse::Client::default();
+        let sql =
+            ClickHouseLookupRepository::deduped_read_sql("row_id", Some("key_raw IN ('what?')"));
+        let q = ch.query(&sql).bind("t");
+        let probe = q.bind("F038_SENTINEL").sql_display().to_string();
+        assert!(probe.contains("IN ('what'F038_SENTINEL'')"), "{probe}");
+    }
 
     #[test]
     fn deduped_read_sql_has_argmax_groupby_and_deleted_filter() {

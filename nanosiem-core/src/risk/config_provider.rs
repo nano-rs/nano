@@ -62,8 +62,21 @@ struct CachedSnapshot {
 pub struct RiskQueryConfigProvider {
     pool: PgPool,
     weights: std::sync::Arc<dyn crate::extensions::RiskScoreWeightsSource>,
-    cache: tokio::sync::RwLock<Option<CachedSnapshot>>,
+    /// Snapshots per watchlist tenant key ([`tenant_cache_key`]): the weights
+    /// are tenant-scoped (Fable rc15 P2-1), so one tenant's snapshot must
+    /// never serve another's search.
+    cache: tokio::sync::RwLock<HashMap<String, CachedSnapshot>>,
     ttl: Duration,
+}
+
+/// Upper bound on cached tenant snapshots; past it the map is cleared (each
+/// entry is re-read within one TTL anyway).
+pub const MAX_CACHED_TENANTS: usize = 1024;
+
+/// The cache key for a caller's watch tenant: trimmed + ASCII-lowercased (the
+/// same folding `watchlist_tenant_uuid` applies), `""` for the dedicated scope.
+pub fn tenant_cache_key(tenant: Option<&str>) -> String {
+    tenant.map(str::trim).unwrap_or("").to_ascii_lowercase()
 }
 
 impl RiskQueryConfigProvider {
@@ -83,7 +96,7 @@ impl RiskQueryConfigProvider {
         Self {
             pool,
             weights,
-            cache: tokio::sync::RwLock::new(None),
+            cache: tokio::sync::RwLock::new(HashMap::new()),
             ttl: RISK_CONFIG_CACHE_TTL,
         }
     }
@@ -91,8 +104,24 @@ impl RiskQueryConfigProvider {
     /// Resolve the current [`RiskQueryConfig`], anchored at `Utc::now()`.
     /// Served from cache within the TTL; infallible by design (see module
     /// docs for the degradation ladder).
+    ///
+    /// SYSTEM / dedicated callers: the dedicated watchlist tenant. Request
+    /// paths call [`Self::resolve_for_scope`].
     pub async fn resolve(&self) -> RiskQueryConfig {
-        if let Some(snap) = self.fresh_snapshot().await {
+        self.resolve_for_tenant(None).await
+    }
+
+    /// [`Self::resolve`] with the watchlist weights of the caller's tenant
+    /// (`ScopeSet::watch_tenant`), so `dataset=risk` scores equal the Risk
+    /// page for that caller (Fable rc15 P2-1).
+    pub async fn resolve_for_scope(&self, scope: &crate::auth::ScopeSet) -> RiskQueryConfig {
+        self.resolve_for_tenant(scope.watch_tenant()).await
+    }
+
+    /// [`Self::resolve`] for an explicit watch tenant.
+    pub async fn resolve_for_tenant(&self, tenant: Option<&str>) -> RiskQueryConfig {
+        let key = tenant_cache_key(tenant);
+        if let Some(snap) = self.fresh_snapshot(&key).await {
             return RiskQueryConfig {
                 decay: snap.decay,
                 cleared: snap.cleared,
@@ -100,7 +129,7 @@ impl RiskQueryConfigProvider {
             };
         }
 
-        let snapshot = self.fetch_snapshot().await;
+        let snapshot = self.fetch_snapshot(&key, tenant).await;
         RiskQueryConfig {
             decay: snapshot.decay,
             cleared: snapshot.cleared,
@@ -109,19 +138,19 @@ impl RiskQueryConfigProvider {
     }
 
     /// The cached snapshot when it is still within the TTL.
-    async fn fresh_snapshot(&self) -> Option<CachedSnapshot> {
+    async fn fresh_snapshot(&self, key: &str) -> Option<CachedSnapshot> {
         let guard = self.cache.read().await;
         guard
-            .as_ref()
+            .get(key)
             .filter(|snap| snap.fetched_at.elapsed() < self.ttl)
             .cloned()
     }
 
     /// Re-read Postgres and refresh the cache. On error, serve the stale
     /// snapshot if one exists, else the shipped defaults.
-    async fn fetch_snapshot(&self) -> CachedSnapshot {
+    async fn fetch_snapshot(&self, key: &str, tenant: Option<&str>) -> CachedSnapshot {
         let decay = self.fetch_decay_config().await;
-        let weights = self.fetch_score_weights().await;
+        let weights = self.fetch_score_weights(tenant).await;
         let cleared = self
             .fetch_cleared_boundaries()
             .await
@@ -136,14 +165,17 @@ impl RiskQueryConfigProvider {
                     decay,
                     cleared,
                 };
-                *guard = Some(snap.clone());
+                if guard.len() >= MAX_CACHED_TENANTS && !guard.contains_key(key) {
+                    guard.clear();
+                }
+                guard.insert(key.to_string(), snap.clone());
                 snap
             }
             // Partial/failed read: keep serving the previous snapshot (stale-ok)
             // rather than mixing sources; defaults only when never resolved.
             // Deliberately NOT stored — the cache stays empty/stale so the next
             // request retries Postgres instead of pinning the fallback for a TTL.
-            _ => guard.clone().unwrap_or_else(|| CachedSnapshot {
+            _ => guard.get(key).cloned().unwrap_or_else(|| CachedSnapshot {
                 fetched_at: Instant::now(),
                 decay: RiskDecayConfig::default(),
                 cleared: ClearedBoundaries::from_map(&HashMap::new()),
@@ -191,8 +223,11 @@ impl RiskQueryConfigProvider {
 
     /// The read-time score weights from the installed source (none in the
     /// open edition). `None` on a failed read, so the snapshot stays stale-ok.
-    async fn fetch_score_weights(&self) -> Option<super::score_weights::EntityScoreWeights> {
-        match self.weights.score_weights().await {
+    async fn fetch_score_weights(
+        &self,
+        tenant: Option<&str>,
+    ) -> Option<super::score_weights::EntityScoreWeights> {
+        match self.weights.score_weights_for_tenant(tenant).await {
             Ok(weights) => Some(weights),
             Err(e) => {
                 warn!("risk score weight read failed: {e}");

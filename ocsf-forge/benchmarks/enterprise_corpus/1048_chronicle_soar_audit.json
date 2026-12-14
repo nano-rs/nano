@@ -1,0 +1,26 @@
+{
+  "id": "chronicle_soar_audit",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "Chronicle SOAR Audit",
+  "description": "Google SecOps [CHRONICLE_SOAR_AUDIT] (JSON) — Google SecOps / Chronicle SOAR platform user and playbook audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    2005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"cace0f42-6eab-4f6b-ab2a-8c46218f7da7\",\"event_time\":\"2026-11-15T17:00:05.042Z\",\"event_type\":\"PLAYBOOK_EXECUTED\",\"actor\":\"a.morgan@corp.example\",\"actor_role\":\"SOC_Tier2\",\"source_ip\":\"192.0.2.27\",\"environment\":\"Production_SOC\",\"case_id\":\"CASE-44102\",\"playbook_name\":\"Phishing_Auto_Triage\",\"action\":\"EXECUTE\",\"status\":\"SUCCESS\",\"details\":\"Completed automated phishing enrichment\"}",
+    "{\"event_id\":\"8321b891-7481-4525-a189-274ba5583c48\",\"event_time\":\"2026-11-16T17:08:18.179Z\",\"event_type\":\"CASE_CLOSED\",\"actor\":\"b.patel@corp.example\",\"actor_role\":\"SOC_Lead\",\"source_ip\":\"192.0.2.48\",\"environment\":\"Production_SOC\",\"case_id\":\"CASE-44098\",\"playbook_name\":\"None\",\"action\":\"CLOSE\",\"status\":\"SUCCESS\",\"details\":\"Closed case as True Positive - Contained\"}",
+    "{\"event_id\":\"eb01035d-b2d8-44ce-aa60-86b5847f5f73\",\"event_time\":\"2026-11-17T17:16:31.316Z\",\"event_type\":\"ACTION_APPROVED\",\"actor\":\"c.rivera@corp.example\",\"actor_role\":\"SOC_Tier3\",\"source_ip\":\"192.0.2.63\",\"environment\":\"Production_SOC\",\"case_id\":\"CASE-44105\",\"playbook_name\":\"Host_Containment_EDR\",\"action\":\"APPROVE\",\"status\":\"SUCCESS\",\"details\":\"Approved host isolation for wkstn-fin-09\"}",
+    "{\"event_id\":\"fc89bcfc-c185-4e65-a40b-61851f0a15b7\",\"event_time\":\"2026-11-18T17:24:44.453Z\",\"event_type\":\"CONNECTOR_UPDATED\",\"actor\":\"d.kim@corp.example\",\"actor_role\":\"SOAR_Admin\",\"source_ip\":\"192.0.2.77\",\"environment\":\"Production_SOC\",\"case_id\":\"None\",\"playbook_name\":\"None\",\"action\":\"UPDATE\",\"status\":\"SUCCESS\",\"details\":\"Updated Jira ticketing integration credentials\"}",
+    "{\"event_id\":\"92b99bbd-0529-4411-a425-89300691d0d4\",\"event_time\":\"2026-11-19T17:32:57.590Z\",\"event_type\":\"USER_LOGIN\",\"actor\":\"e.vance@corp.example\",\"actor_role\":\"SOC_Tier1\",\"source_ip\":\"192.0.2.91\",\"environment\":\"Production_SOC\",\"case_id\":\"None\",\"playbook_name\":\"None\",\"action\":\"LOGIN\",\"status\":\"SUCCESS\",\"details\":\"Authenticated via Google Cloud Identity SSO\"}",
+    "{\"event_id\":\"62da3d43-6c78-4b60-a4d3-c501e276eacf\",\"event_time\":\"2026-11-15T17:40:11.727Z\",\"event_type\":\"PLAYBOOK_MODIFIED\",\"actor\":\"f.okonkwo@corp.example\",\"actor_role\":\"SOAR_Engineer\",\"source_ip\":\"192.0.2.104\",\"environment\":\"Production_SOC\",\"case_id\":\"None\",\"playbook_name\":\"Ransomware_Response_v3\",\"action\":\"MODIFY\",\"status\":\"SUCCESS\",\"details\":\"Added EDR memory dump action block\"}",
+    "{\"event_id\":\"fbd1c3bc-d06b-4523-aab3-1adc779c4e89\",\"event_time\":\"2026-11-16T17:48:24.864Z\",\"event_type\":\"PERMISSION_DENIED\",\"actor\":\"g.chen@corp.example\",\"actor_role\":\"SOC_Tier1\",\"source_ip\":\"192.0.2.118\",\"environment\":\"Production_SOC\",\"case_id\":\"CASE-44110\",\"playbook_name\":\"Exec_Board_IR\",\"action\":\"READ\",\"status\":\"FAILURE\",\"details\":\"Insufficient role for restricted environment\"}"
+  ]
+}

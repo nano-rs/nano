@@ -31,24 +31,24 @@ export function isListenerConfigType(type: string): boolean {
 /**
  * Where the Ingestion nav lands: Log sources, or for a viewer without
  * `log_sources:view` the first Log Sources tab they can open. A
- * credentials-only role lands on Cloud pull, whose credential section then
- * lists every credential, connector ones included (pages/CloudPull.tsx).
+ * credentials-only role lands on Credentials, whose credential section then
+ * lists every credential, connector ones included.
  */
 export function ingestionHomeFor(hasPermission: (permission: string) => boolean): string {
   if (hasPermission('log_sources:view')) return LOG_SOURCES_PATH;
-  if (hasPermission('source_configs:view') || hasPermission('credentials:view')) return CLOUD_PULL_PATH;
+  if (hasPermission('source_configs:view')) return CLOUD_PULL_PATH;
+  if (hasPermission('credentials:view')) return INGEST_CREDENTIALS_PATH;
   if (hasPermission('parsers:view')) return REPOSITORIES_PATH;
   return LOG_SOURCES_PATH;
 }
 
-/** Where a credential deep link lands, once its provider is known. */
+/** Where a credential deep link lands: all saved credentials live on the Credentials tab. */
 export function credentialTarget(provider: string | null, params: { add?: string | null; cred?: string | null }): string {
-  const home = provider && isConnectorProvider(provider) ? PULL_FEEDS_PATH : CLOUD_PULL_PATH;
   const query = new URLSearchParams();
   // Connector credentials are entered with their feed; only cloud ones have an add form.
-  if (params.add && home === CLOUD_PULL_PATH) query.set('add', params.add);
+  if (params.add && !(provider && isConnectorProvider(provider))) query.set('add', params.add);
   if (params.cred) query.set('cred', params.cred);
   const qs = query.toString();
-  return qs ? `${home}?${qs}` : home;
+  return qs ? `${INGEST_CREDENTIALS_PATH}?${qs}` : INGEST_CREDENTIALS_PATH;
 }
 

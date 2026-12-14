@@ -160,6 +160,10 @@ pub async fn bulk_update_rules(
         }
     }
 
+    if updated > 0 {
+        state.spawn_nano_tier0_rules_sync();
+    }
+
     tracing::info!(
         "Bulk update rules: mode={}, updated={}, skipped={}, failed={}",
         mode_str,

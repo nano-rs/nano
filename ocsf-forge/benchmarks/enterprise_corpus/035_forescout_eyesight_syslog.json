@@ -1,0 +1,22 @@
+{
+  "id": "forescout_eyesight_syslog",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Forescout Eyesight Syslog",
+  "description": "Enterprise db storage backup dataplane ot telemetry (KV) for Forescout Eyesight Syslog [wave3]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 fs-appliance-01 CounterACT[4102]: NAC Policy Match: ip=10.20.80.14 mac=00:11:22:33:44:88 host=plc-turbine-02.corp.example.com switch_ip=10.20.0.201 switch_port=Gi1/0/14 vlan=80 policy=\"OT_Asset_Baseline\" action=\"Classify\" classification=\"Programmable Logic Controller\" vendor=\"Rockwell\"",
+    "<132>Nov 28 14:22:05 fs-appliance-01 CounterACT[4102]: NAC Policy Match: ip=10.20.80.200 mac=00:11:22:33:44:BB host=unknown-laptop switch_ip=10.20.0.201 switch_port=Gi1/0/22 vlan=80 policy=\"OT_Rogue_Block\" action=\"Switch_Block_Port\" classification=\"Unmanaged Windows\" vendor=\"Unknown\"",
+    "<132>Nov 28 14:22:10 fs-appliance-01 CounterACT[4102]: NAC Policy Match: ip=10.20.1.16 mac=00:11:22:33:44:66 host=wkstn-bob.corp.example.com switch_ip=10.20.0.202 switch_port=Gi2/0/8 vlan=20 policy=\"EDR_Compliance\" action=\"Assign_VLAN_Quarantine\" reason=\"EDR Agent Stopped\"",
+    "<134>Nov 28 14:22:15 fs-appliance-01 CounterACT[4102]: NAC Policy Match: ip=10.20.1.15 mac=00:11:22:33:44:55 host=wkstn-alice.corp.example.com switch_ip=10.20.0.202 switch_port=Gi2/0/4 vlan=20 policy=\"Corp_8021X_Compliant\" action=\"Allow\" user=\"CORP\\alice\"",
+    "<132>Nov 28 14:22:20 fs-appliance-01 CounterACT[4102]: NAC Policy Match: ip=10.20.82.40 mac=00:11:22:33:44:99 host=pump-icu-04.corp.example.com switch_ip=10.20.0.205 switch_port=Gi1/0/9 vlan=82 policy=\"IoMT_Segmentation\" action=\"Apply_ACL\" acl=\"IoMT-Restricted\"",
+    "<132>Nov 28 14:22:25 fs-appliance-01 CounterACT[4102]: NAC Policy Match: ip=172.16.40.18 mac=00:11:22:33:44:77 host=guest-phone switch_ip=10.20.0.203 switch_port=WLC-AP12 vlan=40 policy=\"Guest_Isolation\" action=\"HTTP_Redirect\" reason=\"Captive Portal Pending\""
+  ]
+}

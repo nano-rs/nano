@@ -1,0 +1,26 @@
+{
+  "id": "ibm_websphere_app_server",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "IBM Websphere Application Server",
+  "description": "Google SecOps [IBM_WEBSPHERE_APP_SERVER] (JSON, SYSLOG) — IBM WebSphere Liberty / Application Server structured JSON access logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    6002,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"type\":\"liberty_accesslog\",\"ibm_datetime\":\"2026-11-15T20:00:05.042Z\",\"host\":\"was-app01.corp.internal\",\"ibm_serverName\":\"prodBankingSrv01\",\"ibm_userDir\":\"/opt/ibm/wlp/usr\",\"ibm_remoteHost\":\"192.0.2.104\",\"ibm_remoteUser\":\"a.morgan\",\"ibm_requestMethod\":\"GET\",\"ibm_uriPath\":\"/banking/api/accounts\",\"ibm_responseCode\":200,\"ibm_bytesSent\":8420,\"ibm_elapsedTime\":32,\"ibm_userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"message\":\"Account query served\"}",
+    "{\"type\":\"liberty_accesslog\",\"ibm_datetime\":\"2026-11-16T20:07:18.179Z\",\"host\":\"was-app01.corp.internal\",\"ibm_serverName\":\"prodBankingSrv01\",\"ibm_userDir\":\"/opt/ibm/wlp/usr\",\"ibm_remoteHost\":\"192.0.2.118\",\"ibm_remoteUser\":\"b.patel\",\"ibm_requestMethod\":\"POST\",\"ibm_uriPath\":\"/banking/j_security_check\",\"ibm_responseCode\":200,\"ibm_bytesSent\":512,\"ibm_elapsedTime\":48,\"ibm_userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"message\":\"Form login succeeded\"}",
+    "{\"type\":\"liberty_accesslog\",\"ibm_datetime\":\"2026-11-17T20:14:31.316Z\",\"host\":\"was-app01.corp.internal\",\"ibm_serverName\":\"prodBankingSrv01\",\"ibm_userDir\":\"/opt/ibm/wlp/usr\",\"ibm_remoteHost\":\"192.0.2.131\",\"ibm_remoteUser\":\"c.rivera\",\"ibm_requestMethod\":\"POST\",\"ibm_uriPath\":\"/banking/api/transfers\",\"ibm_responseCode\":201,\"ibm_bytesSent\":1024,\"ibm_elapsedTime\":94,\"ibm_userAgent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"message\":\"Transfer transaction committed\"}",
+    "{\"type\":\"liberty_accesslog\",\"ibm_datetime\":\"2026-11-18T20:21:44.453Z\",\"host\":\"was-app01.corp.internal\",\"ibm_serverName\":\"prodBankingSrv01\",\"ibm_userDir\":\"/opt/ibm/wlp/usr\",\"ibm_remoteHost\":\"192.0.2.149\",\"ibm_remoteUser\":\"d.kim\",\"ibm_requestMethod\":\"GET\",\"ibm_uriPath\":\"/admin/ibm/console\",\"ibm_responseCode\":403,\"ibm_bytesSent\":380,\"ibm_elapsedTime\":11,\"ibm_userAgent\":\"curl/8.9.1\",\"message\":\"Unauthorized administrative console request\"}",
+    "{\"type\":\"liberty_accesslog\",\"ibm_datetime\":\"2026-11-19T20:28:57.590Z\",\"host\":\"was-app01.corp.internal\",\"ibm_serverName\":\"prodBankingSrv01\",\"ibm_userDir\":\"/opt/ibm/wlp/usr\",\"ibm_remoteHost\":\"192.0.2.162\",\"ibm_remoteUser\":\"e.vance\",\"ibm_requestMethod\":\"PUT\",\"ibm_uriPath\":\"/banking/api/beneficiaries/441\",\"ibm_responseCode\":200,\"ibm_bytesSent\":640,\"ibm_elapsedTime\":55,\"ibm_userAgent\":\"Python-urllib/3.12\",\"message\":\"Beneficiary updated\"}",
+    "{\"type\":\"liberty_accesslog\",\"ibm_datetime\":\"2026-11-15T20:35:11.727Z\",\"host\":\"was-app01.corp.internal\",\"ibm_serverName\":\"prodBankingSrv01\",\"ibm_userDir\":\"/opt/ibm/wlp/usr\",\"ibm_remoteHost\":\"192.0.2.188\",\"ibm_remoteUser\":\"f.okonkwo\",\"ibm_requestMethod\":\"POST\",\"ibm_uriPath\":\"/banking/j_security_check\",\"ibm_responseCode\":401,\"ibm_bytesSent\":420,\"ibm_elapsedTime\":19,\"ibm_userAgent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"message\":\"Invalid user credentials\"}",
+    "{\"type\":\"liberty_accesslog\",\"ibm_datetime\":\"2026-11-16T20:42:24.864Z\",\"host\":\"was-app01.corp.internal\",\"ibm_serverName\":\"prodBankingSrv01\",\"ibm_userDir\":\"/opt/ibm/wlp/usr\",\"ibm_remoteHost\":\"192.0.2.201\",\"ibm_remoteUser\":\"g.chen\",\"ibm_requestMethod\":\"DELETE\",\"ibm_uriPath\":\"/banking/api/sessions/current\",\"ibm_responseCode\":204,\"ibm_bytesSent\":0,\"ibm_elapsedTime\":14,\"ibm_userAgent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"message\":\"Session invalidated\"}"
+  ]
+}

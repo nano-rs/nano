@@ -169,10 +169,14 @@ fn in_list_suffix(input: &str) -> ParseResult<'_, (bool, Vec<EvalExpression>)> {
     .parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = char('(').parse(input)?;
+    // Carbon-12 P0-1: guard recursive `eval_expression` inside `IN (...)` with both the nesting
+    // depth budget and stacker so `1 in (1 in (1 in (...)))` returns a clean parse error instead
+    // of aborting via stack overflow!
+    let _guard = super::enter_nesting(input)?;
     let (input, _) = multispace0(input)?;
     let (input, values) = nom::multi::separated_list1(
         delimited(multispace0, char(','), multispace0),
-        eval_expression,
+        |i| crate::query::complexity::ensure_sufficient_stack(|| eval_expression(i)),
     )
     .parse(input)?;
     let (input, _) = multispace0(input)?;
@@ -205,6 +209,7 @@ fn comparison_expr(input: &str) -> ParseResult<'_, EvalExpression> {
             };
             (rest, expr)
         }
+        Err(e @ nom::Err::Failure(_)) => return Err(e),
         Err(_) => (input, first),
     };
     let (input, rest) = nom::multi::many0(pair(

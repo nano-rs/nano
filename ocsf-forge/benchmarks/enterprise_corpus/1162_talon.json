@@ -1,0 +1,26 @@
+{
+  "id": "talon",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Talon",
+  "description": "Google SecOps [TALON] (JSON) — TalonWork Enterprise Browser security and DLP JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6001,
+    4002,
+    2006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"bd2da07c-fbad-4112-ad81-3bd65fa93109\",\"eventTime\":\"2026-11-15T20:00:05.042Z\",\"eventType\":\"DLP_BLOCK\",\"severity\":\"HIGH\",\"userEmail\":\"a.morgan@corp.example\",\"deviceName\":\"macbook-corp-301.corp.internal\",\"osPlatform\":\"macOS 15.1\",\"browserVersion\":\"130.2.8.14\",\"sourceIp\":\"192.0.2.77\",\"url\":\"https://webmail.external.example/compose\",\"domain\":\"webmail.external.example\",\"policyName\":\"Block_Confidential_Upload\",\"action\":\"BLOCK\",\"fileName\":\"q4_earnings_draft.pdf\",\"fileHash\":\"eb0b86dac4736d5063903ca9dbf68a79bd1ff387ecae7d2ecc7eb17889c4fb88\",\"reason\":\"Matched policy Block_Confidential_Upload\"}",
+    "{\"eventId\":\"496c60f4-bcbb-4495-abdd-c66907137817\",\"eventTime\":\"2026-11-16T20:09:18.179Z\",\"eventType\":\"MALWARE_DOWNLOAD_BLOCK\",\"severity\":\"CRITICAL\",\"userEmail\":\"b.patel@corp.example\",\"deviceName\":\"macbook-corp-302.corp.internal\",\"osPlatform\":\"Windows 11\",\"browserVersion\":\"130.2.8.14\",\"sourceIp\":\"192.0.2.91\",\"url\":\"https://updates.bad.example/patch.zip\",\"domain\":\"updates.bad.example\",\"policyName\":\"Malware_Inspection\",\"action\":\"BLOCK\",\"fileName\":\"patch.zip\",\"fileHash\":\"38f2f9539d15e5da2f2ad25f383675232975c1762bbe761711129ef1b696a37f\",\"reason\":\"Matched policy Malware_Inspection\"}",
+    "{\"eventId\":\"2ba1f1ad-7dad-4543-ad33-df552ab87823\",\"eventTime\":\"2026-11-17T20:18:31.316Z\",\"eventType\":\"COPY_PASTE_BLOCK\",\"severity\":\"MEDIUM\",\"userEmail\":\"c.rivera@corp.example\",\"deviceName\":\"macbook-corp-303.corp.internal\",\"osPlatform\":\"macOS 15.1\",\"browserVersion\":\"130.2.8.14\",\"sourceIp\":\"192.0.2.104\",\"url\":\"https://pastebin.external.example/\",\"domain\":\"pastebin.external.example\",\"policyName\":\"Clipboard_Isolation\",\"action\":\"BLOCK\",\"fileName\":\"\",\"fileHash\":\"\",\"reason\":\"Matched policy Clipboard_Isolation\"}",
+    "{\"eventId\":\"9635ac4d-7152-42b5-a798-59aafdef679a\",\"eventTime\":\"2026-11-18T20:27:44.453Z\",\"eventType\":\"PHISHING_BLOCK\",\"severity\":\"HIGH\",\"userEmail\":\"d.kim@corp.example\",\"deviceName\":\"macbook-corp-304.corp.internal\",\"osPlatform\":\"Windows 11\",\"browserVersion\":\"130.2.8.14\",\"sourceIp\":\"192.0.2.118\",\"url\":\"https://okta-verify.bad.example/login\",\"domain\":\"okta-verify.bad.example\",\"policyName\":\"ZeroTrust_Phishing\",\"action\":\"BLOCK\",\"fileName\":\"\",\"fileHash\":\"\",\"reason\":\"Matched policy ZeroTrust_Phishing\"}",
+    "{\"eventId\":\"1de92d24-824a-439b-a86c-ad753d321858\",\"eventTime\":\"2026-11-19T20:36:57.590Z\",\"eventType\":\"SESSION_LOGIN\",\"severity\":\"INFO\",\"userEmail\":\"e.vance@corp.example\",\"deviceName\":\"macbook-corp-305.corp.internal\",\"osPlatform\":\"macOS 15.1\",\"browserVersion\":\"130.2.8.14\",\"sourceIp\":\"192.0.2.131\",\"url\":\"https://sso.corp.example/talon\",\"domain\":\"sso.corp.example\",\"policyName\":\"Default_Access\",\"action\":\"ALLOW\",\"fileName\":\"\",\"fileHash\":\"\",\"reason\":\"Matched policy Default_Access\"}",
+    "{\"eventId\":\"9b54cd52-ba91-49ac-aa17-0e0463aa3479\",\"eventTime\":\"2026-11-15T20:45:11.727Z\",\"eventType\":\"PRINT_BLOCKED\",\"severity\":\"MEDIUM\",\"userEmail\":\"f.okonkwo@corp.example\",\"deviceName\":\"macbook-corp-306.corp.internal\",\"osPlatform\":\"Windows 11\",\"browserVersion\":\"130.2.8.14\",\"sourceIp\":\"192.0.2.149\",\"url\":\"https://hr.corp.example/compensation\",\"domain\":\"hr.corp.example\",\"policyName\":\"Disable_Print_HR\",\"action\":\"BLOCK\",\"fileName\":\"\",\"fileHash\":\"\",\"reason\":\"Matched policy Disable_Print_HR\"}",
+    "{\"eventId\":\"b6d33cf9-5ccd-455c-aff2-737eaa7c516a\",\"eventTime\":\"2026-11-16T20:54:24.864Z\",\"eventType\":\"WATERMARK_APPLIED\",\"severity\":\"INFO\",\"userEmail\":\"g.chen@corp.example\",\"deviceName\":\"macbook-corp-307.corp.internal\",\"osPlatform\":\"macOS 15.1\",\"browserVersion\":\"130.2.8.14\",\"sourceIp\":\"192.0.2.162\",\"url\":\"https://vdr.corp.example/dealroom\",\"domain\":\"vdr.corp.example\",\"policyName\":\"Dynamic_Watermark\",\"action\":\"ALLOW\",\"fileName\":\"\",\"fileHash\":\"\",\"reason\":\"Matched policy Dynamic_Watermark\"}"
+  ]
+}

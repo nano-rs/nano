@@ -1,0 +1,25 @@
+{
+  "id": "github_audit_json",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "GitHub Enterprise Audit Log",
+  "description": "Polymorphic GitHub Enterprise audit log mixing auth (user.login), repo/org/team/oauth admin actions with epoch-ms @timestamp, actor_location nested object, and optional repo/team fields.",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"@timestamp\": 1764249001000, \"_document_id\": \"gh-01\", \"action\": \"user.login\", \"actor\": \"alice\", \"actor_ip\": \"198.51.100.14\", \"actor_location\": {\"country_code\": \"US\"}, \"org\": \"acme-org\", \"user\": \"alice\"}",
+    "{\"@timestamp\": 1764249005000, \"_document_id\": \"gh-02\", \"action\": \"user.login\", \"actor\": \"bob\", \"actor_ip\": \"198.51.100.22\", \"actor_location\": {\"country_code\": \"GB\"}, \"org\": \"acme-org\", \"user\": \"bob\"}",
+    "{\"@timestamp\": 1764249010000, \"_document_id\": \"gh-03\", \"action\": \"repo.create\", \"actor\": \"alice\", \"actor_ip\": \"198.51.100.14\", \"actor_location\": {\"country_code\": \"US\"}, \"org\": \"acme-org\", \"repo\": \"acme-org/payments-core\", \"visibility\": \"private\", \"operation_type\": \"create\"}",
+    "{\"@timestamp\": 1764249015000, \"_document_id\": \"gh-04\", \"action\": \"repo.change_visibility\", \"actor\": \"eve\", \"actor_ip\": \"203.0.113.88\", \"actor_location\": {\"country_code\": \"DE\"}, \"org\": \"acme-org\", \"repo\": \"acme-org/secrets-tools\", \"visibility\": \"public\", \"operation_type\": \"modify\"}",
+    "{\"@timestamp\": 1764249020000, \"_document_id\": \"gh-05\", \"action\": \"org.add_member\", \"actor\": \"ops-admin\", \"actor_ip\": \"192.0.2.15\", \"actor_location\": {\"country_code\": \"US\"}, \"org\": \"acme-org\", \"user\": \"charlie\", \"permission\": \"admin\", \"operation_type\": \"create\"}",
+    "{\"@timestamp\": 1764249025000, \"_document_id\": \"gh-06\", \"action\": \"oauth_application.create\", \"actor\": \"ops-admin\", \"actor_ip\": \"192.0.2.15\", \"actor_location\": {\"country_code\": \"US\"}, \"org\": \"acme-org\", \"name\": \"CI Deploy Bot\", \"operation_type\": \"create\"}",
+    "{\"@timestamp\": 1764249030000, \"_document_id\": \"gh-07\", \"action\": \"protected_branch.destroy\", \"actor\": \"diana\", \"actor_ip\": \"198.51.100.33\", \"actor_location\": {\"country_code\": \"CA\"}, \"org\": \"acme-org\", \"repo\": \"acme-org/infra\", \"branch\": \"main\", \"operation_type\": \"remove\"}",
+    "{\"@timestamp\": 1764249035000, \"_document_id\": \"gh-08\", \"action\": \"team.add_member\", \"actor\": \"ops-admin\", \"actor_ip\": \"192.0.2.15\", \"actor_location\": {\"country_code\": \"US\"}, \"org\": \"acme-org\", \"team\": \"acme-org/security-team\", \"user\": \"diana\", \"operation_type\": \"create\"}"
+  ]
+}

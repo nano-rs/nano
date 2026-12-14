@@ -30,7 +30,12 @@ use super::types::{
     NewArtifactsQuery, QueryArtifactsRequest, QueryArtifactsResponse, RareArtifactsQuery,
     ScatterPlotRequest,
 };
-use super::{MAX_BULK_ARTIFACTS, effective_artifact_scope, parse_artifact_type, parse_time_window};
+use super::{
+    MAX_BULK_ARTIFACTS, effective_artifact_scope, parse_artifact_type, parse_time_window,
+    redact_detail_response_for_tenant, redact_explorer_response_for_tenant,
+    redact_prevalence_data_list_for_tenant, redact_query_artifacts_response_for_tenant,
+    redact_scatter_data_for_tenant,
+};
 
 /// GET /api/prevalence/rare
 ///
@@ -61,6 +66,48 @@ pub async fn get_rare_artifacts(
         )
     })?;
 
+    let time_window = parse_time_window(params.window.as_deref());
+    let artifact_type = parse_artifact_type(params.artifact_type.as_deref());
+    // Default 25, max 100
+    let (limit, offset) = nanosiem_api_lib::Pagination::new(params.limit, params.offset)
+        .resolved_capped_floored_offset(25, 100);
+
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        let viewer_scope = auth.effective_viewer_scope();
+        let (mut artifacts, has_more, product_state) = nano
+            .prevalence_list_with_config(
+                artifact_type,
+                time_window,
+                &config,
+                true,
+                None,
+                limit as usize,
+                offset as usize,
+                &viewer_scope,
+            )
+            .await
+            .map_err(|e| {
+                error!("Failed to get rare artifacts (nano-ocsf): {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            })?;
+        redact_prevalence_data_list_for_tenant(&mut artifacts, caller_tenant.as_deref()).await;
+        let total = artifacts.len();
+        return Ok(Json(ArtifactListResponse {
+            artifacts,
+            total,
+            limit,
+            offset,
+            has_more,
+            product_state: Some(product_state),
+        }));
+    }
+
     let dual_pool = state.dual_pool();
 
     // Create service with database config for hot-reload support (Requirement 8.5)
@@ -71,11 +118,6 @@ pub async fn get_rare_artifacts(
     )
     .await;
 
-    let time_window = parse_time_window(params.window.as_deref());
-    let artifact_type = parse_artifact_type(params.artifact_type.as_deref());
-    // Default 25, max 100
-    let (limit, offset) = nanosiem_api_lib::Pagination::new(params.limit, params.offset)
-        .resolved_capped_floored_offset(25, 100);
     let scope = effective_artifact_scope(&auth);
 
     // Fetch one extra to determine if there are more results
@@ -85,11 +127,12 @@ pub async fn get_rare_artifacts(
     {
         Ok(all_artifacts) => {
             // Apply offset and limit
-            let artifacts: Vec<_> = all_artifacts
+            let mut artifacts: Vec<_> = all_artifacts
                 .into_iter()
                 .skip(offset as usize)
                 .take(limit as usize)
                 .collect();
+            redact_prevalence_data_list_for_tenant(&mut artifacts, caller_tenant.as_deref()).await;
             let total = artifacts.len();
             let has_more = total == limit as usize; // If we got exactly limit, there might be more
             let product_state = prevalence_service
@@ -141,16 +184,6 @@ pub async fn get_new_artifacts(
         )
     })?;
 
-    let dual_pool = state.dual_pool();
-
-    // Create service with database config for hot-reload support (Requirement 8.5)
-    let prevalence_service = nanosiem_core::prevalence::PrevalenceService::with_database_config(
-        dual_pool.clickhouse_search().clone(),
-        dual_pool.table_names(),
-        &state.pool,
-    )
-    .await;
-
     // Parse since parameter (default to 24 hours ago)
     let since = params
         .since
@@ -163,6 +196,53 @@ pub async fn get_new_artifacts(
     // Default 25, max 100
     let (limit, offset) = nanosiem_api_lib::Pagination::new(params.limit, params.offset)
         .resolved_capped_floored_offset(25, 100);
+
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        let viewer_scope = auth.effective_viewer_scope();
+        let (mut artifacts, has_more, product_state) = nano
+            .prevalence_list_with_config(
+                artifact_type,
+                TimeWindow::ThirtyDays,
+                &config,
+                false,
+                Some(since),
+                limit as usize,
+                offset as usize,
+                &viewer_scope,
+            )
+            .await
+            .map_err(|e| {
+                error!("Failed to get new artifacts (nano-ocsf): {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            })?;
+        redact_prevalence_data_list_for_tenant(&mut artifacts, caller_tenant.as_deref()).await;
+        let total = artifacts.len();
+        return Ok(Json(ArtifactListResponse {
+            artifacts,
+            total,
+            limit,
+            offset,
+            has_more,
+            product_state: Some(product_state),
+        }));
+    }
+
+    let dual_pool = state.dual_pool();
+
+    // Create service with database config for hot-reload support (Requirement 8.5)
+    let prevalence_service = nanosiem_core::prevalence::PrevalenceService::with_database_config(
+        dual_pool.clickhouse_search().clone(),
+        dual_pool.table_names(),
+        &state.pool,
+    )
+    .await;
+
     let scope = effective_artifact_scope(&auth);
 
     // Fetch extra to determine if there are more results
@@ -172,11 +252,12 @@ pub async fn get_new_artifacts(
     {
         Ok(all_artifacts) => {
             // Apply offset and limit
-            let artifacts: Vec<_> = all_artifacts
+            let mut artifacts: Vec<_> = all_artifacts
                 .into_iter()
                 .skip(offset as usize)
                 .take(limit as usize)
                 .collect();
+            redact_prevalence_data_list_for_tenant(&mut artifacts, caller_tenant.as_deref()).await;
             let total = artifacts.len();
             let has_more = total == limit as usize;
             let product_state = prevalence_service
@@ -227,6 +308,50 @@ pub async fn get_artifact_explorer(
         )
     })?;
 
+    let time_window = parse_time_window(params.window.as_deref());
+    let artifact_type = parse_artifact_type(params.artifact_type.as_deref());
+    let risk_filter = params.risk_level.as_deref();
+    let search = params.search.as_deref();
+    let (limit, offset) = nanosiem_api_lib::Pagination::new(params.limit, params.offset)
+        .resolved_capped_floored_offset(50, 200);
+    let viewer_scope = auth.effective_viewer_scope();
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        let internal = nanosiem_core::internal_domains::effective(&state.pool).await;
+        return match nano
+            .prevalence_explorer(
+                artifact_type,
+                time_window,
+                risk_filter,
+                search,
+                limit as usize,
+                offset as usize,
+                &config,
+                &internal,
+                &viewer_scope,
+            )
+            .await
+        {
+            Ok(mut response) => {
+                // Layer PG-side IP enrichment (country, ASN, AS org) onto IP items.
+                enrich_ips_with_geo(&state, &mut response.artifacts).await;
+                // Always apply read-time GDPR Art. 17 redaction AFTER `explorer_page_cache`
+                // hits and enrichment so erased subjects never leak during the cache window.
+                redact_explorer_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
+                Ok(Json(response))
+            }
+            Err(e) => {
+                error!("Failed to get artifact explorer data (nano-ocsf): {}", e);
+                Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            }
+        };
+    }
+
     let dual_pool = state.dual_pool();
 
     let prevalence_service = nanosiem_core::prevalence::PrevalenceService::with_database_config(
@@ -236,16 +361,9 @@ pub async fn get_artifact_explorer(
     )
     .await;
 
-    let time_window = parse_time_window(params.window.as_deref());
-    let artifact_type = parse_artifact_type(params.artifact_type.as_deref());
-    let risk_filter = params.risk_level.as_deref();
-    let search = params.search.as_deref();
-    let (limit, offset) = nanosiem_api_lib::Pagination::new(params.limit, params.offset)
-        .resolved_capped_floored_offset(50, 200);
     let logs_table = dual_pool
         .table_names()
         .read(nanosiem_core::schema::active_logs_table());
-    let viewer_scope = auth.effective_viewer_scope();
     let artifact_scope = effective_artifact_scope(&auth);
 
     match prevalence_service
@@ -284,6 +402,7 @@ pub async fn get_artifact_explorer(
             // tenant hasn't synced an enrichment.
             enrich_ips_with_geo(&state, &mut response.artifacts).await;
 
+            redact_explorer_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
             Ok(Json(response))
         }
         Err(e) => {
@@ -294,20 +413,18 @@ pub async fn get_artifact_explorer(
 }
 
 /// Layer PG-side IP enrichment (country, ASN, AS org) onto explorer items
-/// whose `artifact_type` is an IP. Best-effort: missing enrichment data
-/// simply leaves the fields `None` and the UI falls back gracefully.
+/// whose `artifact_type` is any IP kind (destination, source, or web source).
+/// Best-effort: missing enrichment data simply leaves the fields `None` and
+/// the UI falls back gracefully.
 async fn enrich_ips_with_geo(
     state: &AppState,
     items: &mut [nanosiem_core::prevalence::ArtifactExplorerItem],
 ) {
-    use nanosiem_core::prevalence::{ArtifactInlineContext, ArtifactType};
+    use nanosiem_core::prevalence::ArtifactInlineContext;
 
     let mut ips: Vec<&str> = Vec::new();
     for item in items.iter() {
-        if matches!(
-            item.artifact_type,
-            ArtifactType::IpAddress | ArtifactType::IpAddressPrivate
-        ) {
+        if item.artifact_type.is_any_ip() {
             ips.push(item.artifact.as_str());
         }
     }
@@ -328,10 +445,7 @@ async fn enrich_ips_with_geo(
     drop(enrichment);
 
     for item in items.iter_mut() {
-        if !matches!(
-            item.artifact_type,
-            ArtifactType::IpAddress | ArtifactType::IpAddressPrivate
-        ) {
+        if !item.artifact_type.is_any_ip() {
             continue;
         }
         if let Some(geo) = map.get(&item.artifact) {
@@ -377,6 +491,83 @@ pub async fn get_artifact_detail(
         )
     })?;
 
+    let time_window = parse_time_window(params.window.as_deref());
+    let detected = ArtifactType::detect(&params.artifact);
+    let artifact_type = match parse_artifact_type(params.artifact_type.as_deref()) {
+        Some(parsed) => {
+            if parsed.is_hash()
+                && matches!(detected, ArtifactType::HashMd5 | ArtifactType::HashSha256)
+            {
+                detected
+            } else if parsed.is_domain()
+                && matches!(detected, ArtifactType::Domain | ArtifactType::Subdomain)
+            {
+                detected
+            } else if parsed.is_ip()
+                && matches!(
+                    detected,
+                    ArtifactType::IpAddress | ArtifactType::IpAddressPrivate
+                )
+            {
+                detected
+            } else {
+                parsed
+            }
+        }
+        None => detected,
+    };
+
+    // NAN-1801 (P3 side-doors): the detail drilldown runs raw-logs
+    // sub-queries (including a `source_type` GROUP BY — a direct existence
+    // leak) that bypass the nPL scope injector. Pass the caller's effective
+    // source scope (per-source RBAC ∪ audit unless `audit:view`) so denied
+    // sources contribute nothing. Empty scope is byte-identical.
+    let scope = auth.effective_viewer_scope();
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        let disabled_category = if artifact_type.is_any_ip() && !config.enable_ip_tracking {
+            Some("ip")
+        } else if artifact_type.is_any_domain() && !config.enable_domain_tracking {
+            Some("domain")
+        } else if artifact_type.is_hash() && !config.enable_hash_tracking {
+            Some("hash")
+        } else {
+            None
+        };
+        if let Some(cat) = disabled_category {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Prevalence tracking is disabled for {cat}"),
+            ));
+        }
+        let data_dir = nano.store().data_dir().to_path_buf();
+        return match nano
+            .prevalence_explorer_detail(&params.artifact, artifact_type, time_window, &scope)
+            .await
+        {
+            Ok(mut response) => {
+                // NAN-6140: layer in verdicts from the configured nanostore IOC feeds, as the
+                // ClickHouse path does from `custom_enrichment_results` (zero ClickHouse).
+                populate_threat_intel_nano(Some(data_dir), &mut response).await;
+                // For IPs (dest, src, web_src), layer PG-side geo/ASN into `geo` (zero ClickHouse).
+                if response.artifact_type.is_any_ip() {
+                    populate_ip_geo_detail(&state, &mut response).await;
+                }
+                redact_detail_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
+                Ok(Json(response))
+            }
+            Err(e) => {
+                error!("Failed to get artifact detail (nano-ocsf): {}", e);
+                Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            }
+        };
+    }
+
     let dual_pool = state.dual_pool();
 
     let prevalence_service = nanosiem_core::prevalence::PrevalenceService::with_database_config(
@@ -386,18 +577,9 @@ pub async fn get_artifact_detail(
     )
     .await;
 
-    let time_window = parse_time_window(params.window.as_deref());
-    let artifact_type = ArtifactType::detect(&params.artifact);
     let logs_table = dual_pool
         .table_names()
         .read(nanosiem_core::schema::active_logs_table());
-
-    // NAN-1801 (P3 side-doors): the detail drilldown runs seven raw-logs
-    // sub-queries (including a `source_type` GROUP BY — a direct existence
-    // leak) that bypass the nPL scope injector. Pass the caller's effective
-    // source scope (per-source RBAC ∪ audit unless `audit:view`) so denied
-    // sources contribute nothing. Empty scope is byte-identical.
-    let scope = auth.effective_viewer_scope();
 
     match prevalence_service
         .get_artifact_detail(
@@ -418,10 +600,11 @@ pub async fn get_artifact_detail(
             // For IPs, also surface PG-side geo/ASN inside the existing
             // `geo` array so the expanded card has a clear country + ASN
             // line even when no CH log row contained `enriched_*` columns.
-            if response.artifact_type.is_ip() {
+            if response.artifact_type.is_any_ip() {
                 populate_ip_geo_detail(&state, &mut response).await;
             }
 
+            redact_detail_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
             Ok(Json(response))
         }
         Err(e) => {
@@ -448,7 +631,6 @@ async fn populate_threat_intel(
     response: &mut nanosiem_core::prevalence::ArtifactDetailResponse,
 ) {
     use nanosiem_core::enrichment::ioc::lookup_ioc_all_sources;
-    use nanosiem_core::prevalence::ArtifactThreatIntelEntry;
 
     let ch = state.dual_pool.clickhouse_search();
     let hits = match lookup_ioc_all_sources(ch, &response.artifact).await {
@@ -459,7 +641,18 @@ async fn populate_threat_intel(
         }
     };
 
-    for hit in hits {
+    append_threat_intel_hits(response, hits);
+}
+
+/// Append IOC lookup hits to `response.threat_intel` as compact verdict lines, skipping
+/// any `(source, verdict)` pair already present (e.g. surfaced from the log rows).
+fn append_threat_intel_hits(
+    response: &mut nanosiem_core::prevalence::ArtifactDetailResponse,
+    hits: Vec<nanosiem_core::enrichment::ioc::IocLookupResult>,
+) {
+    use nanosiem_core::prevalence::ArtifactThreatIntelEntry;
+
+    for hit in hits.into_iter().filter(|h| h.found) {
         // Build a compact human-readable verdict line; the raw fields ride
         // along in `details` so the UI can break them out per-source.
         let verdict = match (&hit.threat_type, &hit.malware) {
@@ -470,13 +663,75 @@ async fn populate_threat_intel(
         };
         let score = hit.confidence_level.map(|c| c as f32);
         let details = serde_json::to_value(&hit).ok();
+        let source = hit
+            .source_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "enrichment".to_string());
+        if response
+            .threat_intel
+            .iter()
+            .any(|e| e.source == source && e.verdict == verdict)
+        {
+            continue;
+        }
         response.threat_intel.push(ArtifactThreatIntelEntry {
-            source: hit.source_id.unwrap_or_else(|| "enrichment".to_string()),
+            source,
             verdict,
             score,
             details,
         });
     }
+}
+
+/// nano_ocsf counterpart of [`populate_threat_intel`]: look the artifact up in the
+/// configured local IOC feed files (`ioc.json`, `platform_ioc.json`, `ioc_lists.json`,
+/// `custom_*.json`), falling back to the live nanostore peer when the local feeds directory
+/// is empty (Multi-VM `api` nodes). Best-effort; errors only log at debug level.
+async fn populate_threat_intel_nano(
+    data_dir: Option<std::path::PathBuf>,
+    response: &mut nanosiem_core::prevalence::ArtifactDetailResponse,
+) {
+    use nanosiem_core::enrichment::nano_feeds;
+
+    let artifact = response.artifact.trim().to_string();
+    if artifact.is_empty() {
+        return;
+    }
+    let mut hits = Vec::new();
+    if let Some(dir) =
+        nano_feeds::resolve_enrichment_feeds_dir(data_dir.as_deref()).filter(|d| d.is_dir())
+    {
+        let candidates = vec![artifact.clone()];
+        let now = Utc::now();
+        match tokio::task::spawn_blocking(move || {
+            nano_feeds::lookup_indicators_in_feeds_dir(&dir, &candidates, now)
+        })
+        .await
+        {
+            Ok((_, local)) => hits.extend(local.into_iter().filter(|h| h.found)),
+            Err(e) => tracing::debug!("nano IOC feed lookup failed (best-effort): {}", e),
+        }
+    }
+    if hits.is_empty() {
+        if let Some(base_url) = nano_feeds::resolve_nano_ocsf_base_urls().first() {
+            let token = nano_feeds::resolve_nano_internal_control_token();
+            let kind = response.artifact_type.is_any_ip().then_some("ip");
+            hits.extend(
+                nano_feeds::lookup_indicator_on_nanostore(
+                    nano_feeds::shared_nanostore_http_client(),
+                    base_url,
+                    token.as_deref(),
+                    &artifact,
+                    kind,
+                )
+                .await
+                .into_iter()
+                .filter(|h| h.found),
+            );
+        }
+    }
+    append_threat_intel_hits(response, hits);
 }
 
 /// Populate the `geo` array for an IP artifact from the PG enrichment
@@ -550,18 +805,98 @@ pub async fn get_scatter_data(
         )
     })?;
 
-    // Validate total artifact count
-    let total_artifacts = request.artifacts.hashes.len()
-        + request.artifacts.domains.len()
-        + request.artifacts.ips.len();
-    if total_artifacts > MAX_BULK_ARTIFACTS {
+    // Validate per-kind and total artifact counts across all 8 prevalence kinds.
+    // Keeps each kind bounded by MAX_BULK_ARTIFACTS (preserving ClickHouse's
+    // per-kind bulk limit) while allowing up to 8x across all 8 kinds on spool.
+    let max_scatter_total = MAX_BULK_ARTIFACTS * 8;
+    let kind_lens = [
+        request.artifacts.hashes.len(),
+        request.artifacts.domains.len(),
+        request.artifacts.ips.len(),
+        request.artifacts.registered_domains.len(),
+        request.artifacts.src_ips.len(),
+        request.artifacts.web_src_ips.len(),
+        request.artifacts.processes.len(),
+        request.artifacts.parent_child_processes.len(),
+    ];
+    let total_artifacts: usize = kind_lens.iter().sum();
+    if kind_lens.iter().any(|&len| len > MAX_BULK_ARTIFACTS) || total_artifacts > max_scatter_total
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
-                "Too many artifacts: {} (max: {})",
-                total_artifacts, MAX_BULK_ARTIFACTS
+                "Too many artifacts: {} (max: {} per kind, {} total)",
+                total_artifacts, MAX_BULK_ARTIFACTS, max_scatter_total
             ),
         ));
+    }
+
+    let time_window = parse_time_window(request.window.as_deref());
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        let hashes = if config.enable_hash_tracking {
+            request.artifacts.hashes
+        } else {
+            Vec::new()
+        };
+        let domains = if config.enable_domain_tracking {
+            request.artifacts.domains
+        } else {
+            Vec::new()
+        };
+        let registered_domains = if config.enable_domain_tracking {
+            request.artifacts.registered_domains
+        } else {
+            Vec::new()
+        };
+        let ips = if config.enable_ip_tracking {
+            request.artifacts.ips
+        } else {
+            Vec::new()
+        };
+        let src_ips = if config.enable_ip_tracking {
+            request.artifacts.src_ips
+        } else {
+            Vec::new()
+        };
+        let web_src_ips = if config.enable_ip_tracking {
+            request.artifacts.web_src_ips
+        } else {
+            Vec::new()
+        };
+        let processes = request.artifacts.processes;
+        let parent_child_processes = request.artifacts.parent_child_processes;
+        let viewer_scope = auth.effective_viewer_scope();
+        return match nano
+            .prevalence_scatter_for_artifacts(
+                hashes,
+                domains,
+                ips,
+                registered_domains,
+                src_ips,
+                web_src_ips,
+                processes,
+                parent_child_processes,
+                time_window,
+                config.rarity_threshold,
+                &viewer_scope,
+            )
+            .await
+        {
+            Ok(mut data) => {
+                redact_scatter_data_for_tenant(&mut data, caller_tenant.as_deref()).await;
+                Ok(Json(data))
+            }
+            Err(e) => {
+                error!("Failed to get scatter plot data (nano-ocsf): {}", e);
+                Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            }
+        };
     }
 
     let dual_pool = state.dual_pool();
@@ -574,7 +909,6 @@ pub async fn get_scatter_data(
     )
     .await;
 
-    let time_window = parse_time_window(request.window.as_deref());
     let scope = effective_artifact_scope(&auth);
 
     match prevalence_service
@@ -587,7 +921,10 @@ pub async fn get_scatter_data(
         )
         .await
     {
-        Ok(data) => Ok(Json(data)),
+        Ok(mut data) => {
+            redact_scatter_data_for_tenant(&mut data, caller_tenant.as_deref()).await;
+            Ok(Json(data))
+        }
         Err(e) => {
             error!("Failed to get scatter plot data: {}", e);
             Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -735,16 +1072,6 @@ pub async fn get_query_artifacts(
         )
     })?;
 
-    let dual_pool = state.dual_pool();
-
-    // Create prevalence service with database config
-    let prevalence_service = nanosiem_core::prevalence::PrevalenceService::with_database_config(
-        dual_pool.clickhouse_search().clone(),
-        dual_pool.table_names(),
-        &state.pool,
-    )
-    .await;
-
     // Get rarity threshold from settings
     let settings = PrevalenceSettings::new(state.pool.clone());
     let config = settings
@@ -755,6 +1082,112 @@ pub async fn get_query_artifacts(
 
     // Parse time range
     let time_range = parse_time_range_value(&request.time_range);
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let now = Utc::now();
+        let (start, end) = time_range.unwrap_or_else(|| (now - Duration::hours(24), now));
+        let viewer_scope = auth.effective_viewer_scope();
+        let (scatter, artifacts_truncated) = nano
+            .prevalence_query_artifacts_with_truncation(
+                request.query.clone(),
+                start,
+                end,
+                rarity_threshold,
+                &viewer_scope,
+            )
+            .await
+            .map_err(|e| match e {
+                nanosiem_search::SearchError::ParseError(msg)
+                | nanosiem_search::SearchError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+                other => {
+                    error!("query-artifacts (nano-ocsf) failed: {other}");
+                    (StatusCode::INTERNAL_SERVER_ERROR, other.to_string())
+                }
+            })?;
+        let internal = nanosiem_core::internal_domains::effective(&state.pool).await;
+        let to_point = |p: nanosiem_core::prevalence::PrevalenceScatterPoint| ArtifactPoint {
+            artifact: p.artifact,
+            host_count: p.host_count,
+            first_seen: p.first_seen.to_rfc3339(),
+            last_seen: p.last_seen.to_rfc3339(),
+            total_occurrences: p.total_occurrences,
+            is_rare: p.is_rare,
+            prevalence_score: p.prevalence_score,
+        };
+        let hash_points: Vec<ArtifactPoint> = if config.enable_hash_tracking {
+            scatter.hash_points.into_iter().map(to_point).collect()
+        } else {
+            Vec::new()
+        };
+        let domain_points: Vec<ArtifactPoint> = if config.enable_domain_tracking {
+            scatter
+                .domain_points
+                .into_iter()
+                .filter(|p| !internal.is_internal(&p.artifact))
+                .map(to_point)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ip_points: Vec<ArtifactPoint> = if config.enable_ip_tracking {
+            scatter.ip_points.into_iter().map(to_point).collect()
+        } else {
+            Vec::new()
+        };
+        let registered_domain_points: Vec<ArtifactPoint> = if config.enable_domain_tracking {
+            scatter
+                .registered_domain_points
+                .into_iter()
+                .filter(|p| !internal.is_internal(&p.artifact))
+                .map(to_point)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let src_ip_points: Vec<ArtifactPoint> = if config.enable_ip_tracking {
+            scatter.src_ip_points.into_iter().map(to_point).collect()
+        } else {
+            Vec::new()
+        };
+        let web_src_ip_points: Vec<ArtifactPoint> = if config.enable_ip_tracking {
+            scatter.web_src_ip_points.into_iter().map(to_point).collect()
+        } else {
+            Vec::new()
+        };
+        let process_points: Vec<ArtifactPoint> =
+            scatter.process_points.into_iter().map(to_point).collect();
+        let parent_child_points: Vec<ArtifactPoint> = scatter
+            .parent_child_points
+            .into_iter()
+            .map(to_point)
+            .collect();
+        let mut response = QueryArtifactsResponse {
+            hash_points,
+            domain_points,
+            ip_points,
+            registered_domain_points,
+            src_ip_points,
+            web_src_ip_points,
+            process_points,
+            parent_child_points,
+            rarity_threshold,
+            artifacts_truncated,
+            product_state: scatter.product_state,
+        };
+        redact_query_artifacts_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        return Ok(Json(response));
+    }
+
+    let dual_pool = state.dual_pool();
+
+    // Create prevalence service with database config
+    let prevalence_service = nanosiem_core::prevalence::PrevalenceService::with_database_config(
+        dual_pool.clickhouse_search().clone(),
+        dual_pool.table_names(),
+        &state.pool,
+    )
+    .await;
 
     // Query for unique hashes and domains from the search results
     let ch = dual_pool.clickhouse_search();
@@ -943,13 +1376,21 @@ pub async fn get_query_artifacts(
         }
     }
 
-    Ok(Json(QueryArtifactsResponse {
+    let mut response = QueryArtifactsResponse {
         hash_points,
         domain_points,
+        ip_points: Vec::new(),
+        registered_domain_points: Vec::new(),
+        src_ip_points: Vec::new(),
+        web_src_ip_points: Vec::new(),
+        process_points: Vec::new(),
+        parent_child_points: Vec::new(),
         rarity_threshold,
         artifacts_truncated,
         product_state: Some(product_state),
-    }))
+    };
+    redact_query_artifacts_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
+    Ok(Json(response))
 }
 
 /// Extract the root SearchExpr from a ParsedQuery, handling piped queries
@@ -996,10 +1437,77 @@ fn parse_time_range_value(value: &serde_json::Value) -> Option<(DateTime<Utc>, D
 }
 
 /// The kinds a rare / new list covers: one kind when the caller filtered by
-/// type, every kind otherwise (coverage is reported over what is listed).
+/// type (empty for spool-only process types, which `CoverageReport::combined`
+/// treats cleanly), every kind otherwise (coverage is reported over what is
+/// listed).
 fn list_kinds(artifact_type: Option<nanosiem_core::prevalence::ArtifactType>) -> Vec<ArtifactKind> {
     match artifact_type {
-        Some(t) => vec![ArtifactKind::of(t)],
+        Some(t) => ArtifactKind::try_of(t).into_iter().collect(),
         None => ArtifactKind::ALL.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod nan6140_threat_intel_tests {
+    use super::append_threat_intel_hits;
+    use nanosiem_core::enrichment::ioc::IocLookupResult;
+    use nanosiem_core::prevalence::{ArtifactDetailResponse, ArtifactThreatIntelEntry, ArtifactType};
+
+    fn hit(source: Option<&str>, threat: Option<&str>, found: bool) -> IocLookupResult {
+        IocLookupResult {
+            found,
+            source_id: source.map(str::to_string),
+            ioc_type: Some("ip".to_string()),
+            threat_type: threat.map(str::to_string),
+            malware: None,
+            confidence_level: Some(90),
+            first_seen_at: None,
+            last_seen_at: None,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn feed_hits_become_verdicts_without_duplicating_row_intel() {
+        let mut resp = ArtifactDetailResponse {
+            artifact: "198.51.100.9".to_string(),
+            artifact_type: ArtifactType::detect("198.51.100.9"),
+            top_hosts: Vec::new(),
+            top_users: Vec::new(),
+            source_types: Vec::new(),
+            processes: Vec::new(),
+            top_file_names: Vec::new(),
+            network: Vec::new(),
+            geo: Vec::new(),
+            threat_intel: vec![ArtifactThreatIntelEntry {
+                source: "threatfox".to_string(),
+                verdict: "botnet_cc".to_string(),
+                score: None,
+                details: None,
+            }],
+        };
+        append_threat_intel_hits(
+            &mut resp,
+            vec![
+                hit(Some("threatfox"), Some("botnet_cc"), true), // already surfaced from rows
+                hit(Some("tor_exit_nodes"), None, true),
+                hit(None, Some("scanner"), true),
+                hit(Some("ignored"), Some("x"), false), // not found
+            ],
+        );
+        let got: Vec<(&str, &str)> = resp
+            .threat_intel
+            .iter()
+            .map(|e| (e.source.as_str(), e.verdict.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("threatfox", "botnet_cc"),
+                ("tor_exit_nodes", "Known indicator"),
+                ("enrichment", "scanner"),
+            ]
+        );
+        assert_eq!(resp.threat_intel[1].score, Some(90.0));
     }
 }

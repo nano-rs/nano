@@ -244,6 +244,23 @@ impl SystemHealthRepository {
             .await
     }
 
+    /// Resolve every currently active condition whose `dedup_key` starts with
+    /// `prefix` (exact prefix match via `left(...)`, immune to SQL LIKE `_`
+    /// wildcards). Used when an operator connection test or credential rotation
+    /// clears action- or model-scoped circuit alerts across replicas/restarts.
+    pub async fn resolve_by_dedup_key_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<SystemHealthEvent>, SystemHealthError> {
+        let mut conn = self.pool.acquire().await?;
+        self.resolve_stale_by_prefix_on(
+            &mut conn,
+            prefix,
+            chrono::Utc::now() + chrono::Duration::days(3650),
+        )
+        .await
+    }
+
     /// Resolve every active condition whose dedup key starts with `prefix`
     /// and that has not been seen since `stale_before` — conditions whose
     /// producer died without resolving them (for example a replaced pod).
@@ -793,6 +810,151 @@ impl SystemHealthRepository {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Cross-process PG+RAM snapshot of active feed freshness, format-regression,
+    /// credential expiry, and open auth-circuit reliability alerts.
+    ///
+    /// Queries PostgreSQL `system_health_events` (capturing alerts published by
+    /// `nanosiem-jobs`, `nanosiem-api`, and `nano-connector-runner`) and merges
+    /// any local in-process `FeedFreshnessTracker` / `AuthCircuitRegistry` state
+    /// not yet reflected in PostgreSQL (deduplicated by `dedup_key`). Intended for
+    /// read-only admin health / headroom surfaces such as `GET /api/system/headroom`.
+    pub async fn active_reliability_status(
+        &self,
+        sla: &super::freshness::FeedSlaConfig,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ReliabilityStatusSnapshot, SystemHealthError> {
+        use std::collections::BTreeMap;
+
+        let pg_rows: Vec<(String, String, String, String, Option<String>, chrono::DateTime<chrono::Utc>)> =
+            sqlx::query_as(
+                r#"
+                SELECT dedup_key, severity, title, summary, resource_name, updated_at
+                FROM system_health_events
+                WHERE tenant_id = $1
+                  AND status = 'active'
+                  AND (
+                      dedup_key LIKE 'enrichment:feed:%'
+                      OR dedup_key LIKE 'credential:expiry:%'
+                      OR dedup_key LIKE 'credential:auth_circuit:%'
+                  )
+                ORDER BY updated_at DESC
+                LIMIT 500
+                "#,
+            )
+            .bind(DEFAULT_TENANT_ID)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut by_key: BTreeMap<String, ActiveReliabilityCondition> = BTreeMap::new();
+        for (dedup_key, severity, title, summary, resource_name, updated_at) in pg_rows {
+            let kind = classify_reliability_dedup_key(&dedup_key);
+            by_key.insert(
+                dedup_key.clone(),
+                ActiveReliabilityCondition {
+                    dedup_key,
+                    kind,
+                    severity,
+                    title,
+                    summary,
+                    resource_name,
+                    updated_at,
+                },
+            );
+        }
+
+        // Merge any local in-process open auth circuits not yet persisted in PG.
+        for snap in super::auth_circuit::global_auth_circuit_registry().snapshot() {
+            if let Some(ev) = snap.to_health_event("local_process") {
+                by_key.entry(ev.dedup_key.clone()).or_insert_with(|| {
+                    ActiveReliabilityCondition {
+                        dedup_key: ev.dedup_key,
+                        kind: "auth_circuit".to_string(),
+                        severity: ev.severity.as_str().to_string(),
+                        title: ev.title,
+                        summary: ev.summary,
+                        resource_name: ev.resource_name,
+                        updated_at: snap.opened_at.unwrap_or(now),
+                    }
+                });
+            }
+        }
+
+        // Merge any local in-process feed freshness / format-regression conditions.
+        for eval in super::freshness::global_feed_freshness_tracker().evaluate_all(sla, now) {
+            if let Some(ev) = eval.to_health_event("local_process") {
+                let kind = classify_reliability_dedup_key(&ev.dedup_key);
+                by_key.entry(ev.dedup_key.clone()).or_insert_with(|| {
+                    ActiveReliabilityCondition {
+                        dedup_key: ev.dedup_key,
+                        kind,
+                        severity: ev.severity.as_str().to_string(),
+                        title: ev.title,
+                        summary: ev.summary,
+                        resource_name: ev.resource_name,
+                        updated_at: now,
+                    }
+                });
+            }
+        }
+
+        let mut open_auth_circuits = 0usize;
+        let mut feed_format_regressions = 0usize;
+        let mut stale_or_failing_feeds = 0usize;
+        let mut expiring_or_expired_credentials = 0usize;
+        let conditions: Vec<ActiveReliabilityCondition> = by_key.into_values().collect();
+        for c in &conditions {
+            match c.kind.as_str() {
+                "auth_circuit" => open_auth_circuits += 1,
+                "feed_format_regression" => feed_format_regressions += 1,
+                "feed_freshness" => stale_or_failing_feeds += 1,
+                "credential_expiry" => expiring_or_expired_credentials += 1,
+                _ => {}
+            }
+        }
+
+        Ok(ReliabilityStatusSnapshot {
+            open_auth_circuits,
+            feed_format_regressions,
+            stale_or_failing_feeds,
+            expiring_or_expired_credentials,
+            conditions,
+        })
+    }
+}
+
+/// One active cross-process feed-freshness, credential-expiry, or auth-circuit condition.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ActiveReliabilityCondition {
+    pub dedup_key: String,
+    pub kind: String,
+    pub severity: String,
+    pub title: String,
+    pub summary: String,
+    pub resource_name: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Cross-process PG+RAM reliability status summary (for `/api/system/headroom` & diagnostics).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ReliabilityStatusSnapshot {
+    pub open_auth_circuits: usize,
+    pub feed_format_regressions: usize,
+    pub stale_or_failing_feeds: usize,
+    pub expiring_or_expired_credentials: usize,
+    pub conditions: Vec<ActiveReliabilityCondition>,
+}
+
+fn classify_reliability_dedup_key(dedup_key: &str) -> String {
+    if dedup_key.starts_with("credential:auth_circuit:") {
+        "auth_circuit".to_string()
+    } else if dedup_key.starts_with("credential:expiry:") {
+        "credential_expiry".to_string()
+    } else if dedup_key.ends_with(":format_regression") {
+        "feed_format_regression".to_string()
+    } else {
+        "feed_freshness".to_string()
     }
 }
 

@@ -1,0 +1,25 @@
+{
+  "id": "tenable_ads",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Tenable Active Directory Security",
+  "description": "Google SecOps [TENABLE_ADS] (SYSLOG + KV) — Tenable Active Directory Security syslog KV indicator of exposure and attack alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 14:20:00 tenable-ad.corp.internal TenableAD: AlertType=\"IoA\" Severity=\"High\" Codename=\"UnusualGroupChange\" Forest=\"corp.internal\" Domain=\"corp.internal\" SourceIP=\"10.14.2.11\" UserName=\"CORP\\alice\" ObjectDN=\"CN=Domain Admins,CN=Users,DC=corp,DC=internal\" EventTime=\"2026-11-15T14:20:00Z\" Status=\"Open\"",
+    "<134>Nov 15 14:23:00 tenable-ad.corp.internal TenableAD: AlertType=\"IoE\" Severity=\"Medium\" Codename=\"WeakPasswordPolicy\" Forest=\"corp.internal\" Domain=\"corp.internal\" SourceIP=\"10.14.2.12\" UserName=\"CORP\\bob\" ObjectDN=\"DC=corp,DC=internal\" EventTime=\"2026-11-15T14:23:00Z\" Status=\"Open\"",
+    "<134>Nov 15 14:26:00 tenable-ad.corp.internal TenableAD: AlertType=\"IoA\" Severity=\"Critical\" Codename=\"DirectoryReplicationAnomaly\" Forest=\"corp.internal\" Domain=\"corp.internal\" SourceIP=\"10.14.2.13\" UserName=\"CORP\\carol\" ObjectDN=\"CN=DC01,OU=Domain Controllers,DC=corp,DC=internal\" EventTime=\"2026-11-15T14:26:00Z\" Status=\"Open\"",
+    "<134>Nov 15 14:29:00 tenable-ad.corp.internal TenableAD: AlertType=\"IoA\" Severity=\"High\" Codename=\"KerberosTicketAnomaly\" Forest=\"corp.internal\" Domain=\"corp.internal\" SourceIP=\"10.14.2.14\" UserName=\"CORP\\dave\" ObjectDN=\"CN=krbtgt,CN=Users,DC=corp,DC=internal\" EventTime=\"2026-11-15T14:29:00Z\" Status=\"Open\"",
+    "<134>Nov 15 14:32:00 tenable-ad.corp.internal TenableAD: AlertType=\"IoE\" Severity=\"Medium\" Codename=\"AdminCountOrphan\" Forest=\"corp.internal\" Domain=\"corp.internal\" SourceIP=\"10.14.2.15\" UserName=\"CORP\\eve\" ObjectDN=\"CN=bob,OU=Users,DC=corp,DC=internal\" EventTime=\"2026-11-15T14:32:00Z\" Status=\"Open\"",
+    "<134>Nov 15 14:35:00 tenable-ad.corp.internal TenableAD: AlertType=\"IoA\" Severity=\"High\" Codename=\"PrivilegeEscalationPath\" Forest=\"corp.internal\" Domain=\"corp.internal\" SourceIP=\"10.14.2.16\" UserName=\"CORP\\frank\" ObjectDN=\"CN=svc_app,OU=ServiceAccounts,DC=corp,DC=internal\" EventTime=\"2026-11-15T14:35:00Z\" Status=\"Open\"",
+    "<134>Nov 15 14:38:00 tenable-ad.corp.internal TenableAD: AlertType=\"IoE\" Severity=\"Low\" Codename=\"StaleComputerObject\" Forest=\"corp.internal\" Domain=\"corp.internal\" SourceIP=\"10.14.2.17\" UserName=\"CORP\\grace\" ObjectDN=\"CN=WKST-OLD-02,CN=Computers,DC=corp,DC=internal\" EventTime=\"2026-11-15T14:38:00Z\" Status=\"Open\""
+  ]
+}

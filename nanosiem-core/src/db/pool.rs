@@ -49,7 +49,8 @@ impl Database {
             );
         }
 
-        let pool = pool_options.connect(&config.url).await?;
+        let connect_options = super::slow_query::pg_connect_options_from_url(&config.url)?;
+        let pool = pool_options.connect_with(connect_options).await?;
 
         Ok(Self { pool })
     }

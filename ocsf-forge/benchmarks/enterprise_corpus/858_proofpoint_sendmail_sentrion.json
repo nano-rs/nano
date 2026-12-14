@@ -1,0 +1,22 @@
+{
+  "id": "proofpoint_sendmail_sentrion",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Proofpoint Sendmail Sentrion",
+  "description": "Google SecOps [PROOFPOINT_SENDMAIL_SENTRION] (SYSLOG) — Proofpoint Sendmail Sentrion MTA RFC 3164 syslog transport logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<22>Nov 15 10:40:00 sentrion01.corp.internal sm-mta[6510]: 4AFD0801006510: from=<partner@vendor-co.example>, to=<alice@corp.example>, size=19204, class=0, nrcpts=1, msgid=<sentrion-01@corp.example>, proto=ESMTPS, daemon=MTA-v4, relay=exch01.corp.internal [10.10.5.10], stat=Sent",
+    "<22>Nov 15 10:43:00 sentrion01.corp.internal sm-mta[6511]: 4AFD0801006511: from=<ceo-urgent@spoof-mail.example>, to=<bob@corp.example>, size=41020, class=0, nrcpts=1, msgid=<sentrion-02@corp.example>, proto=ESMTP, daemon=MTA-v4, relay=mx.partner.example [203.0.113.24], stat=Deferred",
+    "<22>Nov 15 10:46:00 sentrion01.corp.internal sm-mta[6512]: 4AFD0801006512: from=<billing@invoice-portal.example>, to=<carol@corp.example>, size=12800, class=0, nrcpts=1, msgid=<sentrion-03@corp.example>, proto=ESMTPS, daemon=MTA-v4, relay=exch01.corp.internal [10.10.5.10], stat=Sent",
+    "<22>Nov 15 10:49:00 sentrion01.corp.internal sm-mta[6513]: 4AFD0801006513: from=<hr-alerts@benefits-hub.example>, to=<dave@corp.example>, size=8420, class=0, nrcpts=1, msgid=<sentrion-04@corp.example>, proto=ESMTP, daemon=MTA-v4, relay=mail.external.example [203.0.113.52], stat=User unknown",
+    "<22>Nov 15 10:52:00 sentrion01.corp.internal sm-mta[6514]: 4AFD0801006514: from=<pm@client-org.example>, to=<eve@corp.example>, size=55210, class=0, nrcpts=1, msgid=<sentrion-05@corp.example>, proto=ESMTPS, daemon=MTA-v4, relay=exch02.corp.internal [10.10.5.11], stat=Sent",
+    "<22>Nov 15 10:55:00 sentrion01.corp.internal sm-mta[6515]: 4AFD0801006515: from=<updates@saas-notify.example>, to=<frank@corp.example>, size=9100, class=0, nrcpts=1, msgid=<sentrion-06@corp.example>, proto=ESMTP, daemon=MTA-v4, relay=relay.external.example [192.0.2.44], stat=Rejected",
+    "<22>Nov 15 10:58:00 sentrion01.corp.internal sm-mta[6516]: 4AFD0801006516: from=<counsel@law-firm.example>, to=<grace@corp.example>, size=31400, class=0, nrcpts=1, msgid=<sentrion-07@corp.example>, proto=ESMTPS, daemon=MTA-v4, relay=exch01.corp.internal [10.10.5.10], stat=Sent"
+  ]
+}

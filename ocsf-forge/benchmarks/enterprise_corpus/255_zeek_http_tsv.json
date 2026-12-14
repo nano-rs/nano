@@ -1,0 +1,24 @@
+{
+  "id": "zeek_http_tsv",
+  "category": "ids_ips_ndr",
+  "vendor": "Zeek HTTP TSV",
+  "description": "Enterprise ids ips ndr telemetry (TSV/CSV/Pipe/ELFF) for Zeek HTTP TSV [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\ttrans_depth\tmethod\thost\turi\treferrer\tversion\tuser_agent\trequest_body_len\tresponse_body_len\tstatus_code\tstatus_msg\tinfo_code\tinfo_msg\ttags\tusername\tpassword\tproxied\torig_fuids\torig_filenames\torig_mime_types\tresp_fuids\tresp_filenames\tresp_mime_types",
+    "1795875721.123456\tCYx1a2b3c4d5e6f7\t10.20.1.15\t51422\t198.51.100.44\t443\t1\tGET\tapi.example.com\t/v1/users?active=true\t-\t1.1\tcurl/8.7.1\t0\t1420\t200\tOK\t-\t-\t(empty)\t-\t-\t-\t-\t-\t-\tF123\t-\tapplication/json",
+    "1795875725.234567\tCYx2b3c4d5e6f7a8\t10.20.1.16\t51499\t198.51.100.12\t80\t1\tPOST\tportal.example.com\t/login\thttps://portal.example.com/\t1.1\tMozilla/5.0\t256\t512\t302\tFound\t-\t-\t(empty)\talice\t-\t-\tF124\t-\tapplication/x-www-form-urlencoded\t-\t-\t-",
+    "1795875730.345678\tCYx3c4d5e6f7a8b9\t203.0.113.77\t44100\t198.51.100.10\t80\t1\tGET\tapp.example.com\t/.env\t-\t1.1\tpython-requests/2.31.0\t0\t162\t404\tNot Found\t-\t-\t(empty)\t-\t-\t-\t-\t-\t-\t-\t-\t-",
+    "1795875735.456789\tCYx4d5e6f7a8b9c0\t10.20.1.25\t55210\t198.51.100.88\t8080\t1\tPUT\tci.example.com\t/artifacts/build.zip\t-\t1.1\tCI-Runner/1.0\t8192\t64\t201\tCreated\t-\t-\t(empty)\t-\t-\t-\tF125\tbuild.zip\tapplication/zip\t-\t-\t-",
+    "1795875740.567890\tCYx5e6f7a8b9c0d1\t10.20.8.41\t50100\t203.0.113.199\t80\t1\tGET\tc2.example.net\t/beacon?id=42\t-\t1.1\tMozilla/4.0\t0\t4096\t200\tOK\t-\t-\t(empty)\t-\t-\t-\t-\t-\t-\tF126\t-\tapplication/octet-stream",
+    "1795875745.678901\tCYx6f7a8b9c0d1e2\t192.0.2.88\t48811\t198.51.100.10\t80\t1\tPOST\tapp.example.com\t/api/search\t-\t1.1\tsqlmap/1.8\t512\t340\t403\tForbidden\t-\t-\t(empty)\t-\t-\t-\tF127\t-\tapplication/json\t-\t-\t-"
+  ]
+}

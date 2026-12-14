@@ -1,0 +1,22 @@
+{
+  "id": "ibm_guardium_dam_leef",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Ibm Guardium Dam",
+  "description": "Enterprise db storage backup dataplane ot telemetry (LEEF) for Ibm Guardium Dam [wave3]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 guardium-col-01 LEEF:2.0|IBM|Guardium|11.5|Policy Violation|devTime=2026-11-28T14:22:01Z\tsrc=10.20.3.12\tsrcPort=48112\tdst=10.20.9.20\tdstPort=1521\tusrName=app_dba\tdbType=ORACLE\tdbName=HRPROD\tsql=SELECT * FROM HR.PAYROLL\taction=Alert\tsev=8",
+    "<130>Nov 28 14:22:05 guardium-col-01 LEEF:2.0|IBM|Guardium|11.5|SQL Injection|devTime=2026-11-28T14:22:05Z\tsrc=10.20.2.10\tsrcPort=51422\tdst=10.20.9.21\tdstPort=1433\tusrName=web_svc\tdbType=MSSQL\tdbName=ORDERS\tsql=SELECT * FROM users WHERE 1=1\taction=Terminate\tsev=9",
+    "<134>Nov 28 14:22:10 guardium-col-01 LEEF:2.0|IBM|Guardium|11.5|Privilege Grant|devTime=2026-11-28T14:22:10Z\tsrc=10.20.1.15\tsrcPort=54321\tdst=10.20.9.20\tdstPort=5432\tusrName=alice\tdbType=POSTGRESQL\tdbName=billing\tsql=GRANT SUPERUSER TO eve\taction=Alert\tsev=9",
+    "<132>Nov 28 14:22:15 guardium-col-01 LEEF:2.0|IBM|Guardium|11.5|Failed Login|devTime=2026-11-28T14:22:15Z\tsrc=10.20.5.33\tsrcPort=49880\tdst=10.20.9.20\tdstPort=1521\tusrName=sysadmin\tdbType=ORACLE\tdbName=HRPROD\tsql=ORA-01017\taction=Alert\tsev=6",
+    "<132>Nov 28 14:22:20 guardium-col-01 LEEF:2.0|IBM|Guardium|11.5|Bulk Select|devTime=2026-11-28T14:22:20Z\tsrc=10.20.1.18\tsrcPort=53011\tdst=10.20.9.22\tdstPort=3306\tusrName=charlie\tdbType=MYSQL\tdbName=crm\tsql=SELECT * FROM customers\taction=Log\tsev=7",
+    "<134>Nov 28 14:22:25 guardium-col-01 LEEF:2.0|IBM|Guardium|11.5|Audit Tamper|devTime=2026-11-28T14:22:25Z\tsrc=10.20.5.33\tsrcPort=49895\tdst=10.20.9.21\tdstPort=1433\tusrName=eve\tdbType=MSSQL\tdbName=master\tsql=ALTER SERVER AUDIT sec_audit WITH (STATE=OFF)\taction=Terminate\tsev=10"
+  ]
+}

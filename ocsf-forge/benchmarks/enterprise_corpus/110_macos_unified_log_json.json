@@ -1,0 +1,22 @@
+{
+  "id": "macos_unified_log_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Macos Unified Log",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Macos Unified Log [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28 14:22:01.112000+0000\",\"machTimestamp\":1795875721112,\"eventType\":\"logEvent\",\"messageType\":\"Default\",\"processID\":412,\"threadID\":8821,\"processImagePath\":\"/usr/libexec/opendirectoryd\",\"senderImagePath\":\"/usr/libexec/opendirectoryd\",\"subsystem\":\"com.apple.opendirectoryd\",\"category\":\"auth\",\"eventMessage\":\"Authentication succeeded for user alice (UID 501) via TouchID on macbook-alice.corp.example.com\",\"bootUUID\":\"BOOT-UUID-0001\"}",
+    "{\"timestamp\":\"2026-11-28 14:22:05.224000+0000\",\"machTimestamp\":1795875725224,\"eventType\":\"logEvent\",\"messageType\":\"Error\",\"processID\":9412,\"threadID\":9102,\"processImagePath\":\"/usr/sbin/sshd\",\"senderImagePath\":\"/usr/sbin/sshd\",\"subsystem\":\"com.apple.openssh\",\"category\":\"auth\",\"eventMessage\":\"Failed password for invalid user admin from 203.0.113.77 port 48210 ssh2\",\"bootUUID\":\"BOOT-UUID-0001\"}",
+    "{\"timestamp\":\"2026-11-28 14:22:10.336000+0000\",\"machTimestamp\":1795875730336,\"eventType\":\"logEvent\",\"messageType\":\"Default\",\"processID\":510,\"threadID\":1204,\"processImagePath\":\"/usr/bin/sudo\",\"senderImagePath\":\"/usr/bin/sudo\",\"subsystem\":\"com.apple.sudo\",\"category\":\"auth\",\"eventMessage\":\"alice : TTY=ttys001 ; PWD=/Users/alice ; USER=root ; COMMAND=/usr/sbin/spctl --status\",\"bootUUID\":\"BOOT-UUID-0001\"}",
+    "{\"timestamp\":\"2026-11-28 14:22:15.448000+0000\",\"machTimestamp\":1795875735448,\"eventType\":\"logEvent\",\"messageType\":\"Info\",\"processID\":322,\"threadID\":4410,\"processImagePath\":\"/System/Library/PrivateFrameworks/TCC.framework/Support/tccd\",\"senderImagePath\":\"/System/Library/PrivateFrameworks/TCC.framework/Support/tccd\",\"subsystem\":\"com.apple.TCC\",\"category\":\"access\",\"eventMessage\":\"AUTHREQ_RESULT: msgID=412.1, function=TCCAccessRequest, service=kTCCServiceSystemPolicyAllFiles, allowed=0, binary=/tmp/stealer\",\"bootUUID\":\"BOOT-UUID-0001\"}",
+    "{\"timestamp\":\"2026-11-28 14:22:20.560000+0000\",\"machTimestamp\":1795875740560,\"eventType\":\"logEvent\",\"messageType\":\"Default\",\"processID\":288,\"threadID\":3102,\"processImagePath\":\"/usr/libexec/syspolicyd\",\"senderImagePath\":\"/usr/libexec/syspolicyd\",\"subsystem\":\"com.apple.syspolicy.exec\",\"category\":\"gatekeeper\",\"eventMessage\":\"Gatekeeper assessment DENIED for /Users/bob/Downloads/unsigned_installer.pkg (notarization missing)\",\"bootUUID\":\"BOOT-UUID-0002\"}",
+    "{\"timestamp\":\"2026-11-28 14:22:25.672000+0000\",\"machTimestamp\":1795875745672,\"eventType\":\"logEvent\",\"messageType\":\"Default\",\"processID\":612,\"threadID\":5502,\"processImagePath\":\"/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtect\",\"senderImagePath\":\"/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtect\",\"subsystem\":\"com.apple.XProtectFramework\",\"category\":\"remediator\",\"eventMessage\":\"XProtect blocked MACOS.AMOS.Stealer at /Users/eve/Downloads/update.dmg\",\"bootUUID\":\"BOOT-UUID-0003\"}"
+  ]
+}

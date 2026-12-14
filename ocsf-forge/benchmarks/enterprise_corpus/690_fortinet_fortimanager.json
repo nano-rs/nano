@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_fortimanager",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Fortinet Fortimanager",
+  "description": "Google SecOps [FORTINET_FORTIMANAGER] (KV + SYSLOG) — Fortinet FortiManager policy administration syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<189>Nov 15 12:50:01 fmg01.corp.internal date=2026-11-15 time=12:50:01 devname=\"FMG-HQ-01\" devid=\"FMG-VM0000000001\" logid=\"0001010018\" type=\"event\" subtype=\"system\" level=\"information\" user=\"fmgadmin\" userfrom=\"10.10.2.40\" action=\"install\" status=\"success\" adom=\"root\" msg=\"Policy package Corp-Edge installed to FGT-HQ-01\"",
+    "<189>Nov 15 12:50:29 fmg01.corp.internal date=2026-11-15 time=12:50:29 devname=\"FMG-HQ-01\" devid=\"FMG-VM0000000001\" logid=\"0001010001\" type=\"event\" subtype=\"system\" level=\"information\" user=\"fmgadmin\" userfrom=\"10.10.2.40\" action=\"login\" status=\"success\" adom=\"root\" msg=\"Administrator fmgadmin logged in via HTTPS\"",
+    "<189>Nov 15 12:51:14 fmg01.corp.internal date=2026-11-15 time=12:51:14 devname=\"FMG-HQ-01\" devid=\"FMG-VM0000000001\" logid=\"0001010002\" type=\"event\" subtype=\"system\" level=\"warning\" user=\"unknown\" userfrom=\"10.10.9.88\" action=\"login\" status=\"failed\" adom=\"root\" msg=\"Administrator login failed due to invalid password\"",
+    "<189>Nov 15 12:51:48 fmg01.corp.internal date=2026-11-15 time=12:51:48 devname=\"FMG-HQ-01\" devid=\"FMG-VM0000000001\" logid=\"0001010025\" type=\"event\" subtype=\"system\" level=\"notice\" user=\"secops\" userfrom=\"10.10.2.42\" action=\"edit\" status=\"success\" adom=\"root\" msg=\"Firewall policy id=14 modified in ADOM root\"",
+    "<189>Nov 15 12:52:22 fmg01.corp.internal date=2026-11-15 time=12:52:22 devname=\"FMG-HQ-01\" devid=\"FMG-VM0000000001\" logid=\"0001010030\" type=\"event\" subtype=\"system\" level=\"information\" user=\"fmgadmin\" userfrom=\"10.10.2.40\" action=\"backup\" status=\"success\" adom=\"root\" msg=\"Scheduled configuration backup completed\"",
+    "<189>Nov 15 12:53:08 fmg01.corp.internal date=2026-11-15 time=12:53:08 devname=\"FMG-HQ-01\" devid=\"FMG-VM0000000001\" logid=\"0001010042\" type=\"event\" subtype=\"system\" level=\"notice\" user=\"secops\" userfrom=\"10.10.2.42\" action=\"delete\" status=\"success\" adom=\"root\" msg=\"Removed deprecated address object Old_Partner_Net\"",
+    "<189>Nov 15 12:53:45 fmg01.corp.internal date=2026-11-15 time=12:53:45 devname=\"FMG-HQ-01\" devid=\"FMG-VM0000000001\" logid=\"0001010003\" type=\"event\" subtype=\"system\" level=\"information\" user=\"fmgadmin\" userfrom=\"10.10.2.40\" action=\"logout\" status=\"success\" adom=\"root\" msg=\"Administrator fmgadmin logged out\""
+  ]
+}

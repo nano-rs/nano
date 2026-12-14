@@ -1,0 +1,26 @@
+{
+  "id": "symantec_sa",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Symantec Security Analytics",
+  "description": "Google SecOps [SYMANTEC_SA] (SYSLOG + KV) — Symantec Security Analytics (Solera) network forensics syslog key-value IDS/NDR alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 16 21:05:18 sym-sa01.corp.internal SecurityAnalytics: timestamp=\"2026-11-16T21:05:18Z\" alert_id=\"sa-441201\" severity=\"High\" rule_name=\"ET TROJAN Cobalt Strike Beacon HTTP\" category=\"Command and Control\" src_ip=\"10.20.4.55\" src_port=\"54122\" dst_ip=\"198.51.100.211\" dst_port=\"443\" protocol=\"TCP\" app=\"ssl\" bytes_in=\"1420\" bytes_out=\"48920\" sensor=\"sa-core-east-01\" pcap_url=\"https://sym-sa01.corp.internal/pcap/441201\" sha256=\"30b4e528c30c6afd71648e4b6bd8839643e6b6f390874c23029771fbe90d31e6\" action=\"Alert\"",
+    "<134>Nov 16 21:13:40 sym-sa01.corp.internal SecurityAnalytics: timestamp=\"2026-11-16T21:13:40Z\" alert_id=\"sa-441202\" severity=\"Critical\" rule_name=\"ET EXPLOIT Apache Tomcat Request Smuggling\" category=\"Exploitation\" src_ip=\"203.0.113.144\" src_port=\"49210\" dst_ip=\"10.30.2.11\" dst_port=\"8080\" protocol=\"TCP\" app=\"http\" bytes_in=\"8192\" bytes_out=\"2401\" sensor=\"sa-core-east-01\" pcap_url=\"https://sym-sa01.corp.internal/pcap/441202\" sha256=\"3f36eb749702a6a10483c63778167c854fa5a106c1c65b3b681c849722c8c58a\" action=\"Alert\"",
+    "<134>Nov 16 21:22:09 sym-sa01.corp.internal SecurityAnalytics: timestamp=\"2026-11-16T21:22:09Z\" alert_id=\"sa-441203\" severity=\"High\" rule_name=\"DNS Tunneling High Entropy Subdomain Burst\" category=\"Exfiltration\" src_ip=\"10.24.3.29\" src_port=\"58104\" dst_ip=\"10.10.1.53\" dst_port=\"53\" protocol=\"UDP\" app=\"dns\" bytes_in=\"4210\" bytes_out=\"18940\" sensor=\"sa-core-east-01\" pcap_url=\"https://sym-sa01.corp.internal/pcap/441203\" sha256=\"b54615e3a183957229057fab1f1331cafef5bab493594146d2eaf47fe3af52e8\" action=\"Alert\"",
+    "<134>Nov 16 21:30:51 sym-sa01.corp.internal SecurityAnalytics: timestamp=\"2026-11-16T21:30:51Z\" alert_id=\"sa-441204\" severity=\"Critical\" rule_name=\"SMB EternalBlue MS17-010 Trans2 Exploit Attempt\" category=\"Lateral Movement\" src_ip=\"10.22.5.41\" src_port=\"51042\" dst_ip=\"10.40.2.12\" dst_port=\"445\" protocol=\"TCP\" app=\"smb\" bytes_in=\"9420\" bytes_out=\"1204\" sensor=\"sa-core-east-01\" pcap_url=\"https://sym-sa01.corp.internal/pcap/441204\" sha256=\"6720a680bc768f3dd1ac6eb30659079dda48d179c66e5c54e305046990b3e2a0\" action=\"Alert\"",
+    "<134>Nov 16 21:39:15 sym-sa01.corp.internal SecurityAnalytics: timestamp=\"2026-11-16T21:39:15Z\" alert_id=\"sa-441205\" severity=\"Medium\" rule_name=\"Suspicious PowerShell User-Agent Download\" category=\"Malware Delivery\" src_ip=\"10.21.1.19\" src_port=\"52911\" dst_ip=\"198.51.100.88\" dst_port=\"80\" protocol=\"TCP\" app=\"http\" bytes_in=\"412\" bytes_out=\"148200\" sensor=\"sa-core-east-01\" pcap_url=\"https://sym-sa01.corp.internal/pcap/441205\" sha256=\"5d505ba838460c840afded8f07b4b0c268313eecdcdee981dd7cc23fb99b9ff3\" action=\"Alert\"",
+    "<134>Nov 16 21:47:44 sym-sa01.corp.internal SecurityAnalytics: timestamp=\"2026-11-16T21:47:44Z\" alert_id=\"sa-441206\" severity=\"High\" rule_name=\"Unencrypted Kerberos AS-REP Roasting Traffic\" category=\"Credential Access\" src_ip=\"10.20.8.33\" src_port=\"59412\" dst_ip=\"10.10.1.10\" dst_port=\"88\" protocol=\"TCP\" app=\"krb5\" bytes_in=\"1840\" bytes_out=\"3290\" sensor=\"sa-core-east-01\" pcap_url=\"https://sym-sa01.corp.internal/pcap/441206\" sha256=\"504ce14b5401775ad6d4c03a07c9727d9571a667030c2847176050befb29883b\" action=\"Alert\"",
+    "<134>Nov 16 21:56:12 sym-sa01.corp.internal SecurityAnalytics: timestamp=\"2026-11-16T21:56:12Z\" alert_id=\"sa-441207\" severity=\"High\" rule_name=\"Suspicious Large TLS Upload to Uncategorized Host\" category=\"Exfiltration\" src_ip=\"10.32.1.15\" src_port=\"47812\" dst_ip=\"203.0.113.219\" dst_port=\"443\" protocol=\"TCP\" app=\"ssl\" bytes_in=\"4120\" bytes_out=\"84920112\" sensor=\"sa-core-east-01\" pcap_url=\"https://sym-sa01.corp.internal/pcap/441207\" sha256=\"c712b7227e4ed35e8e31aeb824c1df67df0344f413a73b1f911f3a812447943b\" action=\"Alert\""
+  ]
+}

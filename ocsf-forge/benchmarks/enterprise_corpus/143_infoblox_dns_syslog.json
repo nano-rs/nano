@@ -1,0 +1,22 @@
+{
+  "id": "infoblox_dns_syslog",
+  "category": "enterprise_blind30",
+  "vendor": "Infoblox DNS Syslog",
+  "description": "Enterprise enterprise blind30 telemetry (Syslog prose) for Infoblox DNS Syslog [blind30]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 infoblox-01 named[3421]: 28-Nov-2026 14:22:01.123 client 10.20.1.15#51234: UDP: query: api.example.com IN A response: NOERROR + 198.51.100.44",
+    "<134>Nov 28 14:22:05 infoblox-01 named[3421]: 28-Nov-2026 14:22:05.234 client 10.20.1.16#51235: UDP: query: nonexistent.example.net IN A response: NXDOMAIN -",
+    "<134>Nov 28 14:22:10 infoblox-01 named[3421]: 28-Nov-2026 14:22:10.345 client 10.20.1.18#51236: UDP: query: cdn.example.org IN AAAA response: NOERROR + 2001:db8::10",
+    "<134>Nov 28 14:22:15 infoblox-02 named[4510]: 28-Nov-2026 14:22:15.456 client 10.20.8.41#50100: UDP: query: malware.example.net IN A response: REFUSED - RPZ-BLOCK",
+    "<134>Nov 28 14:22:20 infoblox-02 named[4510]: 28-Nov-2026 14:22:20.567 client 10.20.1.25#51237: TCP: query: _dmarc.example.com IN TXT response: NOERROR +",
+    "<134>Nov 28 14:22:25 infoblox-01 named[3421]: 28-Nov-2026 14:22:25.678 client 10.20.2.10#51238: UDP: query: mail.example.com IN MX response: NOERROR + 10 mx1.example.com."
+  ]
+}

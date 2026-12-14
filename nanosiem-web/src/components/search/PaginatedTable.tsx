@@ -9,8 +9,10 @@ import { IpIdentityPopover } from './IpIdentityPopover';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
 import { SEMANTIC_FIELDS, semanticFieldsFor } from '@/lib/schema-fields';
 import { cn, isClickHouseDefault } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import { isPrevalenceSentinelField, prevalenceSentinelLabel } from '@/lib/prevalence-sentinels';
 import { completeColumnOrder } from './column-order';
+import { formatResultCell, isHiddenResultColumn, isTimeColumn } from './result-cell-format';
 
 /** Try to coerce a value into a numeric array for sparkline rendering.
  *  Handles: native arrays, JSON-encoded strings like "[1,2,3]", and
@@ -137,25 +139,37 @@ function SparklineCell({ values }: { values: number[] }) {
   );
 }
 
-function CopyRowButton({ data }: { data: Record<string, unknown> }) {
+function CopyCellButton({ value }: { value: string }) {
   const [copied, setCopied] = React.useState(false);
 
   const handleCopy = React.useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(JSON.stringify(data, null, 2));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
-  }, [data]);
+    void copyText(value).then((ok) => {
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1200);
+      }
+    });
+  }, [value]);
+
+  if (!value) return null;
 
   return (
     <button
-      className="opacity-0 group-hover:opacity-60 hover:!opacity-100 transition-opacity p-0.5"
+      type="button"
+      className={cn(
+        'ml-auto shrink-0 inline-flex items-center justify-center rounded p-0.5 transition-opacity hover:bg-foreground/10 cursor-pointer',
+        copied
+          ? 'opacity-100 text-success'
+          : 'opacity-0 group-hover/cell:opacity-70 hover:!opacity-100 text-muted-foreground hover:text-foreground',
+      )}
       onClick={handleCopy}
-      title="Copy row as JSON"
+      title={copied ? 'Copied' : 'Copy value'}
+      aria-label="Copy cell value"
     >
       {copied
-        ? <Check className="h-3.5 w-3.5 text-green-500" />
-        : <Copy className="h-3.5 w-3.5 text-muted-foreground" />
+        ? <Check className="h-3 w-3" />
+        : <Copy className="h-3 w-3" />
       }
     </button>
   );
@@ -269,6 +283,13 @@ interface PaginatedTableProps {
   columnTooltips?: Record<string, string>;
   /** Optional download handler — renders a download icon in the header when set. */
   onDownload?: () => void;
+  /**
+   * Global 0-based offset of `results[0]`. 0 when every row is loaded
+   * (client-side pagination); `page * pageSize` when the caller fetched just
+   * one page from the server. Without it a server-fetched page 2 would be
+   * sliced at 50..100 of a 50-row array and render blank.
+   */
+  resultsOffset?: number;
 }
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100, 250];
@@ -317,6 +338,7 @@ export function PaginatedTable({
   columnOrder,
   columnTooltips,
   onDownload,
+  resultsOffset = 0,
 }: PaginatedTableProps) {
   // Schema-aware entity resolution (OCSF dotted columns); falls back to the UDM
   // map, normalizing the backend `host` type to this surface's `hostname`.
@@ -395,7 +417,7 @@ export function PaginatedTable({
   // Determine column order:
   // - If columnOrder is provided (from | table command), use that order
   // - Otherwise, extract from data and filter empty/default columns
-  const columns = React.useMemo(() => {
+  const columnsAll = React.useMemo(() => {
     // Get all unique columns from flattened results
     const allColumnsSet = new Set<string>();
     flattenedResults.forEach(result => {
@@ -423,6 +445,19 @@ export function PaginatedTable({
       });
     });
   }, [columnOrder, flattenedResults]);
+  // NAN-6140: internal helper columns (`_time_bucket_ms`) never render.
+  const columns = React.useMemo(
+    () => columnsAll.filter(col => !isHiddenResultColumn(col)),
+    [columnsAll],
+  );
+
+  // A new query (different columns) starts unsorted: a sort on a column the
+  // new result doesn't have, or carried over from another query, misleads.
+  const sortResetKey = (columnOrder && columnOrder.length > 0 ? columnOrder : columns).join('\u0000');
+  React.useEffect(() => {
+    setSortColumn(null);
+    setSortDirection(null);
+  }, [sortResetKey]);
 
   React.useEffect(() => {
     setColumnWidths((prev) => {
@@ -507,23 +542,38 @@ export function PaginatedTable({
     if (fieldName && isPrevalenceSentinelField(fieldName, value)) {
       return prevalenceSentinelLabel(fieldName, value) ?? '-';
     }
-    if (typeof value === 'object') {
-      return JSON.stringify(value);
-    }
-    return String(value);
+    // NAN-6140: scalar arrays comma-joined; time columns as UTC date-times.
+    return formatResultCell(value, fieldName);
   };
 
-  // Pagination — use local result count so client-side pagination works
-  // when the backend streams all rows (aggregation queries).
-  const effectiveTotal = Math.max(totalCount, flattenedResults.length);
+  // Pagination — `results` is either every row (client-side pagination,
+  // resultsOffset = 0) or one server-fetched page starting at resultsOffset.
+  // Use the local count too so client-side pagination works when the backend
+  // streams all rows (aggregation queries).
+  const safeOffset = Math.max(0, resultsOffset);
+  const loadedCount = flattenedResults.length;
+  const effectiveTotal = Math.max(totalCount, safeOffset + loadedCount);
   const totalPages = Math.ceil(effectiveTotal / pageSize);
-  const startRow = currentPage * pageSize + 1;
-  const endRow = Math.min((currentPage + 1) * pageSize, effectiveTotal);
-  const canGoPrev = currentPage > 0;
-  const canGoNext = currentPage < totalPages - 1;
+  // Defensive: if the requested page isn't inside the loaded slice (a page /
+  // size that doesn't match the rows yet), show the loaded rows labelled with
+  // their REAL positions instead of clamping to the slice start and calling
+  // rows 51-60 "11-20".
+  const requestedStart = currentPage * pageSize;
+  const inWindow =
+    loadedCount === 0 || (requestedStart >= safeOffset && requestedStart < safeOffset + loadedCount);
+  const displayStart = inWindow ? requestedStart : safeOffset;
+  const displayPage = inWindow ? currentPage : Math.floor(safeOffset / pageSize);
+  const startRow = displayStart + 1;
+  const endRow = Math.min(displayStart + pageSize, effectiveTotal);
+  const canGoPrev = displayPage > 0;
+  const canGoNext = displayPage < totalPages - 1;
+  /** Only part of the result is loaded, so a header sort orders this page only. */
+  const sortsPageOnly = loadedCount < effectiveTotal;
 
   // Only render the current page's rows — avoids dumping thousands of DOM nodes
-  const pageRows = flattenedResults.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  // Translate the global page window into an index into the loaded slice.
+  const localStart = displayStart - safeOffset;
+  const pageRows = flattenedResults.slice(localStart, localStart + pageSize);
 
   const handleResizeStart = (columnKey: string, event: React.PointerEvent<HTMLSpanElement>) => {
     event.preventDefault();
@@ -595,7 +645,6 @@ export function PaginatedTable({
             style={{ minWidth: `${totalColumnWidth}px` }}
           >
             <colgroup>
-              <col style={{ width: '32px' }} />
               {columns.map((key) => (
                 <col
                   key={key}
@@ -605,7 +654,6 @@ export function PaginatedTable({
             </colgroup>
             <TableHeader className="bg-card sticky top-0 z-[1]">
               <TableRow className="border-b border-border hover:bg-transparent">
-                <TableHead className="w-8 px-1" />
                 {columns.map(key => {
                   const isSorted = sortColumn === key;
                   return (
@@ -615,6 +663,7 @@ export function PaginatedTable({
                         headerRefs.current[key] = node;
                       }}
                       className="group relative px-3 py-2 text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground/80 cursor-pointer hover:text-foreground select-none"
+                      title={sortsPageOnly ? 'Sorting current page' : undefined}
                       onClick={() => {
                         if (suppressSortRef.current) return;
                         handleSort(key);
@@ -657,9 +706,6 @@ export function PaginatedTable({
             <TableBody>
               {pageRows.map((result, idx) => (
                 <TableRow key={result.id} className={`group border-b border-border/50 transition-colors hover:bg-foreground/[0.03] ${idx % 2 === 0 ? '' : ''} ${result.fields ? getAiVerdictRowClass(result.fields) : ''}`}>
-                  <TableCell className="px-1 py-1.5 w-8 align-top">
-                    {result.fields && <CopyRowButton data={result.fields} />}
-                  </TableCell>
                   {result.fields && columns.map(key => {
                     const value = result.fields[key];
                     const isAggregate = aggregateColumns.has(key);
@@ -678,7 +724,8 @@ export function PaginatedTable({
                       : displayValue.substring(0, truncateAt);
 
                     // Sparkline: render inline bar chart instead of raw array
-                    const sparklineData = isSparklineValue(value, key);
+                    const isTime = isTimeColumn(key);
+                    const sparklineData = isTime ? null : isSparklineValue(value, key);
                     if (sparklineData) {
                       return (
                         <TableCell key={key} className="px-3 py-1.5 align-top">
@@ -687,22 +734,29 @@ export function PaginatedTable({
                       );
                     }
 
+                    const formattedNumber = typeof value === 'number' && !isTime
+                      ? (Number.isInteger(value) ? String(value) : value.toFixed(2))
+                      : null;
+
                     return (
                       <TableCell
                         key={key}
-                        className={`px-3 py-1.5 align-top font-mono text-[11.5px] leading-snug ${isClickable ? 'cursor-pointer hover:bg-primary/15' : ''}`}
+                        className={`group/cell px-3 py-1.5 align-top font-mono text-[11.5px] leading-snug ${isClickable ? 'cursor-pointer hover:bg-primary/15' : ''}`}
                         onClick={isClickable ? () => handleCellClick(key, value) : undefined}
                         title={isClickable ? 'Click to see matching events' : undefined}
                       >
-                        {typeof value === 'number' ? (
+                        {formattedNumber !== null ? (
                           // Aggregate columns (count, sum, etc.) are the hero of a
                           // stats query — cyan with a dotted underline signals
                           // "click to drill down". Raw numeric fields (bytes_out,
                           // dest_port, …) fall through to the field-type color
                           // map, which defaults them to mono neutral.
-                          <span className={isAggregate ? 'text-primary underline decoration-dotted underline-offset-2' : getFieldColorClass(key)}>
-                            {Number.isInteger(value) ? value : value.toFixed(2)}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className={isAggregate ? 'text-primary underline decoration-dotted underline-offset-2' : getFieldColorClass(key)}>
+                              {formattedNumber}
+                            </span>
+                            <CopyCellButton value={formattedNumber} />
+                          </div>
                         ) : (
                           <div className="flex items-start gap-1">
                             <span
@@ -749,6 +803,7 @@ export function PaginatedTable({
                               </Tooltip>
                               );
                             })()}
+                            <CopyCellButton value={displayValue} />
                           </div>
                         )}
                       </TableCell>
@@ -780,7 +835,7 @@ export function PaginatedTable({
             )}
             <span className="flex-1"/>
             <span className="text-foreground/90 text-[11px] normal-case tracking-normal font-medium">
-              Page {currentPage + 1} of {totalPages}
+              Page {displayPage + 1} of {totalPages}
             </span>
             <div className="flex items-center gap-0.5">
               <PageBtn
@@ -791,13 +846,13 @@ export function PaginatedTable({
               />
               <PageBtn
                 disabled={!canGoPrev}
-                onClick={() => onPageChange?.(currentPage - 1)}
+                onClick={() => onPageChange?.(displayPage - 1)}
                 label={<ChevronLeft className="w-3.5 h-3.5" />}
                 title="Previous page"
               />
               <PageBtn
                 disabled={!canGoNext}
-                onClick={() => onPageChange?.(currentPage + 1)}
+                onClick={() => onPageChange?.(displayPage + 1)}
                 label={<ChevronRight className="w-3.5 h-3.5" />}
                 title="Next page"
               />

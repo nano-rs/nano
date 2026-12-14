@@ -68,18 +68,20 @@ pub async fn get_cloud_overview(
     // gate) ONCE, before the cache lookup — it changes the executed SQL, so it
     // is part of result identity and MUST be folded into the cache key.
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
     let fetch = request.fetch.as_deref().unwrap_or("full");
     if fetch != "full" && !nanosiem_core::search::service::cloud_overview::CLOUD_OVERVIEW_SECTIONS.contains(&fetch) {
         return Err(SearchError::BadRequest("Unknown Cloud overview fetch section".into()));
     }
 
     // NAN-1593: the cloud overview landing aggregate fires on every load /
-    // shared-link follow and runs many parallel ClickHouse aggregates — cache
-    // it through the same Valkey layer. Keyed on the provider / account
-    // scope, the time range, and the caller's effective source scope.
+    // shared-link follow and runs many parallel aggregates — cache it through
+    // the same Valkey layer. Keyed on the tenant, provider / account scope,
+    // time range, fetch section, and caller's effective source scope.
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "coverview",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.provider.as_deref().unwrap_or("").as_bytes(),
             request.account.as_deref().unwrap_or("").as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
@@ -99,6 +101,30 @@ pub async fn get_cloud_overview(
     }
 
     let start = Instant::now();
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .cloud_overview_section_for_tenant(
+                (fetch != "full").then_some(fetch),
+                request.provider.as_deref(),
+                request.account.as_deref(),
+                &request.time_range,
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("cloud_overview_nano_ocsf", duration_ms, result.is_ok());
+        let response = result?;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
+    }
 
     let time_range =
         nanosiem_core::query::TimeRange::new(request.time_range.start, request.time_range.end);

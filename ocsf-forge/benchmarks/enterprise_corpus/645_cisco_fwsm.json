@@ -1,0 +1,24 @@
+{
+  "id": "cisco_fwsm",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Cisco Firewall Services Module",
+  "description": "Google SecOps [CISCO_FWSM] (SYSLOG) — Cisco Firewall Services Module (%FWSM-) connection and ACL syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<166>Nov 15 09:55:01 fwsm-core01 : %FWSM-6-302013: Built outbound TCP connection 4819201 for outside:198.51.100.25/443 (198.51.100.25/443) to inside:10.10.5.41/52410 (203.0.113.10/52410)",
+    "<166>Nov 15 09:55:22 fwsm-core01 : %FWSM-6-302014: Teardown TCP connection 4819201 for outside:198.51.100.25/443 to inside:10.10.5.41/52410 duration 0:00:21 bytes 18420 TCP FINs",
+    "<164>Nov 15 09:56:04 fwsm-core01 : %FWSM-4-106023: Deny tcp src outside:198.51.100.88/54102 dst dmz:10.10.2.15/22 by access-group \"outside_access_in\" [0x0, 0x0]",
+    "<166>Nov 15 09:56:38 fwsm-core01 : %FWSM-6-302015: Built outbound UDP connection 4819204 for outside:198.51.100.53/53 (198.51.100.53/53) to inside:10.10.4.12/59102 (203.0.113.10/59102)",
+    "<166>Nov 15 09:57:11 fwsm-core01 : %FWSM-6-302016: Teardown UDP connection 4819204 for outside:198.51.100.53/53 to inside:10.10.4.12/59102 duration 0:00:02 bytes 420",
+    "<164>Nov 15 09:58:09 fwsm-core01 : %FWSM-4-106023: Deny udp src outside:192.0.2.77/49102 dst dmz:10.10.2.20/161 by access-group \"outside_access_in\" [0x0, 0x0]",
+    "<166>Nov 15 09:58:45 fwsm-core01 : %FWSM-6-302013: Built inbound TCP connection 4819210 for outside:203.0.113.42/51904 (203.0.113.42/51904) to dmz:10.10.2.20/443 (10.10.2.20/443)"
+  ]
+}

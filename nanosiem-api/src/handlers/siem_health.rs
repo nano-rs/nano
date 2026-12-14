@@ -56,7 +56,18 @@ use nanosiem_core::siem_health::{SiemHealthReport, SiemHealthReportSummary, Siem
 /// reader without `audit:view` must get neither for `audit`, so the audit gate
 /// has to be in the deny set here. See [`report_reduction_scope`].
 fn filter_report_for_viewer(report: &mut SiemHealthReport, scope: &ScopeSet) {
+    let guardrails = report.metrics.get("nanostore_guardrails").cloned();
     report.apply_artifact_scope(&report_reduction_scope(scope));
+    if let Some(guardrails) = guardrails {
+        if let Some(obj) = report.metrics.as_object_mut() {
+            // NAN-6099: Preserve deployment-level nanostore guardrail scalars only when
+            // the typed CollectedMetrics contract survived reduction (malformed payloads
+            // still fail closed to `{}` for restricted viewers).
+            if !obj.is_empty() && !obj.contains_key("nanostore_guardrails") {
+                obj.insert("nanostore_guardrails".to_string(), guardrails);
+            }
+        }
+    }
 }
 
 /// The scope that decides what a reader may see INSIDE a health report
@@ -250,21 +261,52 @@ pub async fn get_latest_report(
 
     if let Some(report) = report.as_mut() {
         // NAN-5760: a source deleted since this report was generated leaves
-        // its per-source lists now, not at the next scheduled run.
-        let pool = state.dual_pool();
-        let logs_table =
-            pool.table_names().read(nanosiem_core::schema::active_logs_table());
-        let removed = nanosiem_core::siem_health::removed_sources::RemovedSourceKeys::load_or_empty(
-            &state.pool,
-            pool.clickhouse(),
-            &logs_table,
-        )
-        .await;
+        // its per-source lists now, not at the next scheduled run. Both
+        // backends: on `nano/spool` the event evidence comes from nanostore
+        // segment headers instead of ClickHouse.
+        let removed = if let Some(nano) = state.nano_ocsf.as_ref() {
+            let nano = std::sync::Arc::clone(nano);
+            match tokio::task::spawn_blocking(move || {
+                nano.source_event_bounds(&ScopeSet::unrestricted())
+            })
+            .await
+            {
+                Ok(bounds) => nano_removed_sources_from_bounds(&state.pool, &bounds).await,
+                Err(error) => {
+                    tracing::warn!(%error, "nanostore source event bounds failed; no deleted sources set aside");
+                    Default::default()
+                }
+            }
+        } else {
+            let pool = state.dual_pool();
+            let logs_table =
+                pool.table_names().read(nanosiem_core::schema::active_logs_table());
+            nanosiem_core::siem_health::removed_sources::RemovedSourceKeys::load_or_empty(
+                &state.pool,
+                pool.clickhouse(),
+                &logs_table,
+            )
+            .await
+        };
         report.set_aside_removed_sources(&removed);
         filter_report_for_viewer(report, &viewer_scope);
     }
 
     latest_report_response(report, params.allow_empty).map(Json)
+}
+
+/// NAN-5760 on `nano/spool`: route keys of deleted log sources, evidenced by
+/// the nanostore per-source oldest/newest event times across hot + cold segments
+/// (ClickHouse holds no events on this backend).
+pub(crate) async fn nano_removed_sources_from_bounds(
+    pool: &sqlx::PgPool,
+    bounds: &std::collections::BTreeMap<String, (i64, i64)>,
+) -> nanosiem_core::siem_health::removed_sources::RemovedSourceKeys {
+    use nanosiem_core::siem_health::removed_sources::RemovedSourceKeys;
+    let evidence = RemovedSourceKeys::evidence_from_millis(bounds.iter().map(|(src, (min_ms, max_ms))| {
+        (src.as_str(), Some(*min_ms), Some(*max_ms))
+    }));
+    RemovedSourceKeys::load_with_evidence_or_empty(pool, &evidence).await
 }
 
 /// NAN-5683: map "no report yet" to the response the caller asked for —
@@ -358,10 +400,6 @@ pub async fn trigger_health_check(
 
     let repo = SiemHealthRepository::new(state.pool.clone());
 
-    let ch_client = state.dual_pool().clickhouse().clone();
-    let system_probe_client = state.dual_pool().clickhouse_admin().clone();
-    let is_clustered = state.dual_pool().table_names().is_clustered();
-
     // Construct the SiemHealthAiAnalyzer for this trigger. Enterprise builds
     // wrap the live meloD AI client; open-core builds use the noop analyzer,
     // which returns `Unavailable` and lets the scheduler fall through to the
@@ -391,6 +429,33 @@ pub async fn trigger_health_check(
     let ai_analyzer: Arc<dyn SiemHealthAiAnalyzer> = Arc::new(NoopSiemHealthAiAnalyzer);
 
     let collection_scope = auth.effective_viewer_scope();
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        let (saved, snap) = run_nano_siem_health_check(
+            &state.pool,
+            &scoped_nano,
+            ai_analyzer.as_ref(),
+            &collection_scope,
+            Some(auth.user_id()),
+            Some(state.detection_service.rule_circuit_breaker()),
+        )
+        .await
+        .map_err(ApiError::InternalError)?;
+
+        return Ok(Json(TriggerResponse {
+            report_id: Some(saved.id),
+            message: format!(
+                "Health check completed successfully (nano-ocsf: {} segments, {} rows, {:.2} EPS)",
+                snap.storage.segment_count, snap.storage.row_count, snap.ingest_eps_1h
+            ),
+        }));
+    }
+
+    let ch_client = state.dual_pool().clickhouse().clone();
+    let system_probe_client = state.dual_pool().clickhouse_admin().clone();
+    let is_clustered = state.dual_pool().table_names().is_clustered();
+
     let report_id = nanosiem_core::siem_health::scheduler::run_health_check_with_trigger(
         &state.pool,
         &ch_client,
@@ -425,6 +490,720 @@ pub async fn trigger_health_check(
     ))
 )]
 pub struct SiemHealthApiDoc;
+
+/// Aggregated Tier-0 ingest signal breaker telemetry probed from ingest `/health` (NAN-6099).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Tier0BreakerGuardrail {
+    pub status: String,
+    pub nodes_probed: usize,
+    pub nodes_healthy: usize,
+    pub active_throttled_rules: u64,
+    pub signals_suppressed_total: u64,
+    pub max_signals_per_rule_per_min: Option<u64>,
+}
+
+/// Nanostore search workload pressure telemetry probed from search `/health` (NAN-6099).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WorkloadPressureGuardrail {
+    pub status: String,
+    pub pressure: String,
+    pub source: String,
+    pub segments: Option<u64>,
+    pub total_rows: Option<u64>,
+}
+
+/// Scheduled detection rule circuit-breaker telemetry (NAN-6099).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RuleCircuitBreakerGuardrail {
+    pub soft_paused_rules: usize,
+    pub half_open_probe_rules: usize,
+    pub tracked_rules: usize,
+    pub total_trips: u64,
+    pub total_skipped_runs: u64,
+    pub open_system_health_events: usize,
+}
+
+/// Active ClickHouse-to-nanostore storage migration telemetry (NAN-6099).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct StorageMigrationGuardrail {
+    pub active: bool,
+    pub status: String,
+    pub source_table: Option<String>,
+    pub percent_complete: f64,
+    pub rows_migrated: i64,
+    pub total_estimated_rows: Option<i64>,
+    pub decommission_verified: bool,
+    pub drainer_running: bool,
+}
+
+/// Deployment-level nanostore operational guardrails surfaced inside `metrics.nanostore_guardrails`
+/// without breaking existing [`CollectedMetrics`] schemas (NAN-6099).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct NanostoreGuardrailTelemetry {
+    pub tier0_breaker: Tier0BreakerGuardrail,
+    pub workload_pressure: WorkloadPressureGuardrail,
+    pub rule_circuit_breaker: RuleCircuitBreakerGuardrail,
+    pub storage_migration: StorageMigrationGuardrail,
+}
+
+/// Probe Tier-0 ingest `/health` across all configured ingest nodes for `tier0_breaker` metrics.
+pub(crate) async fn probe_tier0_breaker_from_urls(
+    client: &reqwest::Client,
+    base_urls: &[String],
+) -> Tier0BreakerGuardrail {
+    let mut nodes_probed = 0usize;
+    let mut nodes_healthy = 0usize;
+    let mut active_throttled_rules = 0u64;
+    let mut signals_suppressed_total = 0u64;
+    let mut max_signals_per_rule_per_min: Option<u64> = None;
+
+    for raw in base_urls {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        nodes_probed += 1;
+        let url = format!("{trimmed}/health");
+        let resp = match client.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        nodes_healthy += 1;
+        if let Some(breaker) = body.get("tier0_breaker") {
+            if let Some(v) = breaker.get("active_throttled_rules").and_then(|v| v.as_u64()) {
+                active_throttled_rules = active_throttled_rules.saturating_add(v);
+            }
+            if let Some(v) = breaker
+                .get("signals_suppressed_total")
+                .and_then(|v| v.as_u64())
+            {
+                signals_suppressed_total = signals_suppressed_total.saturating_add(v);
+            }
+            if let Some(v) = breaker
+                .get("max_signals_per_rule_per_min")
+                .and_then(|v| v.as_u64())
+            {
+                max_signals_per_rule_per_min = Some(
+                    max_signals_per_rule_per_min
+                        .map_or(v, |prev| prev.max(v)),
+                );
+            }
+        }
+    }
+
+    let status = if nodes_probed == 0 || nodes_healthy == 0 {
+        "unavailable"
+    } else if active_throttled_rules > 0 || nodes_healthy < nodes_probed {
+        "degraded"
+    } else {
+        "ok"
+    };
+
+    Tier0BreakerGuardrail {
+        status: status.to_string(),
+        nodes_probed,
+        nodes_healthy,
+        active_throttled_rules,
+        signals_suppressed_total,
+        max_signals_per_rule_per_min,
+    }
+}
+
+fn resolve_search_health_probe_url_from(get: impl Fn(&str) -> Option<String>) -> String {
+    for key in ["NANO_HEALTH_SEARCH_URL", "SEARCH_SERVICE_URL", "NANO_OCSF_SEARCH_URL"] {
+        let Some(raw) = get(key) else { continue };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut parsed) = reqwest::Url::parse(trimmed) else { continue };
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            continue;
+        }
+        let path_trimmed = parsed.path().trim_end_matches('/').to_string();
+        let lower = path_trimmed.to_ascii_lowercase();
+        if lower.ends_with("/health") || lower.ends_with("/ready") {
+            parsed.set_path(&path_trimmed);
+            return parsed.as_str().trim_end_matches('/').to_string();
+        }
+        let base_path = if lower.ends_with("/livez") {
+            path_trimmed[..path_trimmed.len() - "/livez".len()].trim_end_matches('/')
+        } else {
+            path_trimmed.as_str()
+        };
+        let probe_path = format!("{base_path}/health");
+        parsed.set_path(&probe_path);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    "http://nano-search:3002/health".to_string()
+}
+
+fn resolve_search_health_probe_url() -> String {
+    resolve_search_health_probe_url_from(|key| std::env::var(key).ok())
+}
+
+/// Probe search `/health` for `workload_pressure` (`nano_ocsf.pressure`), falling back to the
+/// local in-process `NanoOcsfBackend::workload_monitor().pressure_state()` when unreachable.
+pub(crate) async fn probe_search_workload_pressure(
+    client: &reqwest::Client,
+    health_url_override: Option<&str>,
+    local_fallback_pressure: &str,
+) -> WorkloadPressureGuardrail {
+    let probe_url = health_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(resolve_search_health_probe_url);
+
+    let fallback = || {
+        let pressure = if local_fallback_pressure.trim().is_empty() {
+            "unknown"
+        } else {
+            local_fallback_pressure.trim()
+        };
+        let status = if pressure.eq_ignore_ascii_case("normal") {
+            "ok"
+        } else {
+            "degraded"
+        };
+        WorkloadPressureGuardrail {
+            status: status.to_string(),
+            pressure: pressure.to_string(),
+            source: "local_backend".to_string(),
+            segments: None,
+            total_rows: None,
+        }
+    };
+
+    let Ok(resp) = client.get(&probe_url).send().await else {
+        return fallback();
+    };
+    if !resp.status().is_success() {
+        return fallback();
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return fallback();
+    };
+
+    let pressure = body
+        .pointer("/nano_ocsf/pressure")
+        .or_else(|| body.get("workload_pressure"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(local_fallback_pressure);
+    let segments = body.pointer("/nano_ocsf/segments").and_then(|v| v.as_u64());
+    let total_rows = body
+        .pointer("/nano_ocsf/total_rows")
+        .and_then(|v| v.as_u64());
+    let status = if pressure.eq_ignore_ascii_case("normal") {
+        "ok"
+    } else {
+        "degraded"
+    };
+
+    WorkloadPressureGuardrail {
+        status: status.to_string(),
+        pressure: pressure.to_string(),
+        source: "search_health".to_string(),
+        segments,
+        total_rows,
+    }
+}
+
+/// Summarize scheduled detection rule circuit-breaker state by combining the local in-process
+/// breaker snapshot with open PostgreSQL `SystemHealth` breaker alerts (covering split-process
+/// `nanosiem-jobs` deployments).
+pub(crate) fn summarize_rule_circuit_breaker(
+    rule_breaker: Option<&nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker>,
+    open_system_health_events: usize,
+) -> RuleCircuitBreakerGuardrail {
+    let entries = rule_breaker.map(|b| b.snapshot()).unwrap_or_default();
+    let in_proc_soft_paused = entries.iter().filter(|e| e.is_soft_paused).count();
+    let half_open_probe_rules = entries.iter().filter(|e| e.is_half_open_probe).count();
+    let total_trips: u64 = entries.iter().map(|e| e.total_trips).sum();
+    let total_skipped_runs: u64 = entries.iter().map(|e| e.skipped_runs).sum();
+    RuleCircuitBreakerGuardrail {
+        soft_paused_rules: in_proc_soft_paused.max(open_system_health_events),
+        half_open_probe_rules,
+        tracked_rules: entries.len().max(open_system_health_events),
+        total_trips,
+        total_skipped_runs,
+        open_system_health_events,
+    }
+}
+
+/// Summarize the latest deployment storage migration job for SIEM health guardrails.
+pub(crate) fn summarize_storage_migration_job(
+    job: Option<&crate::storage_migration::StorageMigrationJob>,
+) -> StorageMigrationGuardrail {
+    let Some(job) = job else {
+        return StorageMigrationGuardrail {
+            active: false,
+            status: "idle".to_string(),
+            source_table: None,
+            percent_complete: 0.0,
+            rows_migrated: 0,
+            total_estimated_rows: None,
+            decommission_verified: false,
+            drainer_running: false,
+        };
+    };
+    let active = job.status.is_active_backfill();
+    let percent_complete = if job.status == crate::storage_migration::MigrationStatus::Completed {
+        100.0
+    } else if job.total_estimated_rows > 0 {
+        ((job.rows_migrated.max(0) as f64 / job.total_estimated_rows as f64) * 100.0)
+            .clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let drainer_running = crate::storage_migration::is_background_drainer_running(
+        &job.tenant_id,
+        job.source_table.as_str(),
+    );
+    StorageMigrationGuardrail {
+        active,
+        status: job.status.as_str().to_string(),
+        source_table: Some(job.source_table.clone()),
+        percent_complete,
+        rows_migrated: job.rows_migrated,
+        total_estimated_rows: (job.total_estimated_rows > 0).then_some(job.total_estimated_rows),
+        decommission_verified: job.decommission_verified,
+        drainer_running,
+    }
+}
+
+async fn count_open_rule_breaker_health_events(pool: &sqlx::PgPool) -> usize {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM system_health_events WHERE status = 'open' AND dedup_key LIKE 'detection_rule:%:circuit_breaker'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    usize::try_from(count.max(0)).unwrap_or(0)
+}
+
+async fn load_latest_storage_migration_guardrail(pool: &sqlx::PgPool) -> StorageMigrationGuardrail {
+    use crate::storage_migration::{PgStorageMigrationStore, StorageMigrationStore};
+
+    let tenant_id = crate::handlers::parsers_forge::resolve_deployment_tenant_id();
+    let store = PgStorageMigrationStore::new(pool.clone());
+    let job = store
+        .get_latest_job_for_tenant(&tenant_id)
+        .await
+        .ok()
+        .flatten();
+    let mut summary = summarize_storage_migration_job(job.as_ref());
+    if !summary.drainer_running {
+        if let Some(ref j) = job {
+            summary.drainer_running = crate::storage_migration::is_background_drainer_lock_held(
+                pool,
+                &j.tenant_id,
+                j.source_table.as_str(),
+            )
+            .await;
+        }
+    }
+    summary
+}
+
+async fn collect_nanostore_guardrail_telemetry(
+    pool: &sqlx::PgPool,
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    rule_breaker: Option<&nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker>,
+) -> NanostoreGuardrailTelemetry {
+    let client = nanosiem_core::internal_tls_client::nanostore_client_builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let ingest_urls =
+        crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(pool).await;
+    let local_pressure = nano.workload_monitor().pressure_state().as_str();
+
+    let (tier0_breaker, workload_pressure, open_breaker_events, storage_migration) = tokio::join!(
+        probe_tier0_breaker_from_urls(&client, &ingest_urls),
+        probe_search_workload_pressure(&client, None, local_pressure),
+        count_open_rule_breaker_health_events(pool),
+        load_latest_storage_migration_guardrail(pool),
+    );
+    let rule_circuit_breaker = summarize_rule_circuit_breaker(rule_breaker, open_breaker_events);
+
+    NanostoreGuardrailTelemetry {
+        tier0_breaker,
+        workload_pressure,
+        rule_circuit_breaker,
+        storage_migration,
+    }
+}
+
+/// Execute and persist one SIEM health report natively from `NanoOcsfBackend` + PostgreSQL
+/// (including silent-source detection and nanostore guardrail telemetry) with zero ClickHouse queries.
+/// Shared by both on-demand `trigger_health_check` and the periodic leader scheduler.
+pub(crate) async fn run_nano_siem_health_check(
+    pool: &sqlx::PgPool,
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    ai_analyzer: &dyn nanosiem_core::extensions::SiemHealthAiAnalyzer,
+    scope: &ScopeSet,
+    triggered_by: Option<Uuid>,
+    rule_breaker: Option<&nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker>,
+) -> Result<
+    (
+        SiemHealthReport,
+        nanosiem_search::nano_ocsf::stragglers::NanoSiemHealthSnapshot,
+    ),
+    String,
+> {
+    let started = std::time::Instant::now();
+    let now = chrono::Utc::now();
+    let snap = nano
+        .siem_health_nano_snapshot(scope, now)
+        .await
+        .map_err(|e| format!("nano-ocsf health snapshot failed: {e}"))?;
+
+    let (
+        detection,
+        alerting,
+        audit_durability,
+        reserved_source_names,
+        guardrails,
+        providers,
+        removed,
+    ) = tokio::join!(
+        collect_pg_detection_metrics(pool),
+        collect_pg_alerting_metrics(pool),
+        collect_pg_audit_durability(pool),
+        collect_pg_reserved_source_names(pool),
+        collect_nanostore_guardrail_telemetry(pool, nano, rule_breaker),
+        nanosiem_core::siem_health::collector::collect_enrichment_providers(pool),
+        nano_removed_sources_from_bounds(pool, &snap.source_event_bounds),
+    );
+
+    let mut metrics = build_nano_collected_metrics(
+        &snap,
+        detection,
+        alerting,
+        audit_durability,
+        reserved_source_names,
+        providers,
+        now,
+    );
+    // NAN-5760: a deleted source's events stay in nanostore; set its route
+    // keys aside BEFORE scoring so it is never reported as silent.
+    if metrics.set_aside_removed_sources(&removed) {
+        tracing::info!(
+            removed_sources = ?removed.keys().collect::<Vec<_>>(),
+            "Set aside source types of deleted log sources (nano-ocsf)"
+        );
+    }
+
+    let provenance = metrics.source_provenance();
+    let mut metrics_json = serde_json::to_value(&metrics).unwrap_or_default();
+    if let Some(obj) = metrics_json.as_object_mut() {
+        if let Ok(guardrails_val) = serde_json::to_value(&guardrails) {
+            obj.insert("nanostore_guardrails".to_string(), guardrails_val);
+        }
+    }
+    let analysis = match ai_analyzer.analyze_with_ai(&metrics, &[]).await {
+        Ok(res) => res,
+        Err(_) => nanosiem_core::siem_health::analyzer::fallback_report(&metrics),
+    };
+    let recommendations_json =
+        serde_json::to_value(&analysis.recommendations).unwrap_or_default();
+    let details_json =
+        serde_json::to_value(&analysis.dimension_details).unwrap_or_default();
+    let overall_status =
+        nanosiem_core::siem_health::types::HealthStatus::from_score(analysis.overall_score);
+    let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+
+    let repo = SiemHealthRepository::new(pool.clone());
+    let saved = repo
+        .insert(
+            analysis.overall_score,
+            overall_status.as_str(),
+            analysis.ingestion_score,
+            analysis.parsing_score,
+            analysis.enrichment_score,
+            analysis.detection_score,
+            analysis.alerting_score,
+            &analysis.summary,
+            &metrics_json,
+            &recommendations_json,
+            &details_json,
+            &provenance,
+            triggered_by,
+            Some(duration_ms),
+        )
+        .await
+        .map_err(|e| format!("failed to persist nano-ocsf SIEM health report: {e}"))?;
+
+    Ok((saved, snap))
+}
+
+/// Assemble a complete [`CollectedMetrics`] from nanostore + PostgreSQL inputs (zero ClickHouse).
+pub(crate) fn build_nano_collected_metrics(
+    snap: &nanosiem_search::nano_ocsf::stragglers::NanoSiemHealthSnapshot,
+    detection: nanosiem_core::siem_health::types::DetectionMetrics,
+    alerting: nanosiem_core::siem_health::types::AlertingMetrics,
+    audit_durability: Option<nanosiem_core::audit::AuditOutboxStats>,
+    reserved_source_names: nanosiem_core::siem_health::types::ReservedSourceNames,
+    providers: Vec<nanosiem_core::siem_health::types::EnrichmentProviderStatus>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> nanosiem_core::siem_health::types::CollectedMetrics {
+    use nanosiem_core::siem_health::source_baseline::assemble_source_volumes;
+    use nanosiem_core::siem_health::types::*;
+
+    let (source_volumes, silent_sources) = assemble_source_volumes(
+        snap.overview.sources.iter().map(|src| {
+            (
+                src.source_type.clone(),
+                src.events_last_24h,
+                src.events_prior_24h,
+            )
+        }),
+        Some(&snap.source_baselines),
+        true,
+    );
+
+    CollectedMetrics {
+        ingestion: IngestionMetrics {
+            source_volumes,
+            total_events_24h: snap.overview.events_last_24h,
+            total_events_prior_24h: snap.overview.events_prior_24h,
+            silent_sources,
+            removed_sources: Vec::new(),
+            insert_integrity: InsertIntegrityMetrics::default(),
+        },
+        parsing: ParsingMetrics {
+            field_coverage: snap.field_coverage.clone(),
+            high_ext_sources: snap.high_ext_sources.clone(),
+            lowercase_invariant_violations: Vec::new(),
+        },
+        enrichment: EnrichmentMetrics {
+            total_events_24h: snap.overview.events_last_24h,
+            geoip_fill_pct: snap.geoip_fill_pct,
+            asn_fill_pct: snap.asn_fill_pct,
+            ioc_hit_pct: snap.ioc_hit_pct,
+            identity_fill_pct: snap.identity_fill_pct,
+            identity_fill_prior_pct: snap.identity_fill_pct,
+            per_source_coverage: snap.per_source_enrichment.clone(),
+            providers,
+        },
+        detection,
+        alerting,
+        audit_durability,
+        reserved_source_names,
+        shard_skew: None,
+        disk: Some(snap.disk.clone()),
+        collected_at: now,
+    }
+}
+
+/// Canonical PostgreSQL query for 24h detection matches in `detection_daily_stats`.
+///
+/// The table's date column is `date` (`migrations/postgres-open/000_open_init.sql`);
+/// previously this queried a non-existent `stat_date` column, causing `.unwrap_or(0)`
+/// to silently zero `detection.total_matches_24h` in every nanostore SIEM health report.
+const DETECTION_DAILY_STATS_MATCHES_24H_SQL: &str =
+    "SELECT COALESCE(SUM(match_count), 0)::bigint FROM detection_daily_stats WHERE date >= CURRENT_DATE - INTERVAL '1 day'";
+
+/// Detection metrics for the `nano/spool` report. The rule-health lists
+/// (stale, noisy, coverage gaps, failing, unscheduled) are PostgreSQL-only, so
+/// they come from the same collector the ClickHouse path uses; the headline
+/// counts keep their rolling-24h nano definitions below.
+async fn collect_pg_detection_metrics(
+    pool: &sqlx::PgPool,
+) -> nanosiem_core::siem_health::types::DetectionMetrics {
+    let (full, headline) = tokio::join!(
+        nanosiem_core::siem_health::collector::collect_detection_metrics(pool),
+        collect_pg_detection_headline(pool),
+    );
+    merge_detection_metrics(full, headline)
+}
+
+/// The rule-health lists from `full`, the headline counts from `headline`.
+fn merge_detection_metrics(
+    full: nanosiem_core::siem_health::types::DetectionMetrics,
+    headline: nanosiem_core::siem_health::types::DetectionMetrics,
+) -> nanosiem_core::siem_health::types::DetectionMetrics {
+    nanosiem_core::siem_health::types::DetectionMetrics {
+        total_enabled_rules: headline.total_enabled_rules,
+        total_matches_24h: headline.total_matches_24h,
+        rules_by_mode: headline.rules_by_mode,
+        alerts_24h_by_severity: headline.alerts_24h_by_severity,
+        ..full
+    }
+}
+
+async fn collect_pg_detection_headline(
+    pool: &sqlx::PgPool,
+) -> nanosiem_core::siem_health::types::DetectionMetrics {
+    use nanosiem_core::siem_health::types::{
+        AlertsBySeverity, DetectionMetrics, RulesByMode,
+    };
+
+    let total_enabled_rules: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM detection_rules WHERE archived = FALSE AND mode IN ('live', 'alerting')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+
+    let rules_by_mode: Vec<RulesByMode> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT mode, COUNT(*) FROM detection_rules WHERE archived = FALSE GROUP BY mode",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(mode, count)| RulesByMode { mode, count })
+    .collect();
+
+    let total_matches_24h: i64 = sqlx::query_scalar(DETECTION_DAILY_STATS_MATCHES_24H_SQL)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+
+    let alerts_24h_by_severity: Vec<AlertsBySeverity> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT severity, COUNT(*) FROM alerts WHERE created_at >= NOW() - INTERVAL '24 hours' AND kind <> 'hunt_finding' GROUP BY severity",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(severity, count)| AlertsBySeverity { severity, count })
+    .collect();
+
+    DetectionMetrics {
+        total_enabled_rules,
+        total_matches_24h,
+        rules_by_mode,
+        alerts_24h_by_severity,
+        ..Default::default()
+    }
+}
+
+async fn collect_pg_alerting_metrics(
+    pool: &sqlx::PgPool,
+) -> nanosiem_core::siem_health::types::AlertingMetrics {
+    use nanosiem_core::siem_health::types::{AlertStatusCount, AlertingMetrics};
+
+    let total_alerts_24h: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alerts WHERE created_at >= NOW() - INTERVAL '24 hours' AND kind <> 'hunt_finding'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+
+    let total_alerts_prior_24h: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alerts WHERE created_at >= NOW() - INTERVAL '48 hours' AND created_at < NOW() - INTERVAL '24 hours' AND kind <> 'hunt_finding'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+
+    let by_status: Vec<AlertStatusCount> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT status, COUNT(*) FROM alerts WHERE created_at >= NOW() - INTERVAL '24 hours' AND kind <> 'hunt_finding' GROUP BY status",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|(status, count)| AlertStatusCount { status, count })
+    .collect();
+
+    let mean_mtta_minutes: Option<f64> = sqlx::query_scalar(
+        "SELECT AVG(EXTRACT(EPOCH FROM (acknowledged_at - created_at)) / 60.0)::float8 FROM alerts WHERE created_at >= NOW() - INTERVAL '24 hours' AND kind <> 'hunt_finding' AND acknowledged_at IS NOT NULL",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    let active_webhooks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM webhooks WHERE enabled = true")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+
+    let (webhook_deliveries_24h, webhook_success_pct) = match sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*)::bigint, COUNT(*) FILTER (WHERE success = true)::bigint FROM webhook_delivery_log WHERE delivered_at >= NOW() - INTERVAL '24 hours'",
+    )
+    .fetch_one(pool)
+    .await
+    {
+        Ok((total, succeeded)) => (
+            total,
+            (total > 0).then(|| (succeeded as f64 / total as f64) * 100.0),
+        ),
+        Err(_) => (0, None),
+    };
+
+    #[cfg(feature = "enterprise")]
+    let active_routing_rules: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM queue_routing_rules WHERE enabled = true")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+    #[cfg(not(feature = "enterprise"))]
+    let active_routing_rules: i64 = 0;
+
+    AlertingMetrics {
+        total_alerts_24h,
+        total_alerts_prior_24h,
+        by_status,
+        mean_mtta_minutes,
+        active_webhooks,
+        webhook_deliveries_24h,
+        webhook_success_pct,
+        active_routing_rules,
+    }
+}
+
+async fn collect_pg_audit_durability(
+    pool: &sqlx::PgPool,
+) -> Option<nanosiem_core::audit::AuditOutboxStats> {
+    nanosiem_core::audit::SecurityAuditOutbox::new(pool.clone())
+        .stats()
+        .await
+        .ok()
+}
+
+async fn collect_pg_reserved_source_names(
+    pool: &sqlx::PgPool,
+) -> nanosiem_core::siem_health::types::ReservedSourceNames {
+    use nanosiem_core::auth::reserved_source_types::{classify, Reservation};
+
+    let rows: Vec<(String, Option<Vec<String>>)> =
+        sqlx::query_as("SELECT name, match_values FROM log_sources")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+
+    let mut out = nanosiem_core::siem_health::types::ReservedSourceNames::default();
+    for (name, values) in rows {
+        let key = nanosiem_core::ingest_tokens::route_key(values.as_deref(), &name);
+        match classify(&key) {
+            Reservation::Enforced => out.enforced.push(key),
+            Reservation::WarnOnly => out.warn_only.push(key),
+            Reservation::None => {}
+        }
+    }
+    out.enforced.sort();
+    out.enforced.dedup();
+    out.warn_only.sort();
+    out.warn_only.dedup();
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -1063,5 +1842,382 @@ mod tests {
         };
         assert!(!parse("/api/siem-health/reports/latest").allow_empty);
         assert!(parse("/api/siem-health/reports/latest?allow_empty=true").allow_empty);
+    }
+
+    #[tokio::test]
+    async fn nano_ocsf_health_metrics_and_scoring_enforce_rbac() {
+        use chrono::Duration;
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("nano_siem_health_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let ts = (now - Duration::minutes(5)).timestamp_millis();
+
+        let make = |st: &str, payload: Value, rand: u64| OcsfRecord {
+            id: mint_uuidv8(ts, 4002, 1, rand),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 5,
+            class_uid: 4002,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: deterministic_source_type_id(st),
+            source_type: st.to_string(),
+            wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("h.seg"),
+            vec![
+                make(
+                    "nginx",
+                    json!({
+                        "class_uid": 4002,
+                        "message": "200 OK",
+                        "src_endpoint": { "ip": "8.8.8.8", "location": { "country": "US" }, "autonomous_system": { "number": 15169 } },
+                        "actor": { "user": { "name": "alice" } }
+                    }),
+                    1,
+                ),
+                make(
+                    "insider_threat",
+                    json!({ "class_uid": 4002, "message": "secret", "src_endpoint": { "ip": "1.1.1.1" } }),
+                    2,
+                ),
+            ],
+            WriterConfig {
+                segment_id: "h".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "h.seg".into(), "l0"), None)
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let restricted = scope(&["insider_threat"]);
+        let snap = nano
+            .siem_health_nano_snapshot(&restricted, now)
+            .await
+            .unwrap();
+
+        let metrics = build_nano_collected_metrics(
+            &snap,
+            nanosiem_core::siem_health::types::DetectionMetrics::default(),
+            nanosiem_core::siem_health::types::AlertingMetrics {
+                total_alerts_24h: 0,
+                total_alerts_prior_24h: 0,
+                by_status: Vec::new(),
+                mean_mtta_minutes: None,
+                active_webhooks: 0,
+                webhook_deliveries_24h: 0,
+                webhook_success_pct: None,
+                active_routing_rules: 0,
+            },
+            None,
+            nanosiem_core::siem_health::types::ReservedSourceNames::default(),
+            vec![nanosiem_core::siem_health::types::EnrichmentProviderStatus {
+                name: "IPinfo Lite".to_string(),
+                enrichment_type: "geo".to_string(),
+                enabled: true,
+                last_run_status: Some("success".to_string()),
+            }],
+            now,
+        );
+
+        assert_eq!(metrics.enrichment.providers.len(), 1);
+        assert_eq!(metrics.ingestion.total_events_24h, 1);
+        assert_eq!(metrics.ingestion.source_volumes.len(), 1);
+        assert_eq!(metrics.ingestion.source_volumes[0].source_type, "nginx");
+        assert_eq!(metrics.parsing.field_coverage.len(), 1);
+        assert!(metrics.disk.is_some());
+        assert!(metrics.enrichment.geoip_fill_pct > 99.0);
+        let analysis = nanosiem_core::siem_health::analyzer::fallback_report(&metrics);
+        assert!(analysis.overall_score > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The nano report keeps the rule-health lists from the PostgreSQL
+    /// collector and the rolling-24h headline counts.
+    #[test]
+    fn nano_detection_metrics_keep_rule_health_lists() {
+        use nanosiem_core::siem_health::types::DetectionMetrics;
+        let full = DetectionMetrics {
+            total_enabled_rules: 99,
+            noisy_rules: vec![nanosiem_core::siem_health::types::NoisyRule {
+                rule_name: "noisy".to_string(),
+                matches_24h: 5000,
+                severity: "low".to_string(),
+                mode: Some("alerting".to_string()),
+            }],
+            unscheduled_rules: vec!["legacy".to_string()],
+            unscheduled_rules_total: 1,
+            coverage_gaps_7d_total: 3,
+            failing_rules_total: 2,
+            ..Default::default()
+        };
+        let headline = DetectionMetrics {
+            total_enabled_rules: 7,
+            total_matches_24h: 42,
+            ..Default::default()
+        };
+        let merged = merge_detection_metrics(full, headline);
+        assert_eq!(merged.total_enabled_rules, 7);
+        assert_eq!(merged.total_matches_24h, 42);
+        assert_eq!(merged.noisy_rules.len(), 1);
+        assert_eq!(merged.unscheduled_rules, vec!["legacy".to_string()]);
+        assert_eq!(merged.coverage_gaps_7d_total, 3);
+        assert_eq!(merged.failing_rules_total, 2);
+    }
+
+    #[test]
+    fn detection_daily_stats_matches_24h_sql_uses_date_column() {
+        assert!(
+            DETECTION_DAILY_STATS_MATCHES_24H_SQL.contains("WHERE date >="),
+            "detection_daily_stats must filter on column `date`, got: {DETECTION_DAILY_STATS_MATCHES_24H_SQL}"
+        );
+        assert!(
+            !DETECTION_DAILY_STATS_MATCHES_24H_SQL.contains("stat_date"),
+            "stat_date does not exist on detection_daily_stats and silently zeroes total_matches_24h"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_6099_guardrail_telemetry_probes_ingest_search_breaker_and_migration() {
+        use axum::{routing::get, Router};
+        use nanosiem_core::detection::service::circuit_breaker::{
+            RuleCircuitBreaker, RuleCircuitBreakerConfig,
+        };
+
+        // 1. Mock ingest `/health` with tier0_breaker payload and search `/health` with workload pressure.
+        let ingest_app = Router::new().route(
+            "/health",
+            get(|| async {
+                axum::Json(json!({
+                    "status": "ok",
+                    "tier0_breaker": {
+                        "active_throttled_rules": 2,
+                        "signals_suppressed_total": 47,
+                        "max_signals_per_rule_per_min": 100
+                    }
+                }))
+            }),
+        );
+        let search_app = Router::new().route(
+            "/health",
+            get(|| async {
+                axum::Json(json!({
+                    "status": "ok",
+                    "nano_ocsf": {
+                        "segments": 18,
+                        "total_rows": 250_000,
+                        "pressure": "warm"
+                    }
+                }))
+            }),
+        );
+
+        let ingest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ingest_addr = ingest_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ingest_listener, ingest_app).await;
+        });
+
+        let search_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let search_addr = search_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(search_listener, search_app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+
+        let tier0 = probe_tier0_breaker_from_urls(
+            &client,
+            &[format!("http://{ingest_addr}")],
+        )
+        .await;
+        assert_eq!(tier0.status, "degraded");
+        assert_eq!(tier0.nodes_probed, 1);
+        assert_eq!(tier0.nodes_healthy, 1);
+        assert_eq!(tier0.active_throttled_rules, 2);
+        assert_eq!(tier0.signals_suppressed_total, 47);
+        assert_eq!(tier0.max_signals_per_rule_per_min, Some(100));
+
+        let pressure = probe_search_workload_pressure(
+            &client,
+            Some(&format!("http://{search_addr}/health")),
+            "normal",
+        )
+        .await;
+        assert_eq!(pressure.status, "degraded");
+        assert_eq!(pressure.pressure, "warm");
+        assert_eq!(pressure.source, "search_health");
+        assert_eq!(pressure.segments, Some(18));
+        assert_eq!(pressure.total_rows, Some(250_000));
+
+        // Unreachable search URL falls back cleanly to local backend pressure.
+        let fallback_pressure = probe_search_workload_pressure(
+            &client,
+            Some("http://127.0.0.1:1/health"),
+            "normal",
+        )
+        .await;
+        assert_eq!(fallback_pressure.status, "ok");
+        assert_eq!(fallback_pressure.pressure, "normal");
+        assert_eq!(fallback_pressure.source, "local_backend");
+
+        // 2. Scheduled rule circuit breaker summary combines in-process + open PG health events.
+        let breaker = RuleCircuitBreaker::new(
+            RuleCircuitBreakerConfig::default()
+                .with_max_consecutive_failures(2)
+                .with_cooldown_secs(900),
+        );
+        let now = Utc::now();
+        let r1 = Uuid::now_v7();
+        breaker.record_failure_at(r1, now);
+        breaker.record_failure_at(r1, now);
+        let _ = breaker.check_admission_at(r1, now);
+        let cb_summary = summarize_rule_circuit_breaker(Some(&breaker), 3);
+        assert_eq!(cb_summary.soft_paused_rules, 3);
+        assert_eq!(cb_summary.open_system_health_events, 3);
+        assert_eq!(cb_summary.total_trips, 1);
+        assert_eq!(cb_summary.total_skipped_runs, 1);
+
+        // 3. Storage migration summary surfaces active job progress & idle default.
+        let idle = summarize_storage_migration_job(None);
+        assert!(!idle.active);
+        assert_eq!(idle.status, "idle");
+
+        let mut job = crate::storage_migration::StorageMigrationJob {
+            id: Uuid::now_v7(),
+            tenant_id: "default".to_string(),
+            source_table: "ocsf_logs".to_string(),
+            status: crate::storage_migration::MigrationStatus::Running,
+            cutover_ts: now,
+            retention_floor_ts: now - chrono::Duration::days(30),
+            min_ts_migrated: now - chrono::Duration::days(15),
+            priority_from_ts: None,
+            priority_to_ts: None,
+            rows_migrated: 500,
+            bytes_migrated: 1024,
+            total_estimated_rows: 1000,
+            max_eps: 5000,
+            max_mb_per_sec: 50,
+            last_error: None,
+            decommission_verified: false,
+            decommission_reclaim_bytes: 0,
+            decommission_dismissed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let active_mig = summarize_storage_migration_job(Some(&job));
+        assert!(active_mig.active);
+        assert_eq!(active_mig.status, "running");
+        assert_eq!(active_mig.source_table.as_deref(), Some("ocsf_logs"));
+        assert!((active_mig.percent_complete - 50.0).abs() < 0.01);
+
+        job.status = crate::storage_migration::MigrationStatus::Completed;
+        job.decommission_verified = true;
+        let done_mig = summarize_storage_migration_job(Some(&job));
+        assert!(!done_mig.active);
+        assert!(done_mig.decommission_verified);
+
+        // 4. filter_report_for_viewer preserves nanostore_guardrails on valid typed metrics
+        //    without leaking denied source_types, and still fails closed on malformed payloads.
+        let mut metrics = metrics_fixture();
+        metrics["nanostore_guardrails"] = serde_json::to_value(&NanostoreGuardrailTelemetry {
+            tier0_breaker: tier0,
+            workload_pressure: pressure,
+            rule_circuit_breaker: cb_summary,
+            storage_migration: active_mig,
+        })
+        .unwrap();
+        let mut valid_report = report(metrics);
+        filter_report_for_viewer(&mut valid_report, &scope(&["insider_threat"]));
+        assert!(valid_report.metrics.get("nanostore_guardrails").is_some());
+        assert_eq!(
+            valid_report.metrics["nanostore_guardrails"]["tier0_breaker"]["active_throttled_rules"],
+            2
+        );
+        assert_eq!(
+            valid_report.metrics["nanostore_guardrails"]["rule_circuit_breaker"]["soft_paused_rules"],
+            3
+        );
+        assert!(
+            !serde_json::to_string(&valid_report)
+                .unwrap()
+                .to_lowercase()
+                .contains("insider_threat"),
+            "denied source must still not leak when nanostore_guardrails is preserved"
+        );
+
+        let mut malformed_report = report(json!({
+            "ingestion": { "source_volumes": [{ "source_type": "insider_threat" }] },
+            "nanostore_guardrails": { "tier0_breaker": { "status": "ok" } }
+        }));
+        filter_report_for_viewer(&mut malformed_report, &scope(&["insider_threat"]));
+        assert_eq!(
+            malformed_report.metrics,
+            json!({}),
+            "malformed metrics must still fail closed even when nanostore_guardrails is present"
+        );
+    }
+
+    #[test]
+    fn resolve_search_health_probe_url_avoids_double_health_and_rewrites_livez() {
+        assert_eq!(
+            resolve_search_health_probe_url_from(|k| match k {
+                "SEARCH_SERVICE_URL" => Some("http://nano-search:3002/health".into()),
+                _ => None,
+            }),
+            "http://nano-search:3002/health"
+        );
+        assert_eq!(
+            resolve_search_health_probe_url_from(|k| match k {
+                "SEARCH_SERVICE_URL" => Some("http://nano-search:3002/health/".into()),
+                _ => None,
+            }),
+            "http://nano-search:3002/health"
+        );
+        assert_eq!(
+            resolve_search_health_probe_url_from(|k| match k {
+                "NANO_OCSF_SEARCH_URL" => Some("http://nano-search:3002".into()),
+                _ => None,
+            }),
+            "http://nano-search:3002/health"
+        );
+        // /livez omits nano_ocsf telemetry; rewrite to /health so workload pressure resolves.
+        assert_eq!(
+            resolve_search_health_probe_url_from(|k| match k {
+                "NANO_HEALTH_SEARCH_URL" => Some("http://nano-search:3002/livez".into()),
+                _ => None,
+            }),
+            "http://nano-search:3002/health"
+        );
+        // Invalid/query-bearing higher-priority vars fall through cleanly.
+        assert_eq!(
+            resolve_search_health_probe_url_from(|k| match k {
+                "NANO_HEALTH_SEARCH_URL" => Some("http://nano-search:3002/health?x=1".into()),
+                "SEARCH_SERVICE_URL" => Some("http://nano-search:3002/ready".into()),
+                _ => None,
+            }),
+            "http://nano-search:3002/ready"
+        );
+        assert_eq!(
+            resolve_search_health_probe_url_from(|_| None),
+            "http://nano-search:3002/health"
+        );
     }
 }

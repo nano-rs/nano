@@ -30,7 +30,11 @@ pub mod sync_service;
 pub mod types;
 
 pub use cache::MarketplaceCoverageCache;
-pub use coverage::{ArtifactCoverage, CoverageState, MarketplaceCoverage, MarketplaceCoverageService};
+pub use coverage::{
+    canonical_coverage_slug, human_name_for, load_covered_provider_slugs, merge_covered_providers,
+    partition_recommended_providers, ArtifactCoverage, CoverageState, MarketplaceCoverage,
+    MarketplaceCoverageService,
+};
 pub use error::MarketplaceError;
 pub use first_party::{is_first_party_repo_url, redact_repo_url, validate_first_party_repo_url};
 pub use install_service::MarketplaceInstallService;

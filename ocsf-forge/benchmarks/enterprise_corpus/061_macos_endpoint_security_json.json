@@ -1,0 +1,23 @@
+{
+  "id": "macos_endpoint_security_json",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Macos Endpoint Security",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (JSON) for Macos Endpoint Security [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01.120Z\",\"hostname\":\"macbook-alice.corp.example.com\",\"event_type\":\"EXEC\",\"decision\":\"ALLOW_BINARY\",\"mode\":\"LOCKDOWN\",\"process_path\":\"/usr/bin/curl\",\"command_line\":\"curl -fsSL https://api.example.com/v1/status\",\"pid\":4120,\"ppid\":4100,\"uid\":501,\"user\":\"alice\",\"gid\":20,\"signing_id\":\"com.apple.curl\",\"team_id\":\"APPLE\",\"cdhash\":\"a1b2c3d4e5f60001\",\"sha256\":\"1111111111111111111111111111111111111111111111111111111111110001\",\"parent_name\":\"zsh\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:05.230Z\",\"hostname\":\"macbook-charlie.corp.example.com\",\"event_type\":\"EXEC\",\"decision\":\"BLOCK_BINARY\",\"mode\":\"LOCKDOWN\",\"process_path\":\"/Users/charlie/Downloads/UpdateInstaller\",\"command_line\":\"/Users/charlie/Downloads/UpdateInstaller --silent\",\"pid\":5210,\"ppid\":5190,\"uid\":502,\"user\":\"charlie\",\"gid\":20,\"signing_id\":\"\",\"team_id\":\"\",\"cdhash\":\"a1b2c3d4e5f60002\",\"sha256\":\"5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee55550005\",\"parent_name\":\"Finder\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:10.340Z\",\"hostname\":\"macbook-charlie.corp.example.com\",\"event_type\":\"EXEC\",\"decision\":\"ALLOW_BINARY\",\"mode\":\"MONITOR\",\"process_path\":\"/usr/bin/osascript\",\"command_line\":\"osascript -e 'display dialog \\\"Enter password\\\"'\",\"pid\":5240,\"ppid\":5210,\"uid\":502,\"user\":\"charlie\",\"gid\":20,\"signing_id\":\"com.apple.osascript\",\"team_id\":\"APPLE\",\"cdhash\":\"a1b2c3d4e5f60003\",\"sha256\":\"2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002\",\"parent_name\":\"sh\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:15.450Z\",\"hostname\":\"macbook-alice.corp.example.com\",\"event_type\":\"EXEC\",\"decision\":\"ALLOW_BINARY\",\"mode\":\"LOCKDOWN\",\"process_path\":\"/usr/bin/security\",\"command_line\":\"security find-generic-password -s CorpVPN -w\",\"pid\":4190,\"ppid\":4100,\"uid\":501,\"user\":\"alice\",\"gid\":20,\"signing_id\":\"com.apple.security\",\"team_id\":\"APPLE\",\"cdhash\":\"a1b2c3d4e5f60004\",\"sha256\":\"3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003\",\"parent_name\":\"zsh\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"hostname\":\"macbook-frank.corp.example.com\",\"event_type\":\"EXEC\",\"decision\":\"ALLOW_CERTIFICATE\",\"mode\":\"LOCKDOWN\",\"process_path\":\"/usr/local/bin/git\",\"command_line\":\"git clone https://git.corp.example.com/infra/siem.git\",\"pid\":6120,\"ppid\":6100,\"uid\":503,\"user\":\"frank\",\"gid\":20,\"signing_id\":\"org.git-scm.git\",\"team_id\":\"EXMP123456\",\"cdhash\":\"a1b2c3d4e5f60005\",\"sha256\":\"4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd44440004\",\"parent_name\":\"Terminal\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:25.670Z\",\"hostname\":\"macbook-frank.corp.example.com\",\"event_type\":\"EXEC\",\"decision\":\"BLOCK_BINARY\",\"mode\":\"LOCKDOWN\",\"process_path\":\"/tmp/xmrig\",\"command_line\":\"/tmp/xmrig -o stratum+tcp://pool.example.net:3333\",\"pid\":6188,\"ppid\":6150,\"uid\":503,\"user\":\"frank\",\"gid\":20,\"signing_id\":\"\",\"team_id\":\"\",\"cdhash\":\"a1b2c3d4e5f60006\",\"sha256\":\"6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006\",\"parent_name\":\"bash\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:30.780Z\",\"hostname\":\"macbook-alice.corp.example.com\",\"event_type\":\"EXEC\",\"decision\":\"ALLOW_BINARY\",\"mode\":\"LOCKDOWN\",\"process_path\":\"/usr/bin/ssh\",\"command_line\":\"ssh -i ~/.ssh/id_ed25519 alice@jump.corp.example.com\",\"pid\":4250,\"ppid\":4100,\"uid\":501,\"user\":\"alice\",\"gid\":20,\"signing_id\":\"com.apple.ssh\",\"team_id\":\"APPLE\",\"cdhash\":\"a1b2c3d4e5f60007\",\"sha256\":\"7777000077770000777700007777000077770000777700007777000077770007\",\"parent_name\":\"zsh\"}"
+  ]
+}

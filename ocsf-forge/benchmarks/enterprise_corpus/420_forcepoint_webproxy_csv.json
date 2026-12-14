@@ -1,0 +1,24 @@
+{
+  "id": "forcepoint_webproxy_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Forcepoint Proxy",
+  "description": "Google SecOps [FORCEPOINT_WEBPROXY] (CSV) — Forcepoint Web Security proxy transaction CSV log",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "date_time,user,src_ip,src_port,dst_ip,dst_port,http_method,url,http_status,action,category,bytes_sent,bytes_received,user_agent",
+    "2026-11-28 14:22:01,CORP\\alice,10.20.1.15,51422,198.51.100.44,443,GET,https://api.example.com/v2/reports,200,Permitted,Information Technology,512,18420,\"Mozilla/5.0 (Windows NT 10.0)\"",
+    "2026-11-28 14:22:07,CORP\\bob,10.20.2.21,52104,203.0.113.88,443,GET,https://malware.example.net/stage.exe,403,Blocked,Malicious Web Sites,340,412,\"curl/8.7.1\"",
+    "2026-11-28 14:22:13,CORP\\carol,10.20.1.18,53011,198.51.100.12,443,POST,https://portal.example.com/api/submit,201,Permitted,Business and Economy,4820,1024,\"Mozilla/5.0 (Macintosh)\"",
+    "2026-11-28 14:22:19,CORP\\eve,10.20.8.41,54812,192.0.2.66,80,POST,http://phish.example.org/signin,403,Blocked,Phishing and Other Frauds,612,320,\"Mozilla/5.0 (Windows NT 10.0)\"",
+    "2026-11-28 14:22:25,CORP\\dave,10.20.2.25,51990,198.51.100.90,443,GET,https://docs.example.com/manual.pdf,200,Permitted,Reference Materials,420,92160,\"Mozilla/5.0 (X11; Linux)\"",
+    "2026-11-28 14:22:31,CORP\\frank,10.20.4.12,50214,203.0.113.199,8080,POST,http://c2.example.net/beacon,403,Blocked,Command and Control,280,210,\"Python-urllib/3.11\"",
+    "2026-11-28 14:22:38,CORP\\grace,10.20.1.32,55102,198.51.100.55,443,PUT,https://storage.example.com/v1/doc,204,Permitted,Cloud Storage,18420,192,\"Mozilla/5.0 (Macintosh)\""
+  ]
+}

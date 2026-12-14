@@ -1,0 +1,25 @@
+{
+  "id": "thales_luna_hsm",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Thales Luna Hardware Security Module",
+  "description": "Google SecOps [THALES_LUNA_HSM] (JSON/SYSLOG) — Thales Luna Network HSM signed audit syslog entries",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 08:00:05 luna-hsm01.corp.internal lunalogs: 14201,26/11/15 16:00:05,S/N 508192,10.28.4.19,a.morgan,LUNA_PART_01,0x00000000,LUNA_SIGN,KeyHandle=4812,Status=SUCCESS",
+    "<134>Nov 16 08:08:18 luna-hsm01.corp.internal lunalogs: 14202,26/11/16 16:08:18,S/N 508192,10.30.1.22,b.patel,LUNA_PART_01,0x00000000,LUNA_LOGIN,Role=CryptoOfficer,Status=SUCCESS",
+    "<134>Nov 17 08:16:31 luna-hsm01.corp.internal lunalogs: 14203,26/11/17 16:16:31,S/N 508192,10.34.2.55,c.rivera,LUNA_PART_01,0x000000a0,LUNA_LOGIN,Role=CryptoUser,Status=PIN_INCORRECT",
+    "<134>Nov 18 08:24:44 luna-hsm01.corp.internal lunalogs: 14204,26/11/18 16:24:44,S/N 508192,10.40.8.23,d.kim,LUNA_PART_01,0x00000000,LUNA_GEN_KEYPAIR,KeyHandle=4899,Status=SUCCESS",
+    "<134>Nov 19 08:32:57 luna-hsm01.corp.internal lunalogs: 14205,26/11/19 16:32:57,S/N 508192,10.44.2.18,e.vance,LUNA_PART_01,0x00000000,LUNA_UNWRAP_KEY,KeyHandle=4810,Status=SUCCESS",
+    "<134>Nov 15 08:40:11 luna-hsm01.corp.internal lunalogs: 14206,26/11/15 16:40:11,S/N 508192,10.50.2.14,f.okonkwo,LUNA_PART_01,0x00000000,LUNA_DESTROY_OBJECT,KeyHandle=3901,Status=SUCCESS",
+    "<134>Nov 16 08:48:24 luna-hsm01.corp.internal lunalogs: 14207,26/11/16 16:48:24,S/N 508192,10.60.4.12,g.chen,LUNA_PART_01,0x00000000,LUNA_BACKUP_START,Slot=01,Status=SUCCESS"
+  ]
+}

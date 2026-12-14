@@ -1,0 +1,24 @@
+{
+  "id": "vmware_avinetworks_iwaf",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Vmware Avinetworks iWAF",
+  "description": "Google SecOps [VMWARE_AVINETWORKS_IWAF] (SYSLOG, SYSLOG+JSON) — VMware Avi Networks (NSX ALB) iWAF syslog+JSON events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:50:01 avi-ctrl01.corp.internal avi_waf: {\"report_timestamp\": \"2026-11-15T19:50:01Z\", \"virtualservice\": \"vs-prod-portal\", \"client_ip\": \"198.51.100.108\", \"client_port\": 53810, \"server_ip\": \"10.20.4.12\", \"server_port\": 443, \"method\": \"POST\", \"uri_path\": \"/api/profile\", \"response_code\": 403, \"waf_log\": {\"status\": \"REJECTED\", \"rule_id\": \"942100\", \"rule_group\": \"CRS_SQL_Injection\", \"latency_ms\": 2.4}, \"significance\": \"WAF Matched\"}",
+    "<134>Nov 15 19:50:29 avi-ctrl01.corp.internal avi_waf: {\"report_timestamp\": \"2026-11-15T19:50:29Z\", \"virtualservice\": \"vs-prod-portal\", \"client_ip\": \"198.51.100.109\", \"client_port\": 54120, \"server_ip\": \"10.20.4.12\", \"server_port\": 443, \"method\": \"GET\", \"uri_path\": \"/search?q=<script>\", \"response_code\": 403, \"waf_log\": {\"status\": \"REJECTED\", \"rule_id\": \"941100\", \"rule_group\": \"CRS_XSS_Attack\", \"latency_ms\": 2.4}, \"significance\": \"WAF Matched\"}",
+    "<134>Nov 15 19:51:14 avi-ctrl01.corp.internal avi_waf: {\"report_timestamp\": \"2026-11-15T19:51:14Z\", \"virtualservice\": \"vs-prod-portal\", \"client_ip\": \"198.51.100.31\", \"client_port\": 59011, \"server_ip\": \"10.20.4.13\", \"server_port\": 443, \"method\": \"GET\", \"uri_path\": \"/api/health\", \"response_code\": 200, \"waf_log\": {\"status\": \"PASSED\", \"rule_id\": \"0\", \"rule_group\": \"None\", \"latency_ms\": 2.4}, \"significance\": \"Normal Request\"}",
+    "<134>Nov 15 19:51:48 avi-ctrl01.corp.internal avi_waf: {\"report_timestamp\": \"2026-11-15T19:51:48Z\", \"virtualservice\": \"vs-prod-portal\", \"client_ip\": \"192.0.2.84\", \"client_port\": 51400, \"server_ip\": \"10.20.4.12\", \"server_port\": 443, \"method\": \"GET\", \"uri_path\": \"/../../etc/passwd\", \"response_code\": 403, \"waf_log\": {\"status\": \"REJECTED\", \"rule_id\": \"930100\", \"rule_group\": \"CRS_LFI_Attack\", \"latency_ms\": 2.4}, \"significance\": \"WAF Matched\"}",
+    "<134>Nov 15 19:52:22 avi-ctrl01.corp.internal avi_waf: {\"report_timestamp\": \"2026-11-15T19:52:22Z\", \"virtualservice\": \"vs-prod-portal\", \"client_ip\": \"203.0.113.66\", \"client_port\": 60211, \"server_ip\": \"10.20.4.13\", \"server_port\": 443, \"method\": \"POST\", \"uri_path\": \"/api/exec\", \"response_code\": 403, \"waf_log\": {\"status\": \"REJECTED\", \"rule_id\": \"932100\", \"rule_group\": \"CRS_RCE_Attack\", \"latency_ms\": 2.4}, \"significance\": \"WAF Matched\"}",
+    "<134>Nov 15 19:53:08 avi-ctrl01.corp.internal avi_waf: {\"report_timestamp\": \"2026-11-15T19:53:08Z\", \"virtualservice\": \"vs-prod-portal\", \"client_ip\": \"198.51.100.44\", \"client_port\": 52811, \"server_ip\": \"10.20.4.12\", \"server_port\": 443, \"method\": \"POST\", \"uri_path\": \"/api/orders\", \"response_code\": 200, \"waf_log\": {\"status\": \"FLAGGED\", \"rule_id\": \"920350\", \"rule_group\": \"CRS_Protocol_Enforcement\", \"latency_ms\": 2.4}, \"significance\": \"WAF Flagged\"}",
+    "<134>Nov 15 19:53:45 avi-ctrl01.corp.internal avi_waf: {\"report_timestamp\": \"2026-11-15T19:53:45Z\", \"virtualservice\": \"vs-prod-portal\", \"client_ip\": \"198.51.100.114\", \"client_port\": 55410, \"server_ip\": \"10.20.4.13\", \"server_port\": 443, \"method\": \"GET\", \"uri_path\": \"/.git/HEAD\", \"response_code\": 403, \"waf_log\": {\"status\": \"REJECTED\", \"rule_id\": \"930130\", \"rule_group\": \"CRS_Restricted_File\", \"latency_ms\": 2.4}, \"significance\": \"WAF Matched\"}"
+  ]
+}

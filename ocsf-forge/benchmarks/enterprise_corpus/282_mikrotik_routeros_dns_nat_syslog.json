@@ -1,0 +1,23 @@
+{
+  "id": "mikrotik_routeros_dns_nat_syslog",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Mikrotik Routeros DNS",
+  "description": "Enterprise network firewall sase routing telemetry (Syslog prose) for Mikrotik Routeros DNS [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 rb5009-edge-01 dns,packet query from 10.20.1.15: #41201 api.example.com. A",
+    "<134>Nov 28 14:22:01 rb5009-edge-01 dns,packet done query: #41201 api.example.com 198.51.100.44",
+    "<134>Nov 28 14:22:05 rb5009-edge-01 dns,packet query from 10.20.5.33: #41202 deadbeef.c2.example.net. TXT",
+    "<132>Nov 28 14:22:05 rb5009-edge-01 dns,packet done query: #41202 deadbeef.c2.example.net NXDOMAIN",
+    "<134>Nov 28 14:22:10 rb5009-edge-01 firewall,info dstnat: in:sfp-sfpplus1 out:(unknown 0), connection-state:new,dnat proto TCP (SYN), 203.0.113.15:54321->198.51.100.1:443, NAT 203.0.113.15:54321->(198.51.100.1:443->10.20.2.10:443), len 60",
+    "<134>Nov 28 14:22:15 rb5009-edge-01 dns,packet query from 10.20.1.18: #41203 portal.corp.example.com. AAAA",
+    "<134>Nov 28 14:22:20 rb5009-edge-01 firewall,info srcnat: in:vlan20-corp out:sfp-sfpplus1, connection-state:new,snat proto TCP (SYN), 10.20.1.25:55210->198.51.100.55:443, NAT (10.20.1.25:55210->192.0.2.10:55210)->198.51.100.55:443, len 60"
+  ]
+}

@@ -19,6 +19,7 @@
 //!   `tools/log-blaster/tenzir/` (NAN-1402).
 
 use anyhow::Result;
+use bytes::Bytes;
 use chrono::DateTime;
 use reqwest::Client;
 use serde::Serialize;
@@ -177,6 +178,29 @@ impl Transport {
             Transport::Tenzir { .. } => "tenzir",
             Transport::OtlpHttp { .. } => "otlp-http",
             Transport::OtlpClickHouse { .. } => "otlp-clickhouse",
+        }
+    }
+
+    /// Fast pre-send wire-byte estimate for pacing the very first batch before
+    /// receiver ACKs populate the exact observed bytes-per-event ratio.
+    pub fn estimate_batch_wire_bytes(&self, events: &[Event]) -> u64 {
+        match self {
+            Transport::Vector { .. } => events
+                .iter()
+                .map(|e| e.message.len() as u64 + 1)
+                .sum::<u64>()
+                .saturating_sub(u64::from(!events.is_empty())),
+            Transport::Hec { .. } => events
+                .iter()
+                .map(|e| (e.message.len() + e.source_type.len() + 64) as u64)
+                .sum(),
+            Transport::Tenzir { .. } => events
+                .iter()
+                .map(|e| (e.message.len() + e.source_type.len() + e.timestamp.len() + 64) as u64)
+                .sum(),
+            Transport::OtlpHttp { .. } | Transport::OtlpClickHouse { .. } => {
+                events.iter().map(|e| e.message.len() as u64).sum()
+            }
         }
     }
 }
@@ -746,6 +770,17 @@ pub async fn send_event(client: &Client, transport: &Transport, event: &Event) -
     }
 }
 
+/// Outcome of a batched send with exact HTTP wire payload byte counts.
+#[derive(Debug)]
+pub struct BatchSendOutcome {
+    /// Exact UTF-8 byte length of HTTP request bodies accepted by the receiver.
+    pub wire_bytes_ok: u64,
+    /// Exact UTF-8 byte length of HTTP request bodies that failed after retries.
+    pub wire_bytes_failed: u64,
+    /// `Ok(())` when every group in the batch succeeded, else the last error.
+    pub result: Result<()>,
+}
+
 /// Send a batch with per-group retry. Vector groups by source_type; HEC and
 /// Tenzir send a single line-delimited stream (source identity is in-band).
 pub async fn send_batch_with_retry(
@@ -754,20 +789,47 @@ pub async fn send_batch_with_retry(
     events: &[Event],
     max_retries: u32,
 ) -> Result<()> {
+    send_batch_with_retry_bytes(client, transport, events, max_retries)
+        .await
+        .result
+}
+
+/// Send a batch with per-group retry and return exact HTTP wire bytes sent/failed.
+///
+/// Serialises each request body once and reuses it across retry attempts so
+/// retries never double-allocate and wire byte totals match the exact HTTP body
+/// length placed on the wire.
+pub async fn send_batch_with_retry_bytes(
+    client: &Client,
+    transport: &Transport,
+    events: &[Event],
+    max_retries: u32,
+) -> BatchSendOutcome {
+    if events.is_empty() {
+        return BatchSendOutcome {
+            wire_bytes_ok: 0,
+            wire_bytes_failed: 0,
+            result: Ok(()),
+        };
+    }
     match transport {
         Transport::Vector { .. } => {
-            send_batch_vector_with_retry(client, transport, events, max_retries).await
+            send_batch_vector_with_retry_bytes(client, transport, events, max_retries).await
         }
         Transport::Hec { .. } => {
-            send_batch_hec_with_retry(client, transport, events, max_retries).await
+            send_batch_hec_with_retry_bytes(client, transport, events, max_retries).await
         }
         Transport::Tenzir { .. } => {
-            send_batch_tenzir_with_retry(client, transport, events, max_retries).await
+            send_batch_tenzir_with_retry_bytes(client, transport, events, max_retries).await
         }
-        Transport::OtlpHttp { .. } | Transport::OtlpClickHouse { .. } => Err(anyhow::anyhow!(
-            "send_batch_with_retry called on OTLP transport ({}); use send_otlp_with_retry",
-            transport.kind()
-        )),
+        Transport::OtlpHttp { .. } | Transport::OtlpClickHouse { .. } => BatchSendOutcome {
+            wire_bytes_ok: 0,
+            wire_bytes_failed: 0,
+            result: Err(anyhow::anyhow!(
+                "send_batch_with_retry called on OTLP transport ({}); use send_otlp_with_retry",
+                transport.kind()
+            )),
+        },
     }
 }
 
@@ -818,14 +880,58 @@ pub(crate) fn vector_raw_body(events: &[&Event]) -> (&'static str, String) {
     (content_type, body)
 }
 
-async fn send_ndjson_group(
+/// Shared zero-copy retry helper for pre-serialized HTTP payloads.
+///
+/// Converts `body` into a reference-counted [`Bytes`] buffer once so attempt 0
+/// and every retry share the same backing allocation with O(1) clones, and
+/// counts `wire_bytes` once per logical batch regardless of retry count.
+async fn send_body_with_retry_bytes<F, Fut>(
+    label: &str,
+    body: String,
+    max_retries: u32,
+    mut send_once: F,
+) -> BatchSendOutcome
+where
+    F: FnMut(Bytes) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let body = Bytes::from(body);
+    let wire_bytes = body.len() as u64;
+    let mut last_err = None;
+    for attempt in 0..=max_retries {
+        if attempt > 0 {
+            let backoff = retry_backoff(attempt);
+            warn!(
+                "[{}] Retry {}/{} after {:?}",
+                label, attempt, max_retries, backoff
+            );
+            tokio::time::sleep(backoff).await;
+        }
+        match send_once(body.clone()).await {
+            Ok(()) => {
+                return BatchSendOutcome {
+                    wire_bytes_ok: wire_bytes,
+                    wire_bytes_failed: 0,
+                    result: Ok(()),
+                };
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    BatchSendOutcome {
+        wire_bytes_ok: 0,
+        wire_bytes_failed: wire_bytes,
+        result: Err(last_err.expect("attempt 0 always executes")),
+    }
+}
+
+async fn send_ndjson_body(
     client: &Client,
     transport: &Transport,
     source_type: &str,
-    events: &[&Event],
+    content_type: &'static str,
+    body: Bytes,
 ) -> Result<()> {
-    let (content_type, body) = vector_raw_body(events);
-
     let mut req = client
         .post(transport.url())
         .header("Content-Type", content_type)
@@ -839,49 +945,71 @@ async fn send_ndjson_group(
     Ok(())
 }
 
-async fn send_ndjson_group_with_retry(
+async fn send_ndjson_group(
+    client: &Client,
+    transport: &Transport,
+    source_type: &str,
+    events: &[&Event],
+) -> Result<()> {
+    let (content_type, body) = vector_raw_body(events);
+    send_ndjson_body(client, transport, source_type, content_type, Bytes::from(body)).await
+}
+
+async fn send_ndjson_group_with_retry_bytes(
     client: &Client,
     transport: &Transport,
     source_type: &str,
     events: &[&Event],
     max_retries: u32,
-) -> Result<()> {
-    let mut last_err = None;
-    for attempt in 0..=max_retries {
-        if attempt > 0 {
-            let backoff = retry_backoff(attempt);
-            warn!(
-                "[{}] Retry {}/{} after {:?}",
-                source_type, attempt, max_retries, backoff
-            );
-            tokio::time::sleep(backoff).await;
-        }
-        match send_ndjson_group(client, transport, source_type, events).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-            }
-        }
-    }
-    Err(last_err.unwrap())
+) -> BatchSendOutcome {
+    let (content_type, body) = vector_raw_body(events);
+    send_body_with_retry_bytes(source_type, body, max_retries, |payload| {
+        send_ndjson_body(client, transport, source_type, content_type, payload)
+    })
+    .await
 }
 
-async fn send_batch_vector_with_retry(
+async fn send_batch_vector_with_retry_bytes(
     client: &Client,
     transport: &Transport,
     events: &[Event],
     max_retries: u32,
-) -> Result<()> {
+) -> BatchSendOutcome {
+    let mut order: Vec<&str> = Vec::new();
     let mut grouped: std::collections::HashMap<&str, Vec<&Event>> =
         std::collections::HashMap::new();
     for event in events {
-        grouped.entry(&event.source_type).or_default().push(event);
+        grouped
+            .entry(event.source_type.as_str())
+            .or_insert_with(|| {
+                order.push(event.source_type.as_str());
+                Vec::new()
+            })
+            .push(event);
     }
 
-    for (source_type, group) in &grouped {
-        send_ndjson_group_with_retry(client, transport, source_type, group, max_retries).await?;
+    let mut wire_bytes_ok = 0u64;
+    let mut wire_bytes_failed = 0u64;
+    let mut last_err = None;
+    for source_type in order {
+        let group = &grouped[source_type];
+        let outcome =
+            send_ndjson_group_with_retry_bytes(client, transport, source_type, group, max_retries)
+                .await;
+        wire_bytes_ok += outcome.wire_bytes_ok;
+        wire_bytes_failed += outcome.wire_bytes_failed;
+        if let Err(e) = outcome.result {
+            last_err = Some(e);
+        }
     }
-    Ok(())
+    BatchSendOutcome {
+        wire_bytes_ok,
+        wire_bytes_failed,
+        result: match last_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -951,6 +1079,10 @@ fn hec_channel(transport: &Transport) -> &str {
 
 async fn send_event_hec(client: &Client, transport: &Transport, event: &Event) -> Result<()> {
     let body = serde_json::to_string(&HecEnvelope::from_event(event)).unwrap();
+    send_hec_body(client, transport, Bytes::from(body)).await
+}
+
+async fn send_hec_body(client: &Client, transport: &Transport, body: Bytes) -> Result<()> {
     let mut req = client
         .post(transport.url())
         .header("Content-Type", "application/json")
@@ -963,44 +1095,18 @@ async fn send_event_hec(client: &Client, transport: &Transport, event: &Event) -
     Ok(())
 }
 
-async fn send_hec_batch(
-    client: &Client,
-    transport: &Transport,
-    events: &[&Event],
-) -> Result<()> {
-    let body = hec_body(events);
-    let mut req = client
-        .post(transport.url())
-        .header("Content-Type", "application/json")
-        .header("X-Splunk-Request-Channel", hec_channel(transport))
-        .body(body);
-    if let Some(t) = transport.token() {
-        req = req.header("Authorization", format!("Splunk {t}"));
-    }
-    req.send().await?.error_for_status()?;
-    Ok(())
-}
-
-async fn send_batch_hec_with_retry(
+async fn send_batch_hec_with_retry_bytes(
     client: &Client,
     transport: &Transport,
     events: &[Event],
     max_retries: u32,
-) -> Result<()> {
+) -> BatchSendOutcome {
     let refs: Vec<&Event> = events.iter().collect();
-    let mut last_err = None;
-    for attempt in 0..=max_retries {
-        if attempt > 0 {
-            let backoff = retry_backoff(attempt);
-            warn!("[hec] Retry {}/{} after {:?}", attempt, max_retries, backoff);
-            tokio::time::sleep(backoff).await;
-        }
-        match send_hec_batch(client, transport, &refs).await {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap())
+    let body = hec_body(&refs);
+    send_body_with_retry_bytes("hec", body, max_retries, |payload| {
+        send_hec_body(client, transport, payload)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,12 +1125,7 @@ fn tenzir_body(events: &[&Event]) -> String {
         .join("\n")
 }
 
-async fn send_tenzir_batch(
-    client: &Client,
-    transport: &Transport,
-    events: &[&Event],
-) -> Result<()> {
-    let body = tenzir_body(events);
+async fn send_tenzir_body(client: &Client, transport: &Transport, body: Bytes) -> Result<()> {
     client
         .post(transport.url())
         .header("Content-Type", "application/x-ndjson")
@@ -1035,29 +1136,27 @@ async fn send_tenzir_batch(
     Ok(())
 }
 
-async fn send_batch_tenzir_with_retry(
+async fn send_tenzir_batch(
+    client: &Client,
+    transport: &Transport,
+    events: &[&Event],
+) -> Result<()> {
+    let body = tenzir_body(events);
+    send_tenzir_body(client, transport, Bytes::from(body)).await
+}
+
+async fn send_batch_tenzir_with_retry_bytes(
     client: &Client,
     transport: &Transport,
     events: &[Event],
     max_retries: u32,
-) -> Result<()> {
+) -> BatchSendOutcome {
     let refs: Vec<&Event> = events.iter().collect();
-    let mut last_err = None;
-    for attempt in 0..=max_retries {
-        if attempt > 0 {
-            let backoff = retry_backoff(attempt);
-            warn!(
-                "[tenzir] Retry {}/{} after {:?}",
-                attempt, max_retries, backoff
-            );
-            tokio::time::sleep(backoff).await;
-        }
-        match send_tenzir_batch(client, transport, &refs).await {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap())
+    let body = tenzir_body(&refs);
+    send_body_with_retry_bytes("tenzir", body, max_retries, |payload| {
+        send_tenzir_body(client, transport, payload)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1354,6 +1453,175 @@ mod tests {
             }
         }
         assert!(!req.encode_to_vec().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_batch_with_retry_bytes_reports_exact_wire_bytes_across_transports_and_retries() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_scripted(
+            statuses: Vec<&'static str>,
+        ) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let bodies_srv = bodies.clone();
+            tokio::spawn(async move {
+                for status_line in statuses {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let body = loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            break Vec::new();
+                        };
+                        if n == 0 {
+                            break Vec::new();
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let body_start = pos + 4;
+                            while buf.len() < body_start + content_len {
+                                let Ok(m) = sock.read(&mut chunk).await else {
+                                    break;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..m]);
+                            }
+                            break buf[body_start..body_start + content_len].to_vec();
+                        }
+                    };
+                    bodies_srv.lock().unwrap().push(body);
+                    let resp =
+                        format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            (format!("http://{addr}/ingest"), bodies)
+        }
+
+        let events = vec![
+            fake_event(
+                "windows_sysmon",
+                r#"{"EventID":1,"msg":"alpha"}"#,
+                "2026-11-15T12:00:00.000Z",
+            ),
+            fake_event(
+                "windows_sysmon",
+                r#"{"EventID":3,"msg":"beta"}"#,
+                "2026-11-15T12:00:01.000Z",
+            ),
+        ];
+        let refs: Vec<&Event> = events.iter().collect();
+        let expected_vector_body = vector_raw_body(&refs).1;
+        let expected_vector_bytes = expected_vector_body.len() as u64;
+        let expected_hec_bytes = hec_body(&refs).len() as u64;
+        let expected_tenzir_bytes = tenzir_body(&refs).len() as u64;
+
+        let client = Client::new();
+
+        // Vector 200 OK — verify exact body & byte count
+        let (ok_url, ok_bodies) = spawn_scripted(vec!["HTTP/1.1 200 OK"]).await;
+        let out_ok = send_batch_with_retry_bytes(
+            &client,
+            &Transport::Vector {
+                url: ok_url,
+                token: None,
+            },
+            &events,
+            0,
+        )
+        .await;
+        assert!(out_ok.result.is_ok());
+        assert_eq!(out_ok.wire_bytes_ok, expected_vector_bytes);
+        assert_eq!(out_ok.wire_bytes_failed, 0);
+        assert_eq!(ok_bodies.lock().unwrap()[0], expected_vector_body.as_bytes());
+
+        // Vector 500 -> 200 retry — body reused identically, wire_bytes_ok counted ONCE
+        let (retry_url, retry_bodies) =
+            spawn_scripted(vec!["HTTP/1.1 500 Internal Server Error", "HTTP/1.1 200 OK"]).await;
+        let out_retry = send_batch_with_retry_bytes(
+            &client,
+            &Transport::Vector {
+                url: retry_url,
+                token: None,
+            },
+            &events,
+            1,
+        )
+        .await;
+        assert!(out_retry.result.is_ok());
+        assert_eq!(out_retry.wire_bytes_ok, expected_vector_bytes);
+        assert_eq!(out_retry.wire_bytes_failed, 0);
+        {
+            let got = retry_bodies.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0], expected_vector_body.as_bytes());
+            assert_eq!(got[1], expected_vector_body.as_bytes());
+        }
+
+        // Vector multi-group partial failure (group 1 OK, group 2 500)
+        let mixed = vec![
+            fake_event("windows_sysmon", r#"{"a":1}"#, "2026-11-15T12:00:00.000Z"),
+            fake_event("aws_cloudtrail", r#"{"b":22}"#, "2026-11-15T12:00:01.000Z"),
+        ];
+        let (partial_url, _) =
+            spawn_scripted(vec!["HTTP/1.1 200 OK", "HTTP/1.1 500 Internal Server Error"]).await;
+        let out_partial = send_batch_with_retry_bytes(
+            &client,
+            &Transport::Vector {
+                url: partial_url,
+                token: None,
+            },
+            &mixed,
+            0,
+        )
+        .await;
+        assert!(out_partial.result.is_err());
+        assert_eq!(out_partial.wire_bytes_ok, r#"{"a":1}"#.len() as u64);
+        assert_eq!(out_partial.wire_bytes_failed, r#"{"b":22}"#.len() as u64);
+
+        // HEC 500 error
+        let (err_url, _) = spawn_scripted(vec!["HTTP/1.1 500 Internal Server Error"]).await;
+        let out_err = send_batch_with_retry_bytes(
+            &client,
+            &Transport::new_hec(err_url, None),
+            &events,
+            0,
+        )
+        .await;
+        assert!(out_err.result.is_err());
+        assert_eq!(out_err.wire_bytes_ok, 0);
+        assert_eq!(out_err.wire_bytes_failed, expected_hec_bytes);
+
+        // Tenzir 200 OK
+        let (tz_url, tz_bodies) = spawn_scripted(vec!["HTTP/1.1 200 OK"]).await;
+        let out_tz =
+            send_batch_with_retry_bytes(&client, &Transport::Tenzir { url: tz_url }, &events, 0)
+                .await;
+        assert!(out_tz.result.is_ok());
+        assert_eq!(out_tz.wire_bytes_ok, expected_tenzir_bytes);
+        assert_eq!(out_tz.wire_bytes_failed, 0);
+        assert_eq!(tz_bodies.lock().unwrap()[0].len() as u64, expected_tenzir_bytes);
     }
 }
 

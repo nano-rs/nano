@@ -329,13 +329,18 @@ def test_v2036_mobile_menu_drawer(page: uilib.UiPage, timeline) -> None:
     page.wait_for(MOBILE, timeout_ms=10_000)
     page.click({"testid": "mobile-user-menu", "within": MOBILE})
     page.wait_for(_menuitem("User Settings"), timeout_ms=10_000)
-    # The Settings shell has no phone layout yet (NAN-5876: its rail takes the
-    # screen and the page overflows), so open it from the drawer's menu at
-    # desktop width: the drawer and its menu stay open across the resize.
-    page.viewport(1440, 900)
     page.click(_menuitem("User Settings"))
     page.wait_url(r"/settings/user$")
     page.wait_for(MOBILE, gone=True, timeout_ms=10_000)
+    # Settings shell also collapses its rail into a mobile drawer on phone viewports.
+    open_settings_menu = {"role": "button", "name": "Open settings menu", "exact": True}
+    page.wait_for(open_settings_menu, timeout_ms=10_000)
+    page.click(open_settings_menu)
+    settings_drawer = {"role": "dialog", "name": "Settings Navigation"}
+    page.wait_for(settings_drawer, timeout_ms=10_000)
+    page.press_key({"css": "body"}, "Escape")
+    page.wait_for(settings_drawer, gone=True, timeout_ms=10_000)
+    page.viewport(1440, 900)
     timeline.step("mobile drawer", ok=True)
 
 
@@ -438,23 +443,40 @@ def test_v2036_backup_disk_and_capacity_banners(page: uilib.UiPage, timeline) ->
 
 
 # ── command palette ────────────────────────────────────────────────────────
-# label -> (URL it lands on, the build capability it needs or None)
-PALETTE_COMMANDS: dict[str, tuple[str, str | None]] = {
-    "Go to Dashboard": (r"//[^/]+/$", None),
-    "Go to Cases": (r"/inbox", "cases"),
+# label -> (URL regex it lands on or None for in-page action, build capability or None)
+PALETTE_COMMANDS: dict[str, tuple[str | None, str | None]] = {
+    "Go to Home": (r"//[^/]+/$", None),
+    "Go to Dashboards": (r"/dashboards$", None),
     "Go to Search": (r"/search", None),
-    "Go to Rules": (r"/rules$", None),
+    "Go to Reports": (r"/reports", None),
     "Go to Alerts": (r"/alerts", None),
-    "Go to Risk Scoring": (r"/risk", "risk"),
+    "Go to Observability": (r"/observability", None),
+    "Go to Cases": (r"/inbox", "cases"),
+    "Go to Playbooks": (r"/playbooks$", "playbooks"),
+    "Go to Rules": (r"/rules$", None),
+    "Go to MITRE Coverage": (r"/rules/coverage$", None),
+    "Go to Lookup Tables": (r"/rules/lookup-tables$", None),
+    "Go to IOC Lists": (r"/rules/ioc-lists$", "iocLists"),
+    "Go to AI Tuning": (r"/rules/tuning$", "aiTuning"),
+    "Go to Hunts": (r"/hunts$", "hunts"),
+    "Go to Notebooks": (r"/notebooks$", "notebooks"),
     "Go to Prevalence": (r"/prevalence", None),
-    "Go to Notebooks": (r"/notebooks", "notebooks"),
+    "Go to Risk Scoring": (r"/risk", "risk"),
+    "Go to SIEM Health": (r"/platform/health", None),
+    "Go to Marketplace": (r"/marketplace", None),
+    "Go to Automation": (r"/automation/runs", "soar"),
     "Go to Log Sources": (r"/ingestion/log-sources", None),
+    "Go to Pipelines": (r"/ingestion/pipelines", None),
+    "Open pivt Assistant": (None, "melod"),
     "Create New Case": (r"/inbox", "cases"),
     "Create New Rule": (r"/rules/editor/new$", None),
     "Create New Notebook": (r"/notebooks$", "notebooks"),
+    "User Settings": (r"/settings/user$", None),
+    "Notifications Settings": (r"/settings/notifications", None),
     "Case Settings": (r"/settings/cases(\?|$)", "cases"),  # lands on ?tab=general
+    "AI & pivt Settings": (r"/settings/ai", "melod"),
     "Access Control": (r"/settings/access-control", None),
-    "Storage Settings": (r"/settings/storage(\?|$)", None),  # lands on ?tab=clickhouse
+    "Storage Settings": (r"/settings/storage(\?|$)", None),  # lands on ?tab=nanostore
 }
 
 
@@ -474,18 +496,22 @@ def test_v2036_command_palette_commands_match_the_edition(stack: Stack, nano: Na
         f"(missing {sorted(expected - shown)}, extra {sorted(shown - expected)})"
     )
     if stack.edition == "open":
-        assert not shown & {"Go to Cases", "Go to Notebooks", "Go to Risk Scoring"}, shown
+        assert not shown & {"Go to Cases", "Go to Notebooks", "Go to Risk Scoring", "Open pivt Assistant", "AI & pivt Settings"}, shown
     visited: dict[str, str] = {}
     for label in sorted(expected):
         url_rx, _ = PALETTE_COMMANDS[label]
-        page.goto("/rules/coverage")  # no command lands here: every wait_url proves a move
+        start = "/rules" if label == "Go to MITRE Coverage" else "/rules/coverage"
+        page.goto(start)  # no target matches start: every wait_url proves a move
         page.wait_for(RAIL, timeout_ms=30_000)
         page.press_key({"css": "body"}, "Escape")
         page.chord("Control", "k")
         page.wait_for(PALETTE, timeout_ms=10_000)
         page.click({"role": "option", "name": label, "exact": True, "within": PALETTE})
         page.wait_for(PALETTE, gone=True, timeout_ms=10_000)
-        visited[label] = page.wait_url(url_rx)
+        if url_rx is not None:
+            visited[label] = page.wait_url(url_rx)
+        else:
+            visited[label] = "action"
         if label == "Create New Case":
             page.wait_for({"role": "dialog", "name": "New investigation", "exact": False}, timeout_ms=15_000)
         if label == "Create New Notebook":

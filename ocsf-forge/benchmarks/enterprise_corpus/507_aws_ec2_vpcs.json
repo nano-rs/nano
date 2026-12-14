@@ -1,0 +1,23 @@
+{
+  "id": "aws_ec2_vpcs",
+  "category": "gsec_w5_aws",
+  "vendor": "AWS EC2 VPCs",
+  "description": "Google SecOps [AWS_EC2_VPCS] (JSON) — AWS EC2 DescribeVpcs VPC network inventory context JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"VpcId\":\"vpc-01112222333300001\",\"CidrBlock\":\"10.20.0.0/16\",\"DhcpOptionsId\":\"dopt-09998888777700001\",\"State\":\"available\",\"OwnerId\":\"123456789012\",\"InstanceTenancy\":\"default\",\"IsDefault\":false,\"CidrBlockAssociationSet\":[{\"AssociationId\":\"vpc-cidr-assoc-00001\",\"CidrBlock\":\"10.20.0.0/16\",\"CidrBlockState\":{\"State\":\"associated\"}}],\"Tags\":[{\"Key\":\"Name\",\"Value\":\"prod-core-vpc\"},{\"Key\":\"Region\",\"Value\":\"us-east-1\"}],\"Region\":\"us-east-1\",\"Timestamp\":\"2026-11-12T08:14:22Z\"}",
+    "{\"VpcId\":\"vpc-01112222333300002\",\"CidrBlock\":\"10.21.0.0/16\",\"DhcpOptionsId\":\"dopt-09998888777700002\",\"State\":\"available\",\"OwnerId\":\"123456789012\",\"InstanceTenancy\":\"default\",\"IsDefault\":false,\"CidrBlockAssociationSet\":[{\"AssociationId\":\"vpc-cidr-assoc-00002\",\"CidrBlock\":\"10.21.0.0/16\",\"CidrBlockState\":{\"State\":\"associated\"}}],\"Tags\":[{\"Key\":\"Name\",\"Value\":\"prod-data-vpc\"},{\"Key\":\"Region\",\"Value\":\"us-west-2\"}],\"Region\":\"us-west-2\",\"Timestamp\":\"2026-11-14T11:37:05Z\"}",
+    "{\"VpcId\":\"vpc-01112222333300003\",\"CidrBlock\":\"10.22.0.0/16\",\"DhcpOptionsId\":\"dopt-09998888777700003\",\"State\":\"available\",\"OwnerId\":\"123456789012\",\"InstanceTenancy\":\"default\",\"IsDefault\":false,\"CidrBlockAssociationSet\":[{\"AssociationId\":\"vpc-cidr-assoc-00003\",\"CidrBlock\":\"10.22.0.0/16\",\"CidrBlockState\":{\"State\":\"associated\"}}],\"Tags\":[{\"Key\":\"Name\",\"Value\":\"stage-app-vpc\"},{\"Key\":\"Region\",\"Value\":\"eu-west-1\"}],\"Region\":\"eu-west-1\",\"Timestamp\":\"2026-11-15T14:22:41Z\"}",
+    "{\"VpcId\":\"vpc-01112222333300004\",\"CidrBlock\":\"10.24.0.0/16\",\"DhcpOptionsId\":\"dopt-09998888777700004\",\"State\":\"available\",\"OwnerId\":\"123456789012\",\"InstanceTenancy\":\"dedicated\",\"IsDefault\":false,\"CidrBlockAssociationSet\":[{\"AssociationId\":\"vpc-cidr-assoc-00004\",\"CidrBlock\":\"10.24.0.0/16\",\"CidrBlockState\":{\"State\":\"associated\"}}],\"Tags\":[{\"Key\":\"Name\",\"Value\":\"sec-inspection-vpc\"},{\"Key\":\"Region\",\"Value\":\"us-east-2\"}],\"Region\":\"us-east-2\",\"Timestamp\":\"2026-11-17T16:48:19Z\"}",
+    "{\"VpcId\":\"vpc-01112222333300005\",\"CidrBlock\":\"172.16.0.0/16\",\"DhcpOptionsId\":\"dopt-09998888777700005\",\"State\":\"available\",\"OwnerId\":\"123456789012\",\"InstanceTenancy\":\"default\",\"IsDefault\":true,\"CidrBlockAssociationSet\":[{\"AssociationId\":\"vpc-cidr-assoc-00005\",\"CidrBlock\":\"172.16.0.0/16\",\"CidrBlockState\":{\"State\":\"associated\"}}],\"Tags\":[{\"Key\":\"Name\",\"Value\":\"dev-sandbox-vpc\"},{\"Key\":\"Region\",\"Value\":\"ap-southeast-1\"}],\"Region\":\"ap-southeast-1\",\"Timestamp\":\"2026-11-19T09:05:33Z\"}",
+    "{\"VpcId\":\"vpc-01112222333300006\",\"CidrBlock\":\"172.17.0.0/16\",\"DhcpOptionsId\":\"dopt-09998888777700006\",\"State\":\"available\",\"OwnerId\":\"123456789012\",\"InstanceTenancy\":\"default\",\"IsDefault\":false,\"CidrBlockAssociationSet\":[{\"AssociationId\":\"vpc-cidr-assoc-00006\",\"CidrBlock\":\"172.17.0.0/16\",\"CidrBlockState\":{\"State\":\"associated\"}}],\"Tags\":[{\"Key\":\"Name\",\"Value\":\"shared-services-vpc\"},{\"Key\":\"Region\",\"Value\":\"eu-central-1\"}],\"Region\":\"eu-central-1\",\"Timestamp\":\"2026-11-21T19:51:12Z\"}",
+    "{\"VpcId\":\"vpc-01112222333300007\",\"CidrBlock\":\"10.30.0.0/16\",\"DhcpOptionsId\":\"dopt-09998888777700007\",\"State\":\"available\",\"OwnerId\":\"123456789012\",\"InstanceTenancy\":\"default\",\"IsDefault\":false,\"CidrBlockAssociationSet\":[{\"AssociationId\":\"vpc-cidr-assoc-00007\",\"CidrBlock\":\"10.30.0.0/16\",\"CidrBlockState\":{\"State\":\"associated\"}}],\"Tags\":[{\"Key\":\"Name\",\"Value\":\"dr-failover-vpc\"},{\"Key\":\"Region\",\"Value\":\"us-east-1\"}],\"Region\":\"us-east-1\",\"Timestamp\":\"2026-11-24T22:18:47Z\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "trendmicro_vision_one_cef",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Trendmicro Vision One",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (CEF) for Trendmicro Vision One [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 tm-dsm-01 CEF:0|Trend Micro|Deep Security Agent|20.0.1|1005924|SQL Injection Attack Prevented|8|rt=Nov 28 2026 14:22:01 dvchost=srv-web-01.corp.example.com src=203.0.113.77 spt=51422 dst=10.20.2.10 dpt=443 proto=TCP act=Deny cn1Label=HostID cn1=401 cs1Label=RuleName cs1=1005924 - SQL Injection Over HTTP",
+    "<134>Nov 28 14:22:05 tm-dsm-01 CEF:0|Trend Micro|Deep Security Agent|20.0.1|4000000|Anti-Malware Detected Trojan|9|rt=Nov 28 2026 14:22:05 dvchost=wkstn-alice.corp.example.com src=10.20.1.15 suser=CORP\\alice fname=invoice.exe filePath=C:\\Users\\alice\\Downloads\\invoice.exe fileHash=1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001 act=Quarantine cs1Label=MalwareName cs1=Trojan.Win64.AGENT.SM",
+    "<134>Nov 28 14:22:10 tm-dsm-01 CEF:0|Trend Micro|Vision One|2026.1|V1-WB-9001|Workbench Alert - Possible LSASS Dump|10|rt=Nov 28 2026 14:22:10 dvchost=wkstn-charlie.corp.example.com src=10.20.1.18 suser=CORP\\charlie fname=rundll32.exe act=Blocked cs1Label=ModelName cs1=Credential Dumping via Comsvcs cs2Label=MitreTechnique cs2=T1003.001",
+    "<134>Nov 28 14:22:15 tm-dsm-01 CEF:0|Trend Micro|Deep Security Agent|20.0.1|1011241|Apache Log4j Remote Code Execution|10|rt=Nov 28 2026 14:22:15 dvchost=srv-app-02.corp.example.com src=192.0.2.88 spt=48811 dst=10.20.3.12 dpt=8080 proto=TCP act=Reset cn1Label=HostID cn1=402 cs1Label=RuleName cs1=1011241 - Log4j JNDI RCE",
+    "<134>Nov 28 14:22:20 tm-dsm-01 CEF:0|Trend Micro|Deep Security Agent|20.0.1|3000010|Integrity Monitoring Unauthorized Change|7|rt=Nov 28 2026 14:22:20 dvchost=srv-dc-01.corp.example.com src=10.20.0.10 suser=CORP\\svc_ad_admin fname=hosts filePath=C:\\Windows\\System32\\drivers\\etc\\hosts act=Detected cs1Label=RuleName cs1=Windows Hosts File Modified",
+    "<134>Nov 28 14:22:25 tm-dsm-01 CEF:0|Trend Micro|Vision One|2026.1|V1-WB-9002|Workbench Alert - Suspicious C2 Beacon|9|rt=Nov 28 2026 14:22:25 dvchost=wkstn-eve.corp.example.com src=10.20.8.41 dst=203.0.113.199 dpt=443 proto=TCP suser=CORP\\eve act=Isolated cs1Label=ModelName cs1=Cobalt Strike HTTP Beacon cs2Label=MitreTechnique cs2=T1071.001",
+    "<134>Nov 28 14:22:30 tm-dsm-01 CEF:0|Trend Micro|Deep Security Agent|20.0.1|4000000|Anti-Malware Detected Cryptominer|8|rt=Nov 28 2026 14:22:30 dvchost=srv-app-02.corp.example.com src=10.20.3.12 suser=root fname=xmrig filePath=/tmp/.cache/xmrig fileHash=3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003 act=Delete cs1Label=MalwareName cs1=Coinminer.Linux.XMRIG.A"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "tailscale",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Tailscale",
+  "description": "Google SecOps [TAILSCALE] (JSON) — Tailscale mesh VPN configuration audit and flow JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4014,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"logged\": \"2026-11-15T16:10:01Z\", \"nodeId\": \"n9a8b7c6d5e4f0\", \"nodeName\": \"wkstn-eng-04.corp.internal\", \"actor\": {\"id\": \"u10290\", \"loginName\": \"mchen@corp.example\", \"type\": \"USER\"}, \"action\": \"NODE_AUTHORIZED\", \"target\": {\"id\": \"n9a8b7c6d5e4f0\", \"name\": \"wkstn-eng-04\", \"type\": \"NODE\"}, \"origin\": \"ADMIN_CONSOLE\", \"srcIp\": \"10.64.10.14\", \"dstIp\": \"10.64.20.8\", \"proto\": \"TCP\", \"dstPort\": 443}",
+    "{\"logged\": \"2026-11-15T16:10:29Z\", \"nodeId\": \"n9a8b7c6d5e4f1\", \"nodeName\": \"srv-prod-01.corp.internal\", \"actor\": {\"id\": \"u10291\", \"loginName\": \"netadmin@corp.example\", \"type\": \"USER\"}, \"action\": \"ACL_POLICY_UPDATED\", \"target\": {\"id\": \"n9a8b7c6d5e4f1\", \"name\": \"srv-prod-01\", \"type\": \"NODE\"}, \"origin\": \"ADMIN_CONSOLE\", \"srcIp\": \"10.64.10.2\", \"dstIp\": \"10.64.20.1\", \"proto\": \"TCP\", \"dstPort\": 443}",
+    "{\"logged\": \"2026-11-15T16:11:14Z\", \"nodeId\": \"n9a8b7c6d5e4f2\", \"nodeName\": \"wkstn-fin-09.corp.internal\", \"actor\": {\"id\": \"u10292\", \"loginName\": \"alvarez@corp.example\", \"type\": \"USER\"}, \"action\": \"NODE_KEY_ROTATED\", \"target\": {\"id\": \"n9a8b7c6d5e4f2\", \"name\": \"wkstn-fin-09\", \"type\": \"NODE\"}, \"origin\": \"CLIENT\", \"srcIp\": \"10.64.10.22\", \"dstIp\": \"10.64.0.1\", \"proto\": \"UDP\", \"dstPort\": 41641}",
+    "{\"logged\": \"2026-11-15T16:11:48Z\", \"nodeId\": \"n9a8b7c6d5e4f3\", \"nodeName\": \"exit-node-us01.corp.internal\", \"actor\": {\"id\": \"u10293\", \"loginName\": \"secops@corp.example\", \"type\": \"USER\"}, \"action\": \"SUBNET_ROUTE_APPROVED\", \"target\": {\"id\": \"n9a8b7c6d5e4f3\", \"name\": \"exit-node-us01\", \"type\": \"NODE\"}, \"origin\": \"ADMIN_CONSOLE\", \"srcIp\": \"10.64.10.5\", \"dstIp\": \"10.64.30.10\", \"proto\": \"TCP\", \"dstPort\": 443}",
+    "{\"logged\": \"2026-11-15T16:12:22Z\", \"nodeId\": \"n9a8b7c6d5e4f4\", \"nodeName\": \"wkstn-dev-12.corp.internal\", \"actor\": {\"id\": \"u10294\", \"loginName\": \"ekim@corp.example\", \"type\": \"USER\"}, \"action\": \"SSH_SESSION_STARTED\", \"target\": {\"id\": \"n9a8b7c6d5e4f4\", \"name\": \"wkstn-dev-12\", \"type\": \"NODE\"}, \"origin\": \"TAILSCALE_SSH\", \"srcIp\": \"10.64.10.18\", \"dstIp\": \"10.64.20.15\", \"proto\": \"TCP\", \"dstPort\": 22}",
+    "{\"logged\": \"2026-11-15T16:13:08Z\", \"nodeId\": \"n9a8b7c6d5e4f5\", \"nodeName\": \"laptop-old-01.corp.internal\", \"actor\": {\"id\": \"u10295\", \"loginName\": \"secops@corp.example\", \"type\": \"USER\"}, \"action\": \"NODE_DELETED\", \"target\": {\"id\": \"n9a8b7c6d5e4f5\", \"name\": \"laptop-old-01\", \"type\": \"NODE\"}, \"origin\": \"ADMIN_CONSOLE\", \"srcIp\": \"10.64.10.5\", \"dstIp\": \"10.64.10.99\", \"proto\": \"TCP\", \"dstPort\": 443}",
+    "{\"logged\": \"2026-11-15T16:13:45Z\", \"nodeId\": \"n9a8b7c6d5e4f6\", \"nodeName\": \"wkstn-ops-03.corp.internal\", \"actor\": {\"id\": \"u10296\", \"loginName\": \"kpatel@corp.example\", \"type\": \"USER\"}, \"action\": \"FLOW_ALLOWED\", \"target\": {\"id\": \"n9a8b7c6d5e4f6\", \"name\": \"wkstn-ops-03\", \"type\": \"NODE\"}, \"origin\": \"DERP_RELAY\", \"srcIp\": \"10.64.10.30\", \"dstIp\": \"10.64.20.22\", \"proto\": \"TCP\", \"dstPort\": 5432}"
+  ]
+}

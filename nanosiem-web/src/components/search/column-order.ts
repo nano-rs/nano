@@ -10,6 +10,18 @@
  * carried them. The known order comes first, then every other column the rows
  * carry, in first-seen order, so no output column is ever dropped.
  */
+/**
+ * Internal storage column names that backend row formatters translate onto a
+ * user-facing UI key (e.g. `| table timestamp, ...` compiles `timestamp` to
+ * `event_time_ms` in the engine plan, while UI rows emit `timestamp`). Resolving
+ * them in place preserves the exact column position the user wrote.
+ */
+const UI_COLUMN_ALIASES: Record<string, string> = {
+  event_time_ms: 'timestamp',
+  _time: 'timestamp',
+  time: 'timestamp',
+};
+
 export function completeColumnOrder(
   columnOrder: readonly string[] | undefined | null,
   rows: ReadonlyArray<Record<string, unknown> | undefined | null>,
@@ -26,7 +38,18 @@ export function completeColumnOrder(
     }
   }
   if (!columnOrder || columnOrder.length === 0) return present;
-  const ordered = columnOrder.filter((key, i) => seen.has(key) && columnOrder.indexOf(key) === i);
-  const named = new Set(ordered);
+  const ordered: string[] = [];
+  const named = new Set<string>();
+  for (const rawKey of columnOrder) {
+    const resolved = seen.has(rawKey)
+      ? rawKey
+      : (UI_COLUMN_ALIASES[rawKey] && seen.has(UI_COLUMN_ALIASES[rawKey])
+          ? UI_COLUMN_ALIASES[rawKey]
+          : null);
+    if (resolved && !named.has(resolved)) {
+      named.add(resolved);
+      ordered.push(resolved);
+    }
+  }
   return [...ordered, ...present.filter((key) => !named.has(key))];
 }

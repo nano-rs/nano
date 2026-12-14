@@ -1,0 +1,25 @@
+{
+  "id": "tanium_discover",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Tanium Discover",
+  "description": "Google SecOps [TANIUM_DISCOVER] (JSON) — Tanium Discover unmanaged network interface and rogue endpoint discovery JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "device.ip"
+  ],
+  "samples": [
+    "{\"Event Type\":\"Unmanaged Interface Discovered\",\"Timestamp\":\"2026-11-17T18:10:14Z\",\"IP Address\":\"10.25.9.144\",\"MAC Address\":\"bc:24:11:88:44:90\",\"MAC Organization\":\"Proxmox Server Solutions GmbH\",\"Hostname\":\"rogue-vm-04.corp.internal\",\"OS Platform\":\"Linux\",\"Open Ports\":\"22,80,8006\",\"Discovery Method\":\"Active Nmap\",\"Discovering Endpoint\":\"SRV-DISC-01.corp.internal\",\"Subnet\":\"10.25.9.0/24\",\"Label\":\"Unmanaged\",\"Managed\":false,\"First Seen\":\"2026-11-17T18:10:14Z\"}",
+    "{\"Event Type\":\"Unmanaged Interface Discovered\",\"Timestamp\":\"2026-11-17T18:18:22Z\",\"IP Address\":\"10.20.14.88\",\"MAC Address\":\"dc:a6:32:12:44:01\",\"MAC Organization\":\"Raspberry Pi Trading Ltd\",\"Hostname\":\"rpi-lab-02.corp.internal\",\"OS Platform\":\"Linux\",\"Open Ports\":\"22,5900\",\"Discovery Method\":\"ARP Passive\",\"Discovering Endpoint\":\"SRV-DISC-02.corp.internal\",\"Subnet\":\"10.20.14.0/24\",\"Label\":\"Unmanaged\",\"Managed\":false,\"First Seen\":\"2026-11-17T18:18:22Z\"}",
+    "{\"Event Type\":\"Unmanaged Interface Discovered\",\"Timestamp\":\"2026-11-17T18:26:09Z\",\"IP Address\":\"10.22.7.191\",\"MAC Address\":\"3c:22:fb:90:11:22\",\"MAC Organization\":\"Apple, Inc.\",\"Hostname\":\"byod-mbp-91\",\"OS Platform\":\"macOS\",\"Open Ports\":\"445,548\",\"Discovery Method\":\"Active Nmap\",\"Discovering Endpoint\":\"SRV-DISC-03.corp.internal\",\"Subnet\":\"10.22.7.0/24\",\"Label\":\"Blocked\",\"Managed\":false,\"First Seen\":\"2026-11-17T18:26:09Z\"}",
+    "{\"Event Type\":\"Unmanaged Interface Discovered\",\"Timestamp\":\"2026-11-17T18:34:41Z\",\"IP Address\":\"10.30.8.204\",\"MAC Address\":\"00:50:56:9a:22:04\",\"MAC Organization\":\"VMware, Inc.\",\"Hostname\":\"shadow-test-db01.corp.internal\",\"OS Platform\":\"Linux\",\"Open Ports\":\"22,5432,6379\",\"Discovery Method\":\"Active Nmap\",\"Discovering Endpoint\":\"SRV-DISC-01.corp.internal\",\"Subnet\":\"10.30.8.0/24\",\"Label\":\"Unmanaged\",\"Managed\":false,\"First Seen\":\"2026-11-17T18:34:41Z\"}",
+    "{\"Event Type\":\"Unmanaged Interface Discovered\",\"Timestamp\":\"2026-11-17T18:42:19Z\",\"IP Address\":\"10.50.3.77\",\"MAC Address\":\"b8:27:eb:44:12:77\",\"MAC Organization\":\"Axis Communications AB\",\"Hostname\":\"ipcam-dock-07\",\"OS Platform\":\"Embedded Linux\",\"Open Ports\":\"80,554\",\"Discovery Method\":\"ARP Passive\",\"Discovering Endpoint\":\"SRV-DISC-02.corp.internal\",\"Subnet\":\"10.50.3.0/24\",\"Label\":\"IoT-Unclassified\",\"Managed\":false,\"First Seen\":\"2026-11-17T18:42:19Z\"}",
+    "{\"Event Type\":\"Unmanaged Interface Discovered\",\"Timestamp\":\"2026-11-17T18:50:05Z\",\"IP Address\":\"10.24.9.115\",\"MAC Address\":\"00:15:5d:09:11:15\",\"MAC Organization\":\"Microsoft Corporation\",\"Hostname\":\"hyperv-guest-15\",\"OS Platform\":\"Windows\",\"Open Ports\":\"135,445,3389\",\"Discovery Method\":\"Active Nmap\",\"Discovering Endpoint\":\"SRV-DISC-03.corp.internal\",\"Subnet\":\"10.24.9.0/24\",\"Label\":\"Cannot Deploy\",\"Managed\":false,\"First Seen\":\"2026-11-17T18:50:05Z\"}",
+    "{\"Event Type\":\"Unmanaged Interface Discovered\",\"Timestamp\":\"2026-11-17T18:58:33Z\",\"IP Address\":\"10.26.6.132\",\"MAC Address\":\"f0:9f:c2:33:06:32\",\"MAC Organization\":\"Ubiquiti Inc\",\"Hostname\":\"rogue-ap-sales02\",\"OS Platform\":\"Embedded Linux\",\"Open Ports\":\"22,80,443\",\"Discovery Method\":\"ARP Passive\",\"Discovering Endpoint\":\"SRV-DISC-01.corp.internal\",\"Subnet\":\"10.26.6.0/24\",\"Label\":\"Blocked\",\"Managed\":false,\"First Seen\":\"2026-11-17T18:58:33Z\"}"
+  ]
+}

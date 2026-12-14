@@ -1,0 +1,23 @@
+{
+  "id": "ruckus_wireless",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Ruckus Networks",
+  "description": "Google SecOps [RUCKUS_WIRELESS] (SYSLOG + KV) — Ruckus SmartZone wireless controller syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 13:50:01 rks-sz01.corp.internal SmartZone: event=\"clientJoin\" apName=\"AP-HQ-FL2-04\" apMac=\"c4:10:8a:11:22:01\" clientMac=\"00:50:56:cc:33:01\" clientIp=\"10.34.2.15\" ssid=\"Corp-Secure\" userName=\"mchen@corp.example\" vlan=\"340\" radio=\"5GHz\" rssi=\"-52\"",
+    "<134>Nov 15 13:50:29 rks-sz01.corp.internal SmartZone: event=\"clientAuthFail\" apName=\"AP-HQ-FL2-02\" apMac=\"c4:10:8a:11:22:02\" clientMac=\"00:50:56:cc:33:09\" clientIp=\"10.34.2.99\" ssid=\"Corp-Secure\" userName=\"baduser@corp.example\" vlan=\"340\" radio=\"5GHz\" rssi=\"-61\"",
+    "<134>Nov 15 13:51:14 rks-sz01.corp.internal SmartZone: event=\"clientRoam\" apName=\"AP-HQ-FL2-05\" apMac=\"c4:10:8a:11:22:03\" clientMac=\"00:50:56:cc:33:01\" clientIp=\"10.34.2.15\" ssid=\"Corp-Secure\" userName=\"mchen@corp.example\" vlan=\"340\" radio=\"5GHz\" rssi=\"-48\"",
+    "<134>Nov 15 13:51:48 rks-sz01.corp.internal SmartZone: event=\"rogueApDetected\" apName=\"AP-HQ-FL1-01\" apMac=\"c4:10:8a:11:22:04\" clientMac=\"de:ad:be:ef:55:01\" clientIp=\"10.34.0.11\" ssid=\"Corp-Free-Fake\" userName=\"system\" vlan=\"0\" radio=\"2.4GHz\" rssi=\"-59\"",
+    "<134>Nov 15 13:52:22 rks-sz01.corp.internal SmartZone: event=\"clientJoin\" apName=\"AP-HQ-FL3-01\" apMac=\"c4:10:8a:11:22:05\" clientMac=\"00:50:56:cc:33:04\" clientIp=\"10.34.3.22\" ssid=\"Corp-Secure\" userName=\"ekim@corp.example\" vlan=\"340\" radio=\"6GHz\" rssi=\"-44\"",
+    "<134>Nov 15 13:53:08 rks-sz01.corp.internal SmartZone: event=\"clientDisconnect\" apName=\"AP-HQ-FL2-05\" apMac=\"c4:10:8a:11:22:03\" clientMac=\"00:50:56:cc:33:01\" clientIp=\"10.34.2.15\" ssid=\"Corp-Secure\" userName=\"mchen@corp.example\" vlan=\"340\" radio=\"5GHz\" rssi=\"-55\"",
+    "<134>Nov 15 13:53:45 rks-sz01.corp.internal SmartZone: event=\"apHeartbeatLost\" apName=\"AP-BR-02\" apMac=\"c4:10:8a:11:22:09\" clientMac=\"00:00:00:00:00:00\" clientIp=\"10.34.9.10\" ssid=\"N/A\" userName=\"system\" vlan=\"0\" radio=\"5GHz\" rssi=\"0\""
+  ]
+}

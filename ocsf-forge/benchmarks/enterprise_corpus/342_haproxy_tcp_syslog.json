@@ -1,0 +1,22 @@
+{
+  "id": "haproxy_tcp_syslog",
+  "category": "web_lb_api_cdn",
+  "vendor": "Haproxy Tcp Syslog",
+  "description": "Enterprise web lb api cdn telemetry (Syslog prose) for Haproxy Tcp Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 lb-tcp-01 haproxy[4322]: 10.20.3.12:47210 [28/Nov/2026:14:22:01.123] pg-tcp-in pg_pool/db1 1/0/12450 42180 -- 14/8/4/2/0 0/0",
+    "<134>Nov 28 14:22:05 lb-tcp-01 haproxy[4322]: 10.20.3.14:48102 [28/Nov/2026:14:22:05.234] redis-tcp-in redis_pool/cache1 0/0/820 4096 -- 22/12/6/3/0 0/0",
+    "<134>Nov 28 14:22:10 lb-tcp-01 haproxy[4322]: 203.0.113.77:44100 [28/Nov/2026:14:22:10.345] ssh-tcp-in ssh_pool/bastion1 0/1/5012 0 sC 8/3/1/1/0 0/0",
+    "<134>Nov 28 14:22:15 lb-tcp-02 haproxy[4325]: 10.20.1.15:51422 [28/Nov/2026:14:22:15.456] ldaps-tcp-in ldap_pool/dc1 0/0/312 18420 -- 19/9/5/2/0 0/0",
+    "<134>Nov 28 14:22:20 lb-tcp-02 haproxy[4325]: 10.20.4.20:52910 [28/Nov/2026:14:22:20.567] smtp-tcp-in mta_pool/mail1 0/0/1410 8192 -- 11/5/2/1/0 0/0",
+    "<134>Nov 28 14:22:25 lb-tcp-01 haproxy[4322]: 192.0.2.88:60112 [28/Nov/2026:14:22:25.678] pg-tcp-in pg_pool/<NOSRV> 0/-1/0 0 SC 5/1/0/0/0 0/0"
+  ]
+}

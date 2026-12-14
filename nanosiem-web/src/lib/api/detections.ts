@@ -25,6 +25,9 @@ import type {
   AlertVelocityBucket,
   CloseAlertRequest,
   BulkAlertRequest,
+  BulkAlertResponse,
+  AlertAssignee,
+  ListAlertsParams,
   BulkUpdateRulesRequest,
   BulkUpdateRulesResponse,
   DetectionHealthSummary,
@@ -39,9 +42,16 @@ import type {
   RetroHuntRun,
 } from './types';
 
+export interface AlertListPage {
+  alerts: Alert[];
+  /** True when the server capped the response at its JSON byte budget (`X-Nano-Truncated: true`). */
+  truncated: boolean;
+}
+
 export class DetectionsApi {
   constructor(
-    private request: <T>(endpoint: string, options?: RequestInit) => Promise<T>
+    private request: <T>(endpoint: string, options?: RequestInit) => Promise<T>,
+    private requestRaw?: (endpoint: string, options?: RequestInit) => Promise<Response>,
   ) {}
 
   // Detection rules
@@ -159,12 +169,33 @@ export class DetectionsApi {
     });
   }
 
-  async testQuery(query: string, options?: { days?: number; timeRange?: TimeRange }): Promise<TestDetectionResult> {
+  async testQuery(
+    query: string,
+    options?: {
+      days?: number;
+      timeRange?: TimeRange;
+      /** logs (default) / spans / metrics / risk — the dataset the rule queries. */
+      dataset?: string;
+      /** Cron the stepped test walks; backend default is every 5 minutes. */
+      scheduleCron?: string;
+      /** Per-tick lookback; backend default 15. */
+      lookbackMinutes?: number;
+    },
+  ): Promise<TestDetectionResult> {
     const body: Record<string, unknown> = { query };
     if (options?.timeRange) {
       body.time_range = options.timeRange;
     } else {
       body.days = options?.days ?? 7;
+    }
+    if (options?.dataset) body.dataset = options.dataset;
+    if (options?.scheduleCron && options.scheduleCron.trim()) body.schedule_cron = options.scheduleCron.trim();
+    if (
+      typeof options?.lookbackMinutes === 'number' &&
+      Number.isFinite(options.lookbackMinutes) &&
+      options.lookbackMinutes > 0
+    ) {
+      body.lookback_minutes = Math.floor(options.lookbackMinutes);
     }
     return this.request('/api/rules/test', {
       method: 'POST',
@@ -213,7 +244,16 @@ export class DetectionsApi {
     return this.request(`/api/rules/${id}/versions`);
   }
 
-  async revertRuleVersion(id: string, versionId: number): Promise<{ success: boolean; message?: string }> {
+  async revertRuleVersion(
+    id: string,
+    versionId: number,
+  ): Promise<{
+    success: boolean;
+    message?: string;
+    new_version_id?: number;
+    changed?: boolean;
+    replayed?: boolean;
+  }> {
     return this.request(`/api/rules/${id}/versions/${versionId}/revert`, {
       method: 'POST',
     });
@@ -330,27 +370,46 @@ export class DetectionsApi {
     });
   }
 
-  // Alerts
-  async listAlerts(params?: {
-    status?: string;
-    severity?: string;
-    rule_id?: string;
-    /** NAN-1541: filter by alert kind(s). Omit for all kinds.
-     *  'detection' = security detections; 'metric_monitor'|'slo'|'synthetic' = observability monitors. */
-    kinds?: string[];
-    limit?: number;
-    offset?: number;
-  }): Promise<Alert[]> {
+  private buildListAlertsEndpoint(params?: ListAlertsParams): string {
     const searchParams = new URLSearchParams();
     if (params?.status) searchParams.set('status', params.status);
     if (params?.severity) searchParams.set('severity', params.severity);
     if (params?.rule_id) searchParams.set('rule_id', params.rule_id);
     if (params?.kinds?.length) searchParams.set('kinds', params.kinds.join(','));
+    if (params?.created_after) searchParams.set('created_after', params.created_after);
+    if (params?.created_before) searchParams.set('created_before', params.created_before);
+    if (params?.q?.trim()) searchParams.set('q', params.q.trim());
+    if (params?.sort) searchParams.set('sort', params.sort);
     if (params?.limit) searchParams.set('limit', String(params.limit));
     if (params?.offset) searchParams.set('offset', String(params.offset));
 
     const query = searchParams.toString();
-    return this.request(`/api/alerts${query ? `?${query}` : ''}`);
+    return `/api/alerts${query ? `?${query}` : ''}`;
+  }
+
+  // Alerts
+  async listAlerts(params?: ListAlertsParams): Promise<Alert[]> {
+    return this.request(this.buildListAlertsEndpoint(params));
+  }
+
+  /**
+   * Fetch a page of alerts along with the `X-Nano-Truncated` byte-budget signal
+   * so callers can continue paging from `offset + alerts.length` when a page is
+   * capped below `limit`.
+   */
+  async listAlertsPage(params?: ListAlertsParams): Promise<AlertListPage> {
+    const endpoint = this.buildListAlertsEndpoint(params);
+    if (!this.requestRaw) {
+      const data = await this.request<Alert[]>(endpoint);
+      return { alerts: Array.isArray(data) ? data : [], truncated: false };
+    }
+    const response = await this.requestRaw(endpoint);
+    const truncated = response.headers.get('x-nano-truncated')?.toLowerCase() === 'true';
+    const data: unknown = await response.json();
+    return {
+      alerts: Array.isArray(data) ? (data as Alert[]) : [],
+      truncated,
+    };
   }
 
   async getAlert(id: string): Promise<Alert> {
@@ -394,11 +453,16 @@ export class DetectionsApi {
     });
   }
 
-  async bulkAlerts(request: BulkAlertRequest): Promise<{ updated: number }> {
+  async bulkAlerts(request: BulkAlertRequest): Promise<BulkAlertResponse> {
     return this.request('/api/alerts/bulk', {
       method: 'POST',
       body: JSON.stringify(request),
     });
+  }
+
+  /** Users an alert can be assigned to. Needs `alerts:assign` only. */
+  async listAlertAssignees(): Promise<AlertAssignee[]> {
+    return this.request('/api/alerts/assignees');
   }
 
   async bulkUpdateRules(request: BulkUpdateRulesRequest): Promise<BulkUpdateRulesResponse> {

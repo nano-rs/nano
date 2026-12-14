@@ -1,0 +1,22 @@
+{
+  "id": "duo_auth_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Duo Auth JSON",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Duo Auth JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"isotimestamp\":\"2026-11-28T14:22:01.120000+00:00\",\"timestamp\":1795875721,\"txid\":\"duo-tx-0001\",\"event_type\":\"authentication\",\"result\":\"success\",\"reason\":\"user_approved\",\"factor\":\"duo_push\",\"user\":{\"name\":\"alice@corp.example.com\",\"key\":\"DU0001\"},\"application\":{\"name\":\"Cisco AnyConnect VPN\",\"key\":\"DI0001\"},\"access_device\":{\"ip\":\"203.0.113.10\",\"os\":\"macOS\",\"browser\":\"Edge\",\"location\":{\"city\":\"Ashburn\",\"state\":\"Virginia\",\"country\":\"US\"}},\"auth_device\":{\"ip\":\"203.0.113.10\",\"name\":\"iPhone-Alice\"}}",
+    "{\"isotimestamp\":\"2026-11-28T14:22:05.230000+00:00\",\"timestamp\":1795875725,\"txid\":\"duo-tx-0002\",\"event_type\":\"authentication\",\"result\":\"fraud\",\"reason\":\"user_marked_fraud\",\"factor\":\"duo_push\",\"user\":{\"name\":\"eve@corp.example.com\",\"key\":\"DU0005\"},\"application\":{\"name\":\"Microsoft 365\",\"key\":\"DI0002\"},\"access_device\":{\"ip\":\"203.0.113.77\",\"os\":\"Linux\",\"browser\":\"Chrome\",\"location\":{\"city\":\"Amsterdam\",\"state\":\"North Holland\",\"country\":\"NL\"}},\"auth_device\":{\"ip\":\"198.51.100.44\",\"name\":\"Pixel-Eve\"}}",
+    "{\"isotimestamp\":\"2026-11-28T14:22:10.340000+00:00\",\"timestamp\":1795875730,\"txid\":\"duo-tx-0003\",\"event_type\":\"authentication\",\"result\":\"denied\",\"reason\":\"invalid_passcode\",\"factor\":\"hardware_token\",\"user\":{\"name\":\"bob@corp.example.com\",\"key\":\"DU0002\"},\"application\":{\"name\":\"Bastion SSH\",\"key\":\"DI0003\"},\"access_device\":{\"ip\":\"192.0.2.88\",\"os\":\"Windows\",\"browser\":\"\",\"location\":{\"city\":\"Frankfurt\",\"state\":\"Hesse\",\"country\":\"DE\"}},\"auth_device\":{\"ip\":\"\",\"name\":\"YubiKey-02\"}}",
+    "{\"isotimestamp\":\"2026-11-28T14:22:15.450000+00:00\",\"timestamp\":1795875735,\"txid\":\"duo-tx-0004\",\"event_type\":\"authentication\",\"result\":\"success\",\"reason\":\"user_approved\",\"factor\":\"webauthn_platform\",\"user\":{\"name\":\"charlie@corp.example.com\",\"key\":\"DU0003\"},\"application\":{\"name\":\"GitLab Enterprise\",\"key\":\"DI0004\"},\"access_device\":{\"ip\":\"203.0.113.44\",\"os\":\"Windows\",\"browser\":\"Chrome\",\"location\":{\"city\":\"New York\",\"state\":\"New York\",\"country\":\"US\"}},\"auth_device\":{\"ip\":\"203.0.113.44\",\"name\":\"TouchID-Charlie\"}}",
+    "{\"isotimestamp\":\"2026-11-28T14:22:20.560000+00:00\",\"timestamp\":1795875740,\"txid\":\"duo-tx-0005\",\"event_type\":\"authentication\",\"result\":\"denied\",\"reason\":\"locked_out\",\"factor\":\"duo_push\",\"user\":{\"name\":\"dave@corp.example.com\",\"key\":\"DU0004\"},\"application\":{\"name\":\"Cisco AnyConnect VPN\",\"key\":\"DI0001\"},\"access_device\":{\"ip\":\"192.0.2.110\",\"os\":\"Windows\",\"browser\":\"Edge\",\"location\":{\"city\":\"Chicago\",\"state\":\"Illinois\",\"country\":\"US\"}},\"auth_device\":{\"ip\":\"192.0.2.110\",\"name\":\"iPhone-Dave\"}}",
+    "{\"isotimestamp\":\"2026-11-28T14:22:25.670000+00:00\",\"timestamp\":1795875745,\"txid\":\"duo-tx-0006\",\"event_type\":\"authentication\",\"result\":\"success\",\"reason\":\"user_approved\",\"factor\":\"duo_push\",\"user\":{\"name\":\"frank@corp.example.com\",\"key\":\"DU0006\"},\"application\":{\"name\":\"Okta SSO\",\"key\":\"DI0005\"},\"access_device\":{\"ip\":\"203.0.113.120\",\"os\":\"macOS\",\"browser\":\"Safari\",\"location\":{\"city\":\"San Francisco\",\"state\":\"California\",\"country\":\"US\"}},\"auth_device\":{\"ip\":\"203.0.113.120\",\"name\":\"iPhone-Frank\"}}"
+  ]
+}

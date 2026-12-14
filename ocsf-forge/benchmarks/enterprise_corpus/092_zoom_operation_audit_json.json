@@ -1,0 +1,22 @@
+{
+  "id": "zoom_operation_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Zoom Operation Audit",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Zoom Operation Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01Z\",\"operator\":\"alice@corp.example.com\",\"category_type\":\"User\",\"action\":\"Update\",\"operation_detail\":\"Edit User bob@corp.example.com: Role changed from Member to Admin\",\"ip_address\":\"203.0.113.10\"}",
+    "{\"time\":\"2026-11-28T14:22:05Z\",\"operator\":\"eve@corp.example.com\",\"category_type\":\"Sign In/Sign Out\",\"action\":\"Sign in\",\"operation_detail\":\"Sign in failed: Invalid password\",\"ip_address\":\"203.0.113.77\",\"client_type\":\"Browser\",\"version\":\"Chrome 130\"}",
+    "{\"time\":\"2026-11-28T14:22:10Z\",\"operator\":\"charlie@corp.example.com\",\"category_type\":\"Recording\",\"action\":\"Share\",\"operation_detail\":\"Changed cloud recording 91004412 sharing setting to Public\",\"ip_address\":\"10.20.1.18\"}",
+    "{\"time\":\"2026-11-28T14:22:15Z\",\"operator\":\"alice@corp.example.com\",\"category_type\":\"Account\",\"action\":\"Update\",\"operation_detail\":\"Enabled Require Passcode for All Meetings\",\"ip_address\":\"203.0.113.10\"}",
+    "{\"time\":\"2026-11-28T14:22:20Z\",\"operator\":\"dave@corp.example.com\",\"category_type\":\"Marketplace\",\"action\":\"Add\",\"operation_detail\":\"Installed OAuth App: AI Meeting Recorder\",\"ip_address\":\"10.20.1.25\"}",
+    "{\"time\":\"2026-11-28T14:22:25Z\",\"operator\":\"bob@corp.example.com\",\"category_type\":\"Sign In/Sign Out\",\"action\":\"Sign in\",\"operation_detail\":\"SSO Login succeeded via Okta\",\"ip_address\":\"198.51.100.44\",\"client_type\":\"MAC\",\"version\":\"6.2.6\"}"
+  ]
+}

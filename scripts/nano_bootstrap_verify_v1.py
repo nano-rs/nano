@@ -33,7 +33,7 @@ MAX_SIGNATURE_BYTES = 64
 READ_CHUNK = 1024 * 1024
 ARCHIVE_NAME = re.compile(
     r"^nano-compose-(open|enterprise)-"
-    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.tar\.gz$"
+    r"((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?)\.tar\.gz$"
 )
 
 # Ed25519 constants from RFC 8032. The implementation is verification-only;
@@ -411,11 +411,11 @@ def _extract_members(
 def verify_and_extract(args: argparse.Namespace) -> tuple[int, int]:
     archive_path = Path(args.archive)
     match = ARCHIVE_NAME.fullmatch(archive_path.name)
-    if match is None or match.group(1) != args.edition or ".".join(match.groups()[1:]) != args.version:
+    if match is None or match.group(1) != args.edition or match.group(2) != args.version:
         raise BootstrapError("compose archive name, edition, and version do not match")
     checksum = _read_bounded(Path(args.checksum), "checksum statement", MAX_CHECKSUM_BYTES)
     expected_statement = re.fullmatch(
-        rb"([0-9a-f]{64})  (nano-compose-(?:open|enterprise)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz)\n",
+        rb"([0-9a-f]{64})  (nano-compose-(?:open|enterprise)-[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?\.tar\.gz)\n",
         checksum,
     )
     if expected_statement is None or expected_statement.group(2).decode("ascii") != archive_path.name:

@@ -1,0 +1,26 @@
+{
+  "id": "neosec",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "Neosec",
+  "description": "Google SecOps [NEOSEC] (JSON) — Neosec (Akamai API Security) behavioral API threat alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"alertId\":\"db494668-1ebb-4f4c-a07d-8dcd31c570b3\",\"timestamp\":\"2026-11-15T16:00:05Z\",\"severity\":\"CRITICAL\",\"category\":\"BOLA\",\"title\":\"Broken Object Level Authorization on Account Endpoint\",\"apiHost\":\"api.corp.example\",\"endpoint\":\"/v2/accounts/{id}/statements\",\"httpMethod\":\"GET\",\"sourceIp\":\"192.0.2.149\",\"actorId\":\"a.morgan@corp.example\",\"riskScore\":95,\"status\":\"OPEN\",\"evidenceCount\":12,\"description\":\"Broken Object Level Authorization on Account Endpoint from 192.0.2.149 targeting /v2/accounts/{id}/statements\"}",
+    "{\"alertId\":\"86ed35b6-aeb6-4faa-a7c5-f143b8273069\",\"timestamp\":\"2026-11-16T16:11:18Z\",\"severity\":\"HIGH\",\"category\":\"CredentialStuffing\",\"title\":\"Distributed Credential Stuffing Against Login API\",\"apiHost\":\"api.corp.example\",\"endpoint\":\"/v1/auth/login\",\"httpMethod\":\"POST\",\"sourceIp\":\"192.0.2.162\",\"actorId\":\"b.patel@corp.example\",\"riskScore\":88,\"status\":\"OPEN\",\"evidenceCount\":19,\"description\":\"Distributed Credential Stuffing Against Login API from 192.0.2.162 targeting /v1/auth/login\"}",
+    "{\"alertId\":\"5f115aee-f372-4140-a532-0b55cbf0816a\",\"timestamp\":\"2026-11-17T16:22:31Z\",\"severity\":\"HIGH\",\"category\":\"DataExfiltration\",\"title\":\"Anomalous Bulk Customer Record Scraping\",\"apiHost\":\"api.corp.example\",\"endpoint\":\"/v2/customers/search\",\"httpMethod\":\"POST\",\"sourceIp\":\"192.0.2.188\",\"actorId\":\"c.rivera@corp.example\",\"riskScore\":91,\"status\":\"INVESTIGATING\",\"evidenceCount\":26,\"description\":\"Anomalous Bulk Customer Record Scraping from 192.0.2.188 targeting /v2/customers/search\"}",
+    "{\"alertId\":\"637b822c-6af3-4c47-a3af-62931f5e4da0\",\"timestamp\":\"2026-11-18T16:33:44Z\",\"severity\":\"MEDIUM\",\"category\":\"ShadowAPI\",\"title\":\"Undocumented Legacy Endpoint Receiving External Traffic\",\"apiHost\":\"api.corp.example\",\"endpoint\":\"/v0/internal/debug\",\"httpMethod\":\"GET\",\"sourceIp\":\"192.0.2.201\",\"actorId\":\"d.kim@corp.example\",\"riskScore\":68,\"status\":\"OPEN\",\"evidenceCount\":33,\"description\":\"Undocumented Legacy Endpoint Receiving External Traffic from 192.0.2.201 targeting /v0/internal/debug\"}",
+    "{\"alertId\":\"87de26e4-f534-4a8f-a30b-95193b698fd5\",\"timestamp\":\"2026-11-19T16:44:57Z\",\"severity\":\"HIGH\",\"category\":\"Injection\",\"title\":\"SQL Injection Payload in GraphQL Filter Variable\",\"apiHost\":\"api.corp.example\",\"endpoint\":\"/graphql\",\"httpMethod\":\"POST\",\"sourceIp\":\"192.0.2.219\",\"actorId\":\"e.vance@corp.example\",\"riskScore\":89,\"status\":\"BLOCKED\",\"evidenceCount\":40,\"description\":\"SQL Injection Payload in GraphQL Filter Variable from 192.0.2.219 targeting /graphql\"}",
+    "{\"alertId\":\"8d8a0892-8bd7-4506-a228-218947bb5b0d\",\"timestamp\":\"2026-11-15T16:55:11Z\",\"severity\":\"MEDIUM\",\"category\":\"RateAbuse\",\"title\":\"Excessive Token Introspection Burst from Single Consumer\",\"apiHost\":\"api.corp.example\",\"endpoint\":\"/oauth2/introspect\",\"httpMethod\":\"POST\",\"sourceIp\":\"198.51.100.19\",\"actorId\":\"f.okonkwo@corp.example\",\"riskScore\":64,\"status\":\"MITIGATED\",\"evidenceCount\":47,\"description\":\"Excessive Token Introspection Burst from Single Consumer from 198.51.100.19 targeting /oauth2/introspect\"}",
+    "{\"alertId\":\"ff5fafba-462e-4437-ae92-cfb6698795be\",\"timestamp\":\"2026-11-16T16:07:24Z\",\"severity\":\"LOW\",\"category\":\"SchemaDrift\",\"title\":\"Response Contains Unmasked Email Field Outside Spec\",\"apiHost\":\"api.corp.example\",\"endpoint\":\"/v2/orders/status\",\"httpMethod\":\"GET\",\"sourceIp\":\"198.51.100.34\",\"actorId\":\"g.chen@corp.example\",\"riskScore\":42,\"status\":\"OPEN\",\"evidenceCount\":54,\"description\":\"Response Contains Unmasked Email Field Outside Spec from 198.51.100.34 targeting /v2/orders/status\"}"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "menandmice_dns",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Men and Mice DNS",
+  "description": "Google SecOps [MENANDMICE_DNS] (SYSLOG) — Men&Mice Micetro DNS query syslog logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 09:00:05 mm-dns01.corp.internal named[6210]: 15-Nov-2026 09:00:05.119 client 10.22.5.14#55120 (erp.corp.internal): query: erp.corp.internal IN A +E (10.22.0.53)",
+    "<134>Nov 15 09:00:31 mm-dns01.corp.internal named[6210]: 15-Nov-2026 09:00:31.222 client 10.22.5.29#51804 (sso.corp.example): query: sso.corp.example IN AAAA +E (10.22.0.53)",
+    "<134>Nov 15 09:01:14 mm-dns01.corp.internal named[6210]: 15-Nov-2026 09:01:14.325 client 10.22.6.12#59401 (api.vendor.example): query: api.vendor.example IN A +ED (10.22.0.54)",
+    "<134>Nov 15 09:01:49 mm-dns01.corp.internal named[6210]: 15-Nov-2026 09:01:49.428 client 10.22.6.44#50211 (mail.corp.example): query: mail.corp.example IN MX + (10.22.0.53)",
+    "<134>Nov 15 09:02:22 mm-dns01.corp.internal named[6210]: 15-Nov-2026 09:02:22.531 client 10.22.7.18#61204 (_dkim.corp.example): query: _dkim.corp.example IN TXT +E (10.22.0.54)",
+    "<134>Nov 15 09:03:08 mm-dns01.corp.internal named[6210]: 15-Nov-2026 09:03:08.634 client 10.22.8.31#53912 (db-read.corp.internal): query: db-read.corp.internal IN CNAME +E (10.22.0.53)",
+    "<134>Nov 15 09:03:55 mm-dns01.corp.internal named[6210]: 15-Nov-2026 09:03:55.737 client 10.22.9.10#49108 (15.100.51.198.in-addr.arpa): query: 15.100.51.198.in-addr.arpa IN PTR + (10.22.0.54)"
+  ]
+}

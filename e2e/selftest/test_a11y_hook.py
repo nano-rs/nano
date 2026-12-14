@@ -619,8 +619,8 @@ def test_a11y_mode_parser_is_strict_and_the_same_in_python_and_js() -> None:
 
 
 def test_driver_refuses_to_start_on_an_invalid_a11y_mode() -> None:
-    if not shutil.which("node"):
-        pytest.skip("needs node")
+    if not _has_node_driver():
+        pytest.skip("needs node and nanosiem-web/node_modules")
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", "await import('./tests/e2e/ui/driver.mjs');"],
         cwd=str(ui.WEB),

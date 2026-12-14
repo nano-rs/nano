@@ -4,6 +4,7 @@ the health report (NAN-5760)."""
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from nano_e2e import schema
 from nano_e2e import ui as uilib
@@ -108,6 +109,7 @@ def _future_events(stack, source_type: str, rows: int, minutes_ahead: int) -> No
     _write_events(stack, source_type, rows=rows, hours_ago=-minutes_ahead / 60)
 
 
+@pytest.mark.clickhouse_only("seeds backdated/future events directly in ClickHouse ocsf_logs_raw")
 def test_siem_health_stops_reporting_deleted_sources(
     nano: Nano, stack, page: uilib.UiPage, timeline, request
 ) -> None:

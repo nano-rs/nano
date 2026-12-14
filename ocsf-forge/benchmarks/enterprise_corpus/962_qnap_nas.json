@@ -1,0 +1,26 @@
+{
+  "id": "qnap_nas",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "QNAP Systems NAS",
+  "description": "Google SecOps [QNAP_NAS] (SYSLOG, KV) — QNAP QuLog Center NAS syslog key-value SMB/NFS file access and admin login events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    4006,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 20:05:14 qnap-nas01.corp.internal qulogd: timestamp=\"2026-11-18T20:05:14Z\" type=\"Access\" level=\"Information\" user=\"m.davis\" src_ip=\"10.22.7.18\" computer_name=\"WKS-DESIGN-18\" connection_type=\"SMB\" action=\"Read\" resource=\"/Public/BrandAssets/logo_2026.ai\" status=\"Success\" app=\"Microsoft Networking\"",
+    "<134>Nov 18 20:13:29 qnap-nas01.corp.internal qulogd: timestamp=\"2026-11-18T20:13:29Z\" type=\"Access\" level=\"Information\" user=\"k.wilson\" src_ip=\"10.24.2.66\" computer_name=\"WKS-FIN-66\" connection_type=\"SMB\" action=\"Write\" resource=\"/Finance/Q4/budget_model_v5.xlsx\" status=\"Success\" app=\"Microsoft Networking\"",
+    "<134>Nov 18 20:22:05 qnap-nas01.corp.internal qulogd: timestamp=\"2026-11-18T20:22:05Z\" type=\"Access\" level=\"Warning\" user=\"admin\" src_ip=\"198.51.100.188\" computer_name=\"unknown\" connection_type=\"HTTPS\" action=\"Login Fail\" resource=\"/cgi-bin/authLogin.cgi\" status=\"Failed\" app=\"Administration\"",
+    "<134>Nov 18 20:30:41 qnap-nas01.corp.internal qulogd: timestamp=\"2026-11-18T20:30:41Z\" type=\"Access\" level=\"Information\" user=\"svc_backup\" src_ip=\"10.40.3.22\" computer_name=\"SRV-BKP-01\" connection_type=\"NFS\" action=\"Write\" resource=\"/Backups/linux_srv04.tar.gz\" status=\"Success\" app=\"NFS Service\"",
+    "<134>Nov 18 20:39:18 qnap-nas01.corp.internal qulogd: timestamp=\"2026-11-18T20:39:18Z\" type=\"Access\" level=\"Warning\" user=\"j.contractor\" src_ip=\"10.26.4.41\" computer_name=\"WKS-EXT-41\" connection_type=\"SMB\" action=\"Delete\" resource=\"/Projects/Archive/specs_old.pdf\" status=\"Denied\" app=\"Microsoft Networking\"",
+    "<134>Nov 18 20:47:55 qnap-nas01.corp.internal qulogd: timestamp=\"2026-11-18T20:47:55Z\" type=\"System\" level=\"Information\" user=\"nas_admin\" src_ip=\"10.10.3.14\" computer_name=\"MGMT-JUMP-01\" connection_type=\"SSH\" action=\"Login\" resource=\"ssh-session\" status=\"Success\" app=\"SSH\"",
+    "<134>Nov 18 20:56:32 qnap-nas01.corp.internal qulogd: timestamp=\"2026-11-18T20:56:32Z\" type=\"Access\" level=\"Information\" user=\"m.chen\" src_ip=\"10.20.4.41\" computer_name=\"WKS-ENG-41\" connection_type=\"SMB\" action=\"Rename\" resource=\"/Engineering/builds/v4.2_rc1.iso\" status=\"Success\" app=\"Microsoft Networking\""
+  ]
+}

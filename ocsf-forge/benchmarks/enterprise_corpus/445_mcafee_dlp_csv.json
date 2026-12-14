@@ -1,0 +1,24 @@
+{
+  "id": "mcafee_dlp_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "McAfee DLP",
+  "description": "Google SecOps [MCAFEE_DLP] (CSV) — McAfee DLP Prevent and Endpoint incident CSV report",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "IncidentID,EventTime,Severity,Action,PolicyName,RuleName,Vector,UserName,HostName,SourceIP,Destination,FileName,Classification,MatchCount",
+    "DLP-880101,2026-11-28T14:22:01Z,Critical,Blocked,IP-SourceCode-Exfil,Block Git Archive Upload,Web Post,bob,WKSTN-BOB02,10.20.2.21,https://paste.example.net/upload,core_engine.zip,Restricted,14",
+    "DLP-880102,2026-11-28T14:22:08Z,High,Blocked,PCI-Cardholder-Data,Prevent USB Copy,Removable Storage,eve,WKSTN-EVE05,10.20.8.41,USB_DRIVE_E,batch_pan_export.csv,Confidential-PCI,62",
+    "DLP-880103,2026-11-28T14:22:14Z,Medium,Alert,Finance-Quarterly-Data,Monitor External SMTP,Email,alice,WKSTN-ALICE01,10.20.1.15,auditor@example.net,q4_gl_summary.xlsx,Internal-Finance,8",
+    "DLP-880104,2026-11-28T14:22:21Z,High,Quarantined,HR-Employee-Records,Block Cloud Sync,Cloud Storage,carol,WKSTN-CAROL03,10.20.1.18,https://drive.example.org/share,roster_2026.pdf,Confidential-HR,29",
+    "DLP-880105,2026-11-28T14:22:28Z,Low,Logged,Legal-NDA-Tracking,Log Local Print,Printer,dave,WKSTN-DAVE04,10.20.2.25,PRN-LEGAL-01,vendor_nda.docx,Internal-Legal,3",
+    "DLP-880106,2026-11-28T14:22:34Z,Critical,Blocked,Credentials-Secrets-Rule,Block Env File Exfil,Web Post,frank,WKSTN-FRANK06,10.20.4.12,https://gist.example.net/new,prod_settings.env,Restricted,5",
+    "DLP-880107,2026-11-28T14:22:41Z,Medium,Prompt,Engineering-Design-Specs,Warn Clipboard Copy,Clipboard,grace,WKSTN-GRACE07,10.20.1.32,UnmanagedApp,chip_layout_v4.pdf,Confidential,4"
+  ]
+}

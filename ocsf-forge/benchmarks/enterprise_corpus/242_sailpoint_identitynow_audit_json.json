@@ -1,0 +1,22 @@
+{
+  "id": "sailpoint_identitynow_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Sailpoint Identitynow Audit",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Sailpoint Identitynow Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":\"sp-idn-0001\",\"created\":\"2026-11-28T14:22:01.112Z\",\"name\":\"Add Entitlement Passed\",\"technicalName\":\"ENTITLEMENT_ADD_PASSED\",\"type\":\"PROVISIONING\",\"action\":\"ADD\",\"actor\":{\"name\":\"alice@corp.example.com\"},\"target\":{\"name\":\"bob@corp.example.com\"},\"accountName\":\"CORP\\\\bob\",\"sourceName\":\"Active Directory\",\"attributes\":{\"entitlement\":\"CN=AWS-Prod-Admin,OU=Groups,DC=corp,DC=example,DC=com\",\"sourceIp\":\"10.20.0.15\"},\"status\":\"PASSED\"}",
+    "{\"id\":\"sp-idn-0002\",\"created\":\"2026-11-28T14:22:05.224Z\",\"name\":\"Disable Account Passed\",\"technicalName\":\"ACCOUNT_DISABLE_PASSED\",\"type\":\"PROVISIONING\",\"action\":\"DISABLE\",\"actor\":{\"name\":\"System\"},\"target\":{\"name\":\"eve@corp.example.com\"},\"accountName\":\"CORP\\\\eve\",\"sourceName\":\"Active Directory\",\"attributes\":{\"lifecycleState\":\"terminated\"},\"status\":\"PASSED\"}",
+    "{\"id\":\"sp-idn-0003\",\"created\":\"2026-11-28T14:22:10.336Z\",\"name\":\"Access Request Submitted\",\"technicalName\":\"ACCESS_REQUEST_CREATE_PASSED\",\"type\":\"ACCESS_REQUEST\",\"action\":\"REQUEST\",\"actor\":{\"name\":\"charlie@corp.example.com\"},\"target\":{\"name\":\"charlie@corp.example.com\"},\"sourceName\":\"Snowflake Prod\",\"attributes\":{\"roleName\":\"ANALYST_PII\",\"sourceIp\":\"10.20.1.18\"},\"status\":\"PASSED\"}",
+    "{\"id\":\"sp-idn-0004\",\"created\":\"2026-11-28T14:22:15.448Z\",\"name\":\"Certification Signed Off\",\"technicalName\":\"CERTIFICATION_SIGNOFF_PASSED\",\"type\":\"CERTIFICATION\",\"action\":\"SIGNOFF\",\"actor\":{\"name\":\"alice@corp.example.com\"},\"target\":{\"name\":\"Q4-Privileged-Access-Review\"},\"attributes\":{\"revokedCount\":3,\"approvedCount\":42,\"sourceIp\":\"203.0.113.10\"},\"status\":\"PASSED\"}",
+    "{\"id\":\"sp-idn-0005\",\"created\":\"2026-11-28T14:22:20.560Z\",\"name\":\"Login Failed\",\"technicalName\":\"USER_LOGIN_FAILED\",\"type\":\"AUTH\",\"action\":\"AUTHENTICATE\",\"actor\":{\"name\":\"eve@corp.example.com\"},\"target\":{\"name\":\"IdentityNow\"},\"attributes\":{\"sourceIp\":\"203.0.113.77\",\"reason\":\"Account Locked\"},\"status\":\"FAILED\"}",
+    "{\"id\":\"sp-idn-0006\",\"created\":\"2026-11-28T14:22:25.672Z\",\"name\":\"Personal Access Token Created\",\"technicalName\":\"PAT_CREATE_PASSED\",\"type\":\"AUTH\",\"action\":\"CREATE\",\"actor\":{\"name\":\"dave@corp.example.com\"},\"target\":{\"name\":\"siem-export-pat\"},\"attributes\":{\"scopes\":[\"sp:search:read\"],\"sourceIp\":\"10.20.1.25\"},\"status\":\"PASSED\"}"
+  ]
+}

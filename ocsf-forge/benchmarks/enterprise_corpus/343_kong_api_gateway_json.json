@@ -1,0 +1,22 @@
+{
+  "id": "kong_api_gateway_json",
+  "category": "web_lb_api_cdn",
+  "vendor": "Kong Api Gateway",
+  "description": "Enterprise web lb api cdn telemetry (JSON) for Kong Api Gateway [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"request\": {\"method\": \"GET\", \"uri\": \"/v1/payments\", \"url\": \"https://api.example.com:8443/v1/payments\", \"size\": 256, \"headers\": {\"host\": \"api.example.com\", \"user-agent\": \"curl/8.7.1\"}}, \"response\": {\"status\": 200, \"size\": 1024, \"headers\": {\"content-type\": \"application/json\"}}, \"upstream_uri\": \"/payments\", \"route\": {\"id\": \"r1\", \"name\": \"payments-route\", \"paths\": [\"/v1/payments\"]}, \"service\": {\"id\": \"s1\", \"name\": \"payments-svc\", \"host\": \"10.20.9.20\", \"port\": 8080}, \"latencies\": {\"proxy\": 12, \"kong\": 2, \"request\": 14}, \"client_ip\": \"203.0.113.10\", \"started_at\": 1795875721123}",
+    "{\"request\": {\"method\": \"POST\", \"uri\": \"/v1/auth/token\", \"url\": \"https://api.example.com:8443/v1/auth/token\", \"size\": 512, \"headers\": {\"host\": \"api.example.com\", \"user-agent\": \"Mozilla/5.0\"}}, \"response\": {\"status\": 401, \"size\": 128, \"headers\": {\"content-type\": \"application/json\"}}, \"upstream_uri\": \"/auth/token\", \"route\": {\"id\": \"r2\", \"name\": \"auth-route\", \"paths\": [\"/v1/auth\"]}, \"service\": {\"id\": \"s2\", \"name\": \"auth-svc\", \"host\": \"10.20.9.21\", \"port\": 8080}, \"latencies\": {\"proxy\": 5, \"kong\": 1, \"request\": 6}, \"client_ip\": \"192.0.2.88\", \"started_at\": 1795875725234}",
+    "{\"request\": {\"method\": \"PUT\", \"uri\": \"/v1/users/42\", \"url\": \"https://api.example.com:8443/v1/users/42\", \"size\": 768, \"headers\": {\"host\": \"api.example.com\", \"user-agent\": \"okhttp/4.12.0\"}}, \"response\": {\"status\": 200, \"size\": 512, \"headers\": {\"content-type\": \"application/json\"}}, \"upstream_uri\": \"/users/42\", \"route\": {\"id\": \"r3\", \"name\": \"users-route\", \"paths\": [\"/v1/users\"]}, \"service\": {\"id\": \"s3\", \"name\": \"users-svc\", \"host\": \"10.20.9.22\", \"port\": 8080}, \"latencies\": {\"proxy\": 18, \"kong\": 2, \"request\": 20}, \"client_ip\": \"203.0.113.44\", \"started_at\": 1795875730345}",
+    "{\"request\": {\"method\": \"DELETE\", \"uri\": \"/v1/keys/99\", \"url\": \"https://api.example.com:8443/v1/keys/99\", \"size\": 180, \"headers\": {\"host\": \"api.example.com\", \"user-agent\": \"Go-http-client/2.0\"}}, \"response\": {\"status\": 403, \"size\": 96, \"headers\": {\"content-type\": \"application/json\"}}, \"upstream_uri\": \"/keys/99\", \"route\": {\"id\": \"r4\", \"name\": \"keys-route\", \"paths\": [\"/v1/keys\"]}, \"service\": {\"id\": \"s4\", \"name\": \"keys-svc\", \"host\": \"10.20.9.23\", \"port\": 8080}, \"latencies\": {\"proxy\": 0, \"kong\": 3, \"request\": 3}, \"client_ip\": \"203.0.113.77\", \"started_at\": 1795875735456}",
+    "{\"request\": {\"method\": \"GET\", \"uri\": \"/v1/orders\", \"url\": \"https://api.example.com:8443/v1/orders\", \"size\": 210, \"headers\": {\"host\": \"api.example.com\", \"user-agent\": \"Mozilla/5.0\"}}, \"response\": {\"status\": 502, \"size\": 256, \"headers\": {\"content-type\": \"application/json\"}}, \"upstream_uri\": \"/orders\", \"route\": {\"id\": \"r5\", \"name\": \"orders-route\", \"paths\": [\"/v1/orders\"]}, \"service\": {\"id\": \"s5\", \"name\": \"orders-svc\", \"host\": \"10.20.9.24\", \"port\": 8080}, \"latencies\": {\"proxy\": 1002, \"kong\": 2, \"request\": 1004}, \"client_ip\": \"203.0.113.99\", \"started_at\": 1795875740567}",
+    "{\"request\": {\"method\": \"POST\", \"uri\": \"/v1/webhooks\", \"url\": \"https://api.example.com:8443/v1/webhooks\", \"size\": 1536, \"headers\": {\"host\": \"api.example.com\", \"user-agent\": \"python-requests/2.31.0\"}}, \"response\": {\"status\": 202, \"size\": 64, \"headers\": {\"content-type\": \"application/json\"}}, \"upstream_uri\": \"/webhooks\", \"route\": {\"id\": \"r6\", \"name\": \"webhooks-route\", \"paths\": [\"/v1/webhooks\"]}, \"service\": {\"id\": \"s6\", \"name\": \"webhooks-svc\", \"host\": \"10.20.9.25\", \"port\": 8080}, \"latencies\": {\"proxy\": 9, \"kong\": 1, \"request\": 10}, \"client_ip\": \"203.0.113.120\", \"started_at\": 1795875745678}"
+  ]
+}

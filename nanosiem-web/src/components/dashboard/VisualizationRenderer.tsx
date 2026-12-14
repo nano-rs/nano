@@ -175,6 +175,13 @@ function pickLabelKey(
 
 function parseTimeMs(v: unknown): number | null {
   if (v instanceof Date) return v.getTime();
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    // Handle Unix epoch milliseconds (1e12..1e15) and seconds (1e9..1e12) without
+    // misinterpreting small numeric dimensions (ports, status codes, indices).
+    if (v >= 1e12 && v < 1e15) return v;
+    if (v >= 1e9 && v < 1e12) return v * 1000;
+    return null;
+  }
   if (typeof v === 'string') {
     const t = Date.parse(v);
     return Number.isNaN(t) ? null : t;
@@ -1050,8 +1057,9 @@ interface SingleValueProps {
 }
 
 function SingleValueVisualization({ data, config, columnOrder }: SingleValueProps) {
-  const keys = orderedColumns(data[0] || {}, columnOrder);
-  const valueKey = keys.find(k => typeof data[0]?.[k] === 'number') || keys[0];
+  const { keys, valueKeys } = classifyColumns(data, columnOrder);
+  const valueKey =
+    valueKeys[0] ?? keys.find(k => typeof data[0]?.[k] === 'number') ?? keys[0];
 
   // For an ascending time series the newest bucket is LAST, so the current value
   // is the last row and the previous is the second-to-last — not data[0] (the

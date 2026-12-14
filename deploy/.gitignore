@@ -1,0 +1,24 @@
+node_modules/
+.env
+*.log
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfplan
+*.tfvars
+
+# SSH Keys
+id_rsa
+id_rsa.pub
+
+# Service account keys
+*-key.json
+
+# Kubeconfigs
+*-kubeconfig.yaml
+*-kubeconfig.yml
+
+# MacOS
+.DS_Store

@@ -24,6 +24,9 @@ fn token() -> IngestToken {
         revoked_at: None,
         revoked_by: None,
         revocable: true,
+        ingest_mode: Default::default(),
+        skip_enrichment: false,
+        skip_pipelines: false,
     }
 }
 
@@ -185,4 +188,228 @@ fn request_source_id_schema_is_a_string_not_a_uuid() {
         let ty = &prop["type"];
         assert!(ty == "string" || ty.as_array().is_some_and(|t| t.contains(&"string".into())), "{schema}: {prop}");
     }
+}
+
+#[test]
+fn build_nanostore_tokens_payload_maps_bound_and_multiplex_entries() {
+    let bound_id = Uuid::from_u128(10);
+    let mux_id = Uuid::from_u128(20);
+    let entries = vec![
+        TokenFileEntry {
+            id: bound_id,
+            sha256: "ABCDEF".repeat(10) + "1234",
+            route: "okta".to_string(),
+            policy: Default::default(),
+        },
+        TokenFileEntry {
+            id: mux_id,
+            sha256: "01234567".repeat(8),
+            route: MULTIPLEX_ROUTE.to_string(),
+            policy: Default::default(),
+        },
+    ];
+    let payload = build_nanostore_tokens_payload(&entries);
+    assert_eq!(payload.tokens.len(), 2);
+    assert_eq!(payload.tokens[0].id, bound_id.to_string());
+    assert_eq!(payload.tokens[0].source_type.as_deref(), Some("okta"));
+    assert!(payload.tokens[0].enabled);
+    assert!(payload.tokens[0].token_hash.chars().all(|c| !c.is_ascii_uppercase()));
+    assert_eq!(payload.tokens[1].id, mux_id.to_string());
+    assert_eq!(payload.tokens[1].source_type, None);
+    assert!(payload.tokens[1].enabled);
+}
+
+#[tokio::test]
+async fn push_ingest_tokens_to_nanostore_sends_exact_contract_and_internal_token() {
+    use axum::{routing::post, Router};
+    use std::sync::{Arc, Mutex};
+
+    let received = Arc::new(Mutex::new(None::<NanostoreIngestTokensPayload>));
+    let cap = Arc::clone(&received);
+    let app = Router::new().route(
+        "/internal/ingest/tokens",
+        post(move |headers: axum::http::HeaderMap, Json(body): Json<NanostoreIngestTokensPayload>| {
+            let cap = Arc::clone(&cap);
+            async move {
+                assert_eq!(
+                    headers
+                        .get(nano_feeds::INTERNAL_CONTROL_TOKEN_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("internal-ctrl-secret")
+                );
+                let count = body.tokens.len();
+                *cap.lock().unwrap() = Some(body);
+                Json(serde_json::json!({ "loaded": count }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let payload = build_nanostore_tokens_payload(&[TokenFileEntry {
+        id: Uuid::from_u128(42),
+        sha256: "a".repeat(64),
+        route: "firewall".to_string(),
+        policy: Default::default(),
+    }]);
+    let http = reqwest::Client::new();
+    let loaded = push_ingest_tokens_to_nanostore(
+        &http,
+        &[format!("http://{addr}")],
+        Some("internal-ctrl-secret"),
+        &payload,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded, 1);
+    assert_eq!(received.lock().unwrap().as_ref(), Some(&payload));
+}
+
+#[test]
+fn create_request_refuses_skip_options_on_a_standard_token() {
+    let request = |extra: serde_json::Value| {
+        let mut body = serde_json::json!({"name": "fw", "source_id": Uuid::nil().to_string()});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value::<CreateIngestTokenRequest>(body)
+    };
+    // An older client sends neither field and gets a standard token.
+    assert_eq!(request(serde_json::json!({})).unwrap().policy().unwrap(), IngestTokenPolicy::default());
+    for extra in [
+        serde_json::json!({"skip_enrichment": true}),
+        serde_json::json!({"skip_pipelines": true}),
+        serde_json::json!({"ingest_mode": "standard", "skip_pipelines": true}),
+    ] {
+        assert!(matches!(request(extra).unwrap().policy(), Err(ApiError::BadRequest(_))));
+    }
+    assert!(request(serde_json::json!({"ingest_mode": "anything"})).is_err());
+
+    let direct = request(serde_json::json!({"ingest_mode": "direct_ocsf", "skip_enrichment": false}))
+        .unwrap()
+        .policy()
+        .unwrap();
+    let payload = build_nanostore_tokens_payload(&[TokenFileEntry {
+        id: Uuid::from_u128(7),
+        sha256: "a".repeat(64),
+        route: "okta".into(),
+        policy: direct,
+    }]);
+    let wire = serde_json::to_value(&payload.tokens[0]).unwrap();
+    assert_eq!(wire["ingest_mode"], "direct_ocsf");
+    assert_eq!(wire["skip_enrichment"], false);
+    assert_eq!(wire["skip_pipelines"], true);
+}
+
+#[test]
+fn list_ingest_tokens_filter_hides_denied_tokens_sources_and_redacts_install_binding() {
+    let allowed_src_id = Uuid::from_u128(1);
+    let denied_src_id = Uuid::from_u128(2);
+    let alias_denied_src_id = Uuid::from_u128(3);
+    let unknown_src_id = Uuid::from_u128(4);
+
+    let mut tok_allowed = token();
+    tok_allowed.credential_id = Uuid::from_u128(11);
+    tok_allowed.name = "allowed-sender".into();
+    tok_allowed.source_id = Some(allowed_src_id);
+    tok_allowed.route_key = Some("okta".into());
+
+    let mut tok_denied = token();
+    tok_denied.credential_id = Uuid::from_u128(12);
+    tok_denied.name = "hr-sender".into();
+    tok_denied.source_id = Some(denied_src_id);
+    tok_denied.route_key = Some("hr_payroll".into());
+
+    let mut tok_alias_denied = token();
+    tok_alias_denied.credential_id = Uuid::from_u128(13);
+    tok_alias_denied.name = "alias-denied".into();
+    tok_alias_denied.source_id = Some(alias_denied_src_id);
+    tok_alias_denied.route_key = Some("workday".into());
+
+    let mut tok_unknown = token();
+    tok_unknown.credential_id = Uuid::from_u128(14);
+    tok_unknown.name = "missing-source".into();
+    tok_unknown.source_id = Some(unknown_src_id);
+    tok_unknown.route_key = Some("mystery".into());
+
+    let mut tok_unbound = token();
+    tok_unbound.credential_id = Uuid::from_u128(15);
+    tok_unbound.name = "unbound-sender".into();
+    tok_unbound.state = "unbound".into();
+
+    let sources = vec![
+        BindableSource {
+            source_id: allowed_src_id,
+            name: "Okta".into(),
+            source_type: "okta".into(),
+            route_key: "okta".into(),
+            enabled: true,
+            deployed: true,
+        },
+        BindableSource {
+            source_id: denied_src_id,
+            name: "HR Payroll".into(),
+            source_type: "hr_payroll".into(),
+            route_key: "hr_payroll".into(),
+            enabled: true,
+            deployed: true,
+        },
+        BindableSource {
+            source_id: alias_denied_src_id,
+            name: "Workday".into(),
+            source_type: "workday".into(),
+            route_key: "workday".into(),
+            enabled: true,
+            deployed: true,
+        },
+    ];
+
+    let install_token = InstallTokenState {
+        name: INSTALL_TOKEN_NAME.into(),
+        enabled: true,
+        mode: InstallTokenMode::Strict,
+        state: "active".into(),
+        deprecated: false,
+        source_id: Some(denied_src_id),
+        source_name: Some("HR Payroll".into()),
+        route_key: Some("hr_payroll".into()),
+        source_bound_at: Some(chrono::Utc::now()),
+        updated_at: None,
+        updated_by: None,
+    };
+
+    let mut source_denied_by_id = std::collections::HashMap::new();
+    source_denied_by_id.insert(allowed_src_id, false);
+    source_denied_by_id.insert(denied_src_id, true);
+    source_denied_by_id.insert(alias_denied_src_id, true);
+
+    let mut deny_set = std::collections::BTreeSet::new();
+    deny_set.insert("hr_payroll".to_string());
+
+    let (filtered_tokens, filtered_install, filtered_sources) =
+        filter_ingest_token_list_by_source_deny_set(
+            vec![
+                tok_allowed,
+                tok_denied,
+                tok_alias_denied,
+                tok_unknown,
+                tok_unbound,
+            ],
+            install_token,
+            sources,
+            &source_denied_by_id,
+            &deny_set,
+        );
+
+    let token_names: Vec<&str> = filtered_tokens.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(token_names, vec!["allowed-sender", "unbound-sender"]);
+
+    let source_ids: Vec<Uuid> = filtered_sources.iter().map(|s| s.source_id).collect();
+    assert_eq!(source_ids, vec![allowed_src_id]);
+
+    assert_eq!(filtered_install.source_id, None);
+    assert_eq!(filtered_install.source_name, None);
+    assert_eq!(filtered_install.route_key, None);
+    assert_eq!(filtered_install.source_bound_at, None);
 }

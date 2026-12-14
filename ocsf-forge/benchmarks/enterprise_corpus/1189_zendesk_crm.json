@@ -1,0 +1,26 @@
+{
+  "id": "zendesk_crm",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Zendesk CRM",
+  "description": "Google SecOps [ZENDESK_CRM] (JSON) — Zendesk Support / CRM Audit Logs API JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":182491000,\"actor_id\":901200,\"actor_name\":\"Alex Morgan\",\"actor_email\":\"a.morgan@corp.example\",\"source_type\":\"user\",\"source_id\":\"901244\",\"source_label\":\"Alex Morgan\",\"action\":\"login\",\"action_label\":\"Signed in\",\"change_description\":\"Agent logged in via SSO\",\"ip_address\":\"192.0.2.118\",\"created_at\":\"2026-11-15T23:00:05Z\",\"url\":\"https://corp.zendesk.example/api/v2/audit_logs/182491000.json\"}",
+    "{\"id\":182491001,\"actor_id\":901201,\"actor_name\":\"Bina Patel\",\"actor_email\":\"b.patel@corp.example\",\"source_type\":\"ticket\",\"source_id\":\"554012\",\"source_label\":\"Ticket #554012\",\"action\":\"update\",\"action_label\":\"Updated\",\"change_description\":\"Changed priority from normal to urgent\",\"ip_address\":\"192.0.2.131\",\"created_at\":\"2026-11-16T23:09:18Z\",\"url\":\"https://corp.zendesk.example/api/v2/audit_logs/182491001.json\"}",
+    "{\"id\":182491002,\"actor_id\":901202,\"actor_name\":\"Carlos Rivera\",\"actor_email\":\"c.rivera@corp.example\",\"source_type\":\"user\",\"source_id\":\"901288\",\"source_label\":\"Dana Kim\",\"action\":\"update\",\"action_label\":\"Updated\",\"change_description\":\"Role changed from Agent to Administrator\",\"ip_address\":\"192.0.2.149\",\"created_at\":\"2026-11-17T23:18:31Z\",\"url\":\"https://corp.zendesk.example/api/v2/audit_logs/182491002.json\"}",
+    "{\"id\":182491003,\"actor_id\":901203,\"actor_name\":\"Dana Kim\",\"actor_email\":\"d.kim@corp.example\",\"source_type\":\"api_token\",\"source_id\":\"33219\",\"source_label\":\"SIEM Export Token\",\"action\":\"create\",\"action_label\":\"Created\",\"change_description\":\"Generated new API token for audit sync\",\"ip_address\":\"192.0.2.162\",\"created_at\":\"2026-11-18T23:27:44Z\",\"url\":\"https://corp.zendesk.example/api/v2/audit_logs/182491003.json\"}",
+    "{\"id\":182491004,\"actor_id\":901204,\"actor_name\":\"Elena Vance\",\"actor_email\":\"e.vance@corp.example\",\"source_type\":\"organization\",\"source_id\":\"44102\",\"source_label\":\"Enterprise Partner Corp\",\"action\":\"update\",\"action_label\":\"Updated\",\"change_description\":\"Added allowed email domain partner.example\",\"ip_address\":\"192.0.2.188\",\"created_at\":\"2026-11-19T23:36:57Z\",\"url\":\"https://corp.zendesk.example/api/v2/audit_logs/182491004.json\"}",
+    "{\"id\":182491005,\"actor_id\":901205,\"actor_name\":\"Femi Okonkwo\",\"actor_email\":\"f.okonkwo@corp.example\",\"source_type\":\"export\",\"source_id\":\"77811\",\"source_label\":\"Full Ticket XML Export\",\"action\":\"create\",\"action_label\":\"Created\",\"change_description\":\"Initiated account ticket export\",\"ip_address\":\"192.0.2.201\",\"created_at\":\"2026-11-15T23:45:11Z\",\"url\":\"https://corp.zendesk.example/api/v2/audit_logs/182491005.json\"}",
+    "{\"id\":182491006,\"actor_id\":901206,\"actor_name\":\"Grace Chen\",\"actor_email\":\"g.chen@corp.example\",\"source_type\":\"security_setting\",\"source_id\":\"1001\",\"source_label\":\"IP Restrictions\",\"action\":\"update\",\"action_label\":\"Updated\",\"change_description\":\"Added 192.0.2.0/24 to allowlist\",\"ip_address\":\"192.0.2.219\",\"created_at\":\"2026-11-16T23:54:24Z\",\"url\":\"https://corp.zendesk.example/api/v2/audit_logs/182491006.json\"}"
+  ]
+}

@@ -14,6 +14,7 @@ import { api } from '../lib/api';
 import type { LicenseStatusResponse } from '../lib/api';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useAuth } from '@/contexts/AuthContext';
+import { formatUTCDate } from '@/lib/date-utils';
 
 export function LicenseBanner() {
   // License enforcement is enterprise-only — the open edition strips the
@@ -68,23 +69,34 @@ export function LicenseBanner() {
         ? 'border-red-200 bg-red-50/80 dark:border-red-500/30 dark:bg-red-500/10'
         : 'border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-500/10'}`}>
         <div className="flex items-center gap-3">
-          <AlertTriangle className={`h-4 w-4 ${status.state === 'locked' ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`} />
-          <span className="font-medium">Trial — {trial.days_remaining} days left</span>
+          <AlertTriangle className={`h-4 w-4 shrink-0 ${status.state === 'locked' ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`} />
+          <span className="font-medium">
+            {status.state === 'locked'
+              ? 'Trial expired'
+              : `Trial — ${trial.days_remaining} day${trial.days_remaining === 1 ? '' : 's'} left`}
+          </span>
           <span className="text-muted-foreground">
             {status.state === 'locked'
               ? 'The seven-day grace period ended. Licensed-only features are disabled; search, ingest, and all stored data remain available.'
               : status.state === 'grace_period'
-                ? `The trial ended; licensed features remain available during grace until ${new Date(trial.grace_ends_at).toLocaleDateString()}.`
-                : `${warning}-day expiry warning. Contact nano to continue licensed features.`}
+                ? `The trial ended; licensed features remain available during grace until ${formatUTCDate(trial.grace_ends_at)}.`
+                : `${warning}-day expiry warning.${isAdmin ? ' Contact nano to continue licensed features.' : ''}`}
+            {!isAdmin && ` ${ASK_ADMIN}`}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <a href="https://app.nano.rs" target="_blank" rel="noopener noreferrer"
-            className="inline-flex items-center rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700">
-            Contact nano
-          </a>
+          {isAdmin && (
+            <a href="https://app.nano.rs" target="_blank" rel="noopener noreferrer"
+              className="inline-flex items-center rounded-md bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700">
+              Contact nano
+            </a>
+          )}
           {status.state !== 'locked' && (
-            <button onClick={() => setDismissed(true)} className="rounded p-1 text-amber-500 hover:bg-amber-100" aria-label="Dismiss trial warning">
+            <button
+              onClick={() => setDismissed(true)}
+              className="rounded p-1 text-amber-700 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-500/20 transition-colors"
+              aria-label="Dismiss trial warning"
+            >
               <X className="h-3.5 w-3.5" />
             </button>
           )}
@@ -125,7 +137,7 @@ export function LicenseBanner() {
           <span className="text-amber-700 dark:text-amber-300">
             {legacyUpgrade
               ? status.notice || 'Import a license before the legacy upgrade grace ends.'
-              : `Your subscription is expiring${graceEnd ? ` on ${graceEnd.toLocaleDateString()}` : ''}.${isAdmin ? ' Update your billing to avoid service interruption.' : ''}`}
+              : `Your subscription is expiring${graceEnd ? ` on ${formatUTCDate(graceEnd)}` : ''}.${isAdmin ? ' Update your billing to avoid service interruption.' : ''}`}
             {isAdmin ? '' : ` ${ASK_ADMIN}`}
           </span>
         </div>
@@ -149,7 +161,7 @@ export function LicenseBanner() {
           )}
           <button
             onClick={() => setDismissed(true)}
-            className="rounded p-1 text-amber-400 hover:text-amber-600 hover:bg-amber-100 dark:hover:bg-amber-500/20 transition-colors"
+            className="rounded p-1 text-amber-700 dark:text-amber-400 hover:text-amber-800 dark:hover:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20 transition-colors"
             aria-label="Dismiss banner"
           >
             <X className="h-3.5 w-3.5" />

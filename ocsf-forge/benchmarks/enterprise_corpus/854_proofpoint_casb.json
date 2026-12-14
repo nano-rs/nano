@@ -1,0 +1,25 @@
+{
+  "id": "proofpoint_casb",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Proofpoint CASB",
+  "description": "Google SecOps [PROOFPOINT_CASB] (JSON) — Proofpoint CASB JSON cloud DLP, threat, and app governance alerts",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"ppcasb-5001\",\"timestamp\":\"2026-11-15T11:00:00Z\",\"type\":\"ALERT\",\"severity\":\"HIGH\",\"category\":\"DLP\",\"appName\":\"Microsoft 365\",\"actor\":{\"email\":\"alice@corp.example\",\"name\":\"Alice Rivera\"},\"sourceIp\":\"198.51.100.11\",\"activity\":\"ExternalFileShare\",\"resource\":\"audit_report_2026.pdf\",\"ruleName\":\"Confidential Sharing\",\"actionTaken\":\"QUARANTINED\"}",
+    "{\"id\":\"ppcasb-5002\",\"timestamp\":\"2026-11-15T11:04:00Z\",\"type\":\"ALERT\",\"severity\":\"CRITICAL\",\"category\":\"THREAT\",\"appName\":\"Google Workspace\",\"actor\":{\"email\":\"bob@corp.example\",\"name\":\"Bob Chen\"},\"sourceIp\":\"198.51.100.12\",\"activity\":\"SuspiciousLogin\",\"resource\":\"q4_forecast.xlsx\",\"ruleName\":\"Anomalous Geo Login\",\"actionTaken\":\"SESSION_REVOKED\"}",
+    "{\"id\":\"ppcasb-5003\",\"timestamp\":\"2026-11-15T11:08:00Z\",\"type\":\"ALERT\",\"severity\":\"MEDIUM\",\"category\":\"DLP\",\"appName\":\"Box\",\"actor\":{\"email\":\"carol@corp.example\",\"name\":\"Carol Patel\"},\"sourceIp\":\"198.51.100.13\",\"activity\":\"PublicLinkCreation\",\"resource\":\"roadmap_2027.pptx\",\"ruleName\":\"No Public Links\",\"actionTaken\":\"LINK_REMOVED\"}",
+    "{\"id\":\"ppcasb-5004\",\"timestamp\":\"2026-11-15T11:12:00Z\",\"type\":\"ALERT\",\"severity\":\"HIGH\",\"category\":\"GOVERNANCE\",\"appName\":\"Salesforce\",\"actor\":{\"email\":\"dave@corp.example\",\"name\":\"Dave Kim\"},\"sourceIp\":\"198.51.100.14\",\"activity\":\"BulkDataExport\",\"resource\":\"customer_export.csv\",\"ruleName\":\"CRM Export Guard\",\"actionTaken\":\"ALERTED\"}",
+    "{\"id\":\"ppcasb-5005\",\"timestamp\":\"2026-11-15T11:16:00Z\",\"type\":\"ALERT\",\"severity\":\"HIGH\",\"category\":\"THREAT\",\"appName\":\"Microsoft 365\",\"actor\":{\"email\":\"eve@corp.example\",\"name\":\"Eve Morales\"},\"sourceIp\":\"198.51.100.15\",\"activity\":\"OAuthAppGrant\",\"resource\":\"merger_terms.docx\",\"ruleName\":\"Risky Third-Party App\",\"actionTaken\":\"REVOKED\"}",
+    "{\"id\":\"ppcasb-5006\",\"timestamp\":\"2026-11-15T11:20:00Z\",\"type\":\"ALERT\",\"severity\":\"LOW\",\"category\":\"AUDIT\",\"appName\":\"Slack\",\"actor\":{\"email\":\"frank@corp.example\",\"name\":\"Frank Okafor\"},\"sourceIp\":\"198.51.100.16\",\"activity\":\"ChannelCreated\",\"resource\":\"hr_compensation.xlsx\",\"ruleName\":\"Workspace Audit\",\"actionTaken\":\"LOGGED\"}",
+    "{\"id\":\"ppcasb-5007\",\"timestamp\":\"2026-11-15T11:24:00Z\",\"type\":\"ALERT\",\"severity\":\"HIGH\",\"category\":\"DLP\",\"appName\":\"OneDrive\",\"actor\":{\"email\":\"grace@corp.example\",\"name\":\"Grace Lindqvist\"},\"sourceIp\":\"198.51.100.17\",\"activity\":\"SensitiveUpload\",\"resource\":\"source_archive.zip\",\"ruleName\":\"PCI Cardholder Data\",\"actionTaken\":\"BLOCKED\"}"
+  ]
+}

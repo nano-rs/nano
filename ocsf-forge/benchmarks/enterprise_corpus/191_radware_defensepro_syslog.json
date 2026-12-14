@@ -1,0 +1,23 @@
+{
+  "id": "radware_defensepro_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Radware Defensepro Syslog",
+  "description": "Enterprise firewalls ngfw network telemetry (Syslog prose) for Radware Defensepro Syslog [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 dp-edge-01 DefensePro: 28-11-2026 14:22:01 WARNING 300010 DoS \"SYN-Flood-Edge\" TCP 203.0.113.77 51422 198.51.100.10 443 1 Regular \"DMZ-DDoS-Policy\" ongoing 0 125000 7500000 N/A 0 high drop \"TCP SYN Flood Detected\"",
+    "<131>Nov 28 14:22:05 dp-edge-01 DefensePro: 28-11-2026 14:22:05 CRITICAL 300011 DoS \"UDP-Amp-DNS\" UDP 192.0.2.88 53 198.51.100.53 53 1 Regular \"DNS-DDoS-Policy\" ongoing 0 240000 310000000 N/A 0 critical drop \"DNS Amplification Flood\"",
+    "<132>Nov 28 14:22:10 dp-edge-01 DefensePro: 28-11-2026 14:22:10 WARNING 300012 Intrusions \"HTTP-SQLi-Sig\" TCP 203.0.113.91 49210 198.51.100.10 443 1 Regular \"DMZ-IPS-Policy\" start 0 12 18400 N/A 0 high drop \"HTTP SQL Injection Signature Match\"",
+    "<132>Nov 28 14:22:15 dp-edge-01 DefensePro: 28-11-2026 14:22:15 WARNING 300013 DoS \"HTTP-Slowloris\" TCP 192.0.2.99 60112 198.51.100.12 443 1 Regular \"Web-DDoS-Policy\" ongoing 0 4200 512000 N/A 0 high drop \"HTTP Slowloris Connection Flood\"",
+    "<132>Nov 28 14:22:20 dp-edge-01 DefensePro: 28-11-2026 14:22:20 WARNING 300014 Anomalies \"TCP-FIN-Scan\" TCP 203.0.113.120 38901 198.51.100.10 22 1 Regular \"DMZ-Anomaly-Policy\" start 0 480 28800 N/A 0 medium drop \"TCP FIN Port Scan\"",
+    "<131>Nov 28 14:22:25 dp-edge-01 DefensePro: 28-11-2026 14:22:25 CRITICAL 300015 DoS \"NTP-Monlist-Amp\" UDP 203.0.113.140 123 198.51.100.1 123 1 Regular \"Edge-DDoS-Policy\" ongoing 0 98000 45000000 N/A 0 critical drop \"NTP Amplification Attack\"",
+    "<134>Nov 28 14:22:30 dp-edge-01 DefensePro: 28-11-2026 14:22:30 INFO 300010 DoS \"SYN-Flood-Edge\" TCP 203.0.113.77 51422 198.51.100.10 443 1 Regular \"DMZ-DDoS-Policy\" term 0 0 0 N/A 0 low report \"TCP SYN Flood Terminated\""
+  ]
+}

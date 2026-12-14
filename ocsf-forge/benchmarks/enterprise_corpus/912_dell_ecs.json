@@ -1,0 +1,25 @@
+{
+  "id": "dell_ecs",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Dell ECS Enterprise Object Storage",
+  "description": "Google SecOps [DELL_ECS] (SYSLOG) — Dell ECS Enterprise Object Storage syslog datahead and management audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 08:05:10 ecs-node01.corp.internal ecs-audit: 2026-11-18T08:05:10.118Z severity=INFO service=dataheadsvc namespace=corp-ns bucket=archive-fin user=svc_fin_archive src_ip=10.34.2.18 method=GET object=/2026/Q4/ledger.parquet status=200 bytes=2048192 request_id=ecs-441200 msg=\"Object read completed\"",
+    "<134>Nov 18 08:13:28 ecs-node01.corp.internal ecs-audit: 2026-11-18T08:13:28.405Z severity=INFO service=dataheadsvc namespace=corp-ns bucket=backup-vault user=svc_veeam src_ip=10.40.3.22 method=PUT object=/sql-prod/full_20261118.vbk status=200 bytes=524288000 request_id=ecs-441201 msg=\"Immutable backup object written\"",
+    "<134>Nov 18 08:21:55 ecs-node01.corp.internal ecs-audit: 2026-11-18T08:21:55.814Z severity=WARN service=dataheadsvc namespace=corp-ns bucket=backup-vault user=svc_veeam src_ip=10.40.3.22 method=DELETE object=/sql-prod/full_20261110.vbk status=403 bytes=0 request_id=ecs-441202 msg=\"Delete blocked by ECS retention lock policy\"",
+    "<134>Nov 18 08:30:19 ecs-node01.corp.internal ecs-audit: 2026-11-18T08:30:19.229Z severity=INFO service=mgmt-api namespace=corp-ns bucket=system user=ecs_admin src_ip=10.10.3.14 method=POST object=/object/bucket/archive-hr/policy status=200 bytes=1420 request_id=ecs-441203 msg=\"Updated bucket policy to enforce TLS 1.3\"",
+    "<134>Nov 18 08:38:44 ecs-node01.corp.internal ecs-audit: 2026-11-18T08:38:44.614Z severity=WARN service=authsvc namespace=corp-ns bucket=system user=unknown_user src_ip=10.22.5.91 method=POST object=/login status=401 bytes=0 request_id=ecs-441204 msg=\"Failed ECS management portal authentication\"",
+    "<134>Nov 18 08:47:12 ecs-node01.corp.internal ecs-audit: 2026-11-18T08:47:12.908Z severity=INFO service=dataheadsvc namespace=corp-ns bucket=logs-siem user=svc_cribl src_ip=10.33.2.18 method=PUT object=/2026/11/18/firewall_08.json.gz status=200 bytes=14829102 request_id=ecs-441205 msg=\"Compressed log archive stored\"",
+    "<134>Nov 18 08:55:39 ecs-node01.corp.internal ecs-audit: 2026-11-18T08:55:39.331Z severity=INFO service=mgmt-api namespace=corp-ns bucket=system user=ecs_admin src_ip=10.10.3.14 method=PUT object=/object/user-secret-keys/svc_fin_archive status=200 bytes=512 request_id=ecs-441206 msg=\"Rotated S3 secret key for svc_fin_archive\""
+  ]
+}

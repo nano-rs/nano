@@ -135,6 +135,13 @@ pub struct ReportDefinition {
     /// Owner display name (joined for listing); `None` outside list/get.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
+    /// Execution tenant scope captured at definition creation (migration 422).
+    /// Internal — never serialized into OpenAPI/JSON payloads; `None` for legacy
+    /// rows created before migration 422 (resolved from the owner's `tenant:*`
+    /// roles or deployment default at execution time).
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub tenant_id: Option<String>,
     pub enabled: bool,
     /// Keep at most this many most-recent runs per definition.
     pub retention_runs: i32,
@@ -162,6 +169,8 @@ pub struct ReportDefinitionRow {
     pub owner_id: Uuid,
     #[sqlx(default)]
     pub owner_name: Option<String>,
+    #[sqlx(default)]
+    pub tenant_id: Option<String>,
     pub enabled: bool,
     pub retention_runs: i32,
     pub last_run_at: Option<DateTime<Utc>>,
@@ -192,6 +201,7 @@ impl TryFrom<ReportDefinitionRow> for ReportDefinition {
             cron_expression: row.cron_expression,
             owner_id: row.owner_id,
             owner_name: row.owner_name,
+            tenant_id: row.tenant_id,
             enabled: row.enabled,
             retention_runs: row.retention_runs,
             last_run_at: row.last_run_at,
@@ -382,6 +392,9 @@ pub struct NewReportDefinition {
     pub time_range_seconds: i64,
     pub cron_expression: String,
     pub owner_id: Uuid,
+    /// Creator's authoritative tenant identifier (captured from `AuthContext` at
+    /// creation; `None` defaults to owner-role / deployment-default resolution).
+    pub tenant_id: Option<String>,
     pub enabled: bool,
     pub retention_runs: i32,
 }

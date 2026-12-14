@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_panos_threat_csv",
+  "category": "firewalls_ngfw",
+  "vendor": "Palo Alto PAN-OS Threat",
+  "description": "Enterprise firewalls ngfw telemetry (TSV/CSV/Pipe/ELFF) for Palo Alto PAN-OS Threat [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<14>Nov 28 14:22:01 pa-5220-01 1,2026/11/28 14:22:01,013101000123,THREAT,vulnerability,2561,2026/11/28 14:22:01,203.0.113.77,198.51.100.10,203.0.113.77,10.20.2.10,\"Allow Inbound HTTPS\",,,ssl,vsys1,untrust,dmz,ethernet1/1,ethernet1/3,LogForward,2026/11/28 14:22:01,91001,1,51422,443,51422,443,0x402000,tcp,reset-both,\"/api/v1/login\",HTTP SQL Injection Attempt(34512),any,high,client-to-server,750001,0x8000000000000000,US,US,0,,1001,-1,,,0,0,0,0,,pa-5220-01",
+    "<14>Nov 28 14:22:05 pa-5220-01 1,2026/11/28 14:22:05,013101000123,THREAT,spyware,2561,2026/11/28 14:22:05,10.20.8.41,203.0.113.199,192.0.2.10,203.0.113.199,\"Allow Web Egress\",corp\\eve,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:05,91002,1,50100,8080,40100,8080,0x402000,tcp,reset-both,\"c2.example.net/beacon\",CobaltStrike.Gen Command and Control Traffic(86124),command-and-control,critical,client-to-server,750002,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,,1002,-1,,,0,0,0,0,,pa-5220-01",
+    "<14>Nov 28 14:22:10 pa-5220-01 1,2026/11/28 14:22:10,013101000123,THREAT,virus,2561,2026/11/28 14:22:10,10.20.1.16,203.0.113.88,192.0.2.10,203.0.113.88,\"Allow Web Egress\",corp\\bob,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:10,91003,1,51499,80,41499,80,0x402000,tcp,reset-both,\"invoice_dropper.exe\",Win32/Trojan.Agent.Gen(2941102),malware,critical,server-to-client,750003,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,,1003,-1,,,0,0,0,0,,pa-5220-01",
+    "<14>Nov 28 14:22:15 pa-5220-01 1,2026/11/28 14:22:15,013101000123,THREAT,url,2561,2026/11/28 14:22:15,10.20.2.25,192.0.2.66,192.0.2.10,192.0.2.66,\"Allow Web Egress\",corp\\dave,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:15,91004,1,49102,443,39102,443,0x402000,tcp,block-url,\"phish.example.org/signin\",URL Filtering Block(9999),phishing,medium,client-to-server,750004,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,,1004,-1,,,0,0,0,0,,pa-5220-01",
+    "<14>Nov 28 14:22:20 pa-5220-01 1,2026/11/28 14:22:20,013101000123,THREAT,vulnerability,2561,2026/11/28 14:22:20,192.0.2.88,198.51.100.12,192.0.2.88,10.20.2.12,\"Allow Inbound Web\",,,web-browsing,vsys1,untrust,dmz,ethernet1/1,ethernet1/3,LogForward,2026/11/28 14:22:20,91005,1,48811,443,48811,443,0x402000,tcp,drop,\"/\",Apache Log4j Remote Code Execution(91991),any,critical,client-to-server,750005,0x8000000000000000,US,US,0,,1005,-1,,,0,0,0,0,,pa-5220-01",
+    "<14>Nov 28 14:22:25 pa-5220-01 1,2026/11/28 14:22:25,013101000123,THREAT,spyware,2561,2026/11/28 14:22:25,10.20.5.33,192.0.2.53,192.0.2.10,192.0.2.53,\"Allow Corporate DNS\",corp\\diana,,dns,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:25,91006,1,53099,53,43099,53,0x402000,udp,sinkhole,\"dga8821.example.net\",Suspicious DNS Query(12000001),malware,high,client-to-server,750006,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,,1006,-1,,,0,0,0,0,,pa-5220-01",
+    "<14>Nov 28 14:22:30 pa-5220-01 1,2026/11/28 14:22:30,013101000123,THREAT,wildfire-virus,2561,2026/11/28 14:22:30,10.20.1.40,203.0.113.91,192.0.2.10,203.0.113.91,\"Allow Web Egress\",corp\\frank,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:30,91007,1,55321,443,45321,443,0x402000,tcp,alert,\"macro_doc.xlsm\",WildFire-Malware(800123),malware,high,server-to-client,750007,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,,1007,-1,,,0,0,0,0,,pa-5220-01"
+  ]
+}

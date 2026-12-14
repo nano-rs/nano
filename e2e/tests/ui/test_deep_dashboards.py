@@ -22,7 +22,7 @@ Not offered by the product (so not tested): duplicating a whole dashboard
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -103,16 +103,16 @@ def _window_preset_72h(soc: SocData) -> dict[str, Any]:
 # rendering can be checked against the seeded truth.
 def _builder_panels(soc: SocData) -> list[tuple[str, str, str]]:
     return [
-        ("single_value", "Failed logons", f'source_type="{soc.auth}" status="Failure" | stats count'),
-        ("line", "Logons per hour", f'source_type="{soc.auth}" | timechart span=1h count'),
-        ("area", "Flows per hour", f'source_type="{soc.net}" | timechart span=1h count'),
-        ("bar", "Flows by port", f'source_type="{soc.net}" | stats count by dst_endpoint.port'),
-        ("pie", "Logon outcome", f'source_type="{soc.auth}" | stats count by status'),
-        ("table", "Logons by user", f'source_type="{soc.auth}" | stats count by actor.user.name | sort -count'),
-        ("ranked_bar", "Top domains", f'source_type="{soc.dns}" | top 5 query.hostname'),
-        ("timeline", "Process launches", f'source_type="{soc.proc}" | table timestamp, device.hostname, process.name | head 20'),
+        ("single_value", "Failed logons", f'metadata.log_source="{soc.auth}" status="Failure" | stats count'),
+        ("line", "Logons per hour", f'metadata.log_source="{soc.auth}" | timechart span=1h count'),
+        ("area", "Flows per hour", f'metadata.log_source="{soc.net}" | timechart span=1h count'),
+        ("bar", "Flows by port", f'metadata.log_source="{soc.net}" | stats count by dst_endpoint.port'),
+        ("pie", "Logon outcome", f'metadata.log_source="{soc.auth}" | stats count by status'),
+        ("table", "Logons by user", f'metadata.log_source="{soc.auth}" | stats count by actor.user.name | sort -count'),
+        ("ranked_bar", "Top domains", f'metadata.log_source="{soc.dns}" | top 5 query.hostname'),
+        ("timeline", "Process launches", f'metadata.log_source="{soc.proc}" | table timestamp, device.hostname, process.name | head 20'),
         ("transaction", "Brute-force session",
-         f'source_type="{soc.auth}" actor.user.name="judy.chen" status="Failure" '
+         f'metadata.log_source="{soc.auth}" actor.user.name="judy.chen" status="Failure" '
          f'| transaction device.hostname maxspan=30m'),
     ]
 
@@ -183,9 +183,9 @@ def test_build_a_dashboard_from_scratch_with_every_panel_type(analyst, soc: SocD
 def test_edit_duplicate_delete_move_and_resize_panels(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
     panels = [
-        _p("p1", "Logons", f'source_type="{soc.auth}" | stats count', "single_value"),
-        _p("p2", "By port", f'source_type="{soc.net}" | stats count by dst_endpoint.port', "bar"),
-        _p("p3", "By user", f'source_type="{soc.auth}" | stats count by actor.user.name', "table"),
+        _p("p1", "Logons", f'metadata.log_source="{soc.auth}" | stats count', "single_value"),
+        _p("p2", "By port", f'metadata.log_source="{soc.net}" | stats count by dst_endpoint.port', "bar"),
+        _p("p3", "By user", f'metadata.log_source="{soc.auth}" | stats count by actor.user.name', "table"),
     ]
     items = [{"i": "p1", "x": 0, "y": 0, "w": 4, "h": 3}, {"i": "p2", "x": 4, "y": 0, "w": 4, "h": 3},
              {"i": "p3", "x": 8, "y": 0, "w": 4, "h": 3}]
@@ -200,7 +200,7 @@ def test_edit_duplicate_delete_move_and_resize_panels(analyst, soc: SocData, tim
     page.click({"role": "menuitem", "name": "Edit panel"})
     page.wait_text("Edit Panel", exact=True)
     page.fill(uilib.field({"placeholder": "Enter panel title"}, "Failed logons"))
-    new_query = f'source_type="{soc.auth}" status="Failure" | stats count'
+    new_query = f'metadata.log_source="{soc.auth}" status="Failure" | stats count'
     page.editor_fill({"css": '[data-testid="panel-editor-query"] .cm-content'}, new_query)
     page.click({"role": "button", "name": "Update panel", "exact": True})
     page.wait_for(_panel_titled("Failed logons"))
@@ -250,8 +250,8 @@ def test_edit_duplicate_delete_move_and_resize_panels(analyst, soc: SocData, tim
 def test_time_range_refresh_autorefresh_and_drilldown(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
     panels = [
-        _p("count", "Auth events", f'source_type="{soc.auth}" | stats count', "single_value"),
-        _p("users", "Failures by user", f'source_type="{soc.auth}" status="Failure" | stats count by actor.user.name',
+        _p("count", "Auth events", f'metadata.log_source="{soc.auth}" | stats count', "single_value"),
+        _p("users", "Failures by user", f'metadata.log_source="{soc.auth}" status="Failure" | stats count by actor.user.name',
            "table"),
     ]
     items = [{"i": "count", "x": 0, "y": 0, "w": 4, "h": 3}, {"i": "users", "x": 4, "y": 0, "w": 8, "h": 4}]
@@ -268,7 +268,7 @@ def test_time_range_refresh_autorefresh_and_drilldown(analyst, soc: SocData, tim
     page.click({"css": '[data-testid="time-preset"][data-preset="Last hour"]'})
     eventually(lambda: page.requests_containing("/api/dashboards/panel/query", since_ms=since), timeout=30,
                interval=0.5, desc="panel queries after the time change", ok=lambda r: len(r) >= 2)
-    want = int(client.search(f'source_type="{soc.auth}"', limit=1, minutes_back=60)["total_count"])
+    want = int(client.search(f'metadata.log_source="{soc.auth}"', limit=1, minutes_back=60)["total_count"])
     assert want > 0, "no seeded auth event in the last hour (a stale kept stack: re-seed with --fresh)"
     got = eventually(lambda: int(float(page.attr(single, "data-value") or -1)), timeout=30, interval=0.5,
                      desc="the last-hour count", ok=lambda v: abs(v - want) <= 1)
@@ -310,7 +310,7 @@ def test_time_range_refresh_autorefresh_and_drilldown(analyst, soc: SocData, tim
 
 def test_panel_open_in_search_carries_the_query(analyst, soc: SocData) -> None:
     page = analyst.page
-    query = f'source_type="{soc.net}" | stats count by dst_endpoint.port'
+    query = f'metadata.log_source="{soc.net}" | stats count by dst_endpoint.port'
     dash = _create(analyst, f"deep_open_{soc.tag}", [_p("p", "Ports", query, "bar")],
                    [{"i": "p", "x": 0, "y": 0, "w": 6, "h": 4}], autoRun=True,
                    defaultTimeRange={"type": "preset", "preset": "Last 7 days"})
@@ -330,7 +330,7 @@ def test_panel_open_in_search_carries_the_query(analyst, soc: SocData) -> None:
 
 def test_export_import_share_settings_and_delete(analyst, soc: SocData, tmp_path, timeline) -> None:
     page, client = analyst.page, analyst.client
-    panels = [_p("p", "DNS by domain", f'source_type="{soc.dns}" | stats count by query.hostname', "pie")]
+    panels = [_p("p", "DNS by domain", f'metadata.log_source="{soc.dns}" | stats count by query.hostname', "pie")]
     name = f"deep_export_{soc.tag}"
     dash = _create(analyst, name, panels, [{"i": "p", "x": 0, "y": 0, "w": 6, "h": 4}])
     page.goto(f"/dashboards/{dash['id']}")
@@ -395,9 +395,9 @@ def test_export_import_share_settings_and_delete(analyst, soc: SocData, tmp_path
 def test_empty_and_error_panels_render_cleanly(analyst, soc: SocData, timeline) -> None:
     page = analyst.page
     panels = [
-        _p("empty", "Nothing here", f'source_type="{soc.auth}" actor.user.name="nobody-{soc.tag}" | stats count by device.hostname', "table"),
-        _p("broken", "Broken", f'source_type="{soc.auth}" | stats count by', "bar"),
-        _p("ok", "Fine", f'source_type="{soc.auth}" | stats count', "single_value"),
+        _p("empty", "Nothing here", f'metadata.log_source="{soc.auth}" actor.user.name="nobody-{soc.tag}" | stats count by device.hostname', "table"),
+        _p("broken", "Broken", f'metadata.log_source="{soc.auth}" | stats count by', "bar"),
+        _p("ok", "Fine", f'metadata.log_source="{soc.auth}" | stats count', "single_value"),
     ]
     items = [{"i": p["id"], "x": 4 * i, "y": 0, "w": 4, "h": 3} for i, p in enumerate(panels)]
     dash = _create(analyst, f"deep_states_{soc.tag}", panels, items, autoRun=True,

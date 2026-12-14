@@ -1,0 +1,23 @@
+{
+  "id": "redis_acl_syslog",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Redis Acl Syslog",
+  "description": "Enterprise databases storage mainframe ot telemetry (Syslog prose) for Redis Acl Syslog [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 redis-prod-01 redis-server[2401]: 2401:M 28 Nov 2026 14:22:01.123 # ACL log: reason=auth context=toplevel object=AUTH username=default client=id=412 addr=203.0.113.77:51422 laddr=10.20.9.35:6379 cmd=auth",
+    "<132>Nov 28 14:22:05 redis-prod-01 redis-server[2401]: 2401:M 28 Nov 2026 14:22:05.234 # ACL log: reason=command context=toplevel object=FLUSHALL username=svc_cache client=id=415 addr=10.20.3.12:47210 laddr=10.20.9.35:6379 cmd=flushall",
+    "<132>Nov 28 14:22:10 redis-prod-01 redis-server[2401]: 2401:M 28 Nov 2026 14:22:10.345 # ACL log: reason=key context=toplevel object=secret:jwt:signing_key username=svc_analytics client=id=418 addr=10.20.3.15:52110 laddr=10.20.9.35:6379 cmd=get",
+    "<132>Nov 28 14:22:15 redis-prod-01 redis-server[2401]: 2401:M 28 Nov 2026 14:22:15.456 # ACL log: reason=command context=toplevel object=CONFIG username=eve client=id=420 addr=10.20.8.41:50100 laddr=10.20.9.35:6379 cmd=config",
+    "<132>Nov 28 14:22:20 redis-prod-01 redis-server[2401]: 2401:M 28 Nov 2026 14:22:20.567 # ACL log: reason=auth context=toplevel object=AUTH username=admin client=id=422 addr=192.0.2.88:60112 laddr=10.20.9.35:6379 cmd=auth",
+    "<134>Nov 28 14:22:25 redis-prod-01 redis-server[2401]: 2401:M 28 Nov 2026 14:22:25.678 * ACL user secadmin authenticated successfully from client=id=425 addr=10.20.0.5:54120 laddr=10.20.9.35:6379",
+    "<132>Nov 28 14:22:30 redis-prod-01 redis-server[2401]: 2401:M 28 Nov 2026 14:22:30.789 # ACL log: reason=command context=toplevel object=SLAVEOF username=svc_app client=id=428 addr=10.20.3.12:47225 laddr=10.20.9.35:6379 cmd=slaveof"
+  ]
+}

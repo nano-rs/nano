@@ -201,7 +201,7 @@ function CellValue({ value, type }: { value: unknown; type: string }) {
 
   if (typeof value === 'object') {
     return (
-      <code className="text-xs bg-muted/30 px-1 py-0.5 rounded text-purple-400 truncate block">
+      <code className="text-xs bg-muted/30 px-1 py-0.5 rounded text-purple-700 dark:text-purple-400 truncate block">
         {JSON.stringify(value)}
       </code>
     );
@@ -210,7 +210,7 @@ function CellValue({ value, type }: { value: unknown; type: string }) {
   if (type === 'boolean') {
     const boolValue = value === true || value === 'true' || value === '1';
     return (
-      <Badge variant="outline" className={`text-xs rounded ${boolValue ? 'text-green-400 border-green-500/30' : 'text-red-400 border-red-500/30'}`}>
+      <Badge variant="outline" className={`text-xs rounded ${boolValue ? 'text-green-700 dark:text-green-400 border-green-500/30' : 'text-red-700 dark:text-red-400 border-red-500/30'}`}>
         {boolValue ? 'true' : 'false'}
       </Badge>
     );
@@ -228,7 +228,7 @@ function CellValue({ value, type }: { value: unknown; type: string }) {
   }
 
   if (type === 'integer' || type === 'float') {
-    return <span className="text-yellow-400 font-mono">{String(value)}</span>;
+    return <span className="text-amber-700 dark:text-yellow-400 font-mono">{String(value)}</span>;
   }
 
   const strValue = String(value);

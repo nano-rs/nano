@@ -1,0 +1,24 @@
+{
+  "id": "crlf_firewall_csv",
+  "category": "wire_format_edge_cases",
+  "vendor": "Crlf Firewall CSV",
+  "description": "Enterprise wire format edge cases telemetry (TSV/CSV/Pipe/ELFF) for Crlf Firewall CSV [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "﻿timestamp,device,action,proto,src_ip,src_port,dst_ip,dst_port,bytes_in,bytes_out,rule_name,comment",
+    "2026-11-28T14:22:01Z,fw-branch-01,ALLOW,TCP,10.20.1.15,51422,198.51.100.44,443,1420,18900,\"Allow-Web,TLS\",\"User alice, standard HTTPS\"",
+    "2026-11-28T14:22:05Z,fw-branch-01,DENY,TCP,203.0.113.77,48210,198.51.100.12,22,60,0,\"Block-SSH-WAN\",\"Repeated scan, \"\"brute\"\" flag\"",
+    "2026-11-28T14:22:10Z,fw-branch-01,ALLOW,UDP,10.20.1.18,53011,192.0.2.53,53,84,212,\"Allow-DNS,Core\",\"Internal resolver query\"",
+    "2026-11-28T14:22:15Z,fw-branch-02,DROP,TCP,2001:db8:dead::77,54321,2001:db8:10::10,445,80,0,\"Drop-SMB-v6\",\"Blocked inbound SMB, v6\"",
+    "2026-11-28T14:22:20Z,fw-branch-02,ALLOW,TCP,2001:db8:10::15,61204,2001:db8:20::44,443,2048,24576,\"Allow-Web,v6\",\"Dual-stack egress\"",
+    "2026-11-28T14:22:25Z,fw-branch-01,DENY,TCP,10.20.5.33,49880,203.0.113.199,8080,128,0,\"Block-C2,ThreatFeed\",\"Matched IOC \"\"c2.example.net\"\"\"",
+    "2026-11-28T14:22:30Z,fw-branch-01,ALLOW,TCP,10.20.3.12,47210,10.20.9.20,5432,8192,65536,\"Allow-DB,Prod\",\"App tier to Postgres\""
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "evision_fircosoft",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Evision FircoSoft",
+  "description": "Google SecOps [EVISION_FIRCOSOFT] (SYSLOG) — Evision / Accuity FircoSoft sanctions screening audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 20:00:05 firco01.corp.internal fircosoft: 2026-11-15T20:00:05Z module=FircoContinuity event=SCREENING_HIT user=a.morgan src_ip=10.34.2.55 tx_ref=TXN-20261115-8840 list=OFAC_SDN decision=ESCALATED score=96",
+    "<134>Nov 16 20:13:18 firco01.corp.internal fircosoft: 2026-11-16T20:13:18Z module=FircoContinuity event=FALSE_POSITIVE_CLEARED user=b.patel src_ip=10.40.8.23 tx_ref=TXN-20261115-8841 list=EU_SANCTIONS decision=RELEASED score=82",
+    "<134>Nov 17 20:26:31 firco01.corp.internal fircosoft: 2026-11-17T20:26:31Z module=FircoTrust event=WATCHLIST_UPDATED user=c.rivera src_ip=10.44.2.18 tx_ref=TXN-20261115-8842 list=UN_CONSOLIDATED decision=COMPLETED score=100",
+    "<134>Nov 18 20:39:44 firco01.corp.internal fircosoft: 2026-11-18T20:39:44Z module=FircoContinuity event=SCREENING_HIT user=d.kim src_ip=10.50.2.14 tx_ref=TXN-20261115-8843 list=PEP_GLOBAL decision=HELD score=91",
+    "<134>Nov 19 20:52:57 firco01.corp.internal fircosoft: 2026-11-19T20:52:57Z module=FircoAdmin event=USER_LOGIN user=e.vance src_ip=10.60.4.12 tx_ref=TXN-20261115-8844 list=SYSTEM decision=SUCCESS score=0",
+    "<134>Nov 15 20:06:11 firco01.corp.internal fircosoft: 2026-11-15T20:06:11Z module=FircoContinuity event=BLOCK_CONFIRMED user=f.okonkwo src_ip=10.64.9.31 tx_ref=TXN-20261115-8845 list=OFAC_SDN decision=BLOCKED score=99",
+    "<134>Nov 16 20:19:24 firco01.corp.internal fircosoft: 2026-11-16T20:19:24Z module=FircoAdmin event=RULE_MODIFIED user=g.chen src_ip=10.70.4.19 tx_ref=TXN-20261115-8846 list=FUZZY_MATCH_CFG decision=SUCCESS score=0"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "suricata_eve_polymorphic_json",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Suricata Eve Polymorphic",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (JSON) for Suricata Eve Polymorphic [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01.123456+0000\",\"flow_id\":1001001,\"in_iface\":\"eth0\",\"event_type\":\"alert\",\"src_ip\":\"10.20.8.41\",\"src_port\":50100,\"dest_ip\":\"203.0.113.199\",\"dest_port\":443,\"proto\":\"TCP\",\"alert\":{\"action\":\"blocked\",\"gid\":1,\"signature_id\":2034101,\"rev\":3,\"signature\":\"ET MALWARE Cobalt Strike Beacon Activity\",\"category\":\"A Network Trojan was detected\",\"severity\":1}}",
+    "{\"timestamp\":\"2026-11-28T14:22:03.234567+0000\",\"flow_id\":1001002,\"in_iface\":\"eth0\",\"event_type\":\"http\",\"src_ip\":\"10.20.1.15\",\"src_port\":51422,\"dest_ip\":\"198.51.100.44\",\"dest_port\":443,\"proto\":\"TCP\",\"http\":{\"hostname\":\"api.example.com\",\"url\":\"/v1/users\",\"http_user_agent\":\"Mozilla/5.0\",\"http_method\":\"GET\",\"protocol\":\"HTTP/1.1\",\"status\":200,\"length\":4821}}",
+    "{\"timestamp\":\"2026-11-28T14:22:06.345678+0000\",\"flow_id\":1001003,\"in_iface\":\"eth0\",\"event_type\":\"dns\",\"src_ip\":\"10.20.8.41\",\"src_port\":53099,\"dest_ip\":\"192.0.2.53\",\"dest_port\":53,\"proto\":\"UDP\",\"dns\":{\"type\":\"query\",\"id\":41021,\"rrname\":\"c2.example.net\",\"rrtype\":\"A\",\"tx_id\":0}}",
+    "{\"timestamp\":\"2026-11-28T14:22:09.456789+0000\",\"flow_id\":1001004,\"in_iface\":\"eth0\",\"event_type\":\"tls\",\"src_ip\":\"10.20.8.41\",\"src_port\":50100,\"dest_ip\":\"203.0.113.199\",\"dest_port\":443,\"proto\":\"TCP\",\"tls\":{\"subject\":\"CN=c2.example.net\",\"issuerdn\":\"CN=c2.example.net\",\"sni\":\"c2.example.net\",\"version\":\"TLS 1.2\",\"ja3\":{\"hash\":\"a0e9f5d64349fb13191bc781f81f42e1\"},\"ja3s\":{\"hash\":\"fd4bc6cea4877646ccd62f0792ec0b62\"}}}",
+    "{\"timestamp\":\"2026-11-28T14:22:12.567890+0000\",\"flow_id\":1001005,\"in_iface\":\"eth0\",\"event_type\":\"flow\",\"src_ip\":\"10.20.3.12\",\"src_port\":47210,\"dest_ip\":\"10.20.9.20\",\"dest_port\":5432,\"proto\":\"TCP\",\"app_proto\":\"pgsql\",\"flow\":{\"pkts_toserver\":28,\"pkts_toclient\":40,\"bytes_toserver\":10240,\"bytes_toclient\":31940,\"start\":\"2026-11-28T14:22:00.000000+0000\",\"end\":\"2026-11-28T14:22:12.500000+0000\",\"state\":\"closed\"}}",
+    "{\"timestamp\":\"2026-11-28T14:22:16.678901+0000\",\"flow_id\":1001006,\"in_iface\":\"eth0\",\"event_type\":\"alert\",\"src_ip\":\"203.0.113.77\",\"src_port\":51422,\"dest_ip\":\"198.51.100.10\",\"dest_port\":443,\"proto\":\"TCP\",\"alert\":{\"action\":\"blocked\",\"gid\":1,\"signature_id\":2034647,\"rev\":2,\"signature\":\"ET EXPLOIT Apache Log4j RCE Attempt (JNDI)\",\"category\":\"Attempted Administrator Privilege Gain\",\"severity\":1}}",
+    "{\"timestamp\":\"2026-11-28T14:22:20.789012+0000\",\"flow_id\":1001007,\"in_iface\":\"eth0\",\"event_type\":\"http\",\"src_ip\":\"203.0.113.77\",\"src_port\":51422,\"dest_ip\":\"198.51.100.10\",\"dest_port\":443,\"proto\":\"TCP\",\"http\":{\"hostname\":\"app.example.com\",\"url\":\"/api/v1/login\",\"http_user_agent\":\"sqlmap/1.8\",\"http_method\":\"POST\",\"protocol\":\"HTTP/1.1\",\"status\":403,\"length\":312}}",
+    "{\"timestamp\":\"2026-11-28T14:22:24.890123+0000\",\"flow_id\":1001008,\"in_iface\":\"eth0\",\"event_type\":\"dns\",\"src_ip\":\"10.20.1.18\",\"src_port\":53011,\"dest_ip\":\"192.0.2.53\",\"dest_port\":53,\"proto\":\"UDP\",\"dns\":{\"type\":\"answer\",\"id\":41022,\"rrname\":\"cdn.example.org\",\"rrtype\":\"AAAA\",\"rcode\":\"NOERROR\",\"rdata\":\"2001:db8::10\"}}",
+    "{\"timestamp\":\"2026-11-28T14:22:28.901234+0000\",\"flow_id\":1001009,\"in_iface\":\"eth0\",\"event_type\":\"tls\",\"src_ip\":\"10.20.1.15\",\"src_port\":51422,\"dest_ip\":\"198.51.100.44\",\"dest_port\":443,\"proto\":\"TCP\",\"tls\":{\"subject\":\"CN=api.example.com\",\"issuerdn\":\"CN=Example Root CA\",\"sni\":\"api.example.com\",\"version\":\"TLS 1.3\",\"ja3\":{\"hash\":\"b32309a26951912be7dba376398abc3b\"},\"ja3s\":{\"hash\":\"eb1d94daa7e0344597e756a1fb6e7054\"}}}",
+    "{\"timestamp\":\"2026-11-28T14:22:32.012345+0000\",\"flow_id\":1001010,\"in_iface\":\"eth0\",\"event_type\":\"alert\",\"src_ip\":\"10.20.5.33\",\"src_port\":49880,\"dest_ip\":\"10.20.9.5\",\"dest_port\":445,\"proto\":\"TCP\",\"alert\":{\"action\":\"allowed\",\"gid\":1,\"signature_id\":2024218,\"rev\":4,\"signature\":\"ET EXPLOIT Possible ETERNALBLUE MS17-010 Echo Response\",\"category\":\"Attempted Administrator Privilege Gain\",\"severity\":1}}"
+  ]
+}

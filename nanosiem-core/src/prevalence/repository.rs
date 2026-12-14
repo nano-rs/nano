@@ -685,12 +685,15 @@ impl PrevalenceRepository {
 
     /// Single-shot dict query for a bounded chunk. Caller must ensure
     /// `chunk.len() <= DICT_QUERY_CHUNK`.
-    async fn get_bulk_prevalence_via_dict_chunk(
+    /// Mythos f038: build the dict-backed bulk prevalence query with the
+    /// artifact list bound via `?` so log values containing `?` or `?fields`
+    /// never act as clickhouse-rs placeholders.
+    pub(crate) fn bulk_prevalence_via_dict_query(
         &self,
         artifacts: &[String],
         kind: DictArtifactKind,
         time_window: TimeWindow,
-    ) -> Result<Vec<DictPrevalenceRow>, clickhouse::error::Error> {
+    ) -> clickhouse::query::Query {
         let dict_name = kind.dict_name();
         let key_expr = kind.key_expr();
         // `output_artifact_expr` decides what we return for the `artifact`
@@ -711,12 +714,6 @@ impl PrevalenceRepository {
             TimeWindow::ThirtyDays => "toDateTime64(0, 6)",
         };
 
-        let artifact_list: String = artifacts
-            .iter()
-            .map(|a| format!("'{}'", escape_sql_string(a)))
-            .collect::<Vec<_>>()
-            .join(",");
-
         let query = format!(
             r#"
             WITH base AS (
@@ -728,7 +725,7 @@ impl PrevalenceRepository {
                     dictGetOrDefault('{dict_name}', 'first_seen', {key_expr}, toDateTime64(0, 6)) AS first_seen_dt,
                     dictGetOrDefault('{dict_name}', 'last_seen', {key_expr}, toDateTime64(0, 6)) AS last_seen_dt,
                     dictGetOrDefault('{dict_name}', 'total_occurrences', {key_expr}, toUInt64(0)) AS total_occurrences
-                FROM (SELECT arrayJoin([{artifact_list}]) AS artifact)
+                FROM (SELECT arrayJoin(?) AS artifact)
             )
             SELECT
                 {output_artifact_expr} AS artifact,
@@ -742,17 +739,27 @@ impl PrevalenceRepository {
             dict_name = dict_name,
             key_expr = key_expr,
             cutoff_sql = cutoff_sql,
-            artifact_list = artifact_list,
             output_artifact_expr = output_artifact_expr,
         );
 
+        self.client.query(&query).bind(artifacts)
+    }
+
+    async fn get_bulk_prevalence_via_dict_chunk(
+        &self,
+        artifacts: &[String],
+        kind: DictArtifactKind,
+        time_window: TimeWindow,
+    ) -> Result<Vec<DictPrevalenceRow>, clickhouse::error::Error> {
         debug!(
             "Executing dict-based prevalence query for {} {:?} artifacts",
             artifacts.len(),
             kind
         );
 
-        self.client.query(&query).fetch_all().await
+        self.bulk_prevalence_via_dict_query(artifacts, kind, time_window)
+            .fetch_all()
+            .await
     }
 
     /// NAN-1705 (D4b): fresh bulk prevalence straight from the per-entity
@@ -797,15 +804,15 @@ impl PrevalenceRepository {
         Ok(all_rows)
     }
 
-    /// Single-shot summary query for a bounded chunk. Caller must ensure
-    /// `chunk.len() <= DICT_QUERY_CHUNK`.
-    async fn get_bulk_summary_prevalence_chunk(
+    /// Mythos f038: build the summary-based bulk prevalence query with the
+    /// normalized artifact list bound via `IN ?`.
+    pub(crate) fn bulk_summary_prevalence_query(
         &self,
         artifacts: &[String],
         kind: DictArtifactKind,
         time_window: TimeWindow,
         scope: &ArtifactScope,
-    ) -> Result<Vec<DictPrevalenceRow>, clickhouse::error::Error> {
+    ) -> clickhouse::query::Query {
         // Same window-cutoff mapping as `get_bulk_prevalence_via_dict_chunk`
         // (1h is defense-in-depth-coerced to 24h; search rejects it upstream).
         let cutoff_sql = match time_window {
@@ -816,15 +823,13 @@ impl PrevalenceRepository {
 
         // Summary storage is MV-lowercased for hash/domain; raw for IP —
         // mirrors `DictArtifactKind::key_expr`.
-        let normalize = |a: &String| match kind {
-            DictArtifactKind::Hash | DictArtifactKind::Domain => a.to_lowercase(),
-            DictArtifactKind::Ip => a.clone(),
-        };
-        let artifact_list: String = artifacts
+        let normalized: Vec<String> = artifacts
             .iter()
-            .map(|a| format!("'{}'", escape_sql_string(normalize(a))))
-            .collect::<Vec<_>>()
-            .join(",");
+            .map(|a| match kind {
+                DictArtifactKind::Hash | DictArtifactKind::Domain => a.to_lowercase(),
+                DictArtifactKind::Ip => a.clone(),
+            })
+            .collect();
 
         let restricted = !scope.is_unrestricted();
         let (table, key_col, state_col, extra_where) = match kind {
@@ -879,7 +884,7 @@ impl PrevalenceRepository {
                     max(last_seen) AS ls,
                     toUInt64(sum(total_count)) AS occ
                 FROM {table}
-                WHERE {source_filter}{extra_where}{key_col} IN ({artifact_list})
+                WHERE {source_filter}{extra_where}{key_col} IN ?
                 GROUP BY {key_col}
             )
             WHERE hc < 1000 AND ls >= {cutoff_sql}
@@ -889,17 +894,30 @@ impl PrevalenceRepository {
             table = table,
             extra_where = extra_where,
             source_filter = source_filter,
-            artifact_list = artifact_list,
             cutoff_sql = cutoff_sql,
         );
 
+        self.scoped_query(&query, scope.deny_bind_values()).bind(normalized)
+    }
+
+    /// Single-shot summary query for a bounded chunk. Caller must ensure
+    /// `chunk.len() <= DICT_QUERY_CHUNK`.
+    async fn get_bulk_summary_prevalence_chunk(
+        &self,
+        artifacts: &[String],
+        kind: DictArtifactKind,
+        time_window: TimeWindow,
+        scope: &ArtifactScope,
+    ) -> Result<Vec<DictPrevalenceRow>, clickhouse::error::Error> {
         debug!(
             "Executing summary-based prevalence rescue query for {} {:?} artifacts",
             artifacts.len(),
             kind
         );
 
-        self.scoped_query(&query, scope.deny_bind_values()).fetch_all().await
+        self.bulk_summary_prevalence_query(artifacts, kind, time_window, scope)
+            .fetch_all()
+            .await
     }
 
     /// Get rare artifacts (below threshold) that were active within the window.
@@ -1562,6 +1580,66 @@ impl PrevalenceRepository {
         }
     }
 
+    /// Mythos f038: build a daily-counts query with the artifact list bound via
+    /// `IN ?` so log/artifact values containing `?` or `?fields` never act as
+    /// clickhouse-rs placeholders.
+    pub(crate) fn daily_counts_query(
+        &self,
+        values: &[String],
+        kind: DictArtifactKind,
+        time_window: TimeWindow,
+        scope: &ArtifactScope,
+    ) -> clickhouse::query::Query {
+        let cutoff = Self::get_cutoff_time(time_window);
+        let cutoff_str = crate::sql_hygiene::format_ch_bound(&cutoff).to_string();
+
+        // Storage is MV-lowercased for hash/domain; raw for IP (audit P9).
+        let normalized: Vec<String> = values
+            .iter()
+            .map(|v| match kind {
+                DictArtifactKind::Hash | DictArtifactKind::Domain => v.to_lowercase(),
+                DictArtifactKind::Ip => v.clone(),
+            })
+            .collect();
+
+        let (key_col, agg_table, source_agg_table) = match kind {
+            DictArtifactKind::Hash => (
+                "file_hash",
+                self.hash_prevalence_table.as_str(),
+                self.hash_prevalence_source_agg.as_str(),
+            ),
+            DictArtifactKind::Domain => (
+                "domain",
+                self.domain_prevalence_table.as_str(),
+                self.domain_prevalence_source_agg.as_str(),
+            ),
+            DictArtifactKind::Ip => (
+                "ip",
+                self.ip_prevalence_table.as_str(),
+                self.ip_prevalence_source_agg.as_str(),
+            ),
+        };
+        let (table, source_filter) = match Self::attributed_source_filter(scope) {
+            Some(filter) => (source_agg_table, filter),
+            None => (agg_table, "1 = 1".to_string()),
+        };
+        let query = format!(
+            r#"
+            SELECT
+                {key_col},
+                toString(toDate(time_bucket)) AS day,
+                sum(total_count) AS daily_count
+            FROM {table}
+            PREWHERE time_bucket >= toDateTime('{cutoff_str}')
+            WHERE {source_filter} AND {key_col} IN ?
+            GROUP BY {key_col}, day
+            ORDER BY {key_col}, day
+            "#
+        );
+
+        self.scoped_query(&query, scope.deny_bind_values()).bind(normalized)
+    }
+
     /// Get daily breakdown for a set of hashes
     #[instrument(skip(self, hashes, scope))]
     pub async fn get_hash_daily_counts(
@@ -1573,43 +1651,13 @@ impl PrevalenceRepository {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
-
-        let cutoff = Self::get_cutoff_time(time_window);
-        let cutoff_str = crate::sql_hygiene::format_ch_bound(&cutoff).to_string();
-
-        let hash_list: String = hashes
-            .iter()
-            .map(|h| format!("'{}'", escape_sql_string(h.to_lowercase())))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let (table, source_filter) = match Self::attributed_source_filter(scope) {
-            Some(filter) => (self.hash_prevalence_source_agg.as_str(), filter),
-            None => (self.hash_prevalence_table.as_str(), "1 = 1".to_string()),
-        };
-        let query = format!(
-            r#"
-            SELECT
-                file_hash,
-                toString(toDate(time_bucket)) AS day,
-                sum(total_count) AS daily_count
-            FROM {hash_prevalence_table}
-            PREWHERE time_bucket >= toDateTime('{cutoff_str}')
-            WHERE {source_filter} AND file_hash IN ({hash_list})
-            GROUP BY file_hash, day
-            ORDER BY file_hash, day
-            "#,
-            hash_prevalence_table = table,
-            source_filter = source_filter,
-            cutoff_str = cutoff_str,
-            hash_list = hash_list
-        );
-
         debug!(
             "Executing hash daily counts query for {} hashes",
             hashes.len()
         );
-        self.scoped_query(&query, scope.deny_bind_values()).fetch_all().await
+        self.daily_counts_query(hashes, DictArtifactKind::Hash, time_window, scope)
+            .fetch_all()
+            .await
     }
 
     /// Get daily breakdown for a set of domains
@@ -1623,45 +1671,13 @@ impl PrevalenceRepository {
         if domains.is_empty() {
             return Ok(Vec::new());
         }
-
-        let cutoff = Self::get_cutoff_time(time_window);
-        let cutoff_str = crate::sql_hygiene::format_ch_bound(&cutoff).to_string();
-
-        // Storage is MV-lowercased; lowercase the input so mixed-case domains
-        // still match their daily buckets (audit P9).
-        let domain_list: String = domains
-            .iter()
-            .map(|d| format!("'{}'", escape_sql_string(d.to_lowercase())))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let (table, source_filter) = match Self::attributed_source_filter(scope) {
-            Some(filter) => (self.domain_prevalence_source_agg.as_str(), filter),
-            None => (self.domain_prevalence_table.as_str(), "1 = 1".to_string()),
-        };
-        let query = format!(
-            r#"
-            SELECT
-                domain,
-                toString(toDate(time_bucket)) AS day,
-                sum(total_count) AS daily_count
-            FROM {domain_prevalence_table}
-            PREWHERE time_bucket >= toDateTime('{cutoff_str}')
-            WHERE {source_filter} AND domain IN ({domain_list})
-            GROUP BY domain, day
-            ORDER BY domain, day
-            "#,
-            domain_prevalence_table = table,
-            source_filter = source_filter,
-            cutoff_str = cutoff_str,
-            domain_list = domain_list
-        );
-
         debug!(
             "Executing domain daily counts query for {} domains",
             domains.len()
         );
-        self.scoped_query(&query, scope.deny_bind_values()).fetch_all().await
+        self.daily_counts_query(domains, DictArtifactKind::Domain, time_window, scope)
+            .fetch_all()
+            .await
     }
 
     /// Get daily breakdown for a set of IPs
@@ -1675,40 +1691,10 @@ impl PrevalenceRepository {
         if ips.is_empty() {
             return Ok(Vec::new());
         }
-
-        let cutoff = Self::get_cutoff_time(time_window);
-        let cutoff_str = crate::sql_hygiene::format_ch_bound(&cutoff).to_string();
-
-        let ip_list: String = ips
-            .iter()
-            .map(|ip| format!("'{}'", escape_sql_string(ip)))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let (table, source_filter) = match Self::attributed_source_filter(scope) {
-            Some(filter) => (self.ip_prevalence_source_agg.as_str(), filter),
-            None => (self.ip_prevalence_table.as_str(), "1 = 1".to_string()),
-        };
-        let query = format!(
-            r#"
-            SELECT
-                ip,
-                toString(toDate(time_bucket)) AS day,
-                sum(total_count) AS daily_count
-            FROM {ip_prevalence_table}
-            PREWHERE time_bucket >= toDateTime('{cutoff_str}')
-            WHERE {source_filter} AND ip IN ({ip_list})
-            GROUP BY ip, day
-            ORDER BY ip, day
-            "#,
-            ip_prevalence_table = table,
-            source_filter = source_filter,
-            cutoff_str = cutoff_str,
-            ip_list = ip_list
-        );
-
         debug!("Executing IP daily counts query for {} IPs", ips.len());
-        self.scoped_query(&query, scope.deny_bind_values()).fetch_all().await
+        self.daily_counts_query(ips, DictArtifactKind::Ip, time_window, scope)
+            .fetch_all()
+            .await
     }
 
     /// Empty artifact-detail response — returned when the active schema has no
@@ -1765,6 +1751,21 @@ impl PrevalenceRepository {
         let col_dest_port = profile.udm_column_sql("dest_port");
         let col_protocol = profile.udm_column_sql("protocol");
 
+        // Spool-only v2.6.1 kinds (registered domain, src/web_src IP, process,
+        // parent->child process) have no ClickHouse prevalence tables or detail
+        // pivots; return an empty detail response cleanly without misrouting
+        // into the hash tables or emitting invalid SQL.
+        if matches!(
+            artifact_type,
+            ArtifactType::RegisteredDomain
+                | ArtifactType::SrcIp
+                | ArtifactType::WebSrcIp
+                | ArtifactType::ProcessName
+                | ArtifactType::ParentChildProcess
+        ) {
+            return Ok(Self::empty_artifact_detail(artifact, artifact_type));
+        }
+
         // NAN-5293: select the artifact's rows from EVERY column of its class
         // in the canonical artifact list (`prevalence::artifact_fields`) — the
         // same list the aggregate's MVs and the query-artifacts endpoint read.
@@ -1773,11 +1774,14 @@ impl PrevalenceRepository {
         // DNS / HTTP domains the list itself counts. If the schema has no
         // column for the class, the artifact cannot be selected at all.
         let columns = super::artifact_fields::ArtifactColumns::resolve(profile);
-        let Some(where_clause) =
-            columns.match_sql(super::coverage::ArtifactKind::of(*artifact_type), artifact)
-        else {
+        let Some(kind) = super::coverage::ArtifactKind::try_of(*artifact_type) else {
             return Ok(Self::empty_artifact_detail(artifact, artifact_type));
         };
+        let Some((where_clause, artifact_binds)) = columns.match_single_bound_sql(kind) else {
+            return Ok(Self::empty_artifact_detail(artifact, artifact_type));
+        };
+        let normalized_artifact =
+            super::artifact_fields::ArtifactColumns::normalize_value(kind, artifact);
         // NAN-1801 (P3 side-doors): AND the caller's source-scope predicate
         // into the SHARED artifact where_clause so all seven tokio::join!
         // sub-queries below inherit it — these are raw-logs drilldowns that
@@ -1796,6 +1800,14 @@ impl PrevalenceRepository {
         };
 
         let time_filter = format!("timestamp >= toDateTime('{}')", cutoff_str);
+        // Mythos f038: bind the normalized artifact to every `?` slot in `where_clause`.
+        let bind_detail = |sql: &str| {
+            let mut q = self.scoped_query(sql, deny);
+            for _ in 0..artifact_binds {
+                q = q.bind(normalized_artifact.as_str());
+            }
+            q
+        };
 
         // Run all detail queries concurrently
         let (hosts_r, users_r, sources_r, processes_r, file_names_r, network_r, geo_r) = tokio::join!(
@@ -1816,7 +1828,7 @@ impl PrevalenceRepository {
                      GROUP BY {sh} ORDER BY cnt DESC LIMIT 10",
                     logs_table, time_filter, where_clause, sh = src_host
                 );
-                self.scoped_query(&q, deny).fetch_all::<R>().await.map(|rows| {
+                bind_detail(&q).fetch_all::<R>().await.map(|rows| {
                     rows.into_iter()
                         .map(|r| ArtifactHostEntry {
                             host: r.host,
@@ -1842,7 +1854,7 @@ impl PrevalenceRepository {
                      GROUP BY {u} ORDER BY cnt DESC LIMIT 10",
                     logs_table, time_filter, where_clause, u = user
                 );
-                self.scoped_query(&q, deny).fetch_all::<R>().await.map(|rows| {
+                bind_detail(&q).fetch_all::<R>().await.map(|rows| {
                     rows.into_iter()
                         .map(|r| ArtifactUserEntry {
                             user: r.user,
@@ -1864,7 +1876,7 @@ impl PrevalenceRepository {
                      GROUP BY source_type ORDER BY cnt DESC LIMIT 10",
                     logs_table, time_filter, where_clause
                 );
-                self.scoped_query(&q, deny).fetch_all::<R>().await.map(|rows| {
+                bind_detail(&q).fetch_all::<R>().await.map(|rows| {
                     rows.into_iter()
                         .map(|r| ArtifactSourceEntry {
                             source_type: r.source_type,
@@ -1898,7 +1910,7 @@ impl PrevalenceRepository {
                      GROUP BY {pn}, {cl} ORDER BY cnt DESC LIMIT 5",
                     logs_table, time_filter, where_clause, pn = process_name, cl = command_line
                 );
-                self.scoped_query(&q, deny).fetch_all::<R>().await.map(|rows| {
+                bind_detail(&q).fetch_all::<R>().await.map(|rows| {
                     rows.into_iter()
                         .map(|r| {
                             let is_wrapper = is_wrapper_process(&r.process_name);
@@ -1935,7 +1947,7 @@ impl PrevalenceRepository {
                      GROUP BY {fn_} ORDER BY cnt DESC LIMIT 5",
                     logs_table, time_filter, where_clause, fn_ = file_name
                 );
-                self.scoped_query(&q, deny).fetch_all::<R>().await.map(|rows| {
+                bind_detail(&q).fetch_all::<R>().await.map(|rows| {
                     rows.into_iter()
                         .map(|r| ArtifactFileNameEntry {
                             file_name: r.file_name,
@@ -1970,7 +1982,7 @@ impl PrevalenceRepository {
                      GROUP BY {dp}, {proto} ORDER BY cnt DESC LIMIT 10",
                     logs_table, time_filter, where_clause, dp = dest_port, proto = protocol
                 );
-                self.scoped_query(&q, deny).fetch_all::<R>().await.map(|rows| {
+                bind_detail(&q).fetch_all::<R>().await.map(|rows| {
                     rows.into_iter()
                         .map(|r| ArtifactNetworkEntry {
                             dest_port: r.dest_port,
@@ -2009,7 +2021,7 @@ impl PrevalenceRepository {
                      GROUP BY country, asn ORDER BY cnt DESC LIMIT 5",
                     logs_table, time_filter, where_clause, cc = country_col, asn = asn_col
                 );
-                self.scoped_query(&q, deny).fetch_all::<R>().await.map(|rows| {
+                bind_detail(&q).fetch_all::<R>().await.map(|rows| {
                     rows.into_iter()
                         .map(|r| ArtifactGeoEntry {
                             country: r.country,
@@ -2090,14 +2102,34 @@ impl PrevalenceRepository {
         // process hash); the OR pre-filter on the raw columns keeps their skip
         // indexes in play. The pre-5293 buckets read one column per class, so
         // Sysmon process hashes and DNS / HTTP domains had no inline context.
+        // Mythos f038 / Security P1 #5: bind the normalized artifact array ONCE
+        // as a ClickHouse server-side `Array(String)` query parameter
+        // (`{nano_artifacts:Array(String)}`) via `Query::param`, matching
+        // `source_scope_param_predicate`. Values containing `?` / `?fields`
+        // never reach the SQL template, and CH 26.x `enable_analyzer=1` never
+        // resolves a `WITH ? AS ...` alias as a table name.
+        const BATCH_ARTIFACTS_PARAM: &str = "nano_artifacts";
+        const BATCH_ARTIFACTS_EXPR: &str = "{nano_artifacts:Array(String)}";
         let columns = super::artifact_fields::ArtifactColumns::resolve(profile);
         use super::coverage::ArtifactKind;
-        let bucket_from = |kind: ArtifactKind, values: &[String], pre: &str| -> Option<String> {
+        let bucket_from = |kind: ArtifactKind,
+                           values: &[String],
+                           pre: &str|
+         -> Option<(String, Vec<String>)> {
+            if values.is_empty() {
+                return None;
+            }
             let candidates = columns.candidates_sql(kind)?;
-            let matches = columns.match_any_sql(kind, values)?;
-            let list = super::artifact_fields::value_list_sql(kind, values);
-            Some(format!(
-                "ARRAY JOIN {candidates} AS artifact_key WHERE {pre} AND {matches} AND artifact_key IN ({list})"
+            let matches = columns.match_any_expr_sql(kind, BATCH_ARTIFACTS_EXPR)?;
+            let normalized: Vec<String> = values
+                .iter()
+                .map(|v| super::artifact_fields::ArtifactColumns::normalize_value(kind, v))
+                .collect();
+            Some((
+                format!(
+                    "ARRAY JOIN {candidates} AS artifact_key WHERE {pre} AND {matches} AND artifact_key IN {BATCH_ARTIFACTS_EXPR}"
+                ),
+                normalized,
             ))
         };
 
@@ -2145,8 +2177,7 @@ impl PrevalenceRepository {
         };
 
         // --- Hashes: top file_name, top process_name+command_line, user_count, top source_type ---
-        if let (false, Some(from), Some(file_name), Some(user)) = (
-            hash_artifacts.is_empty(),
+        if let (Some((from, hash_vals)), Some(file_name), Some(user)) = (
             bucket_from(ArtifactKind::Hash, hash_artifacts, &time_filter),
             col_file_name.as_deref(),
             col_user.as_deref(),
@@ -2179,16 +2210,30 @@ impl PrevalenceRepository {
                 fn_ = file_name,
                 u = user,
             );
-            if let Ok(rows) = self.scoped_query(&q_files, deny).fetch_all::<FRow>().await {
-                for r in rows {
-                    let entry = out.entry(r.hash.clone()).or_default();
-                    if !r.top_file_name.is_empty() {
-                        entry.top_file_name = Some(r.top_file_name);
+            match self
+                .scoped_query(&q_files, deny)
+                .param(BATCH_ARTIFACTS_PARAM, hash_vals.as_slice())
+                .fetch_all::<FRow>()
+                .await
+            {
+                Ok(rows) => {
+                    for r in rows {
+                        let entry = out.entry(r.hash.clone()).or_default();
+                        if !r.top_file_name.is_empty() {
+                            entry.top_file_name = Some(r.top_file_name);
+                        }
+                        entry.user_count = Some(r.user_count);
+                        if !r.top_source_type.is_empty() {
+                            entry.top_source_type = Some(r.top_source_type);
+                        }
                     }
-                    entry.user_count = Some(r.user_count);
-                    if !r.top_source_type.is_empty() {
-                        entry.top_source_type = Some(r.top_source_type);
-                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        artifact_count = hash_vals.len(),
+                        "get_batch_inline_context: hash file_name query failed",
+                    );
                 }
             }
 
@@ -2218,17 +2263,31 @@ impl PrevalenceRepository {
                     pn = process_name,
                     cl = command_line,
                 );
-                if let Ok(rows) = self.scoped_query(&q_procs, deny).fetch_all::<PRow>().await {
-                    for r in rows {
-                        let is_wrapper = is_wrapper_process(&r.top_process_name);
-                        let entry = out.entry(r.hash.clone()).or_default();
-                        if !r.top_process_name.is_empty() {
-                            entry.top_process_is_wrapper = is_wrapper;
-                            entry.top_process_name = Some(r.top_process_name);
+                match self
+                    .scoped_query(&q_procs, deny)
+                    .param(BATCH_ARTIFACTS_PARAM, hash_vals.as_slice())
+                    .fetch_all::<PRow>()
+                    .await
+                {
+                    Ok(rows) => {
+                        for r in rows {
+                            let is_wrapper = is_wrapper_process(&r.top_process_name);
+                            let entry = out.entry(r.hash.clone()).or_default();
+                            if !r.top_process_name.is_empty() {
+                                entry.top_process_is_wrapper = is_wrapper;
+                                entry.top_process_name = Some(r.top_process_name);
+                            }
+                            if !r.top_command_line.is_empty() {
+                                entry.top_command_line = Some(r.top_command_line);
+                            }
                         }
-                        if !r.top_command_line.is_empty() {
-                            entry.top_command_line = Some(r.top_command_line);
-                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            artifact_count = hash_vals.len(),
+                            "get_batch_inline_context: hash process query failed",
+                        );
                     }
                 }
             }
@@ -2240,9 +2299,10 @@ impl PrevalenceRepository {
             (ArtifactKind::Ip, ip_artifacts),
             (ArtifactKind::Domain, domain_artifacts),
         ] {
-            let (false, Some(from), Some(user)) =
-                (artifacts.is_empty(), bucket_from(kind, artifacts, &time_filter), col_user.as_deref())
-            else {
+            let (Some((from, artifact_vals)), Some(user)) = (
+                bucket_from(kind, artifacts, &time_filter),
+                col_user.as_deref(),
+            ) else {
                 continue;
             };
             #[derive(Debug, Row, Deserialize)]
@@ -2264,13 +2324,28 @@ impl PrevalenceRepository {
                 logs = logs_table,
                 u = user,
             );
-            if let Ok(rows) = self.scoped_query(&q, deny).fetch_all::<KRow>().await {
-                for r in rows {
-                    let entry = out.entry(r.artifact.clone()).or_default();
-                    entry.user_count = Some(r.user_count);
-                    if !r.top_source_type.is_empty() {
-                        entry.top_source_type = Some(r.top_source_type);
+            match self
+                .scoped_query(&q, deny)
+                .param(BATCH_ARTIFACTS_PARAM, artifact_vals.as_slice())
+                .fetch_all::<KRow>()
+                .await
+            {
+                Ok(rows) => {
+                    for r in rows {
+                        let entry = out.entry(r.artifact.clone()).or_default();
+                        entry.user_count = Some(r.user_count);
+                        if !r.top_source_type.is_empty() {
+                            entry.top_source_type = Some(r.top_source_type);
+                        }
                     }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        ?kind,
+                        artifact_count = artifact_vals.len(),
+                        "get_batch_inline_context: artifact context query failed",
+                    );
                 }
             }
         }
@@ -2380,5 +2455,114 @@ mod tests {
         assert!(PrevalenceRepository::calculate_prevalence_score(1, 3) <= 20);
         assert!(PrevalenceRepository::calculate_prevalence_score(5, 3) <= 50);
         assert!(PrevalenceRepository::calculate_prevalence_score(9999, 3) >= 80);
+    }
+
+    // ------------------------------------------------------------ Mythos f038 (prevalence)
+
+    fn assert_ch_query_fully_bound(q: &clickhouse::query::Query) {
+        let probe = q.clone().bind("F038_SENTINEL").sql_display().to_string();
+        assert!(
+            !probe.contains("F038_SENTINEL"),
+            "prevalence query had an unbound placeholder: {probe}"
+        );
+        assert!(probe.contains("already bound"), "{probe}");
+    }
+
+    #[test]
+    fn f038_prevalence_dict_summary_and_daily_queries_bind_question_marks() {
+        let repo = PrevalenceRepository::new(ClickHouseClient::default(), TableNames::new(false));
+        let artifacts = vec![
+            "https://evil.test/a?b=c".to_string(),
+            "x?fields".to_string(),
+            "O'Brien\\path?".to_string(),
+        ];
+        let scope = ArtifactScope::system();
+
+        for kind in [DictArtifactKind::Hash, DictArtifactKind::Domain, DictArtifactKind::Ip] {
+            let q_dict =
+                repo.bulk_prevalence_via_dict_query(&artifacts, kind, TimeWindow::TwentyFourHours);
+            let sql_dict = q_dict.sql_display().to_string();
+            assert!(sql_dict.contains("https://evil.test/a?b=c"), "{sql_dict}");
+            assert!(sql_dict.contains("x?fields"), "{sql_dict}");
+            assert_ch_query_fully_bound(&q_dict);
+
+            let q_sum = repo.bulk_summary_prevalence_query(
+                &artifacts,
+                kind,
+                TimeWindow::SevenDays,
+                &scope,
+            );
+            let sql_sum = q_sum.sql_display().to_string();
+            assert!(sql_sum.contains("x?fields"), "{sql_sum}");
+            assert_ch_query_fully_bound(&q_sum);
+
+            let q_daily =
+                repo.daily_counts_query(&artifacts, kind, TimeWindow::SevenDays, &scope);
+            let sql_daily = q_daily.sql_display().to_string();
+            assert!(sql_daily.contains("x?fields"), "{sql_daily}");
+            assert_ch_query_fully_bound(&q_daily);
+        }
+    }
+
+    #[test]
+    fn f038_prevalence_artifact_detail_and_batch_bind_question_marks() {
+        let profile = crate::schema::OcsfProfile::new();
+        let cols = super::super::artifact_fields::ArtifactColumns::resolve(&profile);
+        let ch = ClickHouseClient::default();
+
+        // Single-artifact detail query binds every `?` slot safely.
+        let (where_sql, binds) = cols
+            .match_single_bound_sql(super::super::coverage::ArtifactKind::Domain)
+            .expect("OCSF has domain columns");
+        assert_eq!(where_sql.matches('?').count(), binds);
+        let q_sql = format!("SELECT count() FROM nanosiem.logs WHERE {where_sql}");
+        let mut q = ch.query(&q_sql);
+        for _ in 0..binds {
+            q = q.bind("evil.test?a=1&?fields");
+        }
+        let rendered = q.sql_display().to_string();
+        assert!(rendered.contains("evil.test?a=1&?fields"), "{rendered}");
+        assert_ch_query_fully_bound(&q);
+
+        // Batch inline context binds the array ONCE as a server-side ClickHouse
+        // `Array(String)` query parameter `{nano_artifacts:Array(String)}` so
+        // CH 26.x `enable_analyzer=1` never resolves a `WITH ? AS ...` alias as a
+        // table and caller-supplied `?` / `?fields` values never reach the SQL text.
+        let param_expr = "{nano_artifacts:Array(String)}";
+        let batch_vals = vec!["evil.test?a=1".to_string(), "o'brien?fields".to_string()];
+        for kind in [
+            super::super::coverage::ArtifactKind::Domain,
+            super::super::coverage::ArtifactKind::Hash,
+        ] {
+            let candidates = cols
+                .candidates_sql(kind)
+                .expect("OCSF has artifact columns");
+            let match_expr = cols
+                .match_any_expr_sql(kind, param_expr)
+                .expect("OCSF has artifact columns");
+            assert!(!match_expr.contains('?'), "{match_expr}");
+            assert!(match_expr.contains(param_expr), "{match_expr}");
+            let batch_sql = format!(
+                "SELECT count() FROM nanosiem.logs \
+                 ARRAY JOIN {candidates} AS artifact_key \
+                 WHERE {match_expr} AND artifact_key IN {param_expr}"
+            );
+            assert!(!batch_sql.contains("WITH ?"), "{batch_sql}");
+            let qb = ch
+                .query(&batch_sql)
+                .param("nano_artifacts", batch_vals.as_slice());
+            let rendered_b = qb.sql_display().to_string();
+            assert!(rendered_b.contains(param_expr), "{rendered_b}");
+            assert!(!rendered_b.contains("evil.test?a=1"), "{rendered_b}");
+            assert!(!rendered_b.contains("invalid param"), "{rendered_b}");
+            assert_ch_query_fully_bound(&qb);
+        }
+        // Verify OCSF hash columns emit both scalar `IN {nano_artifacts:Array(String)}`
+        // and array `hasAny(..., {nano_artifacts:Array(String)})`.
+        let hash_match = cols
+            .match_any_expr_sql(super::super::coverage::ArtifactKind::Hash, param_expr)
+            .expect("OCSF has hash columns");
+        assert!(hash_match.contains(&format!("IN {param_expr}")), "{hash_match}");
+        assert!(hash_match.contains(&format!(", {param_expr})")), "{hash_match}");
     }
 }

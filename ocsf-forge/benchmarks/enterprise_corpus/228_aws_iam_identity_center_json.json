@@ -1,0 +1,22 @@
+{
+  "id": "aws_iam_identity_center_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "AWS IAM Identity",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for AWS IAM Identity [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"eventVersion\":\"1.09\",\"eventTime\":\"2026-11-28T14:22:01Z\",\"eventSource\":\"sso.example.com\",\"eventName\":\"Federate\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.15\",\"userAgent\":\"Mozilla/5.0\",\"userIdentity\":{\"type\":\"Unknown\",\"principalId\":\"alice@corp.example.com\"},\"serviceEventDetails\":{\"account_id\":\"111122223333\",\"role_name\":\"AWSReservedSSO_AdminAccess_0001\"},\"eventID\":\"sso-evt-0001\"}",
+    "{\"eventVersion\":\"1.09\",\"eventTime\":\"2026-11-28T14:22:05Z\",\"eventSource\":\"sso.example.com\",\"eventName\":\"Authenticate\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.77\",\"userAgent\":\"Mozilla/5.0\",\"userIdentity\":{\"type\":\"Unknown\",\"principalId\":\"eve@corp.example.com\"},\"errorCode\":\"AccessDenied\",\"errorMessage\":\"Invalid MFA code\",\"eventID\":\"sso-evt-0002\"}",
+    "{\"eventVersion\":\"1.09\",\"eventTime\":\"2026-11-28T14:22:10Z\",\"eventSource\":\"sso-directory.example.com\",\"eventName\":\"CreateUser\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"10.20.0.15\",\"userAgent\":\"aws-cli/2.18.0\",\"userIdentity\":{\"type\":\"AssumedRole\",\"userName\":\"alice@corp.example.com\"},\"requestParameters\":{\"userName\":\"frank@corp.example.com\"},\"eventID\":\"sso-evt-0003\"}",
+    "{\"eventVersion\":\"1.09\",\"eventTime\":\"2026-11-28T14:22:15Z\",\"eventSource\":\"sso.example.com\",\"eventName\":\"CreateAccountAssignment\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"10.20.0.15\",\"userAgent\":\"Terraform/1.9.8\",\"userIdentity\":{\"type\":\"AssumedRole\",\"userName\":\"svc_terraform\"},\"requestParameters\":{\"targetId\":\"111122223333\",\"principalType\":\"GROUP\",\"permissionSetArn\":\"arn:aws:sso:::permissionSet/ssoins-0001/ps-0001\"},\"eventID\":\"sso-evt-0004\"}",
+    "{\"eventVersion\":\"1.09\",\"eventTime\":\"2026-11-28T14:22:20Z\",\"eventSource\":\"sso.example.com\",\"eventName\":\"PutInlinePolicyToPermissionSet\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.10\",\"userAgent\":\"aws-cli/2.18.0\",\"userIdentity\":{\"type\":\"AssumedRole\",\"userName\":\"bob@corp.example.com\"},\"requestParameters\":{\"permissionSetArn\":\"arn:aws:sso:::permissionSet/ssoins-0001/ps-0002\"},\"eventID\":\"sso-evt-0005\"}",
+    "{\"eventVersion\":\"1.09\",\"eventTime\":\"2026-11-28T14:22:25Z\",\"eventSource\":\"sso.example.com\",\"eventName\":\"Logout\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.15\",\"userAgent\":\"Mozilla/5.0\",\"userIdentity\":{\"type\":\"Unknown\",\"principalId\":\"alice@corp.example.com\"},\"eventID\":\"sso-evt-0006\"}"
+  ]
+}

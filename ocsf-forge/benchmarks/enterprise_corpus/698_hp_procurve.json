@@ -1,0 +1,23 @@
+{
+  "id": "hp_procurve",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "HP Procurve Switch",
+  "description": "Google SecOps [HP_PROCURVE] (SYSLOG) — HPE / HP ProCurve switch port, SSH management, and auth syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 13:10:01 procurve-sw01.corp.internal 00076 ports: port 14 is now on-line",
+    "<134>Nov 15 13:10:29 procurve-sw01.corp.internal 00179 mgr: SME SSH from 10.10.2.25 - MANAGER Mode",
+    "<132>Nov 15 13:11:14 procurve-sw01.corp.internal 00422 auth: Invalid user name/password on SSH session - User 'admin' from 198.51.100.88",
+    "<134>Nov 15 13:11:48 procurve-sw01.corp.internal 00077 ports: port 18 is now off-line",
+    "<134>Nov 15 13:12:22 procurve-sw01.corp.internal 00335 stp: Topology change detected on port 24 in VLAN 100",
+    "<134>Nov 15 13:13:08 procurve-sw01.corp.internal 02400 dca: Client 00:50:56:aa:33:01 authenticated via 802.1X on port 14",
+    "<134>Nov 15 13:13:45 procurve-sw01.corp.internal 00180 mgr: SME SSH from 10.10.2.25 - session terminated"
+  ]
+}

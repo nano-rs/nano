@@ -1,0 +1,24 @@
+{
+  "id": "bind_dns",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "BIND",
+  "description": "Google SecOps [BIND_DNS] (SYSLOG) — ISC BIND 9 named DNS query syslog messages",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 08:00:12 dns01 named[4812]: 15-Nov-2026 08:00:12.245 queries: info: client @0x7f8a1c02b000 10.20.4.15#54122 (api.partner.example): query: api.partner.example IN A +E(0)K (10.20.0.53)",
+    "<134>Nov 15 08:01:25 dns01 named[4812]: 15-Nov-2026 08:01:25.356 queries: info: client @0x7f8a1c02b001 10.20.4.22#51804 (mail.vendor.example): query: mail.vendor.example IN MX +E(0) (10.20.0.53)",
+    "<134>Nov 15 08:02:41 dns01 named[4812]: 15-Nov-2026 08:02:41.467 queries: info: client @0x7f8a1c02b002 10.20.6.11#60211 (updates.cloud.example): query: updates.cloud.example IN AAAA +ED (10.20.0.53)",
+    "<134>Nov 15 08:03:18 dns01 named[4812]: 15-Nov-2026 08:03:18.578 queries: info: client @0x7f8a1c02b003 10.20.8.33#49102 (_dmarc.corp.example): query: _dmarc.corp.example IN TXT +E(0)T (10.20.0.54)",
+    "<134>Nov 15 08:04:52 dns01 named[4812]: 15-Nov-2026 08:04:52.689 queries: info: client @0x7f8a1c02b004 10.20.2.44#55410 (42.100.51.198.in-addr.arpa): query: 42.100.51.198.in-addr.arpa IN PTR + (10.20.0.53)",
+    "<134>Nov 15 08:06:03 dns01 named[4812]: 15-Nov-2026 08:06:03.800 queries: info: client @0x7f8a1c02b005 10.20.9.18#52918 (cdn.assets.example): query: cdn.assets.example IN CNAME +E(0)K (10.20.0.54)",
+    "<134>Nov 15 08:07:29 dns01 named[4812]: 15-Nov-2026 08:07:29.911 queries: info: client @0x7f8a1c02b006 10.20.5.77#58014 (_ldap._tcp.corp.internal): query: _ldap._tcp.corp.internal IN SRV +E(0) (10.20.0.53)"
+  ]
+}

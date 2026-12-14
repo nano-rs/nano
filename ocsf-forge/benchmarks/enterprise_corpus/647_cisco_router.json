@@ -1,0 +1,23 @@
+{
+  "id": "cisco_router",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco Router",
+  "description": "Google SecOps [CISCO_ROUTER] (SYSLOG, SYSLOG+KV) — Cisco IOS / IOS-XE router ACL, routing, config, and login syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<189>Nov 15 12:00:01 rtr-edge01.corp.internal 412: Nov 15 12:00:01.214 UTC: %SEC-6-IPACCESSLOGP: list WAN-IN denied tcp 198.51.100.45(51420) -> 203.0.113.5(23), 1 packet",
+    "<189>Nov 15 12:00:29 rtr-edge01.corp.internal 413: Nov 15 12:00:29.410 UTC: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: netadmin] [Source: 10.10.2.30] [localport: 22]",
+    "<188>Nov 15 12:01:14 rtr-edge01.corp.internal 414: Nov 15 12:01:14.118 UTC: %SEC_LOGIN-4-LOGIN_FAILED: Login failed [user: admin] [Source: 198.51.100.99] [localport: 22]",
+    "<189>Nov 15 12:01:48 rtr-edge01.corp.internal 415: Nov 15 12:01:48.552 UTC: %SYS-5-CONFIG_I: Configured from console by netadmin on vty0 (10.10.2.30)",
+    "<189>Nov 15 12:02:22 rtr-edge01.corp.internal 416: Nov 15 12:02:22.081 UTC: %BGP-5-ADJCHANGE: neighbor 198.51.100.1 Up",
+    "<189>Nov 15 12:03:08 rtr-edge01.corp.internal 417: Nov 15 12:03:08.319 UTC: %SEC-6-IPACCESSLOGP: list WAN-IN permitted tcp 198.51.100.25(54811) -> 203.0.113.5(443), 12 packets",
+    "<189>Nov 15 12:03:45 rtr-edge01.corp.internal 418: Nov 15 12:03:45.744 UTC: %LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet0/0/1, changed state to up"
+  ]
+}

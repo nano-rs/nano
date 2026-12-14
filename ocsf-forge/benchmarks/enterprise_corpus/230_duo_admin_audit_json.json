@@ -1,0 +1,22 @@
+{
+  "id": "duo_admin_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Duo Admin Audit",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Duo Admin Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"action\":\"admin_login\",\"description\":\"{\\\"ip_address\\\":\\\"203.0.113.10\\\",\\\"factor\\\":\\\"Duo Push\\\"}\",\"isotimestamp\":\"2026-11-28T14:22:01+00:00\",\"object\":null,\"timestamp\":1795875721,\"username\":\"alice@corp.example.com\"}",
+    "{\"action\":\"user_update\",\"description\":\"{\\\"status\\\":\\\"bypass\\\",\\\"notes\\\":\\\"Temp bypass for travel\\\"}\",\"isotimestamp\":\"2026-11-28T14:22:05+00:00\",\"object\":\"eve@corp.example.com\",\"timestamp\":1795875725,\"username\":\"bob@corp.example.com\"}",
+    "{\"action\":\"integration_create\",\"description\":\"{\\\"type\\\":\\\"Admin API\\\",\\\"name\\\":\\\"siem-ingest-01\\\"}\",\"isotimestamp\":\"2026-11-28T14:22:10+00:00\",\"object\":\"DI0001EXAMPLE\",\"timestamp\":1795875730,\"username\":\"alice@corp.example.com\"}",
+    "{\"action\":\"admin_login_error\",\"description\":\"{\\\"ip_address\\\":\\\"203.0.113.77\\\",\\\"error\\\":\\\"Invalid passcode\\\"}\",\"isotimestamp\":\"2026-11-28T14:22:15+00:00\",\"object\":null,\"timestamp\":1795875735,\"username\":\"charlie@corp.example.com\"}",
+    "{\"action\":\"phone_create\",\"description\":\"{\\\"type\\\":\\\"mobile\\\",\\\"platform\\\":\\\"Apple iOS\\\",\\\"user\\\":\\\"dave@corp.example.com\\\"}\",\"isotimestamp\":\"2026-11-28T14:22:20+00:00\",\"object\":\"DP0001EXAMPLE\",\"timestamp\":1795875740,\"username\":\"alice@corp.example.com\"}",
+    "{\"action\":\"policy_update\",\"description\":\"{\\\"policy\\\":\\\"Global Policy\\\",\\\"new_user_policy\\\":\\\"deny\\\"}\",\"isotimestamp\":\"2026-11-28T14:22:25+00:00\",\"object\":\"Global Policy\",\"timestamp\":1795875745,\"username\":\"alice@corp.example.com\"}"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "tomcat",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "Apache Tomcat",
+  "description": "Google SecOps [TOMCAT] (JSON) — Apache Tomcat JsonAccessLogValve HTTP access JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-15T21:00:05.042Z\",\"host\":\"tomcat-prod01.corp.internal\",\"remoteAddr\":\"192.0.2.219\",\"remoteUser\":\"a.morgan\",\"method\":\"GET\",\"request\":\"GET /app/api/v1/health HTTP/1.1\",\"uri\":\"/app/api/v1/health\",\"protocol\":\"HTTP/1.1\",\"status\":200,\"bytesSent\":128,\"elapsedTimeMs\":4,\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"referer\":\"https://app.corp.example/\",\"sessionId\":\"JSESS88100\"}",
+    "{\"time\":\"2026-11-16T21:08:18.179Z\",\"host\":\"tomcat-prod01.corp.internal\",\"remoteAddr\":\"198.51.100.19\",\"remoteUser\":\"b.patel\",\"method\":\"POST\",\"request\":\"POST /app/api/v1/orders HTTP/1.1\",\"uri\":\"/app/api/v1/orders\",\"protocol\":\"HTTP/1.1\",\"status\":201,\"bytesSent\":842,\"elapsedTimeMs\":48,\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"referer\":\"https://app.corp.example/\",\"sessionId\":\"JSESS88101\"}",
+    "{\"time\":\"2026-11-17T21:16:31.316Z\",\"host\":\"tomcat-prod01.corp.internal\",\"remoteAddr\":\"198.51.100.34\",\"remoteUser\":\"-\",\"method\":\"GET\",\"request\":\"GET /manager/html HTTP/1.1\",\"uri\":\"/manager/html\",\"protocol\":\"HTTP/1.1\",\"status\":401,\"bytesSent\":1940,\"elapsedTimeMs\":6,\"userAgent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"referer\":\"https://app.corp.example/\",\"sessionId\":\"JSESS88102\"}",
+    "{\"time\":\"2026-11-18T21:24:44.453Z\",\"host\":\"tomcat-prod01.corp.internal\",\"remoteAddr\":\"198.51.100.52\",\"remoteUser\":\"d.kim\",\"method\":\"PUT\",\"request\":\"PUT /app/api/v1/customers/4412 HTTP/1.1\",\"uri\":\"/app/api/v1/customers/4412\",\"protocol\":\"HTTP/1.1\",\"status\":200,\"bytesSent\":512,\"elapsedTimeMs\":31,\"userAgent\":\"curl/8.9.1\",\"referer\":\"https://app.corp.example/\",\"sessionId\":\"JSESS88103\"}",
+    "{\"time\":\"2026-11-19T21:32:57.590Z\",\"host\":\"tomcat-prod01.corp.internal\",\"remoteAddr\":\"198.51.100.74\",\"remoteUser\":\"e.vance\",\"method\":\"GET\",\"request\":\"GET /app/reports/export?type=csv HTTP/1.1\",\"uri\":\"/app/reports/export?type=csv\",\"protocol\":\"HTTP/1.1\",\"status\":200,\"bytesSent\":94120,\"elapsedTimeMs\":185,\"userAgent\":\"Python-urllib/3.12\",\"referer\":\"https://app.corp.example/\",\"sessionId\":\"JSESS88104\"}",
+    "{\"time\":\"2026-11-15T21:40:11.727Z\",\"host\":\"tomcat-prod01.corp.internal\",\"remoteAddr\":\"198.51.100.99\",\"remoteUser\":\"-\",\"method\":\"POST\",\"request\":\"POST /app/j_security_check HTTP/1.1\",\"uri\":\"/app/j_security_check\",\"protocol\":\"HTTP/1.1\",\"status\":403,\"bytesSent\":620,\"elapsedTimeMs\":14,\"userAgent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"referer\":\"https://app.corp.example/\",\"sessionId\":\"JSESS88105\"}",
+    "{\"time\":\"2026-11-16T21:48:24.864Z\",\"host\":\"tomcat-prod01.corp.internal\",\"remoteAddr\":\"198.51.100.118\",\"remoteUser\":\"g.chen\",\"method\":\"DELETE\",\"request\":\"DELETE /app/api/v1/sessions/active HTTP/1.1\",\"uri\":\"/app/api/v1/sessions/active\",\"protocol\":\"HTTP/1.1\",\"status\":204,\"bytesSent\":0,\"elapsedTimeMs\":12,\"userAgent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"referer\":\"https://app.corp.example/\",\"sessionId\":\"JSESS88106\"}"
+  ]
+}

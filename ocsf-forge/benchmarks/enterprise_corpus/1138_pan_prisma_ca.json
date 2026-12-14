@@ -1,0 +1,24 @@
+{
+  "id": "pan_prisma_ca",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Palo Alto Prisma Cloud Alert payload",
+  "description": "Google SecOps [PAN_PRISMA_CA] (JSON) — Palo Alto Networks Prisma Cloud CSPM alert payload JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2003,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"alertId\":\"P-784100\",\"alertTime\":1794769205042,\"eventTime\":\"2026-11-15T19:00:05Z\",\"alertStatus\":\"open\",\"policyName\":\"AWS S3 bucket has public read access\",\"policyType\":\"config\",\"severity\":\"high\",\"cloudType\":\"aws\",\"accountId\":\"100020003000\",\"accountName\":\"corp-aws-prod\",\"region\":\"us-east-1\",\"resourceId\":\"s3://corp-public-staging\",\"resourceName\":\"s3://corp-public-staging\",\"resourceType\":\"AWS::S3::Bucket\",\"complianceMetadata\":[{\"standardName\":\"CIS AWS 2.1.5\"}],\"reason\":\"NEW_ALERT\"}",
+    "{\"alertId\":\"P-784101\",\"alertTime\":1794856218179,\"eventTime\":\"2026-11-16T19:10:18Z\",\"alertStatus\":\"open\",\"policyName\":\"GCP Compute instance uses default service account\",\"policyType\":\"config\",\"severity\":\"medium\",\"cloudType\":\"gcp\",\"accountId\":\"100020003001\",\"accountName\":\"corp-gcp-prod\",\"region\":\"us-central1\",\"resourceId\":\"gce-worker-09\",\"resourceName\":\"gce-worker-09\",\"resourceType\":\"compute.googleapis.com/Instance\",\"complianceMetadata\":[{\"standardName\":\"CIS GCP 4.1\"}],\"reason\":\"NEW_ALERT\"}",
+    "{\"alertId\":\"P-784102\",\"alertTime\":1794943231316,\"eventTime\":\"2026-11-17T19:20:31Z\",\"alertStatus\":\"open\",\"policyName\":\"Azure Storage Account allows unencrypted HTTP traffic\",\"policyType\":\"config\",\"severity\":\"high\",\"cloudType\":\"azure\",\"accountId\":\"100020003002\",\"accountName\":\"corp-azure-prod\",\"region\":\"eastus\",\"resourceId\":\"stcorpdiag01\",\"resourceName\":\"stcorpdiag01\",\"resourceType\":\"Microsoft.Storage/storageAccounts\",\"complianceMetadata\":[{\"standardName\":\"CIS Azure 3.1\"}],\"reason\":\"NEW_ALERT\"}",
+    "{\"alertId\":\"P-784103\",\"alertTime\":1795030244453,\"eventTime\":\"2026-11-18T19:30:44Z\",\"alertStatus\":\"open\",\"policyName\":\"AWS IAM user access key not rotated in 90 days\",\"policyType\":\"config\",\"severity\":\"medium\",\"cloudType\":\"aws\",\"accountId\":\"100020003003\",\"accountName\":\"corp-aws-prod\",\"region\":\"global\",\"resourceId\":\"svc_legacy_sync\",\"resourceName\":\"svc_legacy_sync\",\"resourceType\":\"AWS::IAM::User\",\"complianceMetadata\":[{\"standardName\":\"CIS AWS 1.14\"}],\"reason\":\"NEW_ALERT\"}",
+    "{\"alertId\":\"P-784104\",\"alertTime\":1795117257590,\"eventTime\":\"2026-11-19T19:40:57Z\",\"alertStatus\":\"open\",\"policyName\":\"Kubernetes Pod running with privileged securityContext\",\"policyType\":\"config\",\"severity\":\"critical\",\"cloudType\":\"aws\",\"accountId\":\"100020003004\",\"accountName\":\"corp-aws-prod\",\"region\":\"us-west-2\",\"resourceId\":\"eks-prod/debug-pod\",\"resourceName\":\"eks-prod/debug-pod\",\"resourceType\":\"Kubernetes::Pod\",\"complianceMetadata\":[{\"standardName\":\"CIS K8s 5.2.1\"}],\"reason\":\"NEW_ALERT\"}",
+    "{\"alertId\":\"P-784105\",\"alertTime\":1794772211727,\"eventTime\":\"2026-11-15T19:50:11Z\",\"alertStatus\":\"open\",\"policyName\":\"AWS Security Group allows SSH 0.0.0.0/0\",\"policyType\":\"network\",\"severity\":\"high\",\"cloudType\":\"aws\",\"accountId\":\"100020003005\",\"accountName\":\"corp-aws-prod\",\"region\":\"eu-west-1\",\"resourceId\":\"sg-08421a991b\",\"resourceName\":\"sg-08421a991b\",\"resourceType\":\"AWS::EC2::SecurityGroup\",\"complianceMetadata\":[{\"standardName\":\"PCI-DSS 1.2.1\"}],\"reason\":\"NEW_ALERT\"}",
+    "{\"alertId\":\"P-784106\",\"alertTime\":1794855684864,\"eventTime\":\"2026-11-16T19:01:24Z\",\"alertStatus\":\"open\",\"policyName\":\"Anomalous IAM Console Login from Rare Geolocation\",\"policyType\":\"anomaly\",\"severity\":\"high\",\"cloudType\":\"aws\",\"accountId\":\"100020003006\",\"accountName\":\"corp-aws-prod\",\"region\":\"global\",\"resourceId\":\"admin_cloudops\",\"resourceName\":\"admin_cloudops\",\"resourceType\":\"AWS::IAM::User\",\"complianceMetadata\":[{\"standardName\":\"SOC2 CC6.1\"}],\"reason\":\"NEW_ALERT\"}"
+  ]
+}

@@ -12,7 +12,6 @@ import {
   COMMAND_PARAMS_SET,
   EVAL_FUNCTIONS_SET,
   ENRICHED_FIELDS_SET,
-  IOC_FIELDS_SET,
   COMPUTED_FIELDS_SET,
   FIELD_ALIASES_SET,
   TREE_STEP_PATTERN,
@@ -20,9 +19,9 @@ import {
   isDottedFieldReference,
 } from '@/lib/query-tokens';
 
-// Combined UDM field names (includes enriched, IOC, computed, and aliases)
-// Mutable — ext fields discovered from search results are added at runtime
-const UDM_FIELD_NAMES = new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...IOC_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]);
+// Combined known field names (includes OCSF enriched, computed, and aliases)
+// Mutable — dynamic/OCSF fields discovered at runtime are added here
+const UDM_FIELD_NAMES = new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]);
 
 /**
  * Register additional field names for syntax highlighting (e.g. ext fields

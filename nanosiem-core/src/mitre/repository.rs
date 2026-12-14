@@ -685,6 +685,7 @@ impl MitreRepository {
                 r.name,
                 r.severity,
                 r.mode,
+                r.kind,
                 r.query,
                 unnest(r.mitre_techniques) as technique_id
             FROM detection_rules r
@@ -730,6 +731,7 @@ impl MitreRepository {
                     name: row.name,
                     severity: row.severity,
                     mode: row.mode,
+                    kind: row.kind,
                     source,
                 });
         }
@@ -820,6 +822,7 @@ struct RuleTechniqueRow {
     name: String,
     severity: String,
     mode: String,
+    kind: String,
     /// nPL query text — used to extract `source_type=...` for
     /// `CoveringRule.source`; telemetry readiness never derives from rules.
     query: String,

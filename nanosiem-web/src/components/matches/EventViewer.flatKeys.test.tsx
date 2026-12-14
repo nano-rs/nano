@@ -8,7 +8,7 @@
 // and the expanded field grid.
 
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { EventViewer } from './EventViewer';
 import { resolveEventPath } from './helpers';
 
@@ -66,13 +66,52 @@ describe('EventViewer with flat OCSF keys', () => {
       />,
     );
     // Preview resolves OCSF concepts instead of falling back to source_type.
-    expect(screen.getByText('actor.user.name:')).toBeTruthy();
+    expect(screen.getAllByText('actor.user.name:').length).toBeGreaterThan(0);
     expect(screen.getAllByText('eve').length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByText('#1'));
+    // A single event opens expanded (defaultExpandedSingle).
     expect(screen.getAllByText('process.cmd_line:').length).toBeGreaterThan(0);
     expect(screen.getAllByText('powershell -enc AAAA').length).toBeGreaterThan(0);
     expect(screen.getAllByText('device.hostname:').length).toBeGreaterThan(0);
     expect(screen.getAllByText('ws-042').length).toBeGreaterThan(0);
+  });
+
+  it('formats OCSF numeric epoch-ms `time` in the row header, latency pill, and expanded grid', () => {
+    render(
+      <EventViewer
+        events={[
+          {
+            id: 'ev_ocsf_time',
+            time: 1796684982016,
+            'actor.user.name': 'aperez',
+            'process.name': 'svchost.exe',
+          },
+        ]}
+        matchDetectedAt={new Date('2026-12-07T23:11:06.000Z')}
+        hoveredId={null}
+        onHover={() => {}}
+      />,
+    );
+    expect(screen.getByText('2026-12-07T23:09:42.016Z')).toBeTruthy();
+    expect(screen.getAllByText('2026-12-07 23:09:42 UTC').length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText('1796684982016')).toBeNull();
+    expect(screen.queryByText('—')).toBeNull();
+  });
+
+  it('omits empty dash timestamp and latency columns when events carry no timestamp', () => {
+    render(
+      <EventViewer
+        events={[
+          { id: 'ev_notime_1', 'actor.user.name': 'aperez', 'process.name': 'svchost.exe' },
+          { id: 'ev_notime_2', 'actor.user.name': 'cscott', 'process.name': 'svchost.exe' },
+        ]}
+        matchDetectedAt={new Date('2026-12-07T23:11:06.000Z')}
+        hoveredId={null}
+        onHover={() => {}}
+      />,
+    );
+    expect(screen.queryByText('—')).toBeNull();
+    expect(screen.getAllByText('aperez').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('cscott').length).toBeGreaterThan(0);
   });
 });

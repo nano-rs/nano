@@ -1,0 +1,23 @@
+{
+  "id": "aws_redshift",
+  "category": "gsec_w5_aws",
+  "vendor": "AWS Redshift",
+  "description": "Google SecOps [AWS_REDSHIFT] (JSON + CSV + SYSLOG) — AWS Redshift S3 connection audit log in pipe-delimited CSV format (header + 6 rows)",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "event|recordtime|remotehost|remoteport|pid|dbname|username|authmethod|duration|sslversion|sslcipher|mtu|sslcompression|sslexpansion|iamauthguid|application_name",
+    "initiating session|2026-11-12 08:14:22.142 UTC|198.51.100.14|54210|1073815421|analytics_prod|alice_bi|SCRAM-SHA-256|0|TLSv1.3|TLS_AES_256_GCM_SHA384|1500|off|off||TableauDesktop",
+    "authenticated|2026-11-14 11:37:05.819 UTC|203.0.113.27|55104|1073815502|analytics_prod|bob_etl|IAM|42|TLSv1.3|TLS_AES_256_GCM_SHA384|1500|off|off|b2c3d4e5-2222-4b3c-9d4e-000000000202|dbt-redshift",
+    "authentication failure|2026-11-15 14:22:41.304 UTC|192.0.2.45|60412|1073815610|finance_dw|unknown_svc|SCRAM-SHA-256|11|TLSv1.2|ECDHE-RSA-AES256-GCM-SHA384|1500|off|off||psql",
+    "set application_name|2026-11-17 16:48:19.651 UTC|10.20.8.71|48120|1073815719|analytics_prod|carol_ml|IAM|5|TLSv1.3|TLS_AES_256_GCM_SHA384|1500|off|off|d4e5f6a7-4444-4d5e-bf6a-000000000404|SageMakerStudio",
+    "disconnecting session|2026-11-19 09:05:33.092 UTC|203.0.113.104|51908|1073815804|analytics_prod|dave_analyst|SCRAM-SHA-256|184220|TLSv1.3|TLS_AES_256_GCM_SHA384|1500|off|off||Looker",
+    "authenticated|2026-11-21 19:51:12.488 UTC|172.16.18.64|49312|1073815915|finance_dw|elena_auditor|IAM|38|TLSv1.3|TLS_AES_256_GCM_SHA384|1500|off|off|f6a7b8c9-6666-4f7a-9b8c-000000000606|DataGrip"
+  ]
+}

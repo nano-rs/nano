@@ -190,6 +190,65 @@ impl SearchService {
             }
         }
 
+        if self.external_executor.is_some() {
+            send_event!(SearchStreamEvent::Started {
+                job_id: job_id.clone(),
+                query_id: query_id.clone(),
+                is_streaming: false,
+            });
+            match self.search(request.clone(), scope).await {
+                Ok(response) => {
+                    let delivered = response.results.len() as u64;
+                    if !response.results.is_empty() {
+                        send_event!(SearchStreamEvent::Rows {
+                            rows: response.results,
+                            batch_index: 0,
+                            cumulative_count: delivered,
+                        });
+                    }
+                    send_event!(SearchStreamEvent::Metadata {
+                        total_count: response.total_count,
+                        execution_time_ms: response.execution_time_ms,
+                        server_wall_ms: response.server_wall_ms,
+                        queue_wait_ms: Some(queue_wait_ms),
+                        fields: response.fields,
+                        histogram: response.histogram,
+                        warnings: response.warnings,
+                        cost_score: response.cost_score,
+                        display_type: response.display_type,
+                        column_order: response.column_order,
+                        generated_sql: response.generated_sql,
+                    });
+                    send_event!(SearchStreamEvent::Completed {
+                        total_rows_delivered: delivered,
+                    });
+                }
+                Err(error) => {
+                    crate::search::log_search_failure!(error, "External streaming search failed");
+                    let code = match &error {
+                        SearchError::Forbidden(_) => "FORBIDDEN",
+                        SearchError::ParseError(_) | SearchError::StructuredParseError { .. } => {
+                            "PARSE_ERROR"
+                        }
+                        SearchError::InvalidTimeRange | SearchError::SqlValidationError(_) => {
+                            "VALIDATION_ERROR"
+                        }
+                        SearchError::Cancelled => "CANCELLED",
+                        SearchError::Timeout(_) => "TIMEOUT",
+                        _ => "SEARCH_ERROR",
+                    };
+                    send_event!(SearchStreamEvent::Error {
+                        code: code.to_string(),
+                        message: crate::search::client_error_message(&error),
+                    });
+                }
+            }
+            if let Some(ref req_id) = request.request_id {
+                self.query_tracker.unregister(req_id);
+            }
+            return;
+        }
+
         // Extract time modifiers and parse query
         let (cleaned_query, earliest_bound, latest_bound) = match extract_time_bounds(&request.query) {
             Ok(bounds) => bounds,
@@ -603,7 +662,7 @@ impl SearchService {
             // deny-set = byte-identical SQL.
             let mut generator = self.sql_generator(crate::query::GeneratorScope::viewer(scope));
             if super::touches_risk_dataset(request.dataset.as_deref(), &request.query) {
-                generator = generator.with_risk_config(self.risk_query_config.resolve().await);
+                generator = generator.with_risk_config(self.risk_query_config.resolve_for_scope(scope).await);
             }
             if dataset == crate::query::Dataset::Logs {
                 generator

@@ -22,7 +22,7 @@ import { ShieldAlert, ChevronRight } from 'lucide-react';
 import { useDetections } from '@/hooks/use-api';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { parseUTCTimestamp } from '@/lib/date-utils';
+import { formatUTCCompact, parseUTCTimestamp } from '@/lib/date-utils';
 import type { ServiceSecuritySignalsResponse, ServiceSecuritySignal } from '@/lib/api/observability';
 import type { TimeRange } from '@/lib/api/types';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
@@ -85,12 +85,7 @@ function fmtTs(ts: string): string {
   // them as the browser's local zone and shift the displayed time).
   const d = parseUTCTimestamp(ts);
   if (Number.isNaN(d.getTime())) return ts;
-  return d.toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatUTCCompact(d);
 }
 
 export interface ServiceSecuritySignalsProps {

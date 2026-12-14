@@ -330,6 +330,10 @@ impl InputLookupService {
                 .await;
         }
 
+        if crate::ai_provider::airgap_mode_enabled() {
+            return Err(FetchError::AirGapDisabled.into());
+        }
+
         debug!(
             "Enriching {} results with inputlookup: url={}, key_field={}, format={:?}",
             results.len(),

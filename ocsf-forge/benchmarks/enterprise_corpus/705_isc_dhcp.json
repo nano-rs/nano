@@ -1,0 +1,22 @@
+{
+  "id": "isc_dhcp",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "ISC DHCP",
+  "description": "Google SecOps [ISC_DHCP] (JSON + SYSLOG + KV) — ISC dhcpd DHCP lifecycle syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<30>Nov 15 08:50:01 dhcp01.corp.internal dhcpd[3421]: DHCPDISCOVER from 52:54:00:12:34:01 via eth0",
+    "<30>Nov 15 08:50:02 dhcp01.corp.internal dhcpd[3421]: DHCPOFFER on 10.15.20.101 to 52:54:00:12:34:01 (wkstn-01) via eth0",
+    "<30>Nov 15 08:50:03 dhcp01.corp.internal dhcpd[3421]: DHCPREQUEST for 10.15.20.101 (10.15.20.1) from 52:54:00:12:34:01 (wkstn-01) via eth0",
+    "<30>Nov 15 08:50:04 dhcp01.corp.internal dhcpd[3421]: DHCPACK on 10.15.20.101 to 52:54:00:12:34:01 (wkstn-01) via eth0",
+    "<30>Nov 15 08:51:10 dhcp01.corp.internal dhcpd[3421]: DHCPRELEASE of 10.15.20.104 from 52:54:00:12:34:04 (wkstn-04) via eth0 (found)",
+    "<30>Nov 15 08:52:14 dhcp01.corp.internal dhcpd[3421]: DHCPNAK on 10.15.20.199 to 52:54:00:12:34:05 via eth0",
+    "<30>Nov 15 08:53:00 dhcp01.corp.internal dhcpd[3421]: DHCPINFORM from 10.15.20.102 via eth0"
+  ]
+}

@@ -7,10 +7,23 @@ use axum::{extract::State, Extension, Json};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
+use crate::handlers::AuditExt;
 use crate::middleware::{check_permission, AuthContext};
 use crate::state::AppState;
+use nanosiem_core::audit::{AuditEvent, AuditSource, ClientContext, SETTINGS_UPDATED};
 use nanosiem_core::auth::permissions;
 use nanosiem_core::prevalence::{PrevalenceConfig, PrevalenceSettings, PrevalenceSettingsError};
+
+/// Rolling prevalence baseline window enforced by `nano-spool`'s `PrevalenceBuilder` (days).
+pub(crate) const NANOSTORE_PREVALENCE_RETENTION_DAYS: u32 = 30;
+
+fn response_for_mode(config: PrevalenceConfig, is_nanostore: bool) -> PrevalenceSettingsResponse {
+    let mut resp = PrevalenceSettingsResponse::from(config);
+    if is_nanostore {
+        resp.retention_days = NANOSTORE_PREVALENCE_RETENTION_DAYS;
+    }
+    resp
+}
 
 /// Response for prevalence settings
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -115,7 +128,7 @@ pub async fn get_prevalence_settings(
         .await
         .map_err(prevalence_settings_error_to_response)?;
 
-    Ok(Json(PrevalenceSettingsResponse::from(config)))
+    Ok(Json(response_for_mode(config, state.nano_ocsf.is_some())))
 }
 
 /// PUT /api/settings/prevalence
@@ -140,6 +153,7 @@ pub async fn get_prevalence_settings(
 pub async fn update_prevalence_settings(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(client): Extension<ClientContext>,
     Json(request): Json<UpdatePrevalenceSettingsRequest>,
 ) -> Result<Json<PrevalenceSettingsResponse>, (StatusCode, String)> {
     check_permission(&auth, permissions::PREVALENCE_CONFIGURE).map_err(|_| {
@@ -152,13 +166,14 @@ pub async fn update_prevalence_settings(
     let settings = PrevalenceSettings::new(state.pool.clone());
 
     // Get current config
-    let mut config = settings
+    let before = settings
         .get_config()
         .await
         .map_err(prevalence_settings_error_to_response)?;
+    let mut config = before.clone();
 
-    // Apply updates. `retention_days` is deliberately not settable — CH TTLs are
-    // fixed in DDL, so the previously-persisted value stays untouched here.
+    // Apply updates. `retention_days` is deliberately not settable — ClickHouse TTLs are
+    // fixed in DDL and nanostore maintains a rolling 30-day prevalence window.
     if let Some(rarity_threshold) = request.rarity_threshold {
         config.rarity_threshold = rarity_threshold;
     }
@@ -181,18 +196,30 @@ pub async fn update_prevalence_settings(
         .await
         .map_err(prevalence_settings_error_to_response)?;
 
-    // Hot-reload (P1): push the new config onto the LIVE, in-process prevalence
-    // service so search prevalence_score and detection is_rare honor it
-    // immediately without a restart. The service is Clone-shared (Arc<RwLock>
-    // config) across the search + detection services, so this one call updates
-    // all in-process consumers. Cross-process (nanosiem-search) staleness is
-    // bounded by that process's own ~60s config poll. Requirement: 8.5
+    // Hot-reload (P0/P1): propagate the updated rarity_threshold immediately to BOTH the
+    // in-process ClickHouse PrevalenceService AND `state.nano_ocsf` (detections, retro-hunts,
+    // API `| prevalence`). Other pods/processes pick up the change within 60s via config polling.
+    if let Some(ref nano) = state.nano_ocsf {
+        nano.set_rarity_threshold(updated.rarity_threshold);
+    }
     state
         .prevalence_service
         .update_config(updated.clone())
         .await;
 
-    Ok(Json(PrevalenceSettingsResponse::from(updated)))
+    state.emit_audit(
+        AuditEvent::builder(AuditSource::Settings, SETTINGS_UPDATED)
+            .actor(Some(auth.user_id()), None)
+            .api_key(auth.api_key_id, auth.api_key_name.clone())
+            .resource("settings", None, Some("prevalence".to_string()))
+            .client_context(&client)
+            .details(nanosiem_core::audit::changes::changes_between(
+                &before, &updated,
+            ))
+            .build(),
+    );
+
+    Ok(Json(response_for_mode(updated, state.nano_ocsf.is_some())))
 }
 
 #[cfg(test)]

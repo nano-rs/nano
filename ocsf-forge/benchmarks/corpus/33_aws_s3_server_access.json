@@ -1,0 +1,24 @@
+{
+  "id": "aws_s3_server_access",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "AWS S3 Server Access Logs",
+  "description": "AWS S3 Server Access Logs with 64-hex owner ID, bracketed timestamps, optional requester ARNs or '-', REST operations, quoted HTTP requests, optional AccessDenied/NoSuchKey error codes, and TLS metadata.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    4002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_response.code"
+  ],
+  "samples": [
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be acme-artifacts [27/Nov/2026:13:25:01 +0000] 192.0.2.3 arn:aws:iam::000011112222:user/alice 3E57427F3EXAMPLE REST.GET.OBJECT releases/v2/app.tar.gz \"GET /releases/v2/app.tar.gz HTTP/1.1\" 200 - 3462992 3462992 73 71 \"https://portal.example.com/downloads\" \"curl/8.5.0\" - hostid01 SigV4 TLS_AES_256_GCM_SHA384 AuthHeader acme-artifacts.s3.amazonaws.com TLSv1.3",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be acme-secrets [27/Nov/2026:13:25:11 +0000] 203.0.113.99 - C3D13FE58DE4C810 REST.PUT.OBJECT secrets/keys.txt \"PUT /secrets/keys.txt HTTP/1.1\" 403 AccessDenied 243 - 9 - \"-\" \"S3Console/0.4\" - hostid02 SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader acme-secrets.s3.amazonaws.com TLSv1.2",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be acme-logs [27/Nov/2026:13:25:20 +0000] 10.0.0.4 arn:aws:sts::000011112222:assumed-role/app/pod1 891CE47D2EXAMPLE REST.DELETE.OBJECT logs/old.log \"DELETE /logs/old.log HTTP/1.1\" 204 - - 1024 12 - \"-\" \"aws-sdk-go/1.55\" ver01 hostid03 SigV4 TLS_AES_256_GCM_SHA384 AuthHeader acme-logs.s3.amazonaws.com TLSv1.3",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be acme-artifacts [27/Nov/2026:13:25:30 +0000] 198.51.100.14 arn:aws:iam::000011112222:user/bob 4F67427F3EXAMPLE REST.GET.OBJECT missing/file.zip \"GET /missing/file.zip HTTP/1.1\" 404 NoSuchKey 312 - 14 - \"-\" \"aws-cli/2.17.0\" - hostid04 SigV4 TLS_AES_256_GCM_SHA384 AuthHeader acme-artifacts.s3.amazonaws.com TLSv1.3",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be acme-logs [27/Nov/2026:13:25:40 +0000] 198.51.100.33 arn:aws:iam::000011112222:user/diana 5A77427F3EXAMPLE REST.GET.BUCKET - \"GET /?list-type=2&prefix=2026/ HTTP/1.1\" 200 - 4820 - 31 28 \"-\" \"boto3/1.35.0\" - hostid05 SigV4 TLS_AES_256_GCM_SHA384 AuthHeader acme-logs.s3.amazonaws.com TLSv1.3",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be acme-artifacts [27/Nov/2026:13:25:50 +0000] 192.0.2.21 arn:aws:sts::000011112222:assumed-role/ci/runner 6B87427F3EXAMPLE REST.PUT.OBJECT builds/2026-11-27.tgz \"PUT /builds/2026-11-27.tgz HTTP/1.1\" 200 - - 982144 104 99 \"-\" \"aws-cli/2.17.0\" - hostid06 SigV4 TLS_AES_256_GCM_SHA384 AuthHeader acme-artifacts.s3.amazonaws.com TLSv1.3"
+  ]
+}

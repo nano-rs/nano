@@ -1,0 +1,25 @@
+{
+  "id": "code42_incydr",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Code42 Incydr",
+  "description": "Google SecOps [CODE42_INCYDR] (JSON) — Code42 Incydr JSON file exfiltration and insider risk events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event\":{\"id\":\"c42-evt-1001\",\"observed\":\"2026-11-15T08:22:00.125Z\",\"action\":\"file-uploaded\",\"insertionTimestamp\":\"2026-11-15T08:22:02.125Z\"},\"user\":{\"email\":\"alice@corp.example\",\"uid\":\"u-c42-01\"},\"source\":{\"category\":\"Device\",\"name\":\"WKST-031.corp.internal\",\"ip\":\"10.14.2.11\",\"operatingSystem\":\"macOS\"},\"destination\":{\"category\":\"Cloud Storage\",\"name\":\"Personal Drive\",\"domains\":[\"drive.personal.example\"]},\"file\":{\"name\":\"audit_report_2026.pdf\",\"directory\":\"/Users/alice/Documents\",\"sizeInBytes\":1200000},\"risk\":{\"score\":68,\"severity\":\"HIGH\"}}",
+    "{\"event\":{\"id\":\"c42-evt-1002\",\"observed\":\"2026-11-15T08:26:00.125Z\",\"action\":\"removable-media-created\",\"insertionTimestamp\":\"2026-11-15T08:26:02.125Z\"},\"user\":{\"email\":\"bob@corp.example\",\"uid\":\"u-c42-02\"},\"source\":{\"category\":\"Device\",\"name\":\"WKST-032.corp.internal\",\"ip\":\"10.14.2.12\",\"operatingSystem\":\"macOS\"},\"destination\":{\"category\":\"Removable Media\",\"name\":\"USB Mass Storage\",\"domains\":[\"usb.local\"]},\"file\":{\"name\":\"q4_forecast.xlsx\",\"directory\":\"/Users/bob/Documents\",\"sizeInBytes\":1650000},\"risk\":{\"score\":82,\"severity\":\"CRITICAL\"}}",
+    "{\"event\":{\"id\":\"c42-evt-1003\",\"observed\":\"2026-11-15T08:30:00.125Z\",\"action\":\"file-uploaded\",\"insertionTimestamp\":\"2026-11-15T08:30:02.125Z\"},\"user\":{\"email\":\"carol@corp.example\",\"uid\":\"u-c42-03\"},\"source\":{\"category\":\"Device\",\"name\":\"WKST-033.corp.internal\",\"ip\":\"10.14.2.13\",\"operatingSystem\":\"macOS\"},\"destination\":{\"category\":\"Code Repository\",\"name\":\"Public Git\",\"domains\":[\"git-public.example\"]},\"file\":{\"name\":\"roadmap_2027.pptx\",\"directory\":\"/Users/carol/Documents\",\"sizeInBytes\":2100000},\"risk\":{\"score\":90,\"severity\":\"CRITICAL\"}}",
+    "{\"event\":{\"id\":\"c42-evt-1004\",\"observed\":\"2026-11-15T08:34:00.125Z\",\"action\":\"file-shared\",\"insertionTimestamp\":\"2026-11-15T08:34:02.125Z\"},\"user\":{\"email\":\"dave@corp.example\",\"uid\":\"u-c42-04\"},\"source\":{\"category\":\"Device\",\"name\":\"WKST-034.corp.internal\",\"ip\":\"10.14.2.14\",\"operatingSystem\":\"macOS\"},\"destination\":{\"category\":\"Cloud Storage\",\"name\":\"Corporate Drive\",\"domains\":[\"drive.corp.example\"]},\"file\":{\"name\":\"customer_export.csv\",\"directory\":\"/Users/dave/Documents\",\"sizeInBytes\":2550000},\"risk\":{\"score\":45,\"severity\":\"MEDIUM\"}}",
+    "{\"event\":{\"id\":\"c42-evt-1005\",\"observed\":\"2026-11-15T08:38:00.125Z\",\"action\":\"file-emailed\",\"insertionTimestamp\":\"2026-11-15T08:38:02.125Z\"},\"user\":{\"email\":\"eve@corp.example\",\"uid\":\"u-c42-05\"},\"source\":{\"category\":\"Device\",\"name\":\"WKST-035.corp.internal\",\"ip\":\"10.14.2.15\",\"operatingSystem\":\"macOS\"},\"destination\":{\"category\":\"Email\",\"name\":\"Webmail\",\"domains\":[\"webmail.personal.example\"]},\"file\":{\"name\":\"merger_terms.docx\",\"directory\":\"/Users/eve/Documents\",\"sizeInBytes\":3000000},\"risk\":{\"score\":74,\"severity\":\"HIGH\"}}",
+    "{\"event\":{\"id\":\"c42-evt-1006\",\"observed\":\"2026-11-15T08:42:00.125Z\",\"action\":\"file-printed\",\"insertionTimestamp\":\"2026-11-15T08:42:02.125Z\"},\"user\":{\"email\":\"frank@corp.example\",\"uid\":\"u-c42-06\"},\"source\":{\"category\":\"Device\",\"name\":\"WKST-036.corp.internal\",\"ip\":\"10.14.2.16\",\"operatingSystem\":\"macOS\"},\"destination\":{\"category\":\"Printer\",\"name\":\"Office Printer\",\"domains\":[\"print.corp.internal\"]},\"file\":{\"name\":\"hr_compensation.xlsx\",\"directory\":\"/Users/frank/Documents\",\"sizeInBytes\":3450000},\"risk\":{\"score\":25,\"severity\":\"LOW\"}}",
+    "{\"event\":{\"id\":\"c42-evt-1007\",\"observed\":\"2026-11-15T08:46:00.125Z\",\"action\":\"file-uploaded\",\"insertionTimestamp\":\"2026-11-15T08:46:02.125Z\"},\"user\":{\"email\":\"grace@corp.example\",\"uid\":\"u-c42-07\"},\"source\":{\"category\":\"Device\",\"name\":\"WKST-037.corp.internal\",\"ip\":\"10.14.2.17\",\"operatingSystem\":\"macOS\"},\"destination\":{\"category\":\"AI Tools\",\"name\":\"External Assistant\",\"domains\":[\"ai-chat.example\"]},\"file\":{\"name\":\"source_archive.zip\",\"directory\":\"/Users/grace/Documents\",\"sizeInBytes\":3900000},\"risk\":{\"score\":79,\"severity\":\"HIGH\"}}"
+  ]
+}

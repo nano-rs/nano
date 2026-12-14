@@ -1,0 +1,26 @@
+{
+  "id": "vectra_stream",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Vectra Stream",
+  "description": "Google SecOps [VECTRA_STREAM] (JSON + SYSLOG + CEF) — Vectra Stream Zeek-derived network metadata JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    4002,
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"ts\": 1794786601.412, \"uid\": \"C8V7S6T5R4E3A200\", \"id.orig_h\": \"10.14.4.19\", \"id.orig_p\": 53104, \"id.resp_h\": \"198.51.100.44\", \"id.resp_p\": 443, \"proto\": \"tcp\", \"metadata_type\": \"metadata_isession\", \"orig_ip_bytes\": 1840, \"resp_ip_bytes\": 24120, \"duration\": 3.42, \"conn_state\": \"SF\", \"sensor_name\": \"vectra-sensor01\", \"orig_hostname\": \"wkstn-eng-19.corp.internal\"}",
+    "{\"ts\": 1794786629.412, \"uid\": \"C8V7S6T5R4E3A201\", \"id.orig_h\": \"10.14.3.22\", \"id.orig_p\": 59011, \"id.resp_h\": \"10.10.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"metadata_type\": \"metadata_dns\", \"orig_ip_bytes\": 92, \"resp_ip_bytes\": 210, \"duration\": 0.004, \"conn_state\": \"SF\", \"sensor_name\": \"vectra-sensor01\", \"orig_hostname\": \"wkstn-fin-22.corp.internal\"}",
+    "{\"ts\": 1794786674.412, \"uid\": \"C8V7S6T5R4E3A202\", \"id.orig_h\": \"10.14.5.14\", \"id.orig_p\": 51400, \"id.resp_h\": \"198.51.100.65\", \"id.resp_p\": 80, \"proto\": \"tcp\", \"metadata_type\": \"metadata_http\", \"orig_ip_bytes\": 640, \"resp_ip_bytes\": 14280, \"duration\": 0.48, \"conn_state\": \"SF\", \"sensor_name\": \"vectra-sensor01\", \"orig_hostname\": \"wkstn-hr-14.corp.internal\"}",
+    "{\"ts\": 1794786708.412, \"uid\": \"C8V7S6T5R4E3A203\", \"id.orig_h\": \"10.14.6.32\", \"id.orig_p\": 52811, \"id.resp_h\": \"10.10.0.10\", \"id.resp_p\": 445, \"proto\": \"tcp\", \"metadata_type\": \"metadata_smb\", \"orig_ip_bytes\": 4120, \"resp_ip_bytes\": 48200, \"duration\": 1.95, \"conn_state\": \"SF\", \"sensor_name\": \"vectra-sensor01\", \"orig_hostname\": \"wkstn-sales-32.corp.internal\"}",
+    "{\"ts\": 1794786742.412, \"uid\": \"C8V7S6T5R4E3A204\", \"id.orig_h\": \"10.10.2.30\", \"id.orig_p\": 54120, \"id.resp_h\": \"10.20.1.10\", \"id.resp_p\": 22, \"proto\": \"tcp\", \"metadata_type\": \"metadata_ssh\", \"orig_ip_bytes\": 3200, \"resp_ip_bytes\": 9420, \"duration\": 12.4, \"conn_state\": \"SF\", \"sensor_name\": \"vectra-sensor01\", \"orig_hostname\": \"wkstn-ops-30.corp.internal\"}",
+    "{\"ts\": 1794786788.412, \"uid\": \"C8V7S6T5R4E3A205\", \"id.orig_h\": \"10.14.7.12\", \"id.orig_p\": 60211, \"id.resp_h\": \"192.0.2.144\", \"id.resp_p\": 443, \"proto\": \"tcp\", \"metadata_type\": \"metadata_ssl\", \"orig_ip_bytes\": 1240, \"resp_ip_bytes\": 5120, \"duration\": 0.92, \"conn_state\": \"SF\", \"sensor_name\": \"vectra-sensor01\", \"orig_hostname\": \"wkstn-dev-12.corp.internal\"}",
+    "{\"ts\": 1794786825.412, \"uid\": \"C8V7S6T5R4E3A206\", \"id.orig_h\": \"10.14.8.25\", \"id.orig_p\": 55410, \"id.resp_h\": \"10.10.0.10\", \"id.resp_p\": 88, \"proto\": \"tcp\", \"metadata_type\": \"metadata_kerberos\", \"orig_ip_bytes\": 840, \"resp_ip_bytes\": 1920, \"duration\": 0.02, \"conn_state\": \"SF\", \"sensor_name\": \"vectra-sensor01\", \"orig_hostname\": \"wkstn-mkt-25.corp.internal\"}"
+  ]
+}

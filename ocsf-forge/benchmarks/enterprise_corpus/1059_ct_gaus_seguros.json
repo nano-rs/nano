@@ -1,0 +1,26 @@
+{
+  "id": "ct_gaus_seguros",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Colinet Trotta GAUS SEGUROS",
+  "description": "Google SecOps [CT_GAUS_SEGUROS] (CSV) — Colinet Trotta GAUS Seguros insurance security alert headered CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2001,
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "Timestamp,EventId,Severity,Module,Username,SourceIP,Action,PolicyNumber,Status,Description",
+    "2026-11-15T19:00:05Z,GAUS-7001,HIGH,ClaimsEngine,a.morgan,10.12.4.15,CLAIM_OVERRIDE,POL-884120,ALERT,\"Manual payout threshold override above limit\"",
+    "2026-11-16T19:11:18Z,GAUS-7002,INFO,AuthPortal,b.patel,192.0.2.27,LOGIN_SUCCESS,NONE,SUCCESS,\"Broker portal SSO login verified\"",
+    "2026-11-17T19:22:31Z,GAUS-7003,MEDIUM,Underwriting,c.rivera,10.15.8.21,POLICY_ENDORSE,POL-884199,SUCCESS,\"Modified beneficiary address outside region\"",
+    "2026-11-18T19:33:44Z,GAUS-7004,HIGH,AuthPortal,d.kim,192.0.2.63,LOGIN_FAILED,NONE,FAILURE,\"Repeated failed login attempts detected\"",
+    "2026-11-19T19:44:57Z,GAUS-7005,CRITICAL,FraudGuard,e.vance,10.22.5.14,DUPLICATE_CLAIM,POL-884215,BLOCKED,\"Duplicate bank account flagged across policies\"",
+    "2026-11-15T19:55:11Z,GAUS-7006,INFO,AdminConsole,f.okonkwo,10.28.4.19,ROLE_ASSIGNED,NONE,SUCCESS,\"Granted Claims Supervisor role\""
+  ]
+}

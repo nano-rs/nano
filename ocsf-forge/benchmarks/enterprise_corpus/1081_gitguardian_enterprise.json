@@ -1,0 +1,26 @@
+{
+  "id": "gitguardian_enterprise",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "GitGuardian Enterprise",
+  "description": "Google SecOps [GITGUARDIAN_ENTERPRISE] (JSON) — GitGuardian Enterprise secret detection incident and audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2006,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":60210,\"date\":\"2026-11-15T21:00:05Z\",\"action_type\":\"incident.triggered\",\"event_name\":\"INCIDENT_TRIGGERED\",\"detector_name\":\"Generic High Entropy Secret\",\"repository\":\"corp/payments-service\",\"commit_sha\":\"471aa821f1183a38624bedd685f18688cc23c39a\",\"severity\":\"high\",\"status\":\"TRIGGERED\",\"validity\":\"valid\",\"member_id\":100,\"member_email\":\"a.morgan@corp.example\",\"ip_address\":\"192.0.2.63\"}",
+    "{\"id\":60211,\"date\":\"2026-11-16T21:08:18Z\",\"action_type\":\"incident.assigned\",\"event_name\":\"INCIDENT_ASSIGNED\",\"detector_name\":\"PostgreSQL Connection URI\",\"repository\":\"corp/data-pipelines\",\"commit_sha\":\"f5bbf8eb76ce699eb3ccce11d7b5094ac0e9d6a9\",\"severity\":\"critical\",\"status\":\"ASSIGNED\",\"validity\":\"valid\",\"member_id\":101,\"member_email\":\"b.patel@corp.example\",\"ip_address\":\"192.0.2.77\"}",
+    "{\"id\":60212,\"date\":\"2026-11-17T21:16:31Z\",\"action_type\":\"incident.resolved\",\"event_name\":\"INCIDENT_RESOLVED\",\"detector_name\":\"SMTP Relay Credentials\",\"repository\":\"corp/notifications\",\"commit_sha\":\"3350bb1d6aa575f0372b02b987b82bfd2818b65a\",\"severity\":\"medium\",\"status\":\"RESOLVED\",\"validity\":\"revoked\",\"member_id\":102,\"member_email\":\"c.rivera@corp.example\",\"ip_address\":\"192.0.2.91\"}",
+    "{\"id\":60213,\"date\":\"2026-11-18T21:24:44Z\",\"action_type\":\"member.role_updated\",\"event_name\":\"MEMBER_ROLE_UPDATED\",\"detector_name\":\"Audit Event\",\"repository\":\"corp/org-settings\",\"commit_sha\":\"ddea10ac0619f16c982e43f86f91589d1d7cd0d4\",\"severity\":\"low\",\"status\":\"COMPLETED\",\"validity\":\"not_applicable\",\"member_id\":103,\"member_email\":\"d.kim@corp.example\",\"ip_address\":\"192.0.2.104\"}",
+    "{\"id\":60214,\"date\":\"2026-11-19T21:32:57Z\",\"action_type\":\"incident.triggered\",\"event_name\":\"INCIDENT_TRIGGERED\",\"detector_name\":\"RSA Certificate Config Leak\",\"repository\":\"corp/edge-proxy\",\"commit_sha\":\"1a2f98036aa4108bb63533ed6e268de0ad5994b5\",\"severity\":\"high\",\"status\":\"TRIGGERED\",\"validity\":\"unknown\",\"member_id\":104,\"member_email\":\"e.vance@corp.example\",\"ip_address\":\"192.0.2.118\"}",
+    "{\"id\":60215,\"date\":\"2026-11-15T21:40:11Z\",\"action_type\":\"incident.ignored\",\"event_name\":\"INCIDENT_IGNORED\",\"detector_name\":\"Test Fixture Dummy Token\",\"repository\":\"corp/qa-harness\",\"commit_sha\":\"4591c11f8945caa05c630de4fb57cb72c210bd90\",\"severity\":\"low\",\"status\":\"IGNORED\",\"validity\":\"invalid\",\"member_id\":105,\"member_email\":\"f.okonkwo@corp.example\",\"ip_address\":\"192.0.2.131\"}",
+    "{\"id\":60216,\"date\":\"2026-11-16T21:48:24Z\",\"action_type\":\"token.created\",\"event_name\":\"TOKEN_CREATED\",\"detector_name\":\"Audit Event\",\"repository\":\"corp/api-settings\",\"commit_sha\":\"bbfa43ed3502925ec2a5f8d4730fc38df974607e\",\"severity\":\"medium\",\"status\":\"COMPLETED\",\"validity\":\"not_applicable\",\"member_id\":106,\"member_email\":\"g.chen@corp.example\",\"ip_address\":\"192.0.2.149\"}"
+  ]
+}

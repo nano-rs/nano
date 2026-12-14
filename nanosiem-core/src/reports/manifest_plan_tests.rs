@@ -12,7 +12,10 @@ fn a_forged_row_source_type_does_not_change_the_companion() {
     let q = r#"index=* | eval source_type="syslog" | table user, source_type"#;
     let companions = report_companion_queries(q).expect("companionable");
     assert_eq!(companions.len(), 1);
-    assert!(companions[0].ends_with("| stats count by source_type"), "{companions:?}");
+    assert!(
+        companions[0].ends_with("| stats count by metadata.log_source"),
+        "{companions:?}"
+    );
     assert!(!companions[0].contains("eval"), "the companion must scan BEFORE projection");
 }
 

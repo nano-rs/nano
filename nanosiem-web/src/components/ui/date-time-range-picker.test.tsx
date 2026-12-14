@@ -116,3 +116,11 @@ it('keeps showing absolute times for a fixed range', () => {
   expect(trigger.textContent).toBe('Oct 1, 04:00 - Oct 1, 10:00 UTC');
   expect(trigger.getAttribute('title')).toMatch(/^(Sep 30|Oct 1) \d\d:\d\d → Oct 1 \d\d:\d\d \S+$/);
 });
+
+it('opens with the calendar expanded by default on desktop', () => {
+  localStorage.clear();
+  render(<DateTimeRangePicker value={{ type: 'preset', preset: 'Last 24 hours' }} onChange={() => {}} variant="search" />);
+  fireEvent.click(screen.getByTestId('time-range-trigger'));
+  const toggle = screen.getByTitle('Hide calendar');
+  expect(toggle.getAttribute('aria-pressed')).toBe('true');
+});

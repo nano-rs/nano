@@ -1,0 +1,25 @@
+{
+  "id": "tintri",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "TINTRI",
+  "description": "Google SecOps [TINTRI] (syslog) — DDN Tintri VMstore syslog storage audit and snapshot management events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:20:00 vmstore01.corp.internal tintri-audit[1920]: timestamp=\"2026-11-15T12:20:00Z\" severity=\"INFO\" category=\"AUDIT\" user=\"alice\" src_ip=\"10.14.2.11\" action=\"SNAPSHOT_CREATE\" target=\"vm-erp-db01\" result=\"SUCCESS\" message=\"Manual snapshot created\"",
+    "<134>Nov 15 12:24:00 vmstore01.corp.internal tintri-audit[1921]: timestamp=\"2026-11-15T12:24:00Z\" severity=\"WARN\" category=\"AUDIT\" user=\"bob\" src_ip=\"10.14.2.12\" action=\"LOGIN_FAILED\" target=\"vmstore01.corp.internal\" result=\"FAILURE\" message=\"Invalid storage admin password\"",
+    "<134>Nov 15 12:28:00 vmstore01.corp.internal tintri-audit[1922]: timestamp=\"2026-11-15T12:28:00Z\" severity=\"INFO\" category=\"AUDIT\" user=\"carol\" src_ip=\"10.14.2.13\" action=\"REPLICATION_SYNC\" target=\"vm-fin-02\" result=\"SUCCESS\" message=\"Replicated snapshot to DR site\"",
+    "<134>Nov 15 12:32:00 vmstore01.corp.internal tintri-audit[1923]: timestamp=\"2026-11-15T12:32:00Z\" severity=\"WARN\" category=\"AUDIT\" user=\"dave\" src_ip=\"10.14.2.14\" action=\"SNAPSHOT_DELETE\" target=\"vm-hr-01\" result=\"SUCCESS\" message=\"Deleted retention snapshot\"",
+    "<134>Nov 15 12:36:00 vmstore01.corp.internal tintri-audit[1924]: timestamp=\"2026-11-15T12:36:00Z\" severity=\"INFO\" category=\"AUDIT\" user=\"eve\" src_ip=\"10.14.2.15\" action=\"USER_LOGIN\" target=\"vmstore01.corp.internal\" result=\"SUCCESS\" message=\"Authenticated via LDAP\"",
+    "<134>Nov 15 12:40:00 vmstore01.corp.internal tintri-audit[1925]: timestamp=\"2026-11-15T12:40:00Z\" severity=\"INFO\" category=\"AUDIT\" user=\"frank\" src_ip=\"10.14.2.16\" action=\"QOS_POLICY_UPDATE\" target=\"vm-app-04\" result=\"SUCCESS\" message=\"Updated IOPS limit\"",
+    "<134>Nov 15 12:44:00 vmstore01.corp.internal tintri-audit[1926]: timestamp=\"2026-11-15T12:44:00Z\" severity=\"WARN\" category=\"AUDIT\" user=\"grace\" src_ip=\"10.14.2.17\" action=\"CAPACITY_THRESHOLD\" target=\"pool-tier1\" result=\"ALERT\" message=\"Storage pool crossed 85 percent threshold\""
+  ]
+}

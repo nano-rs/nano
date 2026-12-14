@@ -1,0 +1,26 @@
+{
+  "id": "pivotal",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Pivotal",
+  "description": "Google SecOps [PIVOTAL] (SYSLOG + KV) — Pivotal Cloud Foundry / TAS UAA authentication key-value logs over syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    3002,
+    6003,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 cf-uaa01.corp.internal vcap.uaa: timestamp=2026-11-15T22:00:05Z type=UserAuthenticationSuccess origin=uaa principal=a.morgan@corp.example remoteAddress=192.0.2.91 zone=uaa client_id=cf app_org=engineering space=prod outcome=SUCCESS",
+    "<134>Nov 16 22:09:18 cf-uaa01.corp.internal vcap.uaa: timestamp=2026-11-16T22:09:18Z type=UserAuthenticationFailure origin=uaa principal=b.patel@corp.example remoteAddress=192.0.2.104 zone=uaa client_id=cf app_org=engineering space=prod outcome=FAILURE",
+    "<134>Nov 17 22:18:31 cf-uaa01.corp.internal vcap.uaa: timestamp=2026-11-17T22:18:31Z type=TokenIssuedEvent origin=uaa principal=c.rivera@corp.example remoteAddress=192.0.2.118 zone=uaa client_id=app-portal app_org=finance space=prod outcome=SUCCESS",
+    "<134>Nov 18 22:27:44 cf-uaa01.corp.internal vcap.uaa: timestamp=2026-11-18T22:27:44Z type=GroupModifiedEvent origin=uaa principal=d.kim@corp.example remoteAddress=192.0.2.131 zone=uaa client_id=scim-admin app_org=platform space=system outcome=SUCCESS",
+    "<134>Nov 19 22:36:57 cf-uaa01.corp.internal vcap.uaa: timestamp=2026-11-19T22:36:57Z type=ClientAuthenticationSuccess origin=uaa principal=e.vance@corp.example remoteAddress=192.0.2.149 zone=uaa client_id=ci-deployer app_org=engineering space=staging outcome=SUCCESS",
+    "<134>Nov 15 22:45:11 cf-uaa01.corp.internal vcap.uaa: timestamp=2026-11-15T22:45:11Z type=PasswordChangeSuccess origin=uaa principal=f.okonkwo@corp.example remoteAddress=192.0.2.162 zone=uaa client_id=login-ui app_org=corporate space=prod outcome=SUCCESS",
+    "<134>Nov 16 22:54:24 cf-uaa01.corp.internal vcap.uaa: timestamp=2026-11-16T22:54:24Z type=UserLockedEvent origin=uaa principal=g.chen@corp.example remoteAddress=192.0.2.188 zone=uaa client_id=cf app_org=finance space=prod outcome=LOCKED"
+  ]
+}

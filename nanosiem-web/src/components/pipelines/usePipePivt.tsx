@@ -9,7 +9,7 @@
 
 import { useCallback, useMemo, useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
-import { useHereCardOverride } from '@/contexts/PageContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { usePipePivtBridge, type PivtPipeSnapshot } from '@/hooks/use-pipe-pivt-bridge';
 import type { usePipelineWorkspace } from '@/hooks/use-pipeline-workspace';
@@ -67,27 +67,61 @@ export function usePipePivt(sourceId: string, workspace: Workspace) {
 
   const step = snapshot?.draft.steps.find((item) => item.id === snapshot.selectedStepId) ?? null;
   const sampleCount = pipeSampleLogs(sample).length;
-  const hasIssue = !!previewIssue(preview, previewError, step?.id);
-  useHereCardOverride(
-    snapshot
-      ? {
-          icon: 'GitBranch',
-          title: snapshot.sourceName,
-          lines: [
-            { label: 'step', value: step ? `${snapshot.draft.steps.indexOf(step) + 1} · ${step.name}` : 'none yet' },
-            { label: 'samples', value: String(sampleCount) },
-            ...(hasIssue ? [{ label: 'preview', value: 'error' }] : []),
-          ],
-          suggestions: available
-            ? [
-                ...(step ? [PIPE_SUGGESTIONS.explain] : []),
-                ...(hasIssue ? [PIPE_SUGGESTIONS.fix] : []),
-                ...(sampleCount ? [PIPE_SUGGESTIONS.draft] : []),
-              ]
-            : [],
-        }
-      : null,
-  );
+  const issue = previewIssue(preview, previewError, step?.id);
+  const hasIssue = !!issue;
+  usePivtPage({
+    icon: 'GitBranch',
+    getContext: () =>
+      snapshot
+        ? {
+            pageKey: 'pipeline',
+            title: snapshot.sourceName,
+            entity: { kind: 'pipeline', id: snapshot.sourceId, name: snapshot.sourceName },
+            facts: [
+              { label: 'step', value: step ? `${snapshot.draft.steps.indexOf(step) + 1} · ${step.name}` : 'none yet' },
+              { label: 'samples', value: String(sampleCount) },
+              ...(hasIssue ? [{ label: 'preview', value: 'error' }] : []),
+            ],
+            data: {
+              source_id: snapshot.sourceId,
+              source_name: snapshot.sourceName,
+              source_type: snapshot.sourceType,
+              step_count: snapshot.draft.steps.length,
+              selected_step: step
+                ? {
+                    id: step.id,
+                    name: step.name,
+                    kind: step.kind,
+                    enabled: step.enabled,
+                    vrl: 'vrl' in step && typeof step.vrl === 'string' ? step.vrl.slice(0, 500) : null,
+                  }
+                : null,
+              steps: snapshot.draft.steps.slice(0, 15).map((s, idx) => ({
+                index: idx + 1,
+                id: s.id,
+                name: s.name,
+                kind: s.kind,
+                enabled: s.enabled,
+              })),
+              sample_count: sampleCount,
+              preview_error: previewError ?? null,
+              preview_issue: issue ? String(issue).slice(0, 400) : null,
+            },
+          }
+        : {
+            pageKey: 'pipeline',
+            title: 'Pipeline',
+            facts: [{ label: 'source', value: sourceId }],
+          },
+    suggestions:
+      snapshot && available
+        ? [
+            ...(step ? [PIPE_SUGGESTIONS.explain] : []),
+            ...(hasIssue ? [PIPE_SUGGESTIONS.fix] : []),
+            ...(sampleCount ? [PIPE_SUGGESTIONS.draft] : []),
+          ]
+        : [],
+  });
 
   const open = useCallback(() => openPivtPanel('@pipe '), []);
   return { available, reason, open, onSelectedStepChange: setSelectedStepId } as const;

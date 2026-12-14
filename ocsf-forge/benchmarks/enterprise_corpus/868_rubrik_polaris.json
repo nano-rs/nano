@@ -1,0 +1,23 @@
+{
+  "id": "rubrik_polaris",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Rubrik Polaris",
+  "description": "Google SecOps [RUBRIK_POLARIS] (JSON) — Rubrik Polaris / Security Cloud JSON ransomware anomaly and backup events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\":\"rub-evt-3001\",\"time\":\"2026-11-15T11:30:00Z\",\"eventSeriesId\":\"es-3001\",\"objectName\":\"vm-finance-01.corp.internal\",\"objectType\":\"VmwareVirtualMachine\",\"eventType\":\"Anomaly\",\"severity\":\"Critical\",\"status\":\"Open\",\"message\":\"Anomaly event reported on vm-finance-01.corp.internal\",\"clusterName\":\"rubrik-prod-01\",\"user\":\"system\",\"encryptionDetected\":true,\"filesModified\":1280}",
+    "{\"id\":\"rub-evt-3002\",\"time\":\"2026-11-15T11:34:00Z\",\"eventSeriesId\":\"es-3002\",\"objectName\":\"db-prod-01.corp.internal\",\"objectType\":\"MssqlDatabase\",\"eventType\":\"Backup\",\"severity\":\"Info\",\"status\":\"Success\",\"message\":\"Backup event reported on db-prod-01.corp.internal\",\"clusterName\":\"rubrik-prod-01\",\"user\":\"system\",\"encryptionDetected\":false,\"filesModified\":0}",
+    "{\"id\":\"rub-evt-3003\",\"time\":\"2026-11-15T11:38:00Z\",\"eventSeriesId\":\"es-3003\",\"objectName\":\"nas-share-02.corp.internal\",\"objectType\":\"NasShare\",\"eventType\":\"SensitiveDataDiscovery\",\"severity\":\"High\",\"status\":\"Open\",\"message\":\"SensitiveDataDiscovery event reported on nas-share-02.corp.internal\",\"clusterName\":\"rubrik-prod-01\",\"user\":\"system\",\"encryptionDetected\":false,\"filesModified\":420}",
+    "{\"id\":\"rub-evt-3004\",\"time\":\"2026-11-15T11:42:00Z\",\"eventSeriesId\":\"es-3004\",\"objectName\":\"vm-hr-01.corp.internal\",\"objectType\":\"VmwareVirtualMachine\",\"eventType\":\"Anomaly\",\"severity\":\"High\",\"status\":\"Open\",\"message\":\"Anomaly event reported on vm-hr-01.corp.internal\",\"clusterName\":\"rubrik-prod-01\",\"user\":\"system\",\"encryptionDetected\":true,\"filesModified\":640}",
+    "{\"id\":\"rub-evt-3005\",\"time\":\"2026-11-15T11:46:00Z\",\"eventSeriesId\":\"es-3005\",\"objectName\":\"m365-exchange\",\"objectType\":\"O365Mailbox\",\"eventType\":\"Recovery\",\"severity\":\"Info\",\"status\":\"Success\",\"message\":\"Recovery event reported on m365-exchange\",\"clusterName\":\"rubrik-prod-01\",\"user\":\"eve@corp.example\",\"encryptionDetected\":false,\"filesModified\":15}",
+    "{\"id\":\"rub-evt-3006\",\"time\":\"2026-11-15T11:50:00Z\",\"eventSeriesId\":\"es-3006\",\"objectName\":\"vm-web-03.corp.internal\",\"objectType\":\"VmwareVirtualMachine\",\"eventType\":\"ThreatHunt\",\"severity\":\"High\",\"status\":\"Open\",\"message\":\"ThreatHunt event reported on vm-web-03.corp.internal\",\"clusterName\":\"rubrik-prod-01\",\"user\":\"frank@corp.example\",\"encryptionDetected\":false,\"filesModified\":92}",
+    "{\"id\":\"rub-evt-3007\",\"time\":\"2026-11-15T11:54:00Z\",\"eventSeriesId\":\"es-3007\",\"objectName\":\"k8s-prod-01\",\"objectType\":\"KubernetesNamespace\",\"eventType\":\"Backup\",\"severity\":\"Info\",\"status\":\"Success\",\"message\":\"Backup event reported on k8s-prod-01\",\"clusterName\":\"rubrik-prod-01\",\"user\":\"system\",\"encryptionDetected\":false,\"filesModified\":0}"
+  ]
+}

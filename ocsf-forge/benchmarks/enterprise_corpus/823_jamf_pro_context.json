@@ -1,0 +1,24 @@
+{
+  "id": "jamf_pro_context",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Jamf pro context",
+  "description": "Google SecOps [JAMF_PRO_CONTEXT] (JSON) — Jamf Pro Context JSON mobile device compliance and inventory context",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"id\":\"2081\",\"deviceName\":\"iOS-alice-Corp\",\"udid\":\"00008110-0011223344550001\",\"serialNumber\":\"F2LZN001Q6L1\",\"osVersion\":\"18.1\",\"model\":\"iPhone 16 Pro\",\"ipAddress\":\"10.14.2.11\",\"supervised\":true,\"managed\":true,\"complianceState\":\"Compliant\",\"username\":\"alice@corp.example\",\"lastInventoryUpdateTimestamp\":\"2026-11-15T08:50:00Z\"}",
+    "{\"id\":\"2082\",\"deviceName\":\"iOS-bob-Corp\",\"udid\":\"00008110-0011223344550002\",\"serialNumber\":\"F2LZN002Q6L1\",\"osVersion\":\"18.1\",\"model\":\"iPad Pro 13-inch\",\"ipAddress\":\"10.14.2.12\",\"supervised\":true,\"managed\":true,\"complianceState\":\"Compliant\",\"username\":\"bob@corp.example\",\"lastInventoryUpdateTimestamp\":\"2026-11-15T08:54:00Z\"}",
+    "{\"id\":\"2083\",\"deviceName\":\"iOS-carol-Corp\",\"udid\":\"00008110-0011223344550003\",\"serialNumber\":\"F2LZN003Q6L1\",\"osVersion\":\"18.0\",\"model\":\"iPhone 15\",\"ipAddress\":\"10.14.2.13\",\"supervised\":true,\"managed\":true,\"complianceState\":\"Compliant\",\"username\":\"carol@corp.example\",\"lastInventoryUpdateTimestamp\":\"2026-11-15T08:58:00Z\"}",
+    "{\"id\":\"2084\",\"deviceName\":\"iOS-dave-Corp\",\"udid\":\"00008110-0011223344550004\",\"serialNumber\":\"F2LZN004Q6L1\",\"osVersion\":\"18.1\",\"model\":\"iPhone 16\",\"ipAddress\":\"10.14.2.14\",\"supervised\":true,\"managed\":true,\"complianceState\":\"NonCompliant\",\"username\":\"dave@corp.example\",\"lastInventoryUpdateTimestamp\":\"2026-11-15T09:02:00Z\"}",
+    "{\"id\":\"2085\",\"deviceName\":\"iOS-eve-Corp\",\"udid\":\"00008110-0011223344550005\",\"serialNumber\":\"F2LZN005Q6L1\",\"osVersion\":\"17.7\",\"model\":\"iPad Air\",\"ipAddress\":\"10.14.2.15\",\"supervised\":true,\"managed\":true,\"complianceState\":\"OutdatedOS\",\"username\":\"eve@corp.example\",\"lastInventoryUpdateTimestamp\":\"2026-11-15T09:06:00Z\"}",
+    "{\"id\":\"2086\",\"deviceName\":\"iOS-frank-Corp\",\"udid\":\"00008110-0011223344550006\",\"serialNumber\":\"F2LZN006Q6L1\",\"osVersion\":\"18.1\",\"model\":\"iPhone 15 Pro\",\"ipAddress\":\"10.14.2.16\",\"supervised\":true,\"managed\":true,\"complianceState\":\"Compliant\",\"username\":\"frank@corp.example\",\"lastInventoryUpdateTimestamp\":\"2026-11-15T09:10:00Z\"}",
+    "{\"id\":\"2087\",\"deviceName\":\"iOS-grace-Corp\",\"udid\":\"00008110-0011223344550007\",\"serialNumber\":\"F2LZN007Q6L1\",\"osVersion\":\"18.1\",\"model\":\"iPhone 16 Pro Max\",\"ipAddress\":\"10.14.2.17\",\"supervised\":false,\"managed\":true,\"complianceState\":\"Compliant\",\"username\":\"grace@corp.example\",\"lastInventoryUpdateTimestamp\":\"2026-11-15T09:14:00Z\"}"
+  ]
+}

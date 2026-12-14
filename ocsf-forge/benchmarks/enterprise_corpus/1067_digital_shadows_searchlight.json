@@ -1,0 +1,24 @@
+{
+  "id": "digital_shadows_searchlight",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "Digital Shadows SearchLight",
+  "description": "Google SecOps [DIGITAL_SHADOWS_SEARCHLIGHT] (JSON) — Digital Shadows SearchLight Digital Risk Protection alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":940200,\"shortId\":\"DS-940200\",\"title\":\"Exposed corporate email credentials found in stealer log\",\"type\":\"DATA_LEAKAGE\",\"subType\":\"CREDENTIALS\",\"severity\":\"HIGH\",\"status\":\"OPEN\",\"raised\":\"2026-11-15T19:00:05Z\",\"updated\":\"2026-11-15T19:00:05Z\",\"scope\":\"PUBLIC\",\"impactDescription\":\"Digital risk alert affecting asset corp.example\",\"assets\":[{\"name\":\"corp.example\",\"type\":\"ORGANIZATION_ASSET\"}],\"riskAssessment\":{\"riskLevel\":\"HIGH\",\"riskScore\":86}}",
+    "{\"id\":940201,\"shortId\":\"DS-940201\",\"title\":\"Newly registered lookalike domain hosting login form\",\"type\":\"BRAND_PROTECTION\",\"subType\":\"IMPERSONATING_DOMAIN\",\"severity\":\"HIGH\",\"status\":\"OPEN\",\"raised\":\"2026-11-16T19:09:18Z\",\"updated\":\"2026-11-16T19:14:18Z\",\"scope\":\"PUBLIC\",\"impactDescription\":\"Digital risk alert affecting asset login-verify-sso.bad.example\",\"assets\":[{\"name\":\"login-verify-sso.bad.example\",\"type\":\"ORGANIZATION_ASSET\"}],\"riskAssessment\":{\"riskLevel\":\"HIGH\",\"riskScore\":82}}",
+    "{\"id\":940202,\"shortId\":\"DS-940202\",\"title\":\"Publicly accessible administrative interface detected\",\"type\":\"INFRASTRUCTURE\",\"subType\":\"EXPOSED_PORT\",\"severity\":\"MEDIUM\",\"status\":\"ACKNOWLEDGED\",\"raised\":\"2026-11-17T19:18:31Z\",\"updated\":\"2026-11-17T19:28:31Z\",\"scope\":\"PUBLIC\",\"impactDescription\":\"Digital risk alert affecting asset 192.0.2.14\",\"assets\":[{\"name\":\"192.0.2.14\",\"type\":\"ORGANIZATION_ASSET\"}],\"riskAssessment\":{\"riskLevel\":\"MEDIUM\",\"riskScore\":68}}",
+    "{\"id\":940203,\"shortId\":\"DS-940203\",\"title\":\"Internal configuration file discovered in public gist\",\"type\":\"DATA_LEAKAGE\",\"subType\":\"CODE_REPOSITORY\",\"severity\":\"CRITICAL\",\"status\":\"OPEN\",\"raised\":\"2026-11-18T19:27:44Z\",\"updated\":\"2026-11-18T19:42:44Z\",\"scope\":\"PUBLIC\",\"impactDescription\":\"Digital risk alert affecting asset github.example/leak-441\",\"assets\":[{\"name\":\"github.example/leak-441\",\"type\":\"ORGANIZATION_ASSET\"}],\"riskAssessment\":{\"riskLevel\":\"CRITICAL\",\"riskScore\":94}}",
+    "{\"id\":940204,\"shortId\":\"DS-940204\",\"title\":\"Threat actor forum post referencing corporate subsidiary\",\"type\":\"THREAT_INTELLIGENCE\",\"subType\":\"ACTOR_MENTION\",\"severity\":\"MEDIUM\",\"status\":\"OPEN\",\"raised\":\"2026-11-19T19:36:57Z\",\"updated\":\"2026-11-19T19:56:57Z\",\"scope\":\"PUBLIC\",\"impactDescription\":\"Digital risk alert affecting asset forum-monitor\",\"assets\":[{\"name\":\"forum-monitor\",\"type\":\"ORGANIZATION_ASSET\"}],\"riskAssessment\":{\"riskLevel\":\"MEDIUM\",\"riskScore\":71}}",
+    "{\"id\":940205,\"shortId\":\"DS-940205\",\"title\":\"TLS certificate expiring within 7 days on edge portal\",\"type\":\"INFRASTRUCTURE\",\"subType\":\"CERTIFICATE_ISSUE\",\"severity\":\"LOW\",\"status\":\"RESOLVED\",\"raised\":\"2026-11-15T19:45:11Z\",\"updated\":\"2026-11-15T19:11:11Z\",\"scope\":\"PUBLIC\",\"impactDescription\":\"Digital risk alert affecting asset portal.corp.example\",\"assets\":[{\"name\":\"portal.corp.example\",\"type\":\"ORGANIZATION_ASSET\"}],\"riskAssessment\":{\"riskLevel\":\"LOW\",\"riskScore\":40}}",
+    "{\"id\":940206,\"shortId\":\"DS-940206\",\"title\":\"Unofficial mobile app impersonating corporate banking brand\",\"type\":\"BRAND_PROTECTION\",\"subType\":\"ROGUE_MOBILE_APP\",\"severity\":\"HIGH\",\"status\":\"OPEN\",\"raised\":\"2026-11-16T19:54:24Z\",\"updated\":\"2026-11-16T19:25:24Z\",\"scope\":\"PUBLIC\",\"impactDescription\":\"Digital risk alert affecting asset appstore-unofficial\",\"assets\":[{\"name\":\"appstore-unofficial\",\"type\":\"ORGANIZATION_ASSET\"}],\"riskAssessment\":{\"riskLevel\":\"HIGH\",\"riskScore\":84}}"
+  ]
+}

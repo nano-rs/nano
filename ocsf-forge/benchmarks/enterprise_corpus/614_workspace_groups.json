@@ -1,0 +1,23 @@
+{
+  "id": "workspace_groups",
+  "category": "gsec_w5_gcp",
+  "vendor": "Workspace Groups",
+  "description": "Google SecOps [WORKSPACE_GROUPS] (JSON) — Google Workspace Admin SDK Directory Groups context JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5003,
+    3006
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"kind\":\"admin#directory#group\",\"id\":\"01ab23cd45ef0001\",\"etag\":\"\\\"etag-wsg-1\\\"\",\"email\":\"eng-all@acme.example\",\"name\":\"Engineering All\",\"directMembersCount\":\"142\",\"description\":\"Google Workspace group Engineering All\",\"adminCreated\":true,\"aliases\":[\"eng-all-alias@acme.example\"],\"updateTime\":\"2026-11-12T08:14:22Z\",\"members\":[{\"email\":\"alice.chen@acme.example\",\"role\":\"OWNER\",\"type\":\"USER\",\"status\":\"ACTIVE\"}]}",
+    "{\"kind\":\"admin#directory#group\",\"id\":\"01ab23cd45ef0002\",\"etag\":\"\\\"etag-wsg-2\\\"\",\"email\":\"secops-alerts@acme.example\",\"name\":\"SecOps Alerts\",\"directMembersCount\":\"14\",\"description\":\"Google Workspace group SecOps Alerts\",\"adminCreated\":true,\"aliases\":[\"secops-alerts-alias@acme.example\"],\"updateTime\":\"2026-11-14T11:37:05Z\",\"members\":[{\"email\":\"bob.patel@acme.example\",\"role\":\"MEMBER\",\"type\":\"USER\",\"status\":\"ACTIVE\"}]}",
+    "{\"kind\":\"admin#directory#group\",\"id\":\"01ab23cd45ef0003\",\"etag\":\"\\\"etag-wsg-3\\\"\",\"email\":\"finance-approvers@acme.example\",\"name\":\"Finance Approvers\",\"directMembersCount\":\"9\",\"description\":\"Google Workspace group Finance Approvers\",\"adminCreated\":true,\"aliases\":[\"finance-approvers-alias@acme.example\"],\"updateTime\":\"2026-11-15T14:22:41Z\",\"members\":[{\"email\":\"carol.kim@acme.example\",\"role\":\"OWNER\",\"type\":\"USER\",\"status\":\"ACTIVE\"}]}",
+    "{\"kind\":\"admin#directory#group\",\"id\":\"01ab23cd45ef0004\",\"etag\":\"\\\"etag-wsg-4\\\"\",\"email\":\"cloud-admins@acme.example\",\"name\":\"Cloud Administrators\",\"directMembersCount\":\"11\",\"description\":\"Google Workspace group Cloud Administrators\",\"adminCreated\":true,\"aliases\":[\"cloud-admins-alias@acme.example\"],\"updateTime\":\"2026-11-17T16:48:19Z\",\"members\":[{\"email\":\"dave.okafor@acme.example\",\"role\":\"MEMBER\",\"type\":\"USER\",\"status\":\"ACTIVE\"}]}",
+    "{\"kind\":\"admin#directory#group\",\"id\":\"01ab23cd45ef0005\",\"etag\":\"\\\"etag-wsg-5\\\"\",\"email\":\"hr-confidential@acme.example\",\"name\":\"HR Confidential\",\"directMembersCount\":\"6\",\"description\":\"Google Workspace group HR Confidential\",\"adminCreated\":true,\"aliases\":[\"hr-confidential-alias@acme.example\"],\"updateTime\":\"2026-11-19T09:05:33Z\",\"members\":[{\"email\":\"elena.rossi@acme.example\",\"role\":\"OWNER\",\"type\":\"USER\",\"status\":\"ACTIVE\"}]}",
+    "{\"kind\":\"admin#directory#group\",\"id\":\"01ab23cd45ef0006\",\"etag\":\"\\\"etag-wsg-6\\\"\",\"email\":\"product-leads@acme.example\",\"name\":\"Product Leadership\",\"directMembersCount\":\"18\",\"description\":\"Google Workspace group Product Leadership\",\"adminCreated\":true,\"aliases\":[\"product-leads-alias@acme.example\"],\"updateTime\":\"2026-11-21T19:51:12Z\",\"members\":[{\"email\":\"frank.silva@acme.example\",\"role\":\"MEMBER\",\"type\":\"USER\",\"status\":\"ACTIVE\"}]}",
+    "{\"kind\":\"admin#directory#group\",\"id\":\"01ab23cd45ef0007\",\"etag\":\"\\\"etag-wsg-7\\\"\",\"email\":\"contractors-ext@acme.example\",\"name\":\"External Contractors\",\"directMembersCount\":\"27\",\"description\":\"Google Workspace group External Contractors\",\"adminCreated\":true,\"aliases\":[\"contractors-ext-alias@acme.example\"],\"updateTime\":\"2026-11-24T22:18:47Z\",\"members\":[{\"email\":\"grace.wu@acme.example\",\"role\":\"OWNER\",\"type\":\"USER\",\"status\":\"ACTIVE\"}]}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "ibm_openpages",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "IBM OpenPages",
+  "description": "Google SecOps [IBM_OPENPAGES] (SYSLOG) — IBM OpenPages GRC syslog compliance object and audit trail logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    2003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:12:00 openpages01.corp.internal OpenPages[4100]: timestamp=\"2026-11-15T09:12:00Z\" event=\"PolicyRecordUpdated\" user=\"alice@corp.example\" src_ip=\"10.14.2.11\" object_type=\"SOXControl\" object_id=\"CTL-2026-09\" action=\"MODIFY\" result=\"SUCCESS\"",
+    "<134>Nov 15 09:16:00 openpages01.corp.internal OpenPages[4101]: timestamp=\"2026-11-15T09:16:00Z\" event=\"RiskAssessmentApproved\" user=\"bob@corp.example\" src_ip=\"10.14.2.12\" object_type=\"RiskEntity\" object_id=\"RSK-4401\" action=\"APPROVE\" result=\"SUCCESS\"",
+    "<134>Nov 15 09:20:00 openpages01.corp.internal OpenPages[4102]: timestamp=\"2026-11-15T09:20:00Z\" event=\"IssueClosed\" user=\"carol@corp.example\" src_ip=\"10.14.2.13\" object_type=\"AuditIssue\" object_id=\"ISS-1102\" action=\"UPDATE\" result=\"SUCCESS\"",
+    "<134>Nov 15 09:24:00 openpages01.corp.internal OpenPages[4103]: timestamp=\"2026-11-15T09:24:00Z\" event=\"UserLogin\" user=\"dave@corp.example\" src_ip=\"10.14.2.14\" object_type=\"Session\" object_id=\"SESS-9001\" action=\"LOGIN\" result=\"SUCCESS\"",
+    "<134>Nov 15 09:28:00 openpages01.corp.internal OpenPages[4104]: timestamp=\"2026-11-15T09:28:00Z\" event=\"ExportReport\" user=\"eve@corp.example\" src_ip=\"10.14.2.15\" object_type=\"ComplianceReport\" object_id=\"RPT-Q4\" action=\"EXPORT\" result=\"SUCCESS\"",
+    "<134>Nov 15 09:32:00 openpages01.corp.internal OpenPages[4105]: timestamp=\"2026-11-15T09:32:00Z\" event=\"AccessDenied\" user=\"frank@corp.example\" src_ip=\"10.14.2.16\" object_type=\"SOXControl\" object_id=\"CTL-2026-01\" action=\"DELETE\" result=\"DENIED\"",
+    "<134>Nov 15 09:36:00 openpages01.corp.internal OpenPages[4106]: timestamp=\"2026-11-15T09:36:00Z\" event=\"RoleChanged\" user=\"grace@corp.example\" src_ip=\"10.14.2.17\" object_type=\"UserProfile\" object_id=\"USR-204\" action=\"MODIFY\" result=\"SUCCESS\""
+  ]
+}

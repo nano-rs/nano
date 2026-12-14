@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_couchdb_logs",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Couchdb (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (aidalinfo/couchdb-logs): First step get IP, User, time and IP from couchdb logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/aidalinfo/couchdb-logs.yaml",
+  "samples": [
+    "[notice] 2024-01-20T13:54:06.579985Z nonode@nohost <0.17607.12> e1fed412f8 host-c2564f.example.net 192.0.2.149 undefined GET /z22ctc 404 ok 1",
+    "[notice] 2024-01-19T18:10:42.373712Z nonode@nohost <0.32572.1> 3b0034fcd1 host-c2564f.example.net 192.0.2.149 undefined GET / 401 ok 6",
+    "[notice] 2024-01-20T13:54:06.672371Z nonode@nohost <0.17610.12> 7ec677126a host-c2564f.example.net 192.0.2.149 undefined GET /VPTJgZ 404 ok 1",
+    "[notice] 2024-01-19T18:11:42.373712Z nonode@nohost <0.32572.1> 3b0034fcd1 host-c2564f.example.net 192.0.2.149 undefined GET / 401 ok 6",
+    "[notice] 2024-01-20T13:54:06.761861Z nonode@nohost <0.17614.12> 92d171ea09 host-c2564f.example.net 192.0.2.149 undefined GET /5Ruh3e 404 ok 1",
+    "[notice] 2024-01-19T18:11:50.373712Z nonode@nohost <0.32572.1> 3b0034fcd1 host-c2564f.example.net 192.0.2.149 undefined GET / 401 ok 6",
+    "[notice] 2024-01-20T13:54:06.868520Z nonode@nohost <0.17610.12> 24322fd41d host-c2564f.example.net 192.0.2.149 undefined GET /W1Hm4R 404 ok 1",
+    "[notice] 2024-01-19T18:12:10.373712Z nonode@nohost <0.32572.1> 3b0034fcd1 host-c2564f.example.net 192.0.2.149 undefined GET / 401 ok 6"
+  ]
+}

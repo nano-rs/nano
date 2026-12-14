@@ -1,0 +1,26 @@
+{
+  "id": "teamviewer",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "TeamViewer",
+  "description": "Google SecOps [TEAMVIEWER] (JSON) — TeamViewer Tensor Event Logging and Remote Connection API JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    4001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"db01388e-0c50-41af-ab09-ec20d92c0ea1\",\"userid\":\"u77100\",\"username\":\"a.morgan@corp.example\",\"groupid\":\"g-it-helpdesk\",\"deviceid\":\"d90100\",\"devicename\":\"WKSTN-HELP-01\",\"start_date\":\"2026-11-15T19:00:05Z\",\"end_date\":\"2026-11-15T19:00:05Z\",\"session_type\":\"RemoteControl\",\"action\":\"SESSION_START\",\"source_ip\":\"192.0.2.149\",\"target_ip\":\"10.30.1.22\",\"result\":\"SUCCESS\"}",
+    "{\"id\":\"b9f9f1f6-4699-400b-a558-68a569706c4c\",\"userid\":\"u77101\",\"username\":\"b.patel@corp.example\",\"groupid\":\"g-it-helpdesk\",\"deviceid\":\"d90101\",\"devicename\":\"SRV-POS-04\",\"start_date\":\"2026-11-16T19:09:18Z\",\"end_date\":\"2026-11-16T19:14:18Z\",\"session_type\":\"FileTransfer\",\"action\":\"FILE_UPLOADED\",\"source_ip\":\"192.0.2.162\",\"target_ip\":\"10.34.2.55\",\"result\":\"SUCCESS\"}",
+    "{\"id\":\"cfaa9b62-a0d3-49b1-a6b2-ed21c2b99b31\",\"userid\":\"u77102\",\"username\":\"c.rivera@corp.example\",\"groupid\":\"g-it-helpdesk\",\"deviceid\":\"d90102\",\"devicename\":\"WKSTN-HELP-01\",\"start_date\":\"2026-11-17T19:18:31Z\",\"end_date\":\"2026-11-17T19:28:31Z\",\"session_type\":\"RemoteControl\",\"action\":\"SESSION_END\",\"source_ip\":\"192.0.2.188\",\"target_ip\":\"10.40.8.23\",\"result\":\"SUCCESS\"}",
+    "{\"id\":\"11bece04-37f9-4ac5-a0bd-03a7842ffea8\",\"userid\":\"u77103\",\"username\":\"d.kim@corp.example\",\"groupid\":\"g-it-helpdesk\",\"deviceid\":\"d90103\",\"devicename\":\"TensorConsole\",\"start_date\":\"2026-11-18T19:27:44Z\",\"end_date\":\"2026-11-18T19:42:44Z\",\"session_type\":\"AdminAudit\",\"action\":\"CONDITIONAL_ACCESS_UPDATED\",\"source_ip\":\"192.0.2.201\",\"target_ip\":\"10.44.2.18\",\"result\":\"SUCCESS\"}",
+    "{\"id\":\"7ef5637b-5126-462c-a0af-030b33acae31\",\"userid\":\"u77104\",\"username\":\"e.vance@corp.example\",\"groupid\":\"g-it-helpdesk\",\"deviceid\":\"d90104\",\"devicename\":\"WKSTN-FIN-09\",\"start_date\":\"2026-11-19T19:36:57Z\",\"end_date\":\"2026-11-19T19:56:57Z\",\"session_type\":\"RemoteControl\",\"action\":\"CONNECTION_DENIED\",\"source_ip\":\"192.0.2.219\",\"target_ip\":\"10.50.2.14\",\"result\":\"DENIED\"}",
+    "{\"id\":\"8cd26c60-b894-4d07-aba4-13d78403ea75\",\"userid\":\"u77105\",\"username\":\"f.okonkwo@corp.example\",\"groupid\":\"g-it-helpdesk\",\"deviceid\":\"d90105\",\"devicename\":\"TensorConsole\",\"start_date\":\"2026-11-15T19:45:11Z\",\"end_date\":\"2026-11-15T19:11:11Z\",\"session_type\":\"AdminAudit\",\"action\":\"USER_LOGIN_SSO\",\"source_ip\":\"198.51.100.19\",\"target_ip\":\"10.60.4.12\",\"result\":\"SUCCESS\"}",
+    "{\"id\":\"c8e88376-f739-427e-a661-f22d6fe6d741\",\"userid\":\"u77106\",\"username\":\"g.chen@corp.example\",\"groupid\":\"g-it-helpdesk\",\"deviceid\":\"d90106\",\"devicename\":\"BRANCH-Kiosk-02\",\"start_date\":\"2026-11-16T19:54:24Z\",\"end_date\":\"2026-11-16T19:25:24Z\",\"session_type\":\"VPN\",\"action\":\"VPN_TUNNEL_OPENED\",\"source_ip\":\"198.51.100.34\",\"target_ip\":\"10.64.9.31\",\"result\":\"SUCCESS\"}"
+  ]
+}

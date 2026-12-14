@@ -1,0 +1,26 @@
+{
+  "id": "winevtlog",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Windows Event",
+  "description": "Google SecOps [WINEVTLOG] (JSON,XML,SYSLOG+KV,SYSLOG+JSON,SYSLOG+XML) — Windows Event Log NXLog/WEF JSON Security channel logon, process, group, and audit events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007,
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"EventTime\":\"2026-11-17T23:18:05.128Z\",\"Hostname\":\"DC02.corp.internal\",\"EventType\":\"AUDIT_SUCCESS\",\"Severity\":\"INFO\",\"EventID\":4688,\"SourceName\":\"Microsoft-Windows-Security-Auditing\",\"ProviderGuid\":\"{54849625-5478-4994-A5BA-3E3B0328C30D}\",\"Channel\":\"Security\",\"Domain\":\"CORP\",\"AccountName\":\"j.reed\",\"SubjectUserName\":\"j.reed\",\"SubjectDomainName\":\"CORP\",\"IpAddress\":\"10.10.1.11\",\"NewProcessName\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\",\"ParentProcessName\":\"C:\\\\Windows\\\\System32\\\\cmd.exe\",\"CommandLine\":\"powershell.exe -NoP -W Hidden -c Get-ADUser -Filter *\",\"Message\":\"A new process has been created.\"}",
+    "{\"EventTime\":\"2026-11-17T23:24:19.402Z\",\"Hostname\":\"DC01.corp.internal\",\"EventType\":\"AUDIT_FAILURE\",\"Severity\":\"WARNING\",\"EventID\":4625,\"SourceName\":\"Microsoft-Windows-Security-Auditing\",\"ProviderGuid\":\"{54849625-5478-4994-A5BA-3E3B0328C30D}\",\"Channel\":\"Security\",\"Domain\":\"CORP\",\"AccountName\":\"svc_sql\",\"SubjectUserName\":\"svc_sql\",\"SubjectDomainName\":\"CORP\",\"IpAddress\":\"10.22.4.88\",\"LogonType\":3,\"Status\":\"0xc000006d\",\"SubStatus\":\"0xc000006a\",\"WorkstationName\":\"WKS-HR-088\",\"Message\":\"An account failed to log on.\"}",
+    "{\"EventTime\":\"2026-11-17T23:30:44.819Z\",\"Hostname\":\"DC01.corp.internal\",\"EventType\":\"AUDIT_SUCCESS\",\"Severity\":\"INFO\",\"EventID\":4624,\"SourceName\":\"Microsoft-Windows-Security-Auditing\",\"ProviderGuid\":\"{54849625-5478-4994-A5BA-3E3B0328C30D}\",\"Channel\":\"Security\",\"Domain\":\"CORP\",\"AccountName\":\"m.chen\",\"SubjectUserName\":\"m.chen\",\"SubjectDomainName\":\"CORP\",\"IpAddress\":\"10.20.4.41\",\"LogonType\":10,\"WorkstationName\":\"WKS-ENG-041\",\"LogonProcessName\":\"User32\",\"Message\":\"An account was successfully logged on.\"}",
+    "{\"EventTime\":\"2026-11-17T23:37:11.210Z\",\"Hostname\":\"DC02.corp.internal\",\"EventType\":\"AUDIT_SUCCESS\",\"Severity\":\"INFO\",\"EventID\":4728,\"SourceName\":\"Microsoft-Windows-Security-Auditing\",\"ProviderGuid\":\"{54849625-5478-4994-A5BA-3E3B0328C30D}\",\"Channel\":\"Security\",\"Domain\":\"CORP\",\"AccountName\":\"adm_sec\",\"SubjectUserName\":\"adm_sec\",\"SubjectDomainName\":\"CORP\",\"IpAddress\":\"10.10.2.15\",\"MemberName\":\"CN=t.temp,OU=Contractors,DC=corp,DC=internal\",\"TargetUserName\":\"Enterprise Admins\",\"Message\":\"A member was added to a security-enabled global group.\"}",
+    "{\"EventTime\":\"2026-11-17T23:43:50.640Z\",\"Hostname\":\"SRV-APP-04.corp.internal\",\"EventType\":\"AUDIT_SUCCESS\",\"Severity\":\"INFO\",\"EventID\":4698,\"SourceName\":\"Microsoft-Windows-Security-Auditing\",\"ProviderGuid\":\"{54849625-5478-4994-A5BA-3E3B0328C30D}\",\"Channel\":\"Security\",\"Domain\":\"CORP\",\"AccountName\":\"svc_deploy\",\"SubjectUserName\":\"svc_deploy\",\"SubjectDomainName\":\"CORP\",\"IpAddress\":\"10.30.4.14\",\"TaskName\":\"\\\\CorpUpdater\",\"TaskContent\":\"C:\\\\ProgramData\\\\upd.exe\",\"Message\":\"A scheduled task was created.\"}",
+    "{\"EventTime\":\"2026-11-17T23:50:28.905Z\",\"Hostname\":\"DC01.corp.internal\",\"EventType\":\"AUDIT_SUCCESS\",\"Severity\":\"INFO\",\"EventID\":4768,\"SourceName\":\"Microsoft-Windows-Security-Auditing\",\"ProviderGuid\":\"{54849625-5478-4994-A5BA-3E3B0328C30D}\",\"Channel\":\"Security\",\"Domain\":\"CORP\",\"AccountName\":\"d.brooks\",\"SubjectUserName\":\"d.brooks\",\"SubjectDomainName\":\"CORP\",\"IpAddress\":\"10.10.4.41\",\"ServiceName\":\"krbtgt\",\"TicketOptions\":\"0x40810010\",\"TicketEncryptionType\":\"0x12\",\"Message\":\"A Kerberos authentication ticket (TGT) was requested.\"}",
+    "{\"EventTime\":\"2026-11-17T23:57:02.331Z\",\"Hostname\":\"SRV-FILE-02.corp.internal\",\"EventType\":\"AUDIT_SUCCESS\",\"Severity\":\"WARNING\",\"EventID\":1102,\"SourceName\":\"Microsoft-Windows-Security-Auditing\",\"ProviderGuid\":\"{54849625-5478-4994-A5BA-3E3B0328C30D}\",\"Channel\":\"Security\",\"Domain\":\"CORP\",\"AccountName\":\"adm_temp\",\"SubjectUserName\":\"adm_temp\",\"SubjectDomainName\":\"CORP\",\"IpAddress\":\"10.40.2.12\",\"Message\":\"The audit log was cleared.\"}"
+  ]
+}

@@ -11,7 +11,8 @@
  * borders, no shadows (matches Settings/AuditLog + Dashboards).
  */
 
-import { Fragment, useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   CalendarClock,
   ChevronDown,
@@ -41,6 +42,7 @@ import { ScheduleReportDialog } from '@/components/reports/ScheduleReportDialog'
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import { formatUTC } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
@@ -52,11 +54,11 @@ type FilterTab = 'mine' | 'all';
 function statusPillCls(status?: string): string {
   switch (status) {
     case 'success':
-      return 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20';
+      return 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20';
     case 'failed':
-      return 'bg-red-500/10 text-red-400 border-red-500/20';
+      return 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20';
     case 'running':
-      return 'bg-blue-500/10 text-blue-400 border-blue-500/20';
+      return 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20';
     default:
       return 'bg-muted/40 text-muted-foreground border-border';
   }
@@ -102,7 +104,7 @@ function RunRow({ run }: { run: ReportRun }) {
   const toggle = async () => {
     const next = !expanded;
     setExpanded(next);
-    if (next && artifacts === null && !loading) {
+    if (next && run.status === 'success' && artifacts === null && !loading) {
       setLoading(true);
       try {
         const detail = await api.reports.getReportRun(run.id);
@@ -135,16 +137,16 @@ function RunRow({ run }: { run: ReportRun }) {
     }
   };
 
-  const hasArtifacts = run.status === 'success';
+  const canExpand = run.status === 'success' || Boolean(run.error);
 
   return (
     <>
       <tr
-        className={cn('hover:bg-foreground/[0.025] transition-colors', hasArtifacts && 'cursor-pointer')}
-        onClick={hasArtifacts ? toggle : undefined}
+        className={cn('hover:bg-foreground/[0.025] transition-colors', canExpand && 'cursor-pointer')}
+        onClick={canExpand ? toggle : undefined}
       >
         <td className="px-3 py-1.5 w-6">
-          {hasArtifacts ? (
+          {canExpand ? (
             expanded ? (
               <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />
             ) : (
@@ -177,7 +179,7 @@ function RunRow({ run }: { run: ReportRun }) {
         </td>
         <td className="px-3 py-1.5">
           {(run.truncated || run.artifact_truncated) && (
-            <span className="font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
+            <span className="font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border bg-yellow-500/10 text-yellow-700 dark:text-yellow-400 border-yellow-500/20">
               truncated
             </span>
           )}
@@ -193,7 +195,9 @@ function RunRow({ run }: { run: ReportRun }) {
                 Loading artifacts…
               </div>
             ) : run.error ? (
-              <div className="text-[11px] text-red-400 font-mono">{run.error}</div>
+              <div className="text-[11px] text-red-600 dark:text-red-400 font-mono whitespace-pre-wrap break-words">
+                {run.error}
+              </div>
             ) : artifacts && artifacts.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2">
                 {artifacts.map((a) => (
@@ -234,8 +238,8 @@ function RunRow({ run }: { run: ReportRun }) {
   );
 }
 
-/** Run history for a definition — loaded on expand. */
-function ReportRunHistory({ reportId }: { reportId: string }) {
+/** Run history for a definition — loaded on expand and refreshed on demand. */
+function ReportRunHistory({ reportId, refreshKey }: { reportId: string; refreshKey: number }) {
   const { toast } = useToast();
   const [runs, setRuns] = useState<ReportRun[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -264,7 +268,7 @@ function ReportRunHistory({ reportId }: { reportId: string }) {
     return () => {
       active = false;
     };
-  }, [reportId, toast]);
+  }, [reportId, refreshKey, toast]);
 
   if (loading) {
     return (
@@ -311,19 +315,65 @@ export function Reports() {
   useDocumentTitle('Reports');
   const { toast } = useToast();
   const { hasPermission } = useAuth();
+  const [searchParams] = useSearchParams();
   const isAdmin = hasPermission('settings:system');
+  const canExecuteSearch = hasPermission('search:execute');
+  const canViewDashboards = hasPermission('dashboards:view');
+  const canManageReport = (r: ReportDefinition) =>
+    canExecuteSearch && (r.source_type !== 'dashboard' || canViewDashboards);
+  const targetReportId = searchParams.get('report');
 
   const [filter, setFilter] = useState<FilterTab>('mine');
   const [reports, setReports] = useState<ReportDefinition[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(targetReportId);
+  const [runHistoryRefreshKey, setRunHistoryRefreshKey] = useState(0);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const triedAdminAllFallbackRef = useRef<string | null>(null);
+  const pendingTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ReportDefinition | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ReportDefinition | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const expandedReport = expandedId ? reports.find((r) => r.id === expandedId) ?? null : null;
+  usePivtPage({
+    icon: 'BookOpen',
+    getContext: () => ({
+      pageKey: 'reports',
+      title: expandedReport ? `Report · ${expandedReport.name}` : 'Scheduled Reports',
+      entity: expandedReport ? { kind: 'report', id: expandedReport.id, name: expandedReport.name } : undefined,
+      facts: [
+        { label: 'scope', value: filter },
+        { label: 'reports', value: `${reports.length} (${reports.filter((r) => r.enabled).length} enabled)` },
+        ...(expandedReport ? [{ label: 'expanded', value: `${expandedReport.name} · ${expandedReport.last_run_status ?? 'never'}` }] : []),
+      ],
+      data: {
+        filter,
+        counts: { total: reports.length, enabled: reports.filter((r) => r.enabled).length, failed: reports.filter((r) => r.last_run_status === 'failed').length },
+        reports: reports.slice(0, 15).map((r) => ({
+          id: r.id,
+          name: r.name,
+          source_type: r.source_type,
+          enabled: r.enabled,
+          cron_expression: r.cron_expression,
+          last_run_status: r.last_run_status ?? null,
+          last_run_at: r.last_run_at ?? null,
+        })),
+      },
+    }),
+    suggestions: ['Which scheduled reports failed recently?', 'Summarize my active report schedules'],
+  });
+
+  useEffect(() => {
+    const timers = pendingTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -331,6 +381,7 @@ export function Reports() {
       const rs = await api.reports.listReports(filter);
       setReports(rs);
       setError(null);
+      setRunHistoryRefreshKey((k) => k + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load reports');
     } finally {
@@ -342,15 +393,33 @@ export function Reports() {
     load();
   }, [load]);
 
+  // Auto-expand deep-linked report (?report=<id>); if an admin followed a link
+  // for another user's report while on the 'mine' tab, switch to 'all' once.
+  useEffect(() => {
+    if (!targetReportId || loading) return;
+    const found = reports.some((r) => r.id === targetReportId);
+    if (found) {
+      setExpandedId(targetReportId);
+      return;
+    }
+    if (isAdmin && filter === 'mine' && triedAdminAllFallbackRef.current !== targetReportId) {
+      triedAdminAllFallbackRef.current = targetReportId;
+      setFilter('all');
+    }
+  }, [targetReportId, loading, reports, isAdmin, filter]);
+
   const handleRunNow = async (r: ReportDefinition) => {
     setBusyId(r.id);
     try {
       await api.reports.runReport(r.id);
       toast({ title: 'Run started', description: `"${r.name}" is generating a report.` });
-      // Give the backend a moment to record the run before refetching.
-      setTimeout(() => {
-        load();
+      // Give the backend a moment to record the run before refetching both
+      // definition status and expanded run history.
+      const timer = setTimeout(() => {
+        pendingTimersRef.current.delete(timer);
+        void load();
       }, 1500);
+      pendingTimersRef.current.add(timer);
     } catch (err) {
       toast({
         title: 'Error',
@@ -420,10 +489,12 @@ export function Reports() {
             <RefreshCw className="w-[12px] h-[12px]" />
             Refresh
           </Button>
-          <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
-            <Plus className="w-[12px] h-[12px]" />
-            New report
-          </Button>
+          {canExecuteSearch && (
+            <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
+              <Plus className="w-[12px] h-[12px]" />
+              New report
+            </Button>
+          )}
         </div>
       </div>
 
@@ -469,10 +540,12 @@ export function Reports() {
         <div className="flex flex-col items-center gap-4 py-14 text-center">
           <CalendarClock className="w-10 h-10 text-muted-foreground/40" />
           <div className="text-[13px] text-foreground font-medium">No scheduled reports yet</div>
-          <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
-            <Plus className="w-[12px] h-[12px]" />
-            New report
-          </Button>
+          {canExecuteSearch && (
+            <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
+              <Plus className="w-[12px] h-[12px]" />
+              New report
+            </Button>
+          )}
         </div>
       ) : (
         <div className="rounded-lg border border-border overflow-hidden">
@@ -492,10 +565,15 @@ export function Reports() {
             <tbody className="divide-y divide-border/60">
               {reports.map((r) => {
                 const isExpanded = expandedId === r.id;
+                const isHighlighted = targetReportId === r.id;
+                const canManage = canManageReport(r);
                 return (
                   <Fragment key={r.id}>
                     <tr
-                      className="hover:bg-foreground/[0.025] cursor-pointer transition-colors"
+                      className={cn(
+                        'hover:bg-foreground/[0.025] cursor-pointer transition-colors',
+                        isHighlighted && 'bg-primary/[0.06]',
+                      )}
                       onClick={() => setExpandedId(isExpanded ? null : r.id)}
                     >
                       <td className="px-3 py-1.5 w-6">
@@ -530,6 +608,14 @@ export function Reports() {
                             </span>
                           )}
                         </div>
+                        {r.last_run_error && (
+                          <div
+                            className="mt-1 truncate max-w-[240px] font-mono text-[10px] text-red-600 dark:text-red-400"
+                            title={r.last_run_error}
+                          >
+                            {r.last_run_error}
+                          </div>
+                        )}
                       </td>
                       <td className="px-3 py-1.5">
                         <span className="font-mono text-[10.5px] text-muted-foreground truncate max-w-[110px] inline-block align-bottom">
@@ -539,70 +625,72 @@ export function Reports() {
                       <td className="px-3 py-1.5" onClick={(e) => e.stopPropagation()}>
                         <Switch
                           checked={r.enabled}
-                          disabled={busyId === r.id}
+                          disabled={busyId === r.id || !canManage}
                           onCheckedChange={() => handleToggleEnabled(r)}
                           className="h-4 w-7"
                           aria-label={r.enabled ? 'Disable report' : 'Enable report'}
                         />
                       </td>
                       <td className="px-3 py-1.5" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center gap-1 justify-end">
-                          <button
-                            type="button"
-                            onClick={() => handleRunNow(r)}
-                            disabled={busyId === r.id}
-                            className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Run now"
-                            aria-label="Run now"
-                          >
-                            {busyId === r.id ? (
-                              <LoadingIcon className="w-[13px] h-[13px]" />
-                            ) : (
-                              <Play className="w-[13px] h-[13px]" />
-                            )}
-                          </button>
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <button
-                                type="button"
-                                className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
-                                aria-label="More actions"
-                              >
-                                <ChevronDown className="w-[13px] h-[13px]" />
-                              </button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end" className="bg-popover border-border">
-                              <DropdownMenuItem
-                                onClick={() => setEditTarget(r)}
-                                className="text-[12px] cursor-pointer"
-                              >
-                                <Pencil className="w-[12px] h-[12px] mr-2" />
-                                Edit
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onClick={() => handleToggleEnabled(r)}
-                                className="text-[12px] cursor-pointer"
-                              >
-                                <RefreshCw className="w-[12px] h-[12px] mr-2" />
-                                {r.enabled ? 'Disable' : 'Enable'}
-                              </DropdownMenuItem>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                onClick={() => setDeleteTarget(r)}
-                                className="text-rose-400 focus:text-rose-400 focus:bg-rose-500/10 text-[12px] cursor-pointer"
-                              >
-                                <Trash2 className="w-[12px] h-[12px] mr-2" />
-                                Delete
-                              </DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </div>
+                        {canManage ? (
+                          <div className="flex items-center gap-1 justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleRunNow(r)}
+                              disabled={busyId === r.id}
+                              className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground disabled:opacity-50"
+                              title="Run now"
+                              aria-label="Run now"
+                            >
+                              {busyId === r.id ? (
+                                <LoadingIcon className="w-[13px] h-[13px]" />
+                              ) : (
+                                <Play className="w-[13px] h-[13px]" />
+                              )}
+                            </button>
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <button
+                                  type="button"
+                                  className="p-1 rounded hover:bg-foreground/10 text-muted-foreground hover:text-foreground"
+                                  aria-label="More actions"
+                                >
+                                  <ChevronDown className="w-[13px] h-[13px]" />
+                                </button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end" className="bg-popover border-border">
+                                <DropdownMenuItem
+                                  onClick={() => setEditTarget(r)}
+                                  className="text-[12px] cursor-pointer"
+                                >
+                                  <Pencil className="w-[12px] h-[12px] mr-2" />
+                                  Edit
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() => handleToggleEnabled(r)}
+                                  className="text-[12px] cursor-pointer"
+                                >
+                                  <RefreshCw className="w-[12px] h-[12px] mr-2" />
+                                  {r.enabled ? 'Disable' : 'Enable'}
+                                </DropdownMenuItem>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  onClick={() => setDeleteTarget(r)}
+                                  className="text-rose-600 dark:text-rose-400 focus:text-rose-600 dark:focus:text-rose-400 focus:bg-rose-500/10 text-[12px] cursor-pointer"
+                                >
+                                  <Trash2 className="w-[12px] h-[12px] mr-2" />
+                                  Delete
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          </div>
+                        ) : null}
                       </td>
                     </tr>
                     {isExpanded && (
                       <tr>
                         <td colSpan={8} className="p-0">
-                          <ReportRunHistory reportId={r.id} />
+                          <ReportRunHistory reportId={r.id} refreshKey={runHistoryRefreshKey} />
                         </td>
                       </tr>
                     )}

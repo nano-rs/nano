@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_exim_logs",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Exim (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/exim-logs): Parse exim logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/crowdsecurity/exim-logs.yaml",
+  "samples": [
+    "2022-06-29 13:54:29 H=(smtpclient.test) [203.0.113.56]:17125 X=TLS1.3:TLS_AES_128_GCM_SHA256:128 CV=no F=<user-0cbe55@corp-b84b.example.com> rejected RCPT <user-2d4236@corp-6cf1.example.com>: SMTP AUTH is required for message submission on port 587",
+    "2022-06-29 15:33:46 H=host-99ab71.example.net [192.0.2.149]:53343 F=<user-153ba7@corp-99ab.example.com> rejected RCPT <user-411fa2@corp-6f45.example.com>: \"JunkMail rejected - host-99ab71.example.net [192.0.2.149]:53343 is in an RBL: https://host-791475.example.net/sbl/query/SBLCSS\"",
+    "2022-06-29 14:34:58 H=host-6c6fd8.example.net [192.0.2.149]:35328 X=TLS1.2:ECDHE-RSA-AES256-GCM-SHA384:256 CV=no F=<user-f1f9a3@corp-a227.example.com> rejected RCPT <user-533078@corp-b84b.example.com>: No Such User Here",
+    "2022-06-29 15:47:21 H=host-dbb47e.example.net [192.0.2.149]:41584 sender verify fail for <user-edf008@corp-a227.example.com>: The mail server does not recognize user-edf008@corp-a227.example.com as a valid sender.",
+    "2022-06-29 14:33:43 H=host-1936b6.example.net [192.0.2.149]:18146 temporarily rejected connection in \"connect\" ACL: \"Host is ratelimited (1.9/1h max:1.2)\"",
+    "2022-06-29 16:04:19 dovecot_login authenticator failed for ([203.0.113.63]) [192.0.2.149]:55379: 535 Incorrect authentication data (set_id=user-d56b75@corp-99ab.example.com)",
+    "2022-06-29 16:07:05 dovecot_login authenticator failed for ppp-1-2-3-4.test.test.co.th ([127.0.0.1]) [192.0.2.149]:51451: 535 Incorrect authentication data (set_id=user-153ba7@corp-99ab.example.com)",
+    "2022-06-29 16:04:05 dovecot_plain authenticator failed for (host-20adb2.example.net) [203.0.113.60]:47807: 535 Incorrect authentication data (set_id=dave)"
+  ]
+}

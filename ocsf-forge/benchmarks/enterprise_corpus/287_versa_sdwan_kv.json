@@ -1,0 +1,23 @@
+{
+  "id": "versa_sdwan_kv",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Versa Sdwan KV",
+  "description": "Enterprise network firewall sase routing telemetry (KV) for Versa Sdwan KV [wave3]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>2026-11-28T14:22:01Z versa-nyc-01 flowLog: tenantName=corp-prod applianceName=branch-nyc-01 vsnId=0 flowId=884122 sourceIPv4Address=10.20.1.15 destinationIPv4Address=198.51.100.44 sourceTransportPort=51422 destinationTransportPort=443 protocolIdentifier=6 appId=https action=allow sentOctets=4200 recvdOctets=18400 accessCircuit=WAN-DIA-1 forwardingClass=fc_ef",
+    "<132>2026-11-28T14:22:05Z versa-nyc-01 flowLog: tenantName=corp-prod applianceName=branch-nyc-01 vsnId=0 flowId=884123 sourceIPv4Address=203.0.113.77 destinationIPv4Address=198.51.100.12 sourceTransportPort=48210 destinationTransportPort=22 protocolIdentifier=6 appId=ssh action=deny ruleName=Block-WAN-SSH sentOctets=60 recvdOctets=0 accessCircuit=WAN-DIA-1",
+    "<134>2026-11-28T14:22:10Z versa-sfo-01 flowLog: tenantName=corp-prod applianceName=branch-sfo-01 vsnId=0 flowId=884124 sourceIPv4Address=10.20.3.12 destinationIPv4Address=10.20.9.20 sourceTransportPort=47210 destinationTransportPort=5432 protocolIdentifier=6 appId=postgresql action=allow sentOctets=9210 recvdOctets=81920 accessCircuit=WAN-MPLS-1 forwardingClass=fc_af",
+    "<132>2026-11-28T14:22:15Z versa-nyc-01 flowLog: tenantName=corp-prod applianceName=branch-nyc-01 vsnId=0 flowId=884125 sourceIPv4Address=10.20.5.33 destinationIPv4Address=203.0.113.199 sourceTransportPort=50100 destinationTransportPort=8080 protocolIdentifier=6 appId=http action=reject ruleName=Block-C2-Category sentOctets=180 recvdOctets=0 accessCircuit=WAN-DIA-1",
+    "<134>2026-11-28T14:22:20Z versa-lon-01 flowLog: tenantName=corp-prod applianceName=branch-lon-01 vsnId=0 flowId=884126 sourceIPv4Address=10.20.1.18 destinationIPv4Address=192.0.2.53 sourceTransportPort=53011 destinationTransportPort=53 protocolIdentifier=17 appId=dns action=allow sentOctets=84 recvdOctets=196 accessCircuit=WAN-DIA-2",
+    "<134>2026-11-28T14:22:25Z versa-sfo-01 flowLog: tenantName=corp-prod applianceName=branch-sfo-01 vsnId=0 flowId=884127 sourceIPv4Address=10.20.4.22 destinationIPv4Address=198.51.100.55 sourceTransportPort=55210 destinationTransportPort=443 protocolIdentifier=6 appId=salesforce action=allow sentOctets=6400 recvdOctets=42100 accessCircuit=WAN-DIA-1",
+    "<132>2026-11-28T14:22:30Z versa-lon-01 flowLog: tenantName=corp-prod applianceName=branch-lon-01 vsnId=0 flowId=884128 sourceIPv4Address=192.0.2.88 destinationIPv4Address=198.51.100.20 sourceTransportPort=59012 destinationTransportPort=3389 protocolIdentifier=6 appId=ms_rdp action=deny ruleName=Block-WAN-RDP sentOctets=60 recvdOctets=0 accessCircuit=WAN-DIA-2"
+  ]
+}

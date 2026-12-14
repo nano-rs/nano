@@ -1,0 +1,22 @@
+{
+  "id": "exim_mainlog_syslog",
+  "category": "email_mta",
+  "vendor": "Exim Mainlog Syslog",
+  "description": "Enterprise email mta telemetry (Syslog prose) for Exim Mainlog Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "2026-11-28 14:22:01 1tG8a1-0001AA-01 <= partner@vendor.example.org H=mail.vendor.example.org [203.0.113.25]:51234 P=esmtps X=TLS1.3:TLS_AES_256_GCM_SHA384:256 S=14820 id=msg1@vendor.example.org",
+    "2026-11-28 14:22:02 1tG8a1-0001AA-01 => alice@corp.example.com R=smarthost T=remote_smtp H=mail.corp.example.com [10.20.3.10] C=\"250 2.0.0 Ok\"",
+    "2026-11-28 14:22:05 1tG8a5-0001AB-02 H=(spammer.example.net) [192.0.2.77]:44100 X=TLS1.2:ECDHE-RSA-AES128-GCM-SHA256:128 CV=no F=<spoof@phish.example.net> rejected RCPT <bob@corp.example.com>: SMTP AUTH is required",
+    "2026-11-28 14:22:10 1tG8aA-0001AC-03 <= charlie@corp.example.com H=app01.corp.example.com [10.20.3.12]:47210 P=esmtps S=8910 id=msg3@corp.example.com",
+    "2026-11-28 14:22:11 1tG8aA-0001AC-03 => client@external.example.com R=dnslookup T=remote_smtp H=mx.external.example.com [198.51.100.30] C=\"250 2.0.0 Ok\"",
+    "2026-11-28 14:22:20 1tG8aK-0001AD-04 ** unknown@bad.example.net R=dnslookup T=remote_smtp H=mx.bad.example.net [203.0.113.88]: SMTP error from remote mail server after RCPT TO: 550 5.1.1 User unknown"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "netwrix_stealthaudit",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Netwrix StealthAudit",
+  "description": "Google SecOps [NETWRIX_STEALTHAUDIT] (SYSLOG + KV) — Netwrix Access Analyzer (StealthAUDIT) AD and file audit syslog KV",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    3006,
+    3001,
+    2003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:00:05 sa01.corp.internal StealthAUDIT: timestamp=2026-11-15T18:00:05Z job=\"AD_Privilege_Changes\" severity=High domain=CORP actor=a.morgan target=\"DomainAdmins\" action=MEMBER_ADDED host=dc01.corp.internal src_ip=10.15.8.21",
+    "<134>Nov 16 18:09:18 sa01.corp.internal StealthAUDIT: timestamp=2026-11-16T18:09:18Z job=\"AD_GPO_Changes\" severity=Medium domain=CORP actor=b.patel target=\"DefaultDomainPolicy\" action=GPO_MODIFIED host=dc01.corp.internal src_ip=10.18.2.44",
+    "<134>Nov 17 18:18:31 sa01.corp.internal StealthAUDIT: timestamp=2026-11-17T18:18:31Z job=\"FS_Sensitive_Access\" severity=High domain=CORP actor=c.rivera target=\"\\\\filesrv01\\HR\\Payroll_2026.xlsx\" action=FILE_READ host=filesrv01.corp.internal src_ip=10.22.5.14",
+    "<134>Nov 18 18:27:44 sa01.corp.internal StealthAUDIT: timestamp=2026-11-18T18:27:44Z job=\"AD_Stale_Accounts\" severity=Low domain=CORP actor=d.kim target=\"svc_legacy_04\" action=ACCOUNT_ENABLED host=dc02.corp.internal src_ip=10.28.4.19",
+    "<134>Nov 19 18:36:57 sa01.corp.internal StealthAUDIT: timestamp=2026-11-19T18:36:57Z job=\"SQL_Permission_Audit\" severity=High domain=CORP actor=e.vance target=\"sysadmin_role\" action=ROLE_GRANTED host=sqlprod01.corp.internal src_ip=10.30.1.22",
+    "<134>Nov 15 18:45:11 sa01.corp.internal StealthAUDIT: timestamp=2026-11-15T18:45:11Z job=\"AD_Kerberos_Delegation\" severity=Critical domain=CORP actor=f.okonkwo target=\"srv-web03$\" action=UNCONSTRAINED_DELEGATION_SET host=dc01.corp.internal src_ip=10.34.2.55",
+    "<134>Nov 16 18:54:24 sa01.corp.internal StealthAUDIT: timestamp=2026-11-16T18:54:24Z job=\"FS_Permission_Change\" severity=Medium domain=CORP actor=g.chen target=\"\\\\filesrv01\\Finance\" action=ACL_MODIFIED host=filesrv01.corp.internal src_ip=10.40.8.23"
+  ]
+}

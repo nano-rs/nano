@@ -265,3 +265,63 @@ export function highlightEventRowLine(
   }
   return out;
 }
+
+/**
+ * Theme-adaptive compact JSON event line for the classic inline stream.
+ * Derives every tone strictly from the active theme's CSS tokens (`--primary`,
+ * `--foreground`, `--muted-foreground`, `--fg-4`, `--brand-2`, `--str`) so it
+ * harmonizes cleanly across Light, Paper, Dark, Matte, Mono, and all dark-*
+ * accent themes while keeping field-scoped `<mark>` search highlights intact.
+ */
+export function renderThemeEventRowLine(
+  fields: Record<string, unknown> | undefined,
+  terms: HighlightTerms,
+  maxLen = Infinity,
+  isOcsf = false,
+): ReactNode {
+  const obj = eventRowLineObject(fields, isOcsf);
+  if (!obj) return null;
+  const keys = new Set(Object.keys(obj));
+  const hasTerms = terms.free.length > 0 || terms.scoped.length > 0;
+  const segments: Array<{ text: string; cls: string; keywords: string[] }> = [];
+  const entries = Object.entries(obj);
+  const punctCls = 'text-fg-4';
+  const keyCls = 'text-[color-mix(in_srgb,var(--primary)_72%,var(--muted-foreground))]';
+
+  const valueCls = (v: unknown): string => {
+    if (typeof v === 'number' || typeof v === 'boolean') return 'text-brand-2';
+    if (v === null) return 'text-muted-foreground';
+    return 'text-foreground';
+  };
+
+  segments.push({ text: '{', cls: punctCls, keywords: [] });
+  entries.forEach(([k, v], i) => {
+    if (i > 0) {
+      segments.push({ text: ', ', cls: punctCls, keywords: [] });
+    }
+    const quotedKey = JSON.stringify(k);
+    segments.push({ text: '"', cls: punctCls, keywords: [] });
+    segments.push({ text: quotedKey.slice(1, -1), cls: keyCls, keywords: [] });
+    segments.push({ text: '":', cls: punctCls, keywords: [] });
+    segments.push({
+      text: JSON.stringify(v),
+      cls: valueCls(v),
+      keywords: hasTerms ? keywordsForField(terms, k, keys) : [],
+    });
+  });
+  segments.push({ text: '}', cls: punctCls, keywords: [] });
+
+  let remaining = maxLen;
+  const out: ReactNode[] = [];
+  for (let i = 0; i < segments.length && remaining > 0; i++) {
+    const seg = segments[i];
+    const text = seg.text.length > remaining ? seg.text.substring(0, remaining) : seg.text;
+    remaining -= text.length;
+    out.push(
+      <span key={i} className={seg.cls}>
+        {seg.keywords.length > 0 ? highlightText(text, seg.keywords) : text}
+      </span>,
+    );
+  }
+  return out;
+}

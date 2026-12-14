@@ -62,11 +62,22 @@ export function Sparkline({
 }: SparklineProps) {
   const gid = useMemo(() => 'sg' + Math.random().toString(36).slice(2, 8), []);
   if (data.length === 0) return <svg width={w} height={h} />;
-  const max = Math.max(1, ...data);
-  const min = Math.min(...data);
-  const span = Math.max(1e-6, max - min);
+  const rawMax = Math.max(...data);
+  const rawMin = Math.min(...data);
+  const min = rawMin >= 0 && rawMax === rawMin ? 0 : rawMin;
+  const max = rawMax === min ? min + (rawMax === 0 ? 1 : Math.abs(rawMax)) : rawMax;
+  const span = Math.max(1e-9, max - min);
   const X = (i: number) => (data.length === 1 ? w / 2 : (i / (data.length - 1)) * w);
   const Y = (v: number) => h - 2 - ((v - min) / span) * (h - 4);
+  if (data.length === 1) {
+    const cx = X(0);
+    const cy = h / 2;
+    return (
+      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="block overflow-visible">
+        <circle cx={cx} cy={cy} r={Math.max(1.8, strokeW + 0.5)} fill={color} />
+      </svg>
+    );
+  }
   const pts = data.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' L ');
   return (
     <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="block overflow-visible">
@@ -167,10 +178,26 @@ export function REDChart({
   const cw = W - PL - PR;
   const ch = H - PT - PB;
   const n = Math.max(...series.map((s) => s.points.length), 1);
-  const max = Math.max(
-    1,
-    ...series.flatMap((s) => s.points).filter((v): v is number => v != null && Number.isFinite(v)),
-  );
+  const finiteVals = series
+    .flatMap((s) => s.points)
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  let yMin = 0;
+  let yMax = 1;
+  if (finiteVals.length > 0) {
+    const rawMin = Math.min(...finiteVals);
+    const rawMax = Math.max(...finiteVals);
+    if (rawMin >= 0) {
+      yMin = 0;
+      yMax = rawMax > 0 ? rawMax : 1;
+    } else if (rawMax <= 0) {
+      yMin = rawMin < 0 ? rawMin : -1;
+      yMax = 0;
+    } else {
+      yMin = rawMin;
+      yMax = rawMax;
+    }
+  }
+  const ySpan = Math.max(1e-9, yMax - yMin);
 
   // Position each bucket by its TIMESTAMP across the data's time domain, not by
   // array index. Metrics-v2 (and the RED aggregations) emit only buckets that
@@ -199,7 +226,7 @@ export function REDChart({
     if (t1 === t0 || !Number.isFinite(t)) return PL + (cw * i) / Math.max(1, n - 1);
     return PL + ((t - t0) / tspan) * cw;
   };
-  const Y = (v: number) => PT + ch - (v / max) * ch;
+  const Y = (v: number) => PT + ch - ((v - yMin) / ySpan) * ch;
 
   // Build a line path that BREAKS at null gaps (starts a fresh subpath after a
   // hole) instead of drawing a straight segment across missing buckets.
@@ -218,9 +245,11 @@ export function REDChart({
   };
 
   // Area fill as one closed polygon per contiguous run of real points, each
-  // dropped to the zero baseline — so gaps read as empty, not filled-through.
+  // dropped to the zero baseline (clamped to [yMin, yMax]) — so gaps read as
+  // empty, not filled-through.
   const areaPath = (points: Array<number | null>): string => {
-    const baseY = Y(0).toFixed(1);
+    const baselineVal = Math.min(yMax, Math.max(yMin, 0));
+    const baseY = Y(baselineVal).toFixed(1);
     let d = '';
     let run: number[] = [];
     const flush = () => {
@@ -245,11 +274,15 @@ export function REDChart({
   };
 
   const yTicks = useMemo(() => {
-    const step = niceStep(max / 3);
+    const step = niceStep(ySpan / 3);
     const out: number[] = [];
-    for (let v = 0; v <= max + 1e-6; v += step) out.push(v);
+    const startTick = yMin === 0 ? 0 : Math.ceil(yMin / step) * step;
+    for (let v = startTick; v <= yMax + step * 1e-6 && out.length < 8; v += step) {
+      out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+    }
+    if (out.length === 0) out.push(yMin, yMax);
     return out;
-  }, [max]);
+  }, [yMin, yMax, ySpan]);
 
   const xTicks: number[] = [];
   for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 6))) xTicks.push(i);
@@ -419,12 +452,15 @@ export function LatencyScatter({ traces, height = 200, onPick }: LatencyScatterP
   const ch = H - PT - PB;
   const t0 = Math.min(...traces.map((t) => t.startTs));
   const t1 = Math.max(...traces.map((t) => t.startTs));
-  const maxD = Math.max(1, ...traces.map((t) => t.durationMs));
-  const sc = (v: number) => Math.sqrt(v / maxD);
-  const X = (ts: number) => PL + ((ts - t0) / Math.max(1, t1 - t0)) * cw;
+  const singleTs = t1 === t0;
+  const safeD = (d: number) => (Number.isFinite(d) && d > 0 ? d : 0);
+  const maxD = Math.max(1, ...traces.map((t) => safeD(t.durationMs)));
+  const sc = (v: number) => Math.sqrt(safeD(v) / maxD);
+  const X = (ts: number) => (singleTs ? PL + cw / 2 : PL + ((ts - t0) / (t1 - t0)) * cw);
   const Y = (d: number) => PT + ch - sc(d) * ch;
 
   const yTicks = [0, maxD * 0.04, maxD * 0.16, maxD * 0.5, maxD];
+  const xTickFractions = singleTs ? [0.5] : [0, 0.25, 0.5, 0.75, 1];
 
   return (
     <div ref={wrapRef} className="relative w-full" style={{ height: H }}>
@@ -437,9 +473,9 @@ export function LatencyScatter({ traces, height = 200, onPick }: LatencyScatterP
             </text>
           </g>
         ))}
-        {[0, 0.25, 0.5, 0.75, 1].map((f, i) => (
+        {xTickFractions.map((f, i) => (
           <text key={i} x={PL + f * cw} y={H - 6} fontSize="8.5" textAnchor="middle" fill="var(--color-fg-3)" fontFamily="ui-monospace, monospace">
-            {hhmm(t0 + f * (t1 - t0))}
+            {hhmm(singleTs ? t0 : t0 + f * (t1 - t0))}
           </text>
         ))}
         {traces.map((t, i) => {
@@ -465,7 +501,10 @@ export function LatencyScatter({ traces, height = 200, onPick }: LatencyScatterP
       {hover && (
         <div
           className="absolute pointer-events-none z-30 rounded-md border border-border-2 bg-card/95 backdrop-blur px-2.5 py-1.5 text-[11px] shadow-lg"
-          style={{ left: `min(calc(100% - 220px), ${((hover.t.startTs - t0) / Math.max(1, t1 - t0)) * 100}%)`, top: 4 }}
+          style={{
+            left: `min(calc(100% - 220px), ${singleTs ? 50 : ((hover.t.startTs - t0) / (t1 - t0)) * 100}%)`,
+            top: 4,
+          }}
         >
           <div className="font-mono text-fg text-[10.5px]">{hover.t.id.slice(0, 16)}…</div>
           <div className="flex items-center gap-2 mt-0.5 text-fg-3">

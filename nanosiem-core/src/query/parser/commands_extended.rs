@@ -346,7 +346,10 @@ pub(super) fn rex_command(input: &str) -> ParseResult<'_, Command> {
     }
     let input = remaining;
 
-    // Parse the pattern string (quoted)
+    // Parse the pattern string. Splunk-compatible double-layer escaping: the
+    // string layer collapses `\\` to `\` first, then the regex engine parses the
+    // result. So `\\d+` and `\d+` both reach the regex as `\d+`, and a literal
+    // backslash is written `\\\\` (string layer gives `\\`, regex reads `\`).
     let (input, pattern_str) = quoted_string(input)?;
 
     // Parse optional max_match=N — parsed and ignored (AST doesn't support it)
@@ -416,7 +419,10 @@ fn parse_sed_expression(expr: &str) -> (String, String) {
         return (trimmed.to_string(), String::new());
     }
     let delim = trimmed.chars().nth(1).unwrap();
-    let rest = &trimmed[2..];
+    // Carbon-12 P1-4: slice at `1 + delim.len_utf8()` so multi-byte UTF-8 delimiters
+    // (e.g. `s🔥a🔥b🔥`) never panic on a non-char boundary.
+    let rest_offset = 1 + delim.len_utf8();
+    let rest = trimmed.get(rest_offset..).unwrap_or("");
 
     // Find unescaped delimiter positions to correctly split pattern/replacement/flags
     let parts = split_on_unescaped(rest, delim);
@@ -427,12 +433,18 @@ fn parse_sed_expression(expr: &str) -> (String, String) {
     }
 }
 
-/// Split a string on an unescaped delimiter character.
-/// Backslash-escaped delimiters (e.g., `\/` when delim is `/`) are treated as literal.
+/// Split a sed expression body (`pattern/replacement/flags`) on an unescaped delimiter.
+/// - Backslash-escaped delimiters (e.g., `\/` when delim is `/`) are treated as literal.
+/// - While scanning the regex pattern segment (`parts.is_empty()`), delimiters inside a
+///   regex character class `[...]` (such as `[A-Za-z0-9+/]` when delim is `/`) are treated
+///   as literal characters in the class rather than sed separators.
 fn split_on_unescaped(s: &str, delim: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut chars = s.chars().peekable();
+    let mut in_char_class = false;
+    let mut char_class_pos: usize = 0;
+    let mut char_class_negated = false;
 
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -442,6 +454,26 @@ fn split_on_unescaped(s: &str, delim: char) -> Vec<String> {
                 current.push(next);
                 chars.next();
             }
+            if in_char_class {
+                char_class_pos += 1;
+            }
+        } else if parts.is_empty() && delim != '[' && delim != ']' && !in_char_class && c == '[' {
+            in_char_class = true;
+            char_class_pos = 0;
+            char_class_negated = false;
+            current.push(c);
+        } else if in_char_class {
+            if c == '^' && char_class_pos == 0 {
+                char_class_negated = true;
+                char_class_pos = 1;
+            } else if c == ']'
+                && (char_class_pos > 1 || (char_class_pos == 1 && !char_class_negated))
+            {
+                in_char_class = false;
+            } else {
+                char_class_pos += 1;
+            }
+            current.push(c);
         } else if c == delim {
             parts.push(current);
             current = String::new();
@@ -818,20 +850,7 @@ pub(super) fn transaction_command(input: &str) -> ParseResult<'_, Command> {
                 tag_no_case::<_, _, nom::error::Error<&str>>("startswith=").parse(rest)
             {
                 let (after_val, _) = multispace0(after_tag)?;
-                // Parenthesized expression: startswith=(action="login")
-                if let Ok((r, expr)) = parse_paren_search_expr(after_val) {
-                    startswith = Some(expr);
-                    remaining = r;
-                    continue;
-                }
-                // Quoted string: startswith="login"
-                if let Ok((r, val)) = quoted_string(after_val) {
-                    startswith = Some(SearchExpr::Keyword(val));
-                    remaining = r;
-                    continue;
-                }
-                // Bare search expression: startswith=action="login"
-                if let Ok((r, expr)) = where_expr(after_val) {
+                if let Some((r, expr)) = transaction_condition(after_val)? {
                     startswith = Some(expr);
                     remaining = r;
                     continue;
@@ -844,20 +863,7 @@ pub(super) fn transaction_command(input: &str) -> ParseResult<'_, Command> {
                 tag_no_case::<_, _, nom::error::Error<&str>>("endswith=").parse(rest)
             {
                 let (after_val, _) = multispace0(after_tag)?;
-                // Parenthesized expression: endswith=(action="logout")
-                if let Ok((r, expr)) = parse_paren_search_expr(after_val) {
-                    endswith = Some(expr);
-                    remaining = r;
-                    continue;
-                }
-                // Quoted string: endswith="logout"
-                if let Ok((r, val)) = quoted_string(after_val) {
-                    endswith = Some(SearchExpr::Keyword(val));
-                    remaining = r;
-                    continue;
-                }
-                // Bare search expression
-                if let Ok((r, expr)) = where_expr(after_val) {
+                if let Some((r, expr)) = transaction_condition(after_val)? {
                     endswith = Some(expr);
                     remaining = r;
                     continue;
@@ -908,6 +914,84 @@ pub(super) fn transaction_command(input: &str) -> ParseResult<'_, Command> {
             maxevents,
         },
     ))
+}
+
+/// Parse the value of `startswith=` / `endswith=`: a parenthesized expression
+/// `(action="login")`, a quoted keyword `"login"`, or a bare expression
+/// `action="login"`. `Ok(None)` means none of the three forms matched.
+///
+/// f044: each form is attempted at most once, and a value that opens with a
+/// balanced `( … )` group is parsed only as that group. The old code fell back
+/// to `where_expr` on the SAME text whenever the group failed, so a failing
+/// `startswith=(a IN [ … | transaction f startswith=( … ) ])` re-parsed every
+/// nested level twice — `O(2^depth)` parse time. A non-backtracking limit
+/// `Failure` (nesting depth, fold budget) now propagates instead of being
+/// swallowed and retried.
+fn transaction_condition(input: &str) -> Result<Option<(&str, SearchExpr)>, nom::Err<nom::error::Error<&str>>> {
+    fn attempt<'a, T>(
+        r: ParseResult<'a, T>,
+    ) -> Result<Option<(&'a str, T)>, nom::Err<nom::error::Error<&'a str>>> {
+        match r {
+            Ok(ok) => Ok(Some(ok)),
+            Err(nom::Err::Error(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    if input.starts_with('(') {
+        if let Some(ok) = attempt(parse_paren_search_expr(input))? {
+            return Ok(Some(ok));
+        }
+        // The group itself failed. `where_expr` would only re-parse the same
+        // group, so stop here unless the parens never balanced (then the bare
+        // form below may still read a prefix, as before).
+        if paren_group_balanced(input) {
+            return Ok(None);
+        }
+    }
+    if let Some((r, val)) = attempt(quoted_string(input))? {
+        return Ok(Some((r, SearchExpr::Keyword(val))));
+    }
+    attempt(where_expr(input))
+}
+
+/// `true` when `input` (starting with `(`) has a matching `)` under the same
+/// quote/regex rules as [`parse_paren_search_expr`]'s scanner.
+fn paren_group_balanced(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    let (mut in_quote, mut quote_char, mut in_regex) = (false, b'"', false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_regex {
+            if b == b'\\' {
+                i += 1;
+            } else if b == b'/' {
+                in_regex = false;
+            }
+        } else if in_quote {
+            if b == quote_char {
+                in_quote = false;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => {
+                    in_quote = true;
+                    quote_char = b;
+                }
+                b'/' if i > 0 && (bytes[i - 1] == b'=' || bytes[i - 1] == b' ') => in_regex = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Parse field list for transaction command.

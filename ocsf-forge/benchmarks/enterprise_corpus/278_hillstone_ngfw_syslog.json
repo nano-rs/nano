@@ -1,0 +1,23 @@
+{
+  "id": "hillstone_ngfw_syslog",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Hillstone NGFW Syslog",
+  "description": "Enterprise network firewall sase routing telemetry (Syslog prose) for Hillstone NGFW Syslog [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 hs-ngfw-01 46082221 Traffic@FLOW: SESSION: 10.20.1.15:51422->198.51.100.44:443(TCP), from trust to untrust, policy 12, user alice, app SSL, action PERMIT, send 2048 bytes, recv 16384 bytes",
+    "<132>Nov 28 14:22:05 hs-ngfw-01 46082222 Traffic@FLOW: SESSION: 203.0.113.77:48210->198.51.100.12:22(TCP), from untrust to dmz, policy 2, user -, app SSH, action DENY, send 60 bytes, recv 0 bytes",
+    "<134>Nov 28 14:22:10 hs-ngfw-01 46082223 Traffic@FLOW: SESSION: 10.20.3.12:47210->10.20.9.20:5432(TCP), from app-zone to db-zone, policy 18, user svc_app, app PostgreSQL, action PERMIT, send 4096 bytes, recv 32768 bytes",
+    "<132>Nov 28 14:22:15 hs-ngfw-01 46082224 Traffic@FLOW: SESSION: 10.20.5.33:50100->203.0.113.199:8080(TCP), from trust to untrust, policy 4, user eve, app HTTP, action DENY, send 120 bytes, recv 0 bytes",
+    "<134>Nov 28 14:22:20 hs-ngfw-01 46082225 Traffic@FLOW: SESSION: 10.20.1.18:53011->192.0.2.53:53(UDP), from trust to untrust, policy 9, user dave, app DNS, action PERMIT, send 82 bytes, recv 204 bytes",
+    "<132>Nov 28 14:22:25 hs-ngfw-01 46082226 Traffic@FLOW: SESSION: 192.0.2.88:59102->198.51.100.12:3389(TCP), from untrust to dmz, policy 3, user -, app RDP, action DENY, send 60 bytes, recv 0 bytes",
+    "<134>Nov 28 14:22:30 hs-ngfw-01 46082227 Traffic@FLOW: SESSION: 10.20.1.25:55210->198.51.100.55:443(TCP), from trust to untrust, policy 12, user charlie, app SSL, action PERMIT, send 3100 bytes, recv 24100 bytes"
+  ]
+}

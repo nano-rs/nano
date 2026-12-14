@@ -1,0 +1,23 @@
+{
+  "id": "mikrotik_routeros_dhcp_syslog",
+  "category": "mikrotik_routeros",
+  "vendor": "Mikrotik Routeros Dhcp",
+  "description": "Enterprise mikrotik routeros telemetry (Syslog prose) for Mikrotik Routeros Dhcp [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 rb5009-edge-01 dhcp,info dhcp1 assigned 10.20.5.42 for 00:11:22:33:44:55 laptop-alice",
+    "<134>Nov 28 14:22:05 rb5009-edge-01 dhcp,info dhcp1 assigned 10.20.5.43 for 00:11:22:33:44:66 desktop-bob",
+    "<134>Nov 28 14:22:10 rb5009-edge-01 dhcp,info dhcp1 deassigned 10.20.5.44 for 00:11:22:33:44:77 macbook-charlie",
+    "<134>Nov 28 14:22:15 rb5009-edge-01 dhcp,info dhcp-guest assigned 172.16.40.18 for 00:11:22:33:44:88 pixel-dave",
+    "<132>Nov 28 14:22:20 rb5009-edge-01 dhcp,warning dhcp1 offering lease 10.20.5.99 for 00:11:22:33:44:99 without success",
+    "<132>Nov 28 14:22:25 rb5009-edge-01 dhcp,warning dhcp1 detected conflict by ARP response for 10.20.5.50 from 00:11:22:33:44:AA",
+    "<134>Nov 28 14:22:30 rb5009-edge-01 dhcp,info dhcp-iot assigned 192.168.50.14 for 00:11:22:33:44:BB sensor-hvac-01"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_zia_fw_kv",
+  "category": "proxies_waf_sase",
+  "vendor": "Zscaler ZIA Fw",
+  "description": "Enterprise proxies waf sase telemetry (KV) for Zscaler ZIA Fw [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 zscaler-nss-01 zscaler-fw: datetime=\"2026-11-28 14:22:01\" user=\"alice@corp.example.com\" department=\"Engineering\" locationname=\"HQ-East\" cdnat=No csip=10.20.1.15 csport=51422 cdip=198.51.100.44 cdport=443 ssip=192.0.2.10 ssport=41422 ipproto=TCP nwsvc=HTTPS nwapp=SSL action=Allow rulelabel=\"Allow Outbound Web\" inbytes=4800 outbytes=1220 duration=14",
+    "<132>Nov 28 14:22:05 zscaler-nss-01 zscaler-fw: datetime=\"2026-11-28 14:22:05\" user=\"eve@corp.example.com\" department=\"Marketing\" locationname=\"HQ-East\" cdnat=No csip=10.20.8.41 csport=50100 cdip=203.0.113.199 cdport=8080 ssip=192.0.2.10 ssport=40100 ipproto=TCP nwsvc=HTTP nwapp=UNKNOWN action=Drop rulelabel=\"Block High-Risk C2\" inbytes=0 outbytes=120 duration=0",
+    "<134>Nov 28 14:22:10 zscaler-nss-01 zscaler-fw: datetime=\"2026-11-28 14:22:10\" user=\"charlie@corp.example.com\" department=\"Engineering\" locationname=\"HQ-East\" cdnat=No csip=10.20.1.18 csport=53011 cdip=192.0.2.53 cdport=53 ssip=192.0.2.10 ssport=43011 ipproto=UDP nwsvc=DNS nwapp=DNS action=Allow rulelabel=\"Allow Corp DNS\" inbytes=192 outbytes=96 duration=1",
+    "<132>Nov 28 14:22:15 zscaler-nss-01 zscaler-fw: datetime=\"2026-11-28 14:22:15\" user=\"bob@corp.example.com\" department=\"Finance\" locationname=\"Branch-West\" cdnat=No csip=10.20.1.16 csport=51499 cdip=203.0.113.77 cdport=22 ssip=192.0.2.11 ssport=41499 ipproto=TCP nwsvc=SSH nwapp=SSH action=Block/Reset rulelabel=\"Block Outbound SSH\" inbytes=0 outbytes=60 duration=0",
+    "<134>Nov 28 14:22:20 zscaler-nss-01 zscaler-fw: datetime=\"2026-11-28 14:22:20\" user=\"dave@corp.example.com\" department=\"Sales\" locationname=\"RoadWarrior\" cdnat=No csip=10.20.2.25 csport=55210 cdip=198.51.100.88 cdport=8443 ssip=192.0.2.12 ssport=45210 ipproto=TCP nwsvc=HTTPS nwapp=SSL action=Allow rulelabel=\"Allow SaaS Apps\" inbytes=8192 outbytes=2048 duration=42",
+    "<132>Nov 28 14:22:25 zscaler-nss-01 zscaler-fw: datetime=\"2026-11-28 14:22:25\" user=\"frank@corp.example.com\" department=\"Legal\" locationname=\"HQ-East\" cdnat=No csip=10.20.1.40 csport=55321 cdip=192.0.2.99 cdport=3389 ssip=192.0.2.10 ssport=45321 ipproto=TCP nwsvc=RDP nwapp=RDP action=Drop rulelabel=\"Block Outbound RDP\" inbytes=0 outbytes=60 duration=0",
+    "<134>Nov 28 14:22:30 zscaler-nss-01 zscaler-fw: datetime=\"2026-11-28 14:22:30\" user=\"svc_ci@corp.example.com\" department=\"Automation\" locationname=\"HQ-East\" cdnat=No csip=10.20.4.12 csport=47210 cdip=198.51.100.90 cdport=443 ssip=192.0.2.10 ssport=37210 ipproto=TCP nwsvc=HTTPS nwapp=HTTPS action=Allow rulelabel=\"Allow CI Registries\" inbytes=65536 outbytes=4096 duration=19"
+  ]
+}

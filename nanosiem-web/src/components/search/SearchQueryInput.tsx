@@ -173,7 +173,7 @@ export function SearchQueryInput({
 
   const placeholder = queryMode === 'piped'
     ? 'Search logs… try metadata.log_source=windows_sysmon or class_uid=3002 status_id=2'
-    : 'SELECT … FROM logs';
+    : 'SELECT … FROM ocsf_logs';
 
 
   // Retro hunts scan every event in the selected time range (no narrow-window
@@ -272,7 +272,7 @@ export function SearchQueryInput({
   return (
     <div className="flex-1 flex flex-col">
       <div className="relative">
-        <div className={`search-console-input-shell relative border rounded-md min-h-[34px] resize-y overflow-hidden transition-colors duration-300 ease-out ${
+        <div className={`search-console-input-shell relative flex flex-col border rounded-md min-h-[34px] resize-y overflow-hidden transition-colors duration-300 ease-out ${
           aiMode
             ? 'pt-1.5 bg-ai-bg-subtle border-ai-border ring-1 ring-ai/25 focus-within:border-ai focus-within:ring-ai/35'
             : 'bg-background border-border focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/25'
@@ -284,6 +284,7 @@ export function SearchQueryInput({
           placeholder={placeholder}
           aiMode={aiMode}
           sqlMode={queryMode === 'sql'}
+          showLineNumbers={!aiMode}
           onKeyDown={handleEditorKeyDown}
 
           onBlur={handleBlur}

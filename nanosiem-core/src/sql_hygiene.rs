@@ -295,12 +295,33 @@ pub(crate) fn format_ch_bound(dt: &DateTime<Utc>) -> String {
 /// The injected timestamp literals come from the dashboard window, never from
 /// user input, so there is no injection surface here.
 pub fn expand_sql_time_macros(sql: &str, start: &DateTime<Utc>, end: &DateTime<Utc>) -> String {
+    let start_lit = format_ch_bound_micros(start);
+    let end_lit = format_ch_bound_micros(end);
+    expand_sql_time_macros_with_bounds(sql, &start_lit, &end_lit)
+}
+
+/// Expand Grafana-style time macros (`$__timeFilter`, `$__timeFrom`, `$__timeTo`)
+/// using canonical RFC3339 millisecond UTC bounds (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+///
+/// Required for `nano/spool` DuckDB views (`ocsf_events`), where `timestamp` is
+/// stored as an RFC3339 millisecond `VARCHAR` string (with `'T'` and `'Z'`).
+/// Space-separated ClickHouse literals (`'YYYY-MM-DD HH:MM:SS.ffffff'`) fail
+/// lexicographical `BETWEEN` comparisons on same-day windows because `'T' > ' '`.
+pub fn expand_sql_time_macros_rfc3339(
+    sql: &str,
+    start: &DateTime<Utc>,
+    end: &DateTime<Utc>,
+) -> String {
+    let start_lit = start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let end_lit = end.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    expand_sql_time_macros_with_bounds(sql, &start_lit, &end_lit)
+}
+
+fn expand_sql_time_macros_with_bounds(sql: &str, start_lit: &str, end_lit: &str) -> String {
     // Fast path: no macro token present -> return the input unchanged.
     if !sql.contains("$__time") {
         return sql.to_string();
     }
-    let start_lit = format_ch_bound_micros(start);
-    let end_lit = format_ch_bound_micros(end);
 
     let mut out = String::with_capacity(sql.len() + 64);
     let mut chars = sql.char_indices().peekable();
@@ -441,6 +462,369 @@ fn starts_with_ident_char(s: &str) -> bool {
     s.chars()
         .next()
         .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Rewrite legacy ClickHouse log table references (`logs`, `ocsf_logs`,
+/// `logs_distributed`, `ocsf_logs_distributed`, optionally qualified with
+/// `nanosiem.` or `default.`) to the canonical `nano/spool` DuckDB view
+/// `ocsf_events` in `FROM` / `JOIN` positions.
+///
+/// Quote-, comment-, function-, and CTE-aware:
+/// - Never rewrites inside `'...'`, `"..."` string literals, `--` line comments,
+///   or `/* ... */` block comments.
+/// - Never rewrites `FROM` inside `EXTRACT(... FROM ...)`, `SUBSTRING(... FROM ...)`,
+///   or `TRIM(... FROM ...)`.
+/// - Never rewrites table functions (`logs(...)`) or CTE names declared in a
+///   leading `WITH` clause (`WITH logs AS (...) SELECT * FROM logs`).
+/// - Leaves every other table/schema reference untouched so downstream allowlist
+///   validation (`validate_agentlane_sql`) still rejects unknown or forbidden tables.
+pub fn rewrite_legacy_ocsf_table_refs(sql: &str) -> String {
+    #[derive(Debug, Clone)]
+    enum Tok {
+        Word {
+            start: usize,
+            end: usize,
+            text: String,
+        },
+        QuotedIdent {
+            start: usize,
+            end: usize,
+            text: String,
+        },
+        Dot,
+        LParen,
+        RParen,
+        Comma,
+        Other,
+    }
+
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens: Vec<Tok> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment `-- ...`
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Single-quoted string literal
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            tokens.push(Tok::Other);
+            continue;
+        }
+        // Double-quoted or backtick-quoted identifier
+        if b == b'"' || b == b'`' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            let mut inner = String::new();
+            while i < len {
+                if bytes[i] == b'\\' && quote == b'`' && i + 1 < len {
+                    inner.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == quote {
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        inner.push(quote as char);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    inner.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            tokens.push(Tok::QuotedIdent {
+                start,
+                end: i,
+                text: inner,
+            });
+            continue;
+        }
+        if b == b'(' {
+            tokens.push(Tok::LParen);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            tokens.push(Tok::RParen);
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            tokens.push(Tok::Comma);
+            i += 1;
+            continue;
+        }
+        if b == b'.' {
+            tokens.push(Tok::Dot);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(Tok::Word {
+                start,
+                end: i,
+                text: sql[start..i].to_string(),
+            });
+            continue;
+        }
+        tokens.push(Tok::Other);
+        i += 1;
+    }
+
+    // Collect CTE names declared in a leading `WITH [RECURSIVE] cte AS (...)`
+    let mut cte_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if matches!(tokens.first(), Some(Tok::Word { text, .. }) if text.eq_ignore_ascii_case("WITH"))
+    {
+        let mut idx = 1usize;
+        if matches!(tokens.get(idx), Some(Tok::Word { text, .. }) if text.eq_ignore_ascii_case("RECURSIVE"))
+        {
+            idx += 1;
+        }
+        while idx < tokens.len() {
+            let name = match tokens.get(idx) {
+                Some(Tok::Word { text, .. }) | Some(Tok::QuotedIdent { text, .. }) => {
+                    text.to_ascii_lowercase()
+                }
+                _ => break,
+            };
+            idx += 1;
+            if matches!(tokens.get(idx), Some(Tok::LParen)) {
+                let mut d = 0usize;
+                while idx < tokens.len() {
+                    match tokens[idx] {
+                        Tok::LParen => d += 1,
+                        Tok::RParen => {
+                            d = d.saturating_sub(1);
+                            if d == 0 {
+                                idx += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+            }
+            if !matches!(tokens.get(idx), Some(Tok::Word { text, .. }) if text.eq_ignore_ascii_case("AS"))
+            {
+                break;
+            }
+            idx += 1;
+            if matches!(tokens.get(idx), Some(Tok::Word { text, .. }) if text.eq_ignore_ascii_case("NOT"))
+            {
+                idx += 1;
+            }
+            if matches!(tokens.get(idx), Some(Tok::Word { text, .. }) if text.eq_ignore_ascii_case("MATERIALIZED"))
+            {
+                idx += 1;
+            }
+            if !matches!(tokens.get(idx), Some(Tok::LParen)) {
+                break;
+            }
+            cte_names.insert(name);
+            let mut d = 0usize;
+            while idx < tokens.len() {
+                match tokens[idx] {
+                    Tok::LParen => d += 1,
+                    Tok::RParen => {
+                        d = d.saturating_sub(1);
+                        if d == 0 {
+                            idx += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+            if matches!(tokens.get(idx), Some(Tok::Comma)) {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn is_legacy_table_name(lower: &str) -> bool {
+        matches!(
+            lower,
+            "logs" | "ocsf_logs" | "logs_distributed" | "ocsf_logs_distributed"
+        )
+    }
+
+    fn is_legacy_schema_name(lower: &str) -> bool {
+        matches!(lower, "nanosiem" | "default")
+    }
+
+    fn is_from_terminator(upper: &str) -> bool {
+        matches!(
+            upper,
+            "WHERE"
+                | "GROUP"
+                | "HAVING"
+                | "ORDER"
+                | "LIMIT"
+                | "OFFSET"
+                | "UNION"
+                | "INTERSECT"
+                | "EXCEPT"
+                | "WINDOW"
+                | "QUALIFY"
+                | "FETCH"
+                | "FOR"
+        )
+    }
+
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let check_target = |target_idx: usize, replacements: &mut Vec<(usize, usize)>| {
+        let (start1, end1, text1) = match tokens.get(target_idx) {
+            Some(Tok::Word { start, end, text }) | Some(Tok::QuotedIdent { start, end, text }) => {
+                (*start, *end, text.as_str())
+            }
+            _ => return,
+        };
+        let lower1 = text1.to_ascii_lowercase();
+        if matches!(tokens.get(target_idx + 1), Some(Tok::LParen)) {
+            return;
+        }
+        // Qualified: `nanosiem.ocsf_logs` / `default.logs`
+        if matches!(tokens.get(target_idx + 1), Some(Tok::Dot)) {
+            if !is_legacy_schema_name(&lower1) {
+                return;
+            }
+            let (_, end2, text2) = match tokens.get(target_idx + 2) {
+                Some(Tok::Word { start, end, text })
+                | Some(Tok::QuotedIdent { start, end, text }) => (*start, *end, text.as_str()),
+                _ => return,
+            };
+            if matches!(tokens.get(target_idx + 3), Some(Tok::LParen) | Some(Tok::Dot)) {
+                return;
+            }
+            if is_legacy_table_name(&text2.to_ascii_lowercase()) {
+                replacements.push((start1, end2));
+            }
+            return;
+        }
+        // Unqualified: `logs` / `ocsf_logs` (unless shadowed by a CTE)
+        if !cte_names.contains(&lower1) && is_legacy_table_name(&lower1) {
+            replacements.push((start1, end1));
+        }
+    };
+
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut from_depth_stack: Vec<usize> = Vec::new();
+    for idx in 0..tokens.len() {
+        let cur_depth = paren_stack.len();
+        match &tokens[idx] {
+            Tok::LParen => {
+                let is_extract_like = idx > 0
+                    && matches!(
+                        &tokens[idx - 1],
+                        Tok::Word { text, .. }
+                            if text.eq_ignore_ascii_case("EXTRACT")
+                                || text.eq_ignore_ascii_case("SUBSTRING")
+                                || text.eq_ignore_ascii_case("TRIM")
+                    );
+                paren_stack.push(is_extract_like);
+            }
+            Tok::RParen => {
+                while from_depth_stack.last().is_some_and(|&d| d >= cur_depth) {
+                    from_depth_stack.pop();
+                }
+                paren_stack.pop();
+            }
+            Tok::Comma => {
+                if from_depth_stack.last() == Some(&cur_depth) {
+                    check_target(idx + 1, &mut replacements);
+                }
+            }
+            Tok::Word { text, .. } => {
+                let upper = text.to_ascii_uppercase();
+                if from_depth_stack.last() == Some(&cur_depth)
+                    && is_from_terminator(&upper)
+                    && !matches!(tokens.get(idx + 1), Some(Tok::Comma))
+                    && (idx == 0
+                        || !matches!(
+                            tokens[idx - 1],
+                            Tok::Dot | Tok::Other | Tok::LParen | Tok::Comma
+                        ))
+                {
+                    from_depth_stack.pop();
+                }
+                if upper == "FROM" {
+                    if paren_stack.last().copied().unwrap_or(false) {
+                        continue;
+                    }
+                    check_target(idx + 1, &mut replacements);
+                    if from_depth_stack.last() != Some(&cur_depth) {
+                        from_depth_stack.push(cur_depth);
+                    }
+                } else if upper == "JOIN" {
+                    check_target(idx + 1, &mut replacements);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if replacements.is_empty() {
+        return sql.to_string();
+    }
+
+    let mut out = String::with_capacity(sql.len() + replacements.len() * 8);
+    let mut cursor = 0usize;
+    for (start, end) in replacements {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&sql[cursor..start]);
+        out.push_str("ocsf_events");
+        cursor = end;
+    }
+    out.push_str(&sql[cursor..]);
+    out
 }
 
 #[cfg(test)]
@@ -628,6 +1012,47 @@ mod tests {
         // `$__timeFromm` is a longer token, not the `$__timeFrom` macro.
         let sql = "SELECT $__timeFromm FROM logs";
         assert_eq!(expand_sql_time_macros(sql, &s, &e), sql);
+    }
+
+    #[test]
+    fn time_macros_rfc3339_matches_ocsf_events_varchar_timestamps() {
+        let (s, e) = win();
+        let expanded = expand_sql_time_macros_rfc3339(
+            "SELECT count(*) FROM ocsf_events WHERE $__timeFilter(timestamp)",
+            &s,
+            &e,
+        );
+        assert_eq!(
+            expanded,
+            "SELECT count(*) FROM ocsf_events WHERE (timestamp BETWEEN '2026-07-06T00:00:00.000Z' AND '2026-07-06T01:00:00.000Z')"
+        );
+        // Same-day RFC3339 millisecond timestamp must compare lexicographically inside bounds.
+        let event_ts = "2026-07-06T00:30:00.123Z";
+        assert!(event_ts >= "2026-07-06T00:00:00.000Z" && event_ts <= "2026-07-06T01:00:00.000Z");
+    }
+
+    #[test]
+    fn rewrite_legacy_ocsf_table_refs_maps_logs_and_preserves_ctes_and_literals() {
+        assert_eq!(
+            rewrite_legacy_ocsf_table_refs("SELECT count(*) FROM ocsf_logs WHERE class_uid = 3002"),
+            "SELECT count(*) FROM ocsf_events WHERE class_uid = 3002"
+        );
+        assert_eq!(
+            rewrite_legacy_ocsf_table_refs("SELECT * FROM nanosiem.ocsf_logs l JOIN default.logs r ON l.id = r.id"),
+            "SELECT * FROM ocsf_events l JOIN ocsf_events r ON l.id = r.id"
+        );
+        assert_eq!(
+            rewrite_legacy_ocsf_table_refs("SELECT EXTRACT(HOUR FROM timestamp) FROM logs WHERE message = 'FROM logs'"),
+            "SELECT EXTRACT(HOUR FROM timestamp) FROM ocsf_events WHERE message = 'FROM logs'"
+        );
+        // CTE named `logs` must NOT be rewritten.
+        assert_eq!(
+            rewrite_legacy_ocsf_table_refs("WITH logs AS (SELECT 1 FROM ocsf_logs) SELECT * FROM logs"),
+            "WITH logs AS (SELECT 1 FROM ocsf_events) SELECT * FROM logs"
+        );
+        // Disallowed/unknown tables stay untouched so downstream allowlist validation rejects them.
+        let forbidden = "SELECT * FROM system.tables";
+        assert_eq!(rewrite_legacy_ocsf_table_refs(forbidden), forbidden);
     }
 }
 

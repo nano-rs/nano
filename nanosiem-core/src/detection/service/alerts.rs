@@ -9,13 +9,16 @@ use tracing::{debug, error, info, instrument};
 use uuid::Uuid;
 
 use crate::db::repository::alerts::AlertRepositoryError;
-use crate::extensions::AlertCasePermissions;
+#[cfg(feature = "enterprise")]
+use crate::db::repository::CaseRepository;
 use crate::db::repository::DailyStat;
+use crate::extensions::{AlertCasePermissions, AlertGrouped, ExtensionError};
 use crate::models::{
     AcknowledgeAlert, Alert, AlertStatus, CloseAlert, DetectionRule, Disposition, NewAlert,
     Severity,
 };
 
+use super::circuit_breaker::StormBreakerCaseGroupingHook;
 use super::DetectionError;
 use super::DetectionService;
 
@@ -291,6 +294,59 @@ impl DetectionService {
         }
     }
 
+    /// NAN-6091 / NAN-6099: group an alert into a case with rolling-window case storm
+    /// protection via [`StormBreakerCaseGroupingHook`].
+    ///
+    /// Once a single `(tenant_or_global, rule_id)` has created
+    /// `NANO_CASE_STORM_MAX_PER_RULE_15M` (default `20`) brand-new cases within the
+    /// rolling 15-minute window, overflow alerts bypass individual case creation and
+    /// attach to ONE deterministic storm roll-up case (`"[Alert Storm] {rule_name} —
+    /// auto-throttled"`), clamping visibility to `"private"` whenever a restricted-source
+    /// or private-rule alert arrives. If the injected `case_grouping` hook already
+    /// enforces `CaseStormBreaker`, invokes it directly without double-counting.
+    pub(super) async fn group_alert_with_storm_breaker(
+        &self,
+        rule: &DetectionRule,
+        alert: &Alert,
+        case_permissions: Option<AlertCasePermissions>,
+        source: &'static str,
+    ) -> Result<Option<AlertGrouped>, ExtensionError> {
+        if self.case_grouping.enforces_case_storm_breaker() {
+            return self
+                .case_grouping
+                .group_alert(alert, Some(rule.name.as_str()), case_permissions)
+                .await;
+        }
+
+        #[allow(unused_mut)]
+        let mut hook = StormBreakerCaseGroupingHook::new(
+            std::sync::Arc::clone(&self.case_grouping),
+            self.case_storm_breaker.clone(),
+        )
+        .with_source(source);
+        #[cfg(feature = "enterprise")]
+        {
+            hook = hook.with_case_repository(
+                CaseRepository::new(self.pg_pool.clone()),
+                self.source_scopes.clone(),
+            );
+        }
+        if let Some(ref health_repo) = self.system_health {
+            hook = hook.with_system_health(health_repo.clone());
+        }
+        if let Some(ref tenant_id) = self.default_tenant_id {
+            hook = hook.with_tenant_id(tenant_id.clone());
+        }
+
+        hook.group_alert_for_tenant(
+            alert,
+            Some(rule.name.as_str()),
+            case_permissions,
+            self.default_tenant_id.as_deref(),
+        )
+        .await
+    }
+
     /// Group alert into a case and fire webhooks
     pub(super) async fn process_alert_post_create(
         &self,
@@ -298,13 +354,12 @@ impl DetectionService {
         alert: &Alert,
         case_permissions: Option<AlertCasePermissions>,
     ) {
-        // Auto-group alert into a case via the CaseGroupingHook extension.
-        // Open-core builds use a no-op hook that returns Ok(None) and skips
-        // case grouping (and downstream shadow investigation) entirely.
-        let rule_name = Some(rule.name.as_str());
+        // Auto-group alert into a case via the CaseGroupingHook extension (with
+        // rolling-window CaseStormBreaker protection). Open-core builds use a no-op
+        // hook that returns Ok(None) and skips case grouping (and downstream shadow
+        // investigation) entirely.
         match self
-            .case_grouping
-            .group_alert(alert, rule_name, case_permissions)
+            .group_alert_with_storm_breaker(rule, alert, case_permissions, "post_create")
             .await
         {
             Ok(Some(grouped)) => {
@@ -459,8 +514,7 @@ impl DetectionService {
 
             let permissions = self.get_case_permissions(&rule).await;
             match self
-                .case_grouping
-                .group_alert(&alert, Some(rule.name.as_str()), permissions)
+                .group_alert_with_storm_breaker(&rule, &alert, permissions, "reconcile")
                 .await
             {
                 Ok(Some(grouped)) => {
@@ -985,6 +1039,33 @@ impl DetectionService {
         Ok(alerts)
     }
 
+    /// The full filtered alert list (`GET /api/alerts`): every filter, the
+    /// demo-isolation exclusion included, runs in SQL (deny-scoped per NAN-1800).
+    #[instrument(skip(self, filter, deny))]
+    pub async fn list_alerts_with(
+        &self,
+        filter: &crate::db::repository::alerts::AlertListFilter<'_>,
+        limit: i64,
+        offset: i64,
+        deny: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<Alert>, DetectionError> {
+        Ok(self.alert_repo.list_with(filter, limit, offset, deny).await?)
+    }
+
+    /// Alert counts by severity, scoped like the status counts.
+    #[instrument(skip(self, exclude_rule_ids, deny))]
+    pub async fn get_alert_severity_counts(
+        &self,
+        kinds: Option<&[String]>,
+        exclude_rule_ids: &[Uuid],
+        deny: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<(String, i64)>, DetectionError> {
+        Ok(self
+            .alert_repo
+            .count_by_severity(kinds, exclude_rule_ids, deny)
+            .await?)
+    }
+
     /// List alerts for a specific rule (limited to 100 most recent)
     #[instrument(skip(self, deny))]
     pub async fn list_alerts_by_rule(
@@ -1020,10 +1101,18 @@ impl DetectionService {
         limit: i64,
         deny: &std::collections::BTreeSet<String>,
         include_hunt_findings: bool,
+        exclude_rule_ids: &[Uuid],
     ) -> Result<Vec<Alert>, DetectionError> {
         let alerts = self
             .alert_repo
-            .list_after(after_timestamp, after_id, limit, deny, include_hunt_findings)
+            .list_after(
+                after_timestamp,
+                after_id,
+                limit,
+                deny,
+                include_hunt_findings,
+                exclude_rule_ids,
+            )
             .await?;
         Ok(alerts)
     }
@@ -1119,6 +1208,22 @@ impl DetectionService {
             .bulk_close(ids, disposition, closed_by, deny)
             .await?;
         Ok(count)
+    }
+
+    /// Bulk assign alerts
+    #[instrument(skip(self, ids, deny))]
+    pub async fn bulk_assign_alerts(
+        &self,
+        ids: &[Uuid],
+        assignee: &str,
+        assigned_by: &str,
+        deny: &std::collections::BTreeSet<String>,
+    ) -> Result<usize, DetectionError> {
+        info!("Bulk assigning {} alerts to {} by {}", ids.len(), assignee, assigned_by);
+        Ok(self
+            .alert_repo
+            .bulk_assign(ids, assignee, assigned_by, deny)
+            .await?)
     }
 
     /// Get alert counts by status

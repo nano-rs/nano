@@ -1,0 +1,24 @@
+{
+  "id": "threatx_waf",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "ThreatX WAF",
+  "description": "Google SecOps [THREATX_WAF] (SYSLOG, JSON) — ThreatX WAAP/WAF entity-risk and attack mitigation JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T19:15:01Z\", \"customer\": \"corp-prod\", \"entity_ip\": \"198.51.100.89\", \"entity_risk\": 92, \"host\": \"api.corp.example\", \"uri\": \"/v1/users/export\", \"method\": \"GET\", \"status_code\": 403, \"action\": \"BLOCK\", \"rule_name\": \"TX-SQLI-UNION-SELECT\", \"attack_type\": \"SQLi\", \"country\": \"RO\", \"user_agent\": \"sqlmap/1.8\", \"sensor\": \"tx-edge-us-east-01\"}",
+    "{\"timestamp\": \"2026-11-15T19:15:29Z\", \"customer\": \"corp-prod\", \"entity_ip\": \"198.51.100.91\", \"entity_risk\": 85, \"host\": \"shop.corp.example\", \"uri\": \"/search?q=<img src=x onerror=1>\", \"method\": \"GET\", \"status_code\": 403, \"action\": \"BLOCK\", \"rule_name\": \"TX-XSS-EVENT-HANDLER\", \"attack_type\": \"XSS\", \"country\": \"DE\", \"user_agent\": \"Mozilla/5.0\", \"sensor\": \"tx-edge-us-east-01\"}",
+    "{\"timestamp\": \"2026-11-15T19:16:14Z\", \"customer\": \"corp-prod\", \"entity_ip\": \"192.0.2.84\", \"entity_risk\": 78, \"host\": \"auth.corp.example\", \"uri\": \"/api/login\", \"method\": \"POST\", \"status_code\": 429, \"action\": \"TARPIT\", \"rule_name\": \"TX-CRED-STUFFING\", \"attack_type\": \"BruteForce\", \"country\": \"NL\", \"user_agent\": \"python-requests/2.31\", \"sensor\": \"tx-edge-us-east-01\"}",
+    "{\"timestamp\": \"2026-11-15T19:16:48Z\", \"customer\": \"corp-prod\", \"entity_ip\": \"203.0.113.66\", \"entity_risk\": 95, \"host\": \"api.corp.example\", \"uri\": \"/v1/files?path=../../etc/passwd\", \"method\": \"GET\", \"status_code\": 403, \"action\": \"BLOCK\", \"rule_name\": \"TX-LFI-TRAVERSAL\", \"attack_type\": \"PathTraversal\", \"country\": \"FR\", \"user_agent\": \"curl/8.4.0\", \"sensor\": \"tx-edge-us-east-01\"}",
+    "{\"timestamp\": \"2026-11-15T19:17:22Z\", \"customer\": \"corp-prod\", \"entity_ip\": \"198.51.100.31\", \"entity_risk\": 10, \"host\": \"shop.corp.example\", \"uri\": \"/v1/catalog\", \"method\": \"GET\", \"status_code\": 200, \"action\": \"ALLOW\", \"rule_name\": \"NONE\", \"attack_type\": \"Benign\", \"country\": \"US\", \"user_agent\": \"Mozilla/5.0\", \"sensor\": \"tx-edge-us-east-01\"}",
+    "{\"timestamp\": \"2026-11-15T19:18:08Z\", \"customer\": \"corp-prod\", \"entity_ip\": \"198.51.100.105\", \"entity_risk\": 88, \"host\": \"api.corp.example\", \"uri\": \"/v1/webhook\", \"method\": \"POST\", \"status_code\": 403, \"action\": \"BLOCK\", \"rule_name\": \"TX-SSRF-METADATA\", \"attack_type\": \"SSRF\", \"country\": \"BR\", \"user_agent\": \"Go-http-client/2.0\", \"sensor\": \"tx-edge-us-east-01\"}",
+    "{\"timestamp\": \"2026-11-15T19:18:45Z\", \"customer\": \"corp-prod\", \"entity_ip\": \"198.51.100.112\", \"entity_risk\": 72, \"host\": \"shop.corp.example\", \"uri\": \"/wp-admin/setup-config.php\", \"method\": \"GET\", \"status_code\": 403, \"action\": \"INTERROGATE\", \"rule_name\": \"TX-SCANNER-PROBE\", \"attack_type\": \"Recon\", \"country\": \"GB\", \"user_agent\": \"Nikto/2.5\", \"sensor\": \"tx-edge-us-east-01\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "brocade_icx_switch_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Brocade Switch",
+  "description": "Google SecOps [BROCADE_SWITCH] (SYSLOG) — Brocade / Ruckus ICX FastIron switch security authentication syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 icx-core-01.corp.example.com Security: SSH login by user adm_alice from src IP 10.20.0.40 to PRIVILEGED EXEC mode succeeded",
+    "<132>Nov 28 14:22:07 icx-core-01.corp.example.com Security: SSH login by user bob from src IP 203.0.113.77 failed (bad password)",
+    "<134>Nov 28 14:22:13 icx-core-01.corp.example.com Security: startup-config was changed by user adm_alice from src IP 10.20.0.40",
+    "<134>Nov 28 14:22:19 icx-core-02.corp.example.com Security: SSH login by user adm_dave from src IP 10.20.0.42 to PRIVILEGED EXEC mode succeeded",
+    "<132>Nov 28 14:22:25 icx-core-02.corp.example.com Security: SSH login by user root from src IP 192.0.2.88 failed (invalid user)",
+    "<134>Nov 28 14:22:31 icx-core-01.corp.example.com Security: SSH logout by user adm_alice from src IP 10.20.0.40",
+    "<132>Nov 28 14:22:38 icx-core-02.corp.example.com Security: TACACS+ authorization denied for user eve from src IP 10.20.8.41 cmd reload"
+  ]
+}

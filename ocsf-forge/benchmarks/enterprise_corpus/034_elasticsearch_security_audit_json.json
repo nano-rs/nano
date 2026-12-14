@@ -1,0 +1,22 @@
+{
+  "id": "elasticsearch_security_audit_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Elasticsearch Security Audit",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Elasticsearch Security Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"@timestamp\":\"2026-11-28T14:22:01.112Z\",\"type\":\"audit\",\"cluster.name\":\"es-prod-01\",\"node.name\":\"es-data-01.corp.example.com\",\"event.type\":\"rest\",\"event.action\":\"access_granted\",\"authentication.type\":\"REALM\",\"user.name\":\"alice\",\"user.roles\":[\"secops_analyst\"],\"origin.type\":\"rest\",\"origin.address\":\"10.20.1.15:54321\",\"url.path\":\"/logs-prod-*/_search\",\"request.method\":\"POST\",\"indices\":[\"logs-prod-2026.11.28\"]}",
+    "{\"@timestamp\":\"2026-11-28T14:22:05.224Z\",\"type\":\"audit\",\"cluster.name\":\"es-prod-01\",\"node.name\":\"es-data-01.corp.example.com\",\"event.type\":\"rest\",\"event.action\":\"authentication_failed\",\"authentication.type\":\"REALM\",\"user.name\":\"elastic\",\"origin.type\":\"rest\",\"origin.address\":\"203.0.113.77:48210\",\"url.path\":\"/_security/_authenticate\",\"request.method\":\"GET\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:10.336Z\",\"type\":\"audit\",\"cluster.name\":\"es-prod-01\",\"node.name\":\"es-master-01.corp.example.com\",\"event.type\":\"rest\",\"event.action\":\"access_denied\",\"authentication.type\":\"API_KEY\",\"user.name\":\"eve\",\"user.roles\":[\"viewer\"],\"origin.type\":\"rest\",\"origin.address\":\"10.20.5.33:49880\",\"url.path\":\"/audit-logs-2026\",\"request.method\":\"DELETE\",\"indices\":[\"audit-logs-2026\"]}",
+    "{\"@timestamp\":\"2026-11-28T14:22:15.448Z\",\"type\":\"audit\",\"cluster.name\":\"es-prod-01\",\"node.name\":\"es-master-01.corp.example.com\",\"event.type\":\"rest\",\"event.action\":\"access_granted\",\"authentication.type\":\"REALM\",\"user.name\":\"admin\",\"user.roles\":[\"superuser\"],\"origin.type\":\"rest\",\"origin.address\":\"10.20.0.15:52104\",\"url.path\":\"/_security/api_key\",\"request.method\":\"POST\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:20.560Z\",\"type\":\"audit\",\"cluster.name\":\"es-prod-01\",\"node.name\":\"es-data-02.corp.example.com\",\"event.type\":\"transport\",\"event.action\":\"access_granted\",\"authentication.type\":\"REALM\",\"user.name\":\"svc_logstash\",\"user.roles\":[\"ingest_writer\"],\"origin.type\":\"rest\",\"origin.address\":\"10.20.4.20:51204\",\"url.path\":\"/_bulk\",\"request.method\":\"POST\",\"indices\":[\"logs-prod-2026.11.28\"]}",
+    "{\"@timestamp\":\"2026-11-28T14:22:25.672Z\",\"type\":\"audit\",\"cluster.name\":\"es-prod-01\",\"node.name\":\"es-master-01.corp.example.com\",\"event.type\":\"rest\",\"event.action\":\"anonymous_access_denied\",\"origin.type\":\"rest\",\"origin.address\":\"192.0.2.88:59102\",\"url.path\":\"/_cat/indices\",\"request.method\":\"GET\"}"
+  ]
+}

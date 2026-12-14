@@ -143,6 +143,16 @@ pub struct DetectionMatchesResponse {
     pub total: i64,
     /// Matches (alerts with their matched events)
     pub matches: Vec<DetectionMatch>,
+    /// Alerts this rule has raised that the caller may see (source-scoped),
+    /// over the rule's whole history, not just this page. Absent when the
+    /// caller lacks `alerts:view`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts_total: Option<i64>,
+    /// Matches per UTC hour today, `[0..23]` (index = hour), source-scoped.
+    /// Only on the first page of an unbounded request (`offset=0`, no
+    /// `start_time` / `end_time`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly_today: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -179,6 +189,21 @@ pub struct DetectionMatch {
     /// When the match was reviewed, if at all (NAN-494).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Analyst disposition (NAN-498): `unclassified`, `true_positive`,
+    /// `false_positive` or `benign`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
+    /// The alert this match raised (same rule + event hash), as an `alert_…`
+    /// TypeID. Absent when no alert was raised, when the alert derives from
+    /// a source the caller may not see, or when the caller lacks
+    /// `alerts:view`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "nanosiem_core::typeid::alert::opt"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub alert_id: Option<Uuid>,
 }
 
 /// Request for formatting a query

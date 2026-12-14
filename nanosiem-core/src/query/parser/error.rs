@@ -96,7 +96,21 @@ pub(crate) fn convert_error(input: &str, error: nom::error::Error<&str>) -> Pars
         };
     }
 
-    let position = input.len() - error.input.len();
+    // Carbon-12 P1-5: compute error offset safely (prefer pointer offset when `error.input` is
+    // an inner subslice, fall back to `saturating_sub`, and snap to a valid UTF-8 char boundary
+    // so subslice errors with multibyte UTF-8 tails never panic in `calculate_position`).
+    let mut position = {
+        let base = input.as_ptr() as usize;
+        let ptr = error.input.as_ptr() as usize;
+        if ptr >= base && ptr <= base.saturating_add(input.len()) {
+            ptr - base
+        } else {
+            input.len().saturating_sub(error.input.len())
+        }
+    };
+    while position > 0 && !input.is_char_boundary(position) {
+        position -= 1;
+    }
     let (line, column) = calculate_position(input, position);
 
     // Extract the problematic token

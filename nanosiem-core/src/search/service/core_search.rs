@@ -138,6 +138,13 @@ impl SearchService {
         &self,
         query_ids: &[String],
     ) -> Result<bool, SearchError> {
+        if let Some(ref external) = self.external_executor {
+            let res = external.cancel_queries(query_ids).await;
+            for query_id in query_ids {
+                self.query_tracker.unregister(query_id);
+            }
+            return res;
+        }
         let Some(executor) = &self.ch_executor else {
             for query_id in query_ids {
                 self.query_tracker.unregister(query_id);
@@ -190,6 +197,11 @@ impl SearchService {
     /// The local QueryTracker is still maintained for metrics/debugging but is not
     /// required for correctness.
     pub async fn cancel_query(&self, request_id: &str) -> Result<bool, SearchError> {
+        if let Some(ref external) = self.external_executor {
+            let cancelled = external.cancel_queries(&all_query_ids(request_id)).await?;
+            self.query_tracker.unregister(request_id);
+            return Ok(cancelled);
+        }
         // Only ClickHouse supports query cancellation
         let ch_executor = match &self.ch_executor {
             Some(executor) => executor,
@@ -593,9 +605,11 @@ impl SearchService {
             return Ok(false);
         }
 
-        // Kill the ClickHouse query — works from any instance.
+        // Kill the backend query — works from any instance.
         // NAN-1428: include the derived companion ids (count/hist/fstats).
-        if let Some(ref executor) = self.ch_executor {
+        if let Some(ref external) = self.external_executor {
+            let _ = external.cancel_queries(&all_query_ids(&job.query_id)).await;
+        } else if let Some(ref executor) = self.ch_executor {
             let _ = executor.cancel_queries(&all_query_ids(&job.query_id)).await;
         }
 
@@ -611,6 +625,9 @@ impl SearchService {
         &self,
         query_id: &str,
     ) -> Option<super::jobs::SearchJobProgress> {
+        if self.external_executor.is_some() {
+            return None;
+        }
         let ch_executor = self.ch_executor.as_ref()?;
 
         match ch_executor.get_query_progress(query_id).await {
@@ -685,6 +702,53 @@ impl SearchService {
 
         // Extract time modifiers (earliest=-24h, latest=now, etc.) and clean the query
         let (cleaned_query, earliest_bound, latest_bound) = extract_time_bounds(&request.query)?;
+
+        // Pluggable external executor fast-path (e.g., stateless NanoOcsfBackend):
+        // enforce dataset permission, time-bound validation, and AI command policy
+        // before handing the normalized request and caller ScopeSet directly to the
+        // external backend without touching ClickHouse.
+        if let Some(ref external_executor) = self.external_executor {
+            let req_id_for_cleanup = request.request_id.clone();
+            let result = async {
+                super::check_dataset_access(scope, request.dataset.as_deref(), &cleaned_query)?;
+                let adjusted_time_range =
+                    super::apply_time_bounds(&request.time_range, earliest_bound, latest_bound)?;
+                let normalized_query = if cleaned_query.trim().is_empty() {
+                    "*".to_string()
+                } else {
+                    cleaned_query
+                };
+                match parse_query(&normalized_query) {
+                    Ok(parsed) => {
+                        crate::search::ai_command_policy::enforce(
+                            &request.query,
+                            &parsed,
+                            query_limits.ai_allowed_commands(),
+                            "search",
+                        )?;
+                    }
+                    Err(e)
+                        if crate::search::ai_command_policy::current_search_origin()
+                            == crate::search::ai_command_policy::SearchOrigin::Ai =>
+                    {
+                        return Err(convert_parse_error(e));
+                    }
+                    Err(_) => {}
+                }
+                request.query = normalized_query;
+                request.time_range = adjusted_time_range;
+                if let Some(limits) = self.active_execution_limits {
+                    let cap = usize::try_from(limits.max_result_rows).unwrap_or(usize::MAX);
+                    request.limit = Some(request.limit.map_or(cap, |l| l.min(cap)));
+                }
+                external_executor.execute_search(request, scope).await
+            }
+            .await;
+            if let Some(ref req_id) = req_id_for_cleanup {
+                self.query_tracker.unregister(req_id);
+            }
+            return result;
+        }
 
         // NAN-1799: inject the caller's source-scope exclusion into the query
         // TEXT before anything downstream touches it — the parse below, SQL
@@ -894,6 +958,7 @@ impl SearchService {
                 cost_score: None,
                 display_type: Some(display_type),
                 column_order: None,
+                truncated: false,
             });
         }
 
@@ -1226,6 +1291,8 @@ impl SearchService {
 
                 // Asset view is a single result containing nested _asset_pagination with the real count
                 let total_count = asset_view_total_count(&results).unwrap_or(1);
+                let warnings = window_clamp_warning.map(|w| vec![w]);
+                let truncated = crate::search::compute_truncated_from_warnings(warnings.as_deref());
                 return Ok(SearchResponse {
                     results,
                     total_count,
@@ -1236,10 +1303,11 @@ impl SearchService {
                     generated_sql: None,
                     histogram: None,
                     // NAN-2022: surface the window-clamp warning on the asset fast path too.
-                    warnings: window_clamp_warning.map(|w| vec![w]),
+                    warnings,
                     cost_score: None,
                     display_type: Some(display_type),
                     column_order,
+                    truncated,
                 });
             }
         }
@@ -1350,7 +1418,7 @@ impl SearchService {
         // the generator inlines the SAME values the enterprise repository binds.
         let risk_config = if super::touches_risk_dataset(request.dataset.as_deref(), &request.query)
         {
-            Some(self.risk_query_config.resolve().await)
+            Some(self.risk_query_config.resolve_for_scope(scope).await)
         } else {
             None
         };
@@ -2146,6 +2214,13 @@ impl SearchService {
         // NAN-1601: for an asset view, report the real event total from the
         // marker's _asset_pagination, not the initial-scan count.
         let capped_total = asset_view_total_count(&results).unwrap_or(capped_total);
+        let engine_cap_hit = is_raw_event_query && total_count > self.config.max_limit as u64;
+        let unpaginated_short = request.offset.unwrap_or(0) == 0
+            && request.limit.is_none()
+            && (results.len() as u64) < capped_total;
+        let truncated = crate::search::compute_truncated_from_warnings(warnings.as_deref())
+            || engine_cap_hit
+            || unpaginated_short;
 
         Ok(SearchResponse {
             results,
@@ -2165,6 +2240,7 @@ impl SearchService {
             cost_score,
             display_type: Some(display_type),
             column_order,
+            truncated,
         })
     }
 }

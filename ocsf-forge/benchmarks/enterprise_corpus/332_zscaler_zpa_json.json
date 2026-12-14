@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_zpa_json",
+  "category": "proxies_waf_sase",
+  "vendor": "Zscaler ZPA JSON",
+  "description": "Enterprise proxies waf sase telemetry (JSON) for Zscaler ZPA JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"LogTimestamp\":\"2026-11-28T14:22:01.120Z\",\"Customer\":\"CorpExample\",\"SessionID\":\"zpa-sess-1001\",\"ConnectionID\":\"zpa-conn-9001\",\"Username\":\"alice@corp.example.com\",\"ClientPublicIP\":\"203.0.113.10\",\"ClientPrivateIP\":\"10.20.1.15\",\"ClientPort\":51422,\"ServerIP\":\"10.20.3.10\",\"ServerPort\":443,\"ApplicationName\":\"Internal-Git\",\"ApplicationSegment\":\"git.corp.example.com\",\"Connector\":\"zpa-conn-us-east-01\",\"ConnectionStatus\":\"open\",\"SessionStatus\":\"ZPN_STATUS_AUTHENTICATED\",\"TotalBytesRxClient\":4820,\"TotalBytesTxClient\":1240,\"Protocol\":\"TCP\"}",
+    "{\"LogTimestamp\":\"2026-11-28T14:22:05.230Z\",\"Customer\":\"CorpExample\",\"SessionID\":\"zpa-sess-1002\",\"ConnectionID\":\"zpa-conn-9002\",\"Username\":\"bob@corp.example.com\",\"ClientPublicIP\":\"203.0.113.44\",\"ClientPrivateIP\":\"10.20.1.16\",\"ClientPort\":51499,\"ServerIP\":\"10.20.9.20\",\"ServerPort\":5432,\"ApplicationName\":\"Prod-Postgres\",\"ApplicationSegment\":\"pg-prod.corp.example.com\",\"Connector\":\"zpa-conn-us-east-01\",\"ConnectionStatus\":\"denied\",\"SessionStatus\":\"ZPN_STATUS_ACCESS_DENIED\",\"TotalBytesRxClient\":0,\"TotalBytesTxClient\":60,\"Protocol\":\"TCP\"}",
+    "{\"LogTimestamp\":\"2026-11-28T14:22:10.340Z\",\"Customer\":\"CorpExample\",\"SessionID\":\"zpa-sess-1003\",\"ConnectionID\":\"zpa-conn-9003\",\"Username\":\"charlie@corp.example.com\",\"ClientPublicIP\":\"192.0.2.55\",\"ClientPrivateIP\":\"10.20.1.18\",\"ClientPort\":53011,\"ServerIP\":\"10.20.0.5\",\"ServerPort\":22,\"ApplicationName\":\"Bastion-SSH\",\"ApplicationSegment\":\"jump.corp.example.com\",\"Connector\":\"zpa-conn-eu-west-01\",\"ConnectionStatus\":\"closed\",\"SessionStatus\":\"ZPN_STATUS_AUTHENTICATED\",\"TotalBytesRxClient\":18420,\"TotalBytesTxClient\":6120,\"Protocol\":\"TCP\"}",
+    "{\"LogTimestamp\":\"2026-11-28T14:22:15.450Z\",\"Customer\":\"CorpExample\",\"SessionID\":\"zpa-sess-1004\",\"ConnectionID\":\"zpa-conn-9004\",\"Username\":\"dave@corp.example.com\",\"ClientPublicIP\":\"203.0.113.55\",\"ClientPrivateIP\":\"10.20.2.25\",\"ClientPort\":49102,\"ServerIP\":\"10.20.2.10\",\"ServerPort\":3389,\"ApplicationName\":\"Admin-RDP\",\"ApplicationSegment\":\"rdp.corp.example.com\",\"Connector\":\"zpa-conn-us-east-02\",\"ConnectionStatus\":\"open\",\"SessionStatus\":\"ZPN_STATUS_AUTHENTICATED\",\"TotalBytesRxClient\":94210,\"TotalBytesTxClient\":14120,\"Protocol\":\"TCP\"}",
+    "{\"LogTimestamp\":\"2026-11-28T14:22:20.560Z\",\"Customer\":\"CorpExample\",\"SessionID\":\"zpa-sess-1005\",\"ConnectionID\":\"zpa-conn-9005\",\"Username\":\"eve@corp.example.com\",\"ClientPublicIP\":\"192.0.2.110\",\"ClientPrivateIP\":\"10.20.8.41\",\"ClientPort\":50100,\"ServerIP\":\"10.20.9.5\",\"ServerPort\":445,\"ApplicationName\":\"Finance-SMB\",\"ApplicationSegment\":\"files.corp.example.com\",\"Connector\":\"zpa-conn-us-east-02\",\"ConnectionStatus\":\"denied\",\"SessionStatus\":\"ZPN_STATUS_ACCESS_DENIED\",\"TotalBytesRxClient\":0,\"TotalBytesTxClient\":120,\"Protocol\":\"TCP\"}",
+    "{\"LogTimestamp\":\"2026-11-28T14:22:25.670Z\",\"Customer\":\"CorpExample\",\"SessionID\":\"zpa-sess-1006\",\"ConnectionID\":\"zpa-conn-9006\",\"Username\":\"frank@corp.example.com\",\"ClientPublicIP\":\"203.0.113.120\",\"ClientPrivateIP\":\"10.20.1.40\",\"ClientPort\":55321,\"ServerIP\":\"10.20.3.20\",\"ServerPort\":8443,\"ApplicationName\":\"Internal-Jira\",\"ApplicationSegment\":\"jira.corp.example.com\",\"Connector\":\"zpa-conn-us-east-01\",\"ConnectionStatus\":\"closed\",\"SessionStatus\":\"ZPN_STATUS_AUTHENTICATED\",\"TotalBytesRxClient\":31200,\"TotalBytesTxClient\":4200,\"Protocol\":\"TCP\"}",
+    "{\"LogTimestamp\":\"2026-11-28T14:22:30.780Z\",\"Customer\":\"CorpExample\",\"SessionID\":\"zpa-sess-1007\",\"ConnectionID\":\"zpa-conn-9007\",\"Username\":\"svc_ci@corp.example.com\",\"ClientPublicIP\":\"198.51.100.30\",\"ClientPrivateIP\":\"10.20.4.12\",\"ClientPort\":47210,\"ServerIP\":\"10.20.3.15\",\"ServerPort\":443,\"ApplicationName\":\"Artifact-Registry\",\"ApplicationSegment\":\"artifacts.corp.example.com\",\"Connector\":\"zpa-conn-us-east-01\",\"ConnectionStatus\":\"closed\",\"SessionStatus\":\"ZPN_STATUS_AUTHENTICATED\",\"TotalBytesRxClient\":262144,\"TotalBytesTxClient\":8192,\"Protocol\":\"TCP\"}"
+  ]
+}

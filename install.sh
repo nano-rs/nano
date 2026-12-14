@@ -240,6 +240,11 @@ NANO_BRANCH="${NANO_BRANCH:-main}"
 NANO_VERSION="${NANO_VERSION:-}"
 NANO_VERSION="${NANO_VERSION#v}"
 ENV_EDITION="${NANO_EDITION:-}"
+STORAGE_ENGINE_ARG=""
+STORAGE_ENGINE="${NANO_STORAGE_ENGINE:-}"
+STORAGE_CUTOVER_ACTION=""
+SKIP_CUTOVER_PREFLIGHT_FLAG=0
+NO_BACKFILL_FLAG=0
 COMPOSE_FILE="docker-compose.opensource.yml"
 ROLE_ARG=""
 INVENTORY_ARG=""
@@ -315,6 +320,14 @@ while [[ $# -gt 0 ]]; do
             shift 2 ;;
         --tiering-use-environment-credentials)
             export NANO_TIERING_USE_ENVIRONMENT_CREDENTIALS=true; shift ;;
+        --cold-tier-format|--tiering-cold-format)
+            [[ $# -ge 2 ]] || { printf '%s\n' "$1 requires seg or parquet" >&2; exit 2; }
+            case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
+                seg|native) export NANO_COLD_TIER_FORMAT=seg ;;
+                parquet) export NANO_COLD_TIER_FORMAT=parquet ;;
+                *) printf '%s\n' "$1 requires seg or parquet (got $2)" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
         # NAN-5929: answers "Keep a second copy of your event data?" (fresh
         # single-host enterprise install).
         --replicas)
@@ -324,20 +337,75 @@ while [[ $# -gt 0 ]]; do
                 *) printf '%s\n' "--replicas requires yes or no (got $2)" >&2; exit 2 ;;
             esac
             shift 2 ;;
+        --engine)
+            [[ $# -ge 2 ]] || { printf '%s\n' "--engine requires spool, nanostore, or clickhouse" >&2; exit 2; }
+            STORAGE_ENGINE_ARG=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+            case "$STORAGE_ENGINE_ARG" in
+                spool|nanostore) STORAGE_ENGINE_ARG="nanostore" ;;
+                clickhouse) ;;
+                *) printf '%s\n' "--engine requires spool, nanostore, or clickhouse (got $2)" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
+        --cutover-preflight)
+            [[ -z "$STORAGE_CUTOVER_ACTION" || "$STORAGE_CUTOVER_ACTION" == "preflight" ]] \
+                || { printf '%s\n' "--cutover-preflight cannot be combined with --cutover-to-nanostore or --rollback-to-clickhouse" >&2; exit 2; }
+            STORAGE_CUTOVER_ACTION="preflight"; shift ;;
+        --cutover-to-nanostore)
+            [[ -z "$STORAGE_CUTOVER_ACTION" || "$STORAGE_CUTOVER_ACTION" == "cutover" ]] \
+                || { printf '%s\n' "--cutover-to-nanostore cannot be combined with --rollback-to-clickhouse or --cutover-preflight" >&2; exit 2; }
+            STORAGE_CUTOVER_ACTION="cutover"; shift ;;
+        --skip-cutover-preflight|--force-cutover)
+            export NANO_SKIP_CUTOVER_PREFLIGHT=1
+            SKIP_CUTOVER_PREFLIGHT_FLAG=1
+            shift ;;
+        --no-backfill)
+            export NANO_CUTOVER_NO_BACKFILL=1
+            NO_BACKFILL_FLAG=1
+            shift ;;
+        --rollback-to-clickhouse)
+            [[ -z "$STORAGE_CUTOVER_ACTION" || "$STORAGE_CUTOVER_ACTION" == "rollback" ]] \
+                || { printf '%s\n' "--rollback-to-clickhouse cannot be combined with --cutover-to-nanostore or --cutover-preflight" >&2; exit 2; }
+            STORAGE_CUTOVER_ACTION="rollback"; shift ;;
         -h|--help)
             cat <<'EOF'
 Usage: install.sh [--non-interactive | --yes]
+                  [--engine spool|nanostore|clickhouse]
                   [--role app,ingest,clickhouse,keeper,postgres,monitoring --inventory inventory.yaml]
                   [--accept-topology-migration CURRENT_IDENTITY_SHA256]
                   [--tiering off|s3|s3-compatible|gcs|azure [--tiering-bucket B] [--tiering-region R]
                    [--tiering-endpoint URL] [--tiering-prefix P] [--tiering-move-factor F]
                    [--tiering-cache-size 10Gi] [--tiering-use-environment-credentials]
+                   [--cold-tier-format seg|parquet]
                    [--tiering-azure-account-url URL --tiering-azure-container C
                     --tiering-azure-account-name A]]
                   [--replicas yes|no]
+       install.sh --cutover-preflight
+       install.sh --cutover-to-nanostore [--skip-cutover-preflight | --force-cutover] [--no-backfill]
+       install.sh --rollback-to-clickhouse
        install.sh --record-pg-ha-identity
 
 Without role/inventory arguments, installs the unchanged single-node stack.
+--engine spool|nanostore|clickhouse (or NANO_STORAGE_ENGINE, default: clickhouse)
+selects the storage engine: `spool` (`nano/spool`, alias for `nanostore`) deploys
+the pure-OCSF 1.10.0 NVMe stack (`deploy/compose/docker-compose.nanostore.yml` —
+zero ClickHouse, zero Vector) and schedules atomic backups via
+`scripts/nano-ocsf-backup.py`.
+--cutover-preflight runs the read-only ClickHouse -> nanostore preflight suite
+(scripts/nano-cutover-preflight.py, checks 1-9) and exits with its status code
+(0 = PASS/WARN, 2 = blocking FAIL, 1 = connection/runtime error); never modifies state.
+Set NANO_CUTOVER_PREFLIGHT_JSON=1 to emit structured JSON output.
+--cutover-to-nanostore switches a single-host ClickHouse install to nanostore in
+place (same compose project, .env, Postgres and TLS): it runs preflight checks,
+starts nanostore on its own volume, moves ingest and the app over, proves it with
+a canary event, automatically starts newest-first historical backfill when
+ClickHouse holds existing events (keeping ClickHouse read-only until drained),
+then writes NANO_STORAGE_ENGINE=nanostore to .env last. Pass --no-backfill (or
+set NANO_CUTOVER_NO_BACKFILL=1) to stop ClickHouse immediately without starting
+historical backfill. Pass
+--skip-cutover-preflight (or --force-cutover) to override blocking preflight checks.
+Progress is kept in .cutover-state.json, so an interrupted run resumes on the next ./install.sh.
+--rollback-to-clickhouse brings ClickHouse and Vector back from the same journal and
+keeps the nanostore_data volume.
 Enterprise bundles may select one or more roles from a shared host inventory.
 The migration acknowledgement is valid only for a role-split install after its
 data-movement runbook has completed; the exact recorded identity is required.
@@ -383,6 +451,7 @@ stderr. NANO_PROMPT_TIMEOUT=<seconds> stops a prompt that is not answered
                                                                       NANO_PREPARE_ONLY=1)
   Public base URL                   NANO_BASE_URL                     REQUIRED (first install)
   Schema profile                    NANO_SCHEMA_PROFILE               ocsf
+  Storage engine                    NANO_STORAGE_ENGINE / --engine    clickhouse (or spool / nanostore)
   License (enterprise)              LICENSE_TOKEN + NANO_DEPLOYMENT_ID REQUIRED (first install), or
                                     (LICENSE_URL optional)            NANO_LICENSE_MODE=offline
                                                                       [NANO_LICENSE_FILE] or AIRGAP_MODE=true
@@ -394,6 +463,8 @@ stderr. NANO_PROMPT_TIMEOUT=<seconds> stops a prompt that is not answered
   Raw or pre-shaped events          NANO_INGEST_PATH                  raw
   Event retention (days)            NANO_RETENTION_DAYS               365
   Cold storage tiering (enterprise) NANO_TIERING / --tiering          off
+  Cold tier segment format          NANO_COLD_TIER_FORMAT /           seg (native nano/spool .seg;
+                                    --cold-tier-format                parquet for external lakehouse)
   Second copy on other servers      NANO_REPLICAS / --replicas        no (this server only)
   (enterprise, fresh install)       yes: NANO_REPLICA_HOSTS,          REQUIRED with yes
                                     NANO_REPLICA_APP_HOSTNAME,
@@ -434,6 +505,40 @@ if [[ -n "$TOPOLOGY_MIGRATION_SHA" && ! "$TOPOLOGY_MIGRATION_SHA" =~ ^[0-9a-f]{6
     exit 2
 fi
 ROLE_ARG=$(printf '%s' "$ROLE_ARG" | tr -d '[:space:]')
+if [[ -n "$STORAGE_ENGINE_ARG" ]]; then
+    STORAGE_ENGINE="$STORAGE_ENGINE_ARG"
+elif [[ -n "$STORAGE_ENGINE" ]]; then
+    STORAGE_ENGINE=$(printf '%s' "$STORAGE_ENGINE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+fi
+case "$STORAGE_ENGINE" in
+    spool) STORAGE_ENGINE="nanostore" ;;
+    ""|clickhouse|nanostore) ;;
+    *) printf 'NANO_STORAGE_ENGINE must be spool, nanostore, or clickhouse (got %s)\n' "$STORAGE_ENGINE" >&2; exit 2 ;;
+esac
+if [[ "$STORAGE_ENGINE" == "nanostore" && ( -n "$ROLE_ARG" || -n "$INVENTORY_ARG" ) ]]; then
+    printf '%s\n' "--engine nanostore installs the single-VM stack (deploy/compose/docker-compose.nanostore.yml); for multi-VM nanostore, use deploy/compose/docker-compose.nanostore-multivm.yml or deploy/helm/nano/" >&2
+    exit 2
+fi
+if [[ -n "$STORAGE_CUTOVER_ACTION" && ( "$RECORD_PG_HA_IDENTITY_ONLY" == "1" || -n "$ROLE_ARG" || -n "$INVENTORY_ARG" || -n "$TOPOLOGY_MIGRATION_SHA" ) ]]; then
+    printf '%s\n' "--cutover-preflight, --cutover-to-nanostore and --rollback-to-clickhouse cannot be combined with --role, --inventory, --accept-topology-migration, or --record-pg-ha-identity" >&2
+    exit 2
+fi
+if [[ "${SKIP_CUTOVER_PREFLIGHT_FLAG:-0}" == "1" && ( "$STORAGE_CUTOVER_ACTION" == "preflight" || "$STORAGE_CUTOVER_ACTION" == "rollback" ) ]]; then
+    printf '%s\n' "--skip-cutover-preflight / --force-cutover cannot be combined with --cutover-preflight or --rollback-to-clickhouse" >&2
+    exit 2
+fi
+if [[ "${NO_BACKFILL_FLAG:-0}" == "1" && ( "$STORAGE_CUTOVER_ACTION" == "preflight" || "$STORAGE_CUTOVER_ACTION" == "rollback" ) ]]; then
+    printf '%s\n' "--no-backfill cannot be combined with --cutover-preflight or --rollback-to-clickhouse" >&2
+    exit 2
+fi
+if [[ ( "$STORAGE_CUTOVER_ACTION" == "cutover" || "$STORAGE_CUTOVER_ACTION" == "preflight" ) && -n "$STORAGE_ENGINE_ARG" && "$STORAGE_ENGINE_ARG" != "nanostore" ]]; then
+    printf '%s\n' "--cutover-to-nanostore / --cutover-preflight cannot be combined with --engine $STORAGE_ENGINE_ARG" >&2
+    exit 2
+fi
+if [[ "$STORAGE_CUTOVER_ACTION" == "rollback" && -n "$STORAGE_ENGINE_ARG" && "$STORAGE_ENGINE_ARG" != "clickhouse" ]]; then
+    printf '%s\n' "--rollback-to-clickhouse cannot be combined with --engine $STORAGE_ENGINE_ARG" >&2
+    exit 2
+fi
 # Non-interactive mode (--non-interactive / --yes / NANO_NONINTERACTIVE=1):
 # install.sh never reads /dev/tty, even with a terminal attached (ssh -t,
 # expect, a CI pty). Exported so the helpers it runs (nano-tiering.py,
@@ -465,9 +570,9 @@ LICENSE_FILE_INPUT="${NANO_LICENSE_FILE:-}"
 # scripts/ci/release-version.sh (not shipped in the public tree).
 RELEASE_FLOOR_MAJOR=2
 
-# 0 iff $1 is an X.Y.Z release on this product line (major >= RELEASE_FLOOR_MAJOR).
+# 0 iff $1 is an X.Y.Z or X.Y.Z-rc.N release on this product line (major >= RELEASE_FLOOR_MAJOR).
 is_line_release() {
-    [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+    [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]] \
         && (( BASH_REMATCH[1] >= RELEASE_FLOOR_MAJOR ))
 }
 
@@ -533,9 +638,17 @@ c_green='\033[32m'
 c_yellow='\033[33m'
 c_blue='\033[34m'
 
-log()    { printf "%b==>%b %s\n" "$c_blue$c_bold" "$c_reset" "$*"; }
-ok()     { printf "%b✓%b %s\n"   "$c_green$c_bold" "$c_reset" "$*"; }
-warn()   { printf "%b!%b %s\n"   "$c_yellow$c_bold" "$c_reset" "$*"; }
+# Keep stdout strictly machine-readable JSON when running
+# `NANO_CUTOVER_PREFLIGHT_JSON=1 ./install.sh --cutover-preflight`.
+if [[ "$STORAGE_CUTOVER_ACTION" == "preflight" && "${NANO_CUTOVER_PREFLIGHT_JSON:-0}" == "1" ]]; then
+    log()    { printf "%b==>%b %s\n" "$c_blue$c_bold" "$c_reset" "$*" >&2; }
+    ok()     { printf "%b✓%b %s\n"   "$c_green$c_bold" "$c_reset" "$*" >&2; }
+    warn()   { printf "%b!%b %s\n"   "$c_yellow$c_bold" "$c_reset" "$*" >&2; }
+else
+    log()    { printf "%b==>%b %s\n" "$c_blue$c_bold" "$c_reset" "$*"; }
+    ok()     { printf "%b✓%b %s\n"   "$c_green$c_bold" "$c_reset" "$*"; }
+    warn()   { printf "%b!%b %s\n"   "$c_yellow$c_bold" "$c_reset" "$*"; }
+fi
 fail()   { printf "%b✗ %s%b\n"   "$c_red$c_bold" "$*" "$c_reset" >&2; exit 1; }
 
 resolve_env_target() {
@@ -1181,6 +1294,688 @@ configure_automatic_backups() {
     done
 }
 
+# Pure-nanostore secrets (NAN-6099): ensure NANO_STORAGE_ENGINE=nanostore plus
+# strong random NANO_INTERNAL_CONTROL_TOKEN and NANO_INGEST_TOKEN in .env.
+# Pass "tokens-only" as the second argument to leave NANO_STORAGE_ENGINE alone (the cutover
+# records the engine last, only after the switch succeeded; R2 E1-3).
+ensure_nanostore_secrets() {
+    local target="${1:-.env}" mode="${2:-}" ctrl_tok ingest_tok
+    local -a updates=()
+    if [[ "$mode" != "tokens-only" && "$(env_value NANO_STORAGE_ENGINE)" != "nanostore" ]]; then
+        updates+=("NANO_STORAGE_ENGINE=nanostore")
+    fi
+    ctrl_tok=$(env_value NANO_INTERNAL_CONTROL_TOKEN)
+    if [[ -z "$ctrl_tok" ]]; then
+        ctrl_tok=$(gen_secret)
+        updates+=("NANO_INTERNAL_CONTROL_TOKEN=$ctrl_tok")
+    fi
+    ingest_tok=$(env_value NANO_INGEST_TOKEN)
+    if [[ -z "$ingest_tok" ]]; then
+        ingest_tok=$(gen_secret)
+        updates+=("NANO_INGEST_TOKEN=$ingest_tok")
+    fi
+    # Wave 6B (R3-a3-10): the admin-scope token nanostore's GDPR erase route requires.
+    if [[ -z "$(env_value NANO_INTERNAL_ADMIN_TOKEN)" ]]; then
+        updates+=("NANO_INTERNAL_ADMIN_TOKEN=$(gen_secret)")
+    fi
+    unset ctrl_tok ingest_tok
+    if (( ${#updates[@]} > 0 )); then
+        nano_env_atomic_rewrite_locked "$target" "$PWD/.env" nano_env_set_keys_writer "${updates[@]}" \
+            || fail "Could not record nanostore tokens in $target."
+    fi
+    chmod 600 "$target" 2>/dev/null || true
+}
+
+# Pure-nanostore backup scheduling via scripts/nano-ocsf-backup.py (NAN-6099).
+# Writes a 0700 wrapper script reading PGPASSWORD from .env (never on argv) and
+# installs an idempotent crontab entry when NANO_BACKUP_ENABLED=true.
+# Pass `--runner-only` (used by in-place cutover) to generate the wrapper script
+# without mutating .env or crontab.
+configure_nanostore_backups() {
+    local runner_only=0
+    if [[ "${1:-}" == "--runner-only" ]]; then
+        runner_only=1
+    fi
+    local enabled backup_cron backup_dir runner cron_marker cron_line existing_cron install_dir
+    [[ -f scripts/nano-ocsf-backup.py ]] || return 0
+    install_dir="${NANO_INSTALL_DIR:-$PWD}"
+    if (( ! runner_only )); then
+        backup_cron="${NANO_BACKUP_CRON:-$(env_value NANO_BACKUP_CRON)}"
+        [[ -n "$backup_cron" ]] || backup_cron="0 2 * * *"
+        if [[ ! "$backup_cron" =~ ^[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+$ ]]; then
+            fail "NANO_BACKUP_CRON must be a standard 5-field cron schedule (got '$backup_cron')."
+        fi
+        backup_dir="${NANO_BACKUP_DIR:-$(env_value NANO_BACKUP_DIR)}"
+        [[ -n "$backup_dir" ]] || backup_dir="${install_dir}/backups/nanostore"
+        if [[ ! "$backup_dir" =~ ^/[A-Za-z0-9._/@:+-]+$ ]]; then
+            fail "NANO_BACKUP_DIR must be a clean absolute path without spaces or shell metacharacters (got '$backup_dir')."
+        fi
+    fi
+
+    mkdir -p "${install_dir}/.nano-generated"
+    runner="${install_dir}/.nano-generated/nanostore-backup-cron.sh"
+    cat > "$runner" <<'NANOBACKUP'
+#!/usr/bin/env bash
+set -euo pipefail
+INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ENV_FILE="${INSTALL_DIR}/.env"
+if [[ ! -r "$ENV_FILE" ]]; then
+    echo "nanostore backup: missing ${ENV_FILE}" >&2
+    exit 1
+fi
+env_get() {
+    awk -v k="$1" 'index($0, k "=") == 1 { sub(/^[^=]*=/, ""); gsub(/[\r"'"'"']/, ""); v = $0 } END { print v }' "$ENV_FILE"
+}
+PG_USER="$(env_get POSTGRES_USER)"
+PG_DB="$(env_get POSTGRES_DB)"
+PG_PASS="$(env_get POSTGRES_PASSWORD)"
+PG_URL="$(env_get NANO_BACKUP_PG_URL)"
+CATALOG_URL="$(env_get NANO_CATALOG_URL)"
+OBJECT_STORE_DIR="$(env_get NANO_BACKUP_OBJECT_STORE_DIR)"
+BACKUP_ROOT="${NANO_BACKUP_DIR:-$(env_get NANO_BACKUP_DIR)}"
+DATA_DIR="$(env_get NANO_OCSF_DATA_DIR)"
+WITNESS_DIR="$(env_get NANO_LICENSE_WITNESS_DIR)"
+VOLUME_HINT="$(env_get NANO_NVME_VOLUME_NAME)"
+PG_USER="${PG_USER:-nanosiem}"
+PG_DB="${PG_DB:-nanosiem}"
+BACKUP_ROOT="${BACKUP_ROOT:-${INSTALL_DIR}/backups/nanostore}"
+DATA_DIR="${DATA_DIR:-/var/lib/nanostore}"
+
+# Parse optional CLI overrides (e.g. --include-events, --dest /path, --force, --json)
+# without duplicating --dest / --include-events / --license-witness-dir / --pg-*.
+CUSTOM_DEST=""
+CLI_INCLUDE_EVENTS=0
+HAS_METADATA_ONLY=0
+HAS_WITNESS_ARG=0
+HAS_PG_ARG=0
+HAS_JSON=0
+IS_CRON_RUN=0
+TOP_ARGS=()
+EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --json)
+            HAS_JSON=1
+            TOP_ARGS+=(--json)
+            shift
+            ;;
+        --cron)
+            IS_CRON_RUN=1
+            shift
+            ;;
+        --dest)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "nanostore backup: --dest requires a path argument" >&2
+                exit 1
+            fi
+            CUSTOM_DEST="$2"
+            shift 2
+            ;;
+        --dest=*)
+            CUSTOM_DEST="${1#--dest=}"
+            if [[ -z "$CUSTOM_DEST" ]]; then
+                echo "nanostore backup: --dest requires a path argument" >&2
+                exit 1
+            fi
+            shift
+            ;;
+        --include-events)
+            CLI_INCLUDE_EVENTS=1
+            shift
+            ;;
+        --metadata-only)
+            HAS_METADATA_ONLY=1
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+        --license-witness-dir|--license-witness-dir=*)
+            HAS_WITNESS_ARG=1
+            EXTRA_ARGS+=("$1")
+            if [[ "$1" == "--license-witness-dir" && $# -ge 2 ]]; then
+                EXTRA_ARGS+=("$2")
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --pg-url|--pg-url=*|--pg-url-file|--pg-url-file=*|--pg-dump-file|--pg-dump-file=*)
+            HAS_PG_ARG=1
+            EXTRA_ARGS+=("$1")
+            if [[ "$1" != *=* && $# -ge 2 ]]; then
+                EXTRA_ARGS+=("$2")
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        *)
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+INCLUDE_EVENTS=$CLI_INCLUDE_EVENTS
+if (( ! INCLUDE_EVENTS && ! HAS_METADATA_ONLY )); then
+    INCLUDE_EVENTS_RAW="$(printf '%s' "${NANO_BACKUP_INCLUDE_EVENTS:-$(env_get NANO_BACKUP_INCLUDE_EVENTS)}" | tr '[:upper:]' '[:lower:]')"
+    case "$INCLUDE_EVENTS_RAW" in
+        true|1|yes|on) INCLUDE_EVENTS=1 ;;
+    esac
+fi
+
+if (( ! IS_CRON_RUN )); then
+    case "$(printf '%s' "${NANO_BACKUP_CRON:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true) IS_CRON_RUN=1 ;;
+    esac
+fi
+
+if [[ -n "$CUSTOM_DEST" ]]; then
+    CUSTOM_DEST="${CUSTOM_DEST%/}"
+    if [[ -z "$CUSTOM_DEST" ]]; then
+        echo "nanostore backup: invalid --dest '/'" >&2
+        exit 1
+    fi
+    DEST_DIRNAME="$(dirname "$CUSTOM_DEST")"
+    SNAP_NAME="$(basename "$CUSTOM_DEST")"
+    if [[ "$SNAP_NAME" == "." || "$SNAP_NAME" == ".." ]]; then
+        echo "nanostore backup: --dest must name a snapshot directory (got '${CUSTOM_DEST}')" >&2
+        exit 1
+    fi
+    mkdir -p "$DEST_DIRNAME"
+    MOUNT_BACKUP_ROOT="$(cd "$DEST_DIRNAME" && pwd -P)"
+    DEST="${MOUNT_BACKUP_ROOT}/${SNAP_NAME}"
+else
+    mkdir -p -m 0700 "$BACKUP_ROOT"
+    MOUNT_BACKUP_ROOT="$(cd "$BACKUP_ROOT" && pwd -P)"
+    SNAP_NAME="snapshot-$(date -u +%Y%m%dT%H%M%SZ)"
+    DEST="${MOUNT_BACKUP_ROOT}/${SNAP_NAME}"
+fi
+
+# Serialize concurrent backup runs on this backup root when flock(1) is available.
+if command -v flock >/dev/null 2>&1 && [[ -n "$MOUNT_BACKUP_ROOT" && "$MOUNT_BACKUP_ROOT" != "/" && -d "$MOUNT_BACKUP_ROOT" ]]; then
+    if exec 9>"${MOUNT_BACKUP_ROOT}/.nanostore-backup.lock" 2>/dev/null; then
+        flock -x 9 2>/dev/null || true
+    fi
+fi
+
+# Sweep abandoned .pgdump-stage.* directories older than 60 minutes (e.g. left
+# behind by a SIGKILL'd backup run) without touching active concurrent runs.
+if [[ -n "$MOUNT_BACKUP_ROOT" && "$MOUNT_BACKUP_ROOT" != "/" && -d "$MOUNT_BACKUP_ROOT" ]]; then
+    while IFS= read -r -d '' stale_stage; do
+        [[ -d "$stale_stage" && ! -L "$stale_stage" ]] || continue
+        if [[ -f "${stale_stage}/.pid" && ! -L "${stale_stage}/.pid" ]]; then
+            stage_pid="$(tr -cd '0-9' < "${stale_stage}/.pid" 2>/dev/null || true)"
+            if [[ "$stage_pid" =~ ^[0-9]{1,9}$ ]] && (( 10#$stage_pid > 0 )) && kill -0 "$stage_pid" 2>/dev/null; then
+                continue
+            fi
+        fi
+        rm -rf -- "$stale_stage" 2>/dev/null || true
+    done < <(find "$MOUNT_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '.pgdump-stage.*' -mmin +60 -print0 2>/dev/null || true)
+fi
+
+snapshot_is_cron_managed() {
+    local root="$1"
+    local snap_name="$2"
+    local snap_path="$3"
+    [[ -f "${root}/.nano-cron-managed/${snap_name}" && ! -L "${root}/.nano-cron-managed/${snap_name}" ]] \
+        || [[ -f "${snap_path}/.nano-cron-managed" && ! -L "${snap_path}/.nano-cron-managed" ]]
+}
+
+mark_snapshot_cron_managed() {
+    local root="$1"
+    local snap_name="$2"
+    local marker_dir="${root}/.nano-cron-managed"
+    if [[ ! -L "$marker_dir" ]]; then
+        mkdir -p -m 0700 "$marker_dir" 2>/dev/null || return 0
+        if [[ -d "$marker_dir" && ! -L "$marker_dir" ]]; then
+            (umask 077 && printf 'cron-managed\n' > "${marker_dir}/${snap_name}") 2>/dev/null || true
+        fi
+    fi
+}
+
+snapshot_includes_events() {
+    local snap_dir="$1"
+    local mf=""
+    if [[ -f "${snap_dir}/backup_manifest.json" && ! -L "${snap_dir}/backup_manifest.json" ]]; then
+        mf="${snap_dir}/backup_manifest.json"
+    elif [[ -f "${snap_dir}/manifest.json" && ! -L "${snap_dir}/manifest.json" ]]; then
+        mf="${snap_dir}/manifest.json"
+    else
+        return 1
+    fi
+    grep -Eq '"includes_events"[[:space:]]*:[[:space:]]*true([,[:space:]}]|$)' "$mf" 2>/dev/null
+}
+
+verify_new_snapshot() {
+    local dest="$1"
+    local snap_name="$2"
+    local mount_root="$3"
+    local backup_image="$4"
+
+    if [[ ! -d "$dest" || -L "$dest" || ! -f "${dest}/backup_manifest.json" ]]; then
+        echo "nanostore backup: snapshot ${dest} missing backup_manifest.json; skipping retention pruning" >&2
+        return 1
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I "${INSTALL_DIR}/scripts/nano-ocsf-backup.py" verify --backup-dir "$dest" >/dev/null
+        return $?
+    fi
+    if [[ -n "$backup_image" ]] && command -v docker >/dev/null 2>&1; then
+        docker run --rm \
+            -v "${mount_root}:/backups:ro" \
+            -v "${INSTALL_DIR}/scripts/nano-ocsf-backup.py:/opt/nano-ocsf-backup.py:ro" \
+            "$backup_image" \
+            python3 -I /opt/nano-ocsf-backup.py verify --backup-dir "/backups/${snap_name}" >/dev/null
+        return $?
+    fi
+    echo "nanostore backup: neither python3 nor docker available to verify ${dest}; skipping retention pruning" >&2
+    return 1
+}
+
+prune_old_snapshots() {
+    local root="$1"
+    local current_dest="$2"
+    local keep_raw=""
+    if [[ -n "${NANO_BACKUP_RETENTION_COUNT:-}" ]]; then
+        keep_raw="$NANO_BACKUP_RETENTION_COUNT"
+    else
+        keep_raw="$(env_get NANO_BACKUP_RETENTION_COUNT)"
+    fi
+    if [[ -z "$keep_raw" ]]; then
+        if [[ -n "${NANO_BACKUP_KEEP:-}" ]]; then
+            keep_raw="$NANO_BACKUP_KEEP"
+        else
+            keep_raw="$(env_get NANO_BACKUP_KEEP)"
+        fi
+    fi
+    local keep="${keep_raw:-7}"
+    if [[ ! "$keep" =~ ^[0-9]{1,6}$ ]]; then
+        echo "nanostore backup: invalid NANO_BACKUP_RETENTION_COUNT='${keep}'; falling back to default 7" >&2
+        keep=7
+    fi
+    local keep_num=$(( 10#$keep ))
+    # Explicit 0 disables snapshot retention pruning.
+    if (( keep_num == 0 )); then
+        return 0
+    fi
+    if [[ -z "$root" || "$root" == "/" || ! -d "$root" ]]; then
+        return 0
+    fi
+
+    local -a entries=()
+    local total=0
+    local entry base ts
+    for entry in "${root}"/snapshot-* "${root}"/nanostore-*; do
+        [[ -d "$entry" && ! -L "$entry" ]] || continue
+        base="$(basename "$entry")"
+        if [[ "$base" =~ ^(snapshot|nanostore)-([0-9]{8}T[0-9]{6}Z)$ ]]; then
+            # Never prune manual or pre-rc.6 snapshots that lack the cron-managed marker.
+            if ! snapshot_is_cron_managed "$root" "$base" "$entry"; then
+                continue
+            fi
+            # Metadata-only cron runs must never delete full `--include-events` snapshots.
+            if (( ! INCLUDE_EVENTS )) && snapshot_includes_events "$entry"; then
+                continue
+            fi
+            ts="${BASH_REMATCH[2]}"
+            entries+=("${ts}|${base}")
+            total=$(( total + 1 ))
+        fi
+    done
+
+    if (( total <= keep_num )); then
+        return 0
+    fi
+
+    local -a sorted=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && sorted+=("$line")
+    done < <(printf '%s\n' "${entries[@]}" | LC_ALL=C sort)
+
+    local to_remove=$(( total - keep_num ))
+    local removed=0
+    local item snap_name snap_path
+    for item in "${sorted[@]}"; do
+        (( removed >= to_remove )) && break
+        snap_name="${item#*|}"
+        snap_path="${root}/${snap_name}"
+        # Never delete the freshly created snapshot.
+        if [[ "$snap_path" == "$current_dest" ]]; then
+            continue
+        fi
+        rm -rf -- "$snap_path"
+        rm -f -- "${root}/.nano-cron-managed/${snap_name}" 2>/dev/null || true
+        if (( HAS_JSON )); then
+            echo "[backup] pruned old snapshot: ${snap_path}" >&2
+        else
+            echo "[backup] pruned old snapshot: ${snap_path}"
+        fi
+        removed=$(( removed + 1 ))
+    done
+}
+
+finalize_backup_run() {
+    local backup_rc="$1"
+    local backup_image="$2"
+    if (( backup_rc != 0 )); then
+        return "$backup_rc"
+    fi
+    # Ad-hoc --dest runs target custom locations and never prune sibling directories.
+    if [[ -n "$CUSTOM_DEST" ]]; then
+        return 0
+    fi
+    if ! verify_new_snapshot "$DEST" "$SNAP_NAME" "$MOUNT_BACKUP_ROOT" "$backup_image"; then
+        echo "nanostore backup: verification failed for ${DEST}; existing snapshots were not pruned" >&2
+        return 1
+    fi
+    if (( IS_CRON_RUN )); then
+        mark_snapshot_cron_managed "$MOUNT_BACKUP_ROOT" "$SNAP_NAME"
+        prune_old_snapshots "$MOUNT_BACKUP_ROOT" "$DEST"
+    fi
+    return 0
+}
+
+# Resolve the actual nanostore data source:
+# 1. Host directory (bare-metal or bind-mount) if present and readable.
+# 2. Docker Compose container mount / named volume (`nanosiem-nvme-data:/var/lib/nanostore`),
+#    reading its host Mountpoint when readable or mounting the volume read-only into a
+#    helper container when the host cannot traverse Docker's volume directory.
+RESOLVED_DATA_DIR=""
+DOCKER_VOL=""
+CONTAINER_ID=""
+COMPOSE_PROJECT="$(env_get COMPOSE_PROJECT_NAME)"
+if [[ -d "$DATA_DIR" && -r "$DATA_DIR" ]]; then
+    RESOLVED_DATA_DIR="$DATA_DIR"
+elif command -v docker >/dev/null 2>&1; then
+    PROJECT_FILTER=()
+    if [[ -n "$COMPOSE_PROJECT" ]]; then
+        PROJECT_FILTER=(--filter "label=com.docker.compose.project=${COMPOSE_PROJECT}")
+    fi
+    for svc in nano-spool nano-ocsf-poc nano-ocsf; do
+        CONTAINER_ID="$(docker ps -a ${PROJECT_FILTER[@]+"${PROJECT_FILTER[@]}"} --filter "label=com.docker.compose.service=${svc}" --format '{{.ID}}' 2>/dev/null | awk 'NR == 1' || true)"
+        [[ -n "$CONTAINER_ID" ]] && break
+    done
+    if [[ -z "$CONTAINER_ID" ]]; then
+        CONTAINER_ID="$(docker ps -a ${PROJECT_FILTER[@]+"${PROJECT_FILTER[@]}"} --filter "name=nano-ocsf" --format '{{.ID}}' 2>/dev/null | awk 'NR == 1' || true)"
+    fi
+    if [[ -n "$CONTAINER_ID" ]]; then
+        if [[ -z "$COMPOSE_PROJECT" ]]; then
+            COMPOSE_PROJECT="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$CONTAINER_ID" 2>/dev/null || true)"
+        fi
+        MOUNT_INFO="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/nanostore"}}{{.Type}}|{{.Name}}|{{.Source}}{{end}}{{end}}' "$CONTAINER_ID" 2>/dev/null || true)"
+        if [[ -n "$MOUNT_INFO" ]]; then
+            IFS='|' read -r MOUNT_TYPE MOUNT_NAME MOUNT_SOURCE <<< "$MOUNT_INFO"
+            if [[ -n "$MOUNT_SOURCE" && -d "$MOUNT_SOURCE" && -r "$MOUNT_SOURCE" ]]; then
+                RESOLVED_DATA_DIR="$MOUNT_SOURCE"
+            elif [[ "$MOUNT_TYPE" == "volume" && -n "$MOUNT_NAME" ]]; then
+                DOCKER_VOL="$MOUNT_NAME"
+            fi
+        fi
+    fi
+    if [[ -z "$RESOLVED_DATA_DIR" && -z "$DOCKER_VOL" ]]; then
+        CANDIDATE_VOL="${VOLUME_HINT:-}"
+        if [[ -z "$CANDIDATE_VOL" ]]; then
+            CANDIDATE_VOL="$(docker volume ls --format '{{.Name}}' 2>/dev/null | awk '/(^|_)(nanosiem-nvme-data|nanostore_data)$/ && !seen { print; seen = 1 }' || true)"
+        fi
+        if [[ -n "$CANDIDATE_VOL" ]]; then
+            VOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$CANDIDATE_VOL" 2>/dev/null || true)"
+            if [[ -n "$VOL_MOUNT" && -d "$VOL_MOUNT" && -r "$VOL_MOUNT" ]]; then
+                RESOLVED_DATA_DIR="$VOL_MOUNT"
+            else
+                DOCKER_VOL="$CANDIDATE_VOL"
+            fi
+        fi
+    fi
+fi
+
+if [[ -z "$RESOLVED_DATA_DIR" && -z "$DOCKER_VOL" && -z "$CATALOG_URL" ]]; then
+    echo "nanostore backup: neither host data dir (${DATA_DIR}), Docker volume (nanosiem-nvme-data / nanostore_data), nor NANO_CATALOG_URL could be resolved" >&2
+    exit 1
+fi
+
+IS_COMPOSE_INSTALL=0
+if [[ -n "$CONTAINER_ID" || -n "$DOCKER_VOL" || -n "$COMPOSE_PROJECT" \
+    || -f "${INSTALL_DIR}/docker-compose.opensource.yml" \
+    || -f "${INSTALL_DIR}/deploy/compose/docker-compose.nanostore.yml" ]]; then
+    IS_COMPOSE_INSTALL=1
+fi
+
+# Detect optional C05 license witness directory or Docker volume (`nanostore_license_witness` /
+# `nanosiem-license-witness`) when --license-witness-dir was not passed explicitly.
+RESOLVED_WITNESS_DIR=""
+DOCKER_WITNESS_VOL=""
+if (( ! HAS_WITNESS_ARG )); then
+    if [[ -n "$WITNESS_DIR" && -d "$WITNESS_DIR" && -r "$WITNESS_DIR" ]]; then
+        RESOLVED_WITNESS_DIR="$WITNESS_DIR"
+    elif (( IS_COMPOSE_INSTALL )) && command -v docker >/dev/null 2>&1; then
+        WITNESS_CID=""
+        for wsvc in nano-api nanosiem-api nano-jobs nanosiem-jobs; do
+            if [[ -n "$COMPOSE_PROJECT" ]]; then
+                WITNESS_CID="$(docker ps -a --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" --filter "label=com.docker.compose.service=${wsvc}" --format '{{.ID}}' 2>/dev/null | awk 'NR == 1' || true)"
+            fi
+            if [[ -z "$WITNESS_CID" ]]; then
+                WITNESS_CID="$(docker ps -a --filter "label=com.docker.compose.service=${wsvc}" --format '{{.ID}}' 2>/dev/null | awk 'NR == 1' || true)"
+            fi
+            [[ -n "$WITNESS_CID" ]] && break
+        done
+        if [[ -n "$WITNESS_CID" ]]; then
+            WMOUNT_INFO="$(docker inspect --format '{{range .Mounts}}{{if or (eq .Destination "/var/lib/nano-license") (eq .Destination "/var/lib/nanosiem-license-witness")}}{{.Type}}|{{.Name}}|{{.Source}}{{end}}{{end}}' "$WITNESS_CID" 2>/dev/null || true)"
+            if [[ -n "$WMOUNT_INFO" ]]; then
+                IFS='|' read -r WMOUNT_TYPE WMOUNT_NAME WMOUNT_SOURCE <<< "$WMOUNT_INFO"
+                if [[ -n "$WMOUNT_SOURCE" && -d "$WMOUNT_SOURCE" && -r "$WMOUNT_SOURCE" ]]; then
+                    RESOLVED_WITNESS_DIR="$WMOUNT_SOURCE"
+                elif [[ "$WMOUNT_TYPE" == "volume" && -n "$WMOUNT_NAME" ]]; then
+                    DOCKER_WITNESS_VOL="$WMOUNT_NAME"
+                fi
+            fi
+        fi
+        if [[ -z "$RESOLVED_WITNESS_DIR" && -z "$DOCKER_WITNESS_VOL" ]]; then
+            CANDIDATE_WVOL="$(docker volume ls --format '{{.Name}}' 2>/dev/null | awk '/(^|_)(nanostore_license_witness|nanosiem-license-witness)$/ && !seen { print; seen = 1 }' || true)"
+            if [[ -n "$CANDIDATE_WVOL" ]]; then
+                WVOL_MOUNT="$(docker volume inspect --format '{{.Mountpoint}}' "$CANDIDATE_WVOL" 2>/dev/null || true)"
+                if [[ -n "$WVOL_MOUNT" && -d "$WVOL_MOUNT" && -r "$WVOL_MOUNT" ]]; then
+                    RESOLVED_WITNESS_DIR="$WVOL_MOUNT"
+                else
+                    DOCKER_WITNESS_VOL="$CANDIDATE_WVOL"
+                fi
+            fi
+        fi
+    fi
+fi
+
+# When no explicit PG URL / dump file is configured on a Docker Compose install, capture a
+# custom-format PostgreSQL dump directly from the running `postgres` container (credentials
+# stay in env via `-e PGPASSWORD`, never on argv).
+PG_STAGE_DIR=""
+PG_STAGE_FILE=""
+cleanup_pg_stage() {
+    if [[ -n "${PG_STAGE_DIR:-}" ]]; then
+        rm -rf "$PG_STAGE_DIR"
+    fi
+}
+trap cleanup_pg_stage EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ -z "$PG_URL" && "$HAS_PG_ARG" -eq 0 && "$IS_COMPOSE_INSTALL" -eq 1 ]] && command -v docker >/dev/null 2>&1; then
+    PG_CID=""
+    if [[ -n "$COMPOSE_PROJECT" ]]; then
+        PG_CID="$(docker ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" --filter "label=com.docker.compose.service=postgres" --format '{{.ID}}' 2>/dev/null | awk 'NR == 1' || true)"
+    fi
+    if [[ -z "$PG_CID" ]]; then
+        PG_CID="$(docker ps --filter "name=^/nano-postgres$" --format '{{.ID}}' 2>/dev/null | awk 'NR == 1' || true)"
+    fi
+    if [[ -z "$PG_CID" ]]; then
+        PG_CID="$(docker ps --filter "label=com.docker.compose.service=postgres" --format '{{.ID}}' 2>/dev/null | awk 'NR == 1' || true)"
+    fi
+    if [[ -n "$PG_CID" ]]; then
+        PG_STAGE_DIR="$(umask 077 && mktemp -d "${MOUNT_BACKUP_ROOT}/.pgdump-stage.XXXXXX")"
+        (umask 077 && printf '%s\n' "$$" > "${PG_STAGE_DIR}/.pid")
+        PG_STAGE_FILE="${PG_STAGE_DIR}/nanosiem.pgdump"
+        PG_EXEC_ARGS=(exec -i)
+        if [[ -n "$PG_PASS" ]]; then
+            export PGPASSWORD="$PG_PASS"
+            PG_EXEC_ARGS+=(-e PGPASSWORD)
+        fi
+        if ! (umask 077 && docker "${PG_EXEC_ARGS[@]}" "$PG_CID" pg_dump --format=custom --no-owner --no-privileges -U "$PG_USER" -d "$PG_DB" > "$PG_STAGE_FILE"); then
+            echo "nanostore backup: pg_dump via container ${PG_CID} failed" >&2
+            exit 1
+        fi
+        if [[ ! -s "$PG_STAGE_FILE" ]]; then
+            echo "nanostore backup: pg_dump via container ${PG_CID} produced an empty dump" >&2
+            exit 1
+        fi
+        chmod 600 "$PG_STAGE_FILE"
+    fi
+fi
+
+# Containerized fallback when Docker named volume mountpoint is not directly host-readable.
+if [[ ( -z "$RESOLVED_DATA_DIR" && -n "$DOCKER_VOL" ) || ( -z "$RESOLVED_WITNESS_DIR" && -n "$DOCKER_WITNESS_VOL" ) ]]; then
+    BACKUP_IMAGE="$(env_get NANO_BACKUP_PYTHON_IMAGE)"
+    BACKUP_IMAGE="${BACKUP_IMAGE:-python:3.12-slim}"
+    DOCKER_ARGS=(
+        run --rm
+        -e "NANO_HOST_UID=$(id -u)"
+        -e "NANO_HOST_GID=$(id -g)"
+        -e "NANO_SNAP_NAME=${SNAP_NAME}"
+        -v "${MOUNT_BACKUP_ROOT}:/backups:rw"
+        -v "${INSTALL_DIR}/scripts/nano-ocsf-backup.py:/opt/nano-ocsf-backup.py:ro"
+    )
+    SCRIPT_ARGS=(${TOP_ARGS[@]+"${TOP_ARGS[@]}"} backup --dest "/backups/${SNAP_NAME}")
+    DATA_MOUNT_SRC="${DOCKER_VOL:-$RESOLVED_DATA_DIR}"
+    if [[ -n "$DATA_MOUNT_SRC" ]]; then
+        DOCKER_ARGS+=(-v "${DATA_MOUNT_SRC}:/var/lib/nanostore:ro")
+        SCRIPT_ARGS+=(--data-dir /var/lib/nanostore)
+    fi
+    if [[ -n "$DOCKER_WITNESS_VOL" ]]; then
+        DOCKER_ARGS+=(-v "${DOCKER_WITNESS_VOL}:/var/lib/nano-license:ro")
+        SCRIPT_ARGS+=(--license-witness-dir /var/lib/nano-license)
+    elif [[ -n "$RESOLVED_WITNESS_DIR" ]]; then
+        DOCKER_ARGS+=(-v "${RESOLVED_WITNESS_DIR}:/var/lib/nano-license:ro")
+        SCRIPT_ARGS+=(--license-witness-dir /var/lib/nano-license)
+    fi
+    if [[ -n "$PG_STAGE_FILE" ]]; then
+        DOCKER_ARGS+=(-v "${PG_STAGE_DIR}:/var/tmp/pg-stage:ro")
+        SCRIPT_ARGS+=(--pg-dump-file /var/tmp/pg-stage/nanosiem.pgdump)
+    fi
+    if [[ -n "$CATALOG_URL" ]]; then
+        SCRIPT_ARGS+=(--catalog-url "$CATALOG_URL")
+    fi
+    if (( INCLUDE_EVENTS )); then
+        SCRIPT_ARGS+=(--include-events)
+    fi
+    if [[ -n "$PG_PASS" ]]; then
+        export PGPASSWORD="$PG_PASS"
+        DOCKER_ARGS+=(-e PGPASSWORD)
+    fi
+    if (( ${#EXTRA_ARGS[@]} > 0 )); then
+        SCRIPT_ARGS+=("${EXTRA_ARGS[@]}")
+    fi
+    # Container runs as root to read Docker named volumes; hand the snapshot directory back to
+    # the invoking host UID:GID so a non-root operator can verify/copy it without PermissionError.
+    CONTAINER_CMD='python3 -I /opt/nano-ocsf-backup.py "$@"; rc=$?; if [ -n "${NANO_SNAP_NAME:-}" ] && [ -e "/backups/${NANO_SNAP_NAME}" ] && [ ! -L "/backups/${NANO_SNAP_NAME}" ] && [ -n "${NANO_HOST_UID:-}" ] && [ -n "${NANO_HOST_GID:-}" ]; then chown -Rh -- "${NANO_HOST_UID}:${NANO_HOST_GID}" "/backups/${NANO_SNAP_NAME}" >/dev/null 2>&1 || true; fi; exit "$rc"'
+    rc=0
+    docker "${DOCKER_ARGS[@]}" "$BACKUP_IMAGE" sh -c "$CONTAINER_CMD" _ "${SCRIPT_ARGS[@]}" || rc=$?
+    final_rc=0
+    finalize_backup_run "$rc" "$BACKUP_IMAGE" || final_rc=$?
+    exit "$final_rc"
+fi
+
+ARGS=(${TOP_ARGS[@]+"${TOP_ARGS[@]}"} backup --dest "$DEST")
+if [[ -n "$RESOLVED_DATA_DIR" ]]; then
+    ARGS+=(--data-dir "$RESOLVED_DATA_DIR")
+fi
+if [[ -n "$RESOLVED_WITNESS_DIR" ]]; then
+    ARGS+=(--license-witness-dir "$RESOLVED_WITNESS_DIR")
+fi
+if [[ -n "$CATALOG_URL" ]]; then
+    if [[ -n "$PG_PASS" ]]; then
+        export PGPASSWORD="$PG_PASS"
+    fi
+    ARGS+=(--catalog-url "$CATALOG_URL")
+    if [[ -n "$OBJECT_STORE_DIR" && -d "$OBJECT_STORE_DIR" ]]; then
+        ARGS+=(--object-store-dir "$OBJECT_STORE_DIR")
+    fi
+fi
+if [[ -n "$PG_STAGE_FILE" ]]; then
+    ARGS+=(--pg-dump-file "$PG_STAGE_FILE")
+elif [[ -n "$PG_URL" && -n "$PG_PASS" && "$HAS_PG_ARG" -eq 0 ]] && command -v pg_dump >/dev/null 2>&1; then
+    export PGPASSWORD="$PG_PASS"
+    ARGS+=(--pg-url "$PG_URL")
+fi
+if (( INCLUDE_EVENTS )); then
+    ARGS+=(--include-events)
+fi
+if (( ${#EXTRA_ARGS[@]} > 0 )); then
+    ARGS+=("${EXTRA_ARGS[@]}")
+fi
+rc=0
+python3 -I "${INSTALL_DIR}/scripts/nano-ocsf-backup.py" "${ARGS[@]}" || rc=$?
+final_rc=0
+finalize_backup_run "$rc" "" || final_rc=$?
+exit "$final_rc"
+NANOBACKUP
+    chmod 0700 "$runner"
+
+    if (( runner_only )); then
+        log "Prepared nanostore backup runner at $runner"
+        return 0
+    fi
+
+    enabled=""
+    if [[ -n "${NANO_BACKUP_ENABLED:-}" ]]; then
+        enabled=$(normalize_bool "$NANO_BACKUP_ENABLED")
+        [[ -n "$enabled" ]] || fail "NANO_BACKUP_ENABLED must be true or false (got '${NANO_BACKUP_ENABLED}')."
+    elif [[ -n "$(env_value NANO_BACKUP_ENABLED)" ]]; then
+        enabled=$(normalize_bool "$(env_value NANO_BACKUP_ENABLED)")
+    elif [[ "${WANT_backup:-0}" == 1 ]]; then
+        enabled="${ANS_BACKUP:-false}"
+    else
+        enabled="false"
+    fi
+
+    nano_env_set_keys .env \
+        "NANO_BACKUP_ENABLED=$enabled" \
+        "NANO_BACKUP_CRON=$backup_cron" \
+        "NANO_BACKUP_DIR=$backup_dir" \
+        "NANO_BACKUP_ASKED=true" \
+        || fail "Could not record nanostore backup settings in .env."
+
+    cron_marker="# nano-nanostore-backup:${NANO_INSTALL_DIR}"
+    cron_line="${backup_cron} \"${runner}\" --cron >> \"${backup_dir}/backup.log\" 2>&1 ${cron_marker}"
+    NANOSTORE_BACKUP_CRON_LINE="$cron_line"
+    if [[ "$enabled" == "true" && "${NANO_PREPARE_ONLY:-0}" != "1" ]]; then
+        mkdir -p "$backup_dir" && chmod 0700 "$backup_dir"
+        if command -v crontab >/dev/null 2>&1; then
+            existing_cron=$(crontab -l 2>/dev/null | grep -vF "$cron_marker" || true)
+            if [[ -n "$existing_cron" ]]; then
+                printf '%s\n%s\n' "$existing_cron" "$cron_line" | crontab - \
+                    || warn "Could not install crontab entry automatically; add manually: $cron_line"
+            else
+                printf '%s\n' "$cron_line" | crontab - \
+                    || warn "Could not install crontab entry automatically; add manually: $cron_line"
+            fi
+            ok "Scheduled nanostore backups via scripts/nano-ocsf-backup.py (${backup_cron} -> ${backup_dir})"
+        else
+            warn "crontab not available on this host; add this backup schedule manually: $cron_line"
+        fi
+    else
+        log "Prepared nanostore backup runner at $runner (set NANO_BACKUP_ENABLED=true to install cron: $backup_cron)"
+    fi
+}
+
+# In-place ClickHouse <-> nanostore switch (R2 E1, round 3 #1): scripts/lib/storage-cutover.sh,
+# sourced at dispatch time from the install dir. These two hooks give it this script's
+# locked .env writer and token generation.
+nano_cutover_env_set() {
+    nano_env_atomic_rewrite_locked .env "$PWD/.env" nano_env_set_keys_writer "$@" || return 1
+    chmod 600 .env 2>/dev/null || true
+}
+
+nano_cutover_ensure_tokens() {
+    ensure_nanostore_secrets .env tokens-only
+}
+
 # The collected backup answers, handed to the scheduler through its
 # NANO_BACKUP_* environment (never argv). Non-interactive there: it probes
 # the destination, writes the keys and records .env, or fails with a reason.
@@ -1211,6 +2006,19 @@ backup_apply_answers() {
 # clusters take the settings from the inventory `tiering:` block instead.
 configure_storage_tiering() {
     [[ "$MULTI_NODE" == "1" ]] && return 0
+    # Validate non-interactive NANO_COLD_TIER_FORMAT before touching .env.
+    local cold_fmt_raw="" cold_fmt=""
+    if [[ -n "${NANO_COLD_TIER_FORMAT:-}" ]]; then
+        cold_fmt_raw=$(printf '%s' "$NANO_COLD_TIER_FORMAT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        case "$cold_fmt_raw" in
+            seg|native) cold_fmt="seg" ;;
+            parquet)
+                cold_fmt="parquet"
+                warn "Warning: Apache Parquet is intended for external data-lake tools like Athena/BigQuery and results in significantly slower queries and ~2x larger storage compared to nano/spool native .seg"
+                ;;
+            *) fail "Invalid NANO_COLD_TIER_FORMAT='$NANO_COLD_TIER_FORMAT' (expected seg or parquet)." ;;
+        esac
+    fi
     # Enterprise feature: the open bundle has no tiering tooling, and an open
     # install that asks for tiering fails loudly instead of ignoring it.
     if [[ "$NANO_EDITION" != enterprise || ! -f scripts/nano-tiering.py || ! -f scripts/lib/clickhouse_tiering.py ]]; then
@@ -1227,8 +2035,28 @@ configure_storage_tiering() {
         answer_ask_group tiering
     fi
     if [[ "${WANT_tiering:-0}" != 1 ]]; then
+        local pre_existing_cold=0 pre_cold_prov pre_tiering
+        pre_cold_prov=$(printf '%s' "$(env_value NANO_COLD_TIER_PROVIDER)" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        pre_tiering=$(env_value NANO_TIERING)
+        if [[ -z "$(env_value NANO_COLD_TIER_FORMAT)" ]]; then
+            if [[ "$pre_tiering" == "on" || ( -n "$pre_cold_prov" && "$pre_cold_prov" != "none" ) ]]; then
+                pre_existing_cold=1
+            fi
+        fi
         python3 -I scripts/nano-tiering.py --install-dir "$PWD" configure --from-installer \
             || fail "Storage tiering settings are invalid (see above). Fix the NANO_TIERING* values, or set NANO_TIERING=off, and re-run."
+        if [[ -z "$cold_fmt" && "$(env_value NANO_TIERING)" == on && -z "$(env_value NANO_COLD_TIER_FORMAT)" ]]; then
+            if [[ "$pre_existing_cold" == "1" ]]; then
+                cold_fmt="parquet"
+                log "Existing cold tiering found in .env without NANO_COLD_TIER_FORMAT; preserving parquet for upgrade compatibility (set NANO_COLD_TIER_FORMAT=seg to opt into native .seg)."
+            else
+                cold_fmt="seg"
+            fi
+        fi
+        if [[ -n "$cold_fmt" && "$(env_value NANO_COLD_TIER_FORMAT)" != "$cold_fmt" ]]; then
+            nano_env_set_keys .env "NANO_COLD_TIER_FORMAT=$cold_fmt" \
+                || fail "Could not record NANO_COLD_TIER_FORMAT in .env."
+        fi
         return 0
     fi
     # NAN-5508: answered (and checked) before anything was written. Record
@@ -1237,6 +2065,13 @@ configure_storage_tiering() {
     while :; do
         tiering_apply_answers \
             || fail "Storage tiering settings are invalid (see above). Fix them with scripts/nano tiering configure, or re-run with NANO_TIERING=off."
+        if [[ "${ANS_TIERING:-false}" == true ]]; then
+            cold_fmt="${ANS_TIER_COLD_FORMAT:-${cold_fmt:-seg}}"
+            if [[ "$(env_value NANO_COLD_TIER_FORMAT)" != "$cold_fmt" ]]; then
+                nano_env_set_keys .env "NANO_COLD_TIER_FORMAT=$cold_fmt" \
+                    || fail "Could not record NANO_COLD_TIER_FORMAT in .env."
+            fi
+        fi
         [[ "${ANS_TIERING:-false}" == true && "${NANO_TIERING_SKIP_PROBE:-}" != "1" ]] || return 0
         TIERING_PROBED=1
         if tiering_probe=$(python3 -I scripts/lib/clickhouse_tiering.py probe --env-file .env </dev/null 2>&1); then
@@ -1258,9 +2093,47 @@ configure_storage_tiering() {
             NANO_TIERING_ENDPOINT= NANO_TIERING_PREFIX= NANO_TIERING_MOVE_FACTOR= NANO_TIERING_CACHE_SIZE= \
             NANO_TIERING_USE_ENVIRONMENT_CREDENTIALS= NANO_TIERING_AZURE_ACCOUNT_URL= NANO_TIERING_AZURE_CONTAINER= \
             NANO_TIERING_AZURE_ACCOUNT_NAME= NANO_TIERING_ACCESS_KEY_ID= NANO_TIERING_SECRET_ACCESS_KEY= \
-            NANO_TIERING_AZURE_ACCOUNT_KEY= || fail "Could not reset the tiering settings in .env."
+            NANO_TIERING_AZURE_ACCOUNT_KEY= NANO_COLD_TIER_FORMAT= || fail "Could not reset the tiering settings in .env."
+        cold_fmt=""
         answer_ask_group tiering
     done
+}
+
+# Configure NANO_COLD_TIER_FORMAT for `--engine nanostore` (where cold tiering
+# writes directly to native `.seg` by default, or opt-in Apache Parquet).
+configure_nanostore_cold_tier_format() {
+    local cold_fmt="" cold_fmt_raw=""
+    if [[ "${WANT_nanostore_cold_format:-0}" != 1 ]] && have_controlling_tty && nanostore_cold_format_question_applies; then
+        WANT_nanostore_cold_format=1
+        answer_ask_group nanostore_cold_format
+    fi
+    if [[ "${WANT_nanostore_cold_format:-0}" == 1 && -n "${ANS_TIER_COLD_FORMAT:-}" ]]; then
+        cold_fmt="$ANS_TIER_COLD_FORMAT"
+    elif [[ -n "${NANO_COLD_TIER_FORMAT:-}" ]]; then
+        cold_fmt_raw=$(printf '%s' "$NANO_COLD_TIER_FORMAT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        case "$cold_fmt_raw" in
+            seg|native) cold_fmt="seg" ;;
+            parquet)
+                cold_fmt="parquet"
+                warn "Warning: Apache Parquet is intended for external data-lake tools like Athena/BigQuery and results in significantly slower queries and ~2x larger storage compared to nano/spool native .seg" ;;
+            *) fail "Invalid NANO_COLD_TIER_FORMAT='$NANO_COLD_TIER_FORMAT' (expected seg or parquet)." ;;
+        esac
+    elif [[ -z "$(env_value NANO_COLD_TIER_FORMAT)" ]]; then
+        local existing_provider existing_uri existing_bucket
+        existing_provider=$(printf '%s' "$(env_value NANO_COLD_TIER_PROVIDER)" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        existing_uri=$(env_value NANO_COLD_TIER_URI)
+        existing_bucket=$(env_value NANO_COLD_TIER_BUCKET)
+        if [[ ( -n "$existing_provider" && "$existing_provider" != "none" ) || -n "$existing_uri" || -n "$existing_bucket" ]]; then
+            cold_fmt="parquet"
+            log "Existing cold tiering found in .env without NANO_COLD_TIER_FORMAT; preserving parquet for upgrade compatibility (set NANO_COLD_TIER_FORMAT=seg to opt into native .seg)."
+        else
+            cold_fmt="seg"
+        fi
+    fi
+    if [[ -n "$cold_fmt" && "$(env_value NANO_COLD_TIER_FORMAT)" != "$cold_fmt" ]]; then
+        nano_env_set_keys .env "NANO_COLD_TIER_FORMAT=$cold_fmt" \
+            || fail "Could not record NANO_COLD_TIER_FORMAT in .env."
+    fi
 }
 
 # A likely cause for a failed object-store probe ($1 = probe output, $2 =
@@ -1725,7 +2598,7 @@ ANSWER_STEPS=(admin_email admin_name admin_password base_url schema
     volume ingest_path retention
     tiering tier_provider tier_azure_url tier_azure_name tier_azure_container tier_azure_key
     tier_bucket tier_endpoint tier_region tier_prefix tier_env_creds tier_access tier_secret
-    tier_move tier_cache)
+    tier_move tier_cache tier_cold_format)
 # Review screen lines: "item first-step last-step label".
 ANSWER_ITEMS=("admin_email admin_email admin_email Admin email"
     "admin_name admin_name admin_name Admin name"
@@ -1738,7 +2611,8 @@ ANSWER_ITEMS=("admin_email admin_email admin_email Admin email"
     "backup backup backup_keep Automatic backups"
     "volume volume ingest_path Planned volume"
     "retention retention retention Retention"
-    "tiering tiering tier_cache Cold storage tiering")
+    "tiering tiering tier_cache Cold storage tiering"
+    "nanostore_cold_format tier_cold_format tier_cold_format Cold tier format")
 
 # NAN-5749: reads one line from the terminal into the variable named $1 ($2 =
 # secret reads without echo); returns read's status on end of input.
@@ -1902,6 +2776,7 @@ answer_tiering_env() {
         return 0
     fi
     printf '%s\n' NANO_TIERING=on "NANO_TIERING_PROVIDER=$ANS_TIER_PROVIDER" \
+        "NANO_COLD_TIER_FORMAT=${ANS_TIER_COLD_FORMAT:-seg}" \
         "NANO_TIERING_MOVE_FACTOR=$ANS_TIER_MOVE" "NANO_TIERING_CACHE_SIZE=$ANS_TIER_CACHE"
     if [[ "$ANS_TIER_PROVIDER" == azure ]]; then
         printf '%s\n' "NANO_TIERING_AZURE_ACCOUNT_URL=$ANS_TIER_AZURE_URL" \
@@ -1945,6 +2820,7 @@ answer_step_applies() {
         ingest_path) [[ "${WANT_volume:-0}" == 1 && "${WANT_ingest_path:-0}" == 1 && -n "${ANS_VOLUME:-}" && "${ANS_VOLUME:-}" != 0 ]] ;;
         tiering) [[ "${WANT_tiering:-0}" == 1 ]] ;;
         tier_provider|tier_move|tier_cache) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true ]] ;;
+        tier_cold_format) [[ "${WANT_nanostore_cold_format:-0}" == 1 ]] ;;
         tier_azure_*) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true && "${ANS_TIER_PROVIDER:-}" == azure ]] ;;
         tier_bucket|tier_prefix) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true && "${ANS_TIER_PROVIDER:-}" != azure ]] ;;
         tier_endpoint) [[ "${WANT_tiering:-0}" == 1 && "${ANS_TIERING:-}" == true && "${ANS_TIER_PROVIDER:-}" == s3-compatible ]] ;;
@@ -2224,6 +3100,20 @@ answer_ask_step() {
                 esac
                 warn "Enter s3, s3-compatible, gcs or azure."
             done ;;
+        tier_cold_format)
+            while :; do
+                answer_read "Cold tier format: seg (native nano/spool .seg, default) or parquet (Apache Parquet)" "${ANS_TIER_COLD_FORMAT:-seg}" || return
+                value=$(printf '%s' "$ANSWER_REPLY" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+                case "$value" in
+                    ""|seg|native)
+                        ANS_TIER_COLD_FORMAT="seg"; return 0 ;;
+                    parquet)
+                        ANS_TIER_COLD_FORMAT="parquet"
+                        warn "Warning: Apache Parquet is intended for external data-lake tools like Athena/BigQuery and results in significantly slower queries and ~2x larger storage compared to nano/spool native .seg"
+                        return 0 ;;
+                esac
+                warn "Enter seg (default) or parquet."
+            done ;;
         tier_azure_url) answer_read "Storage account URL (https://<account>.blob.core.windows.net)" "${ANS_TIER_AZURE_URL:-}" || return
             ANS_TIER_AZURE_URL=$(trim_space "$ANSWER_REPLY") ;;
         tier_azure_name) answer_read "Storage account name" "${ANS_TIER_AZURE_NAME:-}" || return
@@ -2343,6 +3233,7 @@ answer_step_env() {
         retention) printf NANO_RETENTION_DAYS ;;
         tiering) printf NANO_TIERING ;;
         tier_provider) printf NANO_TIERING_PROVIDER ;;
+        tier_cold_format) printf NANO_COLD_TIER_FORMAT ;;
         tier_azure_url) printf NANO_TIERING_AZURE_ACCOUNT_URL ;;
         tier_azure_name) printf NANO_TIERING_AZURE_ACCOUNT_NAME ;;
         tier_azure_container) printf NANO_TIERING_AZURE_CONTAINER ;;
@@ -2436,7 +3327,8 @@ answer_item_value() {
                 [[ -n "${ANS_TIER_REGION:-}" ]] && answer_step_applies tier_region && text+=" ($ANS_TIER_REGION)"
                 if [[ "${ANS_TIER_ENV_CREDS:-false}" == true ]]; then text+=", instance credentials"; else text+=", keys set (hidden)"; fi
             fi
-            printf '%s, move below %s free, cache %s' "$text" "$ANS_TIER_MOVE" "$ANS_TIER_CACHE" ;;
+            printf '%s, format %s, move below %s free, cache %s' "$text" "${ANS_TIER_COLD_FORMAT:-seg}" "$ANS_TIER_MOVE" "$ANS_TIER_CACHE" ;;
+        nanostore_cold_format) printf '%s' "${ANS_TIER_COLD_FORMAT:-seg}" ;;
     esac
 }
 
@@ -2488,7 +3380,7 @@ collect_answers() {
     fi
     WANT_admin_email=0 WANT_admin_name=0 WANT_admin_password=0 WANT_base_url=0 WANT_schema=0
     WANT_license=0 WANT_proxy=0 WANT_ai=0 WANT_backup=0 WANT_volume=0 WANT_ingest_path=0
-    WANT_retention=0 WANT_tiering=0
+    WANT_retention=0 WANT_tiering=0 WANT_nanostore_cold_format=0
     ANSWER_BASE_URL_DEFAULT="http://localhost" ANSWER_LICENSE_DEFAULT=online
     if [[ "$first_install" == 1 ]]; then
         [[ -n "${NANO_ADMIN_EMAIL:-}" ]] || WANT_admin_email=1
@@ -2521,7 +3413,8 @@ collect_answers() {
     fi
     retention_question_applies && WANT_retention=1
     tiering_question_applies && WANT_tiering=1
-    for name in admin_email admin_name admin_password base_url schema license proxy ai backup volume retention tiering; do
+    nanostore_cold_format_question_applies && WANT_nanostore_cold_format=1
+    for name in admin_email admin_name admin_password base_url schema license proxy ai backup volume retention tiering nanostore_cold_format; do
         answer_wanted "$name" && wanted=1
     done
     [[ "$wanted" == 1 ]] || return 0
@@ -2568,6 +3461,7 @@ retention_question_applies() {
 }
 tiering_question_applies() {
     local key
+    [[ "${STORAGE_ENGINE:-}" != "nanostore" ]] || return 1
     [[ "${MULTI_NODE:-0}" != "1" && "$NANO_EDITION" == enterprise ]] || return 1
     [[ -f scripts/nano-tiering.py && -f scripts/lib/clickhouse_tiering.py ]] || return 1
     command -v python3 >/dev/null 2>&1 || return 1
@@ -2579,6 +3473,19 @@ tiering_question_applies() {
         [[ -z "$(trim_space "${!key:-}")" ]] || return 1
     done
     return 0
+}
+nanostore_cold_format_question_applies() {
+    local provider uri bucket
+    [[ "${STORAGE_ENGINE:-}" == "nanostore" ]] || return 1
+    [[ "${MULTI_NODE:-0}" != "1" ]] || return 1
+    [[ -z "${NANO_COLD_TIER_FORMAT:-}" && -z "$(env_value NANO_COLD_TIER_FORMAT)" ]] || return 1
+    provider=$(printf '%s' "${NANO_COLD_TIER_PROVIDER:-$(env_value NANO_COLD_TIER_PROVIDER)}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    uri="${NANO_COLD_TIER_URI:-$(env_value NANO_COLD_TIER_URI)}"
+    bucket="${NANO_COLD_TIER_BUCKET:-$(env_value NANO_COLD_TIER_BUCKET)}"
+    if [[ ( -n "$provider" && "$provider" != "none" ) || -n "$uri" || -n "$bucket" ]]; then
+        return 0
+    fi
+    return 1
 }
 
 # A reused .env whose BASE_URL is not a URL users can open, on a host that
@@ -2641,6 +3548,22 @@ unattended_missing_inputs() {
 # check (nothing written, secrets through the environment).
 unattended_feature_inputs() {
     local edition="$1" kind out
+    if [[ "${STORAGE_ENGINE:-}" == "nanostore" ]]; then
+        if [[ -z "${ROLE_ARG:-}" && "$(normalize_bool "${NANO_BACKUP_ENABLED:-}")" == true \
+            && "$(env_value NANO_BACKUP_ASKED)" != true ]]; then
+            local backup_cron backup_dir
+            backup_cron="${NANO_BACKUP_CRON:-$(env_value NANO_BACKUP_CRON)}"
+            [[ -n "$backup_cron" ]] || backup_cron="0 2 * * *"
+            if [[ ! "$backup_cron" =~ ^[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+[0-9*/,-]+$ ]]; then
+                printf '%s\t%s\n' NANO_BACKUP_CRON "a standard 5-field cron schedule (e.g. '0 2 * * *')"
+            fi
+            backup_dir="${NANO_BACKUP_DIR:-$(env_value NANO_BACKUP_DIR)}"
+            if [[ -n "$backup_dir" && ! "$backup_dir" =~ ^/[A-Za-z0-9._/@:+-]+$ ]]; then
+                printf '%s\t%s\n' NANO_BACKUP_DIR "a clean absolute path without spaces or shell metacharacters (default: \$NANO_INSTALL_DIR/backups/nanostore)"
+            fi
+        fi
+        return 0
+    fi
     if [[ -z "${ROLE_ARG:-}" && "$(normalize_bool "${NANO_BACKUP_ENABLED:-}")" == true \
         && "$(env_value NANO_BACKUP_ASKED)" != true && -f scripts/nano-backup-scheduler.py ]]; then
         kind=$(trim_space "${NANO_BACKUP_DESTINATION:-}")
@@ -2701,6 +3624,9 @@ unattended_inputs_check() {
 # PLATFORM_FEEDS_AUTO_UPDATE off.
 ch_mem_feeds_note() {
     local v n unit mib
+    if [[ "${STORAGE_ENGINE:-}" == "nanostore" ]]; then
+        return 0
+    fi
     # Dedicated app, ingest, PostgreSQL, and Keeper hosts do not run a
     # ClickHouse server. Their role-local sizing cannot act on this warning,
     # and emitting it made healthy split installs look under-provisioned.
@@ -3096,9 +4022,27 @@ fi
 # NAN-4906 / NAN-4999: ClickHouse 26.6+ and ClickHouse Keeper need AVX2 on
 # x86-64 and die with an illegal instruction without it. Role-split app,
 # ingest, and PostgreSQL hosts do not run either binary and must not inherit
-# that hardware gate. Single-node installs still run ClickHouse locally.
+# that hardware gate. Pure nano/spool (nanostore) installs do not run ClickHouse either.
 AVX2_REQUIRED_BY=""
-if [[ -z "$INVENTORY_ARG" ]]; then
+avx2_storage_engine="$STORAGE_ENGINE"
+if [[ -z "$avx2_storage_engine" && -f "$NANO_INSTALL_DIR/.env" && ! -L "$NANO_INSTALL_DIR/.env" ]]; then
+    avx2_storage_engine=$(awk -F= '
+        { sub(/\r$/, "") }
+        $1 == "NANO_STORAGE_ENGINE" { v = substr($0, 21) }
+        $1 == "NANO_STORAGE_INPLACE" { inp = substr($0, 22) }
+        END {
+            gsub(/["\047 \t]/, "", v); gsub(/["\047 \t]/, "", inp)
+            if (v == "" && inp == "1") v = "nanostore"
+            print tolower(v)
+        }
+    ' "$NANO_INSTALL_DIR/.env" 2>/dev/null || true)
+    case "$avx2_storage_engine" in
+        spool|nano/spool|nano-spool) avx2_storage_engine="nanostore" ;;
+    esac
+fi
+if [[ "$avx2_storage_engine" == "nanostore" && "$STORAGE_CUTOVER_ACTION" != "rollback" ]]; then
+    AVX2_REQUIRED_BY=""
+elif [[ -z "$INVENTORY_ARG" ]]; then
     AVX2_REQUIRED_BY="ClickHouse server (single-node role)"
 else
     [[ ",${ROLE_ARG}," == *,clickhouse,* ]] && AVX2_REQUIRED_BY="ClickHouse role"
@@ -3407,7 +4351,7 @@ legacy_install_signals() {
 # tree still on 0.1.x that is not updated fails later, before anything runs.
 legacy_upgrade_applies() {
     local dir="$1" lock
-    [[ "$RECORD_PG_HA_IDENTITY_ONLY" != 1 ]] || return 1
+    [[ "$RECORD_PG_HA_IDENTITY_ONLY" != 1 && -z "$STORAGE_CUTOVER_ACTION" ]] || return 1
     [[ -e "$dir/.git" && "${NANO_SKIP_GIT_UPDATE:-0}" != 1 ]] && return 0
     for lock in images.lock images.enterprise.customer.lock images.enterprise.lock; do
         is_line_release "$(legacy_lock_release "$dir/$lock")" && return 0
@@ -3731,7 +4675,7 @@ confirm_upgrade() {
     local from="$1" to="$2" how="$3" check_only_ok="${4:-}"
     # NAN-5559: a 0.1.x install was announced and confirmed by its own guard.
     [[ "$LEGACY_UPGRADE" != 1 ]] || return 0
-    [[ "$from" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -n "$to" && "$from" != "$to" ]] || return 0
+    [[ "$from" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ && -n "$to" && "$from" != "$to" ]] || return 0
     UPGRADE_CONFIRMED=1
     warn "This upgrades nano $from → $to. Database migrations run on start and can't be undone (keep a backup: scripts/nano backup)."
     # NAN-5521: NANO_CONFIRM_UPGRADE=1 pre-answers yes (a pty-driven run).
@@ -3898,12 +4842,26 @@ update_git_checkout() {
     fi
 }
 
+# Round 3 #1: an interrupted storage cutover or rollback (SIGKILL, reboot) resumes on a plain
+# ./install.sh, decided here, before any self-update can change the install's files mid-switch.
+if [[ -z "$STORAGE_CUTOVER_ACTION" && -z "$ROLE_ARG" && -z "$INVENTORY_ARG" \
+    && "$RECORD_PG_HA_IDENTITY_ONLY" != "1" && -f "$NANO_INSTALL_DIR/.cutover-state.json" \
+    && -f "$NANO_INSTALL_DIR/scripts/lib/storage-cutover.sh" ]]; then
+    # shellcheck source=scripts/lib/storage-cutover.sh
+    . "$NANO_INSTALL_DIR/scripts/lib/storage-cutover.sh"
+    pending_storage_action=$(nano_cutover_pending_action)
+    if [[ -n "$pending_storage_action" ]]; then
+        warn "An interrupted storage $pending_storage_action is recorded in $(nano_cutover_state_file); resuming it."
+        STORAGE_CUTOVER_ACTION="$pending_storage_action"
+    fi
+fi
+
 if [[ -e "$NANO_INSTALL_DIR/.git" && "$CONVERT_EDITION_INPUT" == enterprise ]]; then
     # NAN-5558: never fetch the open repository over a conversion.
     fail "Refusing to convert $NANO_INSTALL_DIR to enterprise (NANO_CONVERT_EDITION=enterprise): it is still a git checkout (.git), which this installer would reset to the open repository. Nothing was changed. Use scripts/nano convert --to enterprise."
 elif [[ -e "$NANO_INSTALL_DIR/.git" ]]; then
-    if [[ "${NANO_SKIP_GIT_UPDATE:-0}" == "1" || "$RECORD_PG_HA_IDENTITY_ONLY" == "1" ]]; then
-        log "Not updating the checkout (NANO_SKIP_GIT_UPDATE=1 or --record-pg-ha-identity) — installing the checkout at $NANO_INSTALL_DIR as is"
+    if [[ "${NANO_SKIP_GIT_UPDATE:-0}" == "1" || "$RECORD_PG_HA_IDENTITY_ONLY" == "1" || -n "$STORAGE_CUTOVER_ACTION" ]]; then
+        log "Not updating the checkout (NANO_SKIP_GIT_UPDATE=1, --record-pg-ha-identity, or storage cutover/rollback) — using the checkout at $NANO_INSTALL_DIR as is"
     else
         update_git_checkout "$NANO_INSTALL_DIR" "$NANO_BRANCH"
     fi
@@ -4008,6 +4966,10 @@ PY_ROLES
         warn "Requested role(s) '$ROLE_ARG', but this host already runs '${effective_sorted}'. A rerun never narrows a host's roles (NAN-5126): installing and recreating '$effective_roles' so every service attaches the newly published configuration. To remove a role deliberately, rerun with NANO_ROLE_NARROW=1."
         ROLE_ARG="$effective_roles"
     fi
+fi
+
+if [[ "$STORAGE_ENGINE" == "nanostore" || ( -n "$STORAGE_CUTOVER_ACTION" && ! -f "$COMPOSE_FILE" && -f "deploy/compose/docker-compose.nanostore.yml" ) ]]; then
+    COMPOSE_FILE="deploy/compose/docker-compose.nanostore.yml"
 fi
 
 if [[ ! -f "$COMPOSE_FILE" ]]; then
@@ -4214,6 +5176,54 @@ write_auto_sizing_block() {
         || fail "Could not safely replace the nano auto-sizing block in $env_path."
 }
 
+# Pure single-node nano/spool VM container memory auto-sizing (no ClickHouse / Vector).
+# Emits container cgroup limits scaled to host RAM (85% total budget after fixed sidecars),
+# leaving embedded DuckDB concurrency, memory limits, threads, and reader caches to auto-size
+# dynamically inside each container from its real cgroup memory & CPU envelope.
+compute_nanostore_single_host_sizing_env() {
+    local cpu_cores="$1" mem_mib="$2" monitoring="${3:-0}"
+    local fixed_mib=2048 # Valkey (512M) + web (256M) + nginx (256M) + connector (1024M)
+    [[ "$monitoring" == "1" ]] && fixed_mib=$(( fixed_mib + 512 ))
+    local budget_mib=$(( mem_mib * 85 / 100 ))
+    local usable_mib=$(( budget_mib - fixed_mib ))
+    local pg_mib api_mib jobs_mib spool_mib search_mib rem_mib
+
+    if (( usable_mib < 3072 )); then
+        pg_mib=384; api_mib=1024; jobs_mib=1024; spool_mib=1024; search_mib=1024
+    else
+        pg_mib=$(( usable_mib * 7 / 100 ))
+        (( pg_mib < 512 )) && pg_mib=512
+        (( pg_mib > 8192 )) && pg_mib=8192
+
+        api_mib=$(( usable_mib * 10 / 100 ))
+        (( api_mib < 1024 )) && api_mib=1024
+        (( api_mib > 8192 )) && api_mib=8192
+
+        jobs_mib=$(( usable_mib * 18 / 100 ))
+        (( jobs_mib < 1024 )) && jobs_mib=1024
+        (( jobs_mib > 16384 )) && jobs_mib=16384
+
+        rem_mib=$(( usable_mib - pg_mib - api_mib - jobs_mib ))
+        spool_mib=$(( rem_mib / 2 ))
+        (( spool_mib < 1024 )) && spool_mib=1024
+        (( spool_mib > 32768 )) && spool_mib=32768
+
+        search_mib=$(( rem_mib - spool_mib ))
+        (( search_mib < 1024 )) && search_mib=1024
+        (( search_mib > 32768 )) && search_mib=32768
+    fi
+
+    cat <<EOF
+POSTGRES_MEM_LIMIT=${pg_mib}M
+NANO_API_MEM_LIMIT=${api_mib}M
+NANO_JOBS_MEM_LIMIT=${jobs_mib}M
+NANO_OCSF_MEM_LIMIT=${spool_mib}M
+NANO_SEARCH_MEM_LIMIT=${search_mib}M
+NANO_DETECTED_CPU_CORES=${cpu_cores}
+NANO_DETECTED_MEMORY_MIB=${mem_mib}
+EOF
+}
+
 # Snapshot only sizing keys from an existing .env. This deliberately takes its
 # key allowlist from the sizer output so credentials can never enter a diff or
 # an installer log. Docker Compose uses the last assignment, so do the same.
@@ -4356,6 +5366,28 @@ env_value() {
         END { print value }
     ' .env
 }
+
+if [[ -n "$STORAGE_CUTOVER_ACTION" ]]; then
+    [[ -f scripts/lib/storage-cutover.sh ]] \
+        || fail "scripts/lib/storage-cutover.sh is missing from $NANO_INSTALL_DIR; update this install's files first. Nothing was changed."
+    # shellcheck source=scripts/lib/storage-cutover.sh
+    . scripts/lib/storage-cutover.sh
+elif [[ -z "$ROLE_ARG" && -z "$INVENTORY_ARG" && "$RECORD_PG_HA_IDENTITY_ONLY" != "1" \
+    && "$(env_value NANO_STORAGE_INPLACE)" == "1" ]] \
+    && [[ "$(printf '%s' "$(env_value NANO_STORAGE_ENGINE)" | tr '[:upper:]' '[:lower:]')" =~ ^(nanostore|spool)$ ]]; then
+    fail "This install runs nano/spool in place (docker-compose.inplace-nanostore.yml). Do not re-run ./install.sh directly; use 'scripts/nano upgrade --bundle <release-bundle>' to upgrade, 'scripts/nano restart [SERVICE...]' to apply .env changes, or 'scripts/nano health' to check status. (Use './install.sh --rollback-to-clickhouse' only if you intend to revert to ClickHouse.) Nothing was changed."
+fi
+if [[ "$STORAGE_CUTOVER_ACTION" == "preflight" ]]; then
+    preflight_rc=0
+    nano_storage_cutover_preflight || preflight_rc=$?
+    exit "$preflight_rc"
+elif [[ "$STORAGE_CUTOVER_ACTION" == "cutover" ]]; then
+    nano_storage_cutover
+    exit 0
+elif [[ "$STORAGE_CUTOVER_ACTION" == "rollback" ]]; then
+    nano_storage_rollback
+    exit 0
+fi
 
 RECORDED_EDITION=$(env_value NANO_EDITION)
 # NAN-5263: the release this install ran BEFORE this run ("" for a fresh install
@@ -4518,6 +5550,33 @@ if [[ -n "$INVENTORY_ARG" ]]; then
     MULTI_NODE=1
 fi
 
+RECORDED_STORAGE_ENGINE=$(env_value NANO_STORAGE_ENGINE)
+RECORDED_STORAGE_ENGINE=$(printf '%s' "$RECORDED_STORAGE_ENGINE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+if [[ "$RECORDED_STORAGE_ENGINE" == "spool" ]]; then
+    RECORDED_STORAGE_ENGINE="nanostore"
+fi
+if [[ -z "$STORAGE_ENGINE" ]]; then
+    STORAGE_ENGINE="${RECORDED_STORAGE_ENGINE:-clickhouse}"
+fi
+case "$STORAGE_ENGINE" in
+    clickhouse|nanostore) ;;
+    *) fail "Invalid storage engine '$STORAGE_ENGINE' (expected spool, nanostore, or clickhouse)." ;;
+esac
+if [[ -n "$RECORDED_STORAGE_ENGINE" && "$STORAGE_ENGINE" != "$RECORDED_STORAGE_ENGINE" ]]; then
+    fail "This install already uses storage engine '$RECORDED_STORAGE_ENGINE' (requested '$STORAGE_ENGINE'). Refusing to switch engines in-place; to migrate ClickHouse data to nanostore, run scripts/nano-ch-to-nanostore.py first, then cut over with ./install.sh --cutover-to-nanostore (or roll back with ./install.sh --rollback-to-clickhouse)."
+fi
+if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+    [[ "$MULTI_NODE" != "1" ]] \
+        || fail "--engine nanostore is for single-VM installs; use deploy/compose/docker-compose.nanostore-multivm.yml or deploy/helm/nano/ for multi-VM."
+    COMPOSE_FILE="deploy/compose/docker-compose.nanostore.yml"
+    [[ -f "$COMPOSE_FILE" ]] \
+        || fail "$COMPOSE_FILE not found in $NANO_INSTALL_DIR."
+    HOST_PORT="${NANO_WEB_PORT:-${NANO_HOST_PORT:-8080}}"
+    API_BASE="http://${EDGE_PROBE_HOST}:${HOST_PORT}"
+    export NANO_STORAGE_ENGINE="nanostore"
+    ok "Storage engine: nanostore (pure OCSF 1.10.0 via $COMPOSE_FILE — zero ClickHouse, zero Vector)"
+fi
+
 if [[ -z "$NANO_VERSION" ]]; then
     NANO_VERSION=$(lock_release "$IMAGES_LOCK")
     [[ -n "$NANO_VERSION" ]] || fail "$IMAGES_LOCK has no '# Release:' header. Set NANO_VERSION explicitly."
@@ -4562,7 +5621,7 @@ ok "Edition $NANO_EDITION (from $EDITION_FROM), release $NANO_VERSION ($NANO_IMA
 # a note.
 check_required_stops() {
     local policy=deploy/release/upgrade-policy.json out
-    [[ "$PRE_RUN_NANO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PRE_RUN_NANO_VERSION" != "$NANO_VERSION" ]] || return 0
+    [[ "$PRE_RUN_NANO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ && "$PRE_RUN_NANO_VERSION" != "$NANO_VERSION" ]] || return 0
     if [[ ! -f "$policy" ]]; then
         warn "No upgrade policy in this tree ($policy; open-core git checkouts do not ship it): skipping the required-stop check for $PRE_RUN_NANO_VERSION -> $NANO_VERSION. Follow the release notes' upgrade path (required stops are listed there)."
         return 0
@@ -4626,6 +5685,9 @@ fi
 
 if [[ "${NANO_CHECK_ONLY:-0}" == "1" ]]; then
     printf 'edition=%s\nversion=%s\nimage_prefix=%s\nlock=%s\n' "$NANO_EDITION" "$NANO_VERSION" "$NANO_IMAGE_PREFIX" "$IMAGES_LOCK"
+    if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+        printf 'engine=%s\ncompose_file=%s\n' "$STORAGE_ENGINE" "$COMPOSE_FILE"
+    fi
     exit 0
 fi
 
@@ -4642,7 +5704,7 @@ nano_host_minimums_gate "$ROLE_ARG" "$PWD"
 # NAN-5910: host settings ClickHouse needs (huge pages, overcommit, CPU
 # governor, data filesystem). Warn-only: never refuses, never changes the host,
 # so a tree without the helper skips it instead of failing.
-if [[ -r scripts/lib/host-tuning.sh ]]; then
+if [[ "$STORAGE_ENGINE" != "nanostore" && -r scripts/lib/host-tuning.sh ]]; then
     # shellcheck source=scripts/lib/host-tuning.sh
     . scripts/lib/host-tuning.sh
     host_tuning_data_dir=""
@@ -4773,9 +5835,11 @@ compose_project_name() {
 }
 refuse_fresh_env_over_volumes() {
     local project volumes="" volume
+    local -a db_volumes=(nano-postgres-data nano-clickhouse-data)
+    [[ "$STORAGE_ENGINE" == "nanostore" ]] && db_volumes=(nanosiem-postgres-data nanosiem-nvme-data)
     project=$(compose_project_name)
     [[ -n "$project" ]] || return 0
-    for volume in nano-postgres-data nano-clickhouse-data; do
+    for volume in "${db_volumes[@]}"; do
         volumes+=$(docker volume ls -q --filter "label=com.docker.compose.project=$project" \
             --filter "label=com.docker.compose.volume=$volume" </dev/null 2>/dev/null | tr '\n' ' ' || true)
     done
@@ -5171,7 +6235,7 @@ if [[ -f .env ]]; then
     if [[ "$LEGACY_UPGRADE" == 1 ]]; then
         # NAN-5559: not "restarting": this run replaces 0.1.x with 2.x.
         warn ".env already exists: keeping existing secrets and upgrading the stack from nano $LEGACY_FROM to $NANO_VERSION (NANO_VERSION=${PRE_RUN_NANO_VERSION:-unset} in .env becomes $NANO_VERSION)."
-    elif [[ "$PRE_RUN_NANO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PRE_RUN_NANO_VERSION" != "$NANO_VERSION" ]]; then
+    elif [[ "$PRE_RUN_NANO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ && "$PRE_RUN_NANO_VERSION" != "$NANO_VERSION" ]]; then
         warn ".env already exists — keeping existing secrets and upgrading the stack from $PRE_RUN_NANO_VERSION to $NANO_VERSION."
     else
         warn ".env already exists — keeping existing secrets and restarting the stack on $NANO_VERSION."
@@ -5314,6 +6378,9 @@ if [[ -f .env ]]; then
     # Set in place only when this run adds or changes a license value.
     resolve_license 0
     record_license .env
+    if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+        ensure_nanostore_secrets .env
+    fi
 else
     REUSE_ENV=0
     log "Configuring first-time admin account"
@@ -5378,7 +6445,12 @@ else
     # direct ingestion. It resolves to NANO_SCHEMA_PROFILE=ocsf + BUNDLE_TENZIR=1.
     BUNDLE_TENZIR=0
     SCHEMA_PROFILE="${NANO_SCHEMA_PROFILE:-${ANS_SCHEMA:-}}"
-    if [[ -z "$SCHEMA_PROFILE" ]] && ! have_controlling_tty; then
+    if [[ "${STORAGE_ENGINE:-}" == "nanostore" ]]; then
+        if [[ -n "$SCHEMA_PROFILE" && "$SCHEMA_PROFILE" != "ocsf" ]]; then
+            fail "--engine nanostore requires the OCSF schema profile (got NANO_SCHEMA_PROFILE='$SCHEMA_PROFILE')."
+        fi
+        SCHEMA_PROFILE=ocsf
+    elif [[ -z "$SCHEMA_PROFILE" ]] && ! have_controlling_tty; then
         # Fully non-interactive (no TTY): take the default rather than fail.
         SCHEMA_PROFILE=ocsf
     elif [[ -z "$SCHEMA_PROFILE" ]]; then
@@ -5465,27 +6537,42 @@ EOF
     mv "$ENV_TEMP_FILE" .env
     ENV_TEMP_FILE=""
 
+    if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+        ensure_nanostore_secrets .env
+    fi
+
     ok "Wrote .env (mode 600)"
 fi
 configure_outbound_proxy
 configure_egress_policy
 configure_private_ai_endpoints
-configure_ingest_ack_durability
-configure_automatic_backups
-configure_planned_volume
-# NAN-5506: the recommended size for the planned volume (warning only), and a
-# PLATFORM_FEEDS_AUTO_UPDATE given for this run (the host-size check honored
-# it) kept in .env so later restarts and upgrades keep the feeds the same.
-nano_host_minimums_recommend "$PLANNED_GB_PER_DAY" "$ROLE_ARG"
-if [[ "${PLATFORM_FEEDS_AUTO_UPDATE:-}" =~ ^[A-Za-z0-9]+$ && "${MULTI_NODE:-0}" != "1" \
-    && "$(env_value PLATFORM_FEEDS_AUTO_UPDATE)" != "$PLATFORM_FEEDS_AUTO_UPDATE" ]]; then
-    nano_env_set_keys .env "PLATFORM_FEEDS_AUTO_UPDATE=$PLATFORM_FEEDS_AUTO_UPDATE" \
-        || fail "Could not record PLATFORM_FEEDS_AUTO_UPDATE in .env."
-    log "Recorded PLATFORM_FEEDS_AUTO_UPDATE=$PLATFORM_FEEDS_AUTO_UPDATE in .env"
+if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+    configure_nanostore_backups
+    configure_retention_days
+    if [[ -n "${RETENTION_DAYS:-}" ]]; then
+        nano_env_set_keys .env "NANO_OCSF_RETENTION_DAYS=$RETENTION_DAYS" \
+            || fail "Could not record NANO_OCSF_RETENTION_DAYS in .env."
+    fi
+    configure_nanostore_cold_tier_format
+    configure_detection_max_matches
+else
+    configure_ingest_ack_durability
+    configure_automatic_backups
+    configure_planned_volume
+    # NAN-5506: the recommended size for the planned volume (warning only), and a
+    # PLATFORM_FEEDS_AUTO_UPDATE given for this run (the host-size check honored
+    # it) kept in .env so later restarts and upgrades keep the feeds the same.
+    nano_host_minimums_recommend "$PLANNED_GB_PER_DAY" "$ROLE_ARG"
+    if [[ "${PLATFORM_FEEDS_AUTO_UPDATE:-}" =~ ^[A-Za-z0-9]+$ && "${MULTI_NODE:-0}" != "1" \
+        && "$(env_value PLATFORM_FEEDS_AUTO_UPDATE)" != "$PLATFORM_FEEDS_AUTO_UPDATE" ]]; then
+        nano_env_set_keys .env "PLATFORM_FEEDS_AUTO_UPDATE=$PLATFORM_FEEDS_AUTO_UPDATE" \
+            || fail "Could not record PLATFORM_FEEDS_AUTO_UPDATE in .env."
+        log "Recorded PLATFORM_FEEDS_AUTO_UPDATE=$PLATFORM_FEEDS_AUTO_UPDATE in .env"
+    fi
+    configure_retention_days
+    configure_detection_max_matches
+    configure_storage_tiering
 fi
-configure_retention_days
-configure_detection_max_matches
-configure_storage_tiering
 
 # ----------------------------------------------------------------------------
 # NAN-5880: the Agent Lane gate (enterprise). Agent Lane is turned on and set
@@ -5586,7 +6673,9 @@ configure_agentlane_single() {
     agentlane_prepare_single "${NANO_CLICKHOUSE_NETWORKS_XML:-.nano-generated/clickhouse/networks.xml}"
     ok "Agent Lane gate: port $(env_value NANO_AGENTLANE_PORT) is published; it stays closed until Agent Lane is turned on in Settings > Agent Lane"
 }
-configure_agentlane_single
+if [[ "$STORAGE_ENGINE" != "nanostore" ]]; then
+    configure_agentlane_single
+fi
 
 # NAN-5408: "your own Prometheus" on a single node. NANO_METRICS_BIND_ADDRESS
 # (one of this host's own private IPv4 addresses; scripts/lib/metrics-bind.sh)
@@ -5656,11 +6745,13 @@ configure_metrics_expose_single() {
     METRICS_EXPOSE_OVERLAY="$overlay"
     ok "Metrics for your own Prometheus: GET /metrics only, on ${addr} ports 3000 3002 3003 9598 9363 $(env_value NANO_METRICS_NODE_PORT | grep . || echo 9100). Limit them to your Prometheus with your firewall."
 }
-[[ -f scripts/lib/metrics-bind.sh ]] \
-    || fail "scripts/lib/metrics-bind.sh not found in $NANO_INSTALL_DIR. The source tree or release bundle is incomplete."
-# shellcheck source=scripts/lib/metrics-bind.sh
-. scripts/lib/metrics-bind.sh
-configure_metrics_expose_single
+if [[ "$STORAGE_ENGINE" != "nanostore" ]]; then
+    [[ -f scripts/lib/metrics-bind.sh ]] \
+        || fail "scripts/lib/metrics-bind.sh not found in $NANO_INSTALL_DIR. The source tree or release bundle is incomplete."
+    # shellcheck source=scripts/lib/metrics-bind.sh
+    . scripts/lib/metrics-bind.sh
+    configure_metrics_expose_single
+fi
 
 # Resolve overlays before sizing as well as startup: an overlay can replace the
 # Vector data volume with a host bind/external driver, whose capacity cannot be
@@ -5732,7 +6823,7 @@ fi
 # or in the invoking environment, remains an explicit operator override. A
 # role-split cluster cannot share one host's defaults in its common .env, so its
 # renderer performs this same calculation independently on every role host.
-if [[ "$MULTI_NODE" != "1" ]]; then
+if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" ]]; then
     sizing_compose_args=(-f "$COMPOSE_FILE")
     for overlay in ${NANO_OVERLAY_LIST[@]+"${NANO_OVERLAY_LIST[@]}"}; do
         sizing_compose_args+=(-f "$overlay")
@@ -5811,6 +6902,32 @@ if [[ "$MULTI_NODE" != "1" ]]; then
     log "Rendered shared-host sizing for ${sized_cpu} CPU / ${sized_memory} MiB RAM (ClickHouse limit $sized_ch)"
     report_planned_ingest_capacity .nano-generated/sizing/host.env
     report_retention_fit .nano-generated/sizing/host.env
+elif [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" == "nanostore" ]]; then
+    ns_cpu=$(nano_host_min_detect_cpu || true)
+    ns_mem=$(nano_host_min_detect_memory_mib || true)
+    if [[ "$ns_cpu" =~ ^[1-9][0-9]*$ && "$ns_mem" =~ ^[1-9][0-9]*$ ]]; then
+        ns_monitoring=0
+        [[ ",$(env_value COMPOSE_PROFILES)," == *,monitoring,* ]] && ns_monitoring=1
+        ns_sizing_defaults=$(mktemp .nano-sizing.nanostore.XXXXXX)
+        compute_nanostore_single_host_sizing_env "$ns_cpu" "$ns_mem" "$ns_monitoring" > "$ns_sizing_defaults"
+        ns_old_sizing=""
+        if [[ "$REUSE_ENV" == "1" ]]; then
+            ns_old_sizing=$(mktemp .nano-sizing.nanostore.old.XXXXXX)
+            snapshot_effective_sizing_env .env "$ns_sizing_defaults" "$ns_old_sizing"
+        fi
+        write_auto_sizing_block .env "$ns_sizing_defaults"
+        if [[ "$REUSE_ENV" == "1" && -n "$ns_old_sizing" ]]; then
+            ns_new_sizing=$(mktemp .nano-sizing.nanostore.new.XXXXXX)
+            snapshot_effective_sizing_env .env "$ns_sizing_defaults" "$ns_new_sizing"
+            if ! cmp -s "$ns_old_sizing" "$ns_new_sizing"; then
+                warn "Single-node nano/spool container memory limits updated on rerun (set explicit overrides below '# END NANO AUTO SIZING' in .env to pin):"
+                diff -u "$ns_old_sizing" "$ns_new_sizing" | grep -E '^[+-][A-Z]' || true
+            fi
+            rm -f "$ns_old_sizing" "$ns_new_sizing"
+        fi
+        rm -f "$ns_sizing_defaults"
+        log "Rendered single-node nano/spool container sizing for ${ns_cpu} CPU / ${ns_mem} MiB RAM (spool=$(env_value NANO_OCSF_MEM_LIMIT), search=$(env_value NANO_SEARCH_MEM_LIMIT), jobs=$(env_value NANO_JOBS_MEM_LIMIT), api=$(env_value NANO_API_MEM_LIMIT))"
+    fi
 fi
 
 # NAN-3322 / NAN-4909: the unauthenticated ingest ports (raw OTLP
@@ -6015,9 +7132,9 @@ PY
     EDGE_PROBE_HOST=$(edge_probe_host "${NANO_CLUSTER_BIND_ADDRESS:-}")
     API_BASE="http://${EDGE_PROBE_HOST}:${HOST_PORT}"
 else
-    COMPOSE_ARGS=(-f "$COMPOSE_FILE")
+    COMPOSE_ARGS=(--env-file .env -f "$COMPOSE_FILE")
 fi
-ch_mem_feeds_note
+[[ "$STORAGE_ENGINE" == "nanostore" ]] || ch_mem_feeds_note
 
 # Security review 2026-11-08: ClickHouse's passwordless `default` user now only
 # accepts connections from inside the ClickHouse container
@@ -6048,7 +7165,9 @@ clickhouse_default_user_preflight() {
     fi
     warn "NANO_ACK_CH_DEFAULT_LOCALHOST=1: continuing; the clients above can no longer log in as 'default'."
 }
-clickhouse_default_user_preflight
+if [[ "$STORAGE_ENGINE" != "nanostore" ]]; then
+    clickhouse_default_user_preflight
+fi
 
 # Optional root-level compose overlays, ported from the sovereign single-host
 # installer. The list was validated before sizing so a storage override affects
@@ -6089,7 +7208,11 @@ if [[ "$MULTI_NODE" != "1" && -r scripts/lib/network-pin.sh && -r scripts/lib/co
             || fail "Could not record NANO_COMPOSE_SUBNET in .env."
         log "nano's Compose network $NETWORK_PIN_NAME is pinned to $COMPOSE_SUBNET"
     else
-        warn "nano's Compose network is not pinned (${NETWORK_PIN_REASON:-unknown reason}); ClickHouse keeps admitting Docker's address pools."
+        if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+            warn "nano's Compose network is not pinned (${NETWORK_PIN_REASON:-unknown reason})."
+        else
+            warn "nano's Compose network is not pinned (${NETWORK_PIN_REASON:-unknown reason}); ClickHouse keeps admitting Docker's address pools."
+        fi
     fi
 fi
 
@@ -6175,6 +7298,8 @@ vector_native_recent_events() {
 # or its data volume (it survives `docker compose down`). A fresh install (no
 # .env, or a copied v2.0.30+ one, and no Vector container or volume) never.
 vector_native_had_plaintext_listener() {
+    # Pure nanostore installs never shipped a plaintext :6000 listener.
+    [[ "${STORAGE_ENGINE:-clickhouse}" != "nanostore" ]] || return 1
     local v=${PRE_RUN_NANO_VERSION:-}
     if [[ "$v" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
         if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] == 0 && BASH_REMATCH[3] < 30) )); then
@@ -6251,6 +7376,13 @@ vector_native_pki_step() {
     done <<< "$expiring"
 }
 vector_native_pki_step
+if [[ "$STORAGE_ENGINE" == "nanostore" && -s "$VECTOR_NATIVE_TLS_DIR/server.crt" ]] \
+    && [[ -z "${NANO_VECTOR_NATIVE_ADDRESS+set}" ]] \
+    && ! grep -q '^NANO_VECTOR_NATIVE_ADDRESS=' .env 2>/dev/null; then
+    nano_env_set_keys .env "NANO_VECTOR_NATIVE_ADDRESS=0.0.0.0:6000" \
+        || fail "Could not record NANO_VECTOR_NATIVE_ADDRESS in .env."
+    ok "Enabled nanostore Vector-native :6000 mTLS listener (NANO_VECTOR_NATIVE_ADDRESS=0.0.0.0:6000; bound on loopback unless NANO_VECTOR_NATIVE_BIND_ADDR is set)"
+fi
 
 # NAN-5559: the legacy cutover for Vector-to-Vector senders. A 0.1.x :6000
 # listener was plaintext; from here it is mutual TLS only. When the 0.1.x
@@ -6309,7 +7441,9 @@ legacy_vector_native_cutover() {
     fi
     return 0
 }
-legacy_vector_native_cutover
+if [[ "$STORAGE_ENGINE" != "nanostore" ]]; then
+    legacy_vector_native_cutover
+fi
 
 if [[ "${NANO_PREPARE_ONLY:-0}" == "1" ]]; then
     ok "Prepared .env and role configuration without pulling the application stack or starting services (the pinned Vector image may be cached/pulled for the storage-capacity probe)"
@@ -6581,10 +7715,10 @@ fi
 # direct-OCSF writer (Tenzir/Cribl on another host) is admitted as
 # nanosiem_ingest only, through NANO_CLICKHOUSE_INGEST_ALLOWED_NETWORKS.
 # Role-split hosts get theirs from render-inventory.py instead.
-if [[ "$MULTI_NODE" != "1" ]]; then
+if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" ]]; then
     ch_ingest_networks=${NANO_CLICKHOUSE_INGEST_ALLOWED_NETWORKS:-$(env_value NANO_CLICKHOUSE_INGEST_ALLOWED_NETWORKS)}
 fi
-if [[ "$MULTI_NODE" != "1" ]] \
+if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" ]] \
     && { [[ ! -r scripts/lib/clickhouse_networks.py || ! -r clickhouse/users.d/nanosiem-users.xml \
         || ! -r clickhouse/workload-users/nanosiem-workload-users.xml ]]; }; then
     # A partial tree (tests, a hand-copied install): the checked-in
@@ -6592,7 +7726,7 @@ if [[ "$MULTI_NODE" != "1" ]] \
     [[ -z "$ch_ingest_networks" ]] \
         || fail "NANO_CLICKHOUSE_INGEST_ALLOWED_NETWORKS is set but scripts/lib/clickhouse_networks.py or clickhouse/users.d/nanosiem-users.xml is missing from $NANO_INSTALL_DIR."
     warn "scripts/lib/clickhouse_networks.py or clickhouse/users.d is missing; ClickHouse users keep the built-in loopback + private-network lists."
-elif [[ "$MULTI_NODE" != "1" ]]; then
+elif [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" ]]; then
     # The Docker inputs (address pools, ClickHouse's live subnets, the
     # effective Compose config's IPAM subnets) are read by the renderer, the
     # same way `scripts/nano upgrade` renders this list (NAN-5435).
@@ -6641,7 +7775,7 @@ fi
 # refuses to drop the policy (ClickHouse would not start); pause with
 # NANO_TIERING_MOVE_FACTOR=0 instead. Role-split hosts get theirs from
 # render-inventory.py.
-if [[ "$MULTI_NODE" != "1" && "$NANO_EDITION" == enterprise && -f scripts/lib/clickhouse_tiering.py ]]; then
+if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" && "$NANO_EDITION" == enterprise && -f scripts/lib/clickhouse_tiering.py ]]; then
     mkdir -p .nano-generated/clickhouse
     tiering_render=$(python3 -I scripts/lib/clickhouse_tiering.py render --env-file .env \
         --output .nano-generated/clickhouse/tiering.xml </dev/null) \
@@ -6687,7 +7821,7 @@ fi
 # package extract never changes what ClickHouse runs (a file bind-mounted over
 # a shipped placeholder was detached by the extract, and ClickHouse reloaded
 # the empty placeholder: every user widened to all private ranges).
-if [[ "$MULTI_NODE" != "1" && -r scripts/lib/clickhouse_config_dirs.py ]]; then
+if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" && -r scripts/lib/clickhouse_config_dirs.py ]]; then
     # --record-env: NANO_CLICKHOUSE_CONFIG_DIR / NANO_CLICKHOUSE_USERS_DIR and
     # NANO_CLICKHOUSE_CONFIG_SHA256, the trees' digest the clickhouse service
     # carries, so changed sizing or networks recreate ClickHouse on `up`.
@@ -6895,7 +8029,7 @@ for name in ("vector", "vector-netns", "clickhouse"):
         || fail "Could not stop Vector ($cid) before the upgrade (above). Stop it (docker stop --time 120 $cid) and re-run install.sh; re-runs are safe."
 }
 # END nano-vector-pipeline-stop
-if [[ "$MULTI_NODE" != "1" ]]; then
+if [[ "$MULTI_NODE" != "1" && "$STORAGE_ENGINE" != "nanostore" ]]; then
     if [[ -r scripts/lib/vector-quiesce.sh ]]; then
         # NAN-5966: the lib's "run: ..." hints print this install's full
         # Compose command (a bare `docker compose` finds no stack here).
@@ -6983,7 +8117,7 @@ compose_up_hint() {
             *) [[ "$health" == unhealthy ]] && extra+=" $name" ;;
         esac
     done <<< "$listing"
-    for service in clickhouse-migrate postgres-ha postgres clickhouse keeper nano-api nginx vector $extra; do
+    for service in clickhouse-migrate nanosiem-migrator postgres-ha postgres clickhouse keeper nano-spool nano-ocsf-poc nanosiem-search nanosiem-api nanosiem-jobs nano-api lb nginx vector $extra; do
         [[ "$shown" == *" $service "* ]] && continue
         shown+="$service "
         docker compose "${COMPOSE_ARGS[@]}" ps -a --format '{{.Service}}' "$service" </dev/null 2>/dev/null \
@@ -7014,10 +8148,10 @@ compose_up_hint() {
                 tail -n 20 /var/log/clickhouse-server/clickhouse-server.err.log </dev/null 2>&1 \
                 | cut -c1-1500 >&2 || true
         fi
-        if [[ "$service" == nano-api ]]; then
+        if [[ "$service" == nano-api || "$service" == nanosiem-api ]]; then
             # NAN-5509: an undersized host showed only a silent restart loop.
             # Say how the container ended and what it may use.
-            cid=$(docker compose "${COMPOSE_ARGS[@]}" ps -a -q nano-api </dev/null 2>/dev/null | awk 'NR == 1')
+            cid=$(docker compose "${COMPOSE_ARGS[@]}" ps -a -q "$service" </dev/null 2>/dev/null | awk 'NR == 1')
             [[ -n "$cid" ]] || continue
             inspect=$(docker inspect --format '{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.RestartCount}}|{{.HostConfig.Memory}}|{{.HostConfig.NanoCpus}}' \
                 "$cid" </dev/null 2>/dev/null) || continue
@@ -7028,12 +8162,12 @@ compose_up_hint() {
             if [[ "$nano_cpus" =~ ^[1-9][0-9]*$ ]]; then
                 limits+="${limits:+, }CPU limit $(( nano_cpus / 1000000000 )).$(( nano_cpus % 1000000000 / 10000000 / 10 ))"
             fi
-            printf 'nano-api container: %s, exit code %s, OOMKilled %s, %s restart(s)%s\n' \
-                "${status:-?}" "${exit_code:-?}" "${oom:-?}" "${restarts:-?}" "${limits:+, $limits}" >&2
+            printf '%s container: %s, exit code %s, OOMKilled %s, %s restart(s)%s\n' \
+                "$service" "${status:-?}" "${exit_code:-?}" "${oom:-?}" "${restarts:-?}" "${limits:+, $limits}" >&2
             read -r oom_kills oom_source <<< "$(nano_api_oom_kills "$cid")"
             [[ "$oom_kills" =~ ^[0-9]+$ ]] || oom_kills=0
             if (( oom_kills > 0 )) || [[ "$oom" == true ]]; then
-                printf '%s\n' "nano-api was killed for running out of memory$( (( oom_kills > 0 )) && printf ' %s time(s) since this run started (%s)' "$oom_kills" "$oom_source")${limits:+ ($limits)}. The host is too small for nano, or NANO_API_MEM_LIMIT in .env is set too low: use a host that meets nano's minimum, then re-run install.sh." >&2
+                printf '%s\n' "$service was killed for running out of memory$( (( oom_kills > 0 )) && printf ' %s time(s) since this run started (%s)' "$oom_kills" "$oom_source")${limits:+ ($limits)}. The host is too small for nano, or NANO_API_MEM_LIMIT in .env is set too low: use a host that meets nano's minimum, then re-run install.sh." >&2
             fi
         fi
     done
@@ -7054,7 +8188,11 @@ if kill -0 "$compose_up_pid" 2>/dev/null; then
     wait "$compose_up_pid" 2>/dev/null || true
     trap - INT TERM
     compose_up_hint
-    fail "Services did not finish starting within ${compose_up_timeout} s (usually the one-shot migrator, clickhouse-migrate; its last lines are above). The containers keep running. If the migrator log is still advancing, wait for it and rerun install.sh on this host; if it stopped advancing, check the PostgreSQL leader (patronictl list on a postgres host) and ClickHouse, then rerun install.sh on this host. Raise the wait with NANO_COMPOSE_UP_TIMEOUT=<seconds>."
+    if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+        fail "Services did not finish starting within ${compose_up_timeout} s (usually nanosiem-migrator or nano-spool; their last lines are above). The containers keep running. Check PostgreSQL and nano-spool logs, then rerun install.sh on this host. Raise the wait with NANO_COMPOSE_UP_TIMEOUT=<seconds>."
+    else
+        fail "Services did not finish starting within ${compose_up_timeout} s (usually the one-shot migrator, clickhouse-migrate; its last lines are above). The containers keep running. If the migrator log is still advancing, wait for it and rerun install.sh on this host; if it stopped advancing, check the PostgreSQL leader (patronictl list on a postgres host) and ClickHouse, then rerun install.sh on this host. Raise the wait with NANO_COMPOSE_UP_TIMEOUT=<seconds>."
+    fi
 fi
 compose_up_rc=0
 wait "$compose_up_pid" || compose_up_rc=$?
@@ -7189,13 +8327,12 @@ agentlane_check_live_users() {
     fi
     rm -f "$rows"
 }
-agentlane_check_live_users
-
-# On a re-run/upgrade, `up -d` recreates the app containers (new IPs) but leaves
-# nginx as-is. Reload nginx so it re-reads its config (through the directory
-# mount, NAN-5397) and re-resolves upstream IPs, otherwise
-# it proxies dead old IPs and 502s until restarted (NAN-1237). Best-effort.
-docker compose "${COMPOSE_ARGS[@]}" exec -T nginx nginx -s reload </dev/null >/dev/null 2>&1 || true
+if [[ "$STORAGE_ENGINE" != "nanostore" ]]; then
+    agentlane_check_live_users
+    docker compose "${COMPOSE_ARGS[@]}" exec -T nginx nginx -s reload </dev/null >/dev/null 2>&1 || true
+else
+    docker compose "${COMPOSE_ARGS[@]}" exec -T lb nginx -s reload </dev/null >/dev/null 2>&1 || true
+fi
 
 if [[ -n "$VALKEY_REVOCATIONS_FILE" ]]; then
     carried=0
@@ -7270,8 +8407,13 @@ if [[ "$HAS_APP" == "1" ]]; then
         # a restart loop and an nginx that cannot start all end.
         compose_up_hint
         health_note=""
-        [[ "$health_code" == 000 ]] && health_note=" HTTP 000 means nothing answered at $HEALTH_URL: nginx is not running or not listening there (its last lines are above)."
-        fail "API did not become healthy within 5 min (HTTP $health_code from $HEALTH_URL).${health_note} Check 'docker compose ${COMPOSE_ARGS[*]} logs nano-api nginx clickhouse-migrate'."
+        if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+            [[ "$health_code" == 000 ]] && health_note=" HTTP 000 means nothing answered at $HEALTH_URL: lb is not running or not listening there (its last lines are above)."
+            fail "API did not become healthy within 5 min (HTTP $health_code from $HEALTH_URL).${health_note} Check 'docker compose ${COMPOSE_ARGS[*]} logs nanosiem-api lb nanosiem-migrator nano-spool'."
+        else
+            [[ "$health_code" == 000 ]] && health_note=" HTTP 000 means nothing answered at $HEALTH_URL: nginx is not running or not listening there (its last lines are above)."
+            fail "API did not become healthy within 5 min (HTTP $health_code from $HEALTH_URL).${health_note} Check 'docker compose ${COMPOSE_ARGS[*]} logs nano-api nginx clickhouse-migrate'."
+        fi
     fi
     if [[ "$MULTI_NODE" == "1" ]]; then
         log "Waiting for every ClickHouse asynchronous-loader object to become OK"
@@ -7320,7 +8462,11 @@ else
     STATUS_FILE=$(mktemp)
     if ! status_code=$(api_call "$STATUS_FILE" "${API_BASE}/api/setup/status"); then
         rm -f "$STATUS_FILE"
-        fail "Could not read setup status (HTTP $status_code from ${API_BASE}/api/setup/status). Check 'docker compose ${COMPOSE_ARGS[*]} logs nano-api nginx'."
+        if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+            fail "Could not read setup status (HTTP $status_code from ${API_BASE}/api/setup/status). Check 'docker compose ${COMPOSE_ARGS[*]} logs nanosiem-api lb'."
+        else
+            fail "Could not read setup status (HTTP $status_code from ${API_BASE}/api/setup/status). Check 'docker compose ${COMPOSE_ARGS[*]} logs nano-api nginx'."
+        fi
     fi
     STATUS_JSON=$(cat "$STATUS_FILE")
     rm -f "$STATUS_FILE"
@@ -7422,10 +8568,17 @@ else
         if [[ "$init_already_done" == 1 ]]; then
             warn "System is already initialized — skipping admin creation."
         elif [[ "$init_ok" == 0 ]]; then
-            case "$init_code" in
-                401|403) fail "Admin initialization was refused (HTTP $init_code): nano-api did not accept the setup token. Check that NANO_SETUP_TOKEN in $NANO_INSTALL_DIR/.env is set and that nano-api was started with this .env, then re-run." ;;
-            esac
-            fail "Admin initialization failed (HTTP $init_code from ${API_BASE}/api/setup/initialize). Check 'docker compose ${COMPOSE_ARGS[*]} logs nano-api nginx'."
+            if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+                case "$init_code" in
+                    401|403) fail "Admin initialization was refused (HTTP $init_code): nanosiem-api did not accept the setup token. Check that NANO_SETUP_TOKEN in $NANO_INSTALL_DIR/.env is set and that nanosiem-api was started with this .env, then re-run." ;;
+                esac
+                fail "Admin initialization failed (HTTP $init_code from ${API_BASE}/api/setup/initialize). Check 'docker compose ${COMPOSE_ARGS[*]} logs nanosiem-api lb'."
+            else
+                case "$init_code" in
+                    401|403) fail "Admin initialization was refused (HTTP $init_code): nano-api did not accept the setup token. Check that NANO_SETUP_TOKEN in $NANO_INSTALL_DIR/.env is set and that nano-api was started with this .env, then re-run." ;;
+                esac
+                fail "Admin initialization failed (HTTP $init_code from ${API_BASE}/api/setup/initialize). Check 'docker compose ${COMPOSE_ARGS[*]} logs nano-api nginx'."
+            fi
         else
             ok "Admin user created"
         fi
@@ -7445,9 +8598,27 @@ if [[ "$MULTI_NODE" == "1" ]]; then
     printf "  Roles:    %s\n" "$ROLE_ARG"
 fi
 printf "  Login:    %s\n" "${ADMIN_EMAIL:-(existing user)}"
+printf "  Engine:   %s (%s)\n" "$STORAGE_ENGINE" "$COMPOSE_FILE"
 printf "  Schema:   %s\n" "$(printf '%s' "${SCHEMA_PROFILE:-udm}" | tr '[:lower:]' '[:upper:]')"
 if [[ "${GENERATED_PASSWORD:-0}" == "1" ]]; then
     printf "  Password: see %s/.env (INITIAL_ADMIN_PASSWORD)\n" "$NANO_INSTALL_DIR"
+fi
+if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
+    INGEST_HOST="${BASE_URL#http://}"
+    INGEST_HOST="${INGEST_HOST#https://}"
+    INGEST_HOST="${INGEST_HOST%%/*}"
+    INGEST_HOST="${INGEST_HOST%%:*}"
+    echo
+    printf "  Ingest (pure nanostore — zero ClickHouse, zero Vector):\n"
+    printf "    HTTP:       POST http://%s:%s/ingest  (Authorization: Bearer <NANO_INGEST_TOKEN>)\n" "$INGEST_HOST" "${NANO_INGEST_PORT:-18080}"
+    printf "    HEC:        POST http://%s:%s/services/collector/event  (Authorization: Splunk <NANO_INGEST_TOKEN>)\n" "$INGEST_HOST" "${NANO_INGEST_PORT:-18080}"
+    printf "    OTLP:       POST http://%s:%s/otlp/v1/{logs,traces,metrics}\n" "$INGEST_HOST" "${NANO_INGEST_PORT:-18080}"
+    printf "    Syslog:     UDP/TCP %s:%s\n" "$INGEST_HOST" "${NANO_SYSLOG_PORT:-514}"
+    printf "    Monitoring: cd %s && docker compose -f %s --profile monitoring up -d\n" "$NANO_INSTALL_DIR" "$COMPOSE_FILE"
+    printf "    Backups:    python3 -I %s/scripts/nano-ocsf-backup.py backup --help\n" "$NANO_INSTALL_DIR"
+    if [[ -n "${NANOSTORE_BACKUP_CRON_LINE:-}" ]]; then
+        printf "    Cron:       %s\n" "$NANOSTORE_BACKUP_CRON_LINE"
+    fi
 fi
 # NAN-835 / NAN-836: surface every ingest endpoint + one-line curl so users
 # can point external Vector / Splunk forwarder / curl at the new instance
@@ -7455,6 +8626,7 @@ fi
 # NAN-5263: a PostgreSQL/Keeper/ClickHouse-only host serves no ingest edge;
 # the app and ingest hosts print the ingest endpoints.
 SHOW_INGEST_SUMMARY=1
+[[ "$STORAGE_ENGINE" == "nanostore" ]] && SHOW_INGEST_SUMMARY=0
 if [[ "$MULTI_NODE" == "1" && ",${ROLE_ARG}," != *,app,* && ",${ROLE_ARG}," != *,ingest,* ]]; then
     SHOW_INGEST_SUMMARY=0
     echo
@@ -7625,6 +8797,38 @@ if [[ -n "${AGENTLANE_NOTICES:-}" ]]; then
     while IFS= read -r agentlane_notice; do
         if [[ -n "$agentlane_notice" ]]; then warn "$agentlane_notice"; fi
     done <<<"$AGENTLANE_NOTICES"
+fi
+# NAN-6135: the backup recovery key must not stay on this server. Said last,
+# on every run while it is here, so it is the final thing the operator reads.
+# Never deleted for them: it may be their only copy.
+recovery_key_file="$NANO_INSTALL_DIR/.nano-backup/keys/recovery-key.pem"
+if [[ -f "$recovery_key_file" && -f "$NANO_INSTALL_DIR/.nano-backup/keys/recipient.crt" ]]; then
+    printf "%b!! ACTION NEEDED: copy the backup recovery key OFF this server.%b\n" "$c_bold" "$c_reset"
+    printf "   %s\n" "$recovery_key_file"
+    printf "   It is the only key that can decrypt your backups, so anyone who copies this server's files\n"
+    printf "   can read every backup while it is here. Backups and upgrades do not need it on this server.\n"
+    printf "   1. On another computer, in a folder only you can read, copy it and its certificate\n"
+    printf "      (the certificate is not secret):\n"
+    printf "        scp %s@<server>:%q %s@<server>:%q .\n" "$(id -un)" "$recovery_key_file" "$(id -un)" \
+        "$NANO_INSTALL_DIR/.nano-backup/keys/recipient.crt"
+    printf "   2. In that folder, check the copy. It prints match or MISMATCH and never prints a key:\n"
+    # The same check as the live upgrade docs and scripts/nano-upgrade.py
+    # (scripts/tests checks they agree).
+    sed 's/^/        /' <<'RECOVERY_KEY_CHECK'
+chmod 600 recovery-key.pem
+a=$(openssl pkey -in recovery-key.pem -pubout 2>/dev/null)
+b=$(openssl x509 -in recipient.crt -noout -pubkey 2>/dev/null)
+if [ -n "$a" ] && [ "$a" = "$b" ] && [ "$(grep -c -e '-----BEGIN' recovery-key.pem)" = 3 ]; then
+  echo match
+else
+  echo MISMATCH
+fi
+RECOVERY_KEY_CHECK
+    printf "   3. Keep the copy somewhere safe, such as a vault, as well. Only when the copy prints match and\n"
+    printf "      is stored safely, you can remove the server copy. This cannot be undone: if your copy is\n"
+    printf "      lost or wrong, no backup can ever be restored. If you are not sure, leave it where it is.\n"
+    printf "        rm %q\n" "$recovery_key_file"
+    echo
 fi
 }
 

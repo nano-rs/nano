@@ -1,0 +1,25 @@
+{
+  "id": "trellix_hx_hosts",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Trellix HX Hosts",
+  "description": "Google SecOps [TRELLIX_HX_HOSTS] (JSON) — Trellix Endpoint Security (HX) Host Inventory API JSON endpoint state records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "device.ip"
+  ],
+  "samples": [
+    "{\"_id\":\"hx-ag-4401\",\"agent_version\":\"36.18.0\",\"hostname\":\"WKS-FIN-102\",\"domain\":\"corp.internal\",\"primary_ip_address\":\"10.24.4.102\",\"primary_mac\":\"00-50-56-9b-01-a0\",\"os\":{\"product_name\":\"Windows 11 Enterprise\",\"patch_level\":\"24H2\",\"bitness\":\"64-bit\",\"platform\":\"win\",\"kernel_version\":\"10.0.26100\"},\"last_audit_timestamp\":\"2026-11-15T00:05:12.000Z\",\"last_poll_timestamp\":\"2026-11-15T00:05:12.000Z\",\"containment_state\":\"normal\",\"containment_queued\":false,\"sysinfo\":{\"timezone\":\"UTC\",\"machine\":\"x86_64\"},\"reported_clone\":false}",
+    "{\"_id\":\"hx-ag-4402\",\"agent_version\":\"36.18.0\",\"hostname\":\"SRV-APP-01\",\"domain\":\"corp.internal\",\"primary_ip_address\":\"10.30.1.11\",\"primary_mac\":\"00-50-56-9b-01-a1\",\"os\":{\"product_name\":\"Windows Server 2022\",\"patch_level\":\"21H2\",\"bitness\":\"64-bit\",\"platform\":\"win\",\"kernel_version\":\"10.0.20348\"},\"last_audit_timestamp\":\"2026-11-15T00:10:22.000Z\",\"last_poll_timestamp\":\"2026-11-15T00:10:22.000Z\",\"containment_state\":\"normal\",\"containment_queued\":false,\"sysinfo\":{\"timezone\":\"UTC\",\"machine\":\"x86_64\"},\"reported_clone\":false}",
+    "{\"_id\":\"hx-ag-4403\",\"agent_version\":\"36.18.0\",\"hostname\":\"SRV-FILE-04\",\"domain\":\"corp.internal\",\"primary_ip_address\":\"10.40.4.14\",\"primary_mac\":\"00-50-56-9b-01-a2\",\"os\":{\"product_name\":\"Windows Server 2022\",\"patch_level\":\"21H2\",\"bitness\":\"64-bit\",\"platform\":\"win\",\"kernel_version\":\"10.0.20348\"},\"last_audit_timestamp\":\"2026-11-15T00:15:34.000Z\",\"last_poll_timestamp\":\"2026-11-15T00:15:34.000Z\",\"containment_state\":\"contained\",\"containment_queued\":false,\"sysinfo\":{\"timezone\":\"UTC\",\"machine\":\"x86_64\"},\"reported_clone\":false}",
+    "{\"_id\":\"hx-ag-4404\",\"agent_version\":\"36.18.0\",\"hostname\":\"prod-web-02\",\"domain\":\"corp.internal\",\"primary_ip_address\":\"10.31.2.12\",\"primary_mac\":\"00-50-56-9b-01-a3\",\"os\":{\"product_name\":\"Ubuntu 24.04.1 LTS\",\"patch_level\":\"24.04\",\"bitness\":\"64-bit\",\"platform\":\"linux\",\"kernel_version\":\"6.8.0-48-generic\"},\"last_audit_timestamp\":\"2026-11-15T00:20:41.000Z\",\"last_poll_timestamp\":\"2026-11-15T00:20:41.000Z\",\"containment_state\":\"normal\",\"containment_queued\":false,\"sysinfo\":{\"timezone\":\"UTC\",\"machine\":\"x86_64\"},\"reported_clone\":false}",
+    "{\"_id\":\"hx-ag-4405\",\"agent_version\":\"36.18.0\",\"hostname\":\"mac-eng-028\",\"domain\":\"corp.internal\",\"primary_ip_address\":\"10.20.2.28\",\"primary_mac\":\"00-50-56-9b-01-a4\",\"os\":{\"product_name\":\"macOS Sequoia\",\"patch_level\":\"15.6\",\"bitness\":\"64-bit\",\"platform\":\"osx\",\"kernel_version\":\"24.6.0\"},\"last_audit_timestamp\":\"2026-11-15T00:25:19.000Z\",\"last_poll_timestamp\":\"2026-11-15T00:25:19.000Z\",\"containment_state\":\"normal\",\"containment_queued\":false,\"sysinfo\":{\"timezone\":\"UTC\",\"machine\":\"x86_64\"},\"reported_clone\":false}",
+    "{\"_id\":\"hx-ag-4406\",\"agent_version\":\"36.18.0\",\"hostname\":\"WKS-HR-041\",\"domain\":\"corp.internal\",\"primary_ip_address\":\"10.22.4.41\",\"primary_mac\":\"00-50-56-9b-01-a5\",\"os\":{\"product_name\":\"Windows 11 Enterprise\",\"patch_level\":\"24H2\",\"bitness\":\"64-bit\",\"platform\":\"win\",\"kernel_version\":\"10.0.26100\"},\"last_audit_timestamp\":\"2026-11-15T00:30:05.000Z\",\"last_poll_timestamp\":\"2026-11-15T00:30:05.000Z\",\"containment_state\":\"normal\",\"containment_queued\":true,\"sysinfo\":{\"timezone\":\"UTC\",\"machine\":\"x86_64\"},\"reported_clone\":false}",
+    "{\"_id\":\"hx-ag-4407\",\"agent_version\":\"36.18.0\",\"hostname\":\"prod-db-01\",\"domain\":\"corp.internal\",\"primary_ip_address\":\"10.32.1.11\",\"primary_mac\":\"00-50-56-9b-01-a6\",\"os\":{\"product_name\":\"Red Hat Enterprise Linux 9.4\",\"patch_level\":\"9.4\",\"bitness\":\"64-bit\",\"platform\":\"linux\",\"kernel_version\":\"5.14.0-427\"},\"last_audit_timestamp\":\"2026-11-15T00:35:48.000Z\",\"last_poll_timestamp\":\"2026-11-15T00:35:48.000Z\",\"containment_state\":\"normal\",\"containment_queued\":false,\"sysinfo\":{\"timezone\":\"UTC\",\"machine\":\"x86_64\"},\"reported_clone\":false}"
+  ]
+}

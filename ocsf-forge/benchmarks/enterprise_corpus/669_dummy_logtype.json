@@ -1,0 +1,24 @@
+{
+  "id": "dummy_logtype",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Dummy LogType",
+  "description": "Google SecOps [DUMMY_LOGTYPE] (CSV) — Generic DNS query CSV telemetry for Google SecOps DUMMY_LOGTYPE parser",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "timestamp,client_ip,server_ip,query_name,query_type,response_code,answer_ip,action",
+    "2026-11-15T08:25:01Z,10.12.1.10,10.12.0.53,portal.corp.internal,A,NOERROR,10.20.1.50,ALLOW",
+    "2026-11-15T08:25:22Z,10.12.1.18,10.12.0.53,api.vendor.example,A,NOERROR,198.51.100.24,ALLOW",
+    "2026-11-15T08:26:09Z,10.12.2.33,10.12.0.53,c2-beacon.bad.example,A,NXDOMAIN,,BLOCK",
+    "2026-11-15T08:26:41Z,10.12.3.14,10.12.0.53,mail.partner.example,MX,NOERROR,203.0.113.25,ALLOW",
+    "2026-11-15T08:27:15Z,10.12.4.29,10.12.0.53,cdn.static.example,AAAA,NOERROR,2001:db8::99,ALLOW",
+    "2026-11-15T08:28:03Z,10.12.5.42,10.12.0.53,unknown-host.test.example,TXT,SERVFAIL,,MONITOR"
+  ]
+}

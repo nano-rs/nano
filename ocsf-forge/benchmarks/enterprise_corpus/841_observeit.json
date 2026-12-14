@@ -1,0 +1,25 @@
+{
+  "id": "observeit",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Proofpoint Observeit",
+  "description": "Google SecOps [OBSERVEIT] (JSON, KV) — Proofpoint ObserveIT JSON insider threat and user activity alerts",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"alertId\":\"oit-8810\",\"timestamp\":\"2026-11-15T10:02:00Z\",\"ruleName\":\"Sensitive File Upload to Personal Cloud\",\"severity\":\"High\",\"userName\":\"alice\",\"domain\":\"CORP\",\"endpointName\":\"WKST-021.corp.internal\",\"clientIp\":\"10.14.2.11\",\"application\":\"chrome.exe\",\"activityType\":\"FileUpload\",\"fileName\":\"audit_report_2026.pdf\",\"riskScore\":75,\"status\":\"New\"}",
+    "{\"alertId\":\"oit-8811\",\"timestamp\":\"2026-11-15T10:06:00Z\",\"ruleName\":\"USB Drive Copy of Confidential Data\",\"severity\":\"Critical\",\"userName\":\"bob\",\"domain\":\"CORP\",\"endpointName\":\"WKST-022.corp.internal\",\"clientIp\":\"10.14.2.12\",\"application\":\"explorer.exe\",\"activityType\":\"USBWrite\",\"fileName\":\"q4_forecast.xlsx\",\"riskScore\":88,\"status\":\"New\"}",
+    "{\"alertId\":\"oit-8812\",\"timestamp\":\"2026-11-15T10:10:00Z\",\"ruleName\":\"Clipboard Copy of Customer List\",\"severity\":\"Medium\",\"userName\":\"carol\",\"domain\":\"CORP\",\"endpointName\":\"WKST-023.corp.internal\",\"clientIp\":\"10.14.2.13\",\"application\":\"excel.exe\",\"activityType\":\"ClipboardCopy\",\"fileName\":\"roadmap_2027.pptx\",\"riskScore\":55,\"status\":\"New\"}",
+    "{\"alertId\":\"oit-8813\",\"timestamp\":\"2026-11-15T10:14:00Z\",\"ruleName\":\"Unauthorized Admin Tool Execution\",\"severity\":\"High\",\"userName\":\"dave\",\"domain\":\"CORP\",\"endpointName\":\"WKST-024.corp.internal\",\"clientIp\":\"10.14.2.14\",\"application\":\"cmd.exe\",\"activityType\":\"ProcessStart\",\"fileName\":\"customer_export.csv\",\"riskScore\":72,\"status\":\"New\"}",
+    "{\"alertId\":\"oit-8814\",\"timestamp\":\"2026-11-15T10:18:00Z\",\"ruleName\":\"Screenshot of Restricted Portal\",\"severity\":\"Medium\",\"userName\":\"eve\",\"domain\":\"CORP\",\"endpointName\":\"WKST-025.corp.internal\",\"clientIp\":\"10.14.2.15\",\"application\":\"snippingtool.exe\",\"activityType\":\"ScreenCapture\",\"fileName\":\"merger_terms.docx\",\"riskScore\":48,\"status\":\"New\"}",
+    "{\"alertId\":\"oit-8815\",\"timestamp\":\"2026-11-15T10:22:00Z\",\"ruleName\":\"External Email Attachment Sent\",\"severity\":\"High\",\"userName\":\"frank\",\"domain\":\"CORP\",\"endpointName\":\"WKST-026.corp.internal\",\"clientIp\":\"10.14.2.16\",\"application\":\"outlook.exe\",\"activityType\":\"EmailSend\",\"fileName\":\"hr_compensation.xlsx\",\"riskScore\":68,\"status\":\"New\"}",
+    "{\"alertId\":\"oit-8816\",\"timestamp\":\"2026-11-15T10:26:00Z\",\"ruleName\":\"Archive Creation in Temp Directory\",\"severity\":\"Medium\",\"userName\":\"grace\",\"domain\":\"CORP\",\"endpointName\":\"WKST-027.corp.internal\",\"clientIp\":\"10.14.2.17\",\"application\":\"7z.exe\",\"activityType\":\"FileArchive\",\"fileName\":\"source_archive.zip\",\"riskScore\":60,\"status\":\"New\"}"
+  ]
+}

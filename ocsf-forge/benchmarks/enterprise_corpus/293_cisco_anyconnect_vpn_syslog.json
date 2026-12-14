@@ -1,0 +1,22 @@
+{
+  "id": "cisco_anyconnect_vpn_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Cisco Anyconnect VPN",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Cisco Anyconnect VPN [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<166>Nov 28 14:22:01 vpn-asa-01 %ASA-6-113039: Group <VPN-Engineering> User <alice> IP <203.0.113.10> AnyConnect parent session started.",
+    "<166>Nov 28 14:22:02 vpn-asa-01 %ASA-6-722022: Group <VPN-Engineering> User <alice> IP <203.0.113.10> TCP SVC connection established with compression",
+    "<166>Nov 28 14:22:03 vpn-asa-01 %ASA-6-722051: Group <VPN-Engineering> User <alice> IP <203.0.113.10> IPv4 Address <10.20.99.14> IPv6 address <::> assigned to session",
+    "<164>Nov 28 14:22:10 vpn-asa-01 %ASA-6-113015: AAA user authentication Rejected : reason = AAA failure : local database : user = bob : user IP = 192.0.2.88",
+    "<166>Nov 28 14:22:15 vpn-asa-01 %ASA-6-113019: Group = VPN-Ops, Username = charlie, IP = 203.0.113.44, Session disconnected. Session Type: SSL, Duration: 0h:45m:12s, Bytes xmt: 142000, Bytes rcv: 892100, Reason: User Requested",
+    "<166>Nov 28 14:22:25 vpn-asa-01 %ASA-6-113039: Group <VPN-Sales> User <dave> IP <203.0.113.120> AnyConnect parent session started."
+  ]
+}

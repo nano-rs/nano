@@ -63,31 +63,26 @@ impl Pagination {
 
     /// Resolve flooring the limit at 1 and the offset at 0.
     ///
-    /// Reproduces `limit.unwrap_or(default).clamp(1, max)` +
+    /// Reproduces `limit.unwrap_or(default).clamp(1, max.max(1))` +
     /// `offset.unwrap_or(0).max(0)`.
     pub fn resolved(&self, default: i64, max: i64) -> (i64, i64) {
-        let limit = self.limit.unwrap_or(default).clamp(1, max);
+        let limit = self.limit.unwrap_or(default).clamp(1, max.max(1));
         let offset = self.offset.unwrap_or(0).max(0);
         (limit, offset)
     }
 
-    /// Resolve upper-bounding the limit only (no lower floor) and passing the
-    /// offset through unfloored.
-    ///
-    /// Reproduces `limit.unwrap_or(default).min(max)` + `offset.unwrap_or(0)`.
+    /// Resolve bounding the limit to `[0, max]` and flooring the offset at 0
+    /// (Carbon-39 P1-1: never return negative limit/offset that wraps to `usize::MAX`
+    /// or triggers PostgreSQL `2201W`/`2201X` errors).
     pub fn resolved_capped(&self, default: i64, max: i64) -> (i64, i64) {
-        let limit = self.limit.unwrap_or(default).min(max);
-        let offset = self.offset.unwrap_or(0);
+        let limit = self.limit.unwrap_or(default).clamp(0, max.max(0));
+        let offset = self.offset.unwrap_or(0).max(0);
         (limit, offset)
     }
 
-    /// Resolve upper-bounding the limit only (no lower floor) but flooring the
-    /// offset at 0.
-    ///
-    /// Reproduces `limit.unwrap_or(default).min(max)` +
-    /// `offset.unwrap_or(0).max(0)`.
+    /// Resolve bounding the limit to `[0, max]` and flooring the offset at 0.
     pub fn resolved_capped_floored_offset(&self, default: i64, max: i64) -> (i64, i64) {
-        let limit = self.limit.unwrap_or(default).min(max);
+        let limit = self.limit.unwrap_or(default).clamp(0, max.max(0));
         let offset = self.offset.unwrap_or(0).max(0);
         (limit, offset)
     }
@@ -109,15 +104,16 @@ mod tests {
         assert_eq!(p(Some(-5), None).resolved(50, 100), (1, 0));
         assert_eq!(p(None, Some(-9)).resolved(50, 100), (50, 0)); // offset floored
         assert_eq!(p(None, Some(20)).resolved(50, 100), (50, 20));
+        assert_eq!(p(Some(5), None).resolved(50, 0), (1, 0)); // max < 1 never panics
     }
 
     #[test]
-    fn resolved_capped_caps_limit_only() {
+    fn resolved_capped_floors_negative_values() {
         assert_eq!(p(None, None).resolved_capped(50, 100), (50, 0));
         assert_eq!(p(Some(500), None).resolved_capped(50, 100), (100, 0)); // upper cap
-        assert_eq!(p(Some(0), None).resolved_capped(50, 100), (0, 0)); // NO lower floor
-        assert_eq!(p(Some(-5), None).resolved_capped(50, 100), (-5, 0));
-        assert_eq!(p(None, Some(-9)).resolved_capped(50, 100), (50, -9)); // offset NOT floored
+        assert_eq!(p(Some(0), None).resolved_capped(50, 100), (0, 0)); // 0 stays 0
+        assert_eq!(p(Some(-5), None).resolved_capped(50, 100), (0, 0)); // negative floored to 0
+        assert_eq!(p(None, Some(-9)).resolved_capped(50, 100), (50, 0)); // offset floored to 0
         assert_eq!(p(None, Some(20)).resolved_capped(50, 100), (50, 20));
     }
 
@@ -131,7 +127,11 @@ mod tests {
         assert_eq!(
             p(Some(0), None).resolved_capped_floored_offset(25, 100),
             (0, 0)
-        ); // NO lower floor on limit
+        );
+        assert_eq!(
+            p(Some(-1), None).resolved_capped_floored_offset(25, 100),
+            (0, 0)
+        );
         assert_eq!(
             p(None, Some(-9)).resolved_capped_floored_offset(25, 100),
             (25, 0)

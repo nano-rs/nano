@@ -1,0 +1,22 @@
+{
+  "id": "forcepoint_ngfw_leef",
+  "category": "firewalls_ngfw",
+  "vendor": "Forcepoint NGFW LEEF",
+  "description": "Enterprise firewalls ngfw telemetry (LEEF) for Forcepoint NGFW LEEF [wave1]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 fp-ngfw-01 LEEF:2.0|Forcepoint|Firewall|6.10|Connection_Allowed|x09|devTime=Nov 28 2026 14:22:01\tsrc=10.20.1.15\tdst=198.51.100.44\tsrcPort=51422\tdstPort=443\tproto=6\taction=Allow\tusrName=alice\tpolicy=Corp-NGFW-Policy\truleID=14\tcat=Network",
+    "<132>Nov 28 14:22:05 fp-ngfw-01 LEEF:2.0|Forcepoint|Firewall|6.10|Connection_Discarded|x09|devTime=Nov 28 2026 14:22:05\tsrc=203.0.113.77\tdst=198.51.100.10\tsrcPort=44100\tdstPort=22\tproto=6\taction=Discard\tusrName=unknown\tpolicy=Corp-NGFW-Policy\truleID=99\tcat=Network",
+    "<134>Nov 28 14:22:10 fp-ngfw-01 LEEF:2.0|Forcepoint|Firewall|6.10|Connection_Allowed|x09|devTime=Nov 28 2026 14:22:10\tsrc=10.20.1.18\tdst=192.0.2.53\tsrcPort=53011\tdstPort=53\tproto=17\taction=Allow\tusrName=charlie\tpolicy=Corp-NGFW-Policy\truleID=5\tcat=Network",
+    "<132>Nov 28 14:22:15 fp-ngfw-02 LEEF:2.0|Forcepoint|Firewall|6.10|Connection_Refused|x09|devTime=Nov 28 2026 14:22:15\tsrc=10.20.5.33\tdst=10.20.9.5\tsrcPort=49880\tdstPort=445\tproto=6\taction=Refuse\tusrName=diana\tpolicy=Corp-NGFW-Policy\truleID=42\tcat=Network",
+    "<134>Nov 28 14:22:20 fp-ngfw-02 LEEF:2.0|Forcepoint|Firewall|6.10|Connection_Closed|x09|devTime=Nov 28 2026 14:22:20\tsrc=10.20.1.25\tdst=198.51.100.88\tsrcPort=55210\tdstPort=8443\tproto=6\taction=Allow\tusrName=bob\tpolicy=Corp-NGFW-Policy\truleID=14\tcat=Network",
+    "<132>Nov 28 14:22:25 fp-ngfw-01 LEEF:2.0|Forcepoint|Firewall|6.10|Connection_Terminated|x09|devTime=Nov 28 2026 14:22:25\tsrc=10.20.8.41\tdst=203.0.113.199\tsrcPort=50100\tdstPort=8080\tproto=6\taction=Terminate\tusrName=eve\tpolicy=Corp-NGFW-Policy\truleID=88\tcat=Security"
+  ]
+}

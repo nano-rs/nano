@@ -1,0 +1,25 @@
+{
+  "id": "microsoft_scep",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Microsoft System Center Endpoint Protection",
+  "description": "Google SecOps [MICROSOFT_SCEP] (KV) — Microsoft System Center Endpoint Protection (SCEP) key-value malware detection logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "Timestamp=\"2026-11-15T09:05:12Z\" EventID=\"1116\" Product=\"Microsoft System Center Endpoint Protection\" HostName=\"WKS-FIN-055.corp.internal\" HostIP=\"10.24.15.55\" UserName=\"CORP\\l.chen\" ThreatName=\"TrojanDownloader:Win32/Qakbot!MTB\" ThreatID=\"2147839102\" SeverityName=\"Severe\" CategoryName=\"Trojan Downloader\" ActionName=\"Quarantine\" DetectionSource=\"Real-Time Protection\" Path=\"file:_C:\\Users\\l.chen\\Downloads\\inv_4421.js\" ProcessName=\"C:\\Windows\\System32\\wscript.exe\" SHA256=\"2d70c3654c11c76005dfb0c66cf4d09f47e73c1e58c42c57c8fa2f7e29a3cf8b\" EngineVersion=\"1.1.24090.11\" SignatureVersion=\"1.421.812.0\"",
+    "Timestamp=\"2026-11-15T09:14:33Z\" EventID=\"1117\" Product=\"Microsoft System Center Endpoint Protection\" HostName=\"WKS-HR-018.corp.internal\" HostIP=\"10.22.1.18\" UserName=\"CORP\\s.davis\" ThreatName=\"Trojan:Win32/Emotet.SP!MTB\" ThreatID=\"2147839211\" SeverityName=\"Severe\" CategoryName=\"Trojan\" ActionName=\"Remove\" DetectionSource=\"Real-Time Protection\" Path=\"file:_C:\\Users\\s.davis\\AppData\\Local\\Temp\\doc_macro.dll\" ProcessName=\"C:\\Windows\\System32\\regsvr32.exe\" SHA256=\"524864c24de0a84fd756f9022fd1b9d49ac6ac550c0cefc94f9c18bf8ec0ba5a\" EngineVersion=\"1.1.24090.11\" SignatureVersion=\"1.421.812.0\"",
+    "Timestamp=\"2026-11-15T09:23:19Z\" EventID=\"1116\" Product=\"Microsoft System Center Endpoint Protection\" HostName=\"SRV-FILE-02.corp.internal\" HostIP=\"10.40.2.12\" UserName=\"NT AUTHORITY\\SYSTEM\" ThreatName=\"Ransom:Win64/LockBit.PB!MTB\" ThreatID=\"2147839305\" SeverityName=\"Severe\" CategoryName=\"Ransomware\" ActionName=\"Quarantine\" DetectionSource=\"Real-Time Protection\" Path=\"file:_C:\\ProgramData\\svchost_enc.exe\" ProcessName=\"C:\\Windows\\System32\\cmd.exe\" SHA256=\"fc3a58a0d305acd2924722dab5c4e51d4e66330468ed334188816cc419e545b3\" EngineVersion=\"1.1.24090.11\" SignatureVersion=\"1.421.812.0\"",
+    "Timestamp=\"2026-11-15T09:32:04Z\" EventID=\"1116\" Product=\"Microsoft System Center Endpoint Protection\" HostName=\"WKS-ENG-074.corp.internal\" HostIP=\"10.20.7.74\" UserName=\"CORP\\m.chen\" ThreatName=\"HackTool:Win64/Mimikatz!pz\" ThreatID=\"2147839412\" SeverityName=\"High\" CategoryName=\"Password Stealer\" ActionName=\"Quarantine\" DetectionSource=\"Real-Time Protection\" Path=\"file:_C:\\Tools\\mimi64.exe\" ProcessName=\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" SHA256=\"1a9aae0d71c1f61cb7de025b9aeb8b84e94cc33a4fe9f803eab00026f6a0ad17\" EngineVersion=\"1.1.24090.11\" SignatureVersion=\"1.421.812.0\"",
+    "Timestamp=\"2026-11-15T09:41:51Z\" EventID=\"1117\" Product=\"Microsoft System Center Endpoint Protection\" HostName=\"WKS-SALES-029.corp.internal\" HostIP=\"10.26.2.29\" UserName=\"CORP\\k.brooks\" ThreatName=\"PUA:Win32/OfferCore\" ThreatID=\"2147839520\" SeverityName=\"Low\" CategoryName=\"Potentially Unwanted Software\" ActionName=\"Clean\" DetectionSource=\"Real-Time Protection\" Path=\"file:_C:\\Users\\k.brooks\\Downloads\\pdf_viewer_free.exe\" ProcessName=\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" SHA256=\"630be10d1a53bfc4964939b615944a3f04de4b5449b340b11de6930efab7579b\" EngineVersion=\"1.1.24090.11\" SignatureVersion=\"1.421.812.0\"",
+    "Timestamp=\"2026-11-15T09:50:28Z\" EventID=\"1116\" Product=\"Microsoft System Center Endpoint Protection\" HostName=\"SRV-IIS-01.corp.internal\" HostIP=\"10.30.1.11\" UserName=\"IIS APPPOOL\\Portal\" ThreatName=\"Backdoor:ASP/Webshell.GA!MTB\" ThreatID=\"2147839608\" SeverityName=\"Severe\" CategoryName=\"Backdoor\" ActionName=\"Quarantine\" DetectionSource=\"Real-Time Protection\" Path=\"file:_C:\\inetpub\\wwwroot\\uploads\\shell.aspx\" ProcessName=\"C:\\Windows\\System32\\inetsrv\\w3wp.exe\" SHA256=\"e393340666f3121922cb1f522e15d25c5ed05b120bb98fa3ee0416bf696ef2a5\" EngineVersion=\"1.1.24090.11\" SignatureVersion=\"1.421.812.0\"",
+    "Timestamp=\"2026-11-15T09:59:10Z\" EventID=\"1116\" Product=\"Microsoft System Center Endpoint Protection\" HostName=\"WKS-OPS-012.corp.internal\" HostIP=\"10.21.1.12\" UserName=\"CORP\\v.ramirez\" ThreatName=\"Behavior:Win32/CobaltStrike.A\" ThreatID=\"2147839714\" SeverityName=\"Severe\" CategoryName=\"Backdoor\" ActionName=\"Quarantine\" DetectionSource=\"Real-Time Protection\" Path=\"file:_C:\\Users\\Public\\update_svc.exe\" ProcessName=\"C:\\Windows\\System32\\rundll32.exe\" SHA256=\"e515654698f888bc65f804775e45d3994d397fa9bf09a124380a4cfb1f213625\" EngineVersion=\"1.1.24090.11\" SignatureVersion=\"1.421.812.0\""
+  ]
+}

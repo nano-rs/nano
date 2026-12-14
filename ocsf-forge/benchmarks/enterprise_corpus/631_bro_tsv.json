@@ -1,0 +1,22 @@
+{
+  "id": "bro_tsv",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Zeek TSV",
+  "description": "Google SecOps [BRO_TSV] (SYSLOG + TSV) — Zeek (Bro) conn.log tab-separated telemetry wrapped in syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 21:40:01 zeek-sensor01 zeek_conn: 1794778801.245100\tCHhAvVGS1DHFjwGM01\t10.14.2.15\t52341\t198.51.100.40\t443\ttcp\tssl\t1.425\t1840\t14920\tSF\tT\tF\t0\tShADadFf\t18\t2780\t22\t16040\t-",
+    "<134>Nov 15 21:40:29 zeek-sensor01 zeek_conn: 1794778829.245101\tCHhAvVGS1DHFjwGM02\t10.14.2.22\t54102\t10.10.0.53\t53\tudp\tdns\t0.004\t68\t142\tSF\tT\tF\t0\tDd\t1\t96\t1\t170\t-",
+    "<134>Nov 15 21:41:14 zeek-sensor01 zeek_conn: 1794778874.245102\tCHhAvVGS1DHFjwGM03\t198.51.100.88\t49102\t203.0.113.10\t22\ttcp\t-\t0.000\t0\t0\tS0\tT\tF\t0\tS\t3\t180\t0\t0\t-",
+    "<134>Nov 15 21:41:48 zeek-sensor01 zeek_conn: 1794778908.245103\tCHhAvVGS1DHFjwGM04\t10.14.4.18\t59011\t198.51.100.65\t80\ttcp\thttp\t0.512\t640\t8420\tSF\tT\tF\t0\tShADadFf\t8\t1060\t11\t8992\t-",
+    "<134>Nov 15 21:42:22 zeek-sensor01 zeek_conn: 1794778942.245104\tCHhAvVGS1DHFjwGM05\t10.14.5.31\t51400\t10.20.5.10\t5432\ttcp\t-\t4.821\t4120\t48200\tSF\tT\tF\t0\tShADadFf\t24\t5368\t38\t50176\t-",
+    "<134>Nov 15 21:43:08 zeek-sensor01 zeek_conn: 1794778988.245105\tCHhAvVGS1DHFjwGM06\t10.14.6.44\t60211\t192.0.2.144\t4444\ttcp\t-\t0.012\t0\t0\tREJ\tT\tF\t0\tSr\t1\t60\t1\t40\t-",
+    "<134>Nov 15 21:43:45 zeek-sensor01 zeek_conn: 1794779025.245106\tCHhAvVGS1DHFjwGM07\t10.14.7.12\t55410\t198.51.100.70\t443\ttcp\tssl\t2.110\t2410\t28410\tSF\tT\tF\t0\tShADadFf\t16\t3242\t25\t29710\t-"
+  ]
+}

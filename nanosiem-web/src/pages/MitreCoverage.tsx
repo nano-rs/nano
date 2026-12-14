@@ -15,9 +15,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ChevronDown, Search as SearchIcon } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { catalogEmptyPhase } from '@/components/mitre/catalog-phase';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import {
   useMitreCoverage,
@@ -450,7 +452,7 @@ function FilterRow({ state, view, huntLayer, tactics, sourceTypes, density, onDe
           onClick={() => onSubsOpen(!subsOpen)}
           className={cn(CHIP, subsOpen ? 'border-primary/60 text-foreground bg-primary/10' : 'border-border text-muted-foreground hover:text-foreground')}
         >
-          <Term id="sub-technique" nested>subs</Term>
+          subs
         </button>
       </div>
     </div>
@@ -462,10 +464,22 @@ function FilterRow({ state, view, huntLayer, tactics, sourceTypes, density, onDe
 // matrix would render a phantom 0-of-0 grid (NAN-1766 / D5).
 // ----------------------------------------------------------------------------
 
-function CatalogEmptyState({ syncState }: { syncState: MitreSyncState | null }) {
-  const neverSynced = syncState == null || syncState.last_success_at == null;
-  const failed = syncState?.status === 'failed';
-  const syncing = !failed && (syncState == null || syncState.status === 'syncing' || neverSynced);
+/** While the catalog is syncing, re-check this often instead of spinning forever. */
+const CATALOG_SYNC_POLL_MS = 10_000;
+
+function CatalogEmptyState({
+  syncState,
+  catalogError,
+  catalogLoading,
+  onRetry,
+}: {
+  syncState: MitreSyncState | null;
+  catalogError: string | null;
+  catalogLoading: boolean;
+  onRetry: () => void;
+}) {
+  const phase = catalogEmptyPhase(syncState, catalogError, catalogLoading);
+  const syncing = phase === 'syncing';
 
   return (
     <div className="flex-1 flex items-center justify-center p-8">
@@ -481,15 +495,22 @@ function CatalogEmptyState({ syncState }: { syncState: MitreSyncState | null }) 
         ) : (
           <>
             <AlertTriangle className="w-8 h-8 text-amber-500" strokeWidth={1.5} />
-            <div className="text-[14px] font-semibold text-foreground">ATT&amp;CK catalog unavailable</div>
-            <div className="text-[11.5px] text-muted-foreground leading-relaxed">
-              Not populated yet. Air-gapped or egress-restricted deployments must seed it first.
+            <div className="text-[14px] font-semibold text-foreground">
+              {phase === 'error' ? 'Could not load the ATT&CK catalog' : 'ATT&CK catalog unavailable'}
             </div>
-            {syncState?.last_error ? (
-              <div className="text-[10.5px] font-mono text-rose-500/90 break-words max-w-full">
-                {syncState.last_error}
+            <div className="text-[11.5px] text-muted-foreground leading-relaxed">
+              {phase === 'error'
+                ? 'The catalog request failed. Retry, or check that the API is reachable.'
+                : 'Not populated yet. Air-gapped or egress-restricted deployments must seed it first.'}
+            </div>
+            {catalogError || syncState?.last_error ? (
+              <div role="alert" className="text-[10.5px] font-mono text-rose-500/90 break-words max-w-full">
+                {catalogError ?? syncState?.last_error}
               </div>
             ) : null}
+            <Button variant="outline" size="sm" onClick={onRetry} className="h-7 text-[11.5px]">
+              Retry
+            </Button>
           </>
         )}
       </div>
@@ -541,8 +562,17 @@ function MitreCoverageBody() {
   const [showIds, setShowIds] = useState(true);
   const [subsOpen, setSubsOpen] = useState(true);
 
-  const { data, loading, error } = useMitreCoverage(ALL_MODES_FILTERS);
-  const { data: catalogData } = useMitreData();
+  const { data, loading, error, refetch: refetchCoverage } = useMitreCoverage(ALL_MODES_FILTERS);
+  const {
+    data: catalogData,
+    loading: catalogLoading,
+    error: catalogError,
+    refetch: refetchCatalog,
+  } = useMitreData();
+  const retryLoad = useCallback(() => {
+    void refetchCoverage?.();
+    void refetchCatalog?.();
+  }, [refetchCoverage, refetchCatalog]);
   const { mappings: quarantined } = useMitreQuarantine();
   const droppedMappings = useMemo(
     () => quarantined.filter((mapping) => mapping.repaired_at === null),
@@ -665,12 +695,97 @@ function MitreCoverageBody() {
     [filterState.classes, update],
   );
 
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ tab?: CoverageTab; view?: CoverageView; search?: string }>({
+        name: 'mitre.filter',
+        description: 'Switch the MITRE coverage tab (matrix, gaps, telemetry), layer view, or search query.',
+        params: {
+          tab: { type: 'enum', description: 'Coverage tab', values: ['matrix', 'gaps', 'telemetry'] },
+          view: { type: 'enum', description: 'Coverage layer view', values: huntLayer ? ['detections', 'hunts', 'both', 'gaps'] : ['detections', 'gaps'] },
+          search: { type: 'string', description: 'Technique/tactic/source search text (empty clears)', maxLength: 200 },
+        },
+        permission: 'detections:view',
+        mutates: false,
+        run: async (p) => {
+          const patch: Partial<UnifiedCoverageState> = {};
+          if (p.tab !== undefined) patch.tab = p.tab;
+          if (p.view !== undefined) patch.view = p.view;
+          if (p.search !== undefined) patch.q = p.search;
+          update(patch);
+          return { summary: 'Updated MITRE coverage view' };
+        },
+      }),
+    ],
+    [huntLayer, update],
+  );
+
+  usePivtPage({
+    icon: 'Grid',
+    getContext: () => ({
+      pageKey: 'mitre-coverage',
+      title: selected ? `MITRE · ${selected.technique_id} ${selected.technique_name}` : 'MITRE ATT&CK Coverage',
+      entity: selected ? { kind: 'mitre_technique', id: selected.technique_id, name: selected.technique_name } : undefined,
+      facts: [
+        { label: 'coverage', value: `${coverageStats.percentage}% (${coverageStats.covered}/${total} techniques)` },
+        { label: 'view', value: `${TAB_LABEL[state.tab]} · ${VIEW_LABEL[view]}` },
+        { label: 'gaps', value: `${counts.huntable} telemetry-no-rule · ${counts.noTelemetry} rule-no-telemetry` },
+        ...(selected ? [{ label: 'selected', value: `${selected.technique_id} ${selected.technique_name}` }] : []),
+      ],
+      data: {
+        tab: state.tab,
+        view,
+        hunt_layer: huntLayer,
+        filters: { q: state.q || null, tactic: state.tactic ?? null, gaps: state.gaps },
+        summary: {
+          live_rule_pct: coverageStats.percentage,
+          covered_techniques: coverageStats.covered,
+          total_techniques: total,
+          class_counts: counts,
+          hunt_stats: huntLayer ? huntStats : null,
+          dropped_mappings: droppedMappings.length,
+        },
+        selected_technique: selected
+          ? {
+              technique_id: selected.technique_id,
+              technique_name: selected.technique_name,
+              rule_count: selected.rule_count,
+              coverage_class: selectedFacts?.cls ?? null,
+            }
+          : null,
+        top_gaps: gapRows.slice(0, 15).map(({ technique, facts }) => ({
+          technique_id: technique.technique_id,
+          technique_name: technique.technique_name,
+          rule_count: technique.rule_count,
+          coverage_class: facts.cls,
+        })),
+      },
+    }),
+    actions: pivtActions,
+    suggestions: selected
+      ? [`Draft a detection for ${selected.technique_id} (${selected.technique_name})`, 'What telemetry do we need for this technique?']
+      : ["What's my highest-impact coverage gap?", 'Which rules have no telemetry backing them?'],
+  });
+
+  // Empty catalog while it syncs: re-check periodically so the page leaves
+  // the "syncing" state on its own once the first sync lands.
+  const catalogSyncing =
+    !error &&
+    !loading &&
+    techniques.length === 0 &&
+    catalogEmptyPhase(catalogData?.sync_state ?? null, catalogError, catalogLoading) === 'syncing';
+  useEffect(() => {
+    if (!catalogSyncing) return;
+    const t = setInterval(retryLoad, CATALOG_SYNC_POLL_MS);
+    return () => clearInterval(t);
+  }, [catalogSyncing, retryLoad]);
+
   if (error) {
     return (
       <Card className="border-rose-500/20 bg-rose-500/10">
-        <CardContent className="p-6">
+        <CardContent className="p-6" role="alert">
           <p className="text-rose-500">Failed to load MITRE coverage data: {error}</p>
-          <Button onClick={() => window.location.reload()} className="mt-4">
+          <Button onClick={retryLoad} className="mt-4">
             Retry
           </Button>
         </CardContent>
@@ -681,7 +796,12 @@ function MitreCoverageBody() {
   if (!loading && techniques.length === 0) {
     return (
       <div className="flex flex-col h-full min-h-0 -m-3">
-        <CatalogEmptyState syncState={catalogData?.sync_state ?? null} />
+        <CatalogEmptyState
+          syncState={catalogData?.sync_state ?? null}
+          catalogError={catalogError}
+          catalogLoading={catalogLoading}
+          onRetry={retryLoad}
+        />
       </div>
     );
   }

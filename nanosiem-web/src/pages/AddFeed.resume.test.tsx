@@ -72,6 +72,7 @@ vi.mock('@/lib/api', () => ({
 }));
 
 import { AddFeed } from './AddFeed';
+import { clearRecentIssuedTokens } from '@/lib/recent-issued-tokens';
 
 function LocationProbe() {
   const location = useLocation();
@@ -154,13 +155,22 @@ beforeEach(() => {
     store.sessions.delete(id);
     return { id };
   });
+  clearRecentIssuedTokens();
   localStorage.removeItem('add-feed-side-pane-collapsed');
 });
 afterEach(cleanup);
 
+/** Wave 23: Step 1 starts in the source catalog; open the Custom source view to type a name. */
+async function openCustomSourceInput(timeout = 2000): Promise<HTMLInputElement> {
+  const existing = screen.queryByLabelText('Source name');
+  if (existing) return existing as HTMLInputElement;
+  fireEvent.click(await screen.findByTestId('choose-custom-source', {}, { timeout }));
+  return (await screen.findByLabelText('Source name', {}, { timeout })) as HTMLInputElement;
+}
+
 it('saves on every step change, attaches to the draft, and never saves the token', async () => {
   renderAddFeed();
-  fireEvent.change(await screen.findByLabelText('Source name'), { target: { value: 'Vercel' } });
+  fireEvent.change(await openCustomSourceInput(), { target: { value: 'Vercel' } });
   fireEvent.click(screen.getByTestId('source-continue'));
   await screen.findByTestId('feed-identifier');
   await waitFor(() => expect(mocks.save).toHaveBeenCalled());
@@ -194,7 +204,7 @@ it('saves on every step change, attaches to the draft, and never saves the token
 
 it('saves edits after a short pause while typing', async () => {
   renderAddFeed();
-  fireEvent.change(await screen.findByLabelText('Source name'), { target: { value: 'Vercel' } });
+  fireEvent.change(await openCustomSourceInput(), { target: { value: 'Vercel' } });
   fireEvent.click(screen.getByTestId('source-continue'));
   await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(1));
   fireEvent.change(screen.getByLabelText('Vendor'), { target: { value: 'Vercel Inc' } });
@@ -277,6 +287,7 @@ it('offers "Pick up where you left off?" and Resume restores the session', async
   expect(prompt.textContent).toContain('Okta');
   expect(prompt.textContent).toContain('How data arrives');
   // The wizard waits for the choice.
+  expect(screen.queryByTestId('source-catalog')).toBeNull();
   expect(screen.queryByLabelText('Source name')).toBeNull();
   fireEvent.click(screen.getByTestId('add-feed-resume'));
   expect(await screen.findByTestId('transport-continue')).toBeTruthy();
@@ -287,14 +298,14 @@ it('offers "Pick up where you left off?" and Resume restores the session', async
 it('a deep link to a source type skips the prompt', async () => {
   seed({ id: 's-early', step: 'details', title: 'Okta', state: snapshot({ activeStep: 6, revealedStep: 1, name: 'Okta', feedId: 'okta' }) });
   renderAddFeed('/ingestion/log-sources/new?type=okta');
-  expect(await screen.findByLabelText('Source name')).toBeTruthy();
+  expect(await openCustomSourceInput()).toBeTruthy();
   expect(screen.queryByTestId('add-feed-resume-prompt')).toBeNull();
 });
 
 it('a session whose source was published is dropped, not offered', async () => {
   seed({ id: 's-done', log_source_id: 'lsrc_pub', log_source_lifecycle_status: 'active', step: 'review', title: 'Done', state: snapshot({ activeStep: 4 }) });
   renderAddFeed();
-  expect(await screen.findByLabelText('Source name')).toBeTruthy();
+  expect(await openCustomSourceInput()).toBeTruthy();
   expect(screen.queryByTestId('add-feed-resume-prompt')).toBeNull();
   await waitFor(() => expect(mocks.discard).toHaveBeenCalledWith('s-done'));
 });
@@ -309,8 +320,8 @@ it('Start over on the prompt clears the saved progress and can delete the draft'
   fireEvent.click(within(dialog).getByRole('button', { name: 'Start over' }));
   await waitFor(() => expect(mocks.discard).toHaveBeenCalledWith('s-draft'));
   await waitFor(() => expect(mocks.deleteLogSource).toHaveBeenCalledWith('lsrc_new'));
-  expect(await screen.findByLabelText('Source name')).toBeTruthy();
-  expect((screen.getByLabelText('Source name') as HTMLInputElement).value).toBe('');
+  const sourceName = await openCustomSourceInput();
+  expect(sourceName.value).toBe('');
 });
 
 it('Start over on the prompt keeps the draft unless asked', async () => {
@@ -336,7 +347,7 @@ it('Start over inside the wizard clears everything and drops the saved session',
   fireEvent.click(within(dialog).getByRole('button', { name: 'Start over' }));
   await waitFor(() => expect(mocks.discard).toHaveBeenCalledWith('s-details'));
   await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/ingestion/log-sources/new'));
-  expect((screen.getByLabelText('Source name') as HTMLInputElement).value).toBe('');
+  expect((await openCustomSourceInput()).value).toBe('');
   expect(screen.queryByTestId('add-feed-resume-prompt')).toBeNull();
 });
 
@@ -344,7 +355,7 @@ it('without log_sources:create or edit nothing is saved and nothing is offered',
   access.permissions = new Set(['log_sources:view']);
   seed({ id: 's-early', step: 'details', title: 'Okta', state: snapshot({ activeStep: 6, name: 'Okta' }) });
   renderAddFeed();
-  fireEvent.change(await screen.findByLabelText('Source name'), { target: { value: 'Vercel' } });
+  fireEvent.change(await openCustomSourceInput(), { target: { value: 'Vercel' } });
   fireEvent.click(screen.getByTestId('source-continue'));
   await screen.findByTestId('feed-identifier');
   expect(screen.queryByTestId('add-feed-resume-prompt')).toBeNull();
@@ -473,7 +484,7 @@ async function startOverFromParse({ deleteDraft }: { deleteDraft: boolean }) {
 
 async function expectFreshWizard() {
   // Lands on step one, empty, right away: never on "Checking for saved progress".
-  const sourceName = (await screen.findByLabelText('Source name', {}, { timeout: 2000 })) as HTMLInputElement;
+  const sourceName = await openCustomSourceInput(2000);
   expect(sourceName.value).toBe('');
   expect(screen.queryByTestId('add-feed-restoring')).toBeNull();
   expect(screen.queryByTestId('add-feed-resume-prompt')).toBeNull();
@@ -505,7 +516,7 @@ it('NAN-6114: a draft that no longer exists opens a fresh wizard with a short no
   renderAddFeed('/ingestion/log-sources/new?session=s-draft&source_id=lsrc_new&stage=parse');
   const note = await screen.findByTestId('add-feed-restore-note');
   expect(note.textContent).toContain('could not open your saved setup');
-  expect((screen.getByLabelText('Source name') as HTMLInputElement).value).toBe('');
+  expect((await openCustomSourceInput()).value).toBe('');
   expect(screen.queryByTestId('add-feed-restoring')).toBeNull();
   // The address no longer points at the missing draft, so a reload starts fresh too.
   await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/ingestion/log-sources/new'));
@@ -565,7 +576,7 @@ it('NAN-6114: a server error offers Start fresh, which keeps the saved session o
   mocks.getLogSource.mockRejectedValue(Object.assign(new Error('Service unavailable'), { status: 503 }));
   renderAddFeed(RESUME_URL);
   fireEvent.click(await screen.findByTestId('add-feed-restore-fresh'));
-  expect(((await screen.findByLabelText('Source name')) as HTMLInputElement).value).toBe('');
+  expect((await openCustomSourceInput()).value).toBe('');
   await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/ingestion/log-sources/new'));
   expect(screen.queryByTestId('add-feed-restore-failed')).toBeNull();
   expect(mocks.discard).not.toHaveBeenCalled();
@@ -602,7 +613,7 @@ it('NAN-6114 review P2-2: leaving for the clean page during a resume opens the f
   expect(await screen.findByTestId('add-feed-restoring')).toBeTruthy();
   fireEvent.click(screen.getByRole('link', { name: 'Add source' }));
   // Well under the 10 s safety timeout.
-  const sourceName = (await screen.findByLabelText('Source name', {}, { timeout: 1500 })) as HTMLInputElement;
+  const sourceName = await openCustomSourceInput(1500);
   expect(sourceName.value).toBe('');
   expect(screen.queryByTestId('add-feed-restoring')).toBeNull();
   expect(screen.queryByTestId('add-feed-restore-failed')).toBeNull();

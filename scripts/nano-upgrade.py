@@ -41,7 +41,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 DEFAULT_INSTALL_DIR = SCRIPT_DIR.parent
-SEMVER_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SEMVER_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 ROLES = {"keeper", "clickhouse", "postgres", "ingest", "app", "monitoring"}
@@ -135,7 +135,7 @@ ROLE_ORDER = dependency_order(ROLE_DEPENDENCIES)
 APP_SERVICES = (
     # NAN-5213: valkey-proxy replaces the local dragonfly on a host of a
     # multi-app-host cluster (the shared Valkey is on the PostgreSQL host).
-    "dragonfly", "valkey-proxy",
+    "dragonfly", "redis", "valkey-proxy",
     # NAN-5214: host-local HAProxy routers to the Patroni leader (`postgres`)
     # and the Sentinel-elected Valkey master (`dragonfly`).
     "postgres-router", "valkey-router",
@@ -143,8 +143,13 @@ APP_SERVICES = (
     # it here the app rollout never selected it, so a re-rendered
     # haproxy/ingest-proxy.cfg (NAN-5279 F1) never reached the running proxy.
     "ingest-proxy",
-    "clickhouse-proxy", "nano-api", "nano-jobs", "connector-runner",
-    "nano-search", "nano-web", "nginx", "app-internal-edge",
+    "clickhouse-proxy", "nano-spool", "nano-ocsf-poc",
+    "nano-api", "nanosiem-api",
+    "nano-jobs", "nanosiem-jobs",
+    "connector-runner",
+    "nano-search", "nanosiem-search",
+    "nano-web", "nanosiem-web",
+    "nginx", "lb", "app-internal-edge",
     # NAN-5204: the opt-in automatic-backup service runs the api image; a
     # rollout recreates it only when it is running.
     "nano-backup",
@@ -152,7 +157,7 @@ APP_SERVICES = (
 INGEST_SERVICES = (
     "app-api-proxy", "vector", "vector-config-consumer", "vector-tap", "ingest-edge", "clickhouse-proxy",
 )
-APP_EDGE_SERVICES = ("nginx", "app-internal-edge")
+APP_EDGE_SERVICES = ("nginx", "lb", "app-internal-edge")
 # NAN-5419: a (re)started Vector compiles its whole parser tree before its
 # sources listen (about 44 s for five OCSF sources on a 6-vCPU host), so
 # "container running" is not "accepting events". The wait for its API health
@@ -245,7 +250,7 @@ LEGACY_MANAGED_OTLP_CONFIG_SHA256 = (
 # PostgreSQL mutation fence, so only the two background producers are stopped.
 # An older API image has no capability marker and is conservatively included in
 # this exact set, which also protects upgrades from the pre-fence release.
-BACKUP_WRITER_SERVICES = ("nano-api", "nano-jobs", "connector-runner")
+BACKUP_WRITER_SERVICES = ("nano-api", "nanosiem-api", "nano-jobs", "nanosiem-jobs", "connector-runner")
 BACKUP_MUTATION_CAPABILITY = "/usr/local/share/nano/capabilities/backup-mutation-fence-v1"
 ROLE_SERVICES: dict[str, tuple[str, ...]] = {
     # NAN-5214: with two postgres hosts the Keeper hosts are the etcd and
@@ -258,7 +263,7 @@ ROLE_SERVICES: dict[str, tuple[str, ...]] = {
         "postgres", "postgres-ha", "etcd", "valkey", "valkey-edge", "valkey-ha", "valkey-sentinel",
     ),
     "migration": ("clickhouse-proxy",),
-    "ingest": INGEST_SERVICES,
+    "ingest": (*INGEST_SERVICES, "nanostore-edge"),
     "app": APP_SERVICES,
     "monitoring": ("prometheus", "alertmanager", "grafana", "redis-exporter"),
 }
@@ -434,6 +439,7 @@ BUNDLE_IMAGE_ROLES: dict[str, frozenset[str]] = {
     # Pre-NAN-5082 releases (legacy N-1 locks) still carry Dragonfly.
     "dragonfly": frozenset({"app"}),
     "vector": frozenset({"ingest"}),
+    "ocsf": frozenset({"ingest"}),
     "curl": frozenset({"ingest"}),
     "nginx": frozenset({"app", "ingest", "clickhouse", "postgres"}),
     "tenzir": frozenset({"ingest"}),
@@ -1170,10 +1176,39 @@ def key_set_by_operator(lines: Sequence[str], key: str) -> bool:
     return False
 
 
-def small_postgres_pool_warning(limit: str, floor_mib: int, pools: dict[str, str], operator_line: bool) -> str:
-    """NAN-5892: the upgrade's warning for a PostgreSQL limit below the pool
-    floor, with the exact setting to change. Plain words: the person reading
-    it runs the install, not the code."""
+def env_edit_command(sed_program: str) -> str:
+    """NAN-6133: a copy-paste .env edit that works the same with GNU sed
+    (Linux) and BSD sed (macOS): no `sed -i` (BSD takes -E as a backup
+    suffix and leaves a copy of .env behind), the edited copy is written next
+    to .env with mode 600 before it replaces it. Run it in the install folder."""
+    return (
+        f"(umask 077 && sed -E {shlex.quote(sed_program)} .env > .env.nano-edit "
+        "&& chmod 600 .env.nano-edit && mv .env.nano-edit .env)"
+    )
+
+
+def postgres_limit_edit_command(floor_mib: int) -> str:
+    """Set every POSTGRES_MEM_LIMIT line (indented or `export` too, as the
+    .env readers accept them) to FLOOR_MIB M."""
+    return env_edit_command(
+        r"s/^[[:space:]]*(export[[:space:]]+)?POSTGRES_MEM_LIMIT=.*/POSTGRES_MEM_LIMIT="
+        f"{int(floor_mib)}M/"
+    )
+
+
+def small_postgres_pool_warning(
+    limit: str, floor_mib: int, pools: dict[str, str], operator_line: bool,
+    install_dir: pathlib.Path | str | None = None, fresh_mib: int | None = None,
+    has_sizing_block: bool = True, git_checkout: bool = False,
+) -> str:
+    """NAN-5892 / NAN-6133: the upgrade's warning for a PostgreSQL limit below
+    the pool floor. Plain words and the exact command, so no doc is needed:
+    the person reading it runs the install, not the code.
+
+    ``fresh_mib``: the POSTGRES_MEM_LIMIT a fresh install.sh run gives this
+    host (None when unknown). Below the floor, a re-run cannot fix it.
+    ``git_checkout``: an Open git checkout re-runs with NANO_SKIP_GIT_UPDATE=1
+    so it stays on the upgraded release (and works offline)."""
     sizes = ", ".join(
         f"{name} {pools[key]}" for name, key in (
             ("nano-jobs", "NANO_JOBS_PG_MAX_CONNECTIONS"),
@@ -1181,26 +1216,47 @@ def small_postgres_pool_warning(limit: str, floor_mib: int, pools: dict[str, str
             ("nano-search", "NANO_SEARCH_PG_MAX_CONNECTIONS"),
         ) if pools.get(key)
     )
+    directory = shlex.quote(str(install_dir)) if install_dir else "<your nano folder, for example ~/nano>"
+    installer = "NANO_SKIP_GIT_UPDATE=1 ./install.sh" if git_checkout else "./install.sh"
+    rerun = f"cd {directory} && {installer}"
+    rerun_effect = (
+        "  install.sh keeps your data and settings, sizes PostgreSQL and the pools together, and stops "
+        "Vector safely first, so no events are lost."
+    )
     if operator_line:
+        where = f" (below the '{SIZING_BLOCK_END}' line)" if has_sizing_block else ""
         how = (
-            f"  To fix it: raise your POSTGRES_MEM_LIMIT override in .env (the line POSTGRES_MEM_LIMIT={limit} "
-            f"below '{SIZING_BLOCK_END}') to POSTGRES_MEM_LIMIT={floor_mib}M or more. Edit that line; do not "
-            "add a second one. Then re-run install.sh on this host to resize PostgreSQL and the pools together. "
-            "Re-running install.sh alone keeps your override."
+            f"  You set POSTGRES_MEM_LIMIT={limit} yourself in .env{where}, and install.sh always keeps "
+            "your value. To fix it, after this upgrade finishes, run on this host:",
+            f"    cd {directory} && {postgres_limit_edit_command(floor_mib)} && {installer}",
+            f"  This sets POSTGRES_MEM_LIMIT={floor_mib}M (use a larger value if you prefer) and keeps "
+            ".env private (mode 600).",
+            rerun_effect,
+        )
+    elif fresh_mib is not None and fresh_mib < floor_mib:
+        how = (
+            f"  This server's memory is too small for more: a fresh install here also gives PostgreSQL "
+            f"{fresh_mib}M. nano works as it is. To fix it, give the server more memory (16 GB is "
+            "comfortable), then run on this host:",
+            f"    {rerun}",
+            rerun_effect,
         )
     else:
+        planned = f" (POSTGRES_MEM_LIMIT={fresh_mib}M on this server)" if fresh_mib else ""
         how = (
-            "  To fix it: re-run install.sh on this host to resize PostgreSQL and the pools together. "
-            f"To choose the size yourself, add POSTGRES_MEM_LIMIT={floor_mib}M (or more) below the "
-            f"'{SIZING_BLOCK_END}' line in .env first."
+            "  This install was sized by an older release. To fix it, after this upgrade finishes, "
+            "run on this host:",
+            f"    {rerun}",
+            f"  It sizes PostgreSQL for this server's memory{planned}, keeps your data and settings, "
+            "and stops Vector safely first, so no events are lost.",
         )
     return "\n".join((
-        "WARNING: PostgreSQL has too little memory for nano's database connections (NAN-5892).",
-        f"  PostgreSQL's memory limit is POSTGRES_MEM_LIMIT={limit}. nano needs at least {floor_mib}M "
-        "for its connection pools.",
-        f"  The pools are made smaller to fit ({sizes}), so PostgreSQL is not overloaded. nano works, "
-        "but background jobs can wait for a connection, mostly in the first minute after a restart.",
-        how,
+        "WARNING: PostgreSQL has less memory than nano's database connections need.",
+        f"  .env sets POSTGRES_MEM_LIMIT={limit}; nano's connection pools need at least {floor_mib}M.",
+        f"  nano keeps working: it uses smaller pools ({sizes}) so PostgreSQL is not overloaded, and "
+        "background jobs can wait for a connection, mostly in the first minute after a restart. "
+        "No data is lost.",
+        *how,
     ))
 
 
@@ -1272,7 +1328,7 @@ def backfill_single_node_env(args: argparse.Namespace, ops: "LocalOps") -> list[
     failed preflight, an abandoned run or a rollback keeps working. Role-split
     hosts are never written here (preflight refuses them without the shared
     values). Returns the generated key names (never values), for the journal."""
-    if args.inventory or ops.role_env:
+    if args.inventory or ops.role_env or getattr(ops, "storage_engine", "clickhouse") == "nanostore":
         return []
     added = backfill_workload_identity_passwords(ops.env_file)
     if added:
@@ -1325,8 +1381,17 @@ def pin_legacy_schema_profile(env_file: "EnvFile") -> bool:
     compose files and in the services, so such an install holds UDM data. The
     new release defaults an unset profile to OCSF; recording the value the
     install already runs keeps it on UDM. Idempotent; an explicit value
-    (udm or ocsf) is never changed. Same rule as install.sh (NAN-4903)."""
-    if env_file.values().get("NANO_SCHEMA_PROFILE", "").strip():
+    (udm or ocsf) is never changed, and nano/spool installs are always OCSF."""
+    vals = env_file.values()
+    if vals.get("NANO_SCHEMA_PROFILE", "").strip():
+        return False
+    raw_engine = vals.get("NANO_STORAGE_ENGINE", "").strip().lower()
+    if (
+        raw_engine in ("nanostore", "spool", "nano/spool", "nano-spool", "ocsf", "nano-ocsf")
+        or vals.get("NANO_STORAGE_INPLACE") == "1"
+        or bool(vals.get("NANO_OCSF_DATA_DIR", "").strip())
+        or "docker-compose.inplace-nanostore.yml" in vals.get("NANO_COMPOSE_OVERLAYS", "").split()
+    ):
         return False
     env_file.replace("NANO_SCHEMA_PROFILE", "udm")
     return True
@@ -1340,16 +1405,20 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def semver(value: str) -> tuple[int, int, int]:
+def semver(value: str) -> tuple[int, int, int, int, int]:
     match = SEMVER_RE.fullmatch(value.strip())
     if not match:
-        raise UpgradeError(f"invalid release version {value!r}; expected X.Y.Z")
-    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+        raise UpgradeError(f"invalid release version {value!r}; expected X.Y.Z[-rc.N]")
+    major, minor, patch, rc = match.groups()
+    if rc is not None:
+        return (int(major), int(minor), int(patch), 0, int(rc))
+    return (int(major), int(minor), int(patch), 1, 0)
 
 
 def canonical_version(value: str) -> str:
-    parsed = semver(value)
-    return ".".join(str(part) for part in parsed)
+    major, minor, patch, is_ga, rc = semver(value)
+    base = f"{major}.{minor}.{patch}"
+    return base if is_ga else f"{base}-rc.{rc}"
 
 
 def json_object(value: Any, label: str) -> dict[str, Any]:
@@ -2492,6 +2561,275 @@ def check_backup_output_writable(output: pathlib.Path) -> str:
     return f"{output} will be created under {ancestor}"
 
 
+# NAN-6132: the upgrade's backup step runs `scripts/nano backup --key-file KEY`
+# with NANO_BACKUP_SIGNING_KEY from the same environment. These helpers run
+# the same key checks in preflight (dry run included), so a key the backup
+# would refuse fails before anything changes, with the fix spelled out. They
+# never print, log or return key material: openssl output is compared in
+# memory and dropped.
+BACKUP_KEYS_DIR = ".nano-backup/keys"
+
+
+def _this_user() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        return str(os.getuid())
+
+
+def _owner_name(uid: int) -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_name
+    except (ImportError, KeyError):
+        return f"uid {uid}"
+
+
+def _openssl(arguments: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+    """openssl with no terminal: stdin is /dev/null and an encrypted private
+    key gets an empty passphrase instead of a prompt (an unattended backup
+    cannot answer one either). The caller never prints the output."""
+    try:
+        return subprocess.run(
+            ["openssl", *arguments], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=False,
+        )
+    except FileNotFoundError as error:
+        raise UpgradeError(
+            "OpenSSL is not installed on this host, and the backup needs it. "
+            "Install it (for example: sudo apt-get install openssl), then run the upgrade again"
+        ) from error
+    except subprocess.TimeoutExpired as error:
+        raise UpgradeError("openssl did not answer within 60 seconds while reading the backup key") from error
+
+
+def _has_certificate(path: pathlib.Path) -> bool:
+    return _openssl(["x509", "-in", str(path), "-noout"]).returncode == 0
+
+
+def _has_private_key(path: pathlib.Path) -> bool:
+    return _openssl(["pkey", "-in", str(path), "-noout", "-passin", "pass:"]).returncode == 0
+
+
+def _private_key_matches_certificate(path: pathlib.Path) -> bool:
+    """Whether the file's first private key belongs to its first certificate
+    (scripts/nano signs with that key and ships that certificate)."""
+    private = _openssl(["pkey", "-in", str(path), "-pubout", "-passin", "pass:"])
+    public = _openssl(["x509", "-in", str(path), "-pubkey", "-noout"])
+    return (
+        private.returncode == 0 and public.returncode == 0
+        and private.stdout.strip() != b"" and private.stdout.strip() == public.stdout.strip()
+    )
+
+
+def looks_like_key_text(value: str) -> bool:
+    """NAN-6132 review P1-2: a value that is key or certificate text rather
+    than a path (pasted with $(cat ...)). Never echo such a value."""
+    return (
+        "-----BEGIN" in value or "-----END" in value
+        or any(character in value for character in "\n\r\x00") or len(value) > 4096
+    )
+
+
+def not_a_path_error(label: str, how_to_pass: str) -> UpgradeError:
+    return UpgradeError(
+        f"the value given for {label} is not a file path: it looks like key text. Pass the path to "
+        f"the key file instead ({how_to_pass}). The value is not shown here"
+    )
+
+
+def _require_private_0600_file(path: pathlib.Path, label: str, how_to_pass: str) -> None:
+    """scripts/nano validate_regular_0600, with the fix in the message: a
+    regular file (not a symbolic link), owned by the user the upgrade runs
+    as, mode 600."""
+    if looks_like_key_text(str(path)):
+        raise not_a_path_error(label, how_to_pass)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise UpgradeError(
+            f"{label} was not found at {path}. Check the path ({how_to_pass}). "
+            "If the key is on another computer, copy it to this server first"
+        ) from None
+    except OSError as error:
+        raise UpgradeError(
+            f"cannot read {label} at {path} ({error.strerror or error}). "
+            f"Make sure {_this_user()} can open that folder"
+        ) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise UpgradeError(
+            f"{label} at {path} is a symbolic link, and the backup refuses links. "
+            "Pass the real file's path instead"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise UpgradeError(f"{label} at {path} is not a regular file. Pass the key file itself")
+    user = _this_user()
+    if info.st_uid != os.getuid():
+        raise UpgradeError(
+            f"{label} at {path} is owned by {_owner_name(info.st_uid)}, but the upgrade runs as {user}, "
+            f"and the backup only uses a key its own user owns. Fix: sudo chown {user} {shlex.quote(str(path))} "
+            f"&& sudo chmod 600 {shlex.quote(str(path))} (or run the upgrade as {_owner_name(info.st_uid)})"
+        )
+    mode = stat.S_IMODE(info.st_mode)
+    if mode != 0o600:
+        raise UpgradeError(
+            f"{label} at {path} has mode {mode:o}, and the backup needs mode 600 (only {user} can read it). "
+            f"Fix: chmod 600 {shlex.quote(str(path))}"
+        )
+    if not os.access(path, os.R_OK):
+        raise UpgradeError(f"{user} cannot read {label} at {path}. Fix: chmod 600 {shlex.quote(str(path))}")
+
+
+def check_backup_key(
+    key: pathlib.Path, signing_key: str, install_dir: pathlib.Path,
+) -> str:
+    """NAN-6132: the checks `scripts/nano backup` runs on its key
+    (validate_key_file KEY encrypt + resolve_signer), before anything changes.
+
+    ``key`` is the path the backup step will get (already resolved, as the
+    upgrade resolves it); ``signing_key`` is NANO_BACKUP_SIGNING_KEY exactly as
+    the backup will read it (empty when unset). Returns a short PASS detail;
+    raises UpgradeError with the fix. Never includes key material."""
+    _require_private_0600_file(key, "the backup key", "--backup-key-file or NANO_BACKUP_KEY_FILE")
+    if not _has_certificate(key):
+        raise UpgradeError(
+            f"the backup key at {key} has no PEM certificate, so the backup cannot encrypt to it. "
+            "Pass the certificate file backups are encrypted to: with automatic backups that is "
+            f"{install_dir / BACKUP_KEYS_DIR / 'recipient.crt'}"
+        )
+    if signing_key:
+        signer = pathlib.Path(signing_key)
+        _require_private_0600_file(signer, "the backup signing key (NANO_BACKUP_SIGNING_KEY)", "NANO_BACKUP_SIGNING_KEY")
+        if not _has_private_key(signer):
+            raise UpgradeError(
+                f"the backup signing key at {signer} (NANO_BACKUP_SIGNING_KEY) has no usable private key "
+                "(or it is protected by a passphrase, which the backup cannot enter). With automatic backups, "
+                f"set NANO_BACKUP_SIGNING_KEY={shlex.quote(str(install_dir / BACKUP_KEYS_DIR / 'signing.pem'))}"
+            )
+        if not _has_certificate(signer):
+            raise UpgradeError(
+                f"the backup signing key at {signer} (NANO_BACKUP_SIGNING_KEY) has no certificate next to its "
+                "private key. Use the signing.pem file that scripts/nano backup-keygen wrote; it holds both"
+            )
+        if not _private_key_matches_certificate(signer):
+            raise UpgradeError(
+                f"the private key in the backup signing key at {signer} (NANO_BACKUP_SIGNING_KEY) does not "
+                "belong to the certificate in the same file, so restores could not verify the backup. Use the "
+                "signing.pem file that scripts/nano backup-keygen wrote, unchanged"
+            )
+        return f"{key.name}: certificate present; signs with NANO_BACKUP_SIGNING_KEY ({signer.name})"
+    if _has_private_key(key):
+        if not _private_key_matches_certificate(key):
+            raise UpgradeError(
+                f"the private key in the backup key at {key} does not belong to the certificate in the same "
+                "file, so restores could not verify the backup. Pass the file unchanged, as "
+                "scripts/nano backup-keygen wrote it"
+            )
+        return f"{key.name}: certificate present; signs with its own private key"
+    default_signer = install_dir / BACKUP_KEYS_DIR / "signing.pem"
+    example = (
+        f"NANO_BACKUP_SIGNING_KEY={shlex.quote(str(default_signer))}" if default_signer.is_file()
+        else "NANO_BACKUP_SIGNING_KEY=<path to signing.pem>"
+    )
+    raise UpgradeError(
+        f"the backup key at {key} holds only a certificate, so the backup also needs the signing key, and "
+        "NANO_BACKUP_SIGNING_KEY is not set. Fix: put it in front of the command, for example "
+        f"{example} scripts/nano upgrade ... --backup-key-file {shlex.quote(str(key))}"
+    )
+
+
+def missing_backup_key_detail(install_dir: pathlib.Path) -> str:
+    """NAN-6132: the real run stops at the backup with "backup is mandatory"
+    when no key is given; the dry run now says so first, with the command.
+    Never suggests making a new key: the upgrade's backup must use the key
+    the saved recovery key can restore (live docs: "Never make a new key for
+    an upgrade")."""
+    keys = install_dir / BACKUP_KEYS_DIR
+    if (keys / "recipient.crt").is_file() and (keys / "signing.pem").is_file():
+        how = (
+            "This install has automatic backups, so add these to the upgrade command: "
+            f"NANO_BACKUP_SIGNING_KEY={shlex.quote(str(keys / 'signing.pem'))} in front of scripts/nano upgrade, "
+            f"and --backup-key-file {shlex.quote(str(keys / 'recipient.crt'))} after it"
+        )
+    else:
+        how = (
+            "Find the backup key this install already uses: a key made with scripts/nano backup-keygen "
+            "--output is wherever you saved it (nano does not record where). Add it to the upgrade command "
+            "with --backup-key-file <path to that key file>. Never make a new key for an upgrade: the "
+            "upgrade's backup must use the same key as your other backups. If you cannot find your key, "
+            "stop, do not upgrade, and contact nano support"
+        )
+    return (
+        "no backup key was given, and the upgrade backs up PostgreSQL and the configuration before it "
+        f"changes anything. {how}"
+    )
+
+
+def recovery_keys_left_on_host(
+    install_dir: pathlib.Path, key_dirs: Iterable[pathlib.Path] = (),
+) -> list[pathlib.Path]:
+    """NAN-6135: recovery-key.pem files still next to a recipient.crt on this
+    host (the install's key folder, and the folder of the key the upgrade was
+    given). Best effort: a folder this user cannot read finds nothing."""
+    found: list[pathlib.Path] = []
+    for folder in [install_dir / BACKUP_KEYS_DIR, *key_dirs]:
+        recovery = folder / "recovery-key.pem"
+        with contextlib.suppress(OSError):
+            if recovery.is_file() and (folder / "recipient.crt").exists() and recovery not in found:
+                found.append(recovery)
+    return found
+
+
+# NAN-6135: the off-server copy check, the same commands as the live upgrade
+# docs ("Find the backup key you already use"). It proves the copy holds the
+# private key for recipient.crt plus both certificates restore needs, and
+# prints only match or MISMATCH, never a key. Keep in step with install.sh
+# and scripts/nano-backup-scheduler.py (scripts/tests checks all three).
+RECOVERY_KEY_CHECK_LINES = (
+    "chmod 600 recovery-key.pem",
+    "a=$(openssl pkey -in recovery-key.pem -pubout 2>/dev/null)",
+    "b=$(openssl x509 -in recipient.crt -noout -pubkey 2>/dev/null)",
+    "if [ -n \"$a\" ] && [ \"$a\" = \"$b\" ] && [ \"$(grep -c -e '-----BEGIN' recovery-key.pem)\" = 3 ]; then",
+    "  echo match",
+    "else",
+    "  echo MISMATCH",
+    "fi",
+)
+
+
+def recovery_key_warning(path: pathlib.Path) -> str:
+    """NAN-6135: the WARN row's one line. The steps are a Check note."""
+    return (
+        f"the backup recovery key is still on this server ({path}). It is the only key that can decrypt "
+        "your backups. The upgrade does not need it here. The steps to copy it off and check the copy "
+        "are printed below the table"
+    )
+
+
+def recovery_key_steps(path: pathlib.Path, user: str = "<user>") -> str:
+    """NAN-6135: copy the recovery key off the server, prove the copy works,
+    and only then (optionally) remove the server copy. Never deleted for the
+    operator: it can be their only copy."""
+    recovery = shlex.quote(str(path))
+    recipient = shlex.quote(str(path.parent / "recipient.crt"))
+    check = "\n".join(f"       {line}" for line in RECOVERY_KEY_CHECK_LINES)
+    return "\n".join((
+        f"  The backup recovery key is still on this server: {path}",
+        "  It is the only key that can decrypt your backups, so anyone who copies this server's files",
+        "  can read every backup while it is here. Backups and upgrades do not need it on this server.",
+        "  1. On another computer, in a folder only you can read, copy it and its certificate",
+        "     (the certificate is not secret):",
+        f"       scp {user}@<server>:{recovery} {user}@<server>:{recipient} .",
+        "  2. In that folder, check the copy. It prints match or MISMATCH and never prints a key:",
+        check,
+        "  3. Keep the copy somewhere safe, such as a vault, as well. Only when the copy prints match and",
+        "     is stored safely, you can remove the server copy. This cannot be undone: if your copy is",
+        "     lost or wrong, no backup can ever be restored. If you are not sure, leave it where it is.",
+        f"       rm {recovery}",
+    ))
+
+
 def legacy_backup_retention_check(
     backup_output: str | None, install_dir: pathlib.Path,
 ) -> Check:
@@ -3171,6 +3509,11 @@ class Check:
     passed: bool
     detail: str
     node: str = "local"
+    # NAN-6135: a passed check that still needs the operator's attention
+    # (printed as WARN, counted as a pass; it never stops the upgrade).
+    warning: bool = False
+    # NAN-6135: multi-line steps printed once below the table (not in it).
+    note: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -3603,10 +3946,25 @@ class LocalOps:
             and bridge.get("state") in {"started", "image-tag-published"}
         ):
             self._legacy_bridge_rollout = True
+        raw_engine = (
+            self.env.get("NANO_STORAGE_ENGINE")
+            or self.role_env.get("NANO_STORAGE_ENGINE")
+            or ""
+        ).strip().lower()
+        if raw_engine in ("nanostore", "spool", "nano/spool", "nano-spool", "ocsf", "nano-ocsf") or (
+            self.env.get("NANO_STORAGE_INPLACE") == "1"
+            or bool((self.env.get("NANO_OCSF_DATA_DIR") or "").strip())
+        ):
+            self.storage_engine = "nanostore"
+        else:
+            self.storage_engine = "clickhouse"
         canonical_version_value = self.env.get("NANO_VERSION", "")
         canonical_ready = bool(
             canonical_version_value
-            and (self.install_dir / "docker-compose.opensource.yml").is_file()
+            and (
+                (self.install_dir / "docker-compose.opensource.yml").is_file()
+                or (self.storage_engine == "nanostore" and self._nanostore_compose_file() is not None)
+            )
         )
         if not self.role_env and not canonical_ready:
             try:
@@ -3623,12 +3981,17 @@ class LocalOps:
                 raise UpgradeError(str(error)) from error
         self.roles = frozenset(filter(None, self.role_env.get("NANO_ROLE_PROFILES", "").split(",")))
         if not self.roles:
-            self.roles = frozenset({"clickhouse", "postgres", "ingest", "app"})
+            if self.storage_engine == "nanostore":
+                self.roles = frozenset({"postgres", "ingest", "app"})
+            else:
+                self.roles = frozenset({"clickhouse", "postgres", "ingest", "app"})
             # NAN-5434: a single node's optional monitoring profile is the
             # monitoring role, rolled (and its floor charged) as on a cluster's
             # monitoring host. install.sh sizes it the same way.
             if self._enabled_profiles() & {"monitoring", "*"}:
                 self.roles = self.roles | {"monitoring"}
+        elif self.storage_engine == "nanostore":
+            self.roles = self.roles - frozenset({"clickhouse", "keeper"})
         # NAN-5214: a Patroni member when the inventory has 2+ postgres hosts.
         self.pg_ha = self.role_env.get("NANO_POSTGRES_HA") == "true"
         self.pg_service = "postgres-ha" if self.pg_ha else "postgres"
@@ -3647,8 +4010,28 @@ class LocalOps:
         else:
             self.edition = self.env.get("NANO_EDITION", "open")
             self.version = canonical_version(self.env.get("NANO_VERSION", ""))
-            self.schema_profile = self.env.get("NANO_SCHEMA_PROFILE", "udm")
+            default_schema = "ocsf" if self.storage_engine == "nanostore" else "udm"
+            self.schema_profile = self.env.get("NANO_SCHEMA_PROFILE", default_schema)
         self.compose_args = self._compose_args()
+
+    def _nanostore_compose_file(self) -> pathlib.Path | None:
+        topo = (self.env.get("NANO_NANOSTORE_TOPOLOGY") or "").strip().lower()
+        candidates: list[pathlib.Path] = []
+        if topo in ("multivm", "multi-vm"):
+            candidates += [
+                self.install_dir / "deploy/compose/docker-compose.nanostore-multivm.yml",
+                self.install_dir / "docker-compose.nanostore-multivm.yml",
+            ]
+        candidates += [
+            self.install_dir / "deploy/compose/docker-compose.nanostore.yml",
+            self.install_dir / "docker-compose.nanostore.yml",
+            self.install_dir / "deploy/compose/docker-compose.nanostore-multivm.yml",
+            self.install_dir / "docker-compose.nanostore-multivm.yml",
+        ]
+        for path in candidates:
+            if path.is_file() and not path.is_symlink():
+                return path
+        return None
 
     def _enabled_profiles(self) -> frozenset[str]:
         """The Compose profiles this host enables (COMPOSE_PROFILES, the
@@ -3764,7 +4147,25 @@ class LocalOps:
                 "-f", str(compose),
             ]
         else:
-            compose = self.install_dir / "docker-compose.opensource.yml"
+            compose = None
+            overlays = self.env.get("NANO_COMPOSE_OVERLAYS", "").split()
+            inplace_flag = self.env.get("NANO_STORAGE_INPLACE") == "1"
+            has_inplace_overlay = "docker-compose.inplace-nanostore.yml" in overlays
+            if inplace_flag and not has_inplace_overlay:
+                raise UpgradeError(
+                    "NANO_STORAGE_INPLACE=1 is set in .env, but NANO_COMPOSE_OVERLAYS is missing "
+                    "docker-compose.inplace-nanostore.yml. Refusing to fall back to bare ClickHouse "
+                    "Compose; restore docker-compose.inplace-nanostore.yml in NANO_COMPOSE_OVERLAYS "
+                    "or complete rollback with ./install.sh --rollback-to-clickhouse."
+                )
+            inplace_nanostore = inplace_flag or has_inplace_overlay
+            if (
+                getattr(self, "storage_engine", "clickhouse") == "nanostore"
+                and not inplace_nanostore
+            ):
+                compose = self._nanostore_compose_file()
+            if compose is None:
+                compose = self.install_dir / "docker-compose.opensource.yml"
             if not compose.is_file():
                 raise UpgradeError("single-node compose file is missing")
             arguments = self._with_preserved_compose_overlays([
@@ -3808,6 +4209,8 @@ class LocalOps:
         if getattr(self, "_vector_native_pki_checked", False):
             return
         self._vector_native_pki_checked = True
+        if getattr(self, "storage_engine", "clickhouse") == "nanostore":
+            return
         helper = self.install_dir / "scripts/lib/vector-native-pki.sh"
         role_env = getattr(self, "role_env", None) or {}
         if getattr(self, "legacy_layout", None) is not None or not helper.is_file():
@@ -4072,7 +4475,11 @@ class LocalOps:
         only: role-split hosts re-render their sizing with
         render-inventory.py. Best effort: any sizing failure keeps the
         installed sizing with a warning. Returns the keys added (names only)."""
-        if getattr(self, "role_env", None) or getattr(self, "legacy_layout", None) is not None:
+        if (
+            getattr(self, "role_env", None)
+            or getattr(self, "legacy_layout", None) is not None
+            or getattr(self, "storage_engine", "clickhouse") == "nanostore"
+        ):
             return []
         if not (self.install_dir / RESOURCE_SIZING_SCRIPT).is_file():
             return []
@@ -4124,8 +4531,34 @@ class LocalOps:
         eprint(small_postgres_pool_warning(
             limit, int(plan["NANO_PG_BUDGET_FLOOR_MIB"]), pools,
             operator_line=key_set_by_operator(lines, "POSTGRES_MEM_LIMIT"),
+            install_dir=self.install_dir, fresh_mib=self._fresh_postgres_limit_mib(),
+            has_sizing_block=any(line.strip().startswith(SIZING_BLOCK_END) for line in lines),
+            git_checkout=(self.install_dir / ".git").exists(),
         ))
         return True
+
+    def _fresh_postgres_limit_mib(self) -> int | None:
+        """NAN-6133: the POSTGRES_MEM_LIMIT an install.sh re-run writes into
+        the sizing block on this host, from the host facts the install
+        recorded (no Docker probe). None when unknown; best effort."""
+        recorded = [
+            self.env.get(key, "").strip()
+            for key in ("NANO_DETECTED_CPU_CORES", "NANO_DETECTED_MEMORY_MIB", "VECTOR_DATA_CAPACITY_BYTES")
+        ]
+        if not all(value.isdigit() and int(value) > 0 for value in recorded):
+            return None
+        environment = dict(os.environ)
+        environment["NANO_SKIP_HOST_MINIMUMS"] = "1"
+        environment["NANO_VECTOR_DATA_STORAGE_MODE"] = "named"
+        try:
+            values, _ = self._run_sizing(
+                ["--cpu", recorded[0], "--memory-mib", recorded[1],
+                 "--vector-data-capacity-bytes", recorded[2]],
+                environment,
+            )
+        except (UpgradeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+        return memory_limit_mib(values.get("POSTGRES_MEM_LIMIT", ""))
 
     def _run_sizing(self, extra: Sequence[str], environment: dict[str, str]) -> tuple[dict[str, str], str]:
         """resource-sizing.sh with install.sh's arguments: (values, stdout)."""
@@ -4240,6 +4673,8 @@ class LocalOps:
         """NAN-5435: render the allow-list to a private candidate, gate it
         (Agent Lane overlap), then install it in place (Compose bind-mounts the
         file; ClickHouse reloads it within seconds)."""
+        if getattr(self, "storage_engine", "clickhouse") == "nanostore":
+            return "skipped (nanostore)"
         script = self.install_dir / "scripts/lib/clickhouse_networks.py"
         users = self.install_dir / "clickhouse/users.d/nanosiem-users.xml"
         if not script.is_file() or not users.is_file():
@@ -4508,13 +4943,16 @@ class LocalOps:
         is network_pin_apply, after the rollout."""
         if not self._network_pin_owned():
             return {"action": "skipped"}
+        is_nanostore = getattr(self, "storage_engine", "clickhouse") == "nanostore"
         if not self._network_pin_helpers():
             eprint("warning: scripts/lib/network-pin.sh is missing; nano's Compose network is not pinned.")
-            if self.env.get("NANO_COMPOSE_SUBNET"):
+            if not is_nanostore and self.env.get("NANO_COMPOSE_SUBNET"):
                 raise UpgradeError(
                     "NANO_COMPOSE_SUBNET is recorded but scripts/lib/network-pin.sh is missing; "
                     "refusing to widen the ClickHouse allow-list to the Docker pools"
                 )
+            if is_nanostore:
+                return {"action": "skipped", "allow_list": "skipped (nanostore)"}
             return {"action": "skipped", "allow_list": self._render_clickhouse_networks("")}
         plan = self._network_pin("plan")
         failure = self._network_pin_failure(plan)
@@ -4526,10 +4964,15 @@ class LocalOps:
                 self.env["NANO_COMPOSE_SUBNET"] = plan["subnet"]
             eprint(f"nano's Compose network {plan['network']} is pinned to {plan['subnet']}")
         else:
-            eprint(
-                f"warning: nano's Compose network is not pinned ({plan['reason'] or 'unknown reason'}); "
-                "ClickHouse keeps admitting Docker's address pools."
-            )
+            if is_nanostore:
+                eprint(f"warning: nano's Compose network is not pinned ({plan['reason'] or 'unknown reason'}).")
+            else:
+                eprint(
+                    f"warning: nano's Compose network is not pinned ({plan['reason'] or 'unknown reason'}); "
+                    "ClickHouse keeps admitting Docker's address pools."
+                )
+        if is_nanostore:
+            return {**plan, "allow_list": "skipped (nanostore)"}
         return {**plan, "allow_list": self._render_clickhouse_networks(plan["subnet"])}
 
     def network_pin_apply(self, timeout: int, resumed: bool = False) -> dict[str, Any]:
@@ -4559,20 +5002,45 @@ class LocalOps:
                     )
                 self.compose(["up", "-d", "--pull", "missing"], timeout=timeout)
             return plan
+        is_nanostore = getattr(self, "storage_engine", "clickhouse") == "nanostore"
         if plan["action"] == "replace":
-            eprint(
-                f"Moving every service onto nano's pinned network {plan['network']} "
-                f"({plan['subnet']}): draining Vector and stopping the stack first"
-            )
+            if is_nanostore:
+                eprint(
+                    f"Moving every service onto nano's pinned network {plan['network']} "
+                    f"({plan['subnet']}): stopping the stack first"
+                )
+            else:
+                eprint(
+                    f"Moving every service onto nano's pinned network {plan['network']} "
+                    f"({plan['subnet']}): draining Vector and stopping the stack first"
+                )
         else:
-            eprint(
-                "Your Compose files manage nano's network now: draining Vector and stopping "
-                f"the stack to retire the pinned {plan['network']}"
-            )
-        # The same drain the ingest rollout does before it stops Vector: every
-        # buffered event is delivered before `down`.
-        self._close_single_node_ingest()
-        self._drain_vector(min(timeout, 300))
+            if is_nanostore:
+                eprint(
+                    "Your Compose files manage nano's network now: stopping the stack to "
+                    f"retire the pinned {plan['network']}"
+                )
+            else:
+                eprint(
+                    "Your Compose files manage nano's network now: draining Vector and stopping "
+                    f"the stack to retire the pinned {plan['network']}"
+                )
+        if is_nanostore:
+            running_all = self.compose(
+                ["--profile", "*", "ps", "--status", "running", "--services"],
+                timeout=30, check=False,
+            ).stdout.split()
+            if "clickhouse" in running_all:
+                eprint(
+                    "note: ClickHouse is still running for historical backfill; deferring "
+                    "Compose network replacement so backfill is not interrupted."
+                )
+                return {**plan, "action": "deferred-backfill"}
+        else:
+            # The same drain the ingest rollout does before it stops Vector: every
+            # buffered event is delivered before `down`.
+            self._close_single_node_ingest()
+            self._drain_vector(min(timeout, 300))
         applied = self._network_pin("apply")
         self.compose(["up", "-d", "--pull", "missing"], timeout=timeout)
         # `down` recreated nginx (its tmpfs marker is gone): ingest is open.
@@ -4589,6 +5057,35 @@ class LocalOps:
             base = ["docker", "compose"]
         return shlex.join([*base, *arguments])
 
+    def _compose_subprocess_env(self, env: dict[str, str] | None) -> dict[str, str] | None:
+        """Keep exported shell vars (e.g. NANO_VERSION after `source .env`) from
+        overriding `--env-file <install>/.env` in child `docker compose` calls."""
+        if env is not None:
+            return env
+        never_scrub = {
+            "PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL",
+            "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH", "COMPOSE_PROFILES",
+        }
+        scrub_keys = (
+            set(getattr(self, "env", None) or ())
+            | set(getattr(self, "role_env", None) or ())
+            | {
+                "NANO_VERSION", "NANO_IMAGE_PREFIX", "NANO_EDITION",
+                "NANO_STORAGE_ENGINE", "NANO_STORAGE_INPLACE", "NANO_OCSF_DATA_DIR",
+                "NANO_NANOSTORE_TOPOLOGY", "NANO_COMPOSE_OVERLAYS",
+                "NANO_SCHEMA_PROFILE", "NANO_TIERING", "NANO_COMPOSE_SUBNET",
+                "NANO_NGINX_CONF", "IMAGE_TAG",
+            }
+        ) - never_scrub
+        leaked = [key for key in scrub_keys if key in os.environ]
+        if not leaked:
+            return None
+        cleaned = dict(os.environ)
+        for key in leaked:
+            cleaned.pop(key, None)
+        return cleaned
+
     def compose(
         self, arguments: Sequence[str], *, timeout: int = 120,
         input_text: str | None = None, check: bool = True,
@@ -4599,7 +5096,7 @@ class LocalOps:
             self._ensure_vector_native_pki()
         return self.runner.run(
             [*self.compose_args, *arguments], timeout=timeout,
-            input_text=input_text, check=check, env=env,
+            input_text=input_text, check=check, env=self._compose_subprocess_env(env),
         )
 
     def _safe_service_failure(self, result: subprocess.CompletedProcess[str]) -> str:
@@ -4658,12 +5155,20 @@ class LocalOps:
     def _service_exists(self, service: str) -> bool:
         return service in self._configured_services()
 
-    def _running_services(self, candidates: Iterable[str]) -> list[str]:
+    def _running_services(
+        self, candidates: Iterable[str], *, include_restarting: bool = False,
+    ) -> list[str]:
         allowed = list(dict.fromkeys(candidates))
-        result = self.compose(
-            ["--profile", "*", "ps", "--status", "running", "--services"],
-            timeout=30,
-        )
+        args = ["--profile", "*", "ps", "--status", "running"]
+        if include_restarting:
+            # Lifecycle-selection sites (app rollout, app backup quiesce, jobs drain-stop)
+            # include `restarting` so a crash-looping service (for example `nano-jobs` after
+            # an interrupted prior upgrade) is still stopped and recreated onto the target
+            # release rather than silently left on the old image. Exec/readiness probes keep
+            # the default strict `--status running`.
+            args.extend(["--status", "restarting"])
+        args.append("--services")
+        result = self.compose(args, timeout=30)
         running = set(result.stdout.split())
         return [service for service in allowed if service in running]
 
@@ -4681,13 +5186,23 @@ class LocalOps:
             candidates = list(BACKUP_WRITER_SERVICES)
         else:
             candidates = list(INGEST_SERVICES)
-        return {"role": role, "services": self._running_services(candidates)}
+        return {
+            "role": role,
+            "services": self._running_services(candidates, include_restarting=(role == "app")),
+        }
 
     def api_mutation_fence_capable(self) -> bool:
-        if "app" not in self.roles or not self._service_exists("nano-api"):
+        if "app" not in self.roles:
+            return False
+        running_api = self._running_services(("nano-api", "nanosiem-api"))
+        api_svc = running_api[0] if running_api else next(
+            (s for s in ("nano-api", "nanosiem-api") if self._service_exists(s)),
+            None,
+        )
+        if api_svc is None:
             return False
         result = self.compose(
-            ["exec", "-T", "nano-api", "test", "-f", BACKUP_MUTATION_CAPABILITY],
+            ["exec", "-T", api_svc, "test", "-f", BACKUP_MUTATION_CAPABILITY],
             timeout=30, check=False,
         )
         return result.returncode == 0
@@ -6091,17 +6606,31 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
+    def _restore_previous_inplace_overlay(self) -> bool:
+        """Restore docker-compose.inplace-nanostore.yml.previous saved by prepare()."""
+        overlay_name = "docker-compose.inplace-nanostore.yml"
+        prev = self.install_dir / f"{overlay_name}.previous"
+        dst = self.install_dir / overlay_name
+        if prev.is_symlink() or not prev.is_file():
+            return False
+        if dst.is_symlink():
+            raise UpgradeError(f"{overlay_name} must not be a symbolic link")
+        os.replace(prev, dst)
+        self.compose_args = self._compose_args()
+        return True
+
     def restore_previous_render(self, run_id: str) -> bool:
         """Rollback: put back the render the upgrade retired (same rename
         discipline, so the running containers keep their view)."""
+        restored_overlay = self._restore_previous_inplace_overlay()
         retained = self.install_dir / ".nano-generated.previous"
         retained_env = self.install_dir / ".nano-role.env.previous"
         marker = self.install_dir / ".nano-generated.previous.json"
         if not getattr(self, "role_env", None) or not marker.is_file() or not retained.is_dir():
-            return False
+            return restored_overlay
         value = read_json(marker)
         if value.get("run_id") != run_id or value.get("state") != "retained":
-            return False
+            return restored_overlay
         output = self.install_dir / ".nano-generated"
         env_output = self.install_dir / ".nano-role.env"
         rolled_back = self.install_dir / ".nano-generated.rolled-back"
@@ -6419,6 +6948,34 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             detail = lines[-1][:300] if lines else f"exit {result.returncode}"
             raise UpgradeError(f"{kind} hook failed for {self.host_name}: {detail}")
 
+    def _backup_key_checks(self) -> list[Check]:
+        """NAN-6132: the backup key, checked as `scripts/nano backup` will
+        check it on this host. The coordinator names the key only on the
+        host(s) that write a backup component in this run. NANO_BACKUP_SIGNING_KEY
+        comes from this process's environment, which the backup inherits.
+        NAN-6135: a WARN row (never a failure, never a deletion: it may be
+        the only copy) while the recovery key sits next to the certificate."""
+        checks: list[Check] = []
+        backup_key_file = str(getattr(self, "backup_key_file", "") or "")
+        if backup_key_file:
+            try:
+                checks.append(Check("backup-key", True, check_backup_key(
+                    pathlib.Path(backup_key_file),
+                    os.environ.get("NANO_BACKUP_SIGNING_KEY", ""),
+                    self.install_dir,
+                ), self.host_name))
+            except (UpgradeError, OSError, ValueError) as error:
+                checks.append(Check("backup-key", False, str(error), self.host_name))
+        for recovery in recovery_keys_left_on_host(
+            self.install_dir,
+            [pathlib.Path(backup_key_file).parent] if backup_key_file else [],
+        ):
+            checks.append(Check(
+                "recovery-key", True, recovery_key_warning(recovery), self.host_name, warning=True,
+                note=recovery_key_steps(recovery, _this_user()),
+            ))
+        return checks
+
     def preflight(
         self, manifest: dict[str, Any], bundle: pathlib.Path,
         require_lb_hooks: bool = False, prepared: bool = False,
@@ -6436,9 +6993,16 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         # graph the stack actually runs (HTTPS stays on).
         if not getattr(self, "role_env", None) and getattr(self, "legacy_layout", None) is None:
             check("compose-overlays", self._record_running_overlays)
+        cutover_state_path = self.install_dir / ".cutover-state.json"
+        if cutover_state_path.exists() or cutover_state_path.is_symlink():
+            def check_cutover_state() -> str:
+                refuse_during_cutover(self.install_dir)
+                return "storage cutover journal is in a terminal state"
+            check("storage-cutover-state", check_cutover_state)
         check("disk", lambda: self._check_disk(manifest, bundle, prepared))
+        is_nanostore = getattr(self, "storage_engine", "clickhouse") == "nanostore"
         # NAN-5566: before anything stops Vector (the backup does first).
-        if getattr(self, "legacy_layout", None) is None:
+        if getattr(self, "legacy_layout", None) is None and not is_nanostore:
             check("senders-paused", self._check_senders_paused)
         # NAN-5285 F1: every host that writes a backup component (PostgreSQL
         # on whichever member leads at backup time; ClickHouse only with
@@ -6455,6 +7019,7 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
                     getattr(self, "backup_output", self.install_dir / "backups")
                 )),
             )
+        checks.extend(self._backup_key_checks())
         if manifest.get("source") == "registry":
             check(
                 "control-tree",
@@ -6518,18 +7083,19 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         # NAN-5521: a host process (not a container) on :6000, which this
         # release publishes on every interface by default, fails vector-netns
         # mid-rollout and stops all ingest. Refuse before anything changes.
-        check("vector-native-port", self._check_vector_native_port)
+        if not is_nanostore:
+            check("vector-native-port", self._check_vector_native_port)
         # NAN-5411: an extracted release package replaces tenzir/pipeline.tql;
         # refuse before the rollout recreates Tenzir over an edited one.
         check("tenzir-pipeline", self._check_tenzir_pipeline)
         # Role-split only: a single-node stack serves Vector its config from a
         # shared volume (NANO_VECTOR_CONFIG_DELIVERY=off), never over HTTP.
-        if getattr(self, "role_env", None) and self.roles.intersection({"app", "ingest"}):
+        if not is_nanostore and getattr(self, "role_env", None) and self.roles.intersection({"app", "ingest"}):
             check(
                 "vector-config-delivery",
                 lambda: check_vector_config_delivery_credential(self.env_file.values()),
             )
-        if self.roles.intersection({"app", "ingest"}):
+        if not is_nanostore and self.roles.intersection({"app", "ingest"}):
             check(
                 "vector-install-token",
                 lambda: check_vector_install_token(
@@ -6540,7 +7106,8 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         # generates the key in prepare). The hosts that use it: nano-api on
         # app hosts, the gate on ClickHouse hosts.
         if (
-            getattr(self, "role_env", None)
+            not is_nanostore
+            and getattr(self, "role_env", None)
             and (
                 getattr(self, "edition", "") or self.env_file.values().get("NANO_EDITION", "")
             ) == "enterprise"
@@ -6550,12 +7117,13 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
                 "agentlane-gate-token",
                 lambda: check_agentlane_gate_token(self.env_file.values()),
             )
-        check(
-            "clickhouse-workload-identities",
-            lambda: check_workload_identity_passwords(
-                self.env_file.values(), bool(getattr(self, "role_env", None)),
-            ),
-        )
+        if not is_nanostore:
+            check(
+                "clickhouse-workload-identities",
+                lambda: check_workload_identity_passwords(
+                    self.env_file.values(), bool(getattr(self, "role_env", None)),
+                ),
+            )
         if self.roles.intersection({"app", "ingest"}):
             check(
                 "enrichment-control-tree",
@@ -6598,7 +7166,7 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         self._take_lb_hook_calls()
         # NAN-5610: report (never fail on) root-owned dynamic files the api
         # cannot rewrite; the upgraded Vector's entrypoint re-owns them.
-        if getattr(self, "legacy_layout", None) is None:
+        if getattr(self, "legacy_layout", None) is None and not is_nanostore:
             check("vector-dynamic-ownership", self._check_dynamic_ownership)
         return checks
 
@@ -7549,6 +8117,7 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         rotated_install_token = False
         pinned_delivery_mode = False
         filled_sizing_keys: list[str] = []
+        inplace_nanostore_overlay: dict[str, Any] | None = None
         agentlane_gate: dict[str, Any] | None = None
         if getattr(self, "role_env", None):
             pinned_delivery_mode = pin_compatible_delivery_mode(self.env_file)
@@ -7565,17 +8134,23 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             # without them (one cluster-wide value, generated on the app host).
             # The coordinator generated any missing password before preflight
             # (backfill_single_node_env); this is a no-op unless prepare runs
-            # without it.
-            for key in backfill_workload_identity_passwords(self.env_file):
-                self.env[key] = self.env_file.values()[key]
-                eprint(f"note: generated {key} in .env (v2.0.28 ClickHouse workload identity).")
-            eprint(f"ClickHouse workload identities: {self._render_workload_users(self.env.get('NANO_COMPOSE_SUBNET', ''))}")
+            # without it. Skip ClickHouse workload identities & Vector sizing
+            # on pure nano/spool hosts.
+            if getattr(self, "storage_engine", "clickhouse") != "nanostore":
+                for key in backfill_workload_identity_passwords(self.env_file):
+                    self.env[key] = self.env_file.values()[key]
+                    eprint(f"note: generated {key} in .env (v2.0.28 ClickHouse workload identity).")
+                eprint(f"ClickHouse workload identities: {self._render_workload_users(self.env.get('NANO_COMPOSE_SUBNET', ''))}")
+            # Refresh the copied in-place nano/spool overlay from the newly extracted bundle
+            # before compose rollout so updated service limits and env reach already-cut-over hosts.
+            inplace_nanostore_overlay = self._refresh_inplace_nanostore_overlay()
             # NAN-5880: before the ClickHouse rollout, which recreates
             # ClickHouse into the clickhouse-netns anchor and starts the gate.
             agentlane_gate = self._prepare_agentlane_gate()
             # NAN-5669: after the bundle load (the sizer's disk probe runs the
             # release's pinned Vector image), before the ClickHouse rollout.
-            filled_sizing_keys = self.fill_missing_sizing_keys()
+            if getattr(self, "storage_engine", "clickhouse") != "nanostore":
+                filled_sizing_keys = self.fill_missing_sizing_keys()
             rotated_install_token = rotate_public_install_token(self.env_file)
             if rotated_install_token:
                 self.env["VECTOR_AUTH_TOKEN"] = self.env_file.values()["VECTOR_AUTH_TOKEN"]
@@ -7585,8 +8160,8 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
                     "ingest tokens keep working; senders still sending the public token get "
                     "HTTP 401 and need a named token (Ingestion > Ingest tokens)."
                 )
-        # NAN-5271: pin the profile an older install already runs before the
-        # new release's OCSF default can apply to it.
+        # NAN-5271: pin the profile an older ClickHouse install already runs before the
+        # new release's OCSF default can apply to it (never pins UDM on nano/spool).
         pinned_schema_profile = pin_legacy_schema_profile(self.env_file)
         if pinned_schema_profile:
             self.env["NANO_SCHEMA_PROFILE"] = "udm"
@@ -7610,8 +8185,45 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
             "pinned_schema_profile": pinned_schema_profile,
             "pruned_control_pins": pruned_control_pins,
             "filled_sizing_keys": filled_sizing_keys,
+            "inplace_nanostore_overlay": inplace_nanostore_overlay,
             "agentlane_gate": agentlane_gate,
         }
+
+    def _refresh_inplace_nanostore_overlay(self) -> dict[str, Any]:
+        """Refresh the install-root copy of docker-compose.inplace-nanostore.yml
+        from the newly extracted release bundle when active in NANO_COMPOSE_OVERLAYS."""
+        overlay_name = "docker-compose.inplace-nanostore.yml"
+        overlays = self.env.get("NANO_COMPOSE_OVERLAYS", "").split()
+        if overlay_name not in overlays:
+            return {"action": "skipped (not active)"}
+        src = self.install_dir / "deploy/compose" / overlay_name
+        dst = self.install_dir / overlay_name
+        if src.is_symlink() or not src.is_file():
+            return {"action": "skipped (bundle overlay missing)"}
+        if dst.is_symlink():
+            raise UpgradeError(f"{overlay_name} must not be a symbolic link")
+        src_bytes = src.read_bytes()
+        if dst.is_file() and dst.read_bytes() == src_bytes:
+            return {"action": "unchanged"}
+        if getattr(self, "dry_run", False):
+            return {"action": f"would refresh {overlay_name} from bundle (dry run)"}
+        if dst.is_file():
+            prev = self.install_dir / f"{overlay_name}.previous"
+            if not prev.is_symlink():
+                shutil.copy2(dst, prev)
+        tmp = self.install_dir / f".{overlay_name}.upgrade.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(src_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        self.compose_args = self._compose_args()
+        return {"action": "refreshed", "overlay": overlay_name}
 
     def _prepare_agentlane_gate(self) -> dict[str, Any]:
         """NAN-5880: wire the Agent Lane gate into an ENTERPRISE single host,
@@ -7623,6 +8235,12 @@ exec clickhouse-client --config-file "$config" --host "$1" --port "$2" \
         if getattr(self, "role_env", None) or getattr(self, "legacy_layout", None) is not None:
             return {"action": "skipped (role-split hosts are wired by render-inventory.py)"}
         overlays = self.env.get("NANO_COMPOSE_OVERLAYS", "").split()
+        storage_engine = self.env.get("NANO_STORAGE_ENGINE", "").strip().lower()
+        if storage_engine in ("nanostore", "spool") or "docker-compose.inplace-nanostore.yml" in overlays:
+            # In-place nanostore cutover omits ClickHouse-only overlays (agentlane-gate
+            # joins service:clickhouse-netns, which is gated behind the clickhouse-engine
+            # profile) and saves them in NANO_CUTOVER_SAVED_CH_OVERLAYS for rollback.
+            return {"action": "skipped (nanostore engine uses native Agent Lane without clickhouse-netns gate)"}
         if self.env.get("NANO_EDITION") != "enterprise":
             kept = [item for item in overlays if item != AGENTLANE_OLD_OVERLAY and item not in AGENTLANE_GATE_OVERLAYS]
             if kept != overlays and not getattr(self, "dry_run", False):
@@ -8738,6 +9356,54 @@ printf '%s\n' "$metrics" | awk '$0 !~ /^#/ &&
             f"ingest consumers were not started (last probe: {last})"
         )
 
+    def _spool_service_name(self) -> str:
+        """Return the active nano/spool Compose service name (`nano-spool`,
+        falling back to pre-rc.6 `nano-ocsf-poc` when an older compose file is active)."""
+        if self._service_exists("nano-spool"):
+            return "nano-spool"
+        return "nano-ocsf-poc"
+
+    def _retire_legacy_ocsf_poc_container(self, timeout: int) -> None:
+        """Gracefully stop and remove any pre-rename `nano-ocsf-poc` container in
+        this Compose project before starting `nano-spool`, so WAL locks on
+        `nanostore_data` and the `nano-ocsf-poc` DNS alias hand off cleanly."""
+        runner = getattr(self, "runner", None)
+        install_dir = getattr(self, "install_dir", None)
+        if runner is None or install_dir is None:
+            return
+        directories = [str(install_dir)]
+        with contextlib.suppress(OSError):
+            physical = str(install_dir.resolve())
+            if physical not in directories:
+                directories.append(physical)
+        filters = [f"label=com.docker.compose.project.working_dir={directory}" for directory in directories]
+        project = (getattr(self, "env", None) or {}).get("COMPOSE_PROJECT_NAME", "").strip()
+        if project:
+            filters.append(f"label=com.docker.compose.project={project}")
+        container_ids: list[str] = []
+        for selector in filters:
+            result = runner.run(
+                [
+                    "docker", "ps", "-a",
+                    "--filter", selector,
+                    "--filter", "label=com.docker.compose.service=nano-ocsf-poc",
+                    "--format", "{{.ID}}",
+                ],
+                timeout=20, check=False,
+            )
+            if result.returncode != 0:
+                continue
+            for line in (result.stdout or "").splitlines():
+                cid = line.strip()
+                if cid and cid not in container_ids:
+                    container_ids.append(cid)
+        if not container_ids:
+            return
+        stop_timeout = max(30, min(timeout, 60))
+        for cid in container_ids:
+            runner.run(["docker", "stop", "--time", "30", cid], timeout=stop_timeout, check=False)
+            runner.run(["docker", "rm", "-f", cid], timeout=20, check=False)
+
     def _up_app_services(
         self, services: Iterable[str], timeout: int, *, exact: bool = False,
     ) -> list[str]:
@@ -8746,8 +9412,28 @@ printf '%s\n' "$metrics" | awk '$0 !~ /^#/ &&
         ]
         core = [service for service in selected if service not in APP_EDGE_SERVICES]
         edges = [service for service in APP_EDGE_SERVICES if service in selected]
-        if "nano-jobs" in core:
-            self._stop_jobs_before_recreate()
+        spool_svc = (
+            "nano-spool" if "nano-spool" in core
+            else ("nano-ocsf-poc" if "nano-ocsf-poc" in core else None)
+        )
+        if spool_svc is not None:
+            # Upgrade and wait for nano/spool storage engine first so API/jobs/search
+            # come up against the healthy target storage engine.
+            if spool_svc == "nano-spool":
+                self._retire_legacy_ocsf_poc_container(timeout)
+            self.compose(
+                ["up", "-d", "--no-deps", "--pull", "never",
+                 *self._recreate_args([spool_svc]), spool_svc],
+                timeout=timeout,
+            )
+            self._wait_services([spool_svc], timeout)
+            core = [
+                service for service in core
+                if service != spool_svc and not (spool_svc == "nano-spool" and service == "nano-ocsf-poc")
+            ]
+        for jobs_svc in ("nano-jobs", "nanosiem-jobs"):
+            if jobs_svc in core:
+                self._stop_jobs_before_recreate(jobs_svc)
         if core:
             self.compose(
                 ["up", "-d", "--no-deps", "--pull", "never", *self._recreate_args(core), *core],
@@ -9009,9 +9695,9 @@ printf 'consumer generation %s ready\n' "$generation"
             self._wait_services(("ingest-edge",), timeout)
 
     def _netns_detached(self, services: Iterable[str]) -> list[str]:
-        """Running vector / vector-tap containers not in the CURRENT
-        vector-netns namespace (NAN-5525). Best effort: [] when unknown."""
-        candidates = [s for s in services if s in ("vector", "vector-tap")]
+        """Running (or stopped) vector / vector-tap / nanostore-edge containers not in the
+        CURRENT vector-netns namespace (NAN-5525). Best effort: [] when unknown."""
+        candidates = [s for s in services if s in ("vector", "vector-tap", "nanostore-edge")]
         if not candidates:
             return []
         try:
@@ -9021,6 +9707,8 @@ printf 'consumer generation %s ready\n' "$generation"
             detached: list[str] = []
             for service in candidates:
                 ids = self.compose(["ps", "-q", service], timeout=30).stdout.split()
+                if not ids:
+                    ids = self.compose(["ps", "-a", "-q", service], timeout=30).stdout.split()
                 for container in ids:
                     mode = self.runner.run(
                         ["docker", "inspect", "--format", "{{.HostConfig.NetworkMode}}", container],
@@ -9029,8 +9717,8 @@ printf 'consumer generation %s ready\n' "$generation"
                     if not mode.startswith("container:"):
                         continue
                     target = mode.split(":", 1)[1]
-                    # ps -q and NetworkMode may differ in ID length.
-                    if not (target.startswith(anchor[0]) or anchor[0].startswith(target)):
+                    # ps -q and NetworkMode may differ in ID length; an empty target is detached.
+                    if not target or not (target.startswith(anchor[0]) or anchor[0].startswith(target)):
                         detached.append(service)
                         break
             return detached
@@ -9047,12 +9735,14 @@ printf 'consumer generation %s ready\n' "$generation"
         before_edge = [service for service in selected if service != "ingest-edge"]
         if before_edge:
             recreate = self._recreate_args(before_edge)
-            if not recreate and self._netns_detached(before_edge):
-                # NAN-5525: Vector and its tap share vector-netns's network
-                # namespace. When the anchor was recreated (its published
-                # ports changed) but their own definitions did not, Compose
-                # may keep them in the old, dead namespace; checked against
-                # the running state, so a resumed upgrade is covered too.
+            if not recreate and (
+                getattr(self, "_vector_netns_recreated", False)
+                or self._netns_detached(before_edge)
+                or "nanostore-edge" in before_edge
+            ):
+                # NAN-5525: Vector, its tap, and nanostore-edge share vector-netns's network
+                # namespace. Also force-recreate nanostore-edge so nginx drops stale keepalive
+                # pools and resolves any recreated nano-spool container IP immediately.
                 recreate = ["--force-recreate"]
             if recreate and "vector" in before_edge:
                 self._stop_vector_before_recreate(timeout)
@@ -9080,25 +9770,60 @@ printf 'consumer generation %s ready\n' "$generation"
         self._reopen_single_node_ingest()
         return selected
 
-    def _stop_jobs_before_recreate(self) -> None:
-        """NAN-6046: stop a running nano-jobs with JOBS_STOP_TIMEOUT_SECONDS
+    def _stop_jobs_before_recreate(self, service: str = "nano-jobs") -> None:
+        """NAN-6046: stop a running jobs service with JOBS_STOP_TIMEOUT_SECONDS
         before `up` recreates it, so its shutdown drain and claim release
         finish. A recreate would stop it with the old container's own timeout
         (10 s for one created before 2.0.37) and SIGKILL the drain."""
         try:
-            running = "nano-jobs" in self._running_services(("nano-jobs",))
+            running = service in self._running_services((service,), include_restarting=True)
         except Exception as error:  # noqa: BLE001 - a probe; `up` still recreates
-            eprint(f"note: could not check nano-jobs before recreating it ({error})")
+            eprint(f"note: could not check {service} before recreating it ({error})")
             return
         if not running:
             return
-        self.compose(["stop", "--timeout", str(JOBS_STOP_TIMEOUT_SECONDS), "nano-jobs"],
+        self.compose(["stop", "--timeout", str(JOBS_STOP_TIMEOUT_SECONDS), service],
                      timeout=JOBS_STOP_TIMEOUT_SECONDS + 60)
 
-    def _stop_vector_before_recreate(self, timeout: int) -> None:
+    def _service_config_changed(self, service: str) -> bool:
+        """True when a running container's Compose config hash differs from the
+        rendered target (for example, a pinned image digest or port change on
+        vector-netns). Best effort: False when not running or unknown."""
+        try:
+            ids = str(self.compose(["ps", "-q", service], timeout=30, check=False).stdout or "").split()
+            if len(ids) != 1:
+                return False
+            rendered = str(self.compose(["config", "--hash", service], timeout=30, check=False).stdout or "").strip()
+            target_hash = ""
+            for line in rendered.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == service:
+                    target_hash = parts[1]
+                    break
+            if not target_hash:
+                return False
+            running_hash = str(self.runner.run(
+                [
+                    "docker", "inspect", "--format",
+                    '{{index .Config.Labels "com.docker.compose.config-hash"}}',
+                    ids[0],
+                ],
+                timeout=30, check=False,
+            ).stdout or "").strip()
+            return bool(running_hash) and running_hash != target_hash
+        except Exception:  # noqa: BLE001 - best-effort probe; never fails the rollout
+            return False
+
+    def _stop_vector_before_recreate(self, timeout: int, *, already_drained: bool = False) -> None:
         """NAN-5566: never let a recreate stop Vector with a short timeout (an
         old service definition has no stop_grace_period: Docker's 10 s, which
-        cuts the in-flight batch). Close, drain, then a long graceful stop."""
+        cuts the in-flight batch). Close, drain, then a long graceful stop.
+
+        Never wait on `_drain_vector` when Vector is already detached from a
+        recreated `vector-netns` (its network namespace is dead so ClickHouse
+        sinks cannot drain until Vector is recreated onto the live anchor) or
+        when `rollout(role='ingest')` just drained Vector right before.
+        """
         try:
             running = "vector" in self._running_services(("vector",))
         except Exception as error:  # noqa: BLE001 - a probe; `up` still recreates
@@ -9106,8 +9831,15 @@ printf 'consumer generation %s ready\n' "$generation"
             return
         if not running:
             return
-        self._close_single_node_ingest()
-        self._drain_vector(min(timeout, 300))
+        detached = "vector" in self._netns_detached(["vector"])
+        if detached:
+            eprint(
+                "note: vector is detached from vector-netns; stopping it directly so it "
+                "can reattach to the live namespace and flush its disk buffer"
+            )
+        elif not already_drained and not getattr(self, "_vector_drained_for_rollout", False):
+            self._close_single_node_ingest()
+            self._drain_vector(min(timeout, 300))
         self.compose(["stop", "--timeout", str(VECTOR_STOP_TIMEOUT_SECONDS), "vector"],
                      timeout=VECTOR_STOP_TIMEOUT_SECONDS + 60)
 
@@ -9537,7 +10269,11 @@ printf 'consumer generation %s ready\n' "$generation"
             # target containers for an operator-disabled service.
             selected = [service for service in candidates if self._service_expected(service)]
         else:
-            selected = self._running_services(candidates)
+            selected = (
+                self._running_services(candidates)
+                if role == "ingest"
+                else self._running_services(candidates, include_restarting=True)
+            )
             if (
                 role == "ingest" and "ingest-edge" not in selected
                 and self._service_expected("ingest-edge")
@@ -9545,6 +10281,27 @@ printf 'consumer generation %s ready\n' "$generation"
                 # NAN-5488: an edge an interrupted upgrade stopped is still
                 # this host's edge: roll it (and start it) with the rest.
                 selected.append("ingest-edge")
+            if getattr(self, "storage_engine", "clickhouse") == "nanostore":
+                # Ensure core nano/spool services are rolled even if transiently
+                # restarting when `_running_services` sampled `compose ps`.
+                if role == "app":
+                    for svc in (
+                        "redis", "nano-spool", "nano-ocsf-poc",
+                        "nano-api", "nanosiem-api",
+                        "nano-jobs", "nanosiem-jobs",
+                        "nano-search", "nanosiem-search",
+                        "nano-web", "nanosiem-web",
+                        "nginx", "lb",
+                    ):
+                        if svc in candidates and svc not in selected and self._service_expected(svc):
+                            selected.append(svc)
+                    if "nano-spool" in selected and "nano-ocsf-poc" in selected:
+                        # Legacy pre-rc.6 `nano-ocsf-poc` is retired by `_up_app_services`
+                        # before starting `nano-spool`; never pass the removed service to `up`.
+                        selected = [svc for svc in selected if svc != "nano-ocsf-poc"]
+                elif role == "ingest":
+                    if "nanostore-edge" in candidates and "nanostore-edge" not in selected and self._service_expected("nanostore-edge"):
+                        selected.append("nanostore-edge")
         selected = self._exact_role_services(role, selected)
         if role == "ingest" and not legacy_transition_rollout:
             ingest_edge_reconciled = self.reconcile_ingest_edge_closure()
@@ -9574,18 +10331,48 @@ printf 'consumer generation %s ready\n' "$generation"
                 self._wait_container("postgres", timeout)
                 self._check_postgres()
         elif role == "migration":
-            proxies = self._up_existing(selected, timeout, exact=True)
-            self._wait_services(proxies, timeout)
-            migration = self.compose(
-                ["run", "--rm", "--no-deps", "--pull", "never", "clickhouse-migrate"],
-                timeout=timeout,
-                check=False,
-            )
-            if migration.returncode != 0:
-                raise UpgradeError(
-                    f"ClickHouse migration failed: {self._safe_service_failure(migration)}"
+            if getattr(self, "storage_engine", "clickhouse") == "nanostore" or not self._service_exists("clickhouse-migrate"):
+                if self._service_exists("nanosiem-migrator"):
+                    migration = self.compose(
+                        ["run", "--rm", "--no-deps", "--pull", "never", "nanosiem-migrator"],
+                        timeout=timeout,
+                        check=False,
+                    )
+                    migrator_name = "nanosiem-migrator"
+                else:
+                    # In-place nano/spool overlay puts clickhouse-migrate behind the
+                    # clickhouse-engine profile, while nano-api/nanosiem-api carries
+                    # /usr/local/bin/clickhouse_migrator (PG-only mode when NANO_OCSF_DATA_DIR is set).
+                    api_svc = (
+                        "nanosiem-api"
+                        if (self._service_exists("nanosiem-api") and not self._service_exists("nano-api"))
+                        else "nano-api"
+                    )
+                    migration = self.compose(
+                        ["run", "--rm", "--no-deps", "--pull", "never",
+                         "--entrypoint", "", api_svc, "/usr/local/bin/clickhouse_migrator"],
+                        timeout=timeout,
+                        check=False,
+                    )
+                    migrator_name = f"{api_svc}:clickhouse_migrator"
+                if migration.returncode != 0:
+                    raise UpgradeError(
+                        f"PostgreSQL migration failed: {self._safe_service_failure(migration)}"
+                    )
+                services = [migrator_name]
+            else:
+                proxies = self._up_existing(selected, timeout, exact=True)
+                self._wait_services(proxies, timeout)
+                migration = self.compose(
+                    ["run", "--rm", "--no-deps", "--pull", "never", "clickhouse-migrate"],
+                    timeout=timeout,
+                    check=False,
                 )
-            services = [*proxies, "clickhouse-migrate"]
+                if migration.returncode != 0:
+                    raise UpgradeError(
+                        f"ClickHouse migration failed: {self._safe_service_failure(migration)}"
+                    )
+                services = [*proxies, "clickhouse-migrate"]
         elif role == "ingest":
             if "ingest-edge" in selected:
                 self._lb_hook("drain", require_lb_hooks)
@@ -9613,21 +10400,45 @@ printf 'consumer generation %s ready\n' "$generation"
                         else:
                             # NAN-5566: a single node closes at its nginx.
                             self._close_single_node_ingest()
-                        self._drain_vector(min(timeout, 300))
+                        if "vector" in self._netns_detached(["vector"]):
+                            eprint(
+                                "note: vector is already detached from vector-netns; skipping "
+                                "drain so it can be recreated onto the live namespace"
+                            )
+                        else:
+                            self._drain_vector(min(timeout, 300))
+                        self._vector_drained_for_rollout = True
                         # NAN-5250 / NAN-5525: the namespace anchor publishes
                         # Vector's ports: the monitoring host scrapes :9598
                         # through it, and from 2.0.30 Vector native :6000
                         # moves off loopback to the ingest interface (mTLS,
                         # NAN-5515). Not only with monitoring on: `up -d`
                         # recreates it whenever its definition changed (a
-                        # no-op otherwise); Vector is drained and recreated
-                        # right after.
+                        # no-op otherwise); stop the already-drained Vector
+                        # BEFORE recreating vector-netns so the anchor swap
+                        # never severs a running Vector's network namespace.
                         if self._service_expected("vector-netns"):
+                            netns_recreate = self._recreate_args(["vector-netns"])
+                            will_recreate_netns = bool(netns_recreate) or self._service_config_changed("vector-netns")
+                            if will_recreate_netns:
+                                self._stop_vector_before_recreate(timeout, already_drained=True)
                             self.compose([
                                 "up", "-d", "--no-deps", "--pull", "never",
-                                *self._recreate_args(["vector-netns"]), "vector-netns",
+                                *netns_recreate, "vector-netns",
                             ], timeout=timeout)
                             self._wait_container("vector-netns", timeout)
+                            if will_recreate_netns:
+                                self._vector_netns_recreated = True
+                elif "nanostore-edge" in selected and self._service_expected("vector-netns"):
+                    netns_recreate = self._recreate_args(["vector-netns"])
+                    will_recreate_netns = bool(netns_recreate) or self._service_config_changed("vector-netns")
+                    self.compose([
+                        "up", "-d", "--no-deps", "--pull", "never",
+                        *netns_recreate, "vector-netns",
+                    ], timeout=timeout)
+                    self._wait_container("vector-netns", timeout)
+                    if will_recreate_netns:
+                        self._vector_netns_recreated = True
                 reopened: list[dict[str, Any] | None] = []
                 services = self._up_ingest_services(
                     selected, timeout, exact=True,
@@ -9647,6 +10458,9 @@ printf 'consumer generation %s ready\n' "$generation"
             except BaseException:
                 self._reopen_after_failure()
                 raise
+            finally:
+                self._vector_drained_for_rollout = False
+                self._vector_netns_recreated = False
         elif role == "monitoring":
             # NAN-5250: Prometheus and Grafana carry no nano state; recreate
             # whatever this host runs and wait for it to be up.
@@ -9661,7 +10475,7 @@ printf 'consumer generation %s ready\n' "$generation"
                 self._wait_services(services, timeout)
         elif role == "app":
             drained = False
-            if not legacy_transition_rollout:
+            if not legacy_transition_rollout and getattr(self, "storage_engine", "clickhouse") != "nanostore":
                 # NAN-5564: before the new api renders the Vector config.
                 try:
                     self._restart_vector_for_pipeline_change(timeout)
@@ -9738,7 +10552,7 @@ printf 'consumer generation %s ready\n' "$generation"
         if "app" in self.roles:
             expected.extend(service for service in APP_SERVICES if self._service_expected(service))
         if "ingest" in self.roles:
-            expected.extend(service for service in INGEST_SERVICES if self._service_expected(service))
+            expected.extend(service for service in ROLE_SERVICES["ingest"] if self._service_expected(service))
         if "postgres" in self.roles and self._service_exists(self.pg_service):
             expected.append(self.pg_service)
         if "clickhouse" in self.roles and self._service_exists("clickhouse"):
@@ -9847,8 +10661,12 @@ printf 'consumer generation %s ready\n' "$generation"
             nginx_url = "https://127.0.0.1:443/api/health"
         else:
             nginx_url = "http://127.0.0.1:80/api/health"
+        public_edge = (
+            "nginx" if self._service_exists("nginx")
+            else ("lb" if self._service_exists("lb") else "nginx")
+        )
         routes = [
-            ("nginx", nginx_url),
+            (public_edge, nginx_url),
             ("app-internal-edge", f"{internal_scheme}://127.0.0.1:3000/health"),
         ]
         routes = [(service, url) for service, url in routes if self._service_exists(service)]
@@ -9893,29 +10711,53 @@ printf 'consumer generation %s ready\n' "$generation"
             if health.get("status") not in {"ok", "healthy"}:
                 raise UpgradeError(f"{service} routed API health response is not healthy")
             results[service] = health
-        primary = results.get("nginx") or results["app-internal-edge"]
+        primary = results.get("nginx") or results.get("lb") or results["app-internal-edge"]
         return {**primary, "routes": results}
 
     def smoke_ingest(self, marker: str) -> dict[str, Any]:
-        if "ingest" not in self.roles or not self._service_exists("vector"):
+        spool_svc = self._spool_service_name()
+        is_nanostore = (
+            getattr(self, "storage_engine", "clickhouse") == "nanostore"
+            and not self._service_exists("vector")
+            and self._service_exists(spool_svc)
+        )
+        if "ingest" not in self.roles or (not self._service_exists("vector") and not is_nanostore):
             raise UpgradeError("smoke ingest must run on an ingest host")
-        token = self.env.get("NANO_PLATFORM_INGEST_TOKEN", "")
-        if not token and self.env.get("NANO_INGEST_STATIC_FALLBACK") == "true":
-            token = self.env.get("VECTOR_AUTH_TOKEN", "")
-        if not token and getattr(self, "_legacy_bridge_rollout", False):
-            # The preserved 0.1.703 layout predates the v2 platform-token
-            # fields; its authenticated ingest contract is VECTOR_AUTH_TOKEN.
-            token = self.env.get("VECTOR_AUTH_TOKEN", "")
+        if is_nanostore:
+            # nano-spool authenticates NANO_INGEST_TOKEN and NANO_INGEST_TOKENS (VECTOR_AUTH_TOKEN),
+            # never ClickHouse-era NANO_PLATFORM_INGEST_TOKEN (which remains in .env for rollback).
+            token = (
+                self.env.get("NANO_INGEST_TOKEN", "")
+                or self.env.get("VECTOR_AUTH_TOKEN", "")
+                or self.env.get("NANO_PLATFORM_INGEST_TOKEN", "")
+            )
+        else:
+            token = self.env.get("NANO_PLATFORM_INGEST_TOKEN", "")
+            if not token and self.env.get("NANO_INGEST_STATIC_FALLBACK") == "true":
+                token = self.env.get("VECTOR_AUTH_TOKEN", "")
+            if not token and getattr(self, "_legacy_bridge_rollout", False):
+                # The preserved 0.1.703 layout predates the v2 platform-token
+                # fields; its authenticated ingest contract is VECTOR_AUTH_TOKEN.
+                token = self.env.get("VECTOR_AUTH_TOKEN", "")
         if not token:
+            if is_nanostore:
+                raise UpgradeError(
+                    "smoke ingest on nano/spool requires NANO_INGEST_TOKEN or VECTOR_AUTH_TOKEN"
+                )
             raise UpgradeError(
                 "smoke ingest requires NANO_PLATFORM_INGEST_TOKEN, or VECTOR_AUTH_TOKEN "
                 "on an explicitly static-fallback deployment"
             )
-        edge_service = "ingest-edge" if self._service_exists("ingest-edge") else "nginx"
+        edge_service = (
+            "ingest-edge" if self._service_exists("ingest-edge")
+            else ("nginx" if self._service_exists("nginx")
+                  else ("lb" if self._service_exists("lb") else "nginx"))
+        )
         if not self._service_exists(edge_service):
             raise UpgradeError("ingest role has no routable ingest edge")
+        edge_port = "18080" if edge_service == "lb" else "80"
         payload = json.dumps({"source_type": "nano_upgrade_smoke", "message": marker, "timestamp": utc_now()})
-        script = r'''
+        script = (r'''
 IFS= read -r nano_smoke_token
 [ -n "$nano_smoke_token" ] || { echo "smoke ingest credential is empty" >&2; exit 1; }
 umask 077
@@ -9938,7 +10780,7 @@ elif command -v nc >/dev/null 2>&1; then
   response=$(
     printf "POST /ingest HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s" \
       "$nano_smoke_token" "${#1}" "$1" | \
-      env -u NANO_PLATFORM_INGEST_TOKEN -u VECTOR_AUTH_TOKEN nc 127.0.0.1 80
+      env -u NANO_PLATFORM_INGEST_TOKEN -u VECTOR_AUTH_TOKEN nc 127.0.0.1 __EDGE_PORT__
   )
   status=$(printf '%s\n' "$response" | sed -n '1p')
   case "$status" in *" 2"??*) ;; *) echo "ingest edge smoke returned: $status" >&2; exit 1 ;; esac
@@ -9948,7 +10790,7 @@ elif command -v bash >/dev/null 2>&1; then
     env -u NANO_PLATFORM_INGEST_TOKEN -u VECTOR_AUTH_TOKEN bash -ec '
 IFS= read -r token
 IFS= read -r payload
-exec 3<>/dev/tcp/127.0.0.1/80
+exec 3<>/dev/tcp/127.0.0.1/__EDGE_PORT__
 printf "POST /ingest HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s" \
   "$token" "${#payload}" "$payload" >&3
 IFS= read -r status <&3
@@ -9958,9 +10800,11 @@ else
   echo "no HTTP client is available for the ingest edge smoke" >&2
   exit 127
 fi
-'''
+''').replace("__EDGE_PORT__", edge_port)
         if getattr(self, "_legacy_bridge_rollout", False):
             ingest_url = "https://127.0.0.1:443/ingest/"
+        elif edge_service == "lb":
+            ingest_url = "http://127.0.0.1:18080/ingest"
         elif self._single_node_tls_edge():
             # NAN-5511: :80 only 301s here; curl -f counts a 301 as success.
             ingest_url = "https://127.0.0.1:443/ingest"
@@ -9971,7 +10815,10 @@ fi
         # compiling: wait for it, then retry "not listening yet" answers.
         # Bounded by NodeExecutor.smoke_ingest's remote timeout.
         started = time.monotonic()
-        if self._service_exists("vector-config-consumer"):
+        if is_nanostore:
+            self._wait_container(spool_svc, min(VECTOR_READY_MAX_SECONDS, 120))
+            deadline = time.monotonic() + VECTOR_READY_BASE_SECONDS
+        elif self._service_exists("vector-config-consumer"):
             deadline = started + VECTOR_READY_MAX_SECONDS
         else:
             self._wait_vector_ready(VECTOR_READY_MAX_SECONDS)
@@ -10004,6 +10851,29 @@ fi
         )
 
     def smoke_search(self, marker: str, timeout: int) -> dict[str, Any]:
+        if getattr(self, "storage_engine", "clickhouse") == "nanostore" and "clickhouse" not in self.roles:
+            spool_svc = self._spool_service_name()
+            search_svc = (
+                "nanosiem-search"
+                if (self._service_exists("nanosiem-search") and not self._service_exists("nano-search"))
+                else "nano-search"
+            )
+            deadline = time.monotonic() + min(timeout, 120)
+            last_err = "nano/spool readiness check not run"
+            while time.monotonic() < deadline:
+                ocsf_res = self.compose(
+                    ["exec", "-T", spool_svc, "curl", "-fsS", "http://127.0.0.1:18080/readyz"],
+                    timeout=15, check=False,
+                )
+                search_res = self.compose(
+                    ["exec", "-T", search_svc, "curl", "-fsS", "http://127.0.0.1:3002/health"],
+                    timeout=15, check=False,
+                )
+                if ocsf_res.returncode == 0 and search_res.returncode == 0:
+                    return {"marker": marker, "engine": "nanostore", "ready": True}
+                last_err = (ocsf_res.stderr or search_res.stderr or "service not ready").strip()[:200]
+                time.sleep(2)
+            raise UpgradeError(f"nano/spool smoke readiness failed: {last_err}")
         if "clickhouse" not in self.roles:
             raise UpgradeError("smoke search must run on a ClickHouse host")
         profile = self.env.get("NANO_SCHEMA_PROFILE", "udm")
@@ -10143,18 +11013,21 @@ fi
     def request_siem_health_report(self) -> dict[str, Any]:
         """NAN-5497: ask for a fresh SIEM Health report. The report needs an
         admin session over the API, which the upgrade does not hold; the
-        leader `nano-jobs` scheduler runs one 5 minutes after it starts, so a
+        leader jobs scheduler runs one 5 minutes after it starts, so a
         restart of this host's jobs service is the credential-free trigger."""
-        if "app" not in self.roles or not self._service_exists("nano-jobs"):
+        if "app" not in self.roles:
+            return {"host": self.host_name, "restarted": False}
+        jobs_svc = next((s for s in ("nano-jobs", "nanosiem-jobs") if self._service_exists(s)), None)
+        if jobs_svc is None:
             return {"host": self.host_name, "restarted": False}
         # NAN-6046: the explicit timeout lets the jobs drain release its claims.
         result = self.compose(
-            ["restart", "--timeout", str(JOBS_STOP_TIMEOUT_SECONDS), "nano-jobs"], timeout=180, check=False,
+            ["restart", "--timeout", str(JOBS_STOP_TIMEOUT_SECONDS), jobs_svc], timeout=180, check=False,
         )
         if result.returncode != 0:
             detail = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
             raise UpgradeError(
-                "cannot restart nano-jobs to request a SIEM Health report: "
+                f"cannot restart {jobs_svc} to request a SIEM Health report: "
                 + (detail[-1][:300] if detail else f"exit {result.returncode}")
             )
         return {"host": self.host_name, "restarted": True}
@@ -10177,7 +11050,7 @@ fi
             "rollback-version", current in {previous, target},
             f"current {current}; expected {target} or idempotent {previous}", self.host_name,
         ))
-        render_env = os.environ.copy()
+        render_env = dict(self._compose_subprocess_env(None) or os.environ)
         render_env["NANO_VERSION"] = previous
         try:
             images = self.compose(["config", "--images"], timeout=60, env=render_env).stdout.split()
@@ -10243,12 +11116,13 @@ fi
         self.version = previous
         # NAN-5279: the previous release's rendered configuration goes back
         # with its images (once per host; later roles find it restored).
-        restored = bool(run_id) and self.restore_previous_render(run_id)
+        restored = (bool(run_id) and self.restore_previous_render(run_id)) or self._restore_previous_inplace_overlay()
         # NAN-5564: the identity marker names the release being rolled back;
         # the previous release's api never rewrites it, so a later re-upgrade
         # would start its Vector on the previous release's tree without
         # waiting. Forget it (once, on the first role that can).
-        self._clear_pipeline_identity()
+        if getattr(self, "storage_engine", "clickhouse") != "nanostore":
+            self._clear_pipeline_identity()
         result = self.rollout(role, timeout, require_lb_hooks)
         return {"version": previous, "role": role, "restored_config": restored, **result}
 
@@ -10486,6 +11360,8 @@ class NodeExecutor:
         self.local = node.name == local_name or node.name == "single"
         self.backup_output = remote_install_dir / "backups"
         self.include_clickhouse_data = False
+        # NAN-6132: set by the coordinator on the hosts that write a backup.
+        self.backup_key_file = ""
 
     def _remote(
         self, action: str, arguments: Sequence[str], timeout: int,
@@ -10626,6 +11502,7 @@ class NodeExecutor:
                 raise UpgradeError("local bundle digest differs from the coordinator-verified bundle")
             self.local_ops.backup_output = self.backup_output
             self.local_ops.include_clickhouse_data = self.include_clickhouse_data
+            self.local_ops.backup_key_file = getattr(self, "backup_key_file", "")
             return self.local_ops.preflight(
                 manifest, bundle, require_lb_hooks, prepared,
                 test_license_rehearsal, lb_roundtrip,
@@ -10639,6 +11516,10 @@ class NodeExecutor:
             arguments.append("--prepared")
         if self.include_clickhouse_data:
             arguments.append("--include-clickhouse-data")
+        backup_key_file = str(getattr(self, "backup_key_file", "") or "")
+        if backup_key_file:
+            # Every worker since the backup action accepts this flag.
+            arguments.extend(["--backup-key-file", backup_key_file])
         arguments.extend(lb_hook_arguments(require_lb_hooks))
         if test_license_rehearsal:
             arguments.append("--test-license-rehearsal")
@@ -10647,7 +11528,13 @@ class NodeExecutor:
         value = self._remote("preflight", arguments, 600)
         if not isinstance(value, list):
             raise UpgradeError(f"host {self.node.name} returned invalid preflight results")
-        return [Check(str(item["name"]), bool(item["passed"]), str(item["detail"]), self.node.name) for item in value]
+        return [
+            Check(
+                str(item["name"]), bool(item["passed"]), str(item["detail"]), self.node.name,
+                warning=bool(item.get("warning", False)), note=str(item.get("note", "") or ""),
+            )
+            for item in value
+        ]
 
     def ledger(self) -> dict[str, list[list[str]]]:
         if self.local:
@@ -10977,7 +11864,7 @@ class RemoteMigrationLock:
 SELFRUN_UPGRADE_GATE_REASON = (
     "Upgrade required: this release can't be licensed for Self-run. Install v"
 )
-SELFRUN_LICENSED_MINIMUM = (2, 0, 10)
+SELFRUN_LICENSED_MINIMUM = (2, 0, 10, 1, 0)
 
 
 def is_selfrun_upgrade_gate(status: str, valid: str, reason: str, target: str) -> bool:
@@ -10990,7 +11877,7 @@ def is_selfrun_upgrade_gate(status: str, valid: str, reason: str, target: str) -
     )
     if match is None:
         return False
-    minimum = tuple(int(part) for part in match.groups())
+    minimum = (int(match.group(1)), int(match.group(2)), int(match.group(3)), 1, 0)
     try:
         target_key = semver(target)
     except (UpgradeError, ValueError):
@@ -11005,7 +11892,7 @@ def upgrader_release(script_dir: pathlib.Path = SCRIPT_DIR) -> str | None:
         value = (script_dir.parent / ".nano-bundle").read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    match = re.fullmatch(r"nano compose release v(\d+\.\d+\.\d+)", value)
+    match = re.fullmatch(r"nano compose release v(\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?)", value)
     return match.group(1) if match else None
 
 
@@ -11211,7 +12098,7 @@ def check_registry_login(
 
 
 COMPOSE_PACKAGE_RE = re.compile(
-    r"^nano-compose-(open|enterprise)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz$"
+    r"^nano-compose-(open|enterprise)-[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?\.tar\.gz$"
 )
 
 
@@ -11400,7 +12287,10 @@ def enforce_signed_backup_policy(
 
 def print_checks(checks: Sequence[Check]) -> None:
     widths = [4, 8, 18]
-    rows = [("PASS" if check.passed else "FAIL", check.node, check.name, check.detail) for check in checks]
+    rows = [
+        ("FAIL" if not check.passed else "WARN" if check.warning else "PASS", check.node, check.name, check.detail)
+        for check in checks
+    ]
     for row in rows:
         widths[0] = max(widths[0], len(row[0]))
         widths[1] = max(widths[1], len(row[1]))
@@ -11409,20 +12299,38 @@ def print_checks(checks: Sequence[Check]) -> None:
     for result, host, name, detail in rows:
         print(f"{result:<{widths[0]}}  {host:<{widths[1]}}  {name:<{widths[2]}}  {detail}")
     passed = sum(check.passed for check in checks)
-    print(f"Preflight: {passed}/{len(checks)} PASS; {len(checks) - passed} FAIL")
+    warnings = sum(check.passed and check.warning for check in checks)
+    # NAN-6136: this counts every row above (all hosts, their identity checks
+    # and the coordinator's), so it is larger than each host's step line.
+    print(
+        f"Preflight: {passed}/{len(checks)} PASS; {len(checks) - passed} FAIL"
+        + (f"; {warnings} WARN (passed, but read the WARN line)" if warnings else "")
+        + " (all checks in the table: every host, identity and coordinator)"
+    )
+    notes: list[str] = []
+    for check in checks:
+        if check.note and check.note not in notes:
+            notes.append(check.note)
+    for note in notes:
+        print("\nACTION NEEDED (see the WARN line above):")
+        print(note)
 
 
 def validate_manifest_ledgers(
     manifest: dict[str, Any], ledgers: Sequence[dict[str, list[list[str]]]], *,
     require_complete: bool = False, schema_profile: str = "udm",
+    include_clickhouse: bool = True,
 ) -> list[Check]:
     expected = json_object(manifest.get("migrations", {}), "manifest.migrations")
     checks: list[Check] = []
     edition = manifest.get("edition")
-    groups = {
+    groups: dict[str, tuple[str, ...]] = {
         "postgres": ("postgres", "postgres_enterprise") if edition == "enterprise" else ("postgres",),
-        "clickhouse": ("clickhouse", "clickhouse_enterprise") if edition == "enterprise" else ("clickhouse",),
     }
+    if include_clickhouse:
+        groups["clickhouse"] = (
+            ("clickhouse", "clickhouse_enterprise") if edition == "enterprise" else ("clickhouse",)
+        )
     for engine, manifest_keys in groups.items():
         expected_map: dict[str, str] = {}
         optional_expected_map: dict[str, str] = {}
@@ -12691,6 +13599,7 @@ def upgrade_command(args: argparse.Namespace) -> int:
         try:
             journal = Journal(install_dir)
             refuse_during_conversion(install_dir)
+            refuse_during_cutover(install_dir)
             if manual_fence.exists():
                 pending_manual = manual_fence.load()
                 if args.dry_run:
@@ -12953,6 +13862,59 @@ def upgrade_command(args: argparse.Namespace) -> int:
                         state, "api_mutation_fence_recovered_before_resume",
                         node=postgres_nodes[0].name,
                     )
+            # NAN-6132: check the backup key in preflight (the dry run too)
+            # exactly as the backup step below will use it: the same path
+            # (resolved here, as below), on the host(s) that write a backup
+            # component, with the same NANO_BACKUP_SIGNING_KEY environment.
+            # Skipped when the backup is skipped or already done (resume).
+            key_checks: list[Check] = []
+            if not args.skip_backup_I_understand and not (
+                state is not None and "backup-skipped" in state.done_steps
+            ):
+                try:
+                    preflight_backup_nodes = backup_nodes_for(
+                        nodes, role_split, getattr(args, "include_clickhouse_data", False),
+                    )
+                except UpgradeError as error:
+                    key_checks.append(Check("backup-key", False, str(error), "coordinator"))
+                    preflight_backup_nodes = []
+                backup_done = state is not None and bool(preflight_backup_nodes) and (
+                    "backup:consistent-set" if role_split
+                    else f"backup:{preflight_backup_nodes[0].name}"
+                ) in state.done_steps
+                preflight_raw_key = args.backup_key_file or os.environ.get("NANO_BACKUP_KEY_FILE", "")
+                if backup_done or not preflight_backup_nodes:
+                    pass
+                elif preflight_raw_key and looks_like_key_text(preflight_raw_key):
+                    # Review P1-2: never resolve, pass on or echo key text.
+                    key_checks.append(Check(
+                        "backup-key", False,
+                        str(not_a_path_error("the backup key", "--backup-key-file or NANO_BACKUP_KEY_FILE")),
+                        "coordinator",
+                    ))
+                elif preflight_raw_key:
+                    preflight_key = str(pathlib.Path(preflight_raw_key).expanduser().resolve())
+                    for node in preflight_backup_nodes:
+                        executors[node.name].backup_key_file = preflight_key
+                    if role_split and not any(
+                        getattr(executors[node.name], "local", False) for node in preflight_backup_nodes
+                    ):
+                        # Review P1-1: the coordinator signs the recovery set
+                        # (`scripts/nano recovery-set-create --key-file`) with
+                        # the same key and its own NANO_BACKUP_SIGNING_KEY.
+                        coordinator = f"{ops.host_name} (coordinator)"
+                        try:
+                            key_checks.append(Check("backup-key", True, check_backup_key(
+                                pathlib.Path(preflight_key),
+                                os.environ.get("NANO_BACKUP_SIGNING_KEY", ""), install_dir,
+                            ), coordinator))
+                        except (UpgradeError, OSError, ValueError) as error:
+                            key_checks.append(Check("backup-key", False, str(error), coordinator))
+                else:
+                    key_checks.append(Check(
+                        "backup-key", False, missing_backup_key_detail(install_dir), "coordinator",
+                    ))
+            checks.extend(key_checks)
             # NAN-5279: the lb-hooks check drains and rejoins each host for
             # real, one host at a time. After a failed round trip (a host may
             # be left drained) no further host is drained, so a broken hook
@@ -12962,9 +13924,12 @@ def upgrade_command(args: argparse.Namespace) -> int:
                 node_checks: list[Check] = []
 
                 def node_summary(results: list[Check] = node_checks) -> str:
+                    # NAN-6136: this host's own checks only; the
+                    # "Preflight:" total below adds identity and
+                    # coordinator checks, so say which count this is.
                     failed = [check.name for check in results if not check.passed]
                     passed = len(results) - len(failed)
-                    return f"{passed}/{len(results)} PASS" + (
+                    return f"this host's checks: {passed}/{len(results)} PASS" + (
                         f"; FAIL: {', '.join(failed)}" if failed else ""
                     )
 
@@ -13005,6 +13970,7 @@ def upgrade_command(args: argparse.Namespace) -> int:
                     ))
             checks.extend(validate_manifest_ledgers(
                 manifest, list(ledgers.values()), schema_profile=schema_profile,
+                include_clickhouse=bool(node_sort(nodes, "clickhouse")),
             ))
             baseline_event = state.latest("preflight_passed") if state is not None else None
             recorded_baseline = (
@@ -13292,7 +14258,9 @@ def upgrade_command(args: argparse.Namespace) -> int:
                 )
             ledger_after = {node.name: executors[node.name].ledger() for node in nodes}
             ledger_checks = validate_manifest_ledgers(
-                manifest, list(ledger_after.values()), require_complete=True, schema_profile=schema_profile,
+                manifest, list(ledger_after.values()), require_complete=True,
+                schema_profile=schema_profile,
+                include_clickhouse=bool(node_sort(nodes, "clickhouse")),
             )
             if any(not check.passed for check in ledger_checks):
                 raise UpgradeError("post-migration ledger does not match the verified bundle manifest")
@@ -13313,7 +14281,9 @@ def upgrade_command(args: argparse.Namespace) -> int:
             )
             marker = str(previous_smoke or f"nano-upgrade-{uuid.uuid4()}")
             ingest_node = node_sort(nodes, "ingest")[0]
-            clickhouse_node = node_sort(nodes, "clickhouse")[0]
+            clickhouse_nodes = node_sort(nodes, "clickhouse")
+            clickhouse_node = clickhouse_nodes[0] if clickhouse_nodes else None
+            search_node = clickhouse_node if clickhouse_node is not None else node_sort(nodes, "app")[0]
             postgres_node = node_sort(nodes, "postgres")[0]
             smoke_ingest = run_step(
                 journal, state, "post-verify:smoke-ingest",
@@ -13321,7 +14291,7 @@ def upgrade_command(args: argparse.Namespace) -> int:
             )
             smoke_search = run_step(
                 journal, state, "post-verify:smoke-search",
-                lambda: executors[clickhouse_node.name].smoke_search(marker, args.timeout),
+                lambda: executors[search_node.name].smoke_search(marker, args.timeout),
             )
             def verify_siem_health_regression() -> dict[str, Any]:
                 # NAN-5279 F5: compare against a report generated after the
@@ -13344,6 +14314,8 @@ def upgrade_command(args: argparse.Namespace) -> int:
                     # this rollout's own ClickHouse errors without scoring
                     # them. Best effort: without the record SIEM Health counts
                     # every error, exactly as before.
+                    if clickhouse_node is None:
+                        return False
                     try:
                         read_started = dt.datetime.now(dt.timezone.utc)
                         clickhouse_now = executors[clickhouse_node.name].clickhouse_now()
@@ -13508,6 +14480,36 @@ def ledger_map(value: Any, nodes: Sequence[Node], label: str) -> dict[str, Any]:
     raise UpgradeError(f"{label} is not an all-node ledger snapshot")
 
 
+CUTOVER_TERMINAL_STEPS = frozenset({"committed", "aborted", "done"})
+
+
+def refuse_during_cutover(install_dir: pathlib.Path) -> None:
+    """Refuse upgrade/rollback while an in-place storage cutover or rollback
+    has not reached a terminal step (`committed`, `aborted`, or `done`)."""
+    path = install_dir / ".cutover-state.json"
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink():
+        raise UpgradeError(
+            f"cutover journal {path} is a symbolic link; resolve the cutover state first"
+        )
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        step = doc.get("step") if isinstance(doc, dict) else None
+        action = doc.get("action") if isinstance(doc, dict) else ""
+    except (OSError, ValueError, AttributeError) as error:
+        raise UpgradeError(
+            f"cannot read the storage cutover journal {path}; finish or roll back the cutover first"
+        ) from error
+    if not isinstance(step, str) or step.strip().lower() not in CUTOVER_TERMINAL_STEPS:
+        label = f"{action}:{step}" if action else str(step)
+        raise UpgradeError(
+            f"a storage cutover/rollback is in progress (.cutover-state.json step={label}); "
+            "finish it with ./install.sh --cutover-to-nanostore or revert with "
+            "./install.sh --rollback-to-clickhouse before upgrading"
+        )
+
+
 def refuse_during_conversion(install_dir: pathlib.Path) -> None:
     """NAN-5558: an unfinished `scripts/nano convert` owns this install until
     it is verified or rolled back."""
@@ -13531,6 +14533,7 @@ def rollback_command(args: argparse.Namespace) -> int:
     runner = Runner()
     ops = LocalOps(install_dir, nano_cli, runner)
     refuse_during_conversion(install_dir)
+    refuse_during_cutover(install_dir)
     with acquire_process_lock(install_dir):
         journal = Journal(install_dir)
         state = journal.load_latest_completed()
@@ -13692,6 +14695,7 @@ def worker_command(args: argparse.Namespace) -> int:
         if args.backup_output:
             ops.backup_output = pathlib.Path(args.backup_output).expanduser()
         ops.include_clickhouse_data = getattr(args, "include_clickhouse_data", False)
+        ops.backup_key_file = getattr(args, "backup_key_file", "") or ""
         require_bundle_digest(bundle, args.expected_bundle_sha256)
         manifest = verify_manifest(
             nano_cli, bundle, runner, ops.env.get("NANO_IMAGE_PREFIX", ""),

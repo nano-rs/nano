@@ -36,7 +36,7 @@ In-scope vulnerabilities for this repo:
 
 Out of scope here (report through the same channel — we'll route them):
 
-- Vulnerabilities in the **enterprise crate** (Cases, pivt, meloD, risk,
+- Vulnerabilities in the **enterprise crate** (Cases, pivt, risk,
   incidents) — these live in a private repo and the disclosure channel is
   the same email but the patch path is private.
 - Vulnerabilities in **hosted nano** (nano.rs) — the email address is the

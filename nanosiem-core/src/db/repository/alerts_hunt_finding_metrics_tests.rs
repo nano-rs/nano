@@ -60,7 +60,7 @@ fn api_and_briefing_alert_tallies_exclude_hunt_findings() {
 
 #[test]
 fn repository_counts_lists_and_stream_default_to_excluding_hunt_findings() {
-    assert_eq!(REPOSITORY.matches("kinds_filter_sql(\"kind\", 1)").count(), 2, "count_by_status*");
+    assert_eq!(REPOSITORY.matches("kinds_filter_sql(\"kind\", 1)").count(), 3, "count_by_status* + count_by_severity");
     assert!(REPOSITORY.contains("kinds_filter_sql(\"a.kind\", 6)"), "list_filtered");
     assert!(REPOSITORY.contains("AND a.kind <> 'hunt_finding'"), "list_after");
 }

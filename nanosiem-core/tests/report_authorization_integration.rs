@@ -118,6 +118,7 @@ async fn definition(
                 time_range_seconds: 3600,
                 cron_expression: "0 * * * *".to_string(),
                 owner_id,
+                tenant_id: None,
                 enabled: false,
                 retention_runs: 10,
             },

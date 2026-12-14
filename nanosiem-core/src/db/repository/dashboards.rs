@@ -35,6 +35,24 @@ pub struct DashboardRepository {
     pool: PgPool,
 }
 
+/// Default page size for dashboard lists. Generous on purpose (Fable rc15
+/// P2-4): a client that sends no `limit` (older UIs, scripts) must not silently
+/// lose dashboards past a small page; the web client also pages explicitly.
+pub const DASHBOARD_LIST_DEFAULT_LIMIT: i64 = 1000;
+/// Largest page a dashboard list returns (bounds the JSONB panel/layout read).
+pub const DASHBOARD_LIST_MAX_LIMIT: i64 = 1000;
+
+/// Clamp a dashboard list page: `limit` to `1..=1000` (default 1000), `offset`
+/// to `>= 0` (default 0).
+pub fn clamp_list_page(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
+    (
+        limit
+            .unwrap_or(DASHBOARD_LIST_DEFAULT_LIMIT)
+            .clamp(1, DASHBOARD_LIST_MAX_LIMIT),
+        offset.unwrap_or(0).max(0),
+    )
+}
+
 impl DashboardRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -308,11 +326,17 @@ impl DashboardRepository {
         Ok(results)
     }
 
-    /// List dashboards accessible to a user (public + user's private + group shared)
+    /// List dashboards accessible to a user (public + user's private + group shared).
+    ///
+    /// Bounded: `limit`/`offset` are clamped by [`clamp_list_page`] so a list
+    /// never pulls every dashboard's JSONB `panels`/`layout` at once.
     pub async fn list_for_user(
         &self,
         user_id: Uuid,
+        limit: i64,
+        offset: i64,
     ) -> Result<Vec<DashboardWithOwner>, DashboardRepositoryError> {
+        let (limit, offset) = clamp_list_page(Some(limit), Some(offset));
         let results = sqlx::query_as::<_, DashboardWithOwner>(
             r#"
             SELECT d.*, u.name as owner_name
@@ -326,31 +350,41 @@ impl DashboardRepository {
                    JOIN user_groups ug ON ug.group_id = dg.group_id
                    WHERE dg.dashboard_id = d.id AND ug.user_id = $1
                ))
-            ORDER BY d.created_at DESC
+            ORDER BY d.created_at DESC, d.id DESC
+            LIMIT $2 OFFSET $3
             "#,
         )
         .bind(user_id)
+        .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?;
 
         Ok(results)
     }
 
-    /// List only the user's own dashboards ("My Dashboards")
+    /// List only the user's own dashboards ("My Dashboards"). Bounded like
+    /// [`Self::list_for_user`].
     pub async fn list_owned_by_user(
         &self,
         user_id: Uuid,
+        limit: i64,
+        offset: i64,
     ) -> Result<Vec<DashboardWithOwner>, DashboardRepositoryError> {
+        let (limit, offset) = clamp_list_page(Some(limit), Some(offset));
         let results = sqlx::query_as::<_, DashboardWithOwner>(
             r#"
             SELECT d.*, u.name as owner_name
             FROM dashboards d
             LEFT JOIN users u ON d.owner_id = u.id
             WHERE d.owner_id = $1
-            ORDER BY d.created_at DESC
+            ORDER BY d.created_at DESC, d.id DESC
+            LIMIT $2 OFFSET $3
             "#,
         )
         .bind(user_id)
+        .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?;
 

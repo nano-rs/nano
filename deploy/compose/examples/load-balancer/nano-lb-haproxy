@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Load-balancer side of the example drain/rejoin hook (NAN-5279), for the
+# HAProxy example beside this file. Install it on EVERY load-balancer host:
+#
+#   sudo useradd --system --create-home --shell /bin/sh nano-lb
+#   sudo install -m 0755 nano-lb-haproxy /usr/local/sbin/nano-lb-haproxy
+#   echo 'nano-lb ALL=(root) NOPASSWD: /usr/bin/socat stdio /run/haproxy/admin.sock' \
+#       | sudo tee /etc/sudoers.d/nano-lb && sudo chmod 0440 /etc/sudoers.d/nano-lb
+#   sudo visudo -cf /etc/sudoers.d/nano-lb
+#
+# and restrict each app/ingest server's key to this one program in
+# ~nano-lb/.ssh/authorized_keys:
+#
+#   command="/usr/local/sbin/nano-lb-haproxy",restrict ssh-ed25519 AAAA... nano@app-1
+#
+# A forced command REPLACES the command the client sent, and sshd gives it the
+# client's command in SSH_ORIGINAL_COMMAND, with no stdin. So the forced
+# command must be this wrapper, never `sudo socat` itself: socat would read an
+# empty stdin and exit 0, and the drain would silently do nothing.
+#
+# Accepted commands (from SSH_ORIGINAL_COMMAND, or arguments when run directly):
+#   nano-lb-haproxy set <backend>/<server> drain|ready
+#   nano-lb-haproxy state <backend>/<server>
+# `set` applies the state, reads it back from HAProxy and prints
+# "<backend>/<server> <state>"; it exits non-zero unless HAProxy confirms it.
+set -eu
+
+SOCKET=${NANO_LB_SOCKET:-/run/haproxy/admin.sock}
+SOCAT=${NANO_LB_SOCAT:-/usr/bin/socat}
+SUDO=${NANO_LB_SUDO:-sudo -n}
+
+die() { echo "nano-lb-haproxy: $*" >&2; exit 2; }
+
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+    # Word-split the client's command without globbing; every accepted word
+    # is validated below, so nothing from it reaches a shell.
+    set -f
+    # shellcheck disable=SC2086
+    set -- $SSH_ORIGINAL_COMMAND
+    set +f
+fi
+case "${1:-}" in
+    nano-lb-haproxy|*/nano-lb-haproxy) shift ;;
+esac
+
+action=${1:-}
+target=${2:-}
+printf '%s\n' "$target" | grep -Eq '^[A-Za-z0-9_.:-]+/[A-Za-z0-9_.:-]+$' \
+    || die "usage: nano-lb-haproxy set <backend>/<server> drain|ready | state <backend>/<server>"
+backend=${target%/*}
+server=${target#*/}
+
+haproxy() {
+    # One runtime-API command on stdin; the reply on stdout.
+    printf '%s\n' "$1" | $SUDO "$SOCAT" stdio "$SOCKET"
+}
+
+current_state() {
+    # `show servers state <backend>`: field 4 is srv_name, field 7 is
+    # srv_admin_state (bit 0x08 = drained by the runtime API).
+    admin=$(haproxy "show servers state $backend" \
+        | awk -v s="$server" '$1 !~ /^#/ && NF >= 7 && $4 == s { print $7; exit }')
+    case "$admin" in
+        ''|*[!0-9]*) echo unknown ;;
+        *) if [ $(( admin & 8 )) -ne 0 ]; then echo drain; else echo ready; fi ;;
+    esac
+}
+
+case "$action" in
+    set)
+        [ $# -eq 3 ] || die "usage: nano-lb-haproxy set <backend>/<server> drain|ready"
+        state=$3
+        case "$state" in drain|ready) ;; *) die "state must be drain or ready" ;; esac
+        reply=$(haproxy "set server $target state $state")
+        reply=$(printf '%s' "$reply" | tr -d '\r' | sed '/^[[:space:]]*$/d')
+        [ -z "$reply" ] || die "HAProxy refused 'set server $target state $state': $reply"
+        observed=$(current_state)
+        [ "$observed" = "$state" ] \
+            || die "HAProxy reports $target as $observed after setting $state"
+        echo "$target $state"
+        ;;
+    state)
+        [ $# -eq 2 ] || die "usage: nano-lb-haproxy state <backend>/<server>"
+        echo "$target $(current_state)"
+        ;;
+    *)
+        die "usage: nano-lb-haproxy set <backend>/<server> drain|ready | state <backend>/<server>"
+        ;;
+esac

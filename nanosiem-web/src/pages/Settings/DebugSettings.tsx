@@ -19,6 +19,7 @@ import { api } from '@/lib/api';
 import type { AiFailure, AiFailureStats, AiAgentType } from '@/lib/api';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
+import { formatUTC, parseUTCTimestamp } from '@/lib/date-utils';
 
 const AGENT_TYPES: { value: AiAgentType | 'all'; label: string }[] = [
   { value: 'all', label: 'All Agents' },
@@ -34,10 +35,10 @@ const PAGE_SIZE = 20;
 function getAgentBadgeColor(agentType: string): string {
   switch (agentType) {
     case 'query': return 'bg-primary/10 text-primary';
-    case 'dashboard': return 'bg-purple-500/10 text-purple-400';
-    case 'detection': return 'bg-orange-500/10 text-orange-400';
+    case 'dashboard': return 'bg-purple-500/10 text-purple-700 dark:text-purple-400';
+    case 'detection': return 'bg-orange-500/10 text-orange-700 dark:text-orange-400';
     case 'parser': return 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400';
-    case 'summarize': return 'bg-cyan-500/10 text-cyan-400';
+    case 'summarize': return 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-400';
     default: return 'bg-gray-500/10 text-muted-foreground';
   }
 }
@@ -47,6 +48,7 @@ export function DebugSettings() {
 
   const { toast } = useToast();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [failures, setFailures] = useState<AiFailure[]>([]);
   const [stats, setStats] = useState<AiFailureStats[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -56,6 +58,7 @@ export function DebugSettings() {
 
   const fetchFailures = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const response = await api.getAiFailures({
         agent_type: agentFilter === 'all' ? undefined : agentFilter,
@@ -65,10 +68,12 @@ export function DebugSettings() {
       setFailures(response.failures);
       setStats(response.stats);
       setTotalCount(response.total_count);
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch AI failures';
+      setLoadError(msg);
       toast({
         title: 'Error',
-        description: 'Failed to fetch AI failures',
+        description: msg,
         variant: 'destructive',
       });
     } finally {
@@ -119,6 +124,28 @@ export function DebugSettings() {
         </Button>
       </div>
 
+      {loadError && (
+        <div
+          data-testid="debug-failures-error"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
+            <span className="text-[12px] text-red-700 dark:text-red-400 truncate">
+              Failed to load AI failures: {loadError}
+            </span>
+          </div>
+          <Button
+            onClick={fetchFailures}
+            variant="outline"
+            size="sm"
+            className="h-7 text-[11.5px] px-2.5 border-red-500/30 text-red-700 dark:text-red-400 shrink-0"
+          >
+            Retry
+          </Button>
+        </div>
+      )}
+
       {/* Stats */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
         {stats.length > 0 ? (
@@ -132,12 +159,12 @@ export function DebugSettings() {
               <p className="font-mono text-[10px] text-muted-foreground mt-1">avg {stat.avg_retries.toFixed(1)} retries</p>
             </div>
           ))
-        ) : (
+        ) : !loadError ? (
           <div className="col-span-full rounded-lg border border-border bg-card py-8 text-center">
-            <CircleCheck className="h-8 w-8 mx-auto mb-2 text-emerald-500/50" />
+            <CircleCheck className="h-8 w-8 mx-auto mb-2 text-emerald-600/50 dark:text-emerald-500/50" />
             <p className="text-[12.5px] text-muted-foreground">No AI failures recorded</p>
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* Failure log */}
@@ -206,19 +233,22 @@ export function DebugSettings() {
                         <td className="px-3 py-2 max-w-[200px] truncate text-[11.5px] text-foreground">
                           {failure.user_request}
                         </td>
-                        <td className="px-3 py-2 max-w-[180px] truncate text-[11.5px] text-red-400">
+                        <td className="px-3 py-2 max-w-[180px] truncate text-[11.5px] text-red-700 dark:text-red-400">
                           {failure.error_message}
                         </td>
                         <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground tabular-nums">{failure.retry_count}</td>
                         <td className="px-3 py-2">
                           {failure.was_resolved ? (
-                            <CircleCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            <CircleCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                           ) : (
-                            <XCircle className="w-3.5 h-3.5 text-red-400" />
+                            <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
                           )}
                         </td>
-                        <td className="px-3 py-2 font-mono text-[10.5px] text-muted-foreground">
-                          {formatDistanceToNow(new Date(failure.created_at), { addSuffix: true })}
+                        <td
+                          className="px-3 py-2 font-mono text-[10.5px] text-muted-foreground"
+                          title={formatUTC(failure.created_at)}
+                        >
+                          {formatDistanceToNow(parseUTCTimestamp(failure.created_at), { addSuffix: true })}
                         </td>
                       </tr>
                     ))
@@ -262,8 +292,8 @@ export function DebugSettings() {
           selectedFailure && (
             <>
               <span title="Failure ID">{selectedFailure.id}</span>
-              <span title={selectedFailure.created_at}>
-                {formatDistanceToNow(new Date(selectedFailure.created_at), { addSuffix: true })}
+              <span title={formatUTC(selectedFailure.created_at)}>
+                {formatDistanceToNow(parseUTCTimestamp(selectedFailure.created_at), { addSuffix: true })} ({formatUTC(selectedFailure.created_at)})
               </span>
               {selectedFailure.error_type && <span title="Error type">{selectedFailure.error_type}</span>}
               {selectedFailure.model_version && <span title="Model">{selectedFailure.model_version}</span>}
@@ -278,11 +308,11 @@ export function DebugSettings() {
                 {selectedFailure.agent_type}
               </span>
               {selectedFailure.was_resolved ? (
-                <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400">
+                <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
                   Resolved after {selectedFailure.retry_count} retries
                 </span>
               ) : (
-                <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-red-500/10 text-red-400">
+                <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-red-500/10 text-red-700 dark:text-red-400">
                   Failed after {selectedFailure.retry_count} retries
                 </span>
               )}
@@ -314,12 +344,12 @@ export function DebugSettings() {
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-red-400">Error Message</label>
+                <label className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-red-700 dark:text-red-400">Error Message</label>
                 <Button variant="ghost" size="sm" onClick={() => copyToClipboard(selectedFailure.error_message)} className="h-6 px-2 text-muted-foreground hover:text-primary">
                   <Copy className="w-3 h-3" />
                 </Button>
               </div>
-              <pre className="bg-red-500/10 border border-red-500/20 p-3 rounded-md font-mono text-[10.5px] overflow-x-auto text-red-400">
+              <pre className="bg-red-500/10 border border-red-500/20 p-3 rounded-md font-mono text-[10.5px] overflow-x-auto text-red-700 dark:text-red-400">
                 {selectedFailure.error_message}
               </pre>
             </div>

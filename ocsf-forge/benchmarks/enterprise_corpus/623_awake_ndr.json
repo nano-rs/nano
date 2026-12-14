@@ -1,0 +1,24 @@
+{
+  "id": "awake_ndr",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Awake NDR",
+  "description": "Google SecOps [AWAKE_NDR] (JSON) — Arista Awake Security NDR situation and detection JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T21:35:01Z\", \"situation_id\": \"sit-884910\", \"title\": \"Suspicious Kerberoasting Activity\", \"severity\": \"High\", \"confidence\": 92, \"device_name\": \"wkstn-fin-09.corp.internal\", \"src_ip\": \"10.14.3.45\", \"dst_ip\": \"10.10.0.10\", \"dst_port\": 88, \"protocol\": \"TCP\", \"mitre_tactic\": \"Credential Access\", \"entity_type\": \"Device\", \"status\": \"Open\"}",
+    "{\"timestamp\": \"2026-11-15T21:35:29Z\", \"situation_id\": \"sit-884911\", \"title\": \"Beaconing to Newly Registered Domain\", \"severity\": \"Critical\", \"confidence\": 95, \"device_name\": \"wkstn-eng-14.corp.internal\", \"src_ip\": \"10.14.4.18\", \"dst_ip\": \"192.0.2.144\", \"dst_port\": 443, \"protocol\": \"TCP\", \"mitre_tactic\": \"Command and Control\", \"entity_type\": \"Device\", \"status\": \"Open\"}",
+    "{\"timestamp\": \"2026-11-15T21:36:14Z\", \"situation_id\": \"sit-884912\", \"title\": \"Anomalous SMB Admin Share Sweep\", \"severity\": \"High\", \"confidence\": 88, \"device_name\": \"wkstn-sales-07.corp.internal\", \"src_ip\": \"10.14.6.22\", \"dst_ip\": \"10.10.2.15\", \"dst_port\": 445, \"protocol\": \"TCP\", \"mitre_tactic\": \"Lateral Movement\", \"entity_type\": \"Device\", \"status\": \"Open\"}",
+    "{\"timestamp\": \"2026-11-15T21:36:48Z\", \"situation_id\": \"sit-884913\", \"title\": \"DNS TXT Data Exfiltration Pattern\", \"severity\": \"High\", \"confidence\": 85, \"device_name\": \"srv-batch-02.corp.internal\", \"src_ip\": \"10.20.3.22\", \"dst_ip\": \"198.51.100.53\", \"dst_port\": 53, \"protocol\": \"UDP\", \"mitre_tactic\": \"Exfiltration\", \"entity_type\": \"Device\", \"status\": \"Open\"}",
+    "{\"timestamp\": \"2026-11-15T21:37:22Z\", \"situation_id\": \"sit-884914\", \"title\": \"Self-Signed TLS Certificate External Session\", \"severity\": \"Medium\", \"confidence\": 74, \"device_name\": \"iot-cam-04.corp.internal\", \"src_ip\": \"10.75.1.14\", \"dst_ip\": \"198.51.100.180\", \"dst_port\": 8443, \"protocol\": \"TCP\", \"mitre_tactic\": \"Command and Control\", \"entity_type\": \"Device\", \"status\": \"Open\"}",
+    "{\"timestamp\": \"2026-11-15T21:38:08Z\", \"situation_id\": \"sit-884915\", \"title\": \"LDAP BloodHound Enumeration Signature\", \"severity\": \"Critical\", \"confidence\": 94, \"device_name\": \"wkstn-hr-08.corp.internal\", \"src_ip\": \"10.14.5.31\", \"dst_ip\": \"10.10.0.10\", \"dst_port\": 389, \"protocol\": \"TCP\", \"mitre_tactic\": \"Discovery\", \"entity_type\": \"Device\", \"status\": \"Open\"}",
+    "{\"timestamp\": \"2026-11-15T21:38:45Z\", \"situation_id\": \"sit-884916\", \"title\": \"RDP Brute Force From Internal Host\", \"severity\": \"Medium\", \"confidence\": 79, \"device_name\": \"wkstn-dev-04.corp.internal\", \"src_ip\": \"10.14.7.19\", \"dst_ip\": \"10.20.8.10\", \"dst_port\": 3389, \"protocol\": \"TCP\", \"mitre_tactic\": \"Credential Access\", \"entity_type\": \"Device\", \"status\": \"Open\"}"
+  ]
+}

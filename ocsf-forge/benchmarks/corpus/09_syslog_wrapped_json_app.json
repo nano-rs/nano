@@ -1,0 +1,25 @@
+{
+  "id": "syslog_wrapped_json_app",
+  "category": "cat1_syslog_network",
+  "vendor": "Custom AuthSvc (Syslog-Wrapped JSON)",
+  "description": "RFC 3164 syslog header wrapping deeply nested JSON authentication telemetry with arrays, IPv6, MFA metadata, and login/logout outcomes.",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip",
+    "status_id"
+  ],
+  "samples": [
+    "<134>Nov 27 12:00:01 app-01 authsvc[42]: {\"timestamp\": \"2026-11-27T12:00:01.412Z\", \"event\": \"user_login\", \"outcome\": \"success\", \"actor\": {\"username\": \"alice\", \"email\": \"alice@corp.example\", \"roles\": [\"eng\", \"prod-ro\"]}, \"network\": {\"client_ip\": \"198.51.100.14\", \"client_port\": 54120, \"tls_version\": \"TLSv1.3\"}, \"auth\": {\"method\": \"webauthn\", \"mfa\": true}, \"service\": \"portal-api\"}",
+    "<132>Nov 27 12:00:05 app-01 authsvc[42]: {\"timestamp\": \"2026-11-27T12:00:05.891Z\", \"event\": \"user_login\", \"outcome\": \"failure\", \"reason\": \"invalid_password\", \"actor\": {\"username\": \"bob\", \"email\": \"bob@corp.example\", \"roles\": [\"sales\"]}, \"network\": {\"client_ip\": \"203.0.113.55\", \"client_port\": 49812, \"tls_version\": \"TLSv1.3\"}, \"auth\": {\"method\": \"password\", \"mfa\": false}, \"service\": \"portal-api\"}",
+    "<134>Nov 27 12:00:12 app-02 authsvc[88]: {\"timestamp\": \"2026-11-27T12:00:12.100Z\", \"event\": \"user_logout\", \"outcome\": \"success\", \"actor\": {\"username\": \"alice\", \"email\": \"alice@corp.example\", \"roles\": [\"eng\"]}, \"network\": {\"client_ip\": \"198.51.100.14\", \"client_port\": 54120, \"tls_version\": \"TLSv1.3\"}, \"auth\": {\"method\": \"session_token\", \"mfa\": true}, \"service\": \"portal-api\"}",
+    "<132>Nov 27 12:00:18 app-02 authsvc[88]: {\"timestamp\": \"2026-11-27T12:00:18.222Z\", \"event\": \"user_login\", \"outcome\": \"failure\", \"reason\": \"mfa_denied\", \"actor\": {\"username\": \"charlie\", \"email\": \"charlie@corp.example\", \"roles\": [\"ops\"]}, \"network\": {\"client_ip\": \"192.0.2.88\", \"client_port\": 52100, \"tls_version\": \"TLSv1.2\"}, \"auth\": {\"method\": \"totp\", \"mfa\": false}, \"service\": \"admin-console\"}",
+    "<134>Nov 27 12:00:25 app-01 authsvc[42]: {\"timestamp\": \"2026-11-27T12:00:25.333Z\", \"event\": \"user_login\", \"outcome\": \"success\", \"actor\": {\"username\": \"diana\", \"email\": \"diana@corp.example\", \"roles\": [\"secops\", \"admin\"]}, \"network\": {\"client_ip\": \"2001:db8:4::19\", \"client_port\": 61004, \"tls_version\": \"TLSv1.3\"}, \"auth\": {\"method\": \"oidc_sso\", \"mfa\": true}, \"service\": \"admin-console\"}",
+    "<134>Nov 27 12:00:31 app-01 authsvc[42]: {\"timestamp\": \"2026-11-27T12:00:31.500Z\", \"event\": \"user_login\", \"outcome\": \"success\", \"actor\": {\"username\": \"svc-deploy\", \"email\": \"svc-deploy@corp.example\", \"roles\": [\"ci-runner\"]}, \"network\": {\"client_ip\": \"10.20.4.12\", \"client_port\": 41200, \"tls_version\": \"TLSv1.3\"}, \"auth\": {\"method\": \"client_cert\", \"mfa\": true}, \"service\": \"deploy-api\"}",
+    "<132>Nov 27 12:00:45 app-02 authsvc[88]: {\"timestamp\": \"2026-11-27T12:00:45.901Z\", \"event\": \"user_login\", \"outcome\": \"failure\", \"reason\": \"account_disabled\", \"actor\": {\"username\": \"eve\", \"email\": \"eve@corp.example\", \"roles\": []}, \"network\": {\"client_ip\": \"203.0.113.101\", \"client_port\": 39110, \"tls_version\": \"TLSv1.2\"}, \"auth\": {\"method\": \"password\", \"mfa\": false}, \"service\": \"portal-api\"}"
+  ]
+}

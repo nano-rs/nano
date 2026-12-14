@@ -1,0 +1,22 @@
+{
+  "id": "wiz_issues_vulns_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Wiz Issues Vulns",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Wiz Issues Vulns [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "severity_id"
+  ],
+  "samples": [
+    "{\"id\":\"wiz-iss-0001\",\"createdAt\":\"2026-11-28T14:22:01Z\",\"updatedAt\":\"2026-11-28T14:22:01Z\",\"severity\":\"CRITICAL\",\"status\":\"OPEN\",\"type\":\"TOXIC_COMBINATION\",\"sourceRule\":{\"id\":\"wc-rule-101\",\"name\":\"Publicly exposed VM with critical CVE and admin IAM role\"},\"entitySnapshot\":{\"id\":\"i-0a1b2c3d4e5f00001\",\"type\":\"VIRTUAL_MACHINE\",\"name\":\"web-edge-01.corp.example.com\",\"cloudPlatform\":\"AWS\",\"subscriptionId\":\"111122223333\",\"region\":\"us-east-1\",\"publicIp\":\"198.51.100.15\"},\"cve\":\"CVE-2024-6387\",\"cvssScore\":8.1,\"exploitability\":\"HIGH\",\"remediation\":\"Upgrade OpenSSH to 9.8p1 and restrict port 22\"}",
+    "{\"id\":\"wiz-iss-0002\",\"createdAt\":\"2026-11-28T14:22:05Z\",\"updatedAt\":\"2026-11-28T14:22:05Z\",\"severity\":\"HIGH\",\"status\":\"OPEN\",\"type\":\"VULNERABILITY\",\"sourceRule\":{\"id\":\"wc-rule-102\",\"name\":\"Container image contains exploitable RCE library\"},\"entitySnapshot\":{\"id\":\"pod-payments-01\",\"type\":\"CONTAINER_IMAGE\",\"name\":\"registry.example.com/payments:v2.3\",\"cloudPlatform\":\"AWS\",\"subscriptionId\":\"111122223333\",\"region\":\"us-east-1\"},\"cve\":\"CVE-2024-3094\",\"cvssScore\":10.0,\"exploitability\":\"HIGH\",\"remediation\":\"Rebuild image with patched xz-utils\"}",
+    "{\"id\":\"wiz-iss-0003\",\"createdAt\":\"2026-11-28T14:22:10Z\",\"updatedAt\":\"2026-11-28T14:22:10Z\",\"severity\":\"CRITICAL\",\"status\":\"OPEN\",\"type\":\"CLOUD_CONFIGURATION\",\"sourceRule\":{\"id\":\"wc-rule-103\",\"name\":\"S3 bucket publicly readable containing PII\"},\"entitySnapshot\":{\"id\":\"arn:aws:s3:::corp-prod-exports\",\"type\":\"BUCKET\",\"name\":\"corp-prod-exports\",\"cloudPlatform\":\"AWS\",\"subscriptionId\":\"111122223333\",\"region\":\"us-east-1\"},\"remediation\":\"Enable S3 Block Public Access\"}",
+    "{\"id\":\"wiz-iss-0004\",\"createdAt\":\"2026-11-28T14:22:15Z\",\"updatedAt\":\"2026-11-28T14:22:15Z\",\"severity\":\"HIGH\",\"status\":\"IN_PROGRESS\",\"type\":\"SECRET\",\"sourceRule\":{\"id\":\"wc-rule-104\",\"name\":\"Unencrypted AWS access key found in VM disk\"},\"entitySnapshot\":{\"id\":\"vm-ci-01\",\"type\":\"VIRTUAL_MACHINE\",\"name\":\"ci-runner-01.corp.example.com\",\"cloudPlatform\":\"GCP\",\"subscriptionId\":\"corp-prod\",\"region\":\"us-central1\",\"privateIp\":\"10.20.4.40\"},\"remediation\":\"Rotate key and switch to Workload Identity\"}",
+    "{\"id\":\"wiz-iss-0005\",\"createdAt\":\"2026-11-28T14:22:20Z\",\"updatedAt\":\"2026-11-28T14:22:20Z\",\"severity\":\"MEDIUM\",\"status\":\"OPEN\",\"type\":\"VULNERABILITY\",\"sourceRule\":{\"id\":\"wc-rule-105\",\"name\":\"Outdated OpenSSL package on database server\"},\"entitySnapshot\":{\"id\":\"vm-db-01\",\"type\":\"VIRTUAL_MACHINE\",\"name\":\"pg-prod-01.corp.example.com\",\"cloudPlatform\":\"Azure\",\"subscriptionId\":\"sub-0001\",\"region\":\"eastus\",\"privateIp\":\"10.20.9.20\"},\"cve\":\"CVE-2024-5535\",\"cvssScore\":6.5,\"exploitability\":\"MEDIUM\",\"remediation\":\"Apply openssl security update\"}",
+    "{\"id\":\"wiz-iss-0006\",\"createdAt\":\"2026-11-28T14:22:25Z\",\"updatedAt\":\"2026-11-28T14:22:25Z\",\"severity\":\"CRITICAL\",\"status\":\"RESOLVED\",\"type\":\"TOXIC_COMBINATION\",\"sourceRule\":{\"id\":\"wc-rule-106\",\"name\":\"Kubernetes service account with cluster-admin exposed via ingress\"},\"entitySnapshot\":{\"id\":\"k8s-sa-01\",\"type\":\"SERVICE_ACCOUNT\",\"name\":\"prod/legacy-api\",\"cloudPlatform\":\"AWS\",\"subscriptionId\":\"111122223333\",\"region\":\"us-east-1\"},\"remediation\":\"Remove cluster-admin ClusterRoleBinding\"}"
+  ]
+}

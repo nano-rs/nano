@@ -1,0 +1,22 @@
+{
+  "id": "ibm_guardium_dam_cef",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Ibm Guardium Dam",
+  "description": "Enterprise db storage backup dataplane ot telemetry (CEF) for Ibm Guardium Dam [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 guardium-col-01 CEF:0|IBM|Guardium|11.5|SQL-ALERT|Privileged Data Access|8|rt=2026-11-28T14:22:01Z src=10.20.3.12 spt=48112 dst=10.20.9.20 dpt=1521 suser=app_dba duser=HR_SCHEMA cs1=SELECT employee_id, ssn, salary FROM HR.PAYROLL cs1Label=FullSQL cs2=ORACLE cs2Label=DBType act=ALERT",
+    "<130>Nov 28 14:22:05 guardium-col-01 CEF:0|IBM|Guardium|11.5|SQL-BLOCK|SQL Injection Blocked|9|rt=2026-11-28T14:22:05Z src=10.20.2.10 spt=51422 dst=10.20.9.21 dpt=1433 suser=web_svc duser=ORDERS_DB cs1=SELECT * FROM users WHERE id=1 OR 1=1-- cs1Label=FullSQL cs2=MSSQL cs2Label=DBType act=S-GATE_TERMINATE",
+    "<134>Nov 28 14:22:10 guardium-col-01 CEF:0|IBM|Guardium|11.5|DDL-CHANGE|Schema Privilege Granted|7|rt=2026-11-28T14:22:10Z src=10.20.1.15 spt=54321 dst=10.20.9.20 dpt=5432 suser=alice duser=postgres cs1=GRANT ALL PRIVILEGES ON SCHEMA finance TO eve cs1Label=FullSQL cs2=POSTGRESQL cs2Label=DBType act=LOG",
+    "<132>Nov 28 14:22:15 guardium-col-01 CEF:0|IBM|Guardium|11.5|AUTH-FAIL|Database Login Failed|6|rt=2026-11-28T14:22:15Z src=10.20.5.33 spt=49880 dst=10.20.9.20 dpt=1521 suser=sysadmin duser=SYS cs1=LOGIN FAILED ORA-01017 cs1Label=FullSQL cs2=ORACLE cs2Label=DBType act=ALERT",
+    "<132>Nov 28 14:22:20 guardium-col-01 CEF:0|IBM|Guardium|11.5|BULK-EXFIL|High Volume Row Extraction|8|rt=2026-11-28T14:22:20Z src=10.20.1.18 spt=53011 dst=10.20.9.22 dpt=3306 suser=charlie duser=CRM cs1=SELECT * FROM customers LIMIT 500000 cs1Label=FullSQL cs2=MYSQL cs2Label=DBType act=ALERT",
+    "<134>Nov 28 14:22:25 guardium-col-01 CEF:0|IBM|Guardium|11.5|DDL-DROP|Table Dropped|9|rt=2026-11-28T14:22:25Z src=10.20.0.15 spt=52104 dst=10.20.9.21 dpt=1433 suser=svc_dba duser=AUDIT_DB cs1=DROP TABLE audit_archive_2025 cs1Label=FullSQL cs2=MSSQL cs2Label=DBType act=ALERT"
+  ]
+}

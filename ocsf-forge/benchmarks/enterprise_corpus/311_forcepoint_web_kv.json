@@ -1,0 +1,22 @@
+{
+  "id": "forcepoint_web_kv",
+  "category": "proxies_swg_waf",
+  "vendor": "Forcepoint Web KV",
+  "description": "Enterprise proxies swg waf telemetry (KV) for Forcepoint Web KV [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 swg-fp-01 Forcepoint: vendor=Forcepoint product=\"Web Security\" version=8.5 action=permitted src_ip=10.20.1.15 src_port=51234 dst_ip=198.51.100.44 dst_port=443 user=alice url=\"https://portal.example.com/login\" category=Business bytes_sent=512 bytes_received=4821 status_code=200 method=GET",
+    "<134>Nov 28 14:22:05 swg-fp-01 Forcepoint: vendor=Forcepoint product=\"Web Security\" version=8.5 action=blocked src_ip=10.20.1.16 src_port=51239 dst_ip=203.0.113.88 dst_port=443 user=bob url=\"https://malware.example.net/dropper.exe\" category=Malware bytes_sent=310 bytes_received=0 status_code=403 method=GET",
+    "<134>Nov 28 14:22:10 swg-fp-01 Forcepoint: vendor=Forcepoint product=\"Web Security\" version=8.5 action=permitted src_ip=10.20.1.18 src_port=51900 dst_ip=198.51.100.12 dst_port=443 user=charlie url=\"https://api.example.com/v1/upload\" category=\"Information Technology\" bytes_sent=18420 bytes_received=1024 status_code=201 method=POST",
+    "<134>Nov 28 14:22:15 swg-fp-02 Forcepoint: vendor=Forcepoint product=\"Web Security\" version=8.5 action=blocked src_ip=10.20.2.25 src_port=49102 dst_ip=192.0.2.66 dst_port=80 user=dave url=\"http://phish.example.org/signin\" category=Phishing bytes_sent=280 bytes_received=0 status_code=403 method=GET",
+    "<134>Nov 28 14:22:20 swg-fp-02 Forcepoint: vendor=Forcepoint product=\"Web Security\" version=8.5 action=permitted src_ip=10.20.1.40 src_port=55321 dst_ip=198.51.100.90 dst_port=443 user=frank url=\"https://docs.example.com/handbook.pdf\" category=Business bytes_sent=420 bytes_received=88200 status_code=200 method=GET",
+    "<134>Nov 28 14:22:25 swg-fp-01 Forcepoint: vendor=Forcepoint product=\"Web Security\" version=8.5 action=blocked src_ip=10.20.8.41 src_port=50100 dst_ip=203.0.113.199 dst_port=8080 user=eve url=\"http://c2.example.net/beacon\" category=\"Command and Control\" bytes_sent=210 bytes_received=0 status_code=403 method=POST"
+  ]
+}

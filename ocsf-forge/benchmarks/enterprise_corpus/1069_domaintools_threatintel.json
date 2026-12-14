@@ -1,0 +1,24 @@
+{
+  "id": "domaintools_threatintel",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "DomainTools Threat Intelligence",
+  "description": "Google SecOps [DOMAINTOOLS_THREATINTEL] (JSON) — DomainTools Iris domain risk score and threat profile JSON feed",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"domain\":\"cdn-sync-update.bad.example\",\"timestamp\":\"2026-11-15T20:00:05Z\",\"title\":\"High-Risk Domain Observed: cdn-sync-update.bad.example\",\"risk_score\":96,\"proximity_score\":89,\"threat_profile_phishing\":94,\"threat_profile_malware\":91,\"threat_profile_spam\":45,\"create_date\":\"2026-11-12\",\"registrar\":\"ExampleRegistrar LLC\",\"ip_addresses\":[\"192.0.2.27\"],\"nameservers\":[\"ns1.cdn-sync-update.bad.example\",\"ns2.cdn-sync-update.bad.example\"],\"tags\":[\"high_risk\",\"newly_observed\"]}",
+    "{\"domain\":\"login-verify-sso.bad.example\",\"timestamp\":\"2026-11-16T20:08:18Z\",\"title\":\"High-Risk Domain Observed: login-verify-sso.bad.example\",\"risk_score\":99,\"proximity_score\":95,\"threat_profile_phishing\":98,\"threat_profile_malware\":72,\"threat_profile_spam\":30,\"create_date\":\"2026-11-12\",\"registrar\":\"FastReg Domains\",\"ip_addresses\":[\"192.0.2.48\"],\"nameservers\":[\"ns1.login-verify-sso.bad.example\",\"ns2.login-verify-sso.bad.example\"],\"tags\":[\"high_risk\",\"newly_observed\"]}",
+    "{\"domain\":\"telemetry-beacon.bad.example\",\"timestamp\":\"2026-11-17T20:16:31Z\",\"title\":\"High-Risk Domain Observed: telemetry-beacon.bad.example\",\"risk_score\":91,\"proximity_score\":84,\"threat_profile_phishing\":65,\"threat_profile_malware\":95,\"threat_profile_spam\":22,\"create_date\":\"2026-11-12\",\"registrar\":\"OffshoreNic Ltd\",\"ip_addresses\":[\"192.0.2.63\"],\"nameservers\":[\"ns1.telemetry-beacon.bad.example\",\"ns2.telemetry-beacon.bad.example\"],\"tags\":[\"high_risk\",\"newly_observed\"]}",
+    "{\"domain\":\"invoice-download.bad.example\",\"timestamp\":\"2026-11-18T20:24:44Z\",\"title\":\"High-Risk Domain Observed: invoice-download.bad.example\",\"risk_score\":87,\"proximity_score\":79,\"threat_profile_phishing\":88,\"threat_profile_malware\":60,\"threat_profile_spam\":41,\"create_date\":\"2026-11-12\",\"registrar\":\"ExampleRegistrar LLC\",\"ip_addresses\":[\"192.0.2.77\"],\"nameservers\":[\"ns1.invoice-download.bad.example\",\"ns2.invoice-download.bad.example\"],\"tags\":[\"high_risk\",\"newly_observed\"]}",
+    "{\"domain\":\"api-dropper.bad.example\",\"timestamp\":\"2026-11-19T20:32:57Z\",\"title\":\"High-Risk Domain Observed: api-dropper.bad.example\",\"risk_score\":94,\"proximity_score\":90,\"threat_profile_phishing\":55,\"threat_profile_malware\":96,\"threat_profile_spam\":18,\"create_date\":\"2026-11-12\",\"registrar\":\"CloudNames Inc\",\"ip_addresses\":[\"192.0.2.91\"],\"nameservers\":[\"ns1.api-dropper.bad.example\",\"ns2.api-dropper.bad.example\"],\"tags\":[\"high_risk\",\"newly_observed\"]}",
+    "{\"domain\":\"mail-relay-node.bad.example\",\"timestamp\":\"2026-11-15T20:40:11Z\",\"title\":\"High-Risk Domain Observed: mail-relay-node.bad.example\",\"risk_score\":78,\"proximity_score\":72,\"threat_profile_phishing\":42,\"threat_profile_malware\":68,\"threat_profile_spam\":84,\"create_date\":\"2026-11-12\",\"registrar\":\"BulkMailReg Corp\",\"ip_addresses\":[\"192.0.2.104\"],\"nameservers\":[\"ns1.mail-relay-node.bad.example\",\"ns2.mail-relay-node.bad.example\"],\"tags\":[\"high_risk\",\"newly_observed\"]}",
+    "{\"domain\":\"patch-mirror-01.bad.example\",\"timestamp\":\"2026-11-16T20:48:24Z\",\"title\":\"High-Risk Domain Observed: patch-mirror-01.bad.example\",\"risk_score\":92,\"proximity_score\":86,\"threat_profile_phishing\":81,\"threat_profile_malware\":89,\"threat_profile_spam\":37,\"create_date\":\"2026-11-12\",\"registrar\":\"FastReg Domains\",\"ip_addresses\":[\"192.0.2.118\"],\"nameservers\":[\"ns1.patch-mirror-01.bad.example\",\"ns2.patch-mirror-01.bad.example\"],\"tags\":[\"high_risk\",\"newly_observed\"]}"
+  ]
+}

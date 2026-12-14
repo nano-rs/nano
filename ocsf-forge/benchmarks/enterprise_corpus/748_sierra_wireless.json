@@ -1,0 +1,24 @@
+{
+  "id": "sierra_wireless",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Sierra Wireless",
+  "description": "Google SecOps [SIERRA_WIRELESS] (SYSLOG) — Sierra Wireless AirLink ALEOS IoT cellular gateway syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 13:55:01 airlink-rv55-01.corp.internal ALEOS_NET: 2026-11-15T13:55:01Z iface=wwan0 action=ALLOW proto=TCP src_ip=10.85.1.12 src_port=49100 dst_ip=198.51.100.28 dst_port=443 cell_rssi=-68 msg=\"Outbound telemetry session established\"",
+    "<134>Nov 15 13:55:29 airlink-rv55-01.corp.internal ALEOS_NET: 2026-11-15T13:55:29Z iface=wwan0 action=DENY proto=TCP src_ip=198.51.100.88 src_port=54102 dst_ip=203.0.113.75 dst_port=22 cell_rssi=-67 msg=\"Blocked unsolicited inbound SSH\"",
+    "<134>Nov 15 13:56:14 airlink-rv55-01.corp.internal ALEOS_NET: 2026-11-15T13:56:14Z iface=wwan0 action=ALLOW proto=UDP src_ip=10.85.1.15 src_port=51920 dst_ip=198.51.100.53 dst_port=53 cell_rssi=-69 msg=\"DNS query permitted\"",
+    "<134>Nov 15 13:56:48 airlink-rv55-01.corp.internal ALEOS_NET: 2026-11-15T13:56:48Z iface=eth0 action=ALLOW proto=TCP src_ip=10.85.1.20 src_port=52811 dst_ip=10.10.5.10 dst_port=8883 cell_rssi=-65 msg=\"MQTT TLS uplink forwarded\"",
+    "<134>Nov 15 13:57:22 airlink-rv55-01.corp.internal ALEOS_NET: 2026-11-15T13:57:22Z iface=wwan0 action=DENY proto=UDP src_ip=192.0.2.74 src_port=60114 dst_ip=203.0.113.75 dst_port=161 cell_rssi=-70 msg=\"Dropped external SNMP probe\"",
+    "<134>Nov 15 13:58:08 airlink-rv55-01.corp.internal ALEOS_NET: 2026-11-15T13:58:08Z iface=wwan0 action=ALLOW proto=UDP src_ip=10.85.1.10 src_port=4500 dst_ip=198.51.100.1 dst_port=4500 cell_rssi=-66 msg=\"IPsec NAT-T keepalive\"",
+    "<134>Nov 15 13:58:45 airlink-rv55-01.corp.internal ALEOS_NET: 2026-11-15T13:58:45Z iface=wwan0 action=ALLOW proto=TCP src_ip=10.85.1.12 src_port=55410 dst_ip=198.51.100.28 dst_port=443 cell_rssi=-68 msg=\"Telemetry session closed\""
+  ]
+}

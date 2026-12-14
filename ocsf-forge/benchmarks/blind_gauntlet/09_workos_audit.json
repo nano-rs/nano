@@ -1,0 +1,35 @@
+{
+  "id": "09_workos_audit",
+  "vendor": "WorkOS",
+  "source_hint": "workos_blind",
+  "description": "WorkOS Audit Logs — polymorphic 3002 SSO/MFA sign-in + 6003 directory sync & API key CRUD with actor.type and context.location IP.",
+  "semantic_assertions": {
+    "expected_classes": [3002, 6003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["user", "system"],
+      "metadata.event_code": ["user", "system"]
+    },
+    "expected_activities": [
+      {"raw_contains": "dsync.user.created", "activity_id": 1},
+      {"raw_contains": "api_key.revoked", "activity_id": 4},
+      {"raw_contains": "organization.updated", "activity_id": 3}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.58,
+    "min_coverage_live": 0.68,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"id\":\"wos_01\",\"occurred_at\":\"2026-11-30T21:10:01Z\",\"action\":\"user.signed_in\",\"actor\":{\"id\":\"usr_w1\",\"type\":\"user\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"auth\":{\"provider\":\"okta_oidc\",\"mfa_verified\":true,\"outcome\":\"success\"},\"context\":{\"location\":\"203.0.113.91\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_02\",\"occurred_at\":\"2026-11-30T21:10:02Z\",\"action\":\"user.signed_in\",\"actor\":{\"id\":\"usr_w2\",\"type\":\"user\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"auth\":{\"provider\":\"entra_saml\",\"mfa_verified\":true,\"outcome\":\"success\"},\"context\":{\"location\":\"198.51.100.92\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_03\",\"occurred_at\":\"2026-11-30T21:10:03Z\",\"action\":\"user.signed_out\",\"actor\":{\"id\":\"usr_w1\",\"type\":\"user\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"auth\":{\"provider\":\"okta_oidc\",\"mfa_verified\":true,\"outcome\":\"success\"},\"context\":{\"location\":\"203.0.113.91\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_04\",\"occurred_at\":\"2026-11-30T21:10:04Z\",\"action\":\"user.signed_out\",\"actor\":{\"id\":\"usr_w2\",\"type\":\"user\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"auth\":{\"provider\":\"entra_saml\",\"mfa_verified\":true,\"outcome\":\"success\"},\"context\":{\"location\":\"198.51.100.92\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_05\",\"occurred_at\":\"2026-11-30T21:10:05Z\",\"action\":\"dsync.user.created\",\"actor\":{\"id\":\"sys_scim\",\"type\":\"system\",\"name\":\"okta-scim\",\"email\":\"scim@acme.example\"},\"target\":{\"id\":\"dir_u_1\",\"name\":\"carol@acme.example\",\"type\":\"directory_user\"},\"context\":{\"location\":\"192.0.2.93\",\"user_agent\":\"WorkOS-SCIM/2.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_06\",\"occurred_at\":\"2026-11-30T21:10:06Z\",\"action\":\"dsync.user.created\",\"actor\":{\"id\":\"sys_scim\",\"type\":\"system\",\"name\":\"okta-scim\",\"email\":\"scim@acme.example\"},\"target\":{\"id\":\"dir_u_2\",\"name\":\"dave@acme.example\",\"type\":\"directory_user\"},\"context\":{\"location\":\"192.0.2.93\",\"user_agent\":\"WorkOS-SCIM/2.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_07\",\"occurred_at\":\"2026-11-30T21:10:07Z\",\"action\":\"api_key.revoked\",\"actor\":{\"id\":\"usr_w1\",\"type\":\"user\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"target\":{\"id\":\"key_w_1\",\"name\":\"prod-sdk-key\",\"type\":\"api_key\"},\"context\":{\"location\":\"203.0.113.91\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_08\",\"occurred_at\":\"2026-11-30T21:10:08Z\",\"action\":\"api_key.revoked\",\"actor\":{\"id\":\"usr_w2\",\"type\":\"user\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"target\":{\"id\":\"key_w_2\",\"name\":\"staging-sdk-key\",\"type\":\"api_key\"},\"context\":{\"location\":\"198.51.100.92\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_09\",\"occurred_at\":\"2026-11-30T21:10:09Z\",\"action\":\"organization.updated\",\"actor\":{\"id\":\"usr_w1\",\"type\":\"user\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"target\":{\"id\":\"org_wos_1\",\"name\":\"Acme Corp\",\"type\":\"organization\"},\"context\":{\"location\":\"203.0.113.91\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}",
+    "{\"id\":\"wos_10\",\"occurred_at\":\"2026-11-30T21:10:10Z\",\"action\":\"organization.updated\",\"actor\":{\"id\":\"usr_w2\",\"type\":\"user\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"target\":{\"id\":\"org_wos_1\",\"name\":\"Acme Corp\",\"type\":\"organization\"},\"context\":{\"location\":\"198.51.100.92\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_wos_1\"}}"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "14_leef_firewall_network",
+  "vendor": "IronGate",
+  "source_hint": "irongate_leef_blind",
+  "description": "IBM QRadar LEEF:2.0 with custom caret (^) delimiter for perimeter firewall allow/deny network traffic.",
+  "semantic_assertions": {
+    "expected_classes": [4001],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.55,
+    "min_coverage_live": 0.65,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "LEEF:2.0|IronGate|NGFW|7.4|TRAFFIC_ALLOW|^|devTime=2026-11-30T21:25:01Z^src=10.10.2.15^srcPort=51422^dst=93.184.216.34^dstPort=443^proto=TCP^action=allow^srcBytes=1420^dstBytes=8920^ruleName=corp-https-egress^sev=2",
+    "LEEF:2.0|IronGate|NGFW|7.4|TRAFFIC_DENY|^|devTime=2026-11-30T21:25:02Z^src=10.10.2.20^srcPort=49100^dst=198.51.100.77^dstPort=22^proto=TCP^action=deny^srcBytes=60^dstBytes=0^ruleName=block-unapproved-ssh^sev=6",
+    "LEEF:2.0|IronGate|NGFW|7.4|TRAFFIC_ALLOW|^|devTime=2026-11-30T21:25:03Z^src=10.10.4.8^srcPort=53100^dst=1.1.1.1^dstPort=53^proto=UDP^action=allow^srcBytes=92^dstBytes=214^ruleName=allow-resolver^sev=2",
+    "LEEF:2.0|IronGate|NGFW|7.4|TRAFFIC_DENY|^|devTime=2026-11-30T21:25:04Z^src=192.0.2.88^srcPort=60211^dst=10.10.1.5^dstPort=3389^proto=TCP^action=deny^srcBytes=64^dstBytes=0^ruleName=drop-ext-rdp^sev=8",
+    "LEEF:2.0|IronGate|NGFW|7.4|TRAFFIC_ALLOW|^|devTime=2026-11-30T21:25:05Z^src=10.10.2.15^srcPort=51880^dst=203.0.113.50^dstPort=8443^proto=TCP^action=allow^srcBytes=4096^dstBytes=16384^ruleName=corp-api-egress^sev=2",
+    "LEEF:2.0|IronGate|NGFW|7.4|TRAFFIC_DENY|^|devTime=2026-11-30T21:25:06Z^src=10.10.9.11^srcPort=44210^dst=198.51.100.99^dstPort=4444^proto=TCP^action=deny^srcBytes=128^dstBytes=0^ruleName=block-c2-ports^sev=9"
+  ]
+}

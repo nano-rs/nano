@@ -30,7 +30,7 @@ export interface MonitorAlertView {
   sourceId?: string;
   evaluatedAt?: string;
 
-  // metric_monitor / slo
+  // metric_monitor
   metricName?: string;
   agg?: string;
   groupBy?: string | null;
@@ -40,6 +40,18 @@ export interface MonitorAlertView {
   threshold?: number;
   value?: number;
   windowSecs?: number;
+
+  // slo (`eval::slo_payload`)
+  service?: string;
+  sliKind?: string;
+  target?: number;
+  current?: number;
+  burnRate?: number;
+  budgetRemainingPct?: number;
+  windowDays?: number;
+
+  // synthetic / slo status (`"recovered"`, `"breaching"`, etc.)
+  status?: string;
 
   // synthetic
   targetUrl?: string;
@@ -102,6 +114,7 @@ export function parseMonitorAlert(
       title: asStr(p.check_name) ?? asStr(p.target_url) ?? MONITOR_KIND_LABEL.synthetic,
       sourceId: alert.source_id ?? asStr(p.check_id),
       evaluatedAt: asStr(p.evaluated_at),
+      status: asStr(p.status),
       targetUrl: asStr(p.target_url),
       expectedStatus: asNum(p.expected_status),
       observedStatus: asNum(p.observed_status),
@@ -109,7 +122,39 @@ export function parseMonitorAlert(
     };
   }
 
-  // metric_monitor + slo share the metric-breach payload shape.
+  if (kind === 'slo') {
+    const windowDays = asNum(p.window_days);
+    return {
+      kind,
+      title:
+        asStr(p.name) ??
+        asStr(p.monitor_name) ??
+        asStr(p.service) ??
+        asStr(p.metric_name) ??
+        MONITOR_KIND_LABEL.slo,
+      sourceId: alert.source_id ?? asStr(p.slo_id) ?? asStr(p.monitor_id),
+      evaluatedAt: asStr(p.evaluated_at),
+      service: asStr(p.service),
+      sliKind: asStr(p.sli_kind),
+      target: asNum(p.target),
+      current: asNum(p.current),
+      burnRate: asNum(p.burn_rate),
+      budgetRemainingPct: asNum(p.budget_remaining_pct),
+      windowDays,
+      status: asStr(p.status),
+      // Fallback metric fields in case a legacy SLO payload used metric-monitor keys
+      metricName: asStr(p.metric_name),
+      agg: asStr(p.agg),
+      groupBy: asStr(p.group_by) ?? null,
+      seriesKey: asStr(p.series_key),
+      labels: monitorLabels(p),
+      comparator: asStr(p.comparator),
+      threshold: asNum(p.threshold),
+      value: asNum(p.value),
+      windowSecs: asNum(p.window_secs) ?? (windowDays != null ? windowDays * 86400 : undefined),
+    };
+  }
+
   return {
     kind,
     title: asStr(p.monitor_name) ?? asStr(p.metric_name) ?? MONITOR_KIND_LABEL[kind],
@@ -167,6 +212,16 @@ export function formatMetricValue(n?: number): string {
  */
 export function monitorScope(m: MonitorAlertView): string {
   if (m.kind === 'synthetic') return m.targetUrl ?? '—';
+  if (m.kind === 'slo') {
+    if (m.service) {
+      const parts = [m.service];
+      if (m.sliKind) parts.push(m.sliKind);
+      if (m.windowDays != null) parts.push(`${m.windowDays}d`);
+      return parts.join(' · ');
+    }
+    if (m.metricName) return m.agg ? `${m.agg}(${m.metricName})` : m.metricName;
+    return '—';
+  }
   if (!m.metricName) return '—';
   return m.agg ? `${m.agg}(${m.metricName})` : m.metricName;
 }

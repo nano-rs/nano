@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod compiled_cache;
 mod dos_limits;
 mod error_messages;
 mod linear_lookahead;

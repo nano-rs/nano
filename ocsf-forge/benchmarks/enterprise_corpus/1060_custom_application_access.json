@@ -1,0 +1,25 @@
+{
+  "id": "custom_application_access",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "Custom Application Access Logs",
+  "description": "Google SecOps [CUSTOM_APPLICATION_ACCESS] (JSON) — Enterprise custom web/API application structured access JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T16:00:05.042Z\",\"app_name\":\"billing-portal\",\"environment\":\"production\",\"request_id\":\"c3bcdf4a-38cd-4d4d-ae82-24bb53c030dc\",\"client_ip\":\"192.0.2.48\",\"user_id\":\"a.morgan@corp.example\",\"http_method\":\"GET\",\"uri_path\":\"/api/v2/invoices/44102\",\"status_code\":200,\"response_bytes\":4120,\"latency_ms\":28,\"user_agent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"action\":\"READ_INVOICE\"}",
+    "{\"timestamp\":\"2026-11-16T16:12:18.179Z\",\"app_name\":\"billing-portal\",\"environment\":\"production\",\"request_id\":\"a3c35902-ca65-4b9a-a67a-6587aa42687a\",\"client_ip\":\"192.0.2.63\",\"user_id\":\"b.patel@corp.example\",\"http_method\":\"POST\",\"uri_path\":\"/api/v2/payments/refund\",\"status_code\":201,\"response_bytes\":512,\"latency_ms\":84,\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"action\":\"CREATE_REFUND\"}",
+    "{\"timestamp\":\"2026-11-17T16:24:31.316Z\",\"app_name\":\"hr-selfservice\",\"environment\":\"production\",\"request_id\":\"86ea42a2-e3ba-4bd9-aff3-07c7990ac5d3\",\"client_ip\":\"192.0.2.77\",\"user_id\":\"c.rivera@corp.example\",\"http_method\":\"GET\",\"uri_path\":\"/api/v1/employees/directory\",\"status_code\":200,\"response_bytes\":32900,\"latency_ms\":61,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"action\":\"LIST_EMPLOYEES\"}",
+    "{\"timestamp\":\"2026-11-18T16:36:44.453Z\",\"app_name\":\"partner-gateway\",\"environment\":\"production\",\"request_id\":\"ddbdbaf8-267b-40aa-a57c-618bc416432b\",\"client_ip\":\"192.0.2.91\",\"user_id\":\"d.kim@corp.example\",\"http_method\":\"POST\",\"uri_path\":\"/api/v1/auth/token\",\"status_code\":401,\"response_bytes\":210,\"latency_ms\":12,\"user_agent\":\"curl/8.9.1\",\"action\":\"AUTH_TOKEN_FAILED\"}",
+    "{\"timestamp\":\"2026-11-19T16:48:57.590Z\",\"app_name\":\"inventory-svc\",\"environment\":\"production\",\"request_id\":\"08bb668c-02fb-4ea3-ab9c-aade788f750d\",\"client_ip\":\"192.0.2.104\",\"user_id\":\"e.vance@corp.example\",\"http_method\":\"PUT\",\"uri_path\":\"/api/v2/stock/SKU-8841\",\"status_code\":200,\"response_bytes\":388,\"latency_ms\":35,\"user_agent\":\"Python-urllib/3.12\",\"action\":\"UPDATE_STOCK\"}",
+    "{\"timestamp\":\"2026-11-15T16:01:11.727Z\",\"app_name\":\"admin-console\",\"environment\":\"production\",\"request_id\":\"af6c87b0-d7d8-4930-af69-71a8d746d9f5\",\"client_ip\":\"192.0.2.118\",\"user_id\":\"f.okonkwo@corp.example\",\"http_method\":\"DELETE\",\"uri_path\":\"/api/v1/users/legacy_09\",\"status_code\":403,\"response_bytes\":198,\"latency_ms\":15,\"user_agent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"action\":\"DELETE_USER_DENIED\"}",
+    "{\"timestamp\":\"2026-11-16T16:13:24.864Z\",\"app_name\":\"reports-api\",\"environment\":\"production\",\"request_id\":\"a1a32b33-6c6b-448b-a205-d36eeeba987d\",\"client_ip\":\"192.0.2.131\",\"user_id\":\"g.chen@corp.example\",\"http_method\":\"POST\",\"uri_path\":\"/api/v2/exports/ledger\",\"status_code\":202,\"response_bytes\":740,\"latency_ms\":112,\"user_agent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"action\":\"EXPORT_LEDGER\"}"
+  ]
+}

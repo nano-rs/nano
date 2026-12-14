@@ -11,6 +11,7 @@
  */
 
 import type { ServiceHealth } from '@/lib/api/observability';
+import { parseUTCTimestamp } from '@/lib/date-utils';
 
 /** Compact count: 1.2M / 3.4k / 128 / 4.2. */
 export function fmtNum(v: number | null | undefined): string {
@@ -78,10 +79,10 @@ export const HEALTH: Record<DesignHealth, HealthTone> = {
   good: { dot: 'bg-good', text: 'text-good', bg: 'bg-good/10 border-good/30', label: 'Healthy', sev: 2 },
 };
 
-/** Compact age of an ISO timestamp ("45s ago", "3m ago", "2h ago"); `null` when absent/invalid. */
+/** Compact age of an ISO / UTC timestamp ("45s ago", "3m ago", "2h ago"); `null` when absent/invalid. */
 export function fmtAgo(iso: string | null | undefined, now: number = Date.now()): string | null {
   if (!iso) return null;
-  const t = Date.parse(iso);
+  const t = parseUTCTimestamp(iso).getTime();
   if (!Number.isFinite(t)) return null;
   const s = Math.max(0, Math.round((now - t) / 1000));
   if (s < 60) return `${s}s ago`;

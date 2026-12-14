@@ -1,0 +1,99 @@
+# Agent Lane gate, Compose single host (enterprise, NAN-5880). Shipped in the
+# enterprise bundle only (deploy/ is stripped from the open-core tree).
+# install.sh and `nano upgrade` copy it to <install dir>/docker-compose.agentlane-gate.yml
+# and keep it in NANO_COMPOSE_OVERLAYS on EVERY enterprise single-host install,
+# whether Agent Lane is on or off (Q8): do not edit the copy, it is replaced on
+# every run.
+#
+# What it does:
+#   * publishes the Agent Lane port (NANO_AGENTLANE_PORT, default 8444, every
+#     IPv4 interface) on the clickhouse-netns anchor. The only process that
+#     listens on it is the gate, and only while Agent Lane is on with a valid
+#     configuration: otherwise nothing listens and a client gets a reset (RST).
+#   * runs the gate (`nanosiem-api --agentlane-gate`) in ClickHouse's network
+#     namespace, so it sees each agent's real address and reaches ClickHouse's
+#     loopback-only listener (127.0.0.1:18444, zz-agentlane-gate.xml). It takes
+#     its configuration from nano-api (PostgreSQL), never from this file.
+#   * gives nano-api and nano-jobs the rest of the Agent Lane env.
+#
+# ClickHouse itself never publishes a port. The old (v2.0.23-v2.0.35)
+# docker-compose.agentlane.yml published ClickHouse's own TLS listener; it is
+# removed on upgrade, and a leftover copy cannot start: a port on a service
+# that joins another one's namespace is a Compose error.
+
+# nano-api (validation, Settings, the internal gate endpoints, the one-time
+# import) and nano-jobs (the leader's reconciler) get the same values (NAN-5402).
+x-agentlane-gate-api-env: &agentlane-gate-api-env
+  # Bearer secret of /api/internal/agentlane/gate-* (install.sh generates it).
+  NANO_AGENTLANE_GATE_TOKEN: ${NANO_AGENTLANE_GATE_TOKEN:-}
+  # Networks agents can never come from: the Docker address pools (the
+  # NAN-5367 lock) and this host's own addresses (install.sh renders it).
+  NANO_AGENTLANE_INTERNAL_CIDRS: ${NANO_AGENTLANE_INTERNAL_CIDRS:-}
+  # Read-only in Settings: changing it needs this file's port to change.
+  NANO_AGENTLANE_PORT: ${NANO_AGENTLANE_PORT:-8444}
+  # `applied` while the old nftables host firewall is still on this host.
+  NANO_AGENTLANE_HOST_FIREWALL: ${NANO_AGENTLANE_HOST_FIREWALL:-}
+  # IMPORT-ONLY (v2.0.35 and earlier .env): copied into Settings once, on the
+  # first start after the upgrade, then never read again.
+  NANO_AGENTLANE_ALLOW_CIDRS: ${NANO_AGENTLANE_ALLOW_CIDRS:-}
+  NANO_AGENTLANE_PUBLIC_URL: ${NANO_AGENTLANE_PUBLIC_URL:-}
+  NANO_AGENTLANE_IMPORT_CERT: ${NANO_AGENTLANE_IMPORT_CERT:-}
+
+services:
+  clickhouse-netns:
+    ports:
+      # IPv4 only: Docker hands an IPv6 client of an IPv4 container to its
+      # userland proxy, which hides the client address (the gate then sees an
+      # internal address and refuses it).
+      - "0.0.0.0:${NANO_AGENTLANE_PORT:-8444}:8444"
+
+  agentlane-gate:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-api:${NANO_VERSION:?NANO_VERSION is required (install.sh sets it from the images lock)}
+    container_name: nano-agentlane-gate
+    command: ["nanosiem-api", "--agentlane-gate"]
+    network_mode: "service:clickhouse-netns"
+    restart: unless-stopped
+    # Non-root. install.sh sets the owner of config/nginx/ssl/privkey.pem
+    # (when it is not root) so the gate can read the web certificate.
+    user: "${NANO_AGENTLANE_GATE_USER:-65534:65534}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    environment:
+      NANO_AGENTLANE_GATE_TOKEN: ${NANO_AGENTLANE_GATE_TOKEN:-}
+      NANO_AGENTLANE_GATE_API_URL: http://nano-api:3000
+      NANO_AGENTLANE_GATE_LISTEN: 0.0.0.0:8444
+      NANO_AGENTLANE_GATE_UPSTREAM: 127.0.0.1:18444
+      NANO_AGENTLANE_INTERNAL_CIDRS: ${NANO_AGENTLANE_INTERNAL_CIDRS:-}
+      NANO_AGENTLANE_GATE_NODE: ${NANO_AGENTLANE_GATE_NODE:-single-host}
+      NANO_AGENTLANE_GATE_WEB_CERT_DIR: /etc/nano/agentlane-gate/web
+      RUST_LOG: ${NANO_AGENTLANE_GATE_LOG:-info}
+    volumes:
+      # The install's web certificate (fullchain.pem + privkey.pem), for the
+      # "Use the web certificate" choice. Read-only; never created by Docker.
+      - type: bind
+        source: ./config/nginx/ssl
+        target: /etc/nano/agentlane-gate/web
+        read_only: true
+        bind:
+          create_host_path: false
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.5"
+
+  nano-api:
+    environment:
+      <<: *agentlane-gate-api-env
+
+  nano-jobs:
+    environment:
+      <<: *agentlane-gate-api-env

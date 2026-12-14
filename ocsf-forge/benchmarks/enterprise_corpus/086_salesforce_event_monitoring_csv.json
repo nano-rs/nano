@@ -1,0 +1,23 @@
+{
+  "id": "salesforce_event_monitoring_csv",
+  "category": "email_collaboration_saas",
+  "vendor": "Salesforce Event Monitoring",
+  "description": "Enterprise email collaboration saas telemetry (TSV/CSV/Pipe/ELFF) for Salesforce Event Monitoring [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "\"EVENT_TYPE\",\"TIMESTAMP\",\"REQUEST_ID\",\"ORGANIZATION_ID\",\"USER_ID\",\"RUN_TIME\",\"CPU_TIME\",\"URI\",\"SESSION_KEY\",\"CLIENT_IP\",\"ROWS_PROCESSED\",\"ENTITY_NAME\",\"METHOD_NAME\",\"USER_AGENT\",\"HTTP_STATUS\"",
+    "\"ReportExport\",\"2026-11-28T14:22:01.112Z\",\"sf-req-0001\",\"00D000000000001\",\"005000000000001\",\"420\",\"180\",\"/00O000000000001\",\"sess-01\",\"203.0.113.15\",\"25000\",\"Account\",\"GET\",\"Mozilla/5.0\",\"200\"",
+    "\"Login\",\"2026-11-28T14:22:05.224Z\",\"sf-req-0002\",\"00D000000000001\",\"005000000000005\",\"85\",\"12\",\"/login\",\"sess-02\",\"203.0.113.77\",\"0\",\"User\",\"POST\",\"python-requests/2.32.3\",\"401\"",
+    "\"API\",\"2026-11-28T14:22:10.336Z\",\"sf-req-0003\",\"00D000000000001\",\"005000000000002\",\"112\",\"44\",\"/services/data/v61.0/query\",\"sess-03\",\"198.51.100.44\",\"1420\",\"Contact\",\"query\",\"DataLoader/61.0\",\"200\"",
+    "\"BulkApi2\",\"2026-11-28T14:22:15.448Z\",\"sf-req-0004\",\"00D000000000001\",\"005000000000003\",\"910\",\"340\",\"/services/data/v61.0/jobs/query/750001/results\",\"sess-04\",\"10.20.1.18\",\"84000\",\"Opportunity\",\"GET\",\"curl/8.7.1\",\"200\"",
+    "\"URI\",\"2026-11-28T14:22:20.560Z\",\"sf-req-0005\",\"00D000000000001\",\"005000000000001\",\"64\",\"22\",\"/lightning/setup/ManageUsers/home\",\"sess-01\",\"203.0.113.15\",\"1\",\"Setup\",\"GET\",\"Mozilla/5.0\",\"200\"",
+    "\"ContentTransfer\",\"2026-11-28T14:22:25.672Z\",\"sf-req-0006\",\"00D000000000001\",\"005000000000004\",\"215\",\"51\",\"/sfc/servlet.shepherd/document/download/069001\",\"sess-06\",\"10.20.1.25\",\"1\",\"ContentDocument\",\"GET\",\"Mozilla/5.0\",\"200\""
+  ]
+}

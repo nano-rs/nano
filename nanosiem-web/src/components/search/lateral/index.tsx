@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '@/lib/api';
+import { copyText } from '@/lib/clipboard';
 import { useReportPhase2Status } from '../footer-reporter';
 import { LateralTopStrip } from './LateralTopStrip';
 import { LateralReasoningBand } from './LateralReasoningBand';
@@ -304,9 +305,7 @@ export function LateralView({
     // NAN-4903: no profile-shaped query until the schema profile is known.
     if (!fieldMap.ready) return fieldMap.guard(() => {})();
     const q = lateralFilter(fieldMap, lateralNodeKey(node.type), node.label);
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(q).catch(() => {});
-    }
+    void copyText(q);
   };
 
   // ─── Empty states ───────────────────────────────────────────────────────────

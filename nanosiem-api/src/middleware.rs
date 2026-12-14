@@ -26,8 +26,8 @@ pub mod tier_guard;
 pub use audit_authz::audit_authz_failures;
 pub use auth::{
     auth_middleware, check_all_permissions, check_any_permission, check_permission,
-    ensure_interactive_session, ensure_permission, optional_auth_middleware, require_session_auth,
-    require_session_or_self, AuthContext, AuthErrorResponse, AuthState,
+    ensure_any_permission, ensure_interactive_session, ensure_permission, optional_auth_middleware,
+    require_session_auth, require_session_or_self, AuthContext, AuthErrorResponse, AuthState,
 };
 pub use backup_mutation_fence::{backup_mutation_fence, BackupMutationFence};
 pub use demo_guard::demo_guard;

@@ -1,0 +1,25 @@
+{
+  "id": "clam_av",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "ClamAV",
+  "description": "Google SecOps [CLAM_AV] (JSON) — ClamAV JSON antivirus scan and real-time malware detection events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T02:05:11Z\",\"hostname\":\"mail-relay01.corp.internal\",\"src_ip\":\"10.12.4.18\",\"engine_version\":\"1.4.1\",\"signature_version\":27412,\"file_path\":\"/var/spool/amavis/tmp/invoice_2026.docm\",\"file_hash\":\"8504b003a3fb5895201721540bfa68a8eb46899c7105e73b1199a126acce854d\",\"virus_name\":\"Win.Trojan.Agent-9941201-0\",\"action\":\"FOUND\",\"status\":\"INFECTED\",\"scanner\":\"clamd\",\"message\":\"/var/spool/amavis/tmp/invoice_2026.docm: Win.Trojan.Agent-9941201-0 FOUND\"}",
+    "{\"timestamp\":\"2026-11-15T02:14:28Z\",\"hostname\":\"web-upload02.corp.internal\",\"src_ip\":\"10.30.2.22\",\"engine_version\":\"1.4.1\",\"signature_version\":27413,\"file_path\":\"/srv/uploads/tmp/resume_cv.pdf\",\"file_hash\":\"60d3319716256c21bb07f572f4912ca96a26e525c1f8985e151123e4b23cf7ca\",\"virus_name\":\"Pdf.Exploit.CVE_2026_1102-1\",\"action\":\"FOUND\",\"status\":\"QUARANTINED\",\"scanner\":\"clamd\",\"message\":\"/srv/uploads/tmp/resume_cv.pdf: Pdf.Exploit.CVE_2026_1102-1 FOUND\"}",
+    "{\"timestamp\":\"2026-11-15T02:23:40Z\",\"hostname\":\"sftp-gw01.corp.internal\",\"src_ip\":\"10.14.1.11\",\"engine_version\":\"1.4.1\",\"signature_version\":27414,\"file_path\":\"/home/partner_drop/batch_tool.elf\",\"file_hash\":\"dff2f32a56092819981d0ae67ada791e5b5579e59471199b4008cd03ca278867\",\"virus_name\":\"Unix.Trojan.Mirai-7812041-0\",\"action\":\"FOUND\",\"status\":\"DELETED\",\"scanner\":\"clamscan\",\"message\":\"/home/partner_drop/batch_tool.elf: Unix.Trojan.Mirai-7812041-0 FOUND\"}",
+    "{\"timestamp\":\"2026-11-15T02:32:19Z\",\"hostname\":\"mail-relay02.corp.internal\",\"src_ip\":\"10.12.4.19\",\"engine_version\":\"1.4.1\",\"signature_version\":27415,\"file_path\":\"/var/spool/amavis/tmp/payment_remit.xlsm\",\"file_hash\":\"2b9c962f5594d8cc894c7b87c66a17a99a7ad12f82b1eac6d8590ed992f5c1dc\",\"virus_name\":\"Xml.Macro.Downloader-9910421-0\",\"action\":\"FOUND\",\"status\":\"QUARANTINED\",\"scanner\":\"clamd\",\"message\":\"/var/spool/amavis/tmp/payment_remit.xlsm: Xml.Macro.Downloader-9910421-0 FOUND\"}",
+    "{\"timestamp\":\"2026-11-15T02:41:05Z\",\"hostname\":\"nas-scan01.corp.internal\",\"src_ip\":\"10.40.1.25\",\"engine_version\":\"1.4.1\",\"signature_version\":27416,\"file_path\":\"/mnt/shares/marketing/setup_pack.exe\",\"file_hash\":\"707006f20e779e3037a9d1a395304add7500b19234646cb31d2ce0bb23133d70\",\"virus_name\":\"Win.Ransomware.LockBit-9981200-0\",\"action\":\"FOUND\",\"status\":\"QUARANTINED\",\"scanner\":\"clamonacc\",\"message\":\"/mnt/shares/marketing/setup_pack.exe: Win.Ransomware.LockBit-9981200-0 FOUND\"}",
+    "{\"timestamp\":\"2026-11-15T02:50:44Z\",\"hostname\":\"proxy-icap01.corp.internal\",\"src_ip\":\"10.11.2.15\",\"engine_version\":\"1.4.1\",\"signature_version\":27417,\"file_path\":\"/tmp/icap_stream_881204.js\",\"file_hash\":\"646fa6a17db2074eaef4bc94e1a43d070657ea4c344a23d215c7803202af1f7c\",\"virus_name\":\"Js.Trojan.Qakbot-9954120-0\",\"action\":\"FOUND\",\"status\":\"BLOCKED\",\"scanner\":\"clamd\",\"message\":\"/tmp/icap_stream_881204.js: Js.Trojan.Qakbot-9954120-0 FOUND\"}",
+    "{\"timestamp\":\"2026-11-15T02:59:31Z\",\"hostname\":\"ci-runner04.corp.internal\",\"src_ip\":\"10.31.4.24\",\"engine_version\":\"1.4.1\",\"signature_version\":27418,\"file_path\":\"/tmp/build/vendor_lib.so\",\"file_hash\":\"dce1ed8d6ea340ca0cc2957cef3e31ed5d73a9e457008dbd5a0c606eceadcff7\",\"virus_name\":\"Unix.Malware.CoinMiner-9811402-0\",\"action\":\"FOUND\",\"status\":\"QUARANTINED\",\"scanner\":\"clamscan\",\"message\":\"/tmp/build/vendor_lib.so: Unix.Malware.CoinMiner-9811402-0 FOUND\"}"
+  ]
+}

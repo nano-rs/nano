@@ -78,7 +78,7 @@ async fn delete_rule(conn: &mut PgConnection, id: Uuid) {
 async fn record_matches(conn: &mut PgConnection, id: Uuid, matches: i64) {
     sqlx::query(
         "INSERT INTO detection_daily_stats (rule_id, date, match_count, alert_count) \
-         VALUES ($1, CURRENT_DATE, $2, 0)",
+         VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date, $2, 0)",
     )
     .bind(id)
     .bind(matches)

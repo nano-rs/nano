@@ -1,0 +1,24 @@
+{
+  "id": "filezilla_ftp",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "FileZilla",
+  "description": "Google SecOps [FILEZILLA_FTP] (SYSLOG) — FileZilla Server FTP/FTPS session command and response syslog lines",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4008,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:05 ftp02.corp.internal filezilla-server: 2026-11-15T17:00:05.042Z [FTP Session 410 192.0.2.63 a.morgan] USER vendor_edi -> 331 Please, specify the password.",
+    "<134>Nov 16 17:10:18 ftp02.corp.internal filezilla-server: 2026-11-16T17:10:18.179Z [FTP Session 411 192.0.2.77 b.patel] PASS ******** -> 230 Login successful.",
+    "<134>Nov 17 17:20:31 ftp02.corp.internal filezilla-server: 2026-11-17T17:20:31.316Z [FTP Session 412 192.0.2.91 c.rivera] RETR /exports/daily_feed_20261115.zip -> 226 Successfully transferred \"/exports/daily_feed_20261115.zip\"",
+    "<134>Nov 18 17:30:44 ftp02.corp.internal filezilla-server: 2026-11-18T17:30:44.453Z [FTP Session 413 192.0.2.104 d.kim] STOR /uploads/inventory_delta.csv -> 226 Successfully transferred \"/uploads/inventory_delta.csv\"",
+    "<134>Nov 19 17:40:57 ftp02.corp.internal filezilla-server: 2026-11-19T17:40:57.590Z [FTP Session 414 192.0.2.118 e.vance] PASS ******** -> 530 Login or password incorrect!",
+    "<134>Nov 15 17:50:11 ftp02.corp.internal filezilla-server: 2026-11-15T17:50:11.727Z [FTP Session 415 192.0.2.131 f.okonkwo] DELE /staging/old_batch.tar.gz -> 250 File deleted successfully.",
+    "<134>Nov 16 17:01:24 ftp02.corp.internal filezilla-server: 2026-11-16T17:01:24.864Z [FTP Session 416 192.0.2.149 g.chen] QUIT  -> 221 Goodbye."
+  ]
+}

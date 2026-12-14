@@ -39,7 +39,10 @@ pub mod signal_processor;
 mod signal_processor_match_record_tests;
 pub mod test_admission;
 
-pub use event_envelope::{normalize_match_event, normalize_match_events_for_query};
+pub use event_envelope::{
+    normalize_match_event, normalize_match_events_for_query, normalize_match_events_with_entity_field,
+    risk_entity_field_for_query,
+};
 
 pub use distributed_scheduler::{
     generate_node_id, DistributedDetectionScheduler, DistributedSchedulerConfig,
@@ -50,7 +53,10 @@ pub use materialized_view::{MaterializedViewError, MaterializedViewGenerator};
 pub use risk::{RiskError, RiskModifier, RiskResult, ScoreCalculator};
 pub use scheduler::{calculate_next_run_phased, validate_cron_expression};
 pub use service::{
-    DailyMatchCount, DetectionService, DetectionServiceConfig, HistoricalAnalysisResult, TimeBucket,
+    resolve_alert_tenant_id, CaseStormBreaker, CaseStormBreakerConfig, DailyMatchCount,
+    DetectionService, DetectionServiceConfig, HistoricalAnalysisResult,
+    StormBreakerCaseGroupingHook, StormRollupContext, StormRollupStore,
+    StormRollupVisibilityDecision, TimeBucket,
 };
 pub use signal_processor::{SignalProcessor, SignalProcessorConfig};
 pub use test_admission::{RuleTestAdmission, RuleTestAdmissionError, RuleTestPermit};

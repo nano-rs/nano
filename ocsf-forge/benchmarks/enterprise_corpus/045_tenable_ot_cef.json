@@ -1,0 +1,22 @@
+{
+  "id": "tenable_ot_cef",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Tenable OT CEF",
+  "description": "Enterprise db storage backup dataplane ot telemetry (CEF) for Tenable OT CEF [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 tenable-ot-01 CEF:0|Tenable|Tenable.ot|3.17|PLC-STOP|Controller State Change to STOP|9|rt=2026-11-28T14:22:01Z src=10.20.80.99 spt=51022 dst=10.20.80.14 dpt=44818 proto=TCP cs1=EtherNetIP cs1Label=ICSProtocol cs2=ControlLogix-5580 cs2Label=AssetModel act=Alert msg=Unauthorized PLC Stop Command",
+    "<130>Nov 28 14:22:05 tenable-ot-01 CEF:0|Tenable|Tenable.ot|3.17|LOGIC-DL|Controller Logic Download|9|rt=2026-11-28T14:22:05Z src=10.20.80.5 spt=52110 dst=10.20.80.15 dpt=102 proto=TCP cs1=S7comm cs1Label=ICSProtocol cs2=SIMATIC-S7-1500 cs2Label=AssetModel act=Alert msg=Ladder logic modified outside maintenance window",
+    "<132>Nov 28 14:22:10 tenable-ot-01 CEF:0|Tenable|Tenable.ot|3.17|MODBUS-WR|Unauthorized Modbus Write|8|rt=2026-11-28T14:22:10Z src=10.20.80.99 spt=49880 dst=10.20.80.16 dpt=502 proto=TCP cs1=ModbusTCP cs1Label=ICSProtocol cs2=Modicon-M580 cs2Label=AssetModel act=Alert msg=Write Multiple Registers to safety setpoint",
+    "<132>Nov 28 14:22:15 tenable-ot-01 CEF:0|Tenable|Tenable.ot|3.17|DNP3-RST|DNP3 Cold Restart Issued|9|rt=2026-11-28T14:22:15Z src=10.20.81.99 spt=49882 dst=10.20.81.21 dpt=20000 proto=TCP cs1=DNP3 cs1Label=ICSProtocol cs2=SEL-RTAC cs2Label=AssetModel act=Alert msg=Cold Restart command sent to substation RTU",
+    "<132>Nov 28 14:22:20 tenable-ot-01 CEF:0|Tenable|Tenable.ot|3.17|NEW-ASSET|New OT Network Device Detected|6|rt=2026-11-28T14:22:20Z src=10.20.80.200 dst=10.20.80.14 dpt=44818 proto=TCP cs1=EtherNetIP cs1Label=ICSProtocol cs2=Unknown cs2Label=AssetModel act=Alert msg=Previously unseen host communicating with PLC",
+    "<130>Nov 28 14:22:25 tenable-ot-01 CEF:0|Tenable|Tenable.ot|3.17|FW-FLASH|Controller Firmware Update|10|rt=2026-11-28T14:22:25Z src=10.20.80.5 spt=52115 dst=10.20.80.14 dpt=44818 proto=TCP cs1=EtherNetIP cs1Label=ICSProtocol cs2=ControlLogix-5580 cs2Label=AssetModel act=Alert msg=Controller firmware flash initiated"
+  ]
+}

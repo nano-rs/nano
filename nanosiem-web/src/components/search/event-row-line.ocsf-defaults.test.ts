@@ -78,6 +78,61 @@ describe('Event Inspector flatten (OCSF)', () => {
     expect(keys).toContain('metadata.log_source');
     expect(keys).not.toContain('dst_endpoint.port');
   });
+
+  it('recursively unpacks nested OCSF object arrays (attacks[].tactics[], evidences[].data.process.file.hashes[])', () => {
+    const signalRow = {
+      class_uid: 2004,
+      event: {
+        class_uid: 2004,
+        attacks: [
+          {
+            tactics: [{ name: 'Credential Access', uid: 'TA0006' }],
+            technique: { name: 'OS Credential Dumping', uid: 'T1003' },
+          },
+        ],
+        evidences: [
+          {
+            data: {
+              process: {
+                file: {
+                  hashes: [
+                    {
+                      algorithm_id: 3,
+                      value: '901982030c8abf728f9d98702d4fa7834ae75fd6efe5cf72bc6944c581b0d40e',
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    };
+    const entries = Object.fromEntries(flattenEventFields(signalRow, true));
+    expect(entries['attacks.tactics']).toBeUndefined();
+    expect(entries['attacks.tactics.name']).toBe('Credential Access');
+    expect(entries['attacks.tactics.uid']).toBe('TA0006');
+    expect(entries['attacks.technique.uid']).toBe('T1003');
+    expect(entries['evidences.data.process.file.hashes']).toBeUndefined();
+    expect(entries['evidences.data.process.file.hashes.algorithm_id']).toBe(3);
+    expect(entries['evidences.data.process.file.hashes.value']).toBe(
+      '901982030c8abf728f9d98702d4fa7834ae75fd6efe5cf72bc6944c581b0d40e',
+    );
+  });
+
+  it('unpacks top-level dotted object-array columns on OCSF rows', () => {
+    const row = {
+      class_uid: 2004,
+      'attacks.tactics': [
+        { name: 'Credential Access', uid: 'TA0006' },
+        { name: 'Lateral Movement', uid: 'TA0008' },
+      ],
+    };
+    const entries = Object.fromEntries(flattenEventFields(row, true));
+    expect(entries['attacks.tactics']).toBeUndefined();
+    expect(entries['attacks.tactics.name']).toEqual(['Credential Access', 'Lateral Movement']);
+    expect(entries['attacks.tactics.uid']).toEqual(['TA0006', 'TA0008']);
+  });
 });
 
 describe('eventDetailEntries (rule-test EVENT DETAIL)', () => {

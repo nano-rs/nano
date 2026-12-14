@@ -59,6 +59,21 @@ once_cell = "1.20"
 base64 = "0.22.1"
 utoipa.workspace = true
 utoipa-swagger-ui.workspace = true
+# NAN-6021: Autonomous OCSF 1.10.0 CEGIS parser compiler & 5-Gate verifier (stateless in-process mode)
+ocsf-forge = { path = "../ocsf-forge" }
+nano-spool = { path = "../nano-spool" }
+# Vector native (:6000) mTLS client certificate PKI (all crates & features already locked in Cargo.lock)
+rcgen = { version = "0.14", features = ["x509-parser"] }
+x509-parser = { version = "0.18", features = ["verify-aws"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+time = { version = "0.3", default-features = false }
+sha2 = "0.11"
+hex = "0.4"
+zeroize = "1.8"
+rand = "0.9"
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.7"
 
 [features]
 default = []

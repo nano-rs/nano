@@ -1,0 +1,23 @@
+{
+  "id": "akamai_eaa_ztna_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Akamai Enterprise Application Access",
+  "description": "Google SecOps [AKAMAI_EAA] (JSON) — Akamai Enterprise Application Access ZTNA user auth JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"ts\":\"2026-11-28T14:22:01.112Z\",\"username\":\"alice@example.com\",\"idp_username\":\"alice\",\"client_ip\":\"198.51.100.44\",\"apphost\":\"jira.corp.example.com\",\"app_name\":\"Internal Jira\",\"auth_type\":\"SAML\",\"status\":\"SUCCESS\",\"http_status\":200,\"device_os\":\"macOS\",\"action\":\"ALLOW\",\"session_id\":\"eaa-990111\"}",
+    "{\"ts\":\"2026-11-28T14:22:07.405Z\",\"username\":\"bob@example.com\",\"idp_username\":\"bob\",\"client_ip\":\"203.0.113.77\",\"apphost\":\"erp.corp.example.com\",\"app_name\":\"SAP ERP\",\"auth_type\":\"SAML\",\"status\":\"FAILURE\",\"http_status\":401,\"device_os\":\"Windows\",\"action\":\"DENY\",\"session_id\":\"eaa-990112\"}",
+    "{\"ts\":\"2026-11-28T14:22:13.819Z\",\"username\":\"carol@example.com\",\"idp_username\":\"carol\",\"client_ip\":\"198.51.100.18\",\"apphost\":\"git.corp.example.com\",\"app_name\":\"GitLab\",\"auth_type\":\"OIDC\",\"status\":\"SUCCESS\",\"http_status\":200,\"device_os\":\"macOS\",\"action\":\"ALLOW\",\"session_id\":\"eaa-990113\"}",
+    "{\"ts\":\"2026-11-28T14:22:19.224Z\",\"username\":\"eve@example.com\",\"idp_username\":\"eve\",\"client_ip\":\"192.0.2.88\",\"apphost\":\"vault.corp.example.com\",\"app_name\":\"Admin Vault\",\"auth_type\":\"SAML\",\"status\":\"POSTURE_DENIED\",\"http_status\":403,\"device_os\":\"Linux\",\"action\":\"DENY\",\"session_id\":\"eaa-990114\"}",
+    "{\"ts\":\"2026-11-28T14:22:25.630Z\",\"username\":\"dave@example.com\",\"idp_username\":\"dave\",\"client_ip\":\"198.51.100.25\",\"apphost\":\"ssh.corp.example.com\",\"app_name\":\"Prod Bastion\",\"auth_type\":\"SAML\",\"status\":\"SUCCESS\",\"http_status\":200,\"device_os\":\"Windows\",\"action\":\"ALLOW\",\"session_id\":\"eaa-990115\"}",
+    "{\"ts\":\"2026-11-28T14:22:31.015Z\",\"username\":\"frank@example.com\",\"idp_username\":\"frank\",\"client_ip\":\"198.51.100.61\",\"apphost\":\"grafana.corp.example.com\",\"app_name\":\"Grafana\",\"auth_type\":\"SAML\",\"status\":\"SUCCESS\",\"http_status\":200,\"device_os\":\"macOS\",\"action\":\"ALLOW\",\"session_id\":\"eaa-990116\"}",
+    "{\"ts\":\"2026-11-28T14:22:38.901Z\",\"username\":\"grace@example.com\",\"idp_username\":\"grace\",\"client_ip\":\"198.51.100.62\",\"apphost\":\"jira.corp.example.com\",\"app_name\":\"Internal Jira\",\"auth_type\":\"SAML\",\"status\":\"LOGOUT\",\"http_status\":200,\"device_os\":\"macOS\",\"action\":\"LOGOUT\",\"session_id\":\"eaa-990117\"}"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "ibm_security_verify_saas",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "IBM Security Verify SaaS",
+  "description": "Google SecOps [IBM_SECURITY_VERIFY_SAAS] (JSON) — IBM Security Verify SaaS cloud IAM Events API JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3001,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"ed40862e-9828-4640-a3a3-a5f4eb4e5eca\",\"time\":1794769205042,\"event_time\":\"2026-11-15T19:00:05Z\",\"event_type\":\"authentication\",\"realm\":\"corp.verify.ibm.example\",\"data\":{\"performedby_username\":\"a.morgan@corp.example\",\"performedby_type\":\"user\",\"target_username\":\"b.patel@corp.example\",\"origin\":\"192.0.2.63\",\"applicationname\":\"Salesforce_SSO\",\"result\":\"success\",\"auth_type\":\"oidc\",\"mfa_method\":\"fido2\",\"cause\":\"Authentication succeeded\"}}",
+    "{\"id\":\"19904e2c-e080-43d1-a18c-c4b3fa35e6c7\",\"time\":1794856398179,\"event_time\":\"2026-11-16T19:13:18Z\",\"event_type\":\"authentication\",\"realm\":\"corp.verify.ibm.example\",\"data\":{\"performedby_username\":\"b.patel@corp.example\",\"performedby_type\":\"user\",\"target_username\":\"c.rivera@corp.example\",\"origin\":\"192.0.2.77\",\"applicationname\":\"Workday_SSO\",\"result\":\"failure\",\"auth_type\":\"saml\",\"mfa_method\":\"totp\",\"cause\":\"Invalid one-time password\"}}",
+    "{\"id\":\"87a53e77-59dd-47cb-aaca-1e820e39f406\",\"time\":1794943591316,\"event_time\":\"2026-11-17T19:26:31Z\",\"event_type\":\"user_management\",\"realm\":\"corp.verify.ibm.example\",\"data\":{\"performedby_username\":\"c.rivera@corp.example\",\"performedby_type\":\"user\",\"target_username\":\"d.kim@corp.example\",\"origin\":\"192.0.2.91\",\"applicationname\":\"CloudDirectory\",\"result\":\"success\",\"auth_type\":\"scim\",\"mfa_method\":\"none\",\"cause\":\"Created new cloud directory user\"}}",
+    "{\"id\":\"5576b77b-7fc2-4472-a5fc-99e695eb783f\",\"time\":1795030784453,\"event_time\":\"2026-11-18T19:39:44Z\",\"event_type\":\"mfa\",\"realm\":\"corp.verify.ibm.example\",\"data\":{\"performedby_username\":\"d.kim@corp.example\",\"performedby_type\":\"user\",\"target_username\":\"e.vance@corp.example\",\"origin\":\"192.0.2.104\",\"applicationname\":\"VerifyMobile\",\"result\":\"success\",\"auth_type\":\"push\",\"mfa_method\":\"biometric\",\"cause\":\"User approved Verify Push prompt\"}}",
+    "{\"id\":\"8c113b48-5615-4e1e-afb1-e4b31ae848bc\",\"time\":1795117977590,\"event_time\":\"2026-11-19T19:52:57Z\",\"event_type\":\"sso\",\"realm\":\"corp.verify.ibm.example\",\"data\":{\"performedby_username\":\"e.vance@corp.example\",\"performedby_type\":\"user\",\"target_username\":\"f.okonkwo@corp.example\",\"origin\":\"192.0.2.118\",\"applicationname\":\"AWS_Prod_Console\",\"result\":\"success\",\"auth_type\":\"saml\",\"mfa_method\":\"fido2\",\"cause\":\"Issued SAML assertion for AWS role\"}}",
+    "{\"id\":\"dc3ee5ae-5f25-4f7e-acde-0f15f72fe5cf\",\"time\":1794769571727,\"event_time\":\"2026-11-15T19:06:11Z\",\"event_type\":\"admin_activity\",\"realm\":\"corp.verify.ibm.example\",\"data\":{\"performedby_username\":\"f.okonkwo@corp.example\",\"performedby_type\":\"user\",\"target_username\":\"g.chen@corp.example\",\"origin\":\"192.0.2.131\",\"applicationname\":\"VerifyAdmin\",\"result\":\"success\",\"auth_type\":\"api\",\"mfa_method\":\"none\",\"cause\":\"Updated adaptive access risk policy\"}}",
+    "{\"id\":\"3fdf0269-f278-4726-ae49-f35772ea3de3\",\"time\":1794856764864,\"event_time\":\"2026-11-16T19:19:24Z\",\"event_type\":\"authentication\",\"realm\":\"corp.verify.ibm.example\",\"data\":{\"performedby_username\":\"g.chen@corp.example\",\"performedby_type\":\"user\",\"target_username\":\"a.morgan@corp.example\",\"origin\":\"192.0.2.149\",\"applicationname\":\"CorporateVPN\",\"result\":\"failure\",\"auth_type\":\"radius\",\"mfa_method\":\"push\",\"cause\":\"MFA push challenge denied by user\"}}"
+  ]
+}

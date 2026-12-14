@@ -1,0 +1,23 @@
+{
+  "id": "avanan_harmony_email_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Avanan Email Security",
+  "description": "Google SecOps [AVANAN_EMAIL] (JSON) — Check Point Harmony Email & Collaboration (Avanan) threat JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"eventId\":\"av-evt-0001\",\"eventCreated\":\"2026-11-28T14:22:01Z\",\"saas\":\"office365_emails\",\"entityType\":\"email\",\"severity\":\"High\",\"type\":\"phishing\",\"action\":\"Quarantined\",\"sender\":\"spoofed-hr@example.net\",\"senderIp\":\"203.0.113.90\",\"recipients\":[\"alice@example.com\"],\"subject\":\"Urgent: Updated W-2 Benefits Form\",\"verdict\":\"Phishing\",\"spf\":\"fail\",\"dkim\":\"none\",\"dmarc\":\"fail\"}",
+    "{\"eventId\":\"av-evt-0002\",\"eventCreated\":\"2026-11-28T14:22:07Z\",\"saas\":\"office365_emails\",\"entityType\":\"email\",\"severity\":\"Critical\",\"type\":\"malware\",\"action\":\"Blocked\",\"sender\":\"shipping@example.org\",\"senderIp\":\"192.0.2.88\",\"recipients\":[\"bob@example.com\"],\"subject\":\"Invoice Overdue #9921\",\"attachments\":[\"invoice_9921.docm\"],\"verdict\":\"Malware\",\"spf\":\"fail\",\"dkim\":\"fail\",\"dmarc\":\"fail\"}",
+    "{\"eventId\":\"av-evt-0003\",\"eventCreated\":\"2026-11-28T14:22:13Z\",\"saas\":\"office365_emails\",\"entityType\":\"email\",\"severity\":\"High\",\"type\":\"bec\",\"action\":\"Quarantined\",\"sender\":\"cfo-exec@example.net\",\"senderIp\":\"203.0.113.77\",\"recipients\":[\"carol@example.com\"],\"subject\":\"Quick Favor - Wire Payment Needed\",\"verdict\":\"BEC_Impersonation\",\"spf\":\"pass\",\"dkim\":\"none\",\"dmarc\":\"none\"}",
+    "{\"eventId\":\"av-evt-0004\",\"eventCreated\":\"2026-11-28T14:22:19Z\",\"saas\":\"gmail\",\"entityType\":\"email\",\"severity\":\"Medium\",\"type\":\"spam\",\"action\":\"MovedToJunk\",\"sender\":\"promo@example.org\",\"senderIp\":\"198.51.100.88\",\"recipients\":[\"dave@example.com\"],\"subject\":\"Limited Time Investment Seminar\",\"verdict\":\"Spam\",\"spf\":\"pass\",\"dkim\":\"pass\",\"dmarc\":\"pass\"}",
+    "{\"eventId\":\"av-evt-0005\",\"eventCreated\":\"2026-11-28T14:22:25Z\",\"saas\":\"office365_emails\",\"entityType\":\"email\",\"severity\":\"High\",\"type\":\"dlp\",\"action\":\"Blocked\",\"sender\":\"eve@example.com\",\"senderIp\":\"10.20.8.41\",\"recipients\":[\"external@example.net\"],\"subject\":\"Customer Export CSV\",\"attachments\":[\"customers.csv\"],\"verdict\":\"DLP_PII\",\"spf\":\"pass\",\"dkim\":\"pass\",\"dmarc\":\"pass\"}",
+    "{\"eventId\":\"av-evt-0006\",\"eventCreated\":\"2026-11-28T14:22:31Z\",\"saas\":\"office365_emails\",\"entityType\":\"email\",\"severity\":\"Low\",\"type\":\"clean\",\"action\":\"Delivered\",\"sender\":\"vendor@example.net\",\"senderIp\":\"198.51.100.44\",\"recipients\":[\"frank@example.com\"],\"subject\":\"Monthly Support Summary\",\"verdict\":\"Clean\",\"spf\":\"pass\",\"dkim\":\"pass\",\"dmarc\":\"pass\"}",
+    "{\"eventId\":\"av-evt-0007\",\"eventCreated\":\"2026-11-28T14:22:38Z\",\"saas\":\"office365_emails\",\"entityType\":\"email\",\"severity\":\"Critical\",\"type\":\"phishing\",\"action\":\"Quarantined\",\"sender\":\"it-helpdesk@example.org\",\"senderIp\":\"203.0.113.199\",\"recipients\":[\"grace@example.com\"],\"subject\":\"Action Required: Password Expires Today\",\"verdict\":\"CredentialPhishing\",\"spf\":\"fail\",\"dkim\":\"none\",\"dmarc\":\"fail\"}"
+  ]
+}

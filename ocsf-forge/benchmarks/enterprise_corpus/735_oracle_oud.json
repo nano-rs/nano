@@ -1,0 +1,23 @@
+{
+  "id": "oracle_oud",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Oracle Unified Directory",
+  "description": "Google SecOps [ORACLE_OUD] (SYSLOG) — Oracle Unified Directory (OUD) LDAP connection and bind syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 13:45:01 oud01.corp.internal oud-access: [15/Nov/2026:13:45:01 +0000] CONNECT conn=48210 from=10.10.4.22:51204 to=10.10.0.15:636 protocol=LDAPS",
+    "<134>Nov 15 13:45:02 oud01.corp.internal oud-access: [15/Nov/2026:13:45:02 +0000] BIND RES conn=48210 op=0 msgID=1 result=0 authDN=\"uid=alvarez,ou=people,dc=corp,dc=internal\" etime=2",
+    "<134>Nov 15 13:45:15 oud01.corp.internal oud-access: [15/Nov/2026:13:45:15 +0000] SEARCH RES conn=48210 op=1 msgID=2 result=0 nentries=1 etime=3",
+    "<134>Nov 15 13:46:08 oud01.corp.internal oud-access: [15/Nov/2026:13:46:08 +0000] BIND RES conn=48211 op=0 msgID=1 result=49 authDN=\"uid=admin,ou=people,dc=corp,dc=internal\" message=\"Invalid Credentials\" etime=4",
+    "<134>Nov 15 13:46:44 oud01.corp.internal oud-access: [15/Nov/2026:13:46:44 +0000] MODIFY RES conn=48212 op=2 msgID=3 result=0 dn=\"uid=kpatel,ou=people,dc=corp,dc=internal\" etime=5",
+    "<134>Nov 15 13:47:19 oud01.corp.internal oud-access: [15/Nov/2026:13:47:19 +0000] ADD RES conn=48212 op=3 msgID=4 result=0 dn=\"uid=newhire,ou=people,dc=corp,dc=internal\" etime=6",
+    "<134>Nov 15 13:48:02 oud01.corp.internal oud-access: [15/Nov/2026:13:48:02 +0000] DISCONNECT conn=48210 reason=\"Client Unbind\""
+  ]
+}

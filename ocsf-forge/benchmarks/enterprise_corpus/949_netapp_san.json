@@ -1,0 +1,26 @@
+{
+  "id": "netapp_san",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "NetApp SAN",
+  "description": "Google SecOps [NETAPP_SAN] (SYSLOG) — NetApp SANtricity / E-Series REST API and LUN management syslog audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 18:05:19 netapp-san01.corp.internal santricity-audit: 2026-11-18T18:05:19Z severity=INFO array=SAN-PROD-01 user=san_admin src_ip=10.10.3.22 protocol=HTTPS action=LUN_MAP_CREATE target=/devmgr/v2/storage-systems/1/volume-mappings lun=lun_esxi_prod_04 host_group=ESXi-Cluster-A status=200 msg=\"Mapped LUN lun_esxi_prod_04 to ESXi-Cluster-A\"",
+    "<134>Nov 18 18:13:44 netapp-san01.corp.internal santricity-audit: 2026-11-18T18:13:44Z severity=INFO array=SAN-PROD-01 user=san_admin src_ip=10.10.3.22 protocol=HTTPS action=VOLUME_CREATE target=/devmgr/v2/storage-systems/1/volumes lun=lun_sql_data_09 host_group=SQL-Prod-Cluster status=201 msg=\"Provisioned 4TB NVMe volume lun_sql_data_09\"",
+    "<134>Nov 18 18:22:09 netapp-san01.corp.internal santricity-audit: 2026-11-18T18:22:09Z severity=WARNING array=SAN-PROD-01 user=bad_actor src_ip=10.22.5.99 protocol=HTTPS action=AUTH_LOGIN target=/devmgr/utils/login lun=N/A host_group=N/A status=401 msg=\"Unauthorized SANtricity Web Services REST API login attempt\"",
+    "<134>Nov 18 18:30:51 netapp-san01.corp.internal santricity-audit: 2026-11-18T18:30:51Z severity=INFO array=SAN-PROD-01 user=san_admin src_ip=10.10.3.22 protocol=HTTPS action=SNAPSHOT_GROUP_CREATE target=/devmgr/v2/storage-systems/1/snapshot-groups lun=lun_ora_prod_01 host_group=Oracle-RAC-A status=200 msg=\"Created crash-consistent snapshot image for Oracle RAC LUN\"",
+    "<134>Nov 18 18:39:18 netapp-san01.corp.internal santricity-audit: 2026-11-18T18:39:18Z severity=WARNING array=SAN-PROD-01 user=san_admin src_ip=10.10.3.22 protocol=HTTPS action=LUN_DELETE target=/devmgr/v2/storage-systems/1/volumes/vol_tmp_02 lun=vol_tmp_02 host_group=Dev-Cluster status=200 msg=\"Deleted decommissioned development LUN vol_tmp_02\"",
+    "<134>Nov 18 18:47:44 netapp-san01.corp.internal santricity-audit: 2026-11-18T18:47:44Z severity=INFO array=SAN-PROD-01 user=sec_admin src_ip=10.10.2.18 protocol=HTTPS action=SYSLOG_CONFIG_UPDATE target=/devmgr/v2/storage-systems/1/syslog lun=N/A host_group=N/A status=200 msg=\"Updated TLS syslog forwarding destination for SAN audit logs\"",
+    "<134>Nov 18 18:56:22 netapp-san01.corp.internal santricity-audit: 2026-11-18T18:56:22Z severity=INFO array=SAN-PROD-01 user=san_admin src_ip=10.10.3.22 protocol=HTTPS action=CHAP_SECRET_ROTATE target=/devmgr/v2/storage-systems/1/iscsi/auth lun=N/A host_group=ESXi-Cluster-A status=200 msg=\"Rotated iSCSI mutual CHAP authentication credentials\""
+  ]
+}

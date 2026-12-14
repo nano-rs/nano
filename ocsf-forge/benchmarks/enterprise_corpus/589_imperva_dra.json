@@ -1,0 +1,23 @@
+{
+  "id": "imperva_dra",
+  "category": "gsec_w5_cdn_edge",
+  "vendor": "Imperva DRA",
+  "description": "Google SecOps [IMPERVA_DRA] (SYSLOG,json) — Imperva Data Risk Analytics (DRA) database threat alerts in RFC5424 syslog + JSON",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>1 2026-11-12T08:14:22Z imperva-dra01.corp.internal ImpervaDRA 2401 - - {\"incidentId\":\"DRA-2026-44121\",\"issueType\":\"Excessive Database Record Access\",\"severity\":\"HIGH\",\"timestamp\":\"2026-11-12T08:14:22Z\",\"dbUser\":\"svc_bi_reader\",\"osUser\":\"alice.chen\",\"sourceIp\":\"10.20.1.15\",\"sourceHost\":\"app-node-01.corp.internal\",\"destIp\":\"10.20.10.5\",\"destPort\":5432,\"databaseName\":\"customer_ledger\",\"databaseType\":\"PostgreSQL\",\"recordsAccessed\":185400,\"action\":\"Alert\",\"status\":\"OPEN\"}",
+    "<134>1 2026-11-14T11:37:05Z imperva-dra01.corp.internal ImpervaDRA 2401 - - {\"incidentId\":\"DRA-2026-44122\",\"issueType\":\"Brute Force Database Login\",\"severity\":\"CRITICAL\",\"timestamp\":\"2026-11-14T11:37:05Z\",\"dbUser\":\"sa_probe\",\"osUser\":\"bob.patel\",\"sourceIp\":\"10.20.2.28\",\"sourceHost\":\"app-node-02.corp.internal\",\"destIp\":\"10.20.10.12\",\"destPort\":1433,\"databaseName\":\"master\",\"databaseType\":\"MSSQL\",\"recordsAccessed\":0,\"action\":\"Block\",\"status\":\"OPEN\"}",
+    "<134>1 2026-11-15T14:22:41Z imperva-dra01.corp.internal ImpervaDRA 2401 - - {\"incidentId\":\"DRA-2026-44123\",\"issueType\":\"Suspicious Schema Modification\",\"severity\":\"MEDIUM\",\"timestamp\":\"2026-11-15T14:22:41Z\",\"dbUser\":\"dev_migrator\",\"osUser\":\"carol.kim\",\"sourceIp\":\"10.20.4.42\",\"sourceHost\":\"app-node-03.corp.internal\",\"destIp\":\"10.20.11.30\",\"destPort\":1433,\"databaseName\":\"orders_prod\",\"databaseType\":\"Oracle\",\"recordsAccessed\":12,\"action\":\"Alert\",\"status\":\"OPEN\"}",
+    "<134>1 2026-11-17T16:48:19Z imperva-dra01.corp.internal ImpervaDRA 2401 - - {\"incidentId\":\"DRA-2026-44124\",\"issueType\":\"Machine Takeover Service Account\",\"severity\":\"CRITICAL\",\"timestamp\":\"2026-11-17T16:48:19Z\",\"dbUser\":\"svc_etl_prod\",\"osUser\":\"dave.okafor\",\"sourceIp\":\"10.20.8.71\",\"sourceHost\":\"app-node-04.corp.internal\",\"destIp\":\"10.20.12.44\",\"destPort\":1433,\"databaseName\":\"finance_dw\",\"databaseType\":\"Snowflake\",\"recordsAccessed\":940200,\"action\":\"Alert\",\"status\":\"OPEN\"}",
+    "<134>1 2026-11-19T09:05:33Z imperva-dra01.corp.internal ImpervaDRA 2401 - - {\"incidentId\":\"DRA-2026-44125\",\"issueType\":\"SQL Injection Pattern in Query\",\"severity\":\"HIGH\",\"timestamp\":\"2026-11-19T09:05:33Z\",\"dbUser\":\"web_app_pool\",\"osUser\":\"elena.rossi\",\"sourceIp\":\"172.16.12.19\",\"sourceHost\":\"app-node-05.corp.internal\",\"destIp\":\"172.16.20.8\",\"destPort\":1433,\"databaseName\":\"accounts_db\",\"databaseType\":\"MySQL\",\"recordsAccessed\":4820,\"action\":\"Block\",\"status\":\"OPEN\"}",
+    "<134>1 2026-11-21T19:51:12Z imperva-dra01.corp.internal ImpervaDRA 2401 - - {\"incidentId\":\"DRA-2026-44126\",\"issueType\":\"After Hours Sensitive Table Export\",\"severity\":\"HIGH\",\"timestamp\":\"2026-11-21T19:51:12Z\",\"dbUser\":\"analyst_temp\",\"osUser\":\"frank.silva\",\"sourceIp\":\"172.16.18.64\",\"sourceHost\":\"app-node-06.corp.internal\",\"destIp\":\"172.16.22.51\",\"destPort\":5432,\"databaseName\":\"hr_payroll\",\"databaseType\":\"PostgreSQL\",\"recordsAccessed\":64100,\"action\":\"Alert\",\"status\":\"OPEN\"}",
+    "<134>1 2026-11-24T22:18:47Z imperva-dra01.corp.internal ImpervaDRA 2401 - - {\"incidentId\":\"DRA-2026-44127\",\"issueType\":\"Privilege Escalation Grant Detected\",\"severity\":\"CRITICAL\",\"timestamp\":\"2026-11-24T22:18:47Z\",\"dbUser\":\"dba_backup\",\"osUser\":\"grace.wu\",\"sourceIp\":\"10.24.6.103\",\"sourceHost\":\"app-node-07.corp.internal\",\"destIp\":\"10.24.14.90\",\"destPort\":1433,\"databaseName\":\"core_banking\",\"databaseType\":\"Oracle\",\"recordsAccessed\":1,\"action\":\"Alert\",\"status\":\"OPEN\"}"
+  ]
+}

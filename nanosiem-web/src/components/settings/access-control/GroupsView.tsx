@@ -33,6 +33,7 @@ import { api, type GroupDetail, type RoleSummary, type UserDetail } from '@/lib/
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { formatUTC } from '@/lib/date-utils';
+import { fetchAllUsers } from './pagination';
 import { CreateGroupDialog } from './CreateGroupDialog';
 import { useCapabilitiesOptional } from '@/hooks/use-capabilities';
 import { useScimGroupSources, type ScimGroupSource } from '@/enterprise/hooks/use-scim-group-sources';
@@ -283,6 +284,7 @@ export function GroupsView() {
   const [roles, setRoles] = useState<RoleSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const canViewUsers = hasPermission('users:view');
+  const canViewRoles = hasPermission('roles:view');
   const [usersLoading, setUsersLoading] = useState(canViewUsers);
   // NAN-5307: never show "No members yet" when the member list simply could
   // not be read — say why instead.
@@ -301,7 +303,9 @@ export function GroupsView() {
     try {
       const [groupsRes, rolesRes] = await Promise.all([
         api.listGroups(),
-        api.listRoles(),
+        canViewRoles
+          ? api.listRoles().catch(() => ({ roles: [] as RoleSummary[], total: 0 }))
+          : Promise.resolve({ roles: [] as RoleSummary[], total: 0 }),
       ]);
       setGroups(groupsRes.groups);
       setRoles(rolesRes.roles);
@@ -336,7 +340,7 @@ export function GroupsView() {
     }
     let cancelled = false;
     setUsersLoading(true);
-    api.listUsers().then(res => {
+    fetchAllUsers().then(res => {
       if (cancelled) return;
       setUsers(res.users);
       setUsersUnavailable(null);

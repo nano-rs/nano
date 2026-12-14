@@ -1,0 +1,25 @@
+{
+  "id": "cynet_360_autoxdr",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Cynet 360 AutoXDR",
+  "description": "Google SecOps [CYNET_360_AUTOXDR] (JSON / CEF) — Cynet 360 AutoXDR syslog CEF endpoint malware, memory, ransomware, and lateral movement alerts",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 14 14:40:12 cynet-srv01.corp.internal CEF:0|Cynet|Cynet 360|4.12|1001|Malicious Binary Detected|8|rt=2026-11-14T14:40:12Z shost=WKS-HR-019 src=10.22.5.19 suser=CORP\\e.rodriguez fname=updater.exe filePath=C:\\Users\\e.rodriguez\\AppData\\Local\\Temp\\updater.exe fileHash=6d8121864a3f3531364b4a474ac557f47105cf5fa014614da8a1d6a6c62026d1 act=Quarantined cat=Malware cs1=INC-94812 cs1Label=IncidentID msg=AV heuristic detected trojan dropper",
+    "<134>Nov 14 14:48:29 cynet-srv01.corp.internal CEF:0|Cynet|Cynet 360|4.12|1004|Memory Pattern CobaltStrike|9|rt=2026-11-14T14:48:29Z shost=SRV-APP-05 src=10.30.5.15 suser=CORP\\svc_app fname=rundll32.exe filePath=C:\\Windows\\System32\\rundll32.exe fileHash=a3ab141c6b10d0e6d43b287fe9bbc30077fd0b768343a2ab247a20d96bd3ad02 act=Process Terminated cat=Memory Attack cs1=INC-94813 cs1Label=IncidentID msg=Cobalt Strike beacon shellcode detected in process memory",
+    "<134>Nov 14 14:55:44 cynet-srv01.corp.internal CEF:0|Cynet|Cynet 360|4.12|1012|Ransomware Canary File Modified|10|rt=2026-11-14T14:55:44Z shost=SRV-FILE-04 src=10.40.4.14 suser=CORP\\t.walker fname=cryptor.exe filePath=C:\\Temp\\cryptor.exe fileHash=e26442bbe891691ed470c5c9de644700668e57b0113fbaa4e75d023bf0784e3e act=Host Isolated cat=Ransomware cs1=INC-94814 cs1Label=IncidentID msg=Decoy canary file encrypted; endpoint automatically isolated",
+    "<134>Nov 14 15:03:18 cynet-srv01.corp.internal CEF:0|Cynet|Cynet 360|4.12|1019|Credential Theft LSASS Access|9|rt=2026-11-14T15:03:18Z shost=WKS-IT-014 src=10.10.1.14 suser=CORP\\d.brooks fname=procdump.exe filePath=C:\\Tools\\procdump.exe fileHash=4a7cb41f018544ca766c2d15b714c3d56c293f3819712f2f6379d430843e9bc4 act=Blocked cat=Credential Dumping cs1=INC-94815 cs1Label=IncidentID msg=LSASS read handle blocked by Cynet EPS",
+    "<134>Nov 14 15:11:02 cynet-srv01.corp.internal CEF:0|Cynet|Cynet 360|4.12|1025|Malicious PowerShell Script|7|rt=2026-11-14T15:11:02Z shost=WKS-FIN-038 src=10.24.3.38 suser=CORP\\b.foster fname=powershell.exe filePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe fileHash=9d3ed70b5f5d77cad9a4a9a21ad98bd21ce40e8aafb0dc09da594538e60764d9 act=Terminated cat=Script Attack cs1=INC-94816 cs1Label=IncidentID msg=Obfuscated download cradle terminated",
+    "<134>Nov 14 15:19:50 cynet-srv01.corp.internal CEF:0|Cynet|Cynet 360|4.12|1031|Suspicious Lateral SMB Enumeration|7|rt=2026-11-14T15:19:50Z shost=WKS-ENG-091 src=10.20.9.91 suser=CORP\\g.hall fname=net.exe filePath=C:\\Windows\\System32\\net.exe fileHash=d3bf45055dc618ce080b023a25a196ec1a03c86b1c3c357799620026437c818f act=Alerted cat=Lateral Movement cs1=INC-94817 cs1Label=IncidentID msg=High-velocity SMB share scan from workstation",
+    "<134>Nov 14 15:28:37 cynet-srv01.corp.internal CEF:0|Cynet|Cynet 360|4.12|1040|DNS Tunneling Beaconing Detected|8|rt=2026-11-14T15:28:37Z shost=WKS-SALES-022 src=10.26.2.22 suser=CORP\\h.clark fname=svchost_ext.exe filePath=C:\\ProgramData\\svchost_ext.exe fileHash=20f2f984be423f357f78fff3251d1f85c304f1e6e417804e74cffccb0567c800 act=Network Blocked cat=C2 Communication cs1=INC-94818 cs1Label=IncidentID msg=High-entropy DNS TXT tunneling blocked"
+  ]
+}

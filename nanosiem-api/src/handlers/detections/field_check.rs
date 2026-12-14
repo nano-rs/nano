@@ -183,17 +183,47 @@ const COMMAND_PARAMS: &[&str] = &[
     "output",
 ];
 
-/// Fields added by `| prevalence enrich=true` (any schema).
+/// Fields added by `| prevalence enrich=true` or used in `| prevalence <field> <op> <threshold>`
+/// filter conditions (any schema).
 const PREVALENCE_FIELDS: &[&str] = &[
     "hash_prevalence",
-    "domain_prevalence",
     "hash_first_seen",
+    "domain_prevalence",
     "domain_first_seen",
+    "registered_domain_prevalence",
+    "registered_domain_first_seen",
+    "ip_prevalence",
+    "ip_first_seen",
+    "dst_ip_prevalence",
+    "dst_ip_first_seen",
+    "dest_ip_prevalence",
+    "dest_ip_first_seen",
+    "src_ip_prevalence",
+    "src_ip_first_seen",
+    "web_src_ip_prevalence",
+    "web_src_ip_first_seen",
+    "process_prevalence",
+    "process_first_seen",
+    "process_name_prevalence",
+    "process_name_first_seen",
+    "parent_child_prevalence",
+    "parent_child_first_seen",
+    "parent_child_process_prevalence",
+    "parent_child_process_first_seen",
     "host_count",
     "is_rare",
     "total_occurrences",
     "first_seen",
     "last_seen",
+];
+
+/// Native `nanostore` OCSF `1.10.0` segment envelope fields queryable on `dataset=logs`.
+const NANO_OCSF_ENVELOPE_FIELDS: &[&str] = &[
+    "event_time_ms",
+    "ingest_time_ms",
+    "ocsf_version",
+    "source_type_id",
+    "tenant_id",
 ];
 
 /// How many suggestions an unknown-field error carries.
@@ -400,7 +430,9 @@ fn is_known(field_name: &str, dataset: Dataset, profile: &dyn SchemaProfile) -> 
             if profile.id() == SchemaId::Udm {
                 is_known_udm_log_field(field_name, &lower, profile)
             } else {
-                profile.is_queryable_field(field_name) || profile.is_queryable_field(&lower)
+                NANO_OCSF_ENVELOPE_FIELDS.contains(&lower.as_str())
+                    || profile.is_queryable_field(field_name)
+                    || profile.is_queryable_field(&lower)
             }
         }
         // Derived / OTLP datasets: their own field universe only.

@@ -1,0 +1,22 @@
+{
+  "id": "barracuda_cloudgen_fw_syslog",
+  "category": "firewalls_ngfw",
+  "vendor": "Barracuda Cloudgen Fw",
+  "description": "Enterprise firewalls ngfw telemetry (Syslog prose) for Barracuda Cloudgen Fw [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 bgf-01 box_Firewall_Activity: Info C-10.20.0.1 Allow: type=FWD|proto=TCP|srcIF=eth1|srcIP=10.20.1.15|srcPort=51422|srcMAC=00:11:22:33:44:55|dstIP=198.51.100.44|dstPort=443|dstIF=eth0|rule=LAN-2-INET|info=Session Closed|srcNAT=192.0.2.10|dstNAT=198.51.100.44|duration=12000|count=1|receivedBytes=4800|sentBytes=1220|receivedPackets=12|sentPackets=8|user=alice|protocol=HTTPS|application=HTTPS|target=api.example.com",
+    "<132>Nov 28 14:22:05 bgf-01 box_Firewall_Activity: Security C-10.20.0.1 Block: type=FWD|proto=TCP|srcIF=eth0|srcIP=203.0.113.77|srcPort=44100|srcMAC=aa:bb:cc:dd:ee:ff|dstIP=198.51.100.10|dstPort=22|dstIF=eth2|rule=BLOCK-INBOUND-SSH|info=Policy Deny|srcNAT=203.0.113.77|dstNAT=198.51.100.10|duration=0|count=1|receivedBytes=0|sentBytes=60|receivedPackets=0|sentPackets=1|user=|protocol=SSH|application=SSH|target=",
+    "<134>Nov 28 14:22:10 bgf-01 box_Firewall_Activity: Info C-10.20.0.1 Allow: type=FWD|proto=UDP|srcIF=eth1|srcIP=10.20.1.18|srcPort=53011|srcMAC=00:11:22:33:44:66|dstIP=192.0.2.53|dstPort=53|dstIF=eth0|rule=LAN-DNS|info=Session Closed|srcNAT=192.0.2.10|dstNAT=192.0.2.53|duration=1000|count=1|receivedBytes=192|sentBytes=96|receivedPackets=1|sentPackets=1|user=charlie|protocol=DNS|application=DNS|target=ns1.example.com",
+    "<132>Nov 28 14:22:15 bgf-02 box_Firewall_Activity: Security C-10.20.0.2 Drop: type=FWD|proto=TCP|srcIF=eth1|srcIP=10.20.5.33|srcPort=49880|srcMAC=00:11:22:33:44:77|dstIP=10.20.9.5|dstPort=445|dstIF=eth3|rule=DENY-LATERAL-SMB|info=Policy Drop|srcNAT=10.20.5.33|dstNAT=10.20.9.5|duration=0|count=1|receivedBytes=0|sentBytes=120|receivedPackets=0|sentPackets=2|user=diana|protocol=SMB|application=SMB|target=",
+    "<134>Nov 28 14:22:20 bgf-02 box_Firewall_Activity: Info C-10.20.0.2 Allow: type=FWD|proto=TCP|srcIF=eth1|srcIP=10.20.1.25|srcPort=55210|srcMAC=00:11:22:33:44:88|dstIP=198.51.100.88|dstPort=8443|dstIF=eth0|rule=CI-HTTPS|info=Session Closed|srcNAT=192.0.2.11|dstNAT=198.51.100.88|duration=42000|count=1|receivedBytes=8192|sentBytes=2048|receivedPackets=20|sentPackets=14|user=bob|protocol=HTTPS|application=HTTPS|target=ci.example.com",
+    "<132>Nov 28 14:22:25 bgf-01 box_Firewall_Activity: Security C-10.20.0.1 Block: type=FWD|proto=TCP|srcIF=eth1|srcIP=10.20.8.41|srcPort=50100|srcMAC=00:11:22:33:44:99|dstIP=203.0.113.199|dstPort=8080|dstIF=eth0|rule=SINKHOLE-C2|info=ATP Block|srcNAT=192.0.2.10|dstNAT=203.0.113.199|duration=0|count=1|receivedBytes=0|sentBytes=180|receivedPackets=0|sentPackets=3|user=eve|protocol=HTTP|application=HTTP|target=c2.example.net"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "f5_bigip_asm_cef",
+  "category": "proxies_swg_waf",
+  "vendor": "F5 BIG-IP ASM",
+  "description": "Enterprise proxies swg waf telemetry (CEF) for F5 BIG-IP ASM [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 f5-asm-01 CEF:0|F5|ASM|17.1.0|200000001|Attack signature detected|8|dvchost=f5-asm-01.corp.example.com dvc=10.20.0.10 src=203.0.113.44 spt=54321 dst=198.51.100.10 dpt=443 proto=TCP act=blocked request=https://app.example.com/search?q=foo=bar&token=abc== cs1Label=policy_name cs1=prod_waf_policy cs2Label=user_dn cs2=CN=alice,OU=Eng,O=Corp requestClientApplication=Mozilla/5.0 (X11; Linux x86_64) rv=120.0 rt=Nov 28 2026 14:22:01",
+    "<134>Nov 28 14:22:05 f5-asm-01 CEF:0|F5|ASM|17.1.0|200000002|HTTP protocol compliance failed|5|dvchost=f5-asm-01.corp.example.com dvc=10.20.0.10 src=203.0.113.45 spt=51102 dst=198.51.100.10 dpt=443 proto=TCP act=alerted request=https://app.example.com/api/v1/items?filter=type=1&sort=asc cs1Label=policy_name cs1=prod_waf_policy cs2Label=user_dn cs2=CN=bob,OU=Ops,O=Corp requestClientApplication=curl/8.7.1 proto_ver=1.1 rt=Nov 28 2026 14:22:05",
+    "<134>Nov 28 14:22:10 f5-asm-01 CEF:0|F5|ASM|17.1.0|200000010|SQL Injection detected|9|dvchost=f5-asm-01.corp.example.com dvc=10.20.0.10 src=192.0.2.88 spt=48811 dst=198.51.100.10 dpt=443 proto=TCP act=blocked request=https://app.example.com/login?user=admin' OR 1=1-- cs1Label=policy_name cs1=strict_api_waf cs2Label=user_dn cs2=CN=anonymous,O=External requestClientApplication=Python-urllib/3.11 ver=3.11 rt=Nov 28 2026 14:22:10",
+    "<134>Nov 28 14:22:15 f5-asm-02 CEF:0|F5|ASM|17.1.0|200000000|Request allowed|2|dvchost=f5-asm-02.corp.example.com dvc=10.20.0.11 src=10.20.1.22 spt=55901 dst=198.51.100.10 dpt=443 proto=TCP act=allowed request=https://app.example.com/oauth/callback?code=xyz==&state=ok cs1Label=policy_name cs1=prod_waf_policy cs2Label=user_dn cs2=CN=charlie,OU=Sales,O=Corp requestClientApplication=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) build=2026 rt=Nov 28 2026 14:22:15",
+    "<134>Nov 28 14:22:20 f5-asm-02 CEF:0|F5|ASM|17.1.0|200000022|XSS signature detected|8|dvchost=f5-asm-02.corp.example.com dvc=10.20.0.11 src=203.0.113.91 spt=39912 dst=198.51.100.12 dpt=443 proto=TCP act=blocked request=https://portal.example.com/profile?bio=a=1&redirect=https://evil.example.net/?k=v cs1Label=policy_name cs1=portal_waf cs2Label=user_dn cs2=CN=dave,OU=Support,O=Corp requestClientApplication=Mozilla/5.0 (Windows NT 10.0; Win64; x64) engine=Blink rt=Nov 28 2026 14:22:20",
+    "<134>Nov 28 14:22:25 f5-asm-01 CEF:0|F5|ASM|17.1.0|200000031|Illegal method|6|dvchost=f5-asm-01.corp.example.com dvc=10.20.0.10 src=192.0.2.15 spt=60112 dst=198.51.100.10 dpt=80 proto=TCP act=blocked request=http://app.example.com/admin/config?mode=debug=1 cs1Label=policy_name cs1=prod_waf_policy cs2Label=user_dn cs2=CN=unknown,O=External requestClientApplication=Go-http-client/2.0 mode=scan rt=Nov 28 2026 14:22:25"
+  ]
+}

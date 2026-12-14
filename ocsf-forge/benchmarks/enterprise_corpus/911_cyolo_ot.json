@@ -1,0 +1,26 @@
+{
+  "id": "cyolo_ot",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Cyolo Secure Remote Access for OT",
+  "description": "Google SecOps [CYOLO_OT] (SYSLOG + KV , SYSLOG + KV + JSON) — Cyolo PRO Secure Remote Access for OT zero-trust syslog key-value session and access logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003,
+    4005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.email_addr",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 20 12:05:18 cyolo-idac01.corp.internal cyolo: timestamp=\"2026-11-20T12:05:18Z\" event_type=\"SESSION_START\" severity=\"INFO\" org=\"corp-ot\" user=\"vendor.siemens@partner.example\" src_ip=\"198.51.100.188\" target_app=\"HMI-Packaging-Line2\" target_ip=\"10.61.2.20\" target_port=\"3389\" protocol=\"RDP\" policy=\"Vendor-Supervised-OT-Access\" approver=\"ot.supervisor@corp.example\" session_id=\"cyo-sess-8810\" action=\"ALLOW\" recording=\"enabled\"",
+    "<134>Nov 20 12:13:44 cyolo-idac01.corp.internal cyolo: timestamp=\"2026-11-20T12:13:44Z\" event_type=\"AUTH_FAILED\" severity=\"WARNING\" org=\"corp-ot\" user=\"unknown.tech@partner.example\" src_ip=\"203.0.113.144\" target_app=\"Cyolo-OT-Portal\" target_ip=\"10.60.1.5\" target_port=\"443\" protocol=\"HTTPS\" policy=\"MFA-Required\" approver=\"none\" session_id=\"cyo-sess-8811\" action=\"DENY\" recording=\"disabled\"",
+    "<134>Nov 20 12:22:09 cyolo-idac01.corp.internal cyolo: timestamp=\"2026-11-20T12:22:09Z\" event_type=\"FILE_TRANSFER_BLOCKED\" severity=\"HIGH\" org=\"corp-ot\" user=\"vendor.siemens@partner.example\" src_ip=\"198.51.100.188\" target_app=\"ENG-WS-PLANT1\" target_ip=\"10.60.1.24\" target_port=\"445\" protocol=\"SMB\" policy=\"CDR-Sanitization-Policy\" approver=\"ot.supervisor@corp.example\" session_id=\"cyo-sess-8812\" action=\"BLOCK\" recording=\"enabled\"",
+    "<134>Nov 20 12:30:51 cyolo-idac01.corp.internal cyolo: timestamp=\"2026-11-20T12:30:51Z\" event_type=\"SESSION_START\" severity=\"INFO\" org=\"corp-ot\" user=\"ot.engineer@corp.example\" src_ip=\"198.51.100.62\" target_app=\"SCADA-Linux-GW01\" target_ip=\"10.60.5.12\" target_port=\"22\" protocol=\"SSH\" policy=\"Internal-OT-Admins\" approver=\"auto-approved\" session_id=\"cyo-sess-8813\" action=\"ALLOW\" recording=\"enabled\"",
+    "<134>Nov 20 12:39:18 cyolo-idac01.corp.internal cyolo: timestamp=\"2026-11-20T12:39:18Z\" event_type=\"ACCESS_DENIED\" severity=\"WARNING\" org=\"corp-ot\" user=\"vendor.rockwell@partner.example\" src_ip=\"198.51.100.195\" target_app=\"PLC-Turbine-01-Web\" target_ip=\"10.61.4.15\" target_port=\"443\" protocol=\"HTTPS\" policy=\"Maintenance-Window-Only\" approver=\"none\" session_id=\"cyo-sess-8814\" action=\"DENY\" recording=\"disabled\"",
+    "<134>Nov 20 12:47:44 cyolo-idac01.corp.internal cyolo: timestamp=\"2026-11-20T12:47:44Z\" event_type=\"SESSION_TERMINATED\" severity=\"HIGH\" org=\"corp-ot\" user=\"vendor.siemens@partner.example\" src_ip=\"198.51.100.188\" target_app=\"HMI-Packaging-Line2\" target_ip=\"10.61.2.20\" target_port=\"3389\" protocol=\"RDP\" policy=\"Supervisor-Kill-Switch\" approver=\"ot.supervisor@corp.example\" session_id=\"cyo-sess-8815\" action=\"TERMINATE\" recording=\"enabled\"",
+    "<134>Nov 20 12:56:22 cyolo-idac01.corp.internal cyolo: timestamp=\"2026-11-20T12:56:22Z\" event_type=\"COMMAND_EXECUTED\" severity=\"INFO\" org=\"corp-ot\" user=\"ot.engineer@corp.example\" src_ip=\"198.51.100.62\" target_app=\"SCADA-Linux-GW01\" target_ip=\"10.60.5.12\" target_port=\"22\" protocol=\"SSH\" policy=\"Internal-OT-Admins\" approver=\"auto-approved\" session_id=\"cyo-sess-8816\" action=\"ALLOW\" recording=\"enabled\""
+  ]
+}

@@ -26,6 +26,16 @@ pub enum ApiKeyRepositoryError {
     Disabled,
 }
 
+/// Candidate API key row joined with its owning user's `status` and `authz_generation`
+/// (`CP-10`: single-RTT key lookup + owner-status gate + generation-checked permission clamp).
+#[derive(Debug, Clone)]
+pub struct ApiKeyCandidateWithOwner {
+    pub key: ApiKey,
+    pub key_digest: Option<Vec<u8>>,
+    pub owner_status: Option<String>,
+    pub owner_authz_generation: Option<i64>,
+}
+
 /// Repository for API key operations
 #[derive(Clone)]
 pub struct ApiKeyRepository {
@@ -141,6 +151,22 @@ impl ApiKeyRepository {
         Ok(status)
     }
 
+    /// `CP-10`: read the owning user's `(status, authz_generation)` in a single
+    /// primary-key lookup so callers (e.g. `withheld_permissions`) avoid a
+    /// separate `users.authz_generation` round-trip.
+    pub async fn owner_status_and_generation(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<(String, i64)>, ApiKeyRepositoryError> {
+        let row = sqlx::query_as::<_, (String, i64)>(
+            "SELECT status, authz_generation FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// NAN-5044: the raw `system_settings.api_key_owner_clamp` value (`None`
     /// when the singleton row is absent).
     pub async fn owner_clamp_mode_setting(&self) -> Result<Option<String>, ApiKeyRepositoryError> {
@@ -231,6 +257,48 @@ impl ApiKeyRepository {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.into_iter().map(|r| (r.key, r.key_digest)).collect())
+    }
+
+    /// `CP-10`: single-RTT candidate lookup joining `api_keys` with its owning
+    /// `users` row (`owner_status` and `owner_authz_generation`).
+    ///
+    /// Preserves fail-closed semantics: a deleted owner (`created_by IS NOT NULL`
+    /// with no matching `users` row) returns `owner_status = None`, which the
+    /// service rejects as disabled, while an active owner supplies its exact
+    /// current `authz_generation` directly to `PermissionResolver` without a
+    /// second or third Postgres round-trip.
+    pub async fn list_candidates_with_owner_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<ApiKeyCandidateWithOwner>, ApiKeyRepositoryError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            key: ApiKey,
+            key_digest: Option<Vec<u8>>,
+            owner_status: Option<String>,
+            owner_authz_generation: Option<i64>,
+        }
+        let rows = sqlx::query_as::<_, Row>(
+            r#"
+            SELECT k.*, u.status AS owner_status, u.authz_generation AS owner_authz_generation
+            FROM api_keys k
+            LEFT JOIN users u ON u.id = k.created_by
+            WHERE k.key_prefix = $1
+            "#,
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ApiKeyCandidateWithOwner {
+                key: r.key,
+                key_digest: r.key_digest,
+                owner_status: r.owner_status,
+                owner_authz_generation: r.owner_authz_generation,
+            })
+            .collect())
     }
 
     /// Store the fast verifier digest for a key, only while `key_hash` is

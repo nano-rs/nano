@@ -171,7 +171,7 @@ function RankedList({
       .sort((a, b) => b.value - a.value)
       .slice(0, 25);
   }, [series, rankBy]);
-  const max = Math.max(1, ...ranked.map((r) => r.value));
+  const maxAbs = Math.max(1e-9, ...ranked.map((r) => Math.abs(r.value)));
 
   return (
     <div className="overflow-auto flex flex-col gap-1 py-1 pr-1" style={{ maxHeight: height }}>
@@ -199,7 +199,7 @@ function RankedList({
             <div
               className="absolute inset-y-0 left-0 rounded-full"
               style={{
-                width: `${(r.value / max) * 100}%`,
+                width: `${Math.min(100, (Math.abs(r.value) / maxAbs) * 100)}%`,
                 background: METRIC_SERIES_COLORS[i % METRIC_SERIES_COLORS.length],
               }}
             />
@@ -238,7 +238,7 @@ function Heatmap({
     (a, b) => parseUTCTimestamp(a).getTime() - parseUTCTimestamp(b).getTime(),
   );
   const rowMaps = rows.map((s) => new Map(s.points.map((p) => [p.t, p.v] as const)));
-  const max = Math.max(1e-9, ...rows.flatMap((s) => s.points.map((p) => p.v)));
+  const maxAbs = Math.max(1e-9, ...rows.flatMap((s) => s.points.map((p) => Math.abs(p.v))));
 
   return (
     <div className="overflow-auto" style={{ maxHeight: height }}>
@@ -251,12 +251,11 @@ function Heatmap({
             <div className="flex gap-[2px]">
               {axis.map((t, ci) => {
                 const raw = rowMaps[ri].get(t);
-                const has = raw !== undefined;
-                const intensity = has ? Math.max(0.04, raw / max) : 0;
-                // Parse as UTC — the raw `t` string has no zone suffix, so
-                // `new Date()` would render the label shifted by the browser
-                // offset (O12).
-                const hm = parseUTCTimestamp(t).toISOString().slice(11, 16);
+                const has = raw !== undefined && Number.isFinite(raw);
+                const intensity = has ? Math.min(1, Math.max(0.04, Math.abs(raw) / maxAbs)) : 0;
+                // Parse as UTC — guard invalid timestamps so `toISOString()` never throws RangeError.
+                const parsed = parseUTCTimestamp(t);
+                const hm = Number.isNaN(parsed.getTime()) ? t : parsed.toISOString().slice(11, 16);
                 return (
                   <div
                     key={ci}

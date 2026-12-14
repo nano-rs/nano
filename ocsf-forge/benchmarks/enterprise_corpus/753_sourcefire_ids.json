@@ -1,0 +1,25 @@
+{
+  "id": "sourcefire_ids",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Sourcefire",
+  "description": "Google SecOps [SOURCEFIRE_IDS] (JSON, CEF) — Sourcefire / Cisco Firepower IDS CEF over syslog intrusion events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:35:01 sf-dc01.corp.internal CEF:0|Sourcefire|Defense Center|7.4.1|1:58412:2|SERVER-WEBAPP Apache Path Traversal Attempt|8|rt=Nov 15 2026 23:35:01 src=198.51.100.194 spt=51204 dst=10.20.1.30 dpt=443 proto=TCP act=Dropped cs1Label=Policy cs1=Balanced-Security cs2Label=Classification cs2=Web Application Attack",
+    "<134>Nov 15 23:35:29 sf-dc01.corp.internal CEF:0|Sourcefire|Defense Center|7.4.1|1:41978:5|OS-WINDOWS Microsoft Windows SMB Remote Code Execution|10|rt=Nov 15 2026 23:35:29 src=10.14.6.32 spt=54120 dst=10.10.0.10 dpt=445 proto=TCP act=Dropped cs1Label=Policy cs1=Security-Over-Connectivity cs2Label=Classification cs2=Attempted Administrator Privilege Gain",
+    "<134>Nov 15 23:36:14 sf-dc01.corp.internal CEF:0|Sourcefire|Defense Center|7.4.1|1:51024:3|MALWARE-CNC Cobalt Strike Beacon Outbound|9|rt=Nov 15 2026 23:36:14 src=10.14.4.18 spt=59011 dst=192.0.2.144 dpt=443 proto=TCP act=Dropped cs1Label=Policy cs1=Balanced-Security cs2Label=Classification cs2=A Network Trojan was Detected",
+    "<134>Nov 15 23:36:48 sf-dc01.corp.internal CEF:0|Sourcefire|Defense Center|7.4.1|1:29814:4|SQL-INJECTION UNION SELECT Query Attempt|8|rt=Nov 15 2026 23:36:48 src=198.51.100.88 spt=52811 dst=10.20.1.15 dpt=443 proto=TCP act=Dropped cs1Label=Policy cs1=Balanced-Security cs2Label=Classification cs2=Web Application Attack",
+    "<134>Nov 15 23:37:22 sf-dc01.corp.internal CEF:0|Sourcefire|Defense Center|7.4.1|1:19559:7|INDICATOR-SCAN SSH Brute Force Login Attempt|6|rt=Nov 15 2026 23:37:22 src=203.0.113.91 spt=49102 dst=10.20.1.10 dpt=22 proto=TCP act=Alerted cs1Label=Policy cs1=Balanced-Security cs2Label=Classification cs2=Attempted User Privilege Gain",
+    "<134>Nov 15 23:38:08 sf-dc01.corp.internal CEF:0|Sourcefire|Defense Center|7.4.1|1:46210:2|PROTOCOL-DNS High Entropy TXT Tunneling|7|rt=Nov 15 2026 23:38:08 src=10.14.7.33 spt=60211 dst=198.51.100.53 dpt=53 proto=UDP act=Alerted cs1Label=Policy cs1=Balanced-Security cs2Label=Classification cs2=Potential Corporate Privacy Violation",
+    "<134>Nov 15 23:38:45 sf-dc01.corp.internal CEF:0|Sourcefire|Defense Center|7.4.1|1:58800:1|SERVER-OTHER OpenSSL TLS Buffer Overflow Probe|9|rt=Nov 15 2026 23:38:45 src=198.51.100.195 spt=55410 dst=10.20.1.30 dpt=443 proto=TCP act=Dropped cs1Label=Policy cs1=Security-Over-Connectivity cs2Label=Classification cs2=Attempted Administrator Privilege Gain"
+  ]
+}

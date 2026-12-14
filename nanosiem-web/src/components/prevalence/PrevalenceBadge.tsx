@@ -10,10 +10,11 @@ import {
 import { Activity, AlertTriangle, Eye } from 'lucide-react';
 import { formatUTCCompact } from '@/lib/date-utils';
 import { Term } from '@/components/ui/term';
+import type { PrevalenceArtifactType } from '@/lib/api/types';
 
 export interface PrevalenceData {
   artifact: string;
-  artifact_type: 'hash_md5' | 'hash_sha256' | 'hash_unknown' | 'domain' | 'subdomain' | 'ip_address' | 'ip_address_private';
+  artifact_type: PrevalenceArtifactType;
   host_count: number;
   total_occurrences: number;
   first_seen: string;
@@ -36,18 +37,18 @@ interface PrevalenceBadgeProps {
  */
 function getPrevalenceColor(score: number, isRare: boolean): string {
   if (isRare || score <= 10) {
-    return 'bg-red-500/20 text-red-400 border-red-500/30';
+    return 'bg-red-500/20 text-red-700 dark:text-red-400 border-red-500/30';
   }
   if (score <= 25) {
-    return 'bg-orange-500/20 text-orange-400 border-orange-500/30';
+    return 'bg-orange-500/20 text-orange-700 dark:text-orange-400 border-orange-500/30';
   }
   if (score <= 50) {
-    return 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30';
+    return 'bg-yellow-500/20 text-amber-700 dark:text-yellow-400 border-yellow-500/30';
   }
   if (score <= 75) {
     return 'bg-primary/20 text-primary border-blue-500/30';
   }
-  return 'bg-green-500/20 text-green-400 border-green-500/30';
+  return 'bg-green-500/20 text-green-700 dark:text-green-400 border-green-500/30';
 }
 
 /**
@@ -76,6 +77,20 @@ function formatArtifactType(type: PrevalenceData['artifact_type']): string {
       return 'Domain';
     case 'subdomain':
       return 'Subdomain';
+    case 'registered_domain':
+      return 'Registered Domain (eTLD+1)';
+    case 'ip_address':
+      return 'Destination IP';
+    case 'ip_address_private':
+      return 'Private IP';
+    case 'src_ip':
+      return 'Source IP';
+    case 'web_src_ip':
+      return 'Web Source IP';
+    case 'process_name':
+      return 'Process';
+    case 'parent_child_process':
+      return 'Parent → Child Process';
     default:
       return 'Unknown';
   }
@@ -156,7 +171,7 @@ export function PrevalenceBadge({
             
             {data.is_rare && (
               <div className="border-t border-border pt-2">
-                <div className="flex items-center gap-1 text-red-400">
+                <div className="flex items-center gap-1 text-red-700 dark:text-red-400">
                   <AlertTriangle className="w-3 h-3" />
                   <span className="text-xs">Below <Term id="rarity-threshold">rarity threshold</Term> - potentially suspicious</span>
                 </div>

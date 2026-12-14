@@ -580,7 +580,7 @@ function SourceTypeField({
       <div className="text-[10.5px] text-muted-foreground mt-1 leading-relaxed">
         {sourceTypeInput ? (
           <>
-            Routes by <code className="text-foreground">source_type = &quot;{sourceTypeInput}&quot;</code>
+            Routes by <code className="text-foreground">metadata.log_source = &quot;{sourceTypeInput}&quot;</code>
           </>
         ) : (
           'Identifies this log type so the dispatch config can route events into the parser.'
@@ -704,7 +704,9 @@ function SchemaPane({ parser }: { parser: RepoParserView }) {
   // best-effort, surface the assignments parsed out of the VRL — any line
   // that begins with `.field = …`. Once the API exposes a typed schema
   // list, swap this for that.
-  const fields = useMemo(() => extractFieldsFromVrl(parser.raw.parser_vrl), [parser.raw.parser_vrl]);
+  const isEnrichment = parser.raw.kind === 'enrichment';
+  const vrl = (isEnrichment ? parser.raw.normalize_vrl : parser.raw.parser_vrl) ?? '';
+  const fields = useMemo(() => extractFieldsFromVrl(vrl), [vrl]);
   return (
     <div className="p-4 space-y-3">
       <div className="text-[10px] uppercase tracking-wider text-muted-foreground">

@@ -1,0 +1,24 @@
+{
+  "id": "mikrotik_routeros_auth_syslog",
+  "category": "mikrotik_routeros",
+  "vendor": "Mikrotik Routeros Auth",
+  "description": "Enterprise mikrotik routeros telemetry (Syslog prose) for Mikrotik Routeros Auth [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 rb5009-edge-01 system,info,account user admin logged in from 10.20.0.5 via ssh",
+    "<130>Nov 28 14:22:05 rb5009-edge-01 system,error,critical login failure for user root from 203.0.113.77 via winbox",
+    "<134>Nov 28 14:22:10 rb5009-edge-01 system,info,account user netops logged in from 10.20.0.8 via winbox",
+    "<130>Nov 28 14:22:15 rb5009-edge-01 system,error,critical login failure for user admin from 192.0.2.88 via api",
+    "<134>Nov 28 14:22:20 rb5009-edge-01 system,info,account user svc_backup logged in from 10.20.0.12 via api",
+    "<134>Nov 28 14:22:25 rb5009-edge-01 system,info,account user alice logged in from 10.20.1.15 via web",
+    "<130>Nov 28 14:22:30 rb5009-edge-01 system,error,critical login failure for user ubnt from 203.0.113.91 via telnet",
+    "<134>Nov 28 14:22:35 rb5009-edge-01 system,info,account user admin logged out from 10.20.0.5 via ssh"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "steelhead",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Riverbed Steelhead",
+  "description": "Google SecOps [STEELHEAD] (JSON , SYSLOG) — Riverbed SteelHead WAN optimizer intercept and management syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 14:00:01 steelhead-01.corp.internal sport[4192]: [intercept.NOTICE] Optimized TCP connection 10.22.1.14:52301 -> 10.90.4.20:445 via peer 10.90.0.5 reduction=64%",
+    "<134>Nov 15 14:00:29 steelhead-01.corp.internal sport[4192]: [intercept.NOTICE] Pass-through TCP connection 10.22.1.18:54102 -> 198.51.100.40:443 rule=Bypass-External",
+    "<134>Nov 15 14:01:14 steelhead-01.corp.internal mgmtd[2104]: [mgmtd.NOTICE] User netadmin logged in from 10.10.2.30 via HTTPS",
+    "<132>Nov 15 14:01:48 steelhead-01.corp.internal sport[4192]: [ssl.WARN] TLS handshake fallback for 10.22.2.15:51920 -> 10.90.4.22:443 reason=cert_mismatch",
+    "<134>Nov 15 14:02:22 steelhead-01.corp.internal sport[4192]: [intercept.NOTICE] Optimized TCP connection 10.22.3.11:59011 -> 10.90.5.10:1433 via peer 10.90.0.5 reduction=71%",
+    "<132>Nov 15 14:03:08 steelhead-01.corp.internal sshd[4801]: Failed password for admin from 198.51.100.88 port 49102 ssh2",
+    "<134>Nov 15 14:03:45 steelhead-01.corp.internal mgmtd[2104]: [mgmtd.NOTICE] Configuration change saved by netadmin from 10.10.2.30"
+  ]
+}

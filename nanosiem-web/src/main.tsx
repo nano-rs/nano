@@ -11,6 +11,7 @@ import '@fontsource/geist-mono/500.css';
 import '@fontsource/geist-mono/600.css';
 import '@fontsource/geist-mono/700.css';
 
+import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
@@ -18,6 +19,7 @@ import { toast } from 'sonner';
 import { watchForNewBuild } from './lib/build-update';
 import { installSupportCapture } from './lib/support-diagnostics';
 import { startErrorTracking } from './lib/error-tracking';
+import { captureFrontendException, initSentry } from './lib/sentry';
 
 // NAN-5253: remember the last failed API calls and console errors (in memory,
 // this tab only) for Help > Report a bug. Nothing is sent anywhere.
@@ -26,6 +28,49 @@ installSupportCapture();
 // NAN-5798: opt-in Sentry for local/e2e builds; a no-op unless the build set
 // VITE_NANO_SENTRY_DSN (release builds never do).
 startErrorTracking();
+
+// NAN-6097: zero-dependency opt-in Sentry Envelope v7 telemetry; a strict
+// no-op unless VITE_SENTRY_DSN is set.
+initSentry();
+
+interface RootBoundaryState {
+  hasError: boolean;
+}
+
+class RootErrorBoundary extends Component<{ children: ReactNode }, RootBoundaryState> {
+  state: RootBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): RootBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    captureFrontendException(error, {
+      mechanism: 'react.error_boundary',
+      boundary: 'root',
+      componentStack: info.componentStack ?? '',
+    });
+  }
+
+  render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div role="alert" className="p-6 text-[13px] text-foreground">
+          <h1 className="font-medium">Application failed to render</h1>
+          <p className="mt-1 text-muted-foreground">Reload the page to recover.</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-3 h-7 rounded border border-border px-3 text-[12px]"
+          >
+            Reload
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 if (import.meta.env.PROD) {
   watchForNewBuild(() => {
@@ -39,5 +84,7 @@ if (import.meta.env.PROD) {
 }
 
 createRoot(document.getElementById('root')!).render(
-  <App />
+  <RootErrorBoundary>
+    <App />
+  </RootErrorBoundary>
 );

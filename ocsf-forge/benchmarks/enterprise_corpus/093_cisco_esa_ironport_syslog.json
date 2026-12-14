@@ -1,0 +1,23 @@
+{
+  "id": "cisco_esa_ironport_syslog",
+  "category": "email_mta",
+  "vendor": "Cisco Esa Ironport",
+  "description": "Enterprise email mta telemetry (Syslog prose) for Cisco Esa Ironport [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "<22>Nov 28 14:22:01 esa-mail-01 mail_logs: Info: New SMTP ICID 1001 interface Data1 (10.20.0.25) address 203.0.113.25 reverse dns host mail.vendor.example.org verified yes",
+    "<22>Nov 28 14:22:02 esa-mail-01 mail_logs: Info: Start MID 5001 ICID 1001",
+    "<22>Nov 28 14:22:03 esa-mail-01 mail_logs: Info: MID 5001 ICID 1001 From: <partner@vendor.example.org>",
+    "<22>Nov 28 14:22:04 esa-mail-01 mail_logs: Info: MID 5001 ICID 1001 RID 0 To: <alice@corp.example.com>",
+    "<22>Nov 28 14:22:05 esa-mail-01 mail_logs: Info: MID 5001 Subject 'Q4 Financial Summary'",
+    "<22>Nov 28 14:22:06 esa-mail-01 mail_logs: Info: MID 5001 using engine: CASE spam negative; Antivirus negative; Delivery start DCID 2001 MID 5001 to RID [0]",
+    "<20>Nov 28 14:22:15 esa-mail-01 mail_logs: Warning: MID 5002 ICID 1002 From: <spoof@phish.example.net> To: <bob@corp.example.com> quarantined to Policy Quarantine (Phishing URL Detected)"
+  ]
+}

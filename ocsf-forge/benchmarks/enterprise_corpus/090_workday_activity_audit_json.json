@@ -1,0 +1,22 @@
+{
+  "id": "workday_activity_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Workday Activity Audit",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Workday Activity Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"requestTime\":\"2026-11-28T14:22:01.112Z\",\"systemAccount\":\"alice@corp.example.com\",\"taskDisplayName\":\"View Worker Compensation\",\"taskId\":\"task-comp-01\",\"activityAction\":\"READ\",\"ipAddress\":\"203.0.113.15\",\"sessionId\":\"wd-sess-001\",\"tenant\":\"corp_prod\",\"deviceType\":\"Desktop\",\"userAgent\":\"Mozilla/5.0\",\"status\":\"SUCCESS\"}",
+    "{\"requestTime\":\"2026-11-28T14:22:05.224Z\",\"systemAccount\":\"eve@corp.example.com\",\"taskDisplayName\":\"Change Payment Elections\",\"taskId\":\"task-pay-02\",\"activityAction\":\"WRITE\",\"ipAddress\":\"203.0.113.77\",\"sessionId\":\"wd-sess-002\",\"tenant\":\"corp_prod\",\"deviceType\":\"Desktop\",\"userAgent\":\"Mozilla/5.0\",\"targetObject\":\"Direct Deposit Bank Routing\",\"status\":\"SUCCESS\"}",
+    "{\"requestTime\":\"2026-11-28T14:22:10.336Z\",\"systemAccount\":\"bob@corp.example.com\",\"taskDisplayName\":\"Run Custom Report: All Employee SSN Export\",\"taskId\":\"task-rpt-03\",\"activityAction\":\"EXPORT\",\"ipAddress\":\"10.20.1.16\",\"sessionId\":\"wd-sess-003\",\"tenant\":\"corp_prod\",\"deviceType\":\"Desktop\",\"userAgent\":\"Mozilla/5.0\",\"rowsExported\":4820,\"status\":\"SUCCESS\"}",
+    "{\"requestTime\":\"2026-11-28T14:22:15.448Z\",\"systemAccount\":\"svc_isu_okta\",\"taskDisplayName\":\"Get_Workers Web Service\",\"taskId\":\"task-ws-04\",\"activityAction\":\"API_CALL\",\"ipAddress\":\"198.51.100.44\",\"sessionId\":\"wd-sess-004\",\"tenant\":\"corp_prod\",\"deviceType\":\"API\",\"userAgent\":\"Okta-Provisioning/2.0\",\"status\":\"SUCCESS\"}",
+    "{\"requestTime\":\"2026-11-28T14:22:20.560Z\",\"systemAccount\":\"alice@corp.example.com\",\"taskDisplayName\":\"Edit Security Group Membership\",\"taskId\":\"task-sec-05\",\"activityAction\":\"WRITE\",\"ipAddress\":\"203.0.113.10\",\"sessionId\":\"wd-sess-001\",\"tenant\":\"corp_prod\",\"targetObject\":\"Security Administrator\",\"status\":\"SUCCESS\"}",
+    "{\"requestTime\":\"2026-11-28T14:22:25.672Z\",\"systemAccount\":\"charlie@corp.example.com\",\"taskDisplayName\":\"Sign On\",\"taskId\":\"task-auth-06\",\"activityAction\":\"LOGIN\",\"ipAddress\":\"192.0.2.88\",\"sessionId\":\"wd-sess-006\",\"tenant\":\"corp_prod\",\"deviceType\":\"Mobile\",\"status\":\"FAILURE\"}"
+  ]
+}

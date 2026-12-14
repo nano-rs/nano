@@ -114,26 +114,57 @@ export const editorTheme = EditorView.theme({
     '& > ul > li[aria-selected]': {
       backgroundColor: 'var(--primary)',
       color: 'var(--primary-foreground)',
+      // --primary-foreground, not a hardcoded white: light themes and Matte
+      // Black put dark text on a light --primary.
       '& .cm-completionDetail': {
-        color: 'rgba(255, 255, 255, 0.8)',
+        color: 'var(--primary-foreground)',
       },
       '& .cm-completionIcon': {
-        color: 'rgba(255, 255, 255, 0.7)',
+        color: 'var(--primary-foreground)',
+        opacity: '1',
       },
     },
   },
   '.cm-completionLabel': {
     fontWeight: '500',
   },
+  // Type glyphs: one crisp fixed-width mono character per row. Mirrored in
+  // index.css for editors (the search bar) that don't load this theme.
   '.cm-completionIcon': {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontFamily: '"Geist Mono", Menlo, Courier, monospace',
+    fontSize: '11px',
+    fontWeight: '600',
+    width: '16px',
+    marginRight: '6px',
+    padding: '0',
     color: 'var(--muted-foreground)',
-    opacity: '1',
+    opacity: '0.85',
   },
   '.cm-completionIcon-constant': {
     color: 'var(--syntax-keyword)',
   },
-  '.cm-completionIcon-property': {
+  // Fields: `a` text-like, `#` numeric (fieldCompletionType). Params get `=`.
+  // `property` is overridden too so CodeMirror's hollow square never shows.
+  '.cm-completionIcon-field-alpha': {
     color: 'var(--syntax-field)',
+  },
+  '.cm-completionIcon-field-alpha::after': {
+    content: "'a'",
+  },
+  '.cm-completionIcon-field-number': {
+    color: 'var(--syntax-number)',
+  },
+  '.cm-completionIcon-field-number::after': {
+    content: "'#'",
+  },
+  '.cm-completionIcon-field-param, .cm-completionIcon-property': {
+    color: 'var(--syntax-field)',
+  },
+  '.cm-completionIcon-field-param::after, .cm-completionIcon-property::after': {
+    content: "'='",
   },
   '.cm-completionIcon-function': {
     color: 'var(--syntax-function)',

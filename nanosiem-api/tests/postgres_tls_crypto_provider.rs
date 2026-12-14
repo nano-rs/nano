@@ -73,8 +73,11 @@ const PROVIDER_ENTRY_POINTS: &[&str] = &[
     "nanosiem-search/src/main.rs",
     "nano-connector/src/bin/nano-connector-runner.rs",
     "nano-connector/src/bin/nano-connector.rs",
+    "nano-spool/src/main.rs",
     "nanosiem-enterprise/src/bin/lake_platform_feed_publish/linux.rs",
     "nanosiem-enterprise/src/bin/nano_content_publish.rs",
+    "nanosiem-enterprise/src/bin/nano-license-issue.rs",
+    "nanosiem-enterprise/src/bin/nano-license-clock-recovery-issue.rs",
 ];
 
 #[test]

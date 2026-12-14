@@ -59,6 +59,8 @@ import { MetricViz, type MetricVizMode } from './MetricViz';
 import { MetricMonitorDialog } from './MetricMonitorDialog';
 import { AddMetricToDashboardDialog } from './AddMetricToDashboardDialog';
 import { seriesColor } from '@/lib/chart-colors';
+import { toApiTimeRange, type TimeRangeValue } from '@/lib/time-range';
+import { useAuth } from '@/contexts/AuthContext';
 
 const AGG_OPTS: MetricAgg[] = [
   'avg',
@@ -121,6 +123,8 @@ export interface MetricsExplorerProps {
   catalog?: MetricCatalogStatus;
   /** When set, the panel shows a remove control (multi-panel Metrics tab). */
   onRemove?: () => void;
+  /** Optional raw picker value so Refresh recomputes live preset windows. */
+  timeRange?: TimeRangeValue;
   apiTimeRange: TimeRange;
   /** Preselect this metric on mount (e.g. `| metric <name>`); ignored if absent. */
   initialMetric?: string;
@@ -141,11 +145,14 @@ export function MetricsExplorer({
   metricNames,
   catalog = READY_CATALOG,
   onRemove,
+  timeRange,
   apiTimeRange,
   initialMetric,
   initialService,
   onMonitorCreated,
 }: MetricsExplorerProps) {
+  const { hasPermission } = useAuth();
+  const canManageMonitors = hasPermission('settings:system');
   // --- query state ---
   // A requested metric (`| metric <name>`) is honored even when the catalog
   // has not loaded or does not list it: the catalog is a convenience, not a
@@ -181,17 +188,25 @@ export function MetricsExplorer({
   // NAN-1602: seed the bypass so a user-initiated search's first timeseries
   // fetch is live (no "cached" badge); later fetches read cache. No-op in the
   // Observability console (useIsLiveRun → false there).
+  const [activeRange, setActiveRange] = useState<TimeRange>(apiTimeRange);
+  useEffect(() => {
+    setActiveRange(apiTimeRange);
+  }, [apiTimeRange]);
+
   const bypassRef = useRef(useIsLiveRun());
   const refresh = useCallback(() => {
     bypassRef.current = true;
+    if (timeRange !== undefined) {
+      setActiveRange(toApiTimeRange(timeRange));
+    }
     setRefreshNonce((n) => n + 1);
-  }, []);
+  }, [timeRange]);
 
   // --- dialogs ---
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [dashOpen, setDashOpen] = useState(false);
 
-  const { start, end } = apiTimeRange;
+  const { start, end } = activeRange;
 
   // Reset selections only for a different metric, not a different time window.
   useEffect(() => {
@@ -442,15 +457,17 @@ export function MetricsExplorer({
           <LayoutDashboard className="w-[12px] h-[12px]" />
           Add to dashboard
         </Button>
-        <Button
-          variant="outline"
-          className="h-7 gap-1.5 text-[11px]"
-          disabled={metric === ''}
-          onClick={() => setMonitorOpen(true)}
-        >
-          <AlertCircle className="w-[12px] h-[12px]" />
-          Create monitor
-        </Button>
+        {canManageMonitors && (
+          <Button
+            variant="outline"
+            className="h-7 gap-1.5 text-[11px]"
+            disabled={metric === ''}
+            onClick={() => setMonitorOpen(true)}
+          >
+            <AlertCircle className="w-[12px] h-[12px]" />
+            Create monitor
+          </Button>
+        )}
       </div>
 
       {/* ---- chart body ---- */}

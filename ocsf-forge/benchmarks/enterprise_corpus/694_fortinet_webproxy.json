@@ -1,0 +1,24 @@
+{
+  "id": "fortinet_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Fortinet Proxy",
+  "description": "Google SecOps [FORTINET_WEBPROXY] (SYSLOG + KV) — Fortinet FortiProxy UTM webfilter syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<189>Nov 15 17:40:01 fpx01.corp.internal date=2026-11-15 time=17:40:01 devname=\"FPX-HQ-01\" devid=\"FPXVM0000000001\" logid=\"0316013050\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_blk\" level=\"warning\" vd=\"root\" policyid=5 sessionid=419022 user=\"rjohnson\" srcip=10.14.4.31 srcport=52811 dstip=198.51.100.77 dstport=443 proto=6 service=\"HTTPS\" hostname=\"phish-login.bad.example\" url=\"/auth/signin\" action=\"blocked\" catdesc=\"Phishing\" sentbyte=620 rcvdbyte=0",
+    "<189>Nov 15 17:40:29 fpx01.corp.internal date=2026-11-15 time=17:40:29 devname=\"FPX-HQ-01\" devid=\"FPXVM0000000001\" logid=\"0316013051\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_allow\" level=\"notice\" vd=\"root\" policyid=5 sessionid=419023 user=\"alvarez\" srcip=10.14.2.15 srcport=54102 dstip=198.51.100.40 dstport=443 proto=6 service=\"HTTPS\" hostname=\"portal.vendor.example\" url=\"/dashboard\" action=\"passthrough\" catdesc=\"Business\" sentbyte=1240 rcvdbyte=18420",
+    "<189>Nov 15 17:41:14 fpx01.corp.internal date=2026-11-15 time=17:41:14 devname=\"FPX-HQ-01\" devid=\"FPXVM0000000001\" logid=\"0316013052\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_blk\" level=\"warning\" vd=\"root\" policyid=5 sessionid=419024 user=\"jdoe\" srcip=10.14.5.22 srcport=59011 dstip=192.0.2.144 dstport=80 proto=6 service=\"HTTPS\" hostname=\"dl.malware.example\" url=\"/drop.bin\" action=\"blocked\" catdesc=\"Malicious Websites\" sentbyte=480 rcvdbyte=0",
+    "<189>Nov 15 17:41:48 fpx01.corp.internal date=2026-11-15 time=17:41:48 devname=\"FPX-HQ-01\" devid=\"FPXVM0000000001\" logid=\"0316013053\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_allow\" level=\"notice\" vd=\"root\" policyid=5 sessionid=419025 user=\"mchen\" srcip=10.14.3.18 srcport=51400 dstip=198.51.100.65 dstport=443 proto=6 service=\"HTTPS\" hostname=\"git.partner.example\" url=\"/corp/repo\" action=\"passthrough\" catdesc=\"Information Technology\" sentbyte=2410 rcvdbyte=48200",
+    "<189>Nov 15 17:42:22 fpx01.corp.internal date=2026-11-15 time=17:42:22 devname=\"FPX-HQ-01\" devid=\"FPXVM0000000001\" logid=\"0316013054\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_blk\" level=\"warning\" vd=\"root\" policyid=5 sessionid=419026 user=\"lpatel\" srcip=10.14.6.44 srcport=60211 dstip=198.51.100.88 dstport=443 proto=6 service=\"HTTPS\" hostname=\"proxy-bypass.bad.example\" url=\"/tunnel\" action=\"blocked\" catdesc=\"Proxy Avoidance\" sentbyte=512 rcvdbyte=0",
+    "<189>Nov 15 17:43:08 fpx01.corp.internal date=2026-11-15 time=17:43:08 devname=\"FPX-HQ-01\" devid=\"FPXVM0000000001\" logid=\"0316013055\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_allow\" level=\"notice\" vd=\"root\" policyid=5 sessionid=419027 user=\"kpatel\" srcip=10.14.7.12 srcport=53810 dstip=198.51.100.32 dstport=443 proto=6 service=\"HTTPS\" hostname=\"docs.cloud.example\" url=\"/api/v1\" action=\"passthrough\" catdesc=\"Information Technology\" sentbyte=1024 rcvdbyte=14920",
+    "<189>Nov 15 17:43:45 fpx01.corp.internal date=2026-11-15 time=17:43:45 devname=\"FPX-HQ-01\" devid=\"FPXVM0000000001\" logid=\"0316013056\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_blk\" level=\"warning\" vd=\"root\" policyid=5 sessionid=419028 user=\"ekim\" srcip=10.14.8.29 srcport=55410 dstip=203.0.113.99 dstport=443 proto=6 service=\"HTTPS\" hostname=\"crypto-mine.bad.example\" url=\"/pool\" action=\"blocked\" catdesc=\"Cryptomining\" sentbyte=380 rcvdbyte=0"
+  ]
+}

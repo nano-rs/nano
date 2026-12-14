@@ -159,11 +159,94 @@ fn map_repo_err(e: SloRepositoryError) -> ApiError {
     }
 }
 
+/// Compute live attainment for one SLO definition directly from nanostore (zero ClickHouse).
+pub(crate) async fn enrich_nano_ocsf(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    def: SloDefinition,
+    scope: &nanosiem_core::auth::ScopeSet,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Slo, ApiError> {
+    enrich_nano_ocsf_for_tenant(nano, None, def, scope, now).await
+}
+
+/// Tenant-scoped live attainment for one SLO definition directly from nanostore (or proxied
+/// to `nanosiem-search` in Multi-VM deployments where `NANO_OTEL_REMOTE_SYNC=false`).
+pub(crate) async fn enrich_nano_ocsf_for_tenant(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    tenant_id: Option<&str>,
+    def: SloDefinition,
+    scope: &nanosiem_core::auth::ScopeSet,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Slo, ApiError> {
+    let comp = if let Some((base_url, token)) =
+        crate::handlers::observability_search_proxy::resolve_otel_search_proxy(nano)
+    {
+        crate::handlers::observability_search_proxy::proxy_evaluate_slo(
+            &base_url,
+            &token,
+            tenant_id,
+            &def.service,
+            def.sli_kind,
+            def.latency_threshold_ms,
+            def.window_days,
+            scope,
+            now,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, slo_service = %def.service, "proxied nano-ocsf SLO compute failed");
+            ApiError::InternalError("Failed to compute SLO attainment".to_string())
+        })?
+    } else {
+        nano.evaluate_slo_nano_for_tenant(
+            tenant_id,
+            &def.service,
+            def.sli_kind,
+            def.latency_threshold_ms,
+            def.window_days,
+            scope,
+            now,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, slo_service = %def.service, "nano-ocsf SLO compute failed");
+            ApiError::InternalError("Failed to compute SLO attainment".to_string())
+        })?
+    };
+
+    let evaluation = nanosiem_core::observability::eval::slo_evaluation(
+        def.target,
+        comp.current,
+        comp.no_data,
+        !comp.complete,
+    );
+    let partial = evaluation.status == "partial";
+    Ok(Slo {
+        definition: def,
+        current: (!partial).then_some(comp.current),
+        budget_remaining_pct: (!partial).then_some(evaluation.budget_remaining_pct),
+        burn_rate: (!partial).then_some(evaluation.burn_rate),
+        status: evaluation.status.to_string(),
+        evaluated_at: None,
+    })
+}
+
 /// Compute the live attainment for one SLO definition from `otel_spans` with
 /// the full-window coverage probe (NAN-3894) and merge it into a [`Slo`].
 /// The budget / burn / status math is shared with the scheduler
 /// ([`nanosiem_core::observability::eval::slo_evaluation`]).
-async fn enrich(state: &AppState, def: SloDefinition) -> Result<Slo, ApiError> {
+async fn enrich(
+    state: &AppState,
+    def: SloDefinition,
+    scope: &nanosiem_core::auth::ScopeSet,
+    tenant_id: Option<&str>,
+) -> Result<Slo, ApiError> {
+    if let Some(ref nano) = state.nano_ocsf {
+        let scoped_nano = nano.for_tenant(tenant_id.map(str::to_string));
+        return enrich_nano_ocsf_for_tenant(&scoped_nano, tenant_id, def, scope, chrono::Utc::now())
+            .await;
+    }
+
     let now = chrono::Utc::now();
     let begin = now - chrono::Duration::days(def.window_days as i64);
     let time_range = TimeRange::new(begin, now);
@@ -236,15 +319,23 @@ pub async fn list_slos(
 
     let repo = SloRepository::new(state.pool.clone());
     let defs = repo.list().await.map_err(map_repo_err)?;
+    let viewer_scope = auth.effective_viewer_scope();
+    let explicit_tenant = auth.explicit_tenant_id();
     // NAN-3894: serve the scheduler's fresh result for the current definition;
     // compute live only for SLOs without one (scheduler not running yet, just
-    // created or edited). A state read failure degrades to live compute.
+    // created or edited). Persisted scheduler evaluations are global/unscoped,
+    // so restricted-scope or tenant-scoped callers always compute live under
+    // their own RBAC + tenant scope to prevent cross-tenant/cross-scope leaks.
     let mut persisted: std::collections::HashMap<uuid::Uuid, EvaluationRecord> =
-        match list_fresh_slo_evaluations(&state.pool).await {
-            Ok(rows) => rows.into_iter().map(|r| (r.slo_id, r)).collect(),
-            Err(e) => {
-                tracing::warn!(error = %e, "SLO evaluation state unavailable; computing live");
-                Default::default()
+        if viewer_scope.is_restricted() || explicit_tenant.is_some() {
+            Default::default()
+        } else {
+            match list_fresh_slo_evaluations(&state.pool).await {
+                Ok(rows) => rows.into_iter().map(|r| (r.slo_id, r)).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "SLO evaluation state unavailable; computing live");
+                    Default::default()
+                }
             }
         };
 
@@ -252,7 +343,11 @@ pub async fn list_slos(
     for def in defs {
         match persisted.remove(&def.id) {
             Some(record) => slos.push(from_persisted(def, record)),
-            None => slos.push(enrich(&state, def).await?),
+            None => {
+                slos.push(
+                    enrich(&state, def, &viewer_scope, explicit_tenant.as_deref()).await?,
+                )
+            }
         }
     }
 
@@ -418,5 +513,100 @@ mod tests {
             "#/components/schemas/ListSlosResponse",
             "the read endpoint remains the explicitly enriched surface"
         );
+    }
+
+    #[tokio::test]
+    async fn nano_ocsf_slo_enrichment_computes_live_attainment_and_enforces_rbac() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use serde_json::json;
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("nano_slo_handler_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+
+        let mut recs = Vec::new();
+        for step in 0..=6 {
+            let ts = (now - Duration::hours(24 - step * 4)).timestamp_millis();
+            let payload = json!({
+                "class_uid": 4002,
+                "service": { "name": "payments" },
+                "status_id": 1,
+                "http_response": { "code": 200 },
+                "duration": 45.0
+            });
+            recs.push(OcsfRecord {
+                id: mint_uuidv8(ts, 4002, 1, (step + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 2,
+                class_uid: 4002,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: deterministic_source_type_id("payments"),
+                source_type: "payments".to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("slo.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "slo".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "slo.seg".into(), "l0"), None)
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let mk_def = |service: &str, window_days: i32| SloDefinition {
+            id: Uuid::now_v7(),
+            name: format!("{service} avail"),
+            service: service.to_string(),
+            sli_kind: SloSliKind::Availability,
+            target: 0.99,
+            window_days,
+            latency_threshold_ms: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let ok_slo = enrich_nano_ocsf(&nano, mk_def("payments", 1), &ScopeSet::unrestricted(), now)
+            .await
+            .unwrap();
+        assert_eq!(ok_slo.status, "ok");
+        assert_eq!(ok_slo.current, Some(1.0));
+        assert_eq!(ok_slo.budget_remaining_pct, Some(100.0));
+
+        // RBAC denial hides `payments` telemetry -> clean `no_data`, zero leakage.
+        let denied = ScopeSet::from_denied(["payments".to_string()].into_iter().collect());
+        let denied_slo = enrich_nano_ocsf(&nano, mk_def("payments", 1), &denied, now)
+            .await
+            .unwrap();
+        assert_eq!(denied_slo.status, "no_data");
+
+        // Uncovered 7d window -> `partial` with null figures.
+        let partial_slo =
+            enrich_nano_ocsf(&nano, mk_def("payments", 7), &ScopeSet::unrestricted(), now)
+                .await
+                .unwrap();
+        assert_eq!(partial_slo.status, "partial");
+        assert!(partial_slo.current.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -81,9 +81,8 @@ function QueryChip({ query, label, onClick }: QueryChipProps) {
  * Search page hint: sample queries users can click to try
  */
 export function SearchDemoHint({ onRunQuery }: { onRunQuery: (query: string) => void }) {
-  // NAN-4903: column names from the profile-aware field map. The auth subject
-  // is `user.name` under OCSF (auth events), `user` under UDM; the Windows event
-  // id is `metadata.event_code` under OCSF.
+  // NAN-4903: column names from the profile-aware field map (OCSF paths:
+  // auth subject is `user.name`; Windows event id is `metadata.event_code`).
   const fm = useSchemaFieldMap();
   const src = fm.field('logSource');
   const authUser = fm.isOcsf ? fm.field('destUser') : fm.field('user');
@@ -140,7 +139,7 @@ export function DetectionsDemoHint() {
               Create a Rule
             </button>
             <button
-              onClick={() => navigate('/rules/test')}
+              onClick={() => navigate('/rules/editor')}
               className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-muted transition-colors"
             >
               Test a Query
@@ -169,7 +168,7 @@ export function CasesDemoHint() {
             New cases get an automatic AI investigation of related activity.
           </p>
           <button
-            onClick={() => navigate('/cases', { state: { openNewCase: true } })}
+            onClick={() => navigate('/inbox', { state: { openNewCase: true } })}
             className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition-colors"
           >
             <PivtIcon className="h-3 w-3" />
@@ -212,7 +211,7 @@ export function HomeDemoHint() {
               View Detections
             </button>
             <button
-              onClick={() => navigate('/cases')}
+              onClick={() => navigate('/inbox')}
               className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-muted transition-colors"
             >
               <Briefcase className="h-3 w-3" />

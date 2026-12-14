@@ -206,6 +206,7 @@ export default defineConfig(({ mode }) => {
       '/api/search/shared': 'http://localhost:3000',
       '/api/search/explanation': 'http://localhost:3000',
       '/api/search': 'http://localhost:3002',
+      '/api/agentlane': 'http://localhost:3002',
       '/api': 'http://localhost:3000',
       '/swagger-ui': 'http://localhost:3000',
       '/api-docs': 'http://localhost:3000',

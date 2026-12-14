@@ -1,0 +1,22 @@
+{
+  "id": "linux_auth_sshd_sudo_pam_syslog",
+  "category": "identity_pam_vault",
+  "vendor": "Linux Auth Sshd",
+  "description": "Enterprise identity pam vault telemetry (Syslog prose) for Linux Auth Sshd [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<38>Nov 28 14:22:01 bastion-01 sshd[14201]: Accepted publickey for alice from 10.20.1.15 port 54120 ssh2: ED25519 SHA256:synthkeyfp0001",
+    "<38>Nov 28 14:22:05 bastion-01 sshd[14205]: Failed password for invalid user admin from 203.0.113.77 port 49812 ssh2",
+    "<85>Nov 28 14:22:10 bastion-01 sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/systemctl restart nginx",
+    "<86>Nov 28 14:22:15 bastion-01 sshd[14201]: pam_unix(sshd:session): session opened for user alice(uid=1001) by (uid=0)",
+    "<85>Nov 28 14:22:20 app-01 sudo: pam_unix(sudo:auth): authentication failure; logname=bob uid=1002 euid=0 tty=/dev/pts/1 ruser=bob rhost=  user=bob",
+    "<38>Nov 28 14:22:25 bastion-01 sshd[14201]: Disconnected from user alice 10.20.1.15 port 54120"
+  ]
+}

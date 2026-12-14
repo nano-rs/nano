@@ -97,6 +97,8 @@ class PullRun:
     def rendered_configs(self) -> list[str]:
         """Rendered Vector config files belonging to this run's source (matched
         by the source name / default source type they embed)."""
+        if self.stack.backend == "spool":
+            return []
         d = self.stack.rendered_source_configs
         return [p.name for p in d.glob("*.toml") if _mentions(p, self.mark) or _mentions(p, self.source_type)]
 
@@ -211,10 +213,11 @@ def run_lifecycle(run: PullRun, *, n: int = 40, quiet_secs: float = 45) -> dict[
     dups_a = sum(c - 1 for (b, _), c in seen.items() if b == "a")
     run.step("batch a landed", n=n, duplicates=dups_a)
 
-    # 3. Vector restart mid-stream: no loss, bounded duplicates.
+    # 3. Ingest restart mid-stream: no loss, bounded duplicates.
     p.publish(run.bodies("b", n))
-    run.stack.svc("restart", "vector")
-    run.step("vector restarted mid-stream", redelivery_budget_s=p.redelivery_secs)
+    ingest_svc = "spool" if run.stack.backend == "spool" else "vector"
+    run.stack.svc("restart", ingest_svc)
+    run.step(f"{ingest_svc} restarted mid-stream", redelivery_budget_s=p.redelivery_secs)
     seen = run.wait_batch("b", n, timeout=PULL_VISIBLE + p.redelivery_secs)
     dups_b = sum(c - 1 for (b, _), c in seen.items() if b == "b")
     assert dups_b <= n, f"duplicates after restart exceed the batch size: {dups_b} > {n}"

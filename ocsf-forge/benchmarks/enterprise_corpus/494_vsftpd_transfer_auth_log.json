@@ -1,0 +1,23 @@
+{
+  "id": "vsftpd_transfer_auth_log",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Vsftpd",
+  "description": "Google SecOps [VSFTPD] (GROK) — vsftpd native FTP authentication and file transfer log",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "Sat Nov 28 14:22:01 2026 [pid 18421] CONNECT: Client \"198.51.100.44\"",
+    "Sat Nov 28 14:22:02 2026 [pid 18421] [alice] OK LOGIN: Client \"198.51.100.44\"",
+    "Sat Nov 28 14:22:07 2026 [pid 18422] [bob] FAIL LOGIN: Client \"203.0.113.77\"",
+    "Sat Nov 28 14:22:13 2026 [pid 18421] [alice] OK UPLOAD: Client \"198.51.100.44\", \"/uploads/batch_2026.csv\", 184320 bytes, 412.50Kbyte/sec",
+    "Sat Nov 28 14:22:19 2026 [pid 18423] [carol] OK DOWNLOAD: Client \"10.20.1.18\", \"/reports/summary.pdf\", 92160 bytes, 820.10Kbyte/sec",
+    "Sat Nov 28 14:22:25 2026 [pid 18424] [anonymous] FAIL LOGIN: Client \"192.0.2.88\"",
+    "Sat Nov 28 14:22:31 2026 [pid 18425] [dave] OK DELETE: Client \"10.20.2.25\", \"/uploads/old_draft.txt\""
+  ]
+}

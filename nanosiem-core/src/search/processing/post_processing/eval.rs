@@ -8,6 +8,230 @@
 
 use crate::query::{BinaryOperator, EvalExpression, Value};
 
+/// Maximum single string or array value byte size produced by post-processing `eval`/`rex` (`1 MiB`).
+pub const MAX_EVAL_VALUE_BYTES: usize = 1024 * 1024;
+/// Maximum cumulative string/array allocation budget per row in post-processing `eval`/`rex` (`4 MiB`).
+pub const MAX_EVAL_ROW_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum cumulative string/array allocation budget across a post-processing `eval`/`rex` stage (`128 MiB`).
+pub const MAX_EVAL_STAGE_BYTES: usize = 128 * 1024 * 1024;
+/// Per-element heap/enum overhead charged for `serde_json::Value::String` entries in arrays (`split`, `rex_matches`).
+pub(super) const EVAL_ARRAY_ELEMENT_OVERHEAD: usize = 56;
+
+/// Cumulative memory budget enforced across post-processing `eval` and `rex` string/array operations.
+///
+/// Guards against exponential chaining (`a1 = a0 + a0, ...`), empty-pattern `replace("", ...)`
+/// blowups, `split` / unnamed `rex` array explosion, `rex mode=sed` amplification, and multi-row
+/// memory exhaustion across up to 50k–100k post-pipeline rows.
+#[derive(Debug, Clone)]
+pub struct EvalStringBudget {
+    max_value_bytes: usize,
+    row_limit: usize,
+    stage_limit: usize,
+    row_remaining: usize,
+    stage_remaining: usize,
+    exceeded: Option<String>,
+}
+
+impl EvalStringBudget {
+    /// Construct a custom budget with explicit single-value, per-row, and per-stage byte caps.
+    pub fn new(max_value_bytes: usize, row_limit: usize, stage_limit: usize) -> Self {
+        Self {
+            max_value_bytes,
+            row_limit,
+            stage_limit,
+            row_remaining: row_limit,
+            stage_remaining: stage_limit,
+            exceeded: None,
+        }
+    }
+
+    /// Default stage budget (`1 MiB` single value, `4 MiB` per row, `128 MiB` stage total).
+    pub fn for_stage() -> Self {
+        Self::new(MAX_EVAL_VALUE_BYTES, MAX_EVAL_ROW_BYTES, MAX_EVAL_STAGE_BYTES)
+    }
+
+    /// Default single-row budget (`1 MiB` single value, `4 MiB` per row).
+    pub fn for_row() -> Self {
+        Self::new(MAX_EVAL_VALUE_BYTES, MAX_EVAL_ROW_BYTES, MAX_EVAL_ROW_BYTES)
+    }
+
+    /// Reset the per-row allowance at the start of a new row (retaining stage balance and any poison error).
+    #[inline]
+    pub fn begin_row(&mut self) {
+        self.row_remaining = self.row_limit;
+    }
+
+    /// Snapshot the current stage byte allowance before evaluating an assignment or row rewrite.
+    ///
+    /// Pair with [`Self::commit_retained_delta`] once the final output value is installed on the
+    /// row so temporary, non-retained intermediates (and bytes freed by overwriting an existing
+    /// field) do not irreversibly drain the `128 MiB` stage budget across hundreds of thousands
+    /// of legitimate rows, while per-value (`1 MiB`), per-row (`4 MiB`), and live peak (`128 MiB`)
+    /// ceilings stay strictly enforced during evaluation.
+    #[inline]
+    pub fn checkpoint_stage(&self) -> usize {
+        self.stage_remaining
+    }
+
+    /// Reconcile the stage budget after an assignment/rewrite completes cleanly: releases transient
+    /// intermediate charges from `stage_remaining` and permanently retains only the net heap growth
+    /// (`new_retained_bytes.saturating_sub(old_retained_bytes)`), capped at what was charged during
+    /// this operation. Per-row (`row_remaining`) is NEVER refunded.
+    #[inline]
+    pub fn commit_retained_delta(
+        &mut self,
+        stage_before: usize,
+        old_retained_bytes: usize,
+        new_retained_bytes: usize,
+    ) {
+        if self.exceeded.is_some() {
+            return;
+        }
+        let stage_charged = stage_before.saturating_sub(self.stage_remaining);
+        let net_retained = new_retained_bytes
+            .saturating_sub(old_retained_bytes)
+            .min(stage_charged);
+        self.stage_remaining = stage_before
+            .saturating_sub(net_retained)
+            .min(self.stage_limit);
+    }
+
+    /// Configured single-value byte ceiling.
+    #[inline]
+    pub fn max_value_bytes(&self) -> usize {
+        self.max_value_bytes
+    }
+
+    /// Remaining per-row byte allowance.
+    #[inline]
+    pub fn row_remaining(&self) -> usize {
+        self.row_remaining
+    }
+
+    /// Remaining per-stage byte allowance.
+    #[inline]
+    pub fn stage_remaining(&self) -> usize {
+        self.stage_remaining
+    }
+
+    /// Returns `true` once any single-value, per-row, or per-stage limit has been tripped.
+    #[inline]
+    pub fn is_exceeded(&self) -> bool {
+        self.exceeded.is_some()
+    }
+
+    /// Human-readable reason the budget was exceeded, if tripped.
+    #[inline]
+    pub fn exceeded_error(&self) -> Option<&str> {
+        self.exceeded.as_deref()
+    }
+
+    /// Record a budget violation directly (sticky — first violation wins).
+    pub fn fail(&mut self, msg: String) {
+        if self.exceeded.is_none() {
+            self.exceeded = Some(msg);
+        }
+        self.row_remaining = 0;
+        self.stage_remaining = 0;
+    }
+
+    /// Charge `value_bytes` for one constructed string/array value before allocation.
+    pub fn charge(&mut self, value_bytes: usize, op: &str) -> bool {
+        if self.exceeded.is_some() {
+            return false;
+        }
+        if value_bytes > self.max_value_bytes {
+            self.fail(format!(
+                "{op} output ({value_bytes} bytes) exceeds maximum value size of {} bytes",
+                self.max_value_bytes
+            ));
+            return false;
+        }
+        if value_bytes > self.row_remaining {
+            self.fail(format!(
+                "{op} exceeded per-row string memory budget of {} bytes",
+                self.row_limit
+            ));
+            return false;
+        }
+        if value_bytes > self.stage_remaining {
+            self.fail(format!(
+                "{op} exceeded stage string memory budget of {} bytes",
+                self.stage_limit
+            ));
+            return false;
+        }
+        self.row_remaining -= value_bytes;
+        self.stage_remaining -= value_bytes;
+        true
+    }
+
+    /// Incrementally charge `delta_bytes` while assembling a multi-element value (e.g. `split` or
+    /// unnamed `rex_matches`) so neither the value nor the row/stage budget is ever breached.
+    pub fn charge_incremental(
+        &mut self,
+        delta_bytes: usize,
+        running_value_bytes: &mut usize,
+        op: &str,
+    ) -> bool {
+        if self.exceeded.is_some() {
+            return false;
+        }
+        let next_value_bytes = running_value_bytes.saturating_add(delta_bytes);
+        if next_value_bytes > self.max_value_bytes {
+            self.fail(format!(
+                "{op} output ({next_value_bytes} bytes) exceeds maximum value size of {} bytes",
+                self.max_value_bytes
+            ));
+            return false;
+        }
+        if delta_bytes > self.row_remaining {
+            self.fail(format!(
+                "{op} exceeded per-row string memory budget of {} bytes",
+                self.row_limit
+            ));
+            return false;
+        }
+        if delta_bytes > self.stage_remaining {
+            self.fail(format!(
+                "{op} exceeded stage string memory budget of {} bytes",
+                self.stage_limit
+            ));
+            return false;
+        }
+        *running_value_bytes = next_value_bytes;
+        self.row_remaining -= delta_bytes;
+        self.stage_remaining -= delta_bytes;
+        true
+    }
+}
+
+/// Estimate the retained string/array heap bytes of a JSON value installed on a row,
+/// matching the byte accounting used by [`EvalStringBudget::charge`] and
+/// [`EvalStringBudget::charge_incremental`].
+pub(super) fn retained_json_value_bytes(val: &serde_json::Value) -> usize {
+    fn walk(val: &serde_json::Value, depth: usize) -> usize {
+        if depth >= 16 {
+            return 0;
+        }
+        match val {
+            serde_json::Value::String(s) => s.len(),
+            serde_json::Value::Array(items) => items.iter().fold(0usize, |acc, item| {
+                acc.saturating_add(walk(item, depth + 1))
+                    .saturating_add(EVAL_ARRAY_ELEMENT_OVERHEAD)
+            }),
+            serde_json::Value::Object(map) => map.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len())
+                    .saturating_add(walk(v, depth + 1))
+            }),
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => 0,
+        }
+    }
+    walk(val, 0)
+}
+
 /// Evaluate an eval expression on a row
 ///
 /// # Arguments
@@ -16,21 +240,67 @@ use crate::query::{BinaryOperator, EvalExpression, Value};
 ///
 /// # Returns
 /// * `Some(serde_json::Value)` - The evaluated value
-/// * `None` - If evaluation fails or produces null
+/// * `None` - If evaluation fails, produces null, or exceeds the per-row string budget
 pub fn evaluate_eval_expression(
     expr: &EvalExpression,
     row: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<serde_json::Value> {
+    let mut budget = EvalStringBudget::for_row();
+    evaluate_eval_expression_with_budget(expr, row, &mut budget)
+}
+
+/// Evaluate an eval expression against `row` while enforcing a caller-owned [`EvalStringBudget`].
+///
+/// Returns `None` once the budget is exceeded; callers executing a stage should inspect
+/// [`EvalStringBudget::exceeded_error`] to surface a `SearchError::ResourceLimit`.
+pub fn evaluate_eval_expression_with_budget(
+    expr: &EvalExpression,
+    row: &serde_json::Map<String, serde_json::Value>,
+    budget: &mut EvalStringBudget,
+) -> Option<serde_json::Value> {
+    if budget.is_exceeded() {
+        return None;
+    }
     // NAN-4917: guarded recursion point (cheap stack-pointer check per node).
-    crate::query::complexity::ensure_sufficient_stack(|| evaluate_eval_expression_unguarded(expr, row))
+    let val = crate::query::complexity::ensure_sufficient_stack(|| {
+        evaluate_eval_expression_unguarded(expr, row, budget)
+    });
+    if budget.is_exceeded() {
+        None
+    } else {
+        val
+    }
+}
+
+fn lookup_row_field(
+    row: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Option<serde_json::Value> {
+    if let Some(v) = row.get(name) {
+        return Some(v.clone());
+    }
+    if !name.contains('.') {
+        return None;
+    }
+    let mut parts = name.split('.');
+    let first = parts.next()?;
+    let mut cur = row.get(first)?;
+    for part in parts {
+        cur = cur.as_object()?.get(part)?;
+    }
+    Some(cur.clone())
 }
 
 fn evaluate_eval_expression_unguarded(
     expr: &EvalExpression,
     row: &serde_json::Map<String, serde_json::Value>,
+    budget: &mut EvalStringBudget,
 ) -> Option<serde_json::Value> {
+    if budget.is_exceeded() {
+        return None;
+    }
     match expr {
-        EvalExpression::Field(name) => row.get(name).cloned(),
+        EvalExpression::Field(name) => lookup_row_field(row, name),
         EvalExpression::Literal(val) => Some(match val {
             Value::String(s) => serde_json::Value::String(s.clone()),
             Value::Number(n) => serde_json::json!(n),
@@ -47,14 +317,20 @@ fn evaluate_eval_expression_unguarded(
             }
         }),
         EvalExpression::BinaryOp { left, op, right } => {
-            if let Some(result) = array_predicate(left, op, right, row) {
+            if let Some(result) = array_predicate(left, op, right, row, budget) {
                 return result;
             }
-            if let Some(result) = literal_predicate(left, op, right, row) {
+            if let Some(result) = literal_predicate(left, op, right, row, budget) {
                 return result;
             }
-            let left_val = evaluate_eval_expression(left, row);
-            let right_val = evaluate_eval_expression(right, row);
+            let left_val = evaluate_eval_expression_with_budget(left, row, budget);
+            if budget.is_exceeded() {
+                return None;
+            }
+            let right_val = evaluate_eval_expression_with_budget(right, row, budget);
+            if budget.is_exceeded() {
+                return None;
+            }
             if matches!(op, BinaryOperator::And | BinaryOperator::Or) {
                 return sql_logic(op, sql_truth(left_val.as_ref()), sql_truth(right_val.as_ref()))
                     .map(serde_json::Value::Bool);
@@ -75,11 +351,18 @@ fn evaluate_eval_expression_unguarded(
                 let as_seconds = |ms: Option<i64>, v: serde_json::Value| {
                     ms.map_or(v, |ms| serde_json::json!(ms as f64 / 1000.0))
                 };
-                return apply_binary_op(op, as_seconds(l_ms, left_val), as_seconds(r_ms, right_val));
+                return apply_binary_op_with_budget(
+                    op,
+                    as_seconds(l_ms, left_val),
+                    as_seconds(r_ms, right_val),
+                    budget,
+                );
             }
-            apply_binary_op(op, left_val, right_val)
+            apply_binary_op_with_budget(op, left_val, right_val, budget)
         }
-        EvalExpression::FunctionCall { name, args } => evaluate_function_call(name, args, row),
+        EvalExpression::FunctionCall { name, args } => {
+            evaluate_function_call(name, args, row, budget)
+        }
     }
 }
 
@@ -124,110 +407,136 @@ pub(super) fn apply_binary_op(
     left_val: serde_json::Value,
     right_val: serde_json::Value,
 ) -> Option<serde_json::Value> {
-    {
-            match op {
-                // NAN-4303: a string operand concatenates (`"a" + "b"`), as the
-                // SQL generator does for a string-typed operand.
-                BinaryOperator::Add if left_val.is_string() || right_val.is_string() => {
-                    Some(serde_json::Value::String(format!(
-                        "{}{}",
-                        plus_text(&left_val)?,
-                        plus_text(&right_val)?
-                    )))
-                }
-                BinaryOperator::Add => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    Some(serde_json::json!(l + r))
-                }
-                BinaryOperator::Sub => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    Some(serde_json::json!(l - r))
-                }
-                BinaryOperator::Mul => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    Some(serde_json::json!(l * r))
-                }
-                BinaryOperator::Div => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    if r != 0.0 {
-                        Some(serde_json::json!(l / r))
-                    } else {
-                        None
-                    }
-                }
-                BinaryOperator::Mod => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    if r != 0.0 {
-                        Some(serde_json::json!(l % r))
-                    } else {
-                        None
-                    }
-                }
-                BinaryOperator::Concat => {
-                    // String concatenation
-                    let l = left_val
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| left_val.to_string());
-                    let r = right_val
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| right_val.to_string());
-                    Some(serde_json::Value::String(format!("{}{}", l, r)))
-                }
-                BinaryOperator::Eq => Some(serde_json::json!(left_val == right_val)),
-                BinaryOperator::Ne => Some(serde_json::json!(left_val != right_val)),
-                BinaryOperator::Gt => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    Some(serde_json::json!(l > r))
-                }
-                BinaryOperator::Lt => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    Some(serde_json::json!(l < r))
-                }
-                BinaryOperator::Gte => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    Some(serde_json::json!(l >= r))
-                }
-                BinaryOperator::Lte => {
-                    let l = left_val.as_f64()?;
-                    let r = right_val.as_f64()?;
-                    Some(serde_json::json!(l <= r))
-                }
-                BinaryOperator::And => {
-                    let l = left_val.as_bool()?;
-                    let r = right_val.as_bool()?;
-                    Some(serde_json::json!(l && r))
-                }
-                BinaryOperator::Or => {
-                    let l = left_val.as_bool()?;
-                    let r = right_val.as_bool()?;
-                    Some(serde_json::json!(l || r))
-                }
-                BinaryOperator::Contains => {
-                    let l = left_val.as_str()?;
-                    let r = right_val.as_str()?;
-                    // NAN-4943: the nPL lowercase match (ClickHouse lower(), ASCII).
-                    Some(serde_json::json!(l
-                        .to_ascii_lowercase()
-                        .contains(&r.to_ascii_lowercase())))
-                }
-                BinaryOperator::Like => {
-                    // NAN-4943: `lower(l) LIKE lower(r)` — `%`/`_` wildcards,
-                    // `\` escapes, every other character literal.
-                    let l = left_val.as_str()?.to_ascii_lowercase();
-                    let r = right_val.as_str()?.to_ascii_lowercase();
-                    Some(serde_json::json!(super::condition::sql_like(&l, &r)))
-                }
+    let mut budget = EvalStringBudget::for_row();
+    apply_binary_op_with_budget(op, left_val, right_val, &mut budget)
+}
+
+fn apply_binary_op_with_budget(
+    op: &BinaryOperator,
+    left_val: serde_json::Value,
+    right_val: serde_json::Value,
+    budget: &mut EvalStringBudget,
+) -> Option<serde_json::Value> {
+    match op {
+        // NAN-4303: a string operand concatenates (`"a" + "b"`), as the
+        // SQL generator does for a string-typed operand.
+        BinaryOperator::Add if left_val.is_string() || right_val.is_string() => {
+            let l = plus_text(&left_val)?;
+            let r = plus_text(&right_val)?;
+            let out_len = l.len().saturating_add(r.len());
+            if !budget.charge(out_len, "eval '+'") {
+                return None;
             }
+            let mut out = String::with_capacity(out_len);
+            out.push_str(&l);
+            out.push_str(&r);
+            Some(serde_json::Value::String(out))
+        }
+        BinaryOperator::Add => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            Some(serde_json::json!(l + r))
+        }
+        BinaryOperator::Sub => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            Some(serde_json::json!(l - r))
+        }
+        BinaryOperator::Mul => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            Some(serde_json::json!(l * r))
+        }
+        BinaryOperator::Div => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            if r != 0.0 {
+                Some(serde_json::json!(l / r))
+            } else {
+                None
+            }
+        }
+        BinaryOperator::Mod => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            if r != 0.0 {
+                Some(serde_json::json!(l % r))
+            } else {
+                None
+            }
+        }
+        BinaryOperator::Concat => {
+            // String concatenation
+            let l = left_val
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| left_val.to_string());
+            let r = right_val
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| right_val.to_string());
+            let out_len = l.len().saturating_add(r.len());
+            if !budget.charge(out_len, "eval concat") {
+                return None;
+            }
+            let mut out = String::with_capacity(out_len);
+            out.push_str(&l);
+            out.push_str(&r);
+            Some(serde_json::Value::String(out))
+        }
+        // Numbers compare by value (matching `condition.rs`): JSON integer `2` equals nPL literal `2.0`.
+        BinaryOperator::Eq | BinaryOperator::Ne => {
+            let equal = match (left_val.as_f64(), right_val.as_f64()) {
+                (Some(l), Some(r)) => l == r,
+                _ => left_val == right_val,
+            };
+            Some(serde_json::json!(equal == matches!(op, BinaryOperator::Eq)))
+        }
+        BinaryOperator::Gt => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            Some(serde_json::json!(l > r))
+        }
+        BinaryOperator::Lt => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            Some(serde_json::json!(l < r))
+        }
+        BinaryOperator::Gte => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            Some(serde_json::json!(l >= r))
+        }
+        BinaryOperator::Lte => {
+            let l = left_val.as_f64()?;
+            let r = right_val.as_f64()?;
+            Some(serde_json::json!(l <= r))
+        }
+        BinaryOperator::And => {
+            let l = left_val.as_bool()?;
+            let r = right_val.as_bool()?;
+            Some(serde_json::json!(l && r))
+        }
+        BinaryOperator::Or => {
+            let l = left_val.as_bool()?;
+            let r = right_val.as_bool()?;
+            Some(serde_json::json!(l || r))
+        }
+        BinaryOperator::Contains => {
+            let l = left_val.as_str()?;
+            let r = right_val.as_str()?;
+            // NAN-4943: the nPL lowercase match (ClickHouse lower(), ASCII).
+            Some(serde_json::json!(l
+                .to_ascii_lowercase()
+                .contains(&r.to_ascii_lowercase())))
+        }
+        BinaryOperator::Like => {
+            // NAN-4943: `lower(l) LIKE lower(r)` — `%`/`_` wildcards,
+            // `\` escapes, every other character literal.
+            let l = left_val.as_str()?.to_ascii_lowercase();
+            let r = right_val.as_str()?.to_ascii_lowercase();
+            Some(serde_json::json!(super::condition::sql_like(&l, &r)))
+        }
     }
 }
 
@@ -274,6 +583,7 @@ fn array_predicate(
     op: &BinaryOperator,
     right: &EvalExpression,
     row: &serde_json::Map<String, serde_json::Value>,
+    budget: &mut EvalStringBudget,
 ) -> Option<Option<serde_json::Value>> {
     if !matches!(
         op,
@@ -288,15 +598,23 @@ fn array_predicate(
     ) {
         return None;
     }
-    let as_array = |expr: &EvalExpression| match expr {
+    let as_array = |expr: &EvalExpression, budget: &mut EvalStringBudget| match expr {
         EvalExpression::Literal(_) => None,
-        _ => match evaluate_eval_expression(expr, row) {
+        _ => match evaluate_eval_expression_with_budget(expr, row, budget) {
             Some(serde_json::Value::Array(items)) => Some(items),
             _ => None,
         },
     };
     let symmetric = matches!(op, BinaryOperator::Eq | BinaryOperator::Ne);
-    let (items, scalar) = match (as_array(left), as_array(right)) {
+    let left_arr = as_array(left, budget);
+    if budget.is_exceeded() {
+        return Some(None);
+    }
+    let right_arr = as_array(right, budget);
+    if budget.is_exceeded() {
+        return Some(None);
+    }
+    let (items, scalar) = match (left_arr, right_arr) {
         (Some(_), Some(_)) => return None,
         (Some(items), None) => (items, right),
         (None, Some(items)) if symmetric => (items, left),
@@ -316,7 +634,7 @@ fn array_predicate(
             })
         }
         _ => {
-            let needle = match evaluate_eval_expression(scalar, row) {
+            let needle = match evaluate_eval_expression_with_budget(scalar, row, budget) {
                 None | Some(serde_json::Value::Null) => return Some(None),
                 Some(v) => v,
             };
@@ -363,13 +681,14 @@ fn literal_predicate(
     op: &BinaryOperator,
     right: &EvalExpression,
     row: &serde_json::Map<String, serde_json::Value>,
+    budget: &mut EvalStringBudget,
 ) -> Option<Option<serde_json::Value>> {
     if !matches!(op, BinaryOperator::Eq | BinaryOperator::Ne) {
         return None;
     }
     let negate = |b: bool| Some(serde_json::Value::Bool(if *op == BinaryOperator::Eq { b } else { !b }));
-    let subject_text = |subject: &EvalExpression| -> Option<String> {
-        match evaluate_eval_expression(subject, row)? {
+    let mut subject_text = |subject: &EvalExpression| -> Option<String> {
+        match evaluate_eval_expression_with_budget(subject, row, budget)? {
             serde_json::Value::Null => None,
             other => json_scalar_string(&other),
         }
@@ -472,8 +791,10 @@ pub(super) const FUNCTIONS: &[FunctionSpec] = &[
     spec("defang", &[], 1, Some(1)),
     spec("refang", &[], 1, Some(1)),
     // Conditional / null
+    spec("null", &[], 0, Some(0)),
     spec("coalesce", &["nvl"], 1, None),
     spec("if", &["iif"], 3, Some(3)),
+    spec("case", &[], 2, None),
     spec("in", &[], 2, None),
     // NAN-4933: type tests and searchmatch, as in the SQL generator.
     spec("isnum", &[], 1, Some(1)),
@@ -547,8 +868,11 @@ fn parse_ip(s: &str) -> Option<std::net::IpAddr> {
 fn ip_arg(
     args: &[EvalExpression],
     row: &serde_json::Map<String, serde_json::Value>,
+    budget: &mut EvalStringBudget,
 ) -> Option<Option<std::net::IpAddr>> {
-    let arg = args.first().and_then(|a| evaluate_eval_expression(a, row))?;
+    let arg = args
+        .first()
+        .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
     Some(arg.as_str().and_then(parse_ip))
 }
 
@@ -596,7 +920,11 @@ fn evaluate_function_call(
     name: &str,
     args: &[EvalExpression],
     row: &serde_json::Map<String, serde_json::Value>,
+    budget: &mut EvalStringBudget,
 ) -> Option<serde_json::Value> {
+    if budget.is_exceeded() {
+        return None;
+    }
     // NAN-4902: dispatch only through the capability table, so a name the
     // validator accepts is exactly a name this function evaluates.
     let spec = lookup_function(name)?;
@@ -610,31 +938,31 @@ fn evaluate_function_call(
         "lower" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::Value::String(arg.as_str()?.to_ascii_lowercase()))
         }
         "upper" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::Value::String(arg.as_str()?.to_ascii_uppercase()))
         }
         "len" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::json!(arg.as_str()?.len()))
         }
         "trim" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::Value::String(arg.as_str()?.trim().to_string()))
         }
         "ltrim" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::Value::String(
                 arg.as_str()?.trim_start().to_string(),
             ))
@@ -642,7 +970,7 @@ fn evaluate_function_call(
         "rtrim" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::Value::String(
                 arg.as_str()?.trim_end().to_string(),
             ))
@@ -650,7 +978,7 @@ fn evaluate_function_call(
         "reverse" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::Value::String(
                 arg.as_str()?.chars().rev().collect(),
             ))
@@ -658,12 +986,16 @@ fn evaluate_function_call(
         "substr" => {
             let s = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let start = args.get(1).and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let start = args
+                .get(1)
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let s_str = s.as_str()?;
             let start_idx = start.as_f64()?.max(0.0) as usize;
             if args.len() >= 3 {
-                let len = args.get(2).and_then(|a| evaluate_eval_expression(a, row))?;
+                let len = args
+                    .get(2)
+                    .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
                 let len_val = len.as_f64()?.max(0.0) as usize;
                 Some(serde_json::Value::String(
                     s_str.chars().skip(start_idx).take(len_val).collect(),
@@ -677,31 +1009,103 @@ fn evaluate_function_call(
         "replace" => {
             let s = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let from = args.get(1).and_then(|a| evaluate_eval_expression(a, row))?;
-            let to = args.get(2).and_then(|a| evaluate_eval_expression(a, row))?;
-            Some(serde_json::Value::String(
-                s.as_str()?.replace(from.as_str()?, to.as_str()?),
-            ))
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let from = args
+                .get(1)
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let to = args
+                .get(2)
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let s_str = s.as_str()?;
+            let from_str = from.as_str()?;
+            let to_str = to.as_str()?;
+            // Pre-compute the exact output size before allocating so empty-pattern `replace(s, "", payload)`
+            // or multiplicative replacements can never blow up RAM.
+            let out_len = if from_str.is_empty() {
+                if !to_str.is_empty() && !s_str.is_empty() {
+                    let hits = s_str.chars().count().saturating_add(1);
+                    let projected = s_str
+                        .len()
+                        .saturating_add(hits.saturating_mul(to_str.len()));
+                    if !budget.charge(projected, "eval replace") {
+                        return None;
+                    }
+                    // Empty search pattern cannot match any meaningful substring without inserting
+                    // at every UTF-8 char boundary; reject blowups when projected > budget, or if
+                    // pattern is empty with non-empty replacement and would multiply the string.
+                    projected
+                } else {
+                    let projected = s_str.len().saturating_add(to_str.len());
+                    if !budget.charge(projected, "eval replace") {
+                        return None;
+                    }
+                    projected
+                }
+            } else {
+                let hits = s_str.matches(from_str).count();
+                let projected = if to_str.len() >= from_str.len() {
+                    s_str
+                        .len()
+                        .saturating_add(hits.saturating_mul(to_str.len() - from_str.len()))
+                } else {
+                    s_str
+                        .len()
+                        .saturating_sub(hits.saturating_mul(from_str.len() - to_str.len()))
+                };
+                if !budget.charge(projected, "eval replace") {
+                    return None;
+                }
+                projected
+            };
+            let _ = out_len;
+            Some(serde_json::Value::String(s_str.replace(from_str, to_str)))
         }
         "concat" => {
-            let parts: Vec<String> = args
-                .iter()
-                .filter_map(|a| evaluate_eval_expression(a, row))
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
-            Some(serde_json::Value::String(parts.join("")))
+            let mut parts: Vec<String> = Vec::with_capacity(args.len());
+            let mut total_len = 0usize;
+            for a in args {
+                let Some(val) = evaluate_eval_expression_with_budget(a, row, budget) else {
+                    if budget.is_exceeded() {
+                        return None;
+                    }
+                    continue;
+                };
+                if let Some(s) = val.as_str() {
+                    total_len = total_len.saturating_add(s.len());
+                    if total_len > budget.max_value_bytes() {
+                        budget.charge(total_len, "eval concat");
+                        return None;
+                    }
+                    parts.push(s.to_string());
+                }
+            }
+            if !budget.charge(total_len, "eval concat") {
+                return None;
+            }
+            let mut out = String::with_capacity(total_len);
+            for p in parts {
+                out.push_str(&p);
+            }
+            Some(serde_json::Value::String(out))
         }
         "split" => {
             let s = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let delim = args.get(1).and_then(|a| evaluate_eval_expression(a, row))?;
-            let parts: Vec<serde_json::Value> = s
-                .as_str()?
-                .split(delim.as_str()?)
-                .map(|p| serde_json::Value::String(p.to_string()))
-                .collect();
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let delim = args
+                .get(1)
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let s_str = s.as_str()?;
+            let delim_str = delim.as_str()?;
+            let mut parts = Vec::new();
+            let mut running_val_bytes = 0usize;
+            for p in s_str.split(delim_str) {
+                let elem_bytes = p.len().saturating_add(EVAL_ARRAY_ELEMENT_OVERHEAD);
+                if !budget.charge_incremental(elem_bytes, &mut running_val_bytes, "eval split") {
+                    return None;
+                }
+                parts.push(serde_json::Value::String(p.to_string()));
+            }
             Some(serde_json::Value::Array(parts))
         }
 
@@ -712,16 +1116,20 @@ fn evaluate_function_call(
             use base64::Engine;
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let encoded =
-                base64::engine::general_purpose::STANDARD.encode(arg.as_str()?.as_bytes());
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let input = arg.as_str()?.as_bytes();
+            let out_len = input.len().div_ceil(3).saturating_mul(4);
+            if !budget.charge(out_len, "eval base64_encode") {
+                return None;
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(input);
             Some(serde_json::Value::String(encoded))
         }
         "base64_decode" => {
             use base64::Engine;
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(arg.as_str()?)
                 .ok()?;
@@ -731,14 +1139,19 @@ fn evaluate_function_call(
         "hex_encode" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let encoded = hex::encode(arg.as_str()?.as_bytes());
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let input = arg.as_str()?.as_bytes();
+            let out_len = input.len().saturating_mul(2);
+            if !budget.charge(out_len, "eval hex_encode") {
+                return None;
+            }
+            let encoded = hex::encode(input);
             Some(serde_json::Value::String(encoded))
         }
         "hex_decode" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let decoded = hex::decode(arg.as_str()?).ok()?;
             let decoded_str = String::from_utf8(decoded).ok()?;
             Some(serde_json::Value::String(decoded_str))
@@ -746,14 +1159,26 @@ fn evaluate_function_call(
         "url_encode" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let encoded = urlencoding::encode(arg.as_str()?);
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let s_str = arg.as_str()?;
+            let out_len: usize = s_str.bytes().fold(0usize, |acc, b| {
+                let step = if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    1
+                } else {
+                    3
+                };
+                acc.saturating_add(step)
+            });
+            if !budget.charge(out_len, "eval url_encode") {
+                return None;
+            }
+            let encoded = urlencoding::encode(s_str);
             Some(serde_json::Value::String(encoded.into_owned()))
         }
         "url_decode" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let decoded = urlencoding::decode(arg.as_str()?).ok()?;
             Some(serde_json::Value::String(decoded.into_owned()))
         }
@@ -765,7 +1190,7 @@ fn evaluate_function_call(
             use md5::{Digest, Md5};
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let mut hasher = Md5::new();
             hasher.update(arg.as_str()?.as_bytes());
             let result = hasher.finalize();
@@ -775,7 +1200,7 @@ fn evaluate_function_call(
             use sha1::{Digest, Sha1};
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let mut hasher = Sha1::new();
             hasher.update(arg.as_str()?.as_bytes());
             let result = hasher.finalize();
@@ -785,7 +1210,7 @@ fn evaluate_function_call(
             use sha2::{Digest, Sha256};
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let mut hasher = Sha256::new();
             hasher.update(arg.as_str()?.as_bytes());
             let result = hasher.finalize();
@@ -801,13 +1226,13 @@ fn evaluate_function_call(
         // prefix checks made `is_public_ip("")` TRUE after a post-processing
         // stage while the same predicate in ClickHouse was FALSE.
         "is_private_ip" => {
-            let ip = ip_arg(args, row)?;
+            let ip = ip_arg(args, row, budget)?;
             Some(serde_json::Value::Bool(ip.is_some_and(|ip| {
                 PRIVATE_V4_RANGES.iter().any(|cidr| ip_in_cidr(ip, cidr) == Some(true))
             })))
         }
         "is_public_ip" => {
-            let ip = ip_arg(args, row)?;
+            let ip = ip_arg(args, row, budget)?;
             Some(serde_json::Value::Bool(ip.is_some_and(|ip| {
                 !PRIVATE_V4_RANGES
                     .iter()
@@ -816,7 +1241,7 @@ fn evaluate_function_call(
             })))
         }
         "is_loopback" => {
-            let ip = ip_arg(args, row)?;
+            let ip = ip_arg(args, row, budget)?;
             Some(serde_json::Value::Bool(
                 ip.is_some_and(|ip| ip_in_cidr(ip, "127.0.0.0/8") == Some(true)),
             ))
@@ -825,10 +1250,15 @@ fn evaluate_function_call(
             // Same argument resolution as the SQL generator (NAN-2020): with two
             // args the CIDR is the one containing '/', defaulting to (ip, cidr);
             // with more, the first arg is the IP and the rest are CIDRs (OR).
-            let values = args
-                .iter()
-                .map(|a| evaluate_eval_expression(a, row).and_then(|v| json_scalar_string(&v)))
-                .collect::<Option<Vec<String>>>()?;
+            let mut values = Vec::with_capacity(args.len());
+            for a in args {
+                let Some(v) = evaluate_eval_expression_with_budget(a, row, budget)
+                    .and_then(|v| json_scalar_string(&v))
+                else {
+                    return None;
+                };
+                values.push(v);
+            }
             if values.len() < 2 {
                 return None;
             }
@@ -855,8 +1285,8 @@ fn evaluate_function_call(
             // ClickHouse match(): case-SENSITIVE RE2 (the `(?i)` prefix only
             // applies to `field=/re/` filters), dot matches newline.
             let [haystack, pattern] = args else { return None };
-            let haystack = json_scalar_string(&evaluate_eval_expression(haystack, row)?)?;
-            let pattern = json_scalar_string(&evaluate_eval_expression(pattern, row)?)?;
+            let haystack = json_scalar_string(&evaluate_eval_expression_with_budget(haystack, row, budget)?)?;
+            let pattern = json_scalar_string(&evaluate_eval_expression_with_budget(pattern, row, budget)?)?;
             let re = super::condition::compile_case_sensitive_regex(&pattern)?;
             Some(serde_json::Value::Bool(re.is_match(&haystack)))
         }
@@ -864,16 +1294,16 @@ fn evaluate_function_call(
             // NAN-3041: like() compiles to ClickHouse `iLike` (as the `where`
             // LIKE comparator): case-insensitive, `%`/`_` wildcards, `\` escape.
             let [haystack, pattern] = args else { return None };
-            let haystack = json_scalar_string(&evaluate_eval_expression(haystack, row)?)?.to_ascii_lowercase();
-            let pattern = json_scalar_string(&evaluate_eval_expression(pattern, row)?)?.to_ascii_lowercase();
+            let haystack = json_scalar_string(&evaluate_eval_expression_with_budget(haystack, row, budget)?)?.to_ascii_lowercase();
+            let pattern = json_scalar_string(&evaluate_eval_expression_with_budget(pattern, row, budget)?)?.to_ascii_lowercase();
             Some(serde_json::Value::Bool(super::condition::sql_like(&haystack, &pattern)))
         }
         "array_contains" => {
             // SQL: positionCaseInsensitive(toString(arr), needle) > 0 — an
             // ASCII-case-insensitive substring test over the rendered value.
             let [haystack, needle] = args else { return None };
-            let haystack = evaluate_eval_expression(haystack, row)?;
-            let needle = json_scalar_string(&evaluate_eval_expression(needle, row)?)?
+            let haystack = evaluate_eval_expression_with_budget(haystack, row, budget)?;
+            let needle = json_scalar_string(&evaluate_eval_expression_with_budget(needle, row, budget)?)?
                 .to_ascii_lowercase();
             let contains = |v: &serde_json::Value| {
                 json_scalar_string(v).is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
@@ -891,7 +1321,7 @@ fn evaluate_function_call(
         "extract_domain" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let url = arg.as_str()?;
             // Remove protocol
             let without_protocol = url
@@ -910,7 +1340,7 @@ fn evaluate_function_call(
         "extract_tld" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let url = arg.as_str()?;
             let without_protocol = url
                 .trim_start_matches("http://")
@@ -926,7 +1356,7 @@ fn evaluate_function_call(
         "extract_path" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let url = arg.as_str()?;
             let without_protocol = url
                 .trim_start_matches("http://")
@@ -944,9 +1374,18 @@ fn evaluate_function_call(
         "defang" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let defanged = arg
-                .as_str()?
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let s_str = arg.as_str()?;
+            let dots = s_str.bytes().filter(|&b| b == b'.').count();
+            let schemes = s_str.matches("://").count();
+            let out_len = s_str
+                .len()
+                .saturating_add(dots.saturating_mul(2))
+                .saturating_add(schemes.saturating_mul(2));
+            if !budget.charge(out_len, "eval defang") {
+                return None;
+            }
+            let defanged = s_str
                 .replace("http", "hxxp")
                 .replace(".", "[.]")
                 .replace("://", "[://]");
@@ -955,7 +1394,7 @@ fn evaluate_function_call(
         "refang" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let refanged = arg
                 .as_str()?
                 .replace("hxxp", "http")
@@ -967,12 +1406,16 @@ fn evaluate_function_call(
         // ============================================================
         // Conditional Functions
         // ============================================================
+        "null" => Some(serde_json::Value::Null),
         "coalesce" => {
             for arg in args {
-                if let Some(val) = evaluate_eval_expression(arg, row) {
+                if let Some(val) = evaluate_eval_expression_with_budget(arg, row, budget) {
                     if !val.is_null() {
                         return Some(val);
                     }
+                }
+                if budget.is_exceeded() {
+                    return None;
                 }
             }
             None
@@ -980,7 +1423,11 @@ fn evaluate_function_call(
         "if" => {
             if args.len() >= 3 {
                 // ClickHouse `if(NULL, a, b)` takes the else branch.
-                let cond = evaluate_eval_expression(&args[0], row).unwrap_or(serde_json::Value::Null);
+                let cond = evaluate_eval_expression_with_budget(&args[0], row, budget)
+                    .unwrap_or(serde_json::Value::Null);
+                if budget.is_exceeded() {
+                    return None;
+                }
                 let is_true = match cond {
                     serde_json::Value::Bool(b) => b,
                     serde_json::Value::Number(n) => n.as_f64().map(|v| v != 0.0).unwrap_or(false),
@@ -988,10 +1435,37 @@ fn evaluate_function_call(
                     _ => false,
                 };
                 if is_true {
-                    evaluate_eval_expression(&args[1], row)
+                    evaluate_eval_expression_with_budget(&args[1], row, budget)
                 } else {
-                    evaluate_eval_expression(&args[2], row)
+                    evaluate_eval_expression_with_budget(&args[2], row, budget)
                 }
+            } else {
+                None
+            }
+        }
+        "case" => {
+            // Flat iterative pair loop (`case(c1, v1, c2, v2, ..., [default])`) matching
+            // `nano-spool/src/query/npl.rs:2587-2600` — O(1) stack depth even for 45k pairs.
+            let mut i = 0;
+            while i + 1 < args.len() {
+                let cond = evaluate_eval_expression_with_budget(&args[i], row, budget)
+                    .unwrap_or(serde_json::Value::Null);
+                if budget.is_exceeded() {
+                    return None;
+                }
+                let is_true = match cond {
+                    serde_json::Value::Bool(b) => b,
+                    serde_json::Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
+                    serde_json::Value::String(s) => !s.is_empty(),
+                    _ => false,
+                };
+                if is_true {
+                    return evaluate_eval_expression_with_budget(&args[i + 1], row, budget);
+                }
+                i += 2;
+            }
+            if i < args.len() {
+                evaluate_eval_expression_with_budget(&args[i], row, budget)
             } else {
                 None
             }
@@ -1001,7 +1475,7 @@ fn evaluate_function_call(
         // (`toFloat64OrNull(toString(x))`), so "5" counts; isstr / isbool are
         // type tests ("5" is a string, 5 is not).
         "isnum" => {
-            let v = evaluate_eval_expression(args.first()?, row);
+            let v = evaluate_eval_expression_with_budget(args.first()?, row, budget);
             Some(serde_json::Value::Bool(v.as_ref().is_some_and(|v| match v {
                 serde_json::Value::Number(_) => true,
                 serde_json::Value::String(s) => s.trim().parse::<f64>().is_ok(),
@@ -1009,7 +1483,7 @@ fn evaluate_function_call(
             })))
         }
         "isint" => {
-            let v = evaluate_eval_expression(args.first()?, row);
+            let v = evaluate_eval_expression_with_budget(args.first()?, row, budget);
             Some(serde_json::Value::Bool(v.as_ref().is_some_and(|v| match v {
                 serde_json::Value::Number(n) => n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|f| f.fract() == 0.0),
                 serde_json::Value::String(s) => s.trim().parse::<i64>().is_ok(),
@@ -1017,12 +1491,12 @@ fn evaluate_function_call(
             })))
         }
         "isstr" => {
-            let v = evaluate_eval_expression(args.first()?, row);
+            let v = evaluate_eval_expression_with_budget(args.first()?, row, budget);
             Some(serde_json::Value::Bool(matches!(v, Some(serde_json::Value::String(_)))))
         }
         "isbool" => {
             // A JSON boolean, or a schema boolean stored as UInt8 (UDM).
-            let v = evaluate_eval_expression(args.first()?, row);
+            let v = evaluate_eval_expression_with_budget(args.first()?, row, budget);
             let schema_bool = match args.first() {
                 Some(EvalExpression::Field(name)) => {
                     use crate::schema::SchemaProfile;
@@ -1052,11 +1526,19 @@ fn evaluate_function_call(
         // anything else as case-insensitive text (as `| where x IN (…)`).
         // NULL subject is NULL, as in ClickHouse.
         "in" => {
-            let subject = evaluate_eval_expression(args.first()?, row).filter(|v| !v.is_null())?;
+            let subject = evaluate_eval_expression_with_budget(args.first()?, row, budget)
+                .filter(|v| !v.is_null())?;
             // An array subject is a member when any element is (as in SQL).
             if let serde_json::Value::Array(items) = &subject {
-                let members: Vec<serde_json::Value> =
-                    args[1..].iter().filter_map(|m| evaluate_eval_expression(m, row)).collect();
+                let mut members = Vec::with_capacity(args.len().saturating_sub(1));
+                for m in &args[1..] {
+                    if let Some(v) = evaluate_eval_expression_with_budget(m, row, budget) {
+                        members.push(v);
+                    }
+                    if budget.is_exceeded() {
+                        return None;
+                    }
+                }
                 let hit = items.iter().any(|item| {
                     members.iter().any(|m| match (item.as_f64(), m.as_f64()) {
                         (Some(l), Some(r)) => l == r,
@@ -1066,34 +1548,48 @@ fn evaluate_function_call(
                 });
                 return Some(serde_json::Value::Bool(hit));
             }
-            let found = args[1..].iter().any(|member| {
-                let Some(member) = evaluate_eval_expression(member, row) else { return false };
-                match (subject.as_f64(), member.as_f64()) {
+            for member in &args[1..] {
+                let Some(member) = evaluate_eval_expression_with_budget(member, row, budget) else {
+                    if budget.is_exceeded() {
+                        return None;
+                    }
+                    continue;
+                };
+                let hit = match (subject.as_f64(), member.as_f64()) {
                     (Some(l), Some(r)) => l == r,
                     _ => match (json_scalar_string(&subject), json_scalar_string(&member)) {
                         (Some(l), Some(r)) => l.to_ascii_lowercase() == r.to_ascii_lowercase(),
                         _ => false,
                     },
+                };
+                if hit {
+                    return Some(serde_json::Value::Bool(true));
                 }
-            });
-            Some(serde_json::Value::Bool(found))
+            }
+            Some(serde_json::Value::Bool(false))
         }
         "not" => {
             // Unary `NOT expr` (parser lowers it to `not(expr)`). Mirrors
             // ClickHouse: NOT NULL is NULL (None), NOT of a number is
             // `n == 0`, and a non-boolean, non-numeric operand (a string,
             // where ClickHouse raises) yields no value.
-            let arg = args.first().and_then(|a| evaluate_eval_expression(a, row));
+            let arg = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget));
             sql_not(sql_truth(arg.as_ref())).map(serde_json::Value::Bool)
         }
         "isnull" => {
-            let arg = args.first().and_then(|a| evaluate_eval_expression(a, row));
+            let arg = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget));
             Some(serde_json::Value::Bool(
                 arg.is_none() || arg.as_ref().map(|v| v.is_null()).unwrap_or(true),
             ))
         }
         "isnotnull" => {
-            let arg = args.first().and_then(|a| evaluate_eval_expression(a, row));
+            let arg = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget));
             Some(serde_json::Value::Bool(
                 arg.is_some() && !arg.as_ref().map(|v| v.is_null()).unwrap_or(true),
             ))
@@ -1103,10 +1599,9 @@ fn evaluate_function_call(
         // Math Functions
         // ============================================================
         "min" | "max" => {
-            let mut values = args.iter().map(|arg| evaluate_eval_expression(arg, row));
-            let first = values.next()??;
-            values.try_fold(first, |best, candidate| {
-                let candidate = candidate?;
+            let mut best = evaluate_eval_expression_with_budget(args.first()?, row, budget)?;
+            for arg in &args[1..] {
+                let candidate = evaluate_eval_expression_with_budget(arg, row, budget)?;
                 let ordering = match (best.as_f64(), candidate.as_f64()) {
                     (Some(left), Some(right)) => left.partial_cmp(&right),
                     _ => match (best.as_str(), candidate.as_str()) {
@@ -1119,37 +1614,42 @@ fn evaluate_function_call(
                 } else {
                     ordering.is_lt()
                 };
-                Some(if take_candidate { candidate } else { best })
-            })
+                if take_candidate {
+                    best = candidate;
+                }
+            }
+            Some(best)
         }
         "abs" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let n = arg.as_f64()?;
             Some(serde_json::json!(n.abs()))
         }
         "ceil" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let n = arg.as_f64()?;
             Some(serde_json::json!(n.ceil()))
         }
         "floor" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let n = arg.as_f64()?;
             Some(serde_json::json!(n.floor()))
         }
         "round" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let n = arg.as_f64()?;
             if args.len() >= 2 {
-                let decimals = args.get(1).and_then(|a| evaluate_eval_expression(a, row))?;
+                let decimals = args
+                    .get(1)
+                    .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
                 let d = decimals.as_f64()? as i32;
                 let factor = 10_f64.powi(d);
                 Some(serde_json::json!((n * factor).round() / factor))
@@ -1160,28 +1660,30 @@ fn evaluate_function_call(
         "sqrt" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let n = arg.as_f64()?;
             Some(serde_json::json!(n.sqrt()))
         }
         "pow" => {
             let base = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            let exp = args.get(1).and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let exp = args
+                .get(1)
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             Some(serde_json::json!(base.as_f64()?.powf(exp.as_f64()?)))
         }
         "log" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let n = arg.as_f64()?;
             Some(serde_json::json!(n.ln()))
         }
         "log10" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
             let n = arg.as_f64()?;
             Some(serde_json::json!(n.log10()))
         }
@@ -1191,7 +1693,7 @@ fn evaluate_function_call(
         // ============================================================
         "tonumber" => {
             // SQL: toFloat64OrZero(toString(x)) — unparseable is 0, not null.
-            let arg = evaluate_eval_expression(&args[0], row)?;
+            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
             let parsed = match &arg {
                 serde_json::Value::Number(n) => n.as_f64(),
                 serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
@@ -1202,7 +1704,7 @@ fn evaluate_function_call(
         }
         "toint" => {
             // SQL: toInt64OrZero(x) — integer text only, anything else is 0.
-            let arg = evaluate_eval_expression(&args[0], row)?;
+            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
             let parsed = match &arg {
                 serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
                 serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
@@ -1215,20 +1717,27 @@ fn evaluate_function_call(
         "dayofweek" => {
             // SQL: toDayOfWeek(ts) — ISO numbering, Monday = 1 … Sunday = 7.
             use chrono::Datelike;
-            let arg = evaluate_eval_expression(&args[0], row)?;
+            let arg = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
             let dt = crate::search::evaluator::helpers::parse_datetime_flexible(arg.as_str()?)?;
             Some(serde_json::json!(dt.weekday().number_from_monday()))
         }
         "tostring" => {
             let arg = args
                 .first()
-                .and_then(|a| evaluate_eval_expression(a, row))?;
-            Some(serde_json::Value::String(match arg {
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let rendered = match arg {
                 serde_json::Value::String(s) => s,
                 serde_json::Value::Number(n) => n.to_string(),
                 serde_json::Value::Bool(b) => b.to_string(),
-                _ => arg.to_string(),
-            }))
+                other => {
+                    let s = other.to_string();
+                    if !budget.charge(s.len(), "eval tostring") {
+                        return None;
+                    }
+                    s
+                }
+            };
+            Some(serde_json::Value::String(rendered))
         }
 
         _ => None,
@@ -1255,6 +1764,302 @@ mod nan2331_scalar_min_max_tests {
             evaluate_eval_expression(&expression, &row),
             Some(serde_json::json!(3.0))
         );
+    }
+
+    #[test]
+    fn case_evaluates_45k_pairs_iteratively_without_stack_overflow() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let row = serde_json::Map::new();
+                // 45,000 false pairs + trailing default fallback (odd arg count)
+                let mut args = Vec::with_capacity(90_001);
+                for _ in 0..45_000 {
+                    args.push(EvalExpression::Literal(Value::Number(0.0)));
+                    args.push(EvalExpression::Literal(Value::Number(1.0)));
+                }
+                args.push(EvalExpression::Literal(Value::String("fallback".to_string())));
+                let expr = EvalExpression::FunctionCall {
+                    name: "case".to_string(),
+                    args,
+                };
+                assert_eq!(
+                    evaluate_eval_expression(&expr, &row),
+                    Some(serde_json::json!("fallback"))
+                );
+
+                // Even length with no match returns None (null)
+                let even_miss = EvalExpression::FunctionCall {
+                    name: "case".to_string(),
+                    args: vec![
+                        EvalExpression::Literal(Value::Bool(false)),
+                        EvalExpression::Literal(Value::String("a".to_string())),
+                        EvalExpression::Literal(Value::Number(0.0)),
+                        EvalExpression::Literal(Value::String("b".to_string())),
+                    ],
+                };
+                assert_eq!(evaluate_eval_expression(&even_miss, &row), None);
+
+                // First truthy branch wins and short-circuits
+                let short_circuit = EvalExpression::FunctionCall {
+                    name: "case".to_string(),
+                    args: vec![
+                        EvalExpression::Literal(Value::Bool(false)),
+                        EvalExpression::Literal(Value::String("first".to_string())),
+                        EvalExpression::Literal(Value::Bool(true)),
+                        EvalExpression::Literal(Value::String("second".to_string())),
+                        EvalExpression::Literal(Value::Bool(true)),
+                        EvalExpression::Literal(Value::String("third".to_string())),
+                    ],
+                };
+                assert_eq!(
+                    evaluate_eval_expression(&short_circuit, &row),
+                    Some(serde_json::json!("second"))
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn eval_string_budget_rejects_exponential_plus_and_empty_pattern_replace() {
+        use crate::query::{Command, EvalAssignment};
+        use crate::search::processing::post_processing::apply_post_prevalence_commands;
+        use crate::search::SearchError;
+
+        // 1. Chained exponential `a0 = 16B, a1 = a0 + a0, ..., a22 = a21 + a21` -> rejected at >1 MiB
+        let mut assignments = vec![EvalAssignment {
+            field: "a0".to_string(),
+            expression: EvalExpression::Literal(Value::String("0123456789abcdef".to_string())),
+        }];
+        for i in 1..=22 {
+            let prev = format!("a{}", i - 1);
+            assignments.push(EvalAssignment {
+                field: format!("a{i}"),
+                expression: EvalExpression::BinaryOp {
+                    left: Box::new(EvalExpression::Field(prev.clone())),
+                    op: BinaryOperator::Add,
+                    right: Box::new(EvalExpression::Field(prev)),
+                },
+            });
+        }
+        let err = apply_post_prevalence_commands(
+            vec![serde_json::json!({})],
+            &[Command::Eval { assignments }],
+        )
+        .err()
+        .expect("exponential a+a chain must be rejected by EvalStringBudget");
+        assert!(
+            matches!(err, SearchError::ResourceLimit(_)),
+            "expected ResourceLimit, got {err:?}"
+        );
+
+        // 2. `replace(s_4kb, "", payload_1kb)` blowup -> rejected BEFORE allocating 4 MiB
+        let msg = "A".repeat(4 * 1024);
+        let payload = "B".repeat(1024);
+        let replace_cmd = Command::Eval {
+            assignments: vec![EvalAssignment {
+                field: "out".to_string(),
+                expression: EvalExpression::FunctionCall {
+                    name: "replace".to_string(),
+                    args: vec![
+                        EvalExpression::Field("message".to_string()),
+                        EvalExpression::Literal(Value::String(String::new())),
+                        EvalExpression::Literal(Value::String(payload)),
+                    ],
+                },
+            }],
+        };
+        let err = apply_post_prevalence_commands(
+            vec![serde_json::json!({ "message": msg })],
+            &[replace_cmd],
+        )
+        .err()
+        .expect("replace('', payload) blowup must be rejected");
+        assert!(matches!(err, SearchError::ResourceLimit(_)), "{err:?}");
+
+        // 3. `split(s_20kb, "")` array overhead exceeds 1 MiB value limit -> rejected
+        let split_cmd = Command::Eval {
+            assignments: vec![EvalAssignment {
+                field: "parts".to_string(),
+                expression: EvalExpression::FunctionCall {
+                    name: "split".to_string(),
+                    args: vec![
+                        EvalExpression::Field("raw".to_string()),
+                        EvalExpression::Literal(Value::String(String::new())),
+                    ],
+                },
+            }],
+        };
+        let err = apply_post_prevalence_commands(
+            vec![serde_json::json!({ "raw": "x".repeat(25 * 1024) })],
+            &[split_cmd],
+        )
+        .err()
+        .expect("split on empty delimiter over 25 KiB must exceed 1 MiB array cap");
+        assert!(matches!(err, SearchError::ResourceLimit(_)), "{err:?}");
+
+        // 4. Amplifying encoders (`base64_encode`, `hex_encode`, `url_encode`, `defang`, `concat`)
+        //    enforce single-value, per-row, and stage budgets.
+        let mut row = serde_json::Map::new();
+        // `". "` repeated 350k times = 700 KiB:
+        // - hex_encode: 1.4 MiB (> 1 MiB)
+        // - url_encode: space -> %20 (+2 B/pair) = 1.4 MiB (> 1 MiB)
+        // - defang: '.' -> '[.]' (+2 B/pair) = 1.4 MiB (> 1 MiB)
+        // - base64_encode: ~933 KiB (> 700 KiB tight limit, or 2nd call > 1 MiB row limit)
+        row.insert("s".to_string(), serde_json::json!(". ".repeat(350 * 1024)));
+        for func in ["base64_encode", "hex_encode", "url_encode", "defang"] {
+            let mut b = EvalStringBudget::new(1024 * 1024, 4 * 1024 * 1024, 128 * 1024 * 1024);
+            let expr = EvalExpression::FunctionCall {
+                name: func.to_string(),
+                args: vec![EvalExpression::Field("s".to_string())],
+            };
+            if func == "base64_encode" {
+                let mut tight = EvalStringBudget::new(700 * 1024, 4 * 1024 * 1024, 128 * 1024 * 1024);
+                assert_eq!(evaluate_eval_expression_with_budget(&expr, &row, &mut tight), None);
+                assert!(tight.is_exceeded(), "{func} must trip budget");
+            } else {
+                assert_eq!(evaluate_eval_expression_with_budget(&expr, &row, &mut b), None);
+                assert!(b.is_exceeded(), "{func} must trip 1 MiB budget");
+            }
+        }
+
+        // 5. Per-row 4 MiB budget trips across 5 x 900 KiB assignments on the same row.
+        let big_450k = "Z".repeat(450 * 1024);
+        let mut row_budget_assignments = Vec::new();
+        for i in 0..5 {
+            row_budget_assignments.push(EvalAssignment {
+                field: format!("c{i}"),
+                expression: EvalExpression::FunctionCall {
+                    name: "concat".to_string(),
+                    args: vec![
+                        EvalExpression::Literal(Value::String(big_450k.clone())),
+                        EvalExpression::Literal(Value::String(big_450k.clone())),
+                    ],
+                },
+            });
+        }
+        let err = apply_post_prevalence_commands(
+            vec![serde_json::json!({})],
+            &[Command::Eval {
+                assignments: row_budget_assignments,
+            }],
+        )
+        .err()
+        .expect("5 x 900 KiB on one row must trip 4 MiB per-row budget");
+        assert!(matches!(err, SearchError::ResourceLimit(_)), "{err:?}");
+    }
+
+    #[test]
+    fn fable_p2_eval_budget_allows_500k_non_amplifying_replace_and_temporary_intermediates() {
+        use crate::query::{Command, EvalAssignment};
+        use crate::search::processing::post_processing::apply_post_prevalence_commands;
+        use crate::search::SearchError;
+
+        // 1. 500k rows with 100-byte strings + 3 chained `replace()` calls:
+        //    Raw transient charges = 500,000 * 3 * 100 B = 150 MiB (> 128 MiB stage cap),
+        //    while net retained output `c` is only ~50 MiB (< 128 MiB) — MUST SUCCEED!
+        //    Plus a second in-place overwrite `eval c = replace(c, "b", "d")` (+0 B net)
+        //    and a temporary-only `eval n = len(replace(c, "d", "e"))` (+0 B net)!
+        let base_payload = format!("prefix_aaa_ccc_eee_{}", "x".repeat(81)); // 100 bytes
+        let rows: Vec<serde_json::Value> = (0..500_000)
+            .map(|_| serde_json::json!({ "msg": base_payload }))
+            .collect();
+        let nested_replace = EvalExpression::FunctionCall {
+            name: "replace".to_string(),
+            args: vec![
+                EvalExpression::FunctionCall {
+                    name: "replace".to_string(),
+                    args: vec![
+                        EvalExpression::FunctionCall {
+                            name: "replace".to_string(),
+                            args: vec![
+                                EvalExpression::Field("msg".to_string()),
+                                EvalExpression::Literal(Value::String("aaa".to_string())),
+                                EvalExpression::Literal(Value::String("bbb".to_string())),
+                            ],
+                        },
+                        EvalExpression::Literal(Value::String("ccc".to_string())),
+                        EvalExpression::Literal(Value::String("ddd".to_string())),
+                    ],
+                },
+                EvalExpression::Literal(Value::String("eee".to_string())),
+                EvalExpression::Literal(Value::String("fff".to_string())),
+            ],
+        };
+        let inplace_replace = EvalExpression::FunctionCall {
+            name: "replace".to_string(),
+            args: vec![
+                EvalExpression::Field("c".to_string()),
+                EvalExpression::Literal(Value::String("bbb".to_string())),
+                EvalExpression::Literal(Value::String("ggg".to_string())),
+            ],
+        };
+        let temp_len = EvalExpression::FunctionCall {
+            name: "len".to_string(),
+            args: vec![EvalExpression::FunctionCall {
+                name: "replace".to_string(),
+                args: vec![
+                    EvalExpression::Field("c".to_string()),
+                    EvalExpression::Literal(Value::String("ggg".to_string())),
+                    EvalExpression::Literal(Value::String("hhh".to_string())),
+                ],
+            }],
+        };
+        let out = apply_post_prevalence_commands(
+            rows,
+            &[
+                Command::Eval {
+                    assignments: vec![
+                        EvalAssignment {
+                            field: "c".to_string(),
+                            expression: nested_replace,
+                        },
+                        EvalAssignment {
+                            field: "c".to_string(),
+                            expression: inplace_replace,
+                        },
+                        EvalAssignment {
+                            field: "n".to_string(),
+                            expression: temp_len,
+                        },
+                    ],
+                },
+            ],
+        )
+        .expect("500k-row non-amplifying eval replace must succeed without hitting 128 MiB stage cap");
+        assert_eq!(out.results.len(), 500_000);
+        assert!(out.results[0]["c"]
+            .as_str()
+            .unwrap()
+            .starts_with("prefix_ggg_ddd_fff_"));
+        assert_eq!(out.results[0]["n"], serde_json::json!(100));
+
+        // 2. Exponential in-place blowup `a = a + a` repeated 22 times on one row MUST STILL FAIL!
+        let mut inplace_bomb = vec![EvalAssignment {
+            field: "a".to_string(),
+            expression: EvalExpression::Literal(Value::String("0123456789abcdef".to_string())),
+        }];
+        for _ in 0..22 {
+            inplace_bomb.push(EvalAssignment {
+                field: "a".to_string(),
+                expression: EvalExpression::BinaryOp {
+                    left: Box::new(EvalExpression::Field("a".to_string())),
+                    op: BinaryOperator::Add,
+                    right: Box::new(EvalExpression::Field("a".to_string())),
+                },
+            });
+        }
+        let err = apply_post_prevalence_commands(
+            vec![serde_json::json!({})],
+            &[Command::Eval {
+                assignments: inplace_bomb,
+            }],
+        )
+        .err()
+        .expect("in-place exponential a = a + a bomb must still be rejected");
+        assert!(matches!(err, SearchError::ResourceLimit(_)), "{err:?}");
     }
 }
 

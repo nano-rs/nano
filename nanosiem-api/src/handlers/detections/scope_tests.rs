@@ -15,6 +15,7 @@ use nanosiem_core::auth::{ScopeSet, TokenClaims};
 use uuid::Uuid;
 
 use super::effective_match_scope;
+use super::can_see_alert_links;
 use crate::handlers::tuning::effective_tuning_scope;
 use crate::middleware::AuthContext;
 use nanosiem_core::detection::match_scope::MatchScope;
@@ -185,4 +186,16 @@ fn restricted_caller_denies_a_legacy_unstamped_tuning_proposal() {
         &[],
     );
     assert!(effective_tuning_scope(&unrestricted).allows(&[], false));
+}
+
+#[test]
+fn alert_links_on_matches_require_alerts_view_for_both_principals() {
+    for make in [session, api_key] {
+        let without = make(&[permissions::DETECTIONS_VIEW], &[]);
+        assert!(!can_see_alert_links(&without));
+        let with = make(&[permissions::DETECTIONS_VIEW, permissions::ALERTS_VIEW], &["okta"]);
+        assert!(can_see_alert_links(&with));
+        // A restricted alerts viewer still gets a non-empty scope for the join.
+        assert!(!effective_match_scope(&with).is_unrestricted());
+    }
 }

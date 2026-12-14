@@ -25,7 +25,13 @@ of every shard.
 
 ## Backup
 
-Single node:
+> **`nano/spool` single-node installs (v2.6+):** Use the generated wrapper
+> `./.nano-generated/nanostore-backup-cron.sh --include-events --dest <dir>`
+> and verify with `python3 scripts/nano-ocsf-backup.py verify --backup-dir <dir>`
+> (captures PostgreSQL `pg_dump`, `nanostore_data`, and `.license_witness`; see
+> [nano-spool.md](nano-spool.md#verification-health-and-backups-on-nanospool)).
+
+Single node (ClickHouse):
 
 ```bash
 ssh $H 'cd ~/nano && scripts/nano backup --key-file /secure/nano-backup/operator.pem \

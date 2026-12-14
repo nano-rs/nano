@@ -1,0 +1,22 @@
+{
+  "id": "siemens_s7_opcua_audit_syslog",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Siemens S7 OPC-UA",
+  "description": "Enterprise db storage backup dataplane ot telemetry (Syslog prose) for Siemens S7 OPC-UA [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 wincc-oa-01 opcua-server[3120]: AuditActivateSessionEvent: user=ot_eng_bob src_ip=10.20.80.5 session_id=ua-4101 endpoint=opc.tcp://10.20.80.15:4840 security_policy=Basic256Sha256 status=Good",
+    "<132>Nov 28 14:22:05 wincc-oa-01 opcua-server[3120]: AuditCertificateInvalidEvent: src_ip=10.20.80.99 subject=CN=RogueClient thumbprint=deadbeef01020304 status=BadCertificateUntrusted",
+    "<132>Nov 28 14:22:10 wincc-oa-01 opcua-server[3120]: AuditWriteUpdateEvent: user=ot_eng_eve src_ip=10.20.80.99 node_id=ns=3;s=Turbine.MaxRPM old_val=3600 new_val=5200 status=BadUserAccessDenied",
+    "<134>Nov 28 14:22:15 wincc-oa-01 opcua-server[3120]: AuditWriteUpdateEvent: user=ot_op_alice src_ip=10.20.80.10 node_id=ns=3;s=Valve.FlowSetpoint old_val=45.0 new_val=48.5 status=Good",
+    "<132>Nov 28 14:22:20 wincc-oa-01 s7-audit[3140]: PLC_MODE_CHANGE: plc=SIMATIC-S7-1500 dst_ip=10.20.80.15 src_ip=10.20.80.5 user=ot_eng_bob old_mode=RUN new_mode=STOP result=SUCCESS",
+    "<134>Nov 28 14:22:25 wincc-oa-01 opcua-server[3120]: AuditCloseSessionEvent: user=ot_eng_bob src_ip=10.20.80.5 session_id=ua-4101 status=Good"
+  ]
+}

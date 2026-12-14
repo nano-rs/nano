@@ -507,6 +507,25 @@ fn identity_confidence(reference_time: DateTime<Utc>, observed_at: DateTime<Utc>
     }
 }
 
+fn map_nano_identity_error(context: &str, err: nanosiem_search::error::SearchError) -> ApiError {
+    use nanosiem_search::error::{SearchError, is_duckdb_resource_exhausted_message};
+
+    match err {
+        SearchError::ResourceExhausted(msg) | SearchError::ViewMemoryBusy(msg) => {
+            ApiError::backpressure(format!("{context}: {msg}"))
+        }
+        SearchError::QueryTimeout(msg) => ApiError::ServiceUnavailable(format!("{context}: {msg}")),
+        other => {
+            let msg = other.to_string();
+            if is_duckdb_resource_exhausted_message(&msg) {
+                ApiError::backpressure(format!("{context}: {msg}"))
+            } else {
+                ApiError::InternalError(format!("{context}: {msg}"))
+            }
+        }
+    }
+}
+
 /// Look up a user by username, UPN, or email
 ///
 /// Performs an exact case-insensitive match against the user registry.
@@ -530,6 +549,17 @@ pub async fn lookup_identity_user(
 ) -> Result<Json<UserRecord>, ApiError> {
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
 
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(auth.explicit_tenant_id())) {
+        let user = nano
+            .lookup_identity_user(&params.q, &auth.effective_viewer_scope())
+            .await
+            .map_err(|e| map_nano_identity_error("Identity lookup failed", e))?
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("No user found for identifier: {}", params.q))
+            })?;
+        return Ok(Json(user));
+    }
+
     let user = state
         .identity_service
         .lookup_user_by_identifier(&params.q)
@@ -537,6 +567,39 @@ pub async fn lookup_identity_user(
         .ok_or_else(|| ApiError::NotFound(format!("No user found for identifier: {}", params.q)))?;
 
     Ok(Json(user))
+}
+
+/// Resolve an IP address directly from nanostore OCSF observations (zero ClickHouse).
+pub(crate) async fn resolve_identity_ip_nano_ocsf(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    ip: &str,
+    reference_time: DateTime<Utc>,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<IdentityResolveResponse, ApiError> {
+    let obs = nano
+        .resolve_identity_ip(ip, reference_time, scope)
+        .await
+        .map_err(|e| map_nano_identity_error("Identity resolution failed", e))?;
+
+    let Some(obs) = obs else {
+        return Ok(IdentityResolveResponse {
+            ip: ip.to_string(),
+            r#match: None,
+        });
+    };
+
+    Ok(IdentityResolveResponse {
+        ip: ip.to_string(),
+        r#match: Some(IdentityResolveMatchResponse {
+            hostname: obs.hostname,
+            user: obs.user,
+            department: obs.department,
+            title: obs.title,
+            confidence: identity_confidence(reference_time, obs.observed_at).to_string(),
+            source: obs.source,
+            last_seen: Some(obs.observed_at.to_rfc3339()),
+        }),
+    })
 }
 
 /// Resolve an IP address to the most recent observed identity mapping.
@@ -573,6 +636,17 @@ pub async fn resolve_identity_ip(
             .map_err(|_| ApiError::ValidationError("Invalid timestamp; expected RFC3339".into()))?,
         None => Utc::now(),
     };
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(auth.explicit_tenant_id())) {
+        let resp = resolve_identity_ip_nano_ocsf(
+            &nano,
+            &ip,
+            reference_time,
+            &auth.effective_viewer_scope(),
+        )
+        .await?;
+        return Ok(Json(resp));
+    }
 
     let dual_pool = state.dual_pool();
 
@@ -712,6 +786,14 @@ pub async fn list_identity_users(
 ) -> Result<Json<UserListResponse>, ApiError> {
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
 
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(auth.explicit_tenant_id())) {
+        let result = nano
+            .list_identity_users(&params, &auth.effective_viewer_scope())
+            .await
+            .map_err(|e| map_nano_identity_error("Identity user list failed", e))?;
+        return Ok(Json(result));
+    }
+
     let result = state.identity_service.list_users(&params).await?;
     Ok(Json(result))
 }
@@ -736,6 +818,15 @@ pub async fn get_identity_user(
 ) -> Result<Json<UserRecord>, ApiError> {
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
 
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(auth.explicit_tenant_id())) {
+        let user = nano
+            .get_identity_user(&id, &auth.effective_viewer_scope())
+            .await
+            .map_err(|e| map_nano_identity_error("Identity user lookup failed", e))?
+            .ok_or_else(|| ApiError::NotFound(format!("User not found: {id}")))?;
+        return Ok(Json(user));
+    }
+
     let user = state.identity_service.get_user(&id).await?;
     Ok(Json(user))
 }
@@ -756,6 +847,34 @@ pub async fn get_identity_stats(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<IdentityStats>, ApiError> {
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(auth.explicit_tenant_id())) {
+        let counts = nano
+            .identity_user_counts(&auth.effective_viewer_scope())
+            .await
+            .map_err(|e| map_nano_identity_error("Identity stats failed", e))?;
+        let providers = state
+            .identity_service
+            .list_providers()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| nanosiem_core::identity::ProviderStatsSummary {
+                provider_id: p.id,
+                provider_name: p.name,
+                provider_type: p.provider_type,
+                user_count: i64::from(p.user_count.unwrap_or(0)),
+                last_sync_at: p.last_sync_at,
+                sync_status: p.sync_status,
+            })
+            .collect();
+        return Ok(Json(IdentityStats {
+            total_users: counts.total_users,
+            active_users: counts.active_users,
+            disabled_users: counts.disabled_users,
+            providers,
+        }));
+    }
 
     let stats = state.identity_service.get_stats().await?;
     Ok(Json(stats))
@@ -794,3 +913,260 @@ pub async fn get_identity_stats(
     ))
 )]
 pub struct IdentityApiDoc;
+
+#[cfg(test)]
+mod nano_ocsf_identity_tests {
+    use super::*;
+    use chrono::Duration;
+    use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::storage::{
+        write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
+    };
+    use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+    use nanosiem_core::auth::ScopeSet;
+    use serde_json::json;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn nano_ocsf_identity_resolve_and_directory_enforce_rbac() {
+        let dir = std::env::temp_dir().join(format!("nano_identity_hdl_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let ts = (now - Duration::minutes(10)).timestamp_millis();
+
+        let mk = |st: &str, payload: serde_json::Value, rand: u64| OcsfRecord {
+            id: mint_uuidv8(ts, 3002, 1, rand),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 3,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: deterministic_source_type_id(st),
+            source_type: st.to_string(),
+            wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("id.seg"),
+            vec![
+                mk(
+                    "okta",
+                    json!({
+                        "class_uid": 3002,
+                        "src_endpoint": { "ip": "10.9.8.7", "hostname": "laptop-01" },
+                        "user": { "name": "alice", "email_addr": "alice@corp.io" }
+                    }),
+                    1,
+                ),
+                mk(
+                    "restricted_hr",
+                    json!({
+                        "class_uid": 3002,
+                        "src_endpoint": { "ip": "10.9.8.7", "hostname": "hr-box" },
+                        "user": { "name": "hr_boss", "email_addr": "boss@corp.io" }
+                    }),
+                    2,
+                ),
+            ],
+            WriterConfig {
+                segment_id: "id".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "id.seg".into(), "l0"), None)
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let restricted = ScopeSet::from_denied(["restricted_hr".to_string()].into_iter().collect());
+
+        let resp = resolve_identity_ip_nano_ocsf(&nano, "10.9.8.7", now, &restricted)
+            .await
+            .unwrap();
+        let m = resp.r#match.expect("resolved allowed identity");
+        assert_eq!(m.hostname.as_deref(), Some("laptop-01"));
+        assert_eq!(m.user.as_deref(), Some("alice"));
+        assert_eq!(m.confidence, "high");
+        assert_eq!(m.source.as_deref(), Some("okta"));
+
+        let listed = nano
+            .list_identity_users(
+                &ListUsersParams {
+                    provider_id: None,
+                    search: None,
+                    account_status: None,
+                    page: 1,
+                    page_size: 20,
+                },
+                &restricted,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.users[0].username.as_deref(), Some("alice"));
+
+        assert!(nano
+            .lookup_identity_user("hr_boss", &restricted)
+            .await
+            .unwrap()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_nano_identity_error_classifies_backpressure_timeout_and_internal() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use nanosiem_search::error::SearchError;
+
+        let exhausted = map_nano_identity_error(
+            "Identity lookup failed",
+            SearchError::ResourceExhausted("duckdb slot busy".to_string()),
+        )
+        .into_response();
+        assert_eq!(exhausted.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            exhausted
+                .extensions()
+                .get::<nanosiem_api_lib::ExpectedServerError>()
+                .is_some()
+        );
+        assert!(exhausted.headers().contains_key(axum::http::header::RETRY_AFTER));
+
+        let view_busy = map_nano_identity_error(
+            "Identity user list failed",
+            SearchError::ViewMemoryBusy("view memory busy".to_string()),
+        )
+        .into_response();
+        assert_eq!(view_busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            view_busy
+                .extensions()
+                .get::<nanosiem_api_lib::ExpectedServerError>()
+                .is_some()
+        );
+
+        let slot_msg = map_nano_identity_error(
+            "Identity lookup failed",
+            SearchError::QueryError(
+                "timed out after 15000ms waiting for DuckDB execution slot (max_concurrent=4)"
+                    .to_string(),
+            ),
+        )
+        .into_response();
+        assert_eq!(slot_msg.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            slot_msg
+                .extensions()
+                .get::<nanosiem_api_lib::ExpectedServerError>()
+                .is_some()
+        );
+
+        let timeout = map_nano_identity_error(
+            "Identity stats failed",
+            SearchError::QueryTimeout("query timed out (deadline exceeded)".to_string()),
+        )
+        .into_response();
+        assert_eq!(timeout.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            timeout
+                .extensions()
+                .get::<nanosiem_api_lib::ExpectedServerError>()
+                .is_none()
+        );
+
+        let internal = map_nano_identity_error(
+            "Identity resolution failed",
+            SearchError::InternalError("corrupt segment".to_string()),
+        )
+        .into_response();
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            internal
+                .extensions()
+                .get::<nanosiem_api_lib::ExpectedServerError>()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn nano_ocsf_identity_resolve_surfaces_entity_directory_department_and_title() {
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            PgUserRegistryInput, SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let dir = std::env::temp_dir().join(format!("nano_identity_ed_meta_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut source_type_names = BTreeMap::new();
+        source_type_names.insert(dhcp_id, "dhcp".to_string());
+
+        let sidecar = SegmentIdentitySidecar {
+            segment_id: "seg-ed-api".to_string(),
+            tenant_id: "default".to_string(),
+            min_event_time_ms: now_ms - 600_000,
+            max_event_time_ms: now_ms,
+            source_type_names,
+            sid_bindings: Vec::new(),
+            sensor_bindings: Vec::new(),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 77, 88, 99)),
+                hostname: Some("ws-fin-01".to_string()),
+                user: Some("carol".to_string()),
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                source_type_id: dhcp_id,
+                valid_from_ms: now_ms - 600_000,
+                valid_to_ms: now_ms,
+            }],
+        };
+
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&sidecar);
+        builder.apply_pg_user_registry(
+            "default",
+            vec![PgUserRegistryInput {
+                external_id: Some("ext-carol".to_string()),
+                username: "carol".to_string(),
+                upn: Some("carol@corp.io".to_string()),
+                email: Some("carol@corp.io".to_string()),
+                display_name: Some("Carol Chen".to_string()),
+                department: Some("Finance".to_string()),
+                title: Some("VP Finance".to_string()),
+            }],
+            (1, 1),
+            now_ms,
+        );
+        let ed_snap = builder.build_snapshot(now_ms, 1, "api-test-rev-1".to_string());
+        save_entity_directory_snapshot(&dir, &ed_snap).unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let resp = resolve_identity_ip_nano_ocsf(
+            &nano,
+            "10.77.88.99",
+            now,
+            &ScopeSet::unrestricted(),
+        )
+        .await
+        .unwrap();
+        let m = resp.r#match.expect("resolved identity from entity directory");
+        assert_eq!(m.hostname.as_deref(), Some("ws-fin-01"));
+        assert_eq!(m.user.as_deref(), Some("carol"));
+        assert_eq!(m.department.as_deref(), Some("Finance"));
+        assert_eq!(m.title.as_deref(), Some("VP Finance"));
+        assert_eq!(m.source.as_deref(), Some("dhcp"));
+        assert_eq!(m.confidence, "high");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

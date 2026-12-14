@@ -1,0 +1,23 @@
+{
+  "id": "xml_namespaced_firewall",
+  "category": "cat2_nasty_xml",
+  "vendor": "Acme XML Firewall",
+  "description": "Namespaced XML firewall telemetry with xmlns:fw and xmlns:net prefixes, attributes on nested leaf nodes, and repeated <fw:Item> tag arrays.",
+  "expected_format": "xml",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<fw:FirewallEvent xmlns:fw=\"urn:acme:fw:v2\" xmlns:net=\"urn:acme:net:v1\" severity=\"high\" eventId=\"FW-901\"><fw:Header><fw:Timestamp>2026-11-27T12:20:01Z</fw:Timestamp><fw:Device host=\"fw-xml-01.corp.example\" serial=\"SN-FW-001\"/></fw:Header><net:Flow proto=\"TCP\" action=\"DENY\"><net:Source ip=\"198.51.100.77\" port=\"51234\" zone=\"untrust\"/><net:Destination ip=\"10.20.30.40\" port=\"443\" zone=\"dmz\"/><net:Counters bytesIn=\"420\" bytesOut=\"1280\"/></net:Flow><fw:Tags><fw:Item key=\"rule\">block-sqli</fw:Item><fw:Item key=\"geo\">US</fw:Item></fw:Tags></fw:FirewallEvent>",
+    "<fw:FirewallEvent xmlns:fw=\"urn:acme:fw:v2\" xmlns:net=\"urn:acme:net:v1\" severity=\"low\" eventId=\"FW-902\"><fw:Header><fw:Timestamp>2026-11-27T12:20:05Z</fw:Timestamp><fw:Device host=\"fw-xml-01.corp.example\" serial=\"SN-FW-001\"/></fw:Header><net:Flow proto=\"TCP\" action=\"ALLOW\"><net:Source ip=\"10.20.1.15\" port=\"52100\" zone=\"untrust\"/><net:Destination ip=\"198.51.100.20\" port=\"443\" zone=\"dmz\"/><net:Counters bytesIn=\"8192\" bytesOut=\"1024\"/></net:Flow><fw:Tags><fw:Item key=\"rule\">allow-https</fw:Item><fw:Item key=\"geo\">US</fw:Item></fw:Tags></fw:FirewallEvent>",
+    "<fw:FirewallEvent xmlns:fw=\"urn:acme:fw:v2\" xmlns:net=\"urn:acme:net:v1\" severity=\"critical\" eventId=\"FW-903\"><fw:Header><fw:Timestamp>2026-11-27T12:20:10Z</fw:Timestamp><fw:Device host=\"fw-xml-02.corp.example\" serial=\"SN-FW-001\"/></fw:Header><net:Flow proto=\"TCP\" action=\"DROP\"><net:Source ip=\"203.0.113.88\" port=\"44012\" zone=\"untrust\"/><net:Destination ip=\"10.20.30.12\" port=\"22\" zone=\"dmz\"/><net:Counters bytesIn=\"64\" bytesOut=\"0\"/></net:Flow><fw:Tags><fw:Item key=\"rule\">deny-ssh</fw:Item><fw:Item key=\"geo\">DE</fw:Item></fw:Tags></fw:FirewallEvent>",
+    "<fw:FirewallEvent xmlns:fw=\"urn:acme:fw:v2\" xmlns:net=\"urn:acme:net:v1\" severity=\"low\" eventId=\"FW-904\"><fw:Header><fw:Timestamp>2026-11-27T12:20:18Z</fw:Timestamp><fw:Device host=\"fw-xml-02.corp.example\" serial=\"SN-FW-001\"/></fw:Header><net:Flow proto=\"UDP\" action=\"ALLOW\"><net:Source ip=\"10.20.1.22\" port=\"53901\" zone=\"untrust\"/><net:Destination ip=\"192.0.2.53\" port=\"53\" zone=\"dmz\"/><net:Counters bytesIn=\"210\" bytesOut=\"95\"/></net:Flow><fw:Tags><fw:Item key=\"rule\">allow-dns</fw:Item><fw:Item key=\"geo\">US</fw:Item></fw:Tags></fw:FirewallEvent>",
+    "<fw:FirewallEvent xmlns:fw=\"urn:acme:fw:v2\" xmlns:net=\"urn:acme:net:v1\" severity=\"medium\" eventId=\"FW-905\"><fw:Header><fw:Timestamp>2026-11-27T12:20:25Z</fw:Timestamp><fw:Device host=\"fw-xml-01.corp.example\" serial=\"SN-FW-001\"/></fw:Header><net:Flow proto=\"TCP\" action=\"DENY\"><net:Source ip=\"203.0.113.45\" port=\"59123\" zone=\"untrust\"/><net:Destination ip=\"10.20.30.50\" port=\"3389\" zone=\"dmz\"/><net:Counters bytesIn=\"128\" bytesOut=\"0\"/></net:Flow><fw:Tags><fw:Item key=\"rule\">block-rdp</fw:Item><fw:Item key=\"geo\">GB</fw:Item></fw:Tags></fw:FirewallEvent>",
+    "<fw:FirewallEvent xmlns:fw=\"urn:acme:fw:v2\" xmlns:net=\"urn:acme:net:v1\" severity=\"low\" eventId=\"FW-906\"><fw:Header><fw:Timestamp>2026-11-27T12:20:32Z</fw:Timestamp><fw:Device host=\"fw-xml-01.corp.example\" serial=\"SN-FW-001\"/></fw:Header><net:Flow proto=\"TCP\" action=\"ALLOW\"><net:Source ip=\"10.20.4.18\" port=\"55000\" zone=\"untrust\"/><net:Destination ip=\"198.51.100.90\" port=\"8443\" zone=\"dmz\"/><net:Counters bytesIn=\"4096\" bytesOut=\"512\"/></net:Flow><fw:Tags><fw:Item key=\"rule\">allow-api</fw:Item><fw:Item key=\"geo\">CA</fw:Item></fw:Tags></fw:FirewallEvent>"
+  ]
+}

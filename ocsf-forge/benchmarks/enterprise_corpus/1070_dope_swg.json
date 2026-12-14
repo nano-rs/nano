@@ -1,0 +1,25 @@
+{
+  "id": "dope_swg",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Dope Security SWG",
+  "description": "Google SecOps [DOPE_SWG] (CSV,JSON) — dope.security Fly-Direct Secure Web Gateway transaction JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T20:00:05.042Z\",\"event_id\":\"1c22ea4f-0163-4028-ad88-4bb681083c27\",\"user_email\":\"a.morgan@corp.example\",\"device_name\":\"laptop-user-01.corp.internal\",\"src_ip\":\"10.30.1.22\",\"dst_ip\":\"192.0.2.27\",\"http_method\":\"GET\",\"url\":\"https://docs.vendor.example/spec.pdf\",\"domain\":\"docs.vendor.example\",\"status_code\":200,\"category\":\"Business\",\"action\":\"ALLOW\",\"bytes_sent\":480,\"bytes_received\":8192,\"policy_name\":\"Default_Corp_Web\",\"threat_name\":\"\"}",
+    "{\"timestamp\":\"2026-11-16T20:08:18.179Z\",\"event_id\":\"bbdc70c1-dae2-48a0-a325-b36b78d76625\",\"user_email\":\"b.patel@corp.example\",\"device_name\":\"laptop-user-02.corp.internal\",\"src_ip\":\"10.34.2.55\",\"dst_ip\":\"192.0.2.48\",\"http_method\":\"GET\",\"url\":\"https://phish-sso.bad.example/login\",\"domain\":\"phish-sso.bad.example\",\"status_code\":403,\"category\":\"Phishing\",\"action\":\"BLOCK\",\"bytes_sent\":575,\"bytes_received\":9216,\"policy_name\":\"Block_Phishing\",\"threat_name\":\"CredentialPhish\"}",
+    "{\"timestamp\":\"2026-11-17T20:16:31.316Z\",\"event_id\":\"86aaebb4-afb3-4f66-ac18-9e0757fd615f\",\"user_email\":\"c.rivera@corp.example\",\"device_name\":\"laptop-user-03.corp.internal\",\"src_ip\":\"10.40.8.23\",\"dst_ip\":\"192.0.2.63\",\"http_method\":\"POST\",\"url\":\"https://upload.fileshare.example/api/v1/put\",\"domain\":\"upload.fileshare.example\",\"status_code\":403,\"category\":\"Cloud Storage\",\"action\":\"BLOCK\",\"bytes_sent\":670,\"bytes_received\":10240,\"policy_name\":\"Block_Unsanctioned_Storage\",\"threat_name\":\"\"}",
+    "{\"timestamp\":\"2026-11-18T20:24:44.453Z\",\"event_id\":\"78445901-ccc1-4b53-a0bc-f8720f5d6d12\",\"user_email\":\"d.kim@corp.example\",\"device_name\":\"laptop-user-04.corp.internal\",\"src_ip\":\"10.44.2.18\",\"dst_ip\":\"192.0.2.77\",\"http_method\":\"GET\",\"url\":\"https://cdn-drop.bad.example/update.exe\",\"domain\":\"cdn-drop.bad.example\",\"status_code\":403,\"category\":\"Malware\",\"action\":\"BLOCK\",\"bytes_sent\":765,\"bytes_received\":11264,\"policy_name\":\"Block_Malware\",\"threat_name\":\"Win32.Dropper\"}",
+    "{\"timestamp\":\"2026-11-19T20:32:57.590Z\",\"event_id\":\"1ee3a07c-e1ef-4aec-a3ac-2f0c55ea4dd2\",\"user_email\":\"e.vance@corp.example\",\"device_name\":\"laptop-user-05.corp.internal\",\"src_ip\":\"10.50.2.14\",\"dst_ip\":\"192.0.2.91\",\"http_method\":\"GET\",\"url\":\"https://api.github.example/repos/corp/core\",\"domain\":\"api.github.example\",\"status_code\":200,\"category\":\"Technology\",\"action\":\"ALLOW\",\"bytes_sent\":860,\"bytes_received\":12288,\"policy_name\":\"Allow_Dev_Tools\",\"threat_name\":\"\"}",
+    "{\"timestamp\":\"2026-11-15T20:40:11.727Z\",\"event_id\":\"7067fc6d-5654-4fc6-ad21-bb03d7eb406b\",\"user_email\":\"f.okonkwo@corp.example\",\"device_name\":\"laptop-user-06.corp.internal\",\"src_ip\":\"10.60.4.12\",\"dst_ip\":\"192.0.2.104\",\"http_method\":\"CONNECT\",\"url\":\"https://proxy-anon.bad.example:443\",\"domain\":\"proxy-anon.bad.example\",\"status_code\":403,\"category\":\"Anonymizers\",\"action\":\"BLOCK\",\"bytes_sent\":955,\"bytes_received\":13312,\"policy_name\":\"Block_Proxies\",\"threat_name\":\"ProxyBypass\"}",
+    "{\"timestamp\":\"2026-11-16T20:48:24.864Z\",\"event_id\":\"a725107c-79c3-464d-a961-0e3646657cb3\",\"user_email\":\"g.chen@corp.example\",\"device_name\":\"laptop-user-07.corp.internal\",\"src_ip\":\"10.64.9.31\",\"dst_ip\":\"192.0.2.118\",\"http_method\":\"GET\",\"url\":\"https://news.finance.example/markets\",\"domain\":\"news.finance.example\",\"status_code\":200,\"category\":\"Finance\",\"action\":\"ALLOW\",\"bytes_sent\":1050,\"bytes_received\":14336,\"policy_name\":\"Default_Corp_Web\",\"threat_name\":\"\"}"
+  ]
+}

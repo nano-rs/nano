@@ -1098,9 +1098,8 @@ impl DetectionService {
         super::super::scheduler::validate_cron_expression(cron)
     }
 
-    /// Create a version entry for a rule update
+    /// Create a version entry for a rule creation or update.
     ///
-    /// This is called after successful rule updates to track version history.
     /// If version creation fails, it logs a warning but doesn't fail the update.
     pub(super) async fn create_version_entry(
         &self,
@@ -1109,37 +1108,37 @@ impl DetectionService {
         change_reason: &str,
         tuning_proposal_id: Option<i32>,
     ) {
+        self.create_version_entry_with_baseline(None, rule, created_by, change_reason, tuning_proposal_id)
+            .await;
+    }
+
+    /// Create a version entry for a rule update, snapshotting `baseline` as an
+    /// inactive `v1` (`initial_creation`) first if the rule has zero existing
+    /// versions so the first edit lands as `v2` and remains revertible.
+    pub(super) async fn create_version_entry_with_baseline(
+        &self,
+        baseline: Option<&DetectionRule>,
+        rule: &DetectionRule,
+        created_by: Option<Uuid>,
+        change_reason: &str,
+        tuning_proposal_id: Option<i32>,
+    ) {
         use crate::tuning::types::RuleVersion;
-        use chrono::Utc;
 
-        // Create version entry with placeholder values for auto-generated fields
-        // The version_manager will handle version_number calculation
-        let severity_str = match rule.severity {
-            crate::models::detection_rule::Severity::Critical => "critical",
-            crate::models::detection_rule::Severity::High => "high",
-            crate::models::detection_rule::Severity::Medium => "medium",
-            crate::models::detection_rule::Severity::Low => "low",
-            crate::models::detection_rule::Severity::Informational => "informational",
-        };
-
-        let version = RuleVersion {
-            id: 0, // Will be set by database
-            rule_id: rule.id,
-            version_number: 0, // Will be calculated by create_version
-            query: rule.query.clone(),
-            name: rule.name.clone(),
-            description: rule.description.clone(),
-            severity: severity_str.to_string(),
-            enabled: rule.mode != RuleMode::Paused && rule.mode != RuleMode::Staging,
-            is_active: true,
-            created_at: Utc::now(), // Will be set by database
+        let baseline_version = baseline.map(RuleVersion::baseline_from_rule);
+        let version = RuleVersion::from_rule(
+            rule,
             created_by,
-            change_reason: change_reason.to_string(),
-            tuning_proposal_id: tuning_proposal_id.map(|id| Uuid::from_u128(id as u128)),
-            reverted_from_version: None,
-        };
+            change_reason,
+            true,
+            tuning_proposal_id.map(|id| Uuid::from_u128(id as u128)),
+        );
 
-        match self.version_manager.create_version(version).await {
+        match self
+            .version_manager
+            .create_version_with_baseline(baseline_version, version)
+            .await
+        {
             Ok(version_id) => {
                 info!(
                     "Created version {} for rule {} (reason: {})",

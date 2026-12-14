@@ -218,6 +218,24 @@ pub async fn create_role(
     check_permission(&auth, perm_constants::ROLES_CREATE)
         .map_err(|(s, j)| (s, Json(RoleApiError::new(&j.error, &j.message))))?;
 
+    // Carbon-89 P0: reserve the `tenant:` role prefix so role-editors cannot mint
+    // cross-tenant impersonation claims.
+    if request
+        .name
+        .trim()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
+        && !auth.has_permission(perm_constants::SETTINGS_SYSTEM)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(RoleApiError::new(
+                "reserved_role_name",
+                "Role names starting with 'tenant:' are reserved for system administrators",
+            )),
+        ));
+    }
+
     // NAN-2121: roles:create authorizes creating the role object, NOT granting
     // the permissions it carries. Deny unless the caller holds every permission
     // it is assigning (prevents minting an Admin-equivalent role).
@@ -296,6 +314,37 @@ pub async fn update_role(
 ) -> Result<Json<RoleWithPermissions>, (StatusCode, Json<RoleApiError>)> {
     check_permission(&auth, perm_constants::ROLES_EDIT)
         .map_err(|(s, j)| (s, Json(RoleApiError::new(&j.error, &j.message))))?;
+
+    // Carbon-89 P0: reserve the `tenant:` role prefix on rename as well.
+    if request
+        .name
+        .as_deref()
+        .is_some_and(|n| n.trim().get(..7).is_some_and(|p| p.eq_ignore_ascii_case("tenant:")))
+        && !auth.has_permission(perm_constants::SETTINGS_SYSTEM)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(RoleApiError::new(
+                "reserved_role_name",
+                "Role names starting with 'tenant:' are reserved for system administrators",
+            )),
+        ));
+    }
+
+    // Mythos f035: renaming a role into or out of `tenant:<id>` adds or drops
+    // that tenant claim for every bearer; the prefix reservation above only
+    // checked the NEW name, so renaming `tenant:a` → `x` silently unscoped them.
+    if let Some(ref new_name) = request.name {
+        crate::handlers::grant_authz::ensure_can_rename_role(
+            &auth,
+            &state.pool,
+            perm_constants::ROLES_EDIT,
+            *id,
+            new_name,
+        )
+        .await
+        .map_err(|g| (g.status, Json(RoleApiError::new(g.code, &g.message))))?;
+    }
 
     // NAN-2121: deny unless the caller holds every permission it is assigning to
     // the role (roles:edit is not authority to grant arbitrary privileges).

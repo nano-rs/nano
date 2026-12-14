@@ -1,0 +1,24 @@
+{
+  "id": "cisco_cts",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco CTS",
+  "description": "Google SecOps [CISCO_CTS] (SYSLOG + KV) — Cisco TelePresence System (CTS) call signaling syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 11:45:01 cts-room01.corp.internal cts_call[3120]: event=\"CALL_START\" call_id=\"cts-99101\" src_ip=\"10.42.1.15\" dst_ip=\"10.42.1.88\" protocol=\"SIP\" codec=\"H264\" user=\"confroom-a@corp.example\" status=\"CONNECTED\" bitrate_kbps=\"4096\"",
+    "<134>Nov 15 11:45:29 cts-room01.corp.internal cts_call[3120]: event=\"CALL_END\" call_id=\"cts-99101\" src_ip=\"10.42.1.15\" dst_ip=\"10.42.1.88\" protocol=\"SIP\" codec=\"H264\" user=\"confroom-a@corp.example\" status=\"COMPLETED\" bitrate_kbps=\"4096\"",
+    "<134>Nov 15 11:46:14 cts-room01.corp.internal cts_call[3120]: event=\"CALL_START\" call_id=\"cts-99102\" src_ip=\"10.42.2.20\" dst_ip=\"198.51.100.35\" protocol=\"SIP-TLS\" codec=\"H265\" user=\"exec-board@corp.example\" status=\"CONNECTED\" bitrate_kbps=\"6144\"",
+    "<134>Nov 15 11:46:48 cts-room01.corp.internal cts_call[3120]: event=\"CALL_REJECTED\" call_id=\"cts-99103\" src_ip=\"198.51.100.91\" dst_ip=\"10.42.1.15\" protocol=\"SIP\" codec=\"NONE\" user=\"unknown@external.example\" status=\"UNAUTHORIZED\" bitrate_kbps=\"0\"",
+    "<134>Nov 15 11:47:22 cts-room01.corp.internal cts_call[3120]: event=\"AUTH_SUCCESS\" call_id=\"cts-99104\" src_ip=\"10.10.2.40\" dst_ip=\"10.42.1.15\" protocol=\"HTTPS\" codec=\"NONE\" user=\"av_admin@corp.example\" status=\"AUTHENTICATED\" bitrate_kbps=\"0\"",
+    "<134>Nov 15 11:48:08 cts-room01.corp.internal cts_call[3120]: event=\"CALL_START\" call_id=\"cts-99105\" src_ip=\"10.42.3.12\" dst_ip=\"10.42.1.90\" protocol=\"H323\" codec=\"H264\" user=\"training-rm1@corp.example\" status=\"CONNECTED\" bitrate_kbps=\"2048\"",
+    "<134>Nov 15 11:48:45 cts-room01.corp.internal cts_call[3120]: event=\"CALL_END\" call_id=\"cts-99105\" src_ip=\"10.42.3.12\" dst_ip=\"10.42.1.90\" protocol=\"H323\" codec=\"H264\" user=\"training-rm1@corp.example\" status=\"COMPLETED\" bitrate_kbps=\"2048\""
+  ]
+}

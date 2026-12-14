@@ -1,0 +1,23 @@
+{
+  "id": "dell_os10_switch_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Dell Switch",
+  "description": "Google SecOps [DELL_SWITCH] (SYSLOG) — Dell EMC SmartFabric OS10 %AUTHMGR switch authentication syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 os10-leaf-01.corp.example.com dn_alm: Node.1-Unit.1:PRI [event], Dell EMC (OS10) %AUTHMGR_AUTH_SUCCESS: User adm_alice authenticated via ssh from 10.20.0.40",
+    "<132>Nov 28 14:22:07 os10-leaf-01.corp.example.com dn_alm: Node.1-Unit.1:PRI [event], Dell EMC (OS10) %AUTHMGR_AUTH_FAIL: User bob authentication failed via ssh from 203.0.113.77",
+    "<134>Nov 28 14:22:13 os10-leaf-01.corp.example.com dn_alm: Node.1-Unit.1:PRI [event], Dell EMC (OS10) %CLI_CMD_EXEC: User adm_alice executed command 'show bgp summary' from 10.20.0.40",
+    "<134>Nov 28 14:22:19 os10-leaf-02.corp.example.com dn_alm: Node.1-Unit.1:PRI [event], Dell EMC (OS10) %AUTHMGR_AUTH_SUCCESS: User adm_dave authenticated via ssh from 10.20.0.42",
+    "<132>Nov 28 14:22:25 os10-leaf-02.corp.example.com dn_alm: Node.1-Unit.1:PRI [event], Dell EMC (OS10) %AUTHMGR_AUTH_FAIL: User admin authentication failed via ssh from 192.0.2.88",
+    "<134>Nov 28 14:22:31 os10-leaf-01.corp.example.com dn_alm: Node.1-Unit.1:PRI [event], Dell EMC (OS10) %SYS_CONFIG_CHANGE: Running configuration saved by user adm_alice from 10.20.0.40",
+    "<134>Nov 28 14:22:38 os10-leaf-02.corp.example.com dn_alm: Node.1-Unit.1:PRI [event], Dell EMC (OS10) %AUTHMGR_LOGOUT: User adm_dave logged out via ssh from 10.20.0.42"
+  ]
+}

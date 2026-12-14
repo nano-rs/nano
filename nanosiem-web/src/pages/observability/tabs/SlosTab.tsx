@@ -26,6 +26,7 @@ import { BudgetBar } from '@/components/observability/charts';
 import { SloEditorDialog } from '@/components/observability/SloEditorDialog';
 import { cn } from '@/lib/utils';
 import { fmtAgo } from '@/components/observability/format';
+import { useAuth } from '@/contexts/AuthContext';
 import type { ObservabilityTabProps } from '../types';
 import { Term } from '@/components/ui/term';
 
@@ -47,6 +48,8 @@ const STATUS_TONE: Record<SloStatusExt, { dot: string; text: string; border: str
 const fmtPct = (v: number, digits = 2): string => `${v.toFixed(digits)}%`;
 
 export function SlosTab({ onOpenService }: ObservabilityTabProps) {
+  const { hasPermission } = useAuth();
+  const canManage = hasPermission('settings:system');
   const [slos, setSlos] = useState<Slo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -88,10 +91,13 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
   const handleDelete = useCallback(async () => {
     if (deleting == null) return;
     setDeleteBusy(true);
+    setError(null);
     try {
       await api.observability.deleteSlo(deleting.id);
       setDeleting(null);
       await load();
+    } catch (e) {
+      setError(e instanceof ApiClientError ? e.message : e instanceof Error ? e.message : String(e));
     } finally {
       setDeleteBusy(false);
     }
@@ -136,10 +142,12 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
         )}
         <span className="text-[11px] text-fg-4">· sorted by budget consumed</span>
         <div className="flex-1" />
-        <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
-          <Plus className="h-[13px] w-[13px]" />
-          New SLO
-        </Button>
+        {canManage && (
+          <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+            <Plus className="h-[13px] w-[13px]" />
+            New SLO
+          </Button>
+        )}
       </div>
 
       {error != null && (
@@ -160,10 +168,12 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
       ) : sorted.length === 0 && error == null ? (
         <div className="flex flex-col items-center gap-3 py-12 text-center">
           <span className="text-[12.5px] text-fg-3">No SLOs defined yet.</span>
-          <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
-            <Plus className="h-[13px] w-[13px] " />
-            Define your first SLO
-          </Button>
+          {canManage && (
+            <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+              <Plus className="h-[13px] w-[13px] " />
+              Define your first SLO
+            </Button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
@@ -292,22 +302,24 @@ export function SlosTab({ onOpenService }: ObservabilityTabProps) {
                 </div>
 
                 {/* actions */}
-                <div className="flex items-center justify-end gap-1 border-t border-border/50 pt-2">
-                  <button
-                    onClick={() => openEdit(s)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[10.5px] text-fg-3 hover:bg-fg/5 hover:text-fg"
-                  >
-                    <Pencil className="h-[11px] w-[11px]" />
-                    Edit
-                  </button>
-                  <button
-                    onClick={() => setDeleting(s)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[10.5px] text-fg-3 hover:bg-danger/10 hover:text-danger"
-                  >
-                    <Trash2 className="h-[11px] w-[11px]" />
-                    Delete
-                  </button>
-                </div>
+                {canManage && (
+                  <div className="flex items-center justify-end gap-1 border-t border-border/50 pt-2">
+                    <button
+                      onClick={() => openEdit(s)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[10.5px] text-fg-3 hover:bg-fg/5 hover:text-fg"
+                    >
+                      <Pencil className="h-[11px] w-[11px]" />
+                      Edit
+                    </button>
+                    <button
+                      onClick={() => setDeleting(s)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-1 text-[10.5px] text-fg-3 hover:bg-danger/10 hover:text-danger"
+                    >
+                      <Trash2 className="h-[11px] w-[11px]" />
+                      Delete
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}

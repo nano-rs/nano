@@ -1464,6 +1464,13 @@ fn build_list_sql(
 /// indicators. Distinct indicators per entity are collected via
 /// `arrayDistinct(arrayFlatten(groupArray(arrayFilter(…))))` over the per-row
 /// profile-resolved observable values. Stable order: first_seen ASC.
+///
+/// `hosts` drives the row's `worst_verdict`. On the ASSET axis it is the host
+/// spread of the entity's RAREST matched indicator across the environment
+/// (NAN-6140): the per-row `uniqExact(<host>)` is always 1 when grouping by
+/// host, which labelled every asset RARE. The per-indicator spread comes from a
+/// second index-pruned scan (same single WHERE + scope gate as the main scan,
+/// no PREWHERE) collapsed into a scalar `(indicators, host_counts)` tuple.
 fn build_pivot_sql(
     profile: &dyn SchemaProfile,
     observables: &[ResolvedObservable],
@@ -1507,11 +1514,33 @@ fn build_pivot_sql(
         ),
         _ => ("''".to_string(), "''".to_string()),
     };
+    let host = host_expr(profile);
+    let (spread_cte, hosts_expr) = match axis {
+        RetroAxis::Asset => (
+            format!(
+                "WITH (SELECT tuple(groupArray(_ind), groupArray(_ind_hosts)) FROM \
+                 (SELECT _ind, toUInt64(uniqExact(nullIf({host}, ''))) AS _ind_hosts \
+                 FROM {table} ARRAY JOIN {obs} AS _ind \
+                 WHERE timestamp BETWEEN '{start}' AND '{end}' AND {pred}{gate} \
+                 AND _ind IN ({values}) \
+                 GROUP BY _ind)) AS _ioc_spread ",
+                start = ts(&range.start),
+                end = ts(&range.end),
+                pred = predicate,
+                gate = scope_and(scope_predicate),
+            ),
+            format!(
+                "toUInt64(arrayMin(arrayMap(i -> tupleElement(_ioc_spread, 2)[indexOf(tupleElement(_ioc_spread, 1), i)], \
+                 arrayDistinct(arrayFlatten(groupArray(arrayFilter(x -> x IN ({values}), {obs}))))))) AS hosts"
+            ),
+        ),
+        _ => (String::new(), format!("uniqExact({host}) AS hosts")),
+    };
     format!(
-        "SELECT {entity} AS id, \
+        "{spread_cte}SELECT {entity} AS id, \
          any({ident_name}) AS ident_name, any({ident_dept}) AS ident_dept, \
          arrayDistinct(arrayFlatten(groupArray(arrayFilter(x -> x IN ({values}), {obs})))) AS inds, \
-         count() AS hits, uniqExact({host}) AS hosts, \
+         count() AS hits, {hosts_expr}, \
          formatDateTime(min(timestamp), '%Y-%m-%dT%H:%i:%sZ') AS first_seen, \
          formatDateTime(max(timestamp), '%Y-%m-%dT%H:%i:%sZ') AS last_seen \
          FROM {table} \
@@ -1521,7 +1550,6 @@ fn build_pivot_sql(
          ORDER BY first_seen ASC \
          LIMIT {fetch} OFFSET {offset}",
         entity = entity_expr,
-        host = host_expr(profile),
         start = ts(&range.start),
         end = ts(&range.end),
         pred = predicate,
@@ -1866,6 +1894,33 @@ mod tests {
     }
 
     #[test]
+    fn asset_pivot_hosts_is_rarest_indicator_spread_not_per_row_host() {
+        // NAN-6140: grouping by host made `uniqExact(host)` always 1, so every
+        // asset row banded RARE. ASSET `hosts` is the environment spread of the
+        // rarest matched indicator; USER keeps the per-entity host count.
+        let inds = vec!["1.2.3.4".to_string(), "evil.test".to_string()];
+        let obs = ocsf_obs();
+        let pred = SearchService::retro_match_predicate(&obs, &inds);
+        let asset_sql = build_pivot_sql(
+            &ocsf(), &obs, "ocsf_logs", RetroAxis::Asset, &pred, &inds, &range(), 0, 51, None,
+        );
+        assert!(asset_sql.starts_with("WITH (SELECT tuple(groupArray(_ind), groupArray(_ind_hosts))"), "got: {asset_sql}");
+        assert!(asset_sql.contains("GROUP BY _ind"), "got: {asset_sql}");
+        assert!(asset_sql.contains("AND _ind IN ('1.2.3.4', 'evil.test')"), "got: {asset_sql}");
+        assert!(asset_sql.contains("toUInt64(arrayMin(arrayMap(i -> tupleElement(_ioc_spread, 2)"), "got: {asset_sql}");
+        assert!(!asset_sql.contains("count() AS hits, uniqExact("), "got: {asset_sql}");
+        // Both scans: one WHERE with the time bound, no PREWHERE, no iLike.
+        assert_eq!(asset_sql.matches("WHERE timestamp BETWEEN").count(), 2, "got: {asset_sql}");
+        assert!(!asset_sql.contains("PREWHERE") && !asset_sql.contains("ilike"), "got: {asset_sql}");
+
+        let user_sql = build_pivot_sql(
+            &ocsf(), &obs, "ocsf_logs", RetroAxis::User, &pred, &inds, &range(), 0, 51, None,
+        );
+        assert!(!user_sql.contains("_ioc_spread"), "got: {user_sql}");
+        assert!(user_sql.contains("count() AS hits, uniqExact("), "got: {user_sql}");
+    }
+
+    #[test]
     fn pivot_sql_resolves_ocsf_entity_columns() {
         // NAN-1580: the asset/user pivot entity expressions resolve to OCSF
         // identity columns, never the raw UDM names.
@@ -1980,12 +2035,14 @@ mod tests {
         assert_eq!(list.matches(gate).count(), 1, "got: {list}");
         assert!(list.contains(&format!("AND {gate}")), "got: {list}");
 
-        // Pivot rollup (both axes): single scan, gated once.
-        for axis in [RetroAxis::Asset, RetroAxis::User] {
+        // Pivot rollup: every scan gated. USER is a single scan; ASSET adds the
+        // per-indicator spread scan (NAN-6140), which must carry the gate too.
+        for (axis, scans) in [(RetroAxis::Asset, 2), (RetroAxis::User, 1)] {
             let pivot = build_pivot_sql(
                 &udm(), &obs, "logs", axis, &pred, &inds, &range(), 0, 51, scope,
             );
-            assert_eq!(pivot.matches(gate).count(), 1, "axis {axis:?}: {pivot}");
+            assert_eq!(pivot.matches("FROM logs").count(), scans, "axis {axis:?}: {pivot}");
+            assert_eq!(pivot.matches(gate).count(), scans, "axis {axis:?}: {pivot}");
         }
 
         // NAN-5793: a multi-source deny renders the same bound form; no

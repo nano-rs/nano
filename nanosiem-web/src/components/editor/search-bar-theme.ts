@@ -50,9 +50,27 @@ export const searchBarTheme = EditorView.theme({
   '.cm-placeholder': {
     color: 'var(--muted-foreground)',
   },
-  // Hide gutters for search bar
   '.cm-gutters': {
-    display: 'none',
+    minHeight: '100%',
+    backgroundColor: 'color-mix(in srgb, var(--foreground) 2.5%, transparent)',
+    borderRight: '1px solid color-mix(in srgb, var(--border) 65%, transparent)',
+    color: 'color-mix(in srgb, var(--muted-foreground) 60%, transparent)',
+    fontSize: '11px',
+    fontVariantNumeric: 'tabular-nums',
+    userSelect: 'none',
+  },
+  '.cm-lineNumbers .cm-gutterElement': {
+    boxSizing: 'border-box',
+    minWidth: '32px',
+    padding: '0 8px',
+    lineHeight: '19px',
+    textAlign: 'right',
+    color: 'color-mix(in srgb, var(--muted-foreground) 60%, transparent)',
+  },
+  '.cm-lineNumbers .cm-activeLineGutter': {
+    backgroundColor: 'transparent',
+    color: 'color-mix(in srgb, var(--primary) 82%, var(--foreground))',
+    fontWeight: '600',
   },
 });
 

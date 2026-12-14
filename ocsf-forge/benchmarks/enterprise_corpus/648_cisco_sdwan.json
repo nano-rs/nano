@@ -1,0 +1,23 @@
+{
+  "id": "cisco_sdwan",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco vManage SD-WAN",
+  "description": "Google SecOps [CISCO_SDWAN] (JSON, SYSLOG) — Cisco vManage SD-WAN operational, BFD, OMP, and security JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"entry_time\": 1794744301000, \"vmanage_system_ip\": \"10.0.0.1\", \"system_ip\": \"10.0.1.12\", \"host_name\": \"vedge-branch02\", \"eventname\": \"omp-peer-state-change\", \"severity_level\": \"major\", \"component\": \"OMP\", \"message\": \"OMP peer 10.0.0.2 state changed to up\", \"vpn_id\": 10, \"src_ip\": \"10.50.1.12\", \"dst_ip\": \"10.50.2.20\", \"proto\": \"TCP\", \"action\": \"permit\"}",
+    "{\"entry_time\": 1794744329000, \"vmanage_system_ip\": \"10.0.0.1\", \"system_ip\": \"10.0.1.14\", \"host_name\": \"vedge-branch04\", \"eventname\": \"bfd-state-change\", \"severity_level\": \"critical\", \"component\": \"BFD\", \"message\": \"BFD session to 10.0.0.3 went down on biz-internet\", \"vpn_id\": 0, \"src_ip\": \"203.0.113.14\", \"dst_ip\": \"198.51.100.3\", \"proto\": \"UDP\", \"action\": \"drop\"}",
+    "{\"entry_time\": 1794744374000, \"vmanage_system_ip\": \"10.0.0.1\", \"system_ip\": \"10.0.1.12\", \"host_name\": \"vedge-branch02\", \"eventname\": \"security-firewall-drop\", \"severity_level\": \"medium\", \"component\": \"ZBFW\", \"message\": \"Zone-based firewall dropped unauthorized SSH\", \"vpn_id\": 10, \"src_ip\": \"10.50.1.44\", \"dst_ip\": \"10.50.9.10\", \"proto\": \"TCP\", \"action\": \"drop\"}",
+    "{\"entry_time\": 1794744408000, \"vmanage_system_ip\": \"10.0.0.1\", \"system_ip\": \"10.0.1.18\", \"host_name\": \"vedge-dc01\", \"eventname\": \"interface-state-change\", \"severity_level\": \"minor\", \"component\": \"VPN\", \"message\": \"Interface ge0/1 operational status up\", \"vpn_id\": 10, \"src_ip\": \"10.50.0.1\", \"dst_ip\": \"10.50.0.2\", \"proto\": \"TCP\", \"action\": \"permit\"}",
+    "{\"entry_time\": 1794744442000, \"vmanage_system_ip\": \"10.0.0.1\", \"system_ip\": \"10.0.1.15\", \"host_name\": \"vedge-branch05\", \"eventname\": \"ips-alert\", \"severity_level\": \"high\", \"component\": \"IPS\", \"message\": \"Snort IPS signature 1:41902 triggered\", \"vpn_id\": 10, \"src_ip\": \"198.51.100.88\", \"dst_ip\": \"10.50.5.12\", \"proto\": \"TCP\", \"action\": \"drop\"}",
+    "{\"entry_time\": 1794744488000, \"vmanage_system_ip\": \"10.0.0.1\", \"system_ip\": \"10.0.0.1\", \"host_name\": \"vmanage-hq01\", \"eventname\": \"user-login\", \"severity_level\": \"informational\", \"component\": \"AAA\", \"message\": \"User netadmin logged into vManage\", \"vpn_id\": 512, \"src_ip\": \"10.10.2.30\", \"dst_ip\": \"10.0.0.1\", \"proto\": \"TCP\", \"action\": \"permit\"}",
+    "{\"entry_time\": 1794744525000, \"vmanage_system_ip\": \"10.0.0.1\", \"system_ip\": \"10.0.1.14\", \"host_name\": \"vedge-branch04\", \"eventname\": \"bfd-state-change\", \"severity_level\": \"informational\", \"component\": \"BFD\", \"message\": \"BFD session to 10.0.0.3 restored\", \"vpn_id\": 0, \"src_ip\": \"203.0.113.14\", \"dst_ip\": \"198.51.100.3\", \"proto\": \"UDP\", \"action\": \"permit\"}"
+  ]
+}

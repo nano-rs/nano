@@ -1,0 +1,22 @@
+{
+  "id": "google_workspace_drive_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Google Workspace Drive",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Google Workspace Drive [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:01.112Z\",\"uniqueQualifier\":\"drv-0001\",\"applicationName\":\"drive\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"eve@corp.example.com\",\"profileId\":\"1005\"},\"ipAddress\":\"203.0.113.77\",\"events\":[{\"type\":\"access\",\"name\":\"download\",\"parameters\":[{\"name\":\"doc_title\",\"value\":\"Q4_M_and_A_Valuation.xlsx\"},{\"name\":\"doc_type\",\"value\":\"spreadsheet\"},{\"name\":\"visibility\",\"value\":\"private\"}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:05.224Z\",\"uniqueQualifier\":\"drv-0002\",\"applicationName\":\"drive\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"eve@corp.example.com\",\"profileId\":\"1005\"},\"ipAddress\":\"203.0.113.77\",\"events\":[{\"type\":\"acl_change\",\"name\":\"change_user_access\",\"parameters\":[{\"name\":\"doc_title\",\"value\":\"Customer_Database_Export.csv\"},{\"name\":\"target_user\",\"value\":\"external@drop.example.net\"},{\"name\":\"new_value\",\"multiValue\":[\"can_view\"]}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:10.336Z\",\"uniqueQualifier\":\"drv-0003\",\"applicationName\":\"drive\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"alice@corp.example.com\",\"profileId\":\"1001\"},\"ipAddress\":\"203.0.113.15\",\"events\":[{\"type\":\"acl_change\",\"name\":\"change_document_visibility\",\"parameters\":[{\"name\":\"doc_title\",\"value\":\"Public_Press_Release.docx\"},{\"name\":\"old_visibility\",\"value\":\"people_within_domain_with_link\"},{\"name\":\"visibility\",\"value\":\"people_with_link\"}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:15.448Z\",\"uniqueQualifier\":\"drv-0004\",\"applicationName\":\"drive\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"bob@corp.example.com\",\"profileId\":\"1002\"},\"ipAddress\":\"10.20.1.16\",\"events\":[{\"type\":\"access\",\"name\":\"edit\",\"parameters\":[{\"name\":\"doc_title\",\"value\":\"Incident_Response_Plan.gdoc\"},{\"name\":\"doc_type\",\"value\":\"document\"}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:20.560Z\",\"uniqueQualifier\":\"drv-0005\",\"applicationName\":\"drive\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"charlie@corp.example.com\",\"profileId\":\"1003\"},\"ipAddress\":\"10.20.1.18\",\"events\":[{\"type\":\"access\",\"name\":\"trash\",\"parameters\":[{\"name\":\"doc_title\",\"value\":\"Legacy_Audit_Logs.zip\"},{\"name\":\"doc_type\",\"value\":\"archive\"}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:25.672Z\",\"uniqueQualifier\":\"drv-0006\",\"applicationName\":\"drive\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"dave@corp.example.com\",\"profileId\":\"1004\"},\"ipAddress\":\"10.20.1.25\",\"events\":[{\"type\":\"access\",\"name\":\"create\",\"parameters\":[{\"name\":\"doc_title\",\"value\":\"Architecture_Diagram_v3.pdf\"},{\"name\":\"doc_type\",\"value\":\"pdf\"}]}]}"
+  ]
+}

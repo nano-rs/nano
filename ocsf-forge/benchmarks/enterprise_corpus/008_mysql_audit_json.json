@@ -1,0 +1,23 @@
+{
+  "id": "mysql_audit_json",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Mysql Audit JSON",
+  "description": "Enterprise databases storage mainframe ot telemetry (JSON) for Mysql Audit JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28 14:22:01\",\"id\":1001,\"class\":\"connection\",\"event\":\"connect\",\"connection_id\":412,\"account\":{\"user\":\"svc_app\",\"host\":\"10.20.3.12\"},\"login\":{\"user\":\"svc_app\",\"os\":\"\",\"ip\":\"10.20.3.12\",\"proxy\":\"\"},\"connection_data\":{\"connection_type\":\"ssl\",\"status\":0,\"db\":\"prod_billing\"}}",
+    "{\"timestamp\":\"2026-11-28 14:22:05\",\"id\":1002,\"class\":\"general\",\"event\":\"status\",\"connection_id\":412,\"account\":{\"user\":\"svc_app\",\"host\":\"10.20.3.12\"},\"login\":{\"user\":\"svc_app\",\"os\":\"\",\"ip\":\"10.20.3.12\",\"proxy\":\"\"},\"general_data\":{\"command\":\"Query\",\"sql_command\":\"select\",\"query\":\"SELECT id, amount, currency FROM invoices WHERE status='open' LIMIT 50\",\"status\":0}}",
+    "{\"timestamp\":\"2026-11-28 14:22:10\",\"id\":1003,\"class\":\"connection\",\"event\":\"connect\",\"connection_id\":413,\"account\":{\"user\":\"root\",\"host\":\"203.0.113.77\"},\"login\":{\"user\":\"root\",\"os\":\"\",\"ip\":\"203.0.113.77\",\"proxy\":\"\"},\"connection_data\":{\"connection_type\":\"tcp/ip\",\"status\":1045,\"db\":\"\"}}",
+    "{\"timestamp\":\"2026-11-28 14:22:15\",\"id\":1004,\"class\":\"general\",\"event\":\"status\",\"connection_id\":414,\"account\":{\"user\":\"alice\",\"host\":\"10.20.1.15\"},\"login\":{\"user\":\"alice\",\"os\":\"\",\"ip\":\"10.20.1.15\",\"proxy\":\"\"},\"general_data\":{\"command\":\"Query\",\"sql_command\":\"grant\",\"query\":\"GRANT SELECT ON prod_billing.* TO 'auditor'@'10.20.%'\",\"status\":0}}",
+    "{\"timestamp\":\"2026-11-28 14:22:20\",\"id\":1005,\"class\":\"table_access\",\"event\":\"read\",\"connection_id\":415,\"account\":{\"user\":\"eve\",\"host\":\"10.20.8.41\"},\"login\":{\"user\":\"eve\",\"os\":\"\",\"ip\":\"10.20.8.41\",\"proxy\":\"\"},\"table_access_data\":{\"db\":\"prod_billing\",\"table\":\"customer_pii\",\"query\":\"SELECT * FROM customer_pii INTO OUTFILE '/tmp/dump.csv'\",\"sql_command\":\"select\"}}",
+    "{\"timestamp\":\"2026-11-28 14:22:25\",\"id\":1006,\"class\":\"general\",\"event\":\"status\",\"connection_id\":415,\"account\":{\"user\":\"eve\",\"host\":\"10.20.8.41\"},\"login\":{\"user\":\"eve\",\"os\":\"\",\"ip\":\"10.20.8.41\",\"proxy\":\"\"},\"general_data\":{\"command\":\"Query\",\"sql_command\":\"drop_table\",\"query\":\"DROP TABLE prod_billing.audit_log\",\"status\":1142}}",
+    "{\"timestamp\":\"2026-11-28 14:22:30\",\"id\":1007,\"class\":\"connection\",\"event\":\"disconnect\",\"connection_id\":412,\"account\":{\"user\":\"svc_app\",\"host\":\"10.20.3.12\"},\"login\":{\"user\":\"svc_app\",\"os\":\"\",\"ip\":\"10.20.3.12\",\"proxy\":\"\"},\"connection_data\":{\"connection_type\":\"ssl\",\"status\":0,\"db\":\"prod_billing\"}}"
+  ]
+}

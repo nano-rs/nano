@@ -381,9 +381,15 @@ impl SearchService {
             if svc.is_empty() {
                 continue;
             }
+            let v = json_f64(row, "v");
+            let err_count = json_f64(row, "error_count");
+            let error_rate = if v > 0.0 { err_count / v } else { 0.0 };
+            let p95_ms = json_f64(row, "p95_ms");
             let point = serde_json::json!({
                 "t": json_str(row, "bucket"),
-                "v": json_f64(row, "v"),
+                "v": v,
+                "error_rate": error_rate,
+                "p95_ms": p95_ms,
             });
             sparklines.entry(svc).or_default().push(point);
         }

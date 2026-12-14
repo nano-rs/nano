@@ -7,7 +7,6 @@
 
 import { Term } from '@/components/ui/term';
 import { useMemo } from 'react';
-import { readSchemaFieldString } from '@/lib/schema-fields';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -26,9 +25,11 @@ import {
 import type { DetectionRule } from '@/lib/api/types';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
-import { useDetectionMatches, useRuleDispositionStats } from '@/hooks/use-api';
-import { parseUTCTimestamp } from '@/lib/date-utils';
-import { SEV_META, normalizeSeverity, primaryTactic, primaryTechnique, meanTimeToDetect, type MatchView } from './helpers';
+import { useRuleDispositionStats } from '@/hooks/use-api';
+import {
+  SEV_META, extractAllIps, hourlyTodayCounts, normalizeSeverity, primaryTactic, primaryTechnique, meanTimeToDetect, type MatchView,
+} from './helpers';
+
 import { LatencyPill } from './LatencyPill';
 
 // 28-day heat strip — identical algorithm to design-ref/matches-hero.jsx.
@@ -90,7 +91,7 @@ function HourlyStrip({
                 v === 0
                   ? 'color-mix(in srgb, var(--foreground) 8%, transparent)'
                   : `color-mix(in srgb, var(--primary) ${intensity * 100}%, transparent)`,
-              outline: isCurrent && v > 0 ? '1px solid var(--primary)' : 'none',
+              outline: isCurrent ? '1px solid var(--primary)' : 'none',
               outlineOffset: '0.5px',
             }}
           />
@@ -111,6 +112,13 @@ interface MatchesHeroProps {
   canEdit: boolean;
   canManageLifecycle: boolean;
   lifecyclePending: boolean;
+  /** Matches per UTC hour today from the matches response (`hourly_today`). */
+  hourlyToday?: number[];
+  /** Filter the Matches list to one entity (top firing identities). */
+  onSelectEntity?: (entityId: string) => void;
+  activeEntityId?: string | null;
+  /** Bumped after a disposition change so the FP tile refetches. */
+  dispositionRefreshKey?: number;
 }
 
 export function MatchesHero({
@@ -124,36 +132,19 @@ export function MatchesHero({
   canEdit,
   canManageLifecycle,
   lifecyclePending,
+  hourlyToday,
+  onSelectEntity,
+  activeEntityId = null,
+  dispositionRefreshKey = 0,
 }: MatchesHeroProps) {
   const sev = SEV_META[normalizeSeverity(rule.severity)];
   const tactic = primaryTactic(rule);
   const technique = primaryTechnique(rule);
 
-  // Today's hour-by-hour strip — query matches between [00:00 UTC today, now]
-  // and bucket client-side. We round `now` down to the minute so the React
-  // Query cache key stays stable across re-renders within the same minute.
-  const todayWindow = useMemo(() => {
-    const now = new Date();
-    now.setUTCSeconds(0, 0);
-    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    return { start_time: start.toISOString(), end_time: now.toISOString(), limit: 10000 };
-  }, []);
-  const { data: todayMatches } = useDetectionMatches(rule.id, todayWindow);
+  // Today's hour-by-hour strip (UTC) — the backend's `hourly_today`, no
+  // extra unbounded matches fetch.
   const currentHour = useMemo(() => new Date().getUTCHours(), []);
-  const hourly24 = useMemo<number[]>(() => {
-    const out = Array(24).fill(0);
-    const list = todayMatches?.matches || [];
-    for (const m of list) {
-      try {
-        const d = parseUTCTimestamp(m.detected_at);
-        const h = d.getUTCHours();
-        if (h >= 0 && h < 24) out[h] += 1;
-      } catch {
-        // skip unparseable timestamps
-      }
-    }
-    return out;
-  }, [todayMatches]);
+  const hourly24 = useMemo(() => hourlyTodayCounts(views, hourlyToday), [views, hourlyToday]);
   const todayTotal = hourly24.reduce((a, b) => a + b, 0);
 
   // 14-day baseline delta — `activity28d` is ordered [27d ago, …, 1d ago, today].
@@ -179,21 +170,15 @@ export function MatchesHero({
     return s.size;
   }, [views]);
 
-  const uniqueIps = useMemo(() => {
-    const s = new Set<string>();
-    // NAN-4903: source IP under either profile (`src_ip` / `src_endpoint.ip`).
-    for (const v of views) for (const e of v.events) {
-      const ip = readSchemaFieldString(e as Record<string, unknown>, 'srcIp');
-      if (ip) s.add(ip);
-    }
-    return s.size;
-  }, [views]);
+  // Every address the loaded matches name (src / dst / aggregate IP lists).
+  const uniqueIps = useMemo(() => extractAllIps(views.flatMap((v) => v.events)).length, [views]);
+  const partial = totalMatches > views.length;
 
   const alertRate = totalMatches > 0 ? ((alertsGenerated / totalMatches) * 100).toFixed(2) : '0.00';
   const mttd = useMemo(() => meanTimeToDetect(views), [views]);
 
   // NAN-498 — disposition rollup over the last 28d for the FP tile.
-  const { data: dispositionStats } = useRuleDispositionStats(rule.id, 28) as { data: import('@/lib/api/types').DispositionStatsResponse | null };
+  const { data: dispositionStats } = useRuleDispositionStats(rule.id, 28, dispositionRefreshKey) as { data: import('@/lib/api/types').DispositionStatsResponse | null };
   const fpDisplay = useMemo(() => {
     if (!dispositionStats) return null;
     const { false_positive: fp, total } = dispositionStats;
@@ -424,7 +409,7 @@ export function MatchesHero({
               >
                 {todayTotal > 0 ? todayTotal.toLocaleString() : '0'}
               </span>
-              <span className="text-[11px] text-muted-foreground">last 24h</span>
+              <span className="text-[11px] text-muted-foreground">today (UTC)</span>
             </div>
             <div className="mt-2.5">
               <HourlyStrip data={hourly24} height={36} currentHour={currentHour} />
@@ -434,7 +419,7 @@ export function MatchesHero({
               <span>06:00</span>
               <span>12:00</span>
               <span>18:00</span>
-              <span>now</span>
+              <span>23:00</span>
             </div>
           </div>
 
@@ -443,12 +428,15 @@ export function MatchesHero({
             <div className="flex items-center gap-1.5 font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
               <Users className="w-3 h-3" strokeWidth={2} />
               Top firing identities
-              <span className="ml-auto font-normal text-muted-foreground/70 normal-case tracking-normal text-[10.5px]">
-                {uniqueEntities} total
+              <span
+                className="ml-auto font-normal text-muted-foreground/70 normal-case tracking-normal text-[10.5px]"
+                title={partial ? `Counted over the latest ${views.length} of ${totalMatches.toLocaleString()} matches` : undefined}
+              >
+                {uniqueEntities} {partial ? `in latest ${views.length}` : 'total'}
               </span>
             </div>
             <div className="mt-2 flex flex-col gap-1.5">
-              <TopEntitiesList views={views} />
+              <TopEntitiesList views={views} onSelectEntity={onSelectEntity} activeEntityId={activeEntityId} />
             </div>
           </div>
 
@@ -492,12 +480,20 @@ export function MatchesHero({
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Unique IPs</span>
-                <span className="text-foreground tabular-nums">{uniqueIps}</span>
+                <span
+                  className="text-foreground tabular-nums"
+                  title={partial ? `Across the latest ${views.length} matches` : undefined}
+                >
+                  {uniqueIps}
+                </span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Last match</span>
-                <span className="text-foreground tabular-nums">
-                  {views[0] ? views[0].detectedAt.toISOString().slice(11, 19) : '—'}
+                <span
+                  className="text-foreground tabular-nums"
+                  title={views[0] ? views[0].detectedAt.toISOString() : undefined}
+                >
+                  {views[0] ? `${views[0].detectedAt.toISOString().replace('T', ' ').slice(0, 16)} UTC` : '—'}
                 </span>
               </div>
             </div>
@@ -508,8 +504,16 @@ export function MatchesHero({
   );
 }
 
-// Inline — not exported, trivial enough.
-function TopEntitiesList({ views }: { views: MatchView[] }) {
+// Inline — not exported, trivial enough. A row filters the Matches list.
+function TopEntitiesList({
+  views,
+  onSelectEntity,
+  activeEntityId,
+}: {
+  views: MatchView[];
+  onSelectEntity?: (entityId: string) => void;
+  activeEntityId?: string | null;
+}) {
   const counts = useMemo(() => {
     const m = new Map<string, { entity: MatchView['entity']; count: number }>();
     for (const v of views) {
@@ -539,7 +543,19 @@ function TopEntitiesList({ views }: { views: MatchView[] }) {
           : ent.entity.type === 'service' ? 'bg-primary'
           : 'bg-muted-foreground';
         return (
-          <div key={ent.entity.id} className="flex items-center gap-2 text-[11px] group cursor-pointer hover:bg-foreground/5 -mx-1 px-1 rounded">
+          <button
+            type="button"
+            key={ent.entity.id}
+            onClick={onSelectEntity ? () => onSelectEntity(ent.entity.id) : undefined}
+            disabled={!onSelectEntity}
+            aria-pressed={activeEntityId === ent.entity.id}
+            title={onSelectEntity ? `Show matches for ${ent.entity.label}` : ent.entity.label}
+            className={cn(
+              'w-full text-left flex items-center gap-2 text-[11px] group -mx-1 px-1 rounded border',
+              activeEntityId === ent.entity.id ? 'border-primary/50 bg-primary/[0.06]' : 'border-transparent',
+              onSelectEntity ? 'hover:bg-foreground/5' : 'cursor-default',
+            )}
+          >
             <span className={cn('w-[5px] h-[5px] rounded-full shrink-0', typeDot)} />
             <span className="font-mono text-foreground w-[130px] truncate">{ent.entity.label}</span>
             <div
@@ -552,7 +568,7 @@ function TopEntitiesList({ views }: { views: MatchView[] }) {
               />
             </div>
             <span className="font-mono text-foreground tabular-nums w-[42px] text-right">{ent.count}</span>
-          </div>
+          </button>
         );
       })}
     </>

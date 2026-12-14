@@ -257,13 +257,126 @@ impl LogSourceRepository {
 
         Ok(())
     }
+
+    /// Directly activate a log source in PostgreSQL after an external parser
+    /// engine (`ocsf-forge` / `nanostore`) hot-swaps a verified parser live,
+    /// without invoking legacy Vector staging or reload.
+    ///
+    /// Atomically activates the `log_sources` row AND records a new active
+    /// `log_source_versions` entry (`change_reason = "forged via ocsf-forge"`)
+    /// so `log_source_versions` remains the single source of truth for parser
+    /// history and rollback (NAN-6107 / B9).
+    pub async fn activate_forged(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+    ) -> Result<LogSource, LogSourceRepositoryError> {
+        self.activate_forged_with_actor(id, parser_vrl, None).await
+    }
+
+    /// Like [`Self::activate_forged`], additionally stamping `created_by` on
+    /// the newly inserted active `log_source_versions` snapshot.
+    pub async fn activate_forged_with_actor(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+        created_by: Option<Uuid>,
+    ) -> Result<LogSource, LogSourceRepositoryError> {
+        let mut tx = self.pool.begin().await?;
+
+        let row = sqlx::query(ACTIVATE_FORGED_LOG_SOURCE_SQL)
+            .bind(id)
+            .bind(parser_vrl)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| LogSourceRepositoryError::NotFound(id.to_string()))?;
+
+        let log_source = row_to_log_source(&row);
+
+        sqlx::query(DEACTIVATE_LOG_SOURCE_VERSIONS_SQL)
+            .bind(log_source.id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(INSERT_FORGED_LOG_SOURCE_VERSION_SQL)
+            .bind(log_source.id)
+            .bind(&log_source.parser_vrl)
+            .bind(&log_source.output_fields)
+            .bind(created_by)
+            .bind(FORGED_VERSION_CHANGE_REASON)
+            .bind(log_source.extension_vrl.as_deref())
+            .bind(log_source.extension_enabled)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(log_source)
+    }
 }
+
+/// Canonical `log_source_versions.change_reason` recorded when a parser is
+/// promoted via `ocsf-forge` (NAN-6107 / B9).
+pub const FORGED_VERSION_CHANGE_REASON: &str = "forged via ocsf-forge";
+
+const DEACTIVATE_LOG_SOURCE_VERSIONS_SQL: &str =
+    "UPDATE log_source_versions SET is_active = false \
+     WHERE log_source_id = $1 AND is_active = true";
+
+const INSERT_FORGED_LOG_SOURCE_VERSION_SQL: &str =
+    "INSERT INTO log_source_versions ( \
+         log_source_id, version_number, parser_vrl, output_fields, \
+         is_active, created_by, change_reason, reverted_from_version, \
+         extension_vrl, extension_enabled \
+     ) \
+     VALUES ( \
+         $1, \
+         (SELECT COALESCE(MAX(version_number), 0) + 1 \
+          FROM log_source_versions WHERE log_source_id = $1), \
+         $2, \
+         $3, \
+         true, \
+         $4, \
+         $5, \
+         NULL, \
+         $6, \
+         $7 \
+     )";
 
 /// See [`LogSourceRepository::mark_lifecycle_active`]. `deployed_at` and the
 /// trigger-set `updated_at` both take this statement's `NOW()`.
 const MARK_LIFECYCLE_ACTIVE_SQL: &str = "UPDATE log_sources SET lifecycle_status = 'active', \
      deployed_at = NOW(), first_deployed_at = COALESCE(first_deployed_at, CASE WHEN deployed_at IS NOT NULL THEN created_at ELSE NOW() END) \
      WHERE id = $1 AND lifecycle_status = 'draft'";
+
+/// See [`LogSourceRepository::activate_forged`]. Single-statement atomic activation
+/// strictly guarded on `lifecycle_status = 'draft'` (so already-active or intentionally
+/// disabled log sources can never be hijacked or silently re-enabled), ensuring
+/// `deployed_at` and the `log_sources_updated_at` trigger stamp the same `NOW()`,
+/// `first_deployed_at` preserves its immutable first-live anchor (NAN-5785), and
+/// non-empty compiled VRL/parser code is persisted into `parser_vrl`.
+const ACTIVATE_FORGED_LOG_SOURCE_SQL: &str = "UPDATE log_sources SET \
+     lifecycle_status = 'active', \
+     deployed = true, \
+     enabled = true, \
+     deployed_at = NOW(), \
+     first_deployed_at = COALESCE(first_deployed_at, CASE WHEN deployed_at IS NOT NULL THEN created_at ELSE NOW() END), \
+     validated = true, \
+     validation_error = NULL, \
+     parser_vrl = CASE WHEN NULLIF(BTRIM($2::text), '') IS NOT NULL THEN $2::text ELSE parser_vrl END \
+     WHERE id = $1 AND lifecycle_status = 'draft' AND COALESCE(kind, 'log') <> 'enrichment' \
+     RETURNING id, name, description, namespace, timezone, source_type, \
+         parser_vrl, output_fields, category, vendor, product, icon, color, \
+         match_field, match_pattern, match_values, \
+         validated, validation_error, deployed, deployed_at, enabled, \
+         lifecycle_status, \
+         stale_alert_enabled, stale_threshold_minutes, \
+         sampling_ratio, sampling_exclude_condition, \
+         extension_vrl, extension_enabled, \
+         kind, enrich_kind, enrich_source, target_table, normalize_vrl, \
+         source_parser_repository_id, source_parser_path, source_parser_linked, \
+         dispatch_source_config_id, \
+         created_at, updated_at";
 
 #[cfg(test)]
 mod lifecycle_sql_tests {
@@ -273,5 +386,36 @@ mod lifecycle_sql_tests {
         assert!(sql.contains("deployed_at = NOW()"), "{sql}");
         assert!(sql.contains("lifecycle_status = 'draft'"), "only drafts flip: {sql}");
         assert!(sql.contains("first_deployed_at = COALESCE(first_deployed_at,"), "{sql}");
+    }
+
+    #[test]
+    fn activating_a_forged_source_flips_all_live_flags_atomically() {
+        let sql = super::ACTIVATE_FORGED_LOG_SOURCE_SQL;
+        assert!(sql.contains("lifecycle_status = 'active'"), "{sql}");
+        assert!(sql.contains("deployed = true"), "{sql}");
+        assert!(sql.contains("enabled = true"), "{sql}");
+        assert!(sql.contains("deployed_at = NOW()"), "{sql}");
+        assert!(sql.contains("validated = true"), "{sql}");
+        assert!(sql.contains("validation_error = NULL"), "{sql}");
+        assert!(sql.contains("first_deployed_at = COALESCE(first_deployed_at,"), "{sql}");
+        assert!(sql.contains("parser_vrl = CASE WHEN NULLIF(BTRIM($2::text), '') IS NOT NULL"), "{sql}");
+        assert!(sql.contains("lifecycle_status = 'draft'"), "must not hijack active/disabled sources: {sql}");
+        assert!(sql.contains("COALESCE(kind, 'log') <> 'enrichment'"), "{sql}");
+    }
+
+    #[test]
+    fn activating_a_forged_source_inserts_active_log_source_version() {
+        assert_eq!(super::FORGED_VERSION_CHANGE_REASON, "forged via ocsf-forge");
+        let deactivate = super::DEACTIVATE_LOG_SOURCE_VERSIONS_SQL;
+        assert!(deactivate.contains("UPDATE log_source_versions SET is_active = false"), "{deactivate}");
+        assert!(deactivate.contains("WHERE log_source_id = $1"), "{deactivate}");
+
+        let insert = super::INSERT_FORGED_LOG_SOURCE_VERSION_SQL;
+        assert!(insert.contains("INSERT INTO log_source_versions"), "{insert}");
+        assert!(insert.contains("COALESCE(MAX(version_number), 0) + 1"), "{insert}");
+        assert!(insert.contains("parser_vrl"), "{insert}");
+        assert!(insert.contains("created_by"), "{insert}");
+        assert!(insert.contains("change_reason"), "{insert}");
+        assert!(insert.contains("is_active"), "{insert}");
     }
 }

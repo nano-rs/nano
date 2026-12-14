@@ -1,0 +1,25 @@
+{
+  "id": "quest_ad",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Quest Active Directory",
+  "description": "Google SecOps [QUEST_AD] (CEF SYSLOG + JSON) — Quest Change Auditor for Active Directory CEF syslog with JSON change details",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3001,
+    3006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:30:00 ca-coord.corp.internal CEF:0|Quest|Change Auditor|7.4|AD_USER_MOD|Active Directory User Modified|5|rt=Nov 15 2026 12:30:00 UTC suser=CORP\\secadmin duser=CORP\\alice src=10.14.2.11 dst=10.10.0.10 dhost=DC01.corp.internal outcome=Success msg={\"object\":\"CN=alice,OU=Users,DC=corp,DC=example\",\"attribute\":\"memberOf\",\"action\":\"Add\"}",
+    "<134>Nov 15 12:33:00 ca-coord.corp.internal CEF:0|Quest|Change Auditor|7.4|AD_GRP_ADD|Security Group Member Added|7|rt=Nov 15 2026 12:33:00 UTC suser=CORP\\secadmin duser=CORP\\bob src=10.14.2.12 dst=10.10.0.10 dhost=DC01.corp.internal outcome=Success msg={\"object\":\"CN=bob,OU=Users,DC=corp,DC=example\",\"attribute\":\"member\",\"action\":\"Add\"}",
+    "<134>Nov 15 12:36:00 ca-coord.corp.internal CEF:0|Quest|Change Auditor|7.4|AD_PWD_RESET|User Password Reset|6|rt=Nov 15 2026 12:36:00 UTC suser=CORP\\secadmin duser=CORP\\carol src=10.14.2.13 dst=10.10.0.10 dhost=DC01.corp.internal outcome=Success msg={\"object\":\"CN=carol,OU=Users,DC=corp,DC=example\",\"attribute\":\"unicodePwd\",\"action\":\"Reset\"}",
+    "<134>Nov 15 12:39:00 ca-coord.corp.internal CEF:0|Quest|Change Auditor|7.4|AD_USER_CREATE|User Account Created|5|rt=Nov 15 2026 12:39:00 UTC suser=CORP\\secadmin duser=CORP\\dave src=10.14.2.14 dst=10.10.0.10 dhost=DC01.corp.internal outcome=Success msg={\"object\":\"CN=dave,OU=Users,DC=corp,DC=example\",\"attribute\":\"userAccountControl\",\"action\":\"Create\"}",
+    "<134>Nov 15 12:42:00 ca-coord.corp.internal CEF:0|Quest|Change Auditor|7.4|AD_GPO_MOD|Group Policy Object Modified|8|rt=Nov 15 2026 12:42:00 UTC suser=CORP\\secadmin duser=CORP\\eve src=10.14.2.15 dst=10.10.0.10 dhost=DC01.corp.internal outcome=Success msg={\"object\":\"CN=eve,OU=Users,DC=corp,DC=example\",\"attribute\":\"gPCFileSysPath\",\"action\":\"Modify\"}",
+    "<134>Nov 15 12:45:00 ca-coord.corp.internal CEF:0|Quest|Change Auditor|7.4|AD_ACCT_LOCK|Account Locked Out|6|rt=Nov 15 2026 12:45:00 UTC suser=CORP\\secadmin duser=CORP\\frank src=10.14.2.16 dst=10.10.0.10 dhost=DC01.corp.internal outcome=Success msg={\"object\":\"CN=frank,OU=Users,DC=corp,DC=example\",\"attribute\":\"lockoutTime\",\"action\":\"Lock\"}",
+    "<134>Nov 15 12:48:00 ca-coord.corp.internal CEF:0|Quest|Change Auditor|7.4|AD_SPN_MOD|Service Principal Name Modified|7|rt=Nov 15 2026 12:48:00 UTC suser=CORP\\secadmin duser=CORP\\grace src=10.14.2.17 dst=10.10.0.10 dhost=DC01.corp.internal outcome=Success msg={\"object\":\"CN=grace,OU=Users,DC=corp,DC=example\",\"attribute\":\"servicePrincipalName\",\"action\":\"Add\"}"
+  ]
+}

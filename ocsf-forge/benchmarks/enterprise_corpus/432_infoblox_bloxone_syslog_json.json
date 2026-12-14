@@ -1,0 +1,23 @@
+{
+  "id": "infoblox_bloxone_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "BloxOne Threat Defense",
+  "description": "Google SecOps [BLOXONE] (SYSLOG + JSON) — Infoblox BloxOne Threat Defense DNS query/RPZ RFC 5424 syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.112Z bloxone-dfp-01 bloxone - - - {\"event_time\":\"2026-11-28T14:22:01.112Z\",\"qname\":\"api.example.com.\",\"qtype\":\"A\",\"rcode\":\"NOERROR\",\"rip\":\"10.20.1.15\",\"policy_action\":\"Allow\",\"policy_name\":\"Corp-Default-DNS\",\"threat_class\":\"\",\"device\":\"wkstn-alice\",\"network\":\"HQ-Boston\"}",
+    "<132>1 2026-11-28T14:22:07.405Z bloxone-dfp-01 bloxone - - - {\"event_time\":\"2026-11-28T14:22:07.405Z\",\"qname\":\"c2-node.example.net.\",\"qtype\":\"A\",\"rcode\":\"NXDOMAIN\",\"rip\":\"10.20.8.41\",\"policy_action\":\"Block\",\"policy_name\":\"Threat-Feed-Block\",\"threat_class\":\"MalwareC2\",\"device\":\"wkstn-eve\",\"network\":\"HQ-Boston\"}",
+    "<134>1 2026-11-28T14:22:13.819Z bloxone-dfp-01 bloxone - - - {\"event_time\":\"2026-11-28T14:22:13.819Z\",\"qname\":\"cdn.example.org.\",\"qtype\":\"AAAA\",\"rcode\":\"NOERROR\",\"rip\":\"10.20.1.18\",\"policy_action\":\"Allow\",\"policy_name\":\"Corp-Default-DNS\",\"threat_class\":\"\",\"device\":\"wkstn-carol\",\"network\":\"Branch-SFO\"}",
+    "<132>1 2026-11-28T14:22:19.224Z bloxone-dfp-01 bloxone - - - {\"event_time\":\"2026-11-28T14:22:19.224Z\",\"qname\":\"verify-sso.example.net.\",\"qtype\":\"A\",\"rcode\":\"NOERROR\",\"rip\":\"10.20.2.21\",\"policy_action\":\"Redirect\",\"policy_name\":\"Phishing-Sinkhole\",\"threat_class\":\"Phishing\",\"device\":\"wkstn-bob\",\"network\":\"HQ-Boston\"}",
+    "<134>1 2026-11-28T14:22:25.630Z bloxone-dfp-01 bloxone - - - {\"event_time\":\"2026-11-28T14:22:25.630Z\",\"qname\":\"_dmarc.example.com.\",\"qtype\":\"TXT\",\"rcode\":\"NOERROR\",\"rip\":\"10.20.2.25\",\"policy_action\":\"Allow\",\"policy_name\":\"Corp-Default-DNS\",\"threat_class\":\"\",\"device\":\"wkstn-dave\",\"network\":\"Branch-LON\"}",
+    "<132>1 2026-11-28T14:22:31.015Z bloxone-dfp-01 bloxone - - - {\"event_time\":\"2026-11-28T14:22:31.015Z\",\"qname\":\"a8f912c0.tunnel.example.net.\",\"qtype\":\"TXT\",\"rcode\":\"REFUSED\",\"rip\":\"10.20.4.12\",\"policy_action\":\"Block\",\"policy_name\":\"DNS-Exfil-Protection\",\"threat_class\":\"DataExfiltration\",\"device\":\"wkstn-frank\",\"network\":\"HQ-Boston\"}",
+    "<134>1 2026-11-28T14:22:38.901Z bloxone-dfp-01 bloxone - - - {\"event_time\":\"2026-11-28T14:22:38.901Z\",\"qname\":\"mail.example.com.\",\"qtype\":\"MX\",\"rcode\":\"NOERROR\",\"rip\":\"10.20.1.32\",\"policy_action\":\"Allow\",\"policy_name\":\"Corp-Default-DNS\",\"threat_class\":\"\",\"device\":\"wkstn-grace\",\"network\":\"Branch-SFO\"}"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "id": "splunk_vmw_syslog",
+  "category": "cat1_syslog_network",
+  "vendor": "VMW Syslog (Splunk Attack Data)",
+  "description": "Sanitized real enterprise attack telemetry imported from splunk/attack_data (sourcetype=vmw-syslog, Apache-2.0).",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "splunk/attack_data",
+  "source_license": "Apache-2.0",
+  "source_commit": "dee658ae32f156770a85f1b50395158a961738de",
+  "source_path": "datasets/attack_techniques/T1078/esxi_external_root_login/esxi_external_root_login.log",
+  "samples": [
+    "Jul  7 18:54:48 192.168.8.233 2025-07-07T18:53:37.663Z localhost.localdomain shell[1798020]: [root]: esxcli system settings encryption set --require-exec-installed-only=1",
+    "May  9 17:31:14 192.168.8.233 2025-05-09T17:29:25.617Z localhost.lan Hostd[263192]: [Originator@6876 sub=Vimsvc.ha-eventmgr opID=esxui-b0e6-6aa3 sid=528237a6] Event 1436 : User root@203.0.113.197 logged in as Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+    "May  6 14:35:04 192.168.8.233 2025-05-06T14:35:04.373Z localhost.localdomain shell[288199]: [root]: esxcli --formatter=csv --format-param=fields=\"WorldID,DisplayName\" vm process list | tail -n +2 | awk -F',' '{system(\"esxcli vm process kill --type=force --world-id=\" $1)}'",
+    "May  7 15:03:39 192.168.8.233 2025-05-07T15:03:38.528Z localhost.localdomain shell[264180]: [root]: esxcli vm process list",
+    "May  6 14:12:48 192.168.8.233 2025-05-06T14:12:47.952Z localhost.localdomain shell[288199]: [root]: for wid in $(esxcli vm process list | grep \"World ID\" | awk '{print $3}'); do",
+    "May 12 19:40:22 192.168.8.233 2025-05-12T19:38:34.990Z localhost.lan Hostd[263201]: [Originator@6876 sub=Vimsvc.ha-eventmgr opID=esxui-1800-833c sid=52743bc3] Event 3237 : User root@192.168.196.95 logged in as Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+    "Jul  7 18:53:45 192.168.8.233 2025-07-07T18:52:34.673Z localhost.localdomain shell[1798020]: [root]: esxcli system settings encryption set -e 1",
+    "May  9 17:28:21 192.168.8.233 2025-05-09T17:26:32.785Z localhost.lan Hostd[263187]: [Originator@6876 sub=Vimsvc.ha-eventmgr opID=esxui-487b-6a6d sid=52d4be3b] Event 1435 : User root@192.168.196.95 logged in as Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "ciena_saos_router_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Ciena Router logs",
+  "description": "Google SecOps [CIENA_ROUTER] (SYSLOG) — Ciena SAOS carrier router userAuth AAA syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ciena-5160-01.corp.example.com userAuth: INFO User netops_alice authenticated via TACACS+ from 10.20.0.40 over SSH (privilege=super)",
+    "<132>Nov 28 14:22:07 ciena-5160-01.corp.example.com userAuth: WARNING User bob authentication failed via TACACS+ from 203.0.113.77 over SSH",
+    "<134>Nov 28 14:22:13 ciena-5160-01.corp.example.com userAuth: INFO User netops_carol authenticated via RADIUS from 10.20.0.45 over NETCONF (privilege=admin)",
+    "<132>Nov 28 14:22:19 ciena-5160-02.corp.example.com userAuth: ERROR User admin authentication failed via local from 192.0.2.88 over SSH (max retries)",
+    "<134>Nov 28 14:22:25 ciena-5160-02.corp.example.com userAuth: INFO User netops_dave authenticated via TACACS+ from 10.20.0.42 over SSH (privilege=super)",
+    "<134>Nov 28 14:22:31 ciena-5160-01.corp.example.com userAuth: INFO User netops_alice logged out from 10.20.0.40 over SSH",
+    "<132>Nov 28 14:22:38 ciena-5160-02.corp.example.com userAuth: WARNING User eve authorization denied for command 'configuration save' from 10.20.8.41"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "wordpress_cms",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "WordPress",
+  "description": "Google SecOps [WORDPRESS_CMS] (JSON) — WordPress WP Activity Log (WSAL) CMS security audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"Timestamp\":\"2026-11-15T08:00:05Z\",\"EventID\":1000,\"Severity\":\"Informational\",\"Object\":\"user\",\"EventType\":\"login\",\"Username\":\"a.morgan\",\"CurrentUserRoles\":[\"administrator\"],\"ClientIP\":\"198.51.100.34\",\"UserAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"SiteURL\":\"https://www.corp.example\",\"PostTitle\":\"\",\"PluginName\":\"\",\"Message\":\"User logged in to WordPress dashboard\"}",
+    "{\"Timestamp\":\"2026-11-16T08:05:18Z\",\"EventID\":1002,\"Severity\":\"Medium\",\"Object\":\"user\",\"EventType\":\"failed-login\",\"Username\":\"b.patel\",\"CurrentUserRoles\":[\"unknown\"],\"ClientIP\":\"198.51.100.52\",\"UserAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"SiteURL\":\"https://www.corp.example\",\"PostTitle\":\"\",\"PluginName\":\"\",\"Message\":\"Failed login attempt with invalid password\"}",
+    "{\"Timestamp\":\"2026-11-17T08:10:31Z\",\"EventID\":5001,\"Severity\":\"High\",\"Object\":\"plugin\",\"EventType\":\"activated\",\"Username\":\"c.rivera\",\"CurrentUserRoles\":[\"administrator\"],\"ClientIP\":\"198.51.100.74\",\"UserAgent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"SiteURL\":\"https://www.corp.example\",\"PostTitle\":\"\",\"PluginName\":\"wp-file-manager\",\"Message\":\"Activated plugin wp-file-manager\"}",
+    "{\"Timestamp\":\"2026-11-18T08:15:44Z\",\"EventID\":2001,\"Severity\":\"Low\",\"Object\":\"post\",\"EventType\":\"published\",\"Username\":\"d.kim\",\"CurrentUserRoles\":[\"editor\"],\"ClientIP\":\"198.51.100.99\",\"UserAgent\":\"curl/8.9.1\",\"SiteURL\":\"https://www.corp.example\",\"PostTitle\":\"Q4 Investor Update\",\"PluginName\":\"\",\"Message\":\"Published new post Q4 Investor Update\"}",
+    "{\"Timestamp\":\"2026-11-19T08:20:57Z\",\"EventID\":4002,\"Severity\":\"High\",\"Object\":\"user\",\"EventType\":\"modified\",\"Username\":\"e.vance\",\"CurrentUserRoles\":[\"administrator\"],\"ClientIP\":\"198.51.100.118\",\"UserAgent\":\"Python-urllib/3.12\",\"SiteURL\":\"https://www.corp.example\",\"PostTitle\":\"\",\"PluginName\":\"\",\"Message\":\"Changed user role from subscriber to administrator\"}",
+    "{\"Timestamp\":\"2026-11-15T08:25:11Z\",\"EventID\":5005,\"Severity\":\"Medium\",\"Object\":\"theme\",\"EventType\":\"activated\",\"Username\":\"f.okonkwo\",\"CurrentUserRoles\":[\"administrator\"],\"ClientIP\":\"198.51.100.140\",\"UserAgent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"SiteURL\":\"https://www.corp.example\",\"PostTitle\":\"\",\"PluginName\":\"corp-theme-2026\",\"Message\":\"Activated new site theme\"}",
+    "{\"Timestamp\":\"2026-11-16T08:30:24Z\",\"EventID\":6004,\"Severity\":\"High\",\"Object\":\"system\",\"EventType\":\"modified\",\"Username\":\"g.chen\",\"CurrentUserRoles\":[\"administrator\"],\"ClientIP\":\"198.51.100.175\",\"UserAgent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"SiteURL\":\"https://www.corp.example\",\"PostTitle\":\"\",\"PluginName\":\"\",\"Message\":\"Updated site URL and WordPress core settings\"}"
+  ]
+}

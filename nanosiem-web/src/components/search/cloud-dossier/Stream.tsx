@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react';
 import { List, Search, Filter as FilterIcon, Copy, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import type { CloudDossierStreamEvent } from '@/lib/api/types';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import type { SchemaFieldMap, SchemaProfileId } from '@/lib/schema-fields';
@@ -369,9 +370,12 @@ function EventRow({
   );
   const doCopy = (label: string, text: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    void navigator.clipboard?.writeText(text);
-    setCopied(label);
-    setTimeout(() => setCopied(null), 1200);
+    void copyText(text).then((ok) => {
+      if (ok) {
+        setCopied(label);
+        setTimeout(() => setCopied(null), 1200);
+      }
+    });
   };
   const summaryEntries = Object.entries(ev.summary ?? {}) as [string, unknown][];
 

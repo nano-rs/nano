@@ -1,0 +1,22 @@
+{
+  "id": "azure_firewall_diagnostic_json",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Azure Firewall Diagnostic",
+  "description": "Enterprise network firewall sase routing telemetry (JSON) for Azure Firewall Diagnostic [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01.112Z\",\"category\":\"AZFWNetworkRule\",\"operationName\":\"AzureFirewallNetworkRuleLog\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/NET-RG/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/AZFW-PROD-01\",\"properties\":{\"Protocol\":\"TCP\",\"SourceIp\":\"10.20.4.18\",\"SourcePort\":51422,\"DestinationIp\":\"198.51.100.44\",\"DestinationPort\":443,\"Action\":\"Allow\",\"Policy\":\"prod-fw-policy\",\"RuleCollectionGroup\":\"DefaultNetworkRuleCollectionGroup\",\"RuleCollection\":\"Allow-Egress\",\"Rule\":\"Allow-HTTPS\"}}",
+    "{\"time\":\"2026-11-28T14:22:05.224Z\",\"category\":\"AZFWNetworkRule\",\"operationName\":\"AzureFirewallNetworkRuleLog\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/NET-RG/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/AZFW-PROD-01\",\"properties\":{\"Protocol\":\"TCP\",\"SourceIp\":\"203.0.113.77\",\"SourcePort\":48210,\"DestinationIp\":\"198.51.100.12\",\"DestinationPort\":22,\"Action\":\"Deny\",\"Policy\":\"prod-fw-policy\",\"RuleCollectionGroup\":\"DefaultNetworkRuleCollectionGroup\",\"RuleCollection\":\"Deny-Inbound\",\"Rule\":\"Deny-SSH\"}}",
+    "{\"time\":\"2026-11-28T14:22:10.336Z\",\"category\":\"AZFWApplicationRule\",\"operationName\":\"AzureFirewallApplicationRuleLog\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/NET-RG/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/AZFW-PROD-01\",\"properties\":{\"Protocol\":\"HTTPS\",\"SourceIp\":\"10.20.5.33\",\"SourcePort\":50100,\"DestinationPort\":443,\"Fqdn\":\"c2.example.net\",\"TargetUrl\":\"https://c2.example.net/beacon\",\"Action\":\"Deny\",\"Policy\":\"prod-fw-policy\",\"RuleCollection\":\"Block-ThreatIntel\",\"Rule\":\"Deny-Malicious-FQDN\"}}",
+    "{\"time\":\"2026-11-28T14:22:15.448Z\",\"category\":\"AZFWDnsQuery\",\"operationName\":\"AzureFirewallDnsProxyLog\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/NET-RG/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/AZFW-PROD-01\",\"properties\":{\"Protocol\":\"UDP\",\"SourceIp\":\"10.20.4.15\",\"SourcePort\":53011,\"QueryName\":\"api.example.com.\",\"QueryType\":\"A\",\"ResponseCode\":\"NOERROR\",\"RequestSize\":44,\"ResponseSize\":60}}",
+    "{\"time\":\"2026-11-28T14:22:20.560Z\",\"category\":\"AZFWIdpsSignature\",\"operationName\":\"AzureFirewallIdpsLog\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/NET-RG/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/AZFW-PROD-01\",\"properties\":{\"Protocol\":\"TCP\",\"SourceIp\":\"10.20.5.33\",\"SourcePort\":49880,\"DestinationIp\":\"203.0.113.199\",\"DestinationPort\":8080,\"Action\":\"Drop\",\"SignatureId\":2034101,\"Description\":\"ET MALWARE Cobalt Strike Beacon\",\"Severity\":1}}",
+    "{\"time\":\"2026-11-28T14:22:25.672Z\",\"category\":\"AZFWNetworkRule\",\"operationName\":\"AzureFirewallNetworkRuleLog\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/NET-RG/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/AZFW-PROD-01\",\"properties\":{\"Protocol\":\"TCP\",\"SourceIp\":\"10.20.3.12\",\"SourcePort\":47210,\"DestinationIp\":\"10.20.9.20\",\"DestinationPort\":5432,\"Action\":\"Allow\",\"Policy\":\"prod-fw-policy\",\"RuleCollection\":\"Allow-App-DB\",\"Rule\":\"Allow-Postgres\"}}"
+  ]
+}

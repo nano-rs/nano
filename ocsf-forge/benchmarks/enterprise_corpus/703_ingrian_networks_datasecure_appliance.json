@@ -1,0 +1,23 @@
+{
+  "id": "ingrian_networks_datasecure_appliance",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Ingrian Networks DataSecure Appliance",
+  "description": "Google SecOps [INGRIAN_NETWORKS_DATASECURE_APPLIANCE] (Syslog) — Ingrian Networks (Thales) DataSecure HSM key and audit syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 13:20:01 datasecure-01.corp.internal NAE[4120]: [2026-11-15 13:20:01] User=svc_app_db ClientIP=10.20.4.12 Operation=Encrypt KeyName=aes256-pii-key01 Status=Success Msg=\"Key operation completed\"",
+    "<134>Nov 15 13:20:29 datasecure-01.corp.internal NAE[4120]: [2026-11-15 13:20:29] User=svc_app_db ClientIP=10.20.4.12 Operation=Decrypt KeyName=aes256-pii-key01 Status=Success Msg=\"Key operation completed\"",
+    "<134>Nov 15 13:21:14 datasecure-01.corp.internal NAE[4120]: [2026-11-15 13:21:14] User=hsm_admin ClientIP=10.10.2.40 Operation=KeyRotate KeyName=aes256-card-key02 Status=Success Msg=\"Generated key version 4\"",
+    "<134>Nov 15 13:21:48 datasecure-01.corp.internal NAE[4120]: [2026-11-15 13:21:48] User=svc_legacy ClientIP=10.20.9.18 Operation=Decrypt KeyName=aes256-pii-key01 Status=Denied Msg=\"Client not authorized for key\"",
+    "<134>Nov 15 13:22:22 datasecure-01.corp.internal NAE[4120]: [2026-11-15 13:22:22] User=hsm_admin ClientIP=10.10.2.40 Operation=AdminLogin KeyName=management Status=Success Msg=\"MFA verified session established\"",
+    "<134>Nov 15 13:23:08 datasecure-01.corp.internal NAE[4120]: [2026-11-15 13:23:08] User=unknown ClientIP=10.20.9.99 Operation=AdminLogin KeyName=management Status=Failure Msg=\"Invalid client certificate\"",
+    "<134>Nov 15 13:23:45 datasecure-01.corp.internal NAE[4120]: [2026-11-15 13:23:45] User=svc_backup ClientIP=10.20.8.10 Operation=WrapKey KeyName=rsa4096-wrap-01 Status=Success Msg=\"Backup key wrapped\""
+  ]
+}

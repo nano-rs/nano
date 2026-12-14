@@ -1,0 +1,25 @@
+{
+  "id": "okta_access_gateway",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Okta Access Gateway",
+  "description": "Google SecOps [OKTA_ACCESS_GATEWAY] (SYSLOG + KV) — Okta Access Gateway syslog KV reverse-proxy SSO access logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3003,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 11:10:00 oag-node01.corp.internal oag-audit: ts=\"2026-11-15T11:10:00Z\" event=\"OAG_APP_ACCESS\" user=\"alice@corp.example\" app=\"erp.corp.example\" src_ip=\"198.51.100.11\" method=\"GET\" uri=\"/finance/ledger\" status=\"200\" session_id=\"oag-s-4401\" result=\"ALLOW\"",
+    "<134>Nov 15 11:13:00 oag-node01.corp.internal oag-audit: ts=\"2026-11-15T11:13:00Z\" event=\"OAG_AUTH_SUCCESS\" user=\"bob@corp.example\" app=\"erp.corp.example\" src_ip=\"198.51.100.12\" method=\"POST\" uri=\"/sso/acs\" status=\"302\" session_id=\"oag-s-4402\" result=\"ALLOW\"",
+    "<134>Nov 15 11:16:00 oag-node01.corp.internal oag-audit: ts=\"2026-11-15T11:16:00Z\" event=\"OAG_AUTH_DENIED\" user=\"carol@corp.example\" app=\"hr-legacy.corp.example\" src_ip=\"198.51.100.13\" method=\"GET\" uri=\"/payroll/export\" status=\"403\" session_id=\"oag-s-4403\" result=\"DENY\"",
+    "<134>Nov 15 11:19:00 oag-node01.corp.internal oag-audit: ts=\"2026-11-15T11:19:00Z\" event=\"OAG_APP_ACCESS\" user=\"dave@corp.example\" app=\"wiki.corp.example\" src_ip=\"198.51.100.14\" method=\"GET\" uri=\"/engineering/runbooks\" status=\"200\" session_id=\"oag-s-4404\" result=\"ALLOW\"",
+    "<134>Nov 15 11:22:00 oag-node01.corp.internal oag-audit: ts=\"2026-11-15T11:22:00Z\" event=\"OAG_SESSION_EXPIRED\" user=\"eve@corp.example\" app=\"erp.corp.example\" src_ip=\"198.51.100.15\" method=\"GET\" uri=\"/session/check\" status=\"401\" session_id=\"oag-s-4405\" result=\"REDIRECT\"",
+    "<134>Nov 15 11:25:00 oag-node01.corp.internal oag-audit: ts=\"2026-11-15T11:25:00Z\" event=\"OAG_APP_ACCESS\" user=\"frank@corp.example\" app=\"jira-onprem.corp.example\" src_ip=\"198.51.100.16\" method=\"POST\" uri=\"/rest/api/2/issue\" status=\"201\" session_id=\"oag-s-4406\" result=\"ALLOW\"",
+    "<134>Nov 15 11:28:00 oag-node01.corp.internal oag-audit: ts=\"2026-11-15T11:28:00Z\" event=\"OAG_LOGOUT\" user=\"grace@corp.example\" app=\"erp.corp.example\" src_ip=\"198.51.100.17\" method=\"GET\" uri=\"/sso/logout\" status=\"302\" session_id=\"oag-s-4407\" result=\"ALLOW\""
+  ]
+}

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -50,10 +51,10 @@ const IDENTIFIER_TYPES: { value: GdprIdentifierType; label: string }[] = [
 ];
 
 const STATUS_PILL: Record<GdprAnonymizationStatus, string> = {
-  pending: 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20',
-  running: 'bg-blue-500/10 text-blue-400 border-blue-500/20',
-  completed: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
-  failed: 'bg-red-500/10 text-red-400 border-red-500/20',
+  pending: 'bg-amber-500/10 text-amber-700 dark:text-yellow-400 border-amber-500/20',
+  running: 'bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-500/20',
+  completed: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20',
+  failed: 'bg-red-500/10 text-red-700 dark:text-red-400 border-red-500/20',
 };
 
 function StatusPill({ status }: { status: GdprAnonymizationStatus }) {
@@ -91,11 +92,43 @@ export function GdprAnonymizationPage() {
   const [offset, setOffset] = useState(0);
   const limit = 20;
 
-  const { data, loading, refetch } = useGdprRequests(limit, offset);
+  const { data, loading, error, refetch } = useGdprRequests(limit, offset);
   const requests = data?.requests ?? [];
   const total = data?.total ?? 0;
   const currentPage = Math.floor(offset / limit) + 1;
   const totalPages = Math.max(1, Math.ceil(total / limit));
+  const hasRunningRequest = requests.some((r) => r.status === 'running');
+
+  usePivtPage({
+    icon: 'Shield',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'GDPR & Compliance',
+      facts: [
+        { label: 'requests', value: `${total} total${hasRunningRequest ? ' · running' : ''}` },
+      ],
+      data: {
+        total,
+        has_running_request: hasRunningRequest,
+        // Privacy-safe: omit raw PII identifier_value from pivt page context.
+        requests: requests.slice(0, 15).map((r) => ({
+          id: r.id,
+          identifier_type: r.identifier_type,
+          status: r.status,
+          created_at: r.created_at,
+        })),
+      },
+    }),
+    suggestions: ['How does GDPR anonymization redact logs without breaking audit integrity?'],
+  });
+
+  useEffect(() => {
+    if (!hasRunningRequest) return;
+    const timer = window.setInterval(() => {
+      refetch();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningRequest, refetch]);
 
   const id = (suffix: string) => `${baseId}-${suffix}`;
 
@@ -129,16 +162,30 @@ export function GdprAnonymizationPage() {
     }
   };
 
-  const handlePreviewConfirm = () => {
+  const resetPreviewAndRefresh = (showCreatedToast: boolean) => {
     setPreviewOpen(false);
     setPreview(null);
     setIdentifierValue('');
     setJustification('');
-    toast({
-      title: 'Request created',
-      description: 'Anonymization request is pending. Click Execute when ready.',
-    });
+    if (showCreatedToast) {
+      toast({
+        title: 'Request created',
+        description: 'Anonymization request is pending. Click Execute when ready.',
+      });
+    }
     refetch();
+  };
+
+  const handlePreviewConfirm = () => {
+    resetPreviewAndRefresh(true);
+  };
+
+  const handlePreviewOpenChange = (open: boolean) => {
+    if (!open && previewOpen) {
+      resetPreviewAndRefresh(false);
+      return;
+    }
+    setPreviewOpen(open);
   };
 
   const handleExecute = async () => {
@@ -193,9 +240,15 @@ export function GdprAnonymizationPage() {
           </div>
         </div>
         <p className="text-[11.5px] text-muted-foreground mb-3 max-w-[720px]">
-          Removes or scrambles the records that match one username, email or IP address in logs, identity
-          observations, cloud activity and the user directory. Matching <Term id="ocsf">OCSF</Term> event rows are deleted, not edited.
-          nano scrambles the value you enter right away and never stores it.
+          Anonymizes or removes records matching one username, email, or IP address across logs,
+          identity observations, cloud activity, and the user directory. On nanostore, matching{' '}
+          <Term id="ocsf">OCSF</Term> events are immediately redacted to{' '}
+          <code className="font-mono text-[10.5px]">[REDACTED:GDPR]</code> at read time via a
+          tenant-scoped tombstone while background segment rewrite physically purges the identifier
+          (after which the tombstone identifier is scrubbed, leaving only its salted hash) and
+          PostgreSQL <code className="font-mono text-[10.5px]">user_registry</code> entries are
+          anonymized. On ClickHouse, matching OCSF rows are deleted and only the salted hash is
+          stored.
         </p>
 
         <div className="flex flex-col">
@@ -234,7 +287,8 @@ export function GdprAnonymizationPage() {
                 Identifier value
               </label>
               <div className="text-[11px] text-muted-foreground mt-0.5">
-                Scrambled right away and never stored as you typed it.
+                Hashed with the deployment salt; in nanostore mode, staged on the erasure tombstone
+                only until background segment rewrite completes, then scrubbed.
               </div>
             </div>
             <Input
@@ -299,8 +353,46 @@ export function GdprAnonymizationPage() {
           <div className="flex items-center justify-center py-12">
             <LoadingIcon className="w-5 h-5 text-muted-foreground" />
           </div>
+        ) : error && requests.length === 0 ? (
+          <div
+            data-testid="gdpr-requests-error"
+            className="flex items-center justify-between gap-4 rounded-md border border-red-500/25 bg-red-500/5 px-3.5 py-3"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
+              <span className="text-[12px] text-foreground truncate">
+                Failed to load anonymization requests: {error.message || 'Unknown error'}
+              </span>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 text-[11.5px] px-2.5 border-border shrink-0"
+              onClick={() => refetch()}
+            >
+              Retry
+            </Button>
+          </div>
         ) : (
           <div className="border-y border-border">
+            {error && (
+              <div
+                data-testid="gdpr-requests-error"
+                className="flex items-center justify-between gap-3 border-b border-red-500/25 bg-red-500/5 px-3 py-2 text-[11.5px]"
+              >
+                <span className="text-red-700 dark:text-red-400 truncate">
+                  Refresh failed: {error.message || 'Unknown error'}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-6 text-[11px] px-2 border-border shrink-0"
+                  onClick={() => refetch()}
+                >
+                  Retry
+                </Button>
+              </div>
+            )}
             <div className="grid grid-cols-[100px_120px_100px_120px_minmax(140px,1fr)_minmax(160px,auto)] gap-3 px-3 py-1.5 bg-card/50 border-b border-border text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">
               <div>ID</div>
               <div>Type</div>
@@ -350,7 +442,7 @@ export function GdprAnonymizationPage() {
                     )}
                     {r.status === 'failed' && r.error_message && (
                       <span
-                        className="font-mono text-[10.5px] text-red-400 truncate"
+                        className="font-mono text-[10.5px] text-red-700 dark:text-red-400 truncate"
                         title={r.error_message}
                       >
                         {r.error_message}
@@ -403,7 +495,7 @@ export function GdprAnonymizationPage() {
       </section>
 
       {/* Preview dialog (after submit) */}
-      <AlertDialog open={previewOpen} onOpenChange={setPreviewOpen}>
+      <AlertDialog open={previewOpen} onOpenChange={handlePreviewOpenChange}>
         <AlertDialogContent className="bg-card border-border gap-0 p-0 max-w-md">
           <AlertDialogHeader className="border-b border-border px-5 py-4">
             <div className="flex items-center gap-1.5 mb-1">
@@ -423,9 +515,9 @@ export function GdprAnonymizationPage() {
             <div className="px-5 py-4">
               <div className="flex flex-col">
                 {[
-                  { label: 'Logs', value: preview.estimated_logs },
+                  { label: 'Logs (non-cloud)', value: preview.estimated_logs },
                   { label: 'Identity observations', value: preview.estimated_identity_observations },
-                  { label: 'Cloud activity', value: preview.estimated_cloud_activity },
+                  { label: 'Cloud activity (OCSF 6003)', value: preview.estimated_cloud_activity },
                   { label: 'User registry', value: preview.estimated_user_registry },
                 ].map(({ label, value }) => (
                   <div
@@ -440,10 +532,10 @@ export function GdprAnonymizationPage() {
                 ))}
               </div>
               {preview.limitations.length > 0 && (
-                <div className="mt-3 rounded-md border border-yellow-500/20 bg-yellow-500/10 p-3">
+                <div className="mt-3 rounded-md border border-amber-500/20 bg-amber-500/10 p-3">
                   <div className="flex items-center gap-1.5 mb-1.5">
-                    <AlertTriangle className="w-3 h-3 text-yellow-400" />
-                    <div className="text-[10px] uppercase tracking-[0.08em] text-yellow-400 font-medium">
+                    <AlertTriangle className="w-3 h-3 text-amber-600 dark:text-yellow-400" />
+                    <div className="text-[10px] uppercase tracking-[0.08em] text-amber-700 dark:text-yellow-400 font-medium">
                       Limitations
                     </div>
                   </div>
@@ -457,7 +549,10 @@ export function GdprAnonymizationPage() {
             </div>
           )}
           <AlertDialogFooter className="border-t border-border px-5 py-3">
-            <AlertDialogCancel className="h-7 text-[11.5px] px-2.5 border-border">
+            <AlertDialogCancel
+              onClick={() => resetPreviewAndRefresh(false)}
+              className="h-7 text-[11.5px] px-2.5 border-border"
+            >
               Close
             </AlertDialogCancel>
             <AlertDialogAction
@@ -475,8 +570,8 @@ export function GdprAnonymizationPage() {
         <AlertDialogContent className="bg-card border-border gap-0 p-0 max-w-md">
           <AlertDialogHeader className="border-b border-border px-5 py-4">
             <div className="flex items-center gap-1.5 mb-1">
-              <AlertTriangle className="w-3 h-3 text-red-400" />
-              <div className="text-[10px] uppercase tracking-[0.12em] text-red-400 font-medium">
+              <AlertTriangle className="w-3 h-3 text-red-600 dark:text-red-400" />
+              <div className="text-[10px] uppercase tracking-[0.12em] text-red-700 dark:text-red-400 font-medium">
                 Irreversible
               </div>
             </div>

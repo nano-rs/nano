@@ -9,6 +9,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { usePipelineWorkspace } from '@/hooks/use-pipeline-workspace';
@@ -30,6 +31,31 @@ function PipelineInventory() {
   const { hasPermission, user } = useAuth();
   const sources = useQuery({ queryKey: ['pipe-sources', user?.id ?? 'anonymous'], queryFn: () => api.listLogSources() });
   const pipelines = (sources.data ?? []).map((source) => summaryFromSource(source));
+
+  usePivtPage({
+    icon: 'GitBranch',
+    getContext: () => ({
+      pageKey: 'pipelines',
+      title: 'Pipelines',
+      facts: [
+        { label: 'pipelines', value: String(pipelines.length) },
+        { label: 'deployed', value: String(pipelines.filter((p) => p.deployed).length) },
+      ],
+      data: {
+        count: pipelines.length,
+        pipelines: pipelines.slice(0, 15).map((p) => ({
+          id: p.id,
+          name: p.name,
+          source_type: p.sourceType,
+          deployed: p.deployed,
+          enabled: p.enabled,
+          has_draft: p.hasDraft,
+          step_count: p.stepCount,
+        })),
+      },
+    }),
+    suggestions: ['Which pipelines are in draft or need publishing?', 'Help me design a VRL pipeline for a log source'],
+  });
   return (
     <div className="h-full min-h-[480px]">
       <PipelineList
@@ -37,7 +63,7 @@ function PipelineInventory() {
         loading={sources.isLoading}
         error={sources.error?.message}
         canCreate={hasPermission('log_sources:create')}
-        onCreate={() => navigate('/ingestion/log-sources/wizard')}
+        onCreate={() => navigate('/ingestion/log-sources/new')}
         onOpen={(id) => navigate(`/ingestion/pipelines/${encodeURIComponent(id)}`)}
         onRetry={() => { void sources.refetch(); }}
       />

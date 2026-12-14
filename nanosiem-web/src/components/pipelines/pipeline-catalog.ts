@@ -45,11 +45,11 @@ const DEFAULT_CONFIG: Record<PipelineStepKind, Record<string, unknown>> = {
   rename: { field: 'old', target: 'new' },
   remove: { field: 'field' },
   set: { field: 'field', value: '' },
-  redact: { fields: ['user.email'], replacement: '[REDACTED]' },
+  redact: { fields: ['user.email_addr'], replacement: '[REDACTED]' },
   parse: { format: 'json', field: 'message' },
   fields: { operation: 'rename', field: 'old', target: 'new', value: '' },
   mask: {
-    fields: ['user.email'],
+    fields: ['user.email_addr'],
     operation: 'replace',
     replacement: '[REDACTED]',
   },
@@ -61,7 +61,7 @@ const DEFAULT_CONFIG: Record<PipelineStepKind, Record<string, unknown>> = {
     timeoutSec: 5,
     countField: 'unmapped.event_count',
   },
-  filter: { predicate: '.event.action == "heartbeat"', action: 'drop' },
+  filter: { predicate: '.activity_name == "heartbeat"', action: 'drop' },
   sample: { ratio: 10, groupBy: 'message', exempt: '' },
   lookup: {
     table: 'lookup', version: '1',
@@ -73,7 +73,7 @@ const DEFAULT_CONFIG: Record<PipelineStepKind, Record<string, unknown>> = {
     mode: 'first', field: 'unmapped.pipe_route',
     routes: [{ label: 'matching', predicate: 'true', drop: false }], fallback: 'keep',
   },
-  vrl: { code: '# Vector Remap Language\n', onError: 'pass' },
+  vrl: { code: '# Parser step (VRL)\n', onError: 'pass' },
 };
 
 export function newPipelineStep(kind: PipelineStepKind): PipelineStep {

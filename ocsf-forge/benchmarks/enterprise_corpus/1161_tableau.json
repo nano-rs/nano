@@ -1,0 +1,26 @@
+{
+  "id": "tableau",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "Tableau",
+  "description": "Google SecOps [TABLEAU] (JSON, KV, SYSLOG) — Tableau Server structured JSON application and user activity logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"ts\":\"2026-11-15T20:00:05.042Z\",\"pid\":14200,\"tid\":\"1a0c\",\"req\":\"req-tab-9910\",\"sess\":\"sess-tab-4410\",\"site\":\"CorpAnalytics\",\"user\":\"a.morgan\",\"k\":\"login\",\"sev\":\"info\",\"v\":{\"client_ip\":\"10.18.2.44\",\"workbook\":\"ExecutiveDashboard\",\"view\":\"Summary\",\"action\":\"login\",\"status\":\"SUCCESS\",\"duration_ms\":142}}",
+    "{\"ts\":\"2026-11-16T20:09:18.179Z\",\"pid\":14201,\"tid\":\"1a1c\",\"req\":\"req-tab-9911\",\"sess\":\"sess-tab-4411\",\"site\":\"CorpAnalytics\",\"user\":\"b.patel\",\"k\":\"access-view\",\"sev\":\"info\",\"v\":{\"client_ip\":\"10.22.5.14\",\"workbook\":\"Revenue_Q4_2026\",\"view\":\"RegionalBreakdown\",\"action\":\"access-view\",\"status\":\"SUCCESS\",\"duration_ms\":488}}",
+    "{\"ts\":\"2026-11-17T20:18:31.316Z\",\"pid\":14202,\"tid\":\"1a2c\",\"req\":\"req-tab-9912\",\"sess\":\"sess-tab-4412\",\"site\":\"CorpAnalytics\",\"user\":\"c.rivera\",\"k\":\"export-csv\",\"sev\":\"info\",\"v\":{\"client_ip\":\"10.28.4.19\",\"workbook\":\"Customer_Churn_Model\",\"view\":\"RawData\",\"action\":\"export-csv\",\"status\":\"SUCCESS\",\"duration_ms\":912}}",
+    "{\"ts\":\"2026-11-18T20:27:44.453Z\",\"pid\":14203,\"tid\":\"1a3c\",\"req\":\"req-tab-9913\",\"sess\":\"sess-tab-4413\",\"site\":\"CorpAnalytics\",\"user\":\"d.kim\",\"k\":\"publish-workbook\",\"sev\":\"info\",\"v\":{\"client_ip\":\"10.30.1.22\",\"workbook\":\"Ops_SLA_Metrics\",\"view\":\"Live\",\"action\":\"publish-workbook\",\"status\":\"SUCCESS\",\"duration_ms\":1240}}",
+    "{\"ts\":\"2026-11-19T20:36:57.590Z\",\"pid\":14204,\"tid\":\"1a4c\",\"req\":\"req-tab-9914\",\"sess\":\"sess-tab-4414\",\"site\":\"CorpAnalytics\",\"user\":\"e.vance\",\"k\":\"login-failed\",\"sev\":\"warn\",\"v\":{\"client_ip\":\"10.34.2.55\",\"workbook\":\"ServerAuth\",\"view\":\"SAML\",\"action\":\"login-failed\",\"status\":\"FAILURE\",\"duration_ms\":65}}",
+    "{\"ts\":\"2026-11-15T20:45:11.727Z\",\"pid\":14205,\"tid\":\"1a5c\",\"req\":\"req-tab-9915\",\"sess\":\"sess-tab-4415\",\"site\":\"CorpAnalytics\",\"user\":\"f.okonkwo\",\"k\":\"change-permissions\",\"sev\":\"warn\",\"v\":{\"client_ip\":\"10.40.8.23\",\"workbook\":\"HR_Compensation\",\"view\":\"WorkbookACL\",\"action\":\"change-permissions\",\"status\":\"SUCCESS\",\"duration_ms\":210}}",
+    "{\"ts\":\"2026-11-16T20:54:24.864Z\",\"pid\":14206,\"tid\":\"1a6c\",\"req\":\"req-tab-9916\",\"sess\":\"sess-tab-4416\",\"site\":\"CorpAnalytics\",\"user\":\"g.chen\",\"k\":\"download-workbook\",\"sev\":\"info\",\"v\":{\"client_ip\":\"10.44.2.18\",\"workbook\":\"Board_KPIs_2026\",\"view\":\"FullTwbx\",\"action\":\"download-workbook\",\"status\":\"SUCCESS\",\"duration_ms\":740}}"
+  ]
+}

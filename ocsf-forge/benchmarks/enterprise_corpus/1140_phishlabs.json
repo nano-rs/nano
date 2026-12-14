@@ -1,0 +1,24 @@
+{
+  "id": "phishlabs",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "Phishlabs",
+  "description": "Google SecOps [PHISHLABS] (JSON) — Fortra PhishLabs Digital Risk Protection incident case JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"caseId\":\"PL-2026-84100\",\"caseType\":\"Phishing\",\"caseStatus\":\"Mitigated\",\"severity\":\"High\",\"dateCreated\":\"2026-11-15T17:00:05Z\",\"dateModified\":\"2026-11-15T20:00:05Z\",\"brand\":\"CorpEnterprise\",\"title\":\"Corporate SSO Credential Harvesting Site\",\"attackVector\":\"Web\",\"targetedUrl\":\"https://login-verify-sso.bad.example/login\",\"maliciousDomain\":\"login-verify-sso.bad.example\",\"hostIp\":\"192.0.2.201\",\"registrar\":\"ExampleRegistrar LLC\",\"mitigationStatus\":\"Takedown Complete\"}",
+    "{\"caseId\":\"PL-2026-84101\",\"caseType\":\"Brand Impersonation\",\"caseStatus\":\"Active\",\"severity\":\"High\",\"dateCreated\":\"2026-11-16T17:11:18Z\",\"dateModified\":\"2026-11-16T20:11:18Z\",\"brand\":\"CorpEnterprise\",\"title\":\"Lookalike Customer Portal Domain\",\"attackVector\":\"Web\",\"targetedUrl\":\"https://invoice-download.bad.example/login\",\"maliciousDomain\":\"invoice-download.bad.example\",\"hostIp\":\"192.0.2.219\",\"registrar\":\"ExampleRegistrar LLC\",\"mitigationStatus\":\"Registrar Notified\"}",
+    "{\"caseId\":\"PL-2026-84102\",\"caseType\":\"Social Media\",\"caseStatus\":\"Active\",\"severity\":\"Medium\",\"dateCreated\":\"2026-11-17T17:22:31Z\",\"dateModified\":\"2026-11-17T20:22:31Z\",\"brand\":\"CorpEnterprise\",\"title\":\"Fake Executive Support Account\",\"attackVector\":\"Social\",\"targetedUrl\":\"https://social-fake.bad.example/login\",\"maliciousDomain\":\"social-fake.bad.example\",\"hostIp\":\"198.51.100.19\",\"registrar\":\"ExampleRegistrar LLC\",\"mitigationStatus\":\"Platform Reported\"}",
+    "{\"caseId\":\"PL-2026-84103\",\"caseType\":\"Malware\",\"caseStatus\":\"Mitigated\",\"severity\":\"Critical\",\"dateCreated\":\"2026-11-18T17:33:44Z\",\"dateModified\":\"2026-11-18T20:33:44Z\",\"brand\":\"CorpEnterprise\",\"title\":\"Trojanized Billing PDF Distribution URL\",\"attackVector\":\"Email\",\"targetedUrl\":\"https://api-dropper.bad.example/login\",\"maliciousDomain\":\"api-dropper.bad.example\",\"hostIp\":\"198.51.100.34\",\"registrar\":\"ExampleRegistrar LLC\",\"mitigationStatus\":\"Host Suspended\"}",
+    "{\"caseId\":\"PL-2026-84104\",\"caseType\":\"Phishing\",\"caseStatus\":\"Active\",\"severity\":\"High\",\"dateCreated\":\"2026-11-19T17:44:57Z\",\"dateModified\":\"2026-11-19T20:44:57Z\",\"brand\":\"CorpEnterprise\",\"title\":\"VPN Portal Reverse-Proxy Phishing Kit\",\"attackVector\":\"Web\",\"targetedUrl\":\"https://mail-relay-node.bad.example/login\",\"maliciousDomain\":\"mail-relay-node.bad.example\",\"hostIp\":\"198.51.100.52\",\"registrar\":\"ExampleRegistrar LLC\",\"mitigationStatus\":\"ISP Escalated\"}",
+    "{\"caseId\":\"PL-2026-84105\",\"caseType\":\"Mobile App\",\"caseStatus\":\"Monitoring\",\"severity\":\"Medium\",\"dateCreated\":\"2026-11-15T17:55:11Z\",\"dateModified\":\"2026-11-15T20:55:11Z\",\"brand\":\"CorpEnterprise\",\"title\":\"Unofficial APK Hosting Corporate Logo\",\"attackVector\":\"Mobile\",\"targetedUrl\":\"https://patch-mirror-01.bad.example/login\",\"maliciousDomain\":\"patch-mirror-01.bad.example\",\"hostIp\":\"198.51.100.74\",\"registrar\":\"ExampleRegistrar LLC\",\"mitigationStatus\":\"Under Review\"}",
+    "{\"caseId\":\"PL-2026-84106\",\"caseType\":\"Credential Leak\",\"caseStatus\":\"Mitigated\",\"severity\":\"High\",\"dateCreated\":\"2026-11-16T17:07:24Z\",\"dateModified\":\"2026-11-16T20:07:24Z\",\"brand\":\"CorpEnterprise\",\"title\":\"Employee Paste Exposure Detected\",\"attackVector\":\"DarkWeb\",\"targetedUrl\":\"https://paste-drop.bad.example/login\",\"maliciousDomain\":\"paste-drop.bad.example\",\"hostIp\":\"198.51.100.99\",\"registrar\":\"ExampleRegistrar LLC\",\"mitigationStatus\":\"Credentials Reset\"}"
+  ]
+}

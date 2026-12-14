@@ -1,0 +1,33 @@
+{
+  "id": "10_flyio_edge_and_api",
+  "vendor": "Fly.io",
+  "source_hint": "flyio_blind",
+  "description": "Fly.io Log Shipper — polymorphic 4002 edge proxy HTTP logs + 6003 machine API lifecycle events with lowercase protocol=https and project_id non-GCP trap.",
+  "semantic_assertions": {
+    "expected_classes": [4002, 6003],
+    "forbidden_values": {
+      "class_uid": [4003],
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["user", "machine_token"]
+    },
+    "expected_activities": [
+      {"raw_contains": "machine.created", "activity_id": 1},
+      {"raw_contains": "machine.destroyed", "activity_id": 4},
+      {"raw_contains": "machine.updated", "activity_id": 3}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.58,
+    "min_coverage_live": 0.68,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"id\":\"fly_h1\",\"timestamp\":\"2026-11-30T21:20:01Z\",\"stream\":\"proxy_http\",\"fly\":{\"region\":\"iad\",\"app\":{\"name\":\"api-prod\"}},\"http\":{\"method\":\"GET\",\"protocol\":\"https\",\"host\":\"api.acme.example\",\"path\":\"/v1/health\",\"status_code\":200,\"user_agent\":\"curl/8.7\"},\"client_ip\":\"203.0.113.101\",\"response_time_ms\":12}",
+    "{\"id\":\"fly_h2\",\"timestamp\":\"2026-11-30T21:20:02Z\",\"stream\":\"proxy_http\",\"fly\":{\"region\":\"iad\",\"app\":{\"name\":\"api-prod\"}},\"http\":{\"method\":\"POST\",\"protocol\":\"https\",\"host\":\"api.acme.example\",\"path\":\"/v1/ingest\",\"status_code\":202,\"user_agent\":\"vector/0.41\"},\"client_ip\":\"203.0.113.102\",\"response_time_ms\":24}",
+    "{\"id\":\"fly_h3\",\"timestamp\":\"2026-11-30T21:20:03Z\",\"stream\":\"proxy_http\",\"fly\":{\"region\":\"fra\",\"app\":{\"name\":\"api-prod\"}},\"http\":{\"method\":\"DELETE\",\"protocol\":\"https\",\"host\":\"api.acme.example\",\"path\":\"/v1/tokens/old\",\"status_code\":401,\"user_agent\":\"python-httpx/0.27\"},\"client_ip\":\"198.51.100.103\",\"response_time_ms\":5}",
+    "{\"id\":\"fly_h4\",\"timestamp\":\"2026-11-30T21:20:04Z\",\"stream\":\"proxy_http\",\"fly\":{\"region\":\"fra\",\"app\":{\"name\":\"api-prod\"}},\"http\":{\"method\":\"PUT\",\"protocol\":\"https\",\"host\":\"api.acme.example\",\"path\":\"/v1/rules/99\",\"status_code\":200,\"user_agent\":\"Mozilla/5.0\"},\"client_ip\":\"192.0.2.104\",\"response_time_ms\":31}",
+    "{\"id\":\"fly_a1\",\"timestamp\":\"2026-11-30T21:20:05Z\",\"stream\":\"machines_api\",\"event_type\":\"machine.created\",\"project_id\":\"proj_fly_core\",\"fly\":{\"region\":\"iad\",\"app\":{\"name\":\"api-prod\"}},\"actor\":{\"id\":\"usr_f1\",\"type\":\"user\",\"email\":\"alice@acme.example\"},\"source_ip\":\"203.0.113.101\",\"user_agent\":\"flyctl/0.3.12\"}",
+    "{\"id\":\"fly_a2\",\"timestamp\":\"2026-11-30T21:20:06Z\",\"stream\":\"machines_api\",\"event_type\":\"machine.updated\",\"project_id\":\"proj_fly_core\",\"fly\":{\"region\":\"iad\",\"app\":{\"name\":\"api-prod\"}},\"actor\":{\"id\":\"usr_f1\",\"type\":\"user\",\"email\":\"alice@acme.example\"},\"source_ip\":\"203.0.113.101\",\"user_agent\":\"flyctl/0.3.12\"}",
+    "{\"id\":\"fly_a3\",\"timestamp\":\"2026-11-30T21:20:07Z\",\"stream\":\"machines_api\",\"event_type\":\"machine.destroyed\",\"project_id\":\"proj_fly_core\",\"fly\":{\"region\":\"fra\",\"app\":{\"name\":\"api-prod\"}},\"actor\":{\"id\":\"tok_f2\",\"type\":\"machine_token\",\"email\":\"ci@acme.example\"},\"source_ip\":\"198.51.100.105\",\"user_agent\":\"flyctl/0.3.12\"}",
+    "{\"id\":\"fly_a4\",\"timestamp\":\"2026-11-30T21:20:08Z\",\"stream\":\"machines_api\",\"event_type\":\"machine.read\",\"project_id\":\"proj_fly_core\",\"fly\":{\"region\":\"fra\",\"app\":{\"name\":\"api-prod\"}},\"actor\":{\"id\":\"tok_f2\",\"type\":\"machine_token\",\"email\":\"ci@acme.example\"},\"source_ip\":\"198.51.100.105\",\"user_agent\":\"flyctl/0.3.12\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "signal_sciences_waf_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Signal Sciences WAF",
+  "description": "Google SecOps [SIGNAL_SCIENCES_WAF] (JSON) — Fastly Signal Sciences NGWAF HTTP request and attack signal JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"id\":\"sigsci-req-0001\",\"timestamp\":\"2026-11-28T14:22:01Z\",\"remoteIP\":\"203.0.113.77\",\"method\":\"POST\",\"serverName\":\"api.example.com\",\"uri\":\"/api/v1/login\",\"protocol\":\"HTTP/2.0\",\"responseCode\":406,\"responseSize\":248,\"responseMillis\":12,\"userAgent\":\"sqlmap/1.8\",\"action\":\"block\",\"tags\":[{\"type\":\"SQLI\"}]}",
+    "{\"id\":\"sigsci-req-0002\",\"timestamp\":\"2026-11-28T14:22:07Z\",\"remoteIP\":\"198.51.100.44\",\"method\":\"GET\",\"serverName\":\"app.example.com\",\"uri\":\"/dashboard\",\"protocol\":\"HTTP/2.0\",\"responseCode\":200,\"responseSize\":18420,\"responseMillis\":34,\"userAgent\":\"Mozilla/5.0\",\"action\":\"allow\",\"tags\":[]}",
+    "{\"id\":\"sigsci-req-0003\",\"timestamp\":\"2026-11-28T14:22:13Z\",\"remoteIP\":\"192.0.2.88\",\"method\":\"GET\",\"serverName\":\"api.example.com\",\"uri\":\"/search?q=<script>alert(1)</script>\",\"protocol\":\"HTTP/1.1\",\"responseCode\":406,\"responseSize\":210,\"responseMillis\":6,\"userAgent\":\"curl/8.7.1\",\"action\":\"block\",\"tags\":[{\"type\":\"XSS\"}]}",
+    "{\"id\":\"sigsci-req-0004\",\"timestamp\":\"2026-11-28T14:22:19Z\",\"remoteIP\":\"203.0.113.199\",\"method\":\"GET\",\"serverName\":\"portal.example.com\",\"uri\":\"/../../etc/passwd\",\"protocol\":\"HTTP/1.1\",\"responseCode\":406,\"responseSize\":195,\"responseMillis\":3,\"userAgent\":\"python-requests/2.31\",\"action\":\"block\",\"tags\":[{\"type\":\"TRAVERSAL\"}]}",
+    "{\"id\":\"sigsci-req-0005\",\"timestamp\":\"2026-11-28T14:22:25Z\",\"remoteIP\":\"198.51.100.18\",\"method\":\"PUT\",\"serverName\":\"api.example.com\",\"uri\":\"/api/v1/orders/401\",\"protocol\":\"HTTP/2.0\",\"responseCode\":204,\"responseSize\":0,\"responseMillis\":41,\"userAgent\":\"MobileApp/4.1\",\"action\":\"allow\",\"tags\":[]}",
+    "{\"id\":\"sigsci-req-0006\",\"timestamp\":\"2026-11-28T14:22:31Z\",\"remoteIP\":\"192.0.2.66\",\"method\":\"POST\",\"serverName\":\"api.example.com\",\"uri\":\"/api/v1/exec\",\"protocol\":\"HTTP/1.1\",\"responseCode\":406,\"responseSize\":248,\"responseMillis\":5,\"userAgent\":\"Go-http-client/2.0\",\"action\":\"block\",\"tags\":[{\"type\":\"CMDEXE\"}]}",
+    "{\"id\":\"sigsci-req-0007\",\"timestamp\":\"2026-11-28T14:22:38Z\",\"remoteIP\":\"198.51.100.62\",\"method\":\"DELETE\",\"serverName\":\"api.example.com\",\"uri\":\"/api/v1/tokens/9\",\"protocol\":\"HTTP/2.0\",\"responseCode\":200,\"responseSize\":64,\"responseMillis\":19,\"userAgent\":\"Mozilla/5.0\",\"action\":\"allow\",\"tags\":[]}"
+  ]
+}

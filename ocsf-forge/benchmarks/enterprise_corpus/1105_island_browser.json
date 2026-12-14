@@ -1,0 +1,26 @@
+{
+  "id": "island_browser",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Island Browser logs",
+  "description": "Google SecOps [ISLAND_BROWSER] (JSON, SYSLOG + KV (CEF), SYSLOG + KV(CEF) + JSON) — Island Enterprise Browser DLP, navigation, and session security JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6001,
+    4002,
+    2006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"38a806e8-7823-4306-a015-da29ceec2059\",\"timestamp\":\"2026-11-15T22:00:05.042Z\",\"eventType\":\"dlp_clipboard_block\",\"userEmail\":\"a.morgan@corp.example\",\"userId\":\"usr-300\",\"deviceId\":\"5ec1f482-d298-416d-adf8-8aaa6d268d53\",\"deviceHostname\":\"laptop-corp-210.corp.internal\",\"os\":\"Windows 11\",\"browserVersion\":\"130.4.12.88\",\"sourceIp\":\"192.0.2.118\",\"url\":\"https://ai-chat.external.example/prompt\",\"domain\":\"ai-chat.external.example\",\"policyName\":\"Block_PII_Paste\",\"action\":\"BLOCK\",\"dlpRule\":\"SSN_Pattern\",\"fileName\":\"\",\"sha256\":\"\"}",
+    "{\"eventId\":\"f9ddbbe4-717c-4ccc-a704-ad105d043c1c\",\"timestamp\":\"2026-11-16T22:06:18.179Z\",\"eventType\":\"file_download_allow\",\"userEmail\":\"b.patel@corp.example\",\"userId\":\"usr-301\",\"deviceId\":\"678c52ac-7800-4183-a046-7eb967e95474\",\"deviceHostname\":\"laptop-corp-211.corp.internal\",\"os\":\"macOS 15.1\",\"browserVersion\":\"130.4.12.88\",\"sourceIp\":\"192.0.2.131\",\"url\":\"https://erp.corp.example/export/q4.xlsx\",\"domain\":\"erp.corp.example\",\"policyName\":\"Allow_Internal_ERP\",\"action\":\"ALLOW\",\"dlpRule\":\"\",\"fileName\":\"q4.xlsx\",\"sha256\":\"2195025af8d1853017920b0f188b268cf7640e412c0448b7d3f196d314cd8ab1\"}",
+    "{\"eventId\":\"830014b6-7799-40ae-a9a9-330ab0464200\",\"timestamp\":\"2026-11-17T22:12:31.316Z\",\"eventType\":\"file_upload_block\",\"userEmail\":\"c.rivera@corp.example\",\"userId\":\"usr-302\",\"deviceId\":\"53a5adea-a923-4994-ac48-fc9d8e888ea1\",\"deviceHostname\":\"laptop-corp-212.corp.internal\",\"os\":\"Windows 11\",\"browserVersion\":\"130.4.12.88\",\"sourceIp\":\"192.0.2.149\",\"url\":\"https://personal-drive.example/upload\",\"domain\":\"personal-drive.example\",\"policyName\":\"Block_Personal_Cloud\",\"action\":\"BLOCK\",\"dlpRule\":\"Confidential_Watermark\",\"fileName\":\"roadmap_2027.pdf\",\"sha256\":\"5582793a66d9bd2b4e1906378356a62615ef55e6cb18de756fd12b845e1da9ad\"}",
+    "{\"eventId\":\"27bf7a5e-da3a-4802-a411-7f25f2fdecd4\",\"timestamp\":\"2026-11-18T22:18:44.453Z\",\"eventType\":\"screenshot_blocked\",\"userEmail\":\"d.kim@corp.example\",\"userId\":\"usr-303\",\"deviceId\":\"f4b48425-5bfd-4f04-aeef-1c3cfb3fbfbe\",\"deviceHostname\":\"laptop-corp-213.corp.internal\",\"os\":\"macOS 15.1\",\"browserVersion\":\"130.4.12.88\",\"sourceIp\":\"192.0.2.162\",\"url\":\"https://crm.corp.example/accounts/enterprise\",\"domain\":\"crm.corp.example\",\"policyName\":\"Protect_CRM_Screen\",\"action\":\"BLOCK\",\"dlpRule\":\"Screen_Capture_Guard\",\"fileName\":\"\",\"sha256\":\"\"}",
+    "{\"eventId\":\"0e6de672-1b66-437e-a2ff-1f89bd2dbc53\",\"timestamp\":\"2026-11-19T22:24:57.590Z\",\"eventType\":\"url_blocked\",\"userEmail\":\"e.vance@corp.example\",\"userId\":\"usr-304\",\"deviceId\":\"29c25128-f96b-4fb4-a0dc-8822a158d59b\",\"deviceHostname\":\"laptop-corp-214.corp.internal\",\"os\":\"Windows 11\",\"browserVersion\":\"130.4.12.88\",\"sourceIp\":\"192.0.2.188\",\"url\":\"https://phish-login.bad.example/m365\",\"domain\":\"phish-login.bad.example\",\"policyName\":\"Phishing_Protection\",\"action\":\"BLOCK\",\"dlpRule\":\"ThreatIntel_URL\",\"fileName\":\"\",\"sha256\":\"\"}",
+    "{\"eventId\":\"98f8b6f5-bc1e-468e-a430-acff880c445f\",\"timestamp\":\"2026-11-15T22:30:11.727Z\",\"eventType\":\"session_start\",\"userEmail\":\"f.okonkwo@corp.example\",\"userId\":\"usr-305\",\"deviceId\":\"ee850825-6a51-4157-a5fd-98d42695d6eb\",\"deviceHostname\":\"laptop-corp-215.corp.internal\",\"os\":\"macOS 15.1\",\"browserVersion\":\"130.4.12.88\",\"sourceIp\":\"192.0.2.201\",\"url\":\"https://sso.corp.example/app/island\",\"domain\":\"sso.corp.example\",\"policyName\":\"Enterprise_Auth\",\"action\":\"ALLOW\",\"dlpRule\":\"\",\"fileName\":\"\",\"sha256\":\"\"}",
+    "{\"eventId\":\"e12a8f0f-795c-4c01-a74d-27b106bcfdb6\",\"timestamp\":\"2026-11-16T22:36:24.864Z\",\"eventType\":\"extension_blocked\",\"userEmail\":\"g.chen@corp.example\",\"userId\":\"usr-306\",\"deviceId\":\"ba099ac0-690b-43fc-a31b-d77ce6302596\",\"deviceHostname\":\"laptop-corp-216.corp.internal\",\"os\":\"Windows 11\",\"browserVersion\":\"130.4.12.88\",\"sourceIp\":\"192.0.2.219\",\"url\":\"https://extensions.example/unverified-vpn\",\"domain\":\"extensions.example\",\"policyName\":\"Block_Unmanaged_Extensions\",\"action\":\"BLOCK\",\"dlpRule\":\"Extension_Allowlist\",\"fileName\":\"\",\"sha256\":\"\"}"
+  ]
+}

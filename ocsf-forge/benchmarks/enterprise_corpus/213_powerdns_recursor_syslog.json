@@ -1,0 +1,23 @@
+{
+  "id": "powerdns_recursor_syslog",
+  "category": "identity_pam_email_devops",
+  "vendor": "Powerdns Recursor Syslog",
+  "description": "Enterprise identity pam email devops telemetry (Syslog prose) for Powerdns Recursor Syslog [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<30>Nov 28 14:22:01 pdns-rec-01 pdns_recursor[1820]: 1 [1001/1] question for 'api.example.com|A' from 10.20.1.15:53011",
+    "<30>Nov 28 14:22:01 pdns-rec-01 pdns_recursor[1820]: 1 [1001/1] answer to question 'api.example.com|A': 1 answers, 0 additional, took 12 ms, throttled 0, outqueries 1, rcode=0",
+    "<30>Nov 28 14:22:06 pdns-rec-01 pdns_recursor[1820]: 1 [1002/1] question for 'nonexistent.example.net|A' from 10.20.1.16:53012",
+    "<30>Nov 28 14:22:06 pdns-rec-01 pdns_recursor[1820]: 1 [1002/1] answer to question 'nonexistent.example.net|A': 0 answers, 1 additional, took 18 ms, throttled 0, outqueries 1, rcode=3",
+    "<30>Nov 28 14:22:12 pdns-rec-01 pdns_recursor[1820]: 1 [1003/1] question for 'cdn.example.org|AAAA' from 10.20.1.18:53013",
+    "<30>Nov 28 14:22:12 pdns-rec-01 pdns_recursor[1820]: 1 [1003/1] answer to question 'cdn.example.org|AAAA': 1 answers, 0 additional, took 9 ms, throttled 0, outqueries 0, rcode=0",
+    "<30>Nov 28 14:22:18 pdns-rec-01 pdns_recursor[1820]: 1 [1004/1] question for 'c2.example.net|TXT' from 10.20.8.41:53099"
+  ]
+}

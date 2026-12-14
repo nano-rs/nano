@@ -1,0 +1,26 @@
+{
+  "id": "ibm_zsecure_alert",
+  "category": "gsec_w9_security_infra",
+  "vendor": "IBM zSecure Alert",
+  "description": "Google SecOps [IBM_ZSECURE_ALERT] (SYSLOG) — IBM Security zSecure Alert for z/OS RACF mainframe security syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    3005,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 15 08:00:05 zos-lpar01.corp.internal zSecureAlert: 2026-11-15T08:00:05Z AlertId=1105 Severity=High System=SYS1 User=IBMUSER Event=\"RACF SPECIAL attribute granted\" Target=SYSPROG2 Terminal=10.28.4.19 Outcome=Success",
+    "<132>Nov 16 08:04:18 zos-lpar01.corp.internal zSecureAlert: 2026-11-16T08:04:18Z AlertId=1102 Severity=Critical System=SYS1 User=OPERA01 Event=\"APF-authorized dataset updated\" Target=SYS1.LINKLIB Terminal=10.30.1.22 Outcome=Success",
+    "<132>Nov 17 08:08:31 zos-lpar01.corp.internal zSecureAlert: 2026-11-17T08:08:31Z AlertId=1107 Severity=High System=SYS2 User=EXTUSR4 Event=\"Revoked user attempted TSO logon\" Target=EXTUSR4 Terminal=10.34.2.55 Outcome=Failure",
+    "<132>Nov 18 08:12:44 zos-lpar01.corp.internal zSecureAlert: 2026-11-18T08:12:44Z AlertId=1204 Severity=Medium System=SYS1 User=AUDITOR1 Event=\"SETROPTS audit options changed\" Target=RACF.GLOBAL Terminal=10.40.8.23 Outcome=Success",
+    "<132>Nov 19 08:16:57 zos-lpar01.corp.internal zSecureAlert: 2026-11-19T08:16:57Z AlertId=1112 Severity=High System=SYS1 User=BATCH09 Event=\"Insufficient authority to read payroll dataset\" Target=PAY.PROD.MASTER Terminal=10.44.2.18 Outcome=Denied",
+    "<132>Nov 15 08:20:11 zos-lpar01.corp.internal zSecureAlert: 2026-11-15T08:20:11Z AlertId=1115 Severity=Critical System=SYS2 User=SYSPROG1 Event=\"Emergency user ID activated on LPAR\" Target=EMERG01 Terminal=10.50.2.14 Outcome=Success",
+    "<132>Nov 16 08:24:24 zos-lpar01.corp.internal zSecureAlert: 2026-11-16T08:24:24Z AlertId=1210 Severity=Medium System=SYS1 User=SECADM2 Event=\"Group CONNECT elevated to OPERATIONS\" Target=SYSGROUP Terminal=10.60.4.12 Outcome=Success"
+  ]
+}

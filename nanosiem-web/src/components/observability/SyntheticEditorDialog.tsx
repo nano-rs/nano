@@ -46,6 +46,7 @@ interface FormState {
   target_url: string;
   intervalSecs: string;
   expectedStatus: string;
+  timeoutSecs: string;
 }
 
 const EMPTY: FormState = {
@@ -53,6 +54,7 @@ const EMPTY: FormState = {
   target_url: '',
   intervalSecs: '60',
   expectedStatus: '200',
+  timeoutSecs: '10',
 };
 
 function fromCheck(c: SyntheticCheck): FormState {
@@ -61,6 +63,7 @@ function fromCheck(c: SyntheticCheck): FormState {
     target_url: c.target_url,
     intervalSecs: c.interval_secs.toString(),
     expectedStatus: c.expected_status.toString(),
+    timeoutSecs: (c.timeout_secs ?? 10).toString(),
   };
 }
 
@@ -99,12 +102,15 @@ export function SyntheticEditorDialog({
 
   const intervalNum = Number(form.intervalSecs);
   const statusNum = Number(form.expectedStatus);
+  const timeoutNum = Number(form.timeoutSecs);
 
   const urlValid = isHttpUrl(form.target_url.trim());
   const intervalValid =
     Number.isInteger(intervalNum) && intervalNum >= 30 && intervalNum <= 3600;
   const statusValid = Number.isInteger(statusNum) && statusNum >= 100 && statusNum <= 599;
-  const valid = form.name.trim().length > 0 && urlValid && intervalValid && statusValid;
+  const timeoutValid = Number.isInteger(timeoutNum) && timeoutNum >= 1 && timeoutNum <= 120;
+  const valid =
+    form.name.trim().length > 0 && urlValid && intervalValid && statusValid && timeoutValid;
 
   const handleSubmit = async () => {
     if (!valid || submitting) return;
@@ -115,6 +121,7 @@ export function SyntheticEditorDialog({
       target_url: form.target_url.trim(),
       interval_secs: intervalNum,
       expected_status: statusNum,
+      timeout_secs: timeoutNum,
     };
     try {
       await onSubmit(input);
@@ -166,7 +173,7 @@ export function SyntheticEditorDialog({
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="syn-interval" className={FIELD_LABEL}>
                 Interval (s)
@@ -184,6 +191,25 @@ export function SyntheticEditorDialog({
               />
               {form.intervalSecs.length > 0 && !intervalValid && (
                 <span className="text-[10px] text-danger">30–3600 seconds.</span>
+              )}
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="syn-timeout" className={FIELD_LABEL}>
+                Timeout (s)
+              </Label>
+              <Input
+                id="syn-timeout"
+                type="number"
+                inputMode="numeric"
+                step="1"
+                min={1}
+                max={120}
+                value={form.timeoutSecs}
+                onChange={(e) => set('timeoutSecs', e.target.value)}
+                className="font-mono tabular-nums"
+              />
+              {form.timeoutSecs.length > 0 && !timeoutValid && (
+                <span className="text-[10px] text-danger">1–120 seconds.</span>
               )}
             </div>
             <div className="flex flex-col gap-1.5">

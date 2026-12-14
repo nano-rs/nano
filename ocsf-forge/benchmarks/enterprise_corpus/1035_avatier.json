@@ -1,0 +1,25 @@
+{
+  "id": "avatier",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Avatier Password Management",
+  "description": "Google SecOps [AVATIER] (SYSLOG + KV) — Avatier Identity Anywhere / Password Station key-value syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    3001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 16:00:05 avatier01.corp.internal Avatier: timestamp=2026-11-15T16:00:05Z event=PasswordReset user=a.morgan target_user=b.patel src_ip=192.0.2.14 auth_method=MFA_PUSH result=SUCCESS domain=CORP msg=\"Self-service password reset completed\"",
+    "<134>Nov 16 16:07:18 avatier01.corp.internal Avatier: timestamp=2026-11-16T16:07:18Z event=AccountUnlock user=b.patel target_user=c.rivera src_ip=192.0.2.27 auth_method=SECURITY_QA result=SUCCESS domain=CORP msg=\"Unlocked locked Active Directory account\"",
+    "<134>Nov 17 16:14:31 avatier01.corp.internal Avatier: timestamp=2026-11-17T16:14:31Z event=GroupJoinRequest user=c.rivera target_user=d.kim src_ip=192.0.2.48 auth_method=SSO result=APPROVED domain=CORP msg=\"Approved request to join VPN_Users\"",
+    "<134>Nov 18 16:21:44 avatier01.corp.internal Avatier: timestamp=2026-11-18T16:21:44Z event=PasswordResetFailed user=d.kim target_user=e.vance src_ip=192.0.2.63 auth_method=SMS_OTP result=FAILURE domain=CORP msg=\"Expired OTP verification code\"",
+    "<134>Nov 19 16:28:57 avatier01.corp.internal Avatier: timestamp=2026-11-19T16:28:57Z event=RoleProvisioned user=e.vance target_user=f.okonkwo src_ip=192.0.2.77 auth_method=WORKFLOW result=SUCCESS domain=CORP msg=\"Provisioned Okta Finance_ReadOnly role\"",
+    "<134>Nov 15 16:35:11 avatier01.corp.internal Avatier: timestamp=2026-11-15T16:35:11Z event=AccountDisabled user=f.okonkwo target_user=g.chen src_ip=192.0.2.91 auth_method=OFFBOARDING result=SUCCESS domain=CORP msg=\"Disabled AD account on HR termination feed\"",
+    "<134>Nov 16 16:42:24 avatier01.corp.internal Avatier: timestamp=2026-11-16T16:42:24Z event=PasswordChange user=g.chen target_user=a.morgan src_ip=192.0.2.104 auth_method=LDAP result=SUCCESS domain=CORP msg=\"Synchronized password change across 3 targets\""
+  ]
+}

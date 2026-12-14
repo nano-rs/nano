@@ -12,6 +12,7 @@
 
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
@@ -85,9 +86,9 @@ const CHANNEL_LABEL: Record<ChannelType, string> = {
   email: 'Email',
 };
 const CHANNEL_BADGE: Record<ChannelType, string> = {
-  slack: 'bg-purple-500/10 text-purple-400 border-purple-500/20',
-  teams: 'bg-blue-500/10 text-blue-400 border-blue-500/20',
-  pagerduty: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20',
+  slack: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20',
+  teams: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20',
+  pagerduty: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20',
   generic: 'bg-muted/40 text-muted-foreground border-border',
   email: 'bg-muted/40 text-muted-foreground border-border',
 };
@@ -101,10 +102,10 @@ interface HeaderRow {
 let nextHeaderId = 0;
 
 const SEVERITY_COLOR: Record<string, string> = {
-  critical: 'bg-red-500/10 text-red-400 border-red-500/20',
-  high: 'bg-orange-500/10 text-orange-400 border-orange-500/20',
-  medium: 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20',
-  low: 'bg-blue-500/10 text-blue-400 border-blue-500/20',
+  critical: 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20',
+  high: 'bg-orange-500/10 text-orange-700 dark:text-orange-400 border-orange-500/20',
+  medium: 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20',
+  low: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20',
   informational: 'bg-muted/40 text-muted-foreground border-border',
 };
 
@@ -157,6 +158,36 @@ function NotificationSettings() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deliveriesId, setDeliveriesId] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryLog[]>([]);
+  const [deliveriesError, setDeliveriesError] = useState<string | null>(null);
+
+  usePivtPage({
+    icon: 'AlertTriangle',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'Notification Channels',
+      facts: [
+        { label: 'channels', value: `${channels.length} total · ${channels.filter((c) => c.enabled).length} enabled` },
+      ],
+      data: {
+        count: channels.length,
+        enabled: channels.filter((c) => c.enabled).length,
+        // Secret-safe: only non-secret destination host label, never raw webhook URLs or signing secrets.
+        channels: channels.slice(0, 15).map((w) => ({
+          id: w.id,
+          name: w.name,
+          channel_type: w.channel_type,
+          destination: destinationLabel(w),
+          enabled: w.enabled,
+          severity_filter: w.severity_filter,
+          event_types: w.event_types,
+        })),
+      },
+    }),
+    suggestions: [
+      'Review our notification channels for alert routing gaps',
+      'Which channels receive critical alert notifications?',
+    ],
+  });
   const [loadingDeliveries, setLoadingDeliveries] = useState(false);
 
   // Deep-link base URL config
@@ -170,7 +201,9 @@ function NotificationSettings() {
   const [formName, setFormName] = useState('');
   const [formUrl, setFormUrl] = useState('');
   const [formHeaders, setFormHeaders] = useState<HeaderRow[]>([]);
+  const [clearStoredHeaders, setClearStoredHeaders] = useState(false);
   const [formSecret, setFormSecret] = useState('');
+  const [clearStoredSecret, setClearStoredSecret] = useState(false);
   const [formSeverityFilter, setFormSeverityFilter] = useState<string[]>([]);
   const [formEventTypes, setFormEventTypes] = useState<string[]>(DEFAULT_EVENT_TYPES);
   const [formRuleFilter, setFormRuleFilter] = useState('');
@@ -207,7 +240,9 @@ function NotificationSettings() {
     setFormName('');
     setFormUrl('');
     setFormHeaders([]);
+    setClearStoredHeaders(false);
     setFormSecret('');
+    setClearStoredSecret(false);
     setFormSeverityFilter([]);
     setFormEventTypes(DEFAULT_EVENT_TYPES);
     setFormRuleFilter('');
@@ -225,7 +260,9 @@ function NotificationSettings() {
     // the secret field; blank on save keeps the stored destination.
     setFormUrl('');
     setFormHeaders([]);
+    setClearStoredHeaders(false);
     setFormSecret('');
+    setClearStoredSecret(false);
     setFormSeverityFilter(c.severity_filter || []);
     setFormEventTypes(c.event_types && c.event_types.length > 0 ? c.event_types : DEFAULT_EVENT_TYPES);
     setFormRuleFilter((c.rule_filter || []).join(', '));
@@ -291,7 +328,8 @@ function NotificationSettings() {
         const request: UpdateWebhookRequest = {
           name: formName,
           channel_type: formType,
-          severity_filter: formSeverityFilter.length > 0 ? formSeverityFilter : undefined,
+          // Always send severity_filter (including [] to explicitly clear back to All).
+          severity_filter: formSeverityFilter,
           event_types: formEventTypes,
           rule_filter: ruleFilter,
           health_category_filter: formHealthCategories,
@@ -301,8 +339,12 @@ function NotificationSettings() {
         // F-39: only send the URL when the user typed a new one; blank keeps the
         // stored destination (like the secret field).
         if (usesUrl(formType) && formUrl.trim()) request.url = formUrl;
-        if (formType === 'generic' && formHeaders.length > 0) request.headers = headersMap;
+        if (formType === 'generic') {
+          if (formHeaders.length > 0) request.headers = headersMap;
+          else if (clearStoredHeaders) request.headers = {};
+        }
         if (formSecret) request.secret = formSecret;
+        else if (clearStoredSecret && formType === 'generic') request.secret = '';
         await api.webhooks.updateWebhook(editing.id, request);
         toast({ title: 'Channel updated' });
       } else {
@@ -372,18 +414,24 @@ function NotificationSettings() {
     }
   };
 
-  const openDeliveries = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setDeliveriesId(id);
+  const loadDeliveries = async (id: string) => {
     setLoadingDeliveries(true);
+    setDeliveriesError(null);
     try {
       const data = await api.webhooks.listDeliveries(id, 20);
       setDeliveries(data);
-    } catch {
+    } catch (err) {
       setDeliveries([]);
+      setDeliveriesError(err instanceof Error ? err.message : 'Failed to load delivery log');
     } finally {
       setLoadingDeliveries(false);
     }
+  };
+
+  const openDeliveries = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setDeliveriesId(id);
+    await loadDeliveries(id);
   };
 
   const startEditBaseUrl = () => {
@@ -589,7 +637,7 @@ function NotificationSettings() {
                       className={cn(
                         'font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border w-fit inline-block',
                         c.enabled
-                          ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20'
                           : 'bg-muted/40 text-muted-foreground border-border',
                       )}
                     >
@@ -626,7 +674,7 @@ function NotificationSettings() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-7 w-7 p-0 text-muted-foreground hover:text-red-400"
+                        className="h-7 w-7 p-0 text-muted-foreground hover:text-red-600 dark:hover:text-red-400"
                         onClick={(e) => { e.stopPropagation(); setDeleteId(c.id); }}
                         title="Delete"
                       >
@@ -747,7 +795,19 @@ function NotificationSettings() {
                   </div>
                 )}
                 {editing?.has_headers && formHeaders.length === 0 && (
-                  <p className="text-[10.5px] text-muted-foreground mt-1">Custom headers are configured. Add rows to replace them.</p>
+                  <div className="mt-1.5 space-y-1">
+                    <p className="text-[10.5px] text-muted-foreground">
+                      Custom headers are configured. Add rows to replace them, or clear them when changing the URL host.
+                    </p>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-foreground cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={clearStoredHeaders}
+                        onChange={(e) => setClearStoredHeaders(e.target.checked)}
+                      />
+                      Clear stored custom headers
+                    </label>
+                  </div>
                 )}
               </div>
             )}
@@ -755,15 +815,28 @@ function NotificationSettings() {
             {showSecretField && (
               <div>
                 <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
-                  {secretLabel} {secretRequired ? <span className="text-red-400 font-normal ml-1">(required)</span> : <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>}
+                  {secretLabel} {secretRequired ? <span className="text-red-600 dark:text-red-400 font-normal ml-1">(required)</span> : <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>}
                 </label>
                 <Input
                   type="password"
                   value={formSecret}
-                  onChange={e => setFormSecret(e.target.value)}
+                  onChange={e => {
+                    setFormSecret(e.target.value);
+                    if (e.target.value) setClearStoredSecret(false);
+                  }}
                   placeholder={editing?.has_secret ? '(set: enter a new one to replace it)' : (formType === 'pagerduty' ? 'Integration routing key' : 'Signing secret')}
                   className="h-8 text-[12px] font-mono"
                 />
+                {formType === 'generic' && editing?.has_secret && !formSecret && (
+                  <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clearStoredSecret}
+                      onChange={(e) => setClearStoredSecret(e.target.checked)}
+                    />
+                    Clear stored signing secret
+                  </label>
+                )}
                 {formType === 'generic' && (
                   <p className="text-[10.5px] text-muted-foreground mt-1">
                     A <Term id="signing-secret">signing secret</Term> lets the receiver check each message came from nano. It goes in the <span className="font-mono">X-NanoSIEM-Signature</span> header.
@@ -909,6 +982,20 @@ function NotificationSettings() {
             <div className="flex items-center justify-center py-12">
               <LoadingIcon className="w-5 h-5 text-muted-foreground" />
             </div>
+          ) : deliveriesError ? (
+            <div role="alert" className="mx-5 my-6 rounded-md border border-destructive/40 bg-destructive/10 p-4 space-y-2">
+              <p className="text-[12px] font-medium text-destructive">Could not load delivery log</p>
+              <p className="text-[11.5px] text-muted-foreground">{deliveriesError}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11.5px]"
+                onClick={() => deliveriesId && void loadDeliveries(deliveriesId)}
+              >
+                Retry
+              </Button>
+            </div>
           ) : deliveries.length === 0 ? (
             <div className="px-5 py-12 text-center">
               <FileText className="w-8 h-8 text-muted-foreground/40 mx-auto mb-3" />
@@ -926,14 +1013,14 @@ function NotificationSettings() {
               {deliveries.map((d) => (
                 <div key={d.id} className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 items-center px-5 py-2 border-b border-border/60 hover:bg-foreground/[0.025] transition-colors">
                   {d.success ? (
-                    <CircleCheck className="w-3.5 h-3.5 text-emerald-400" aria-label="Delivered successfully" />
+                    <CircleCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-label="Delivered successfully" />
                   ) : (
-                    <XCircle className="w-3.5 h-3.5 text-red-400" aria-label="Delivery failed" />
+                    <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" aria-label="Delivery failed" />
                   )}
                   <div className="min-w-0">
                     <div className="font-mono text-[10.5px] text-foreground truncate">{d.event_type}</div>
                     {d.error_message && (
-                      <div className="text-[10.5px] text-red-400 truncate mt-0.5" title={d.error_message}>{d.error_message}</div>
+                      <div className="text-[10.5px] text-red-600 dark:text-red-400 truncate mt-0.5" title={d.error_message}>{d.error_message}</div>
                     )}
                   </div>
                   <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums text-right">{d.status_code ?? '—'}</span>

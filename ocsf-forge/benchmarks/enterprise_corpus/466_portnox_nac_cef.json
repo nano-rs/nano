@@ -1,0 +1,23 @@
+{
+  "id": "portnox_nac_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Portnox CEF",
+  "description": "Google SecOps [PORTNOX_CEF] (CEF) — Portnox CORE Network Access Control 802.1X bare CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "CEF:0|Portnox|CORE|4.12|8021X_AUTH|802.1X Authentication Succeeded|3|rt=Nov 28 2026 14:22:01 src=10.20.4.15 smac=00:15:5d:01:04:15 suser=CORP\\alice dhost=SW-HQ-FL2-01 cs1=VLAN-100-Corp cs1Label=AssignedVLAN act=Accept outcome=Success",
+    "CEF:0|Portnox|CORE|4.12|8021X_FAIL|802.1X Authentication Failed|7|rt=Nov 28 2026 14:22:07 src=10.20.4.99 smac=aa:bb:cc:dd:ee:11 suser=CORP\\unknown dhost=SW-HQ-FL2-01 cs1=VLAN-999-Quarantine cs1Label=AssignedVLAN act=Quarantine outcome=Failure",
+    "CEF:0|Portnox|CORE|4.12|MAB_AUTH|MAC Authentication Bypass Allowed|4|rt=Nov 28 2026 14:22:13 src=10.20.4.20 smac=00:1a:1e:11:22:33 suser=PRN-HQ-FL1 dhost=SW-HQ-FL1-02 cs1=VLAN-200-Printers cs1Label=AssignedVLAN act=Accept outcome=Success",
+    "CEF:0|Portnox|CORE|4.12|ROGUE_DEVICE|Unauthorized Endpoint Port Blocked|8|rt=Nov 28 2026 14:22:19 src=10.20.4.88 smac=de:ad:be:ef:00:01 suser=rogue_device dhost=SW-HQ-FL3-01 cs1=PortShutdown cs1Label=AssignedVLAN act=Block outcome=Denied",
+    "CEF:0|Portnox|CORE|4.12|POSTURE_FAIL|Endpoint Compliance Check Failed|6|rt=Nov 28 2026 14:22:25 src=10.20.2.21 smac=00:15:5d:01:02:21 suser=CORP\\bob dhost=WLC-HQ-01 cs1=VLAN-990-Remediation cs1Label=AssignedVLAN act=Restrict outcome=NonCompliant",
+    "CEF:0|Portnox|CORE|4.12|8021X_AUTH|802.1X Authentication Succeeded|3|rt=Nov 28 2026 14:22:31 src=10.20.1.18 smac=00:15:5d:01:01:18 suser=CORP\\carol dhost=WLC-HQ-01 cs1=VLAN-100-Corp cs1Label=AssignedVLAN act=Accept outcome=Success",
+    "CEF:0|Portnox|CORE|4.12|SESSION_END|Network Access Session Ended|2|rt=Nov 28 2026 14:22:38 src=10.20.4.15 smac=00:15:5d:01:04:15 suser=CORP\\alice dhost=SW-HQ-FL2-01 cs1=VLAN-100-Corp cs1Label=AssignedVLAN act=Disconnect outcome=Success"
+  ]
+}

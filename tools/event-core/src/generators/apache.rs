@@ -84,12 +84,18 @@ fn gen_public_ip(rng: &mut impl Rng) -> String {
         let b = rng.random_range(0u8..255);
         let c = rng.random_range(0u8..255);
         let d = rng.random_range(1u8..255);
-        // Skip private/reserved: 10.x, 172.16-31.x, 192.168.x, 127.x, 169.254.x
+        // Skip private/reserved/documentation/benchmarking ranges:
+        // 10/8, 127/8, 172.16/12, 192.168/16, 169.254/16, 198.18/15 (RFC 2544
+        // benchmarking — reserved for backfill needles), 198.51.100/24,
+        // 203.0.113/24, and multicast/reserved >= 224.
         if a == 10
             || a == 127
             || (a == 172 && (16..=31).contains(&b))
             || (a == 192 && b == 168)
             || (a == 169 && b == 254)
+            || (a == 198 && (b == 18 || b == 19))
+            || (a == 198 && b == 51 && c == 100)
+            || (a == 203 && b == 0 && c == 113)
             || a >= 224
         {
             continue;

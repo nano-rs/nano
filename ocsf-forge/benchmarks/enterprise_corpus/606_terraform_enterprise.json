@@ -1,0 +1,24 @@
+{
+  "id": "terraform_enterprise",
+  "category": "gsec_w5_cloud_sec",
+  "vendor": "Terraform Enterprise Audit",
+  "description": "Google SecOps [TERRAFORM_ENTERPRISE] (JSON, KV, SYSLOG) — HashiCorp Terraform Enterprise Audit Trail JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"version\":\"0\",\"type\":\"audit_log\",\"timestamp\":\"2026-11-12T08:14:22.142Z\",\"auth\":{\"accessor_id\":\"user-00001\",\"description\":\"alice.chen@acme.example\",\"type\":\"User\",\"organization_id\":\"org-acme-infra\"},\"request\":{\"id\":\"a1b2c3d4-1111-4a2b-8c3d-000000000101\"},\"resource\":{\"id\":\"run-9a8b7c6d5e4f0001\",\"type\":\"run\",\"action\":\"apply\",\"meta\":{\"workspace\":\"prod-network-vpc\",\"status\":\"applied\"}},\"actor_ip\":\"198.51.100.14\",\"organization_name\":\"acme-infrastructure\"}",
+    "{\"version\":\"0\",\"type\":\"audit_log\",\"timestamp\":\"2026-11-14T11:37:05.819Z\",\"auth\":{\"accessor_id\":\"user-00002\",\"description\":\"bob.patel@acme.example\",\"type\":\"User\",\"organization_id\":\"org-acme-infra\"},\"request\":{\"id\":\"b2c3d4e5-2222-4b3c-9d4e-000000000202\"},\"resource\":{\"id\":\"var-1a2b3c4d5e6f0002\",\"type\":\"variable\",\"action\":\"update\",\"meta\":{\"workspace\":\"prod-payments-eks\",\"sensitive\":true}},\"actor_ip\":\"203.0.113.27\",\"organization_name\":\"acme-infrastructure\"}",
+    "{\"version\":\"0\",\"type\":\"audit_log\",\"timestamp\":\"2026-11-15T14:22:41.304Z\",\"auth\":{\"accessor_id\":\"user-00003\",\"description\":\"carol.kim@acme.example\",\"type\":\"User\",\"organization_id\":\"org-acme-infra\"},\"request\":{\"id\":\"c3d4e5f6-3333-4c4d-ae5f-000000000303\"},\"resource\":{\"id\":\"sv-2b3c4d5e6f7a0003\",\"type\":\"state_version\",\"action\":\"download\",\"meta\":{\"workspace\":\"prod-iam-core\"}},\"actor_ip\":\"192.0.2.45\",\"organization_name\":\"acme-infrastructure\"}",
+    "{\"version\":\"0\",\"type\":\"audit_log\",\"timestamp\":\"2026-11-17T16:48:19.651Z\",\"auth\":{\"accessor_id\":\"user-00004\",\"description\":\"dave.okafor@acme.example\",\"type\":\"User\",\"organization_id\":\"org-acme-infra\"},\"request\":{\"id\":\"d4e5f6a7-4444-4d5e-bf6a-000000000404\"},\"resource\":{\"id\":\"team-3c4d5e6f7a8b0004\",\"type\":\"team_membership\",\"action\":\"create\",\"meta\":{\"team\":\"owners\"}},\"actor_ip\":\"198.51.100.88\",\"organization_name\":\"acme-infrastructure\"}",
+    "{\"version\":\"0\",\"type\":\"audit_log\",\"timestamp\":\"2026-11-19T09:05:33.092Z\",\"auth\":{\"accessor_id\":\"user-00005\",\"description\":\"elena.rossi@acme.example\",\"type\":\"User\",\"organization_id\":\"org-acme-infra\"},\"request\":{\"id\":\"e5f6a7b8-5555-4e6f-8a7b-000000000505\"},\"resource\":{\"id\":\"polset-4d5e6f7a8b9c0005\",\"type\":\"policy_set\",\"action\":\"override\",\"meta\":{\"policy\":\"sentinel-require-encryption\"}},\"actor_ip\":\"203.0.113.104\",\"organization_name\":\"acme-infrastructure\"}",
+    "{\"version\":\"0\",\"type\":\"audit_log\",\"timestamp\":\"2026-11-21T19:51:12.488Z\",\"auth\":{\"accessor_id\":\"user-00006\",\"description\":\"frank.silva@acme.example\",\"type\":\"User\",\"organization_id\":\"org-acme-infra\"},\"request\":{\"id\":\"f6a7b8c9-6666-4f7a-9b8c-000000000606\"},\"resource\":{\"id\":\"ws-5e6f7a8b9c0d0006\",\"type\":\"workspace\",\"action\":\"lock\",\"meta\":{\"workspace\":\"prod-database-rds\"}},\"actor_ip\":\"192.0.2.163\",\"organization_name\":\"acme-infrastructure\"}",
+    "{\"version\":\"0\",\"type\":\"audit_log\",\"timestamp\":\"2026-11-24T22:18:47.915Z\",\"auth\":{\"accessor_id\":\"user-00007\",\"description\":\"grace.wu@acme.example\",\"type\":\"User\",\"organization_id\":\"org-acme-infra\"},\"request\":{\"id\":\"07b8c9da-7777-408b-ac9d-000000000707\"},\"resource\":{\"id\":\"at-6f7a8b9c0d1e0007\",\"type\":\"authentication_token\",\"action\":\"create\",\"meta\":{\"token_type\":\"organization\"}},\"actor_ip\":\"198.51.100.219\",\"organization_name\":\"acme-infrastructure\"}"
+  ]
+}

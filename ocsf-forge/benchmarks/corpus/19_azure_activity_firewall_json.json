@@ -1,0 +1,24 @@
+{
+  "id": "azure_activity_firewall_json",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Microsoft Azure Activity & Firewall",
+  "description": "Polymorphic Azure JSON stream combining Administrative Activity logs (6003) and Azure Firewall NetworkRule/ThreatIntel structured & legacy-msg logs (4001).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"time\": \"2026-11-27T12:40:01Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-PROD/PROVIDERS/MICROSOFT.COMPUTE/VIRTUALMACHINES/VM-01\", \"operationName\": \"Microsoft.Compute/virtualMachines/write\", \"category\": \"Administrative\", \"resultType\": \"Success\", \"caller\": \"alice@corp.example\", \"callerIpAddress\": \"198.51.100.14\", \"correlationId\": \"az-01\", \"level\": \"Informational\", \"properties\": {\"statusCode\": \"OK\", \"serviceRequestId\": \"req-1\", \"entity\": \"VM-01\"}}",
+    "{\"time\": \"2026-11-27T12:40:10Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-PROD/PROVIDERS/MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/RA-9\", \"operationName\": \"Microsoft.Authorization/roleAssignments/write\", \"category\": \"Administrative\", \"resultType\": \"Failure\", \"caller\": \"bob@corp.example\", \"callerIpAddress\": \"203.0.113.45\", \"correlationId\": \"az-02\", \"level\": \"Error\", \"properties\": {\"statusCode\": \"Forbidden\", \"statusMessage\": \"AuthorizationFailed\"}}",
+    "{\"time\": \"2026-11-27T12:40:20Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-PROD/PROVIDERS/MICROSOFT.STORAGE/STORAGEACCOUNTS/SA01\", \"operationName\": \"Microsoft.Storage/storageAccounts/listKeys/action\", \"category\": \"Administrative\", \"resultType\": \"Success\", \"caller\": \"svc-deploy@corp.example\", \"callerIpAddress\": \"192.0.2.20\", \"correlationId\": \"az-03\", \"level\": \"Informational\", \"properties\": {\"statusCode\": \"OK\"}}",
+    "{\"time\": \"2026-11-27T12:40:30Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-SEC/PROVIDERS/MICROSOFT.KEYVAULT/VAULTS/KV-PROD\", \"operationName\": \"Microsoft.KeyVault/vaults/delete\", \"category\": \"Administrative\", \"resultType\": \"Failure\", \"caller\": \"eve@corp.example\", \"callerIpAddress\": \"203.0.113.99\", \"correlationId\": \"az-04\", \"level\": \"Warning\", \"properties\": {\"statusCode\": \"Forbidden\"}}",
+    "{\"time\": \"2026-11-27T12:41:01Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-NET/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/FW1\", \"operationName\": \"AzureFirewallNetworkRuleLog\", \"category\": \"AzureFirewallNetworkRule\", \"properties\": {\"SourceIP\": \"10.0.0.4\", \"SourcePort\": 51234, \"DestinationIP\": \"198.51.100.34\", \"DestinationPort\": 443, \"Protocol\": \"TCP\", \"Action\": \"Allow\", \"Rule\": \"AllowWeb\", \"RuleCollection\": \"Coll1\", \"Policy\": \"Pol1\"}}",
+    "{\"time\": \"2026-11-27T12:41:10Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-NET/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/FW1\", \"operationName\": \"AzureFirewallNetworkRuleLog\", \"category\": \"AzureFirewallNetworkRule\", \"properties\": {\"SourceIP\": \"10.0.0.9\", \"SourcePort\": 49112, \"DestinationIP\": \"203.0.113.88\", \"DestinationPort\": 22, \"Protocol\": \"TCP\", \"Action\": \"Deny\", \"Rule\": \"BlockSSH\", \"RuleCollection\": \"Coll1\", \"Policy\": \"Pol1\"}}",
+    "{\"time\": \"2026-11-27T12:41:20Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-NET/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/FW1\", \"operationName\": \"AzureFirewallThreatIntelLog\", \"category\": \"AzureFirewallThreatIntel\", \"properties\": {\"SourceIP\": \"10.0.0.12\", \"SourcePort\": 40000, \"DestinationIP\": \"203.0.113.202\", \"DestinationPort\": 443, \"Protocol\": \"TCP\", \"Action\": \"Deny\", \"ThreatDescription\": \"Known C2 IP\", \"ThreatIntel\": \"Malicious\"}}",
+    "{\"time\": \"2026-11-27T12:41:30Z\", \"resourceId\": \"/SUBSCRIPTIONS/00001111/RESOURCEGROUPS/RG-NET/PROVIDERS/MICROSOFT.NETWORK/AZUREFIREWALLS/FW1\", \"operationName\": \"AzureFirewallNetworkRuleLog\", \"category\": \"AzureFirewallNetworkRule\", \"properties\": {\"SourceIP\": \"10.0.0.15\", \"SourcePort\": 53000, \"DestinationIP\": \"192.0.2.53\", \"DestinationPort\": 53, \"Protocol\": \"UDP\", \"Action\": \"Allow\", \"Rule\": \"AllowDNS\", \"RuleCollection\": \"Coll2\", \"Policy\": \"Pol1\"}}"
+  ]
+}

@@ -113,6 +113,14 @@ impl AuthContext {
         self.claims.has_permission(permission)
     }
 
+    /// Extract an explicit caller tenant from a `tenant:<id>` role claim
+    /// (case-insensitive prefix, sanitized `[A-Za-z0-9._-]` up to 64 bytes, no `.`/`..`).
+    /// Returns `None` for single-tenant / unscoped callers; fails closed to an
+    /// unmatchable sentinel when a `tenant:` claim is present but malformed (C94).
+    pub fn explicit_tenant_id(&self) -> Option<String> {
+        nanosiem_core::auth::explicit_tenant_from_roles(&self.claims.roles)
+    }
+
     /// NAN-1801: compose the caller's EFFECTIVE per-source ROW-FILTER deny set
     /// — the per-source RBAC deny set (NAN-1799, `denied_sources`) unioned with
     /// the `audit` source unless the caller holds `audit:view`. This is the same
@@ -166,6 +174,8 @@ impl AuthContext {
         // NAN-5612: the detections dataset needs `detections:view`; the search
         // service refuses `dataset=signals` for a scope carrying this flag.
         .with_signals_denied(!self.has_permission(nanosiem_core::auth::permissions::DETECTIONS_VIEW))
+        // Fable rc15 P2-1: the tenant the risk watchlist weights key on.
+        .with_watch_tenant(self.explicit_tenant_id())
     }
 
     /// The caller as a typed case/notebook read principal (NAN-5019 / NAN-5028):
@@ -277,6 +287,18 @@ pub fn check_permission(
 pub fn ensure_permission(auth: &AuthContext, permission: &str) -> Result<(), ApiError> {
     check_permission(auth, permission)
         .map_err(|_| ApiError::Forbidden(format!("Missing permission: {}", permission)))
+}
+
+/// Check that the caller holds at least one of the listed permissions, returning `ApiError::Forbidden`.
+pub fn ensure_any_permission(auth: &AuthContext, perms: &[&str]) -> Result<(), ApiError> {
+    if auth.has_any_permission(perms) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(format!(
+            "Missing required permission: one of {}",
+            perms.join(", ")
+        )))
+    }
 }
 
 /// Reject api-key-authenticated callers.

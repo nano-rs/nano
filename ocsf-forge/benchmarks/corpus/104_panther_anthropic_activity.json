@@ -1,0 +1,28 @@
+{
+  "id": "panther_anthropic_activity",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Anthropic Activity (Panther Analysis)",
+  "description": "Sanitized authentic Anthropic.Activity JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/anthropic_rules",
+  "samples": [
+    "{\"actor\":{\"email_address\":\"admin@example.com\",\"ip_address\":\"10.0.0.1\",\"type\":\"user_actor\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"user_01ABC\"},\"created_at\":\"2026-05-07T10:00:00Z\",\"id\":\"activity_01ABC123\",\"organization_id\":\"org_01XYZ\",\"type\":\"admin_api_key_created\"}",
+    "{\"actor\":{\"email_address\":\"admin@example.com\",\"ip_address\":\"10.0.0.1\",\"type\":\"user_actor\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"user_01ABC\"},\"created_at\":\"2026-05-07T10:00:00Z\",\"id\":\"activity_01ABC123\",\"organization_id\":\"org_01XYZ\",\"type\":\"admin_api_key_deleted\"}",
+    "{\"actor\":{\"email_address\":\"admin@example.com\",\"ip_address\":\"10.0.0.1\",\"type\":\"user_actor\",\"user_id\":\"user_01ABC\"},\"created_at\":\"2026-05-07T10:00:00Z\",\"id\":\"activity_01DEF456\",\"organization_id\":\"org_01XYZ\",\"type\":\"admin_api_key_updated\"}",
+    "{\"actor\":{\"email_address\":\"user-04f899@example.com\",\"ip_address\":\"10.0.0.1\",\"type\":\"user_actor\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"user_01ABC\"},\"audience\":[{\"type\":\"public\"}],\"claude_artifact_id\":\"claude_artifact_01ABC\",\"created_at\":\"2026-05-07T09:10:01Z\",\"id\":\"activity_01ABC123\",\"organization_id\":\"org_01XYZ\",\"type\":\"claude_artifact_sharing_updated\"}",
+    "{\"actor\":{\"email_address\":\"user-04f899@example.com\",\"ip_address\":\"192.168.1.1\",\"type\":\"user_actor\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"user_01XYZ\"},\"claude_chat_id\":\"chat_01ABC\",\"created_at\":\"2026-04-28T08:00:00Z\",\"id\":\"evt_01ABC123\",\"organization_id\":\"org_123\",\"type\":\"claude_chat_access_failed\"}",
+    "{\"actor\":{\"email_address\":\"user-04f899@example.com\",\"ip_address\":\"10.0.0.3\",\"type\":\"user_actor\",\"user_id\":\"user_01GHI\"},\"created_at\":\"2026-05-07T09:10:01Z\",\"id\":\"activity_01GHI789\",\"organization_id\":\"org_01XYZ\",\"type\":\"claude_chat_created\"}",
+    "{\"actor\":{\"email_address\":\"user-04f899@example.com\",\"ip_address\":\"192.168.1.1\",\"type\":\"user_actor\",\"user_id\":\"user_01XYZ\"},\"claude_chat_id\":\"chat_01DEF\",\"created_at\":\"2026-04-28T08:00:00Z\",\"id\":\"evt_01DEF456\",\"organization_id\":\"org_123\",\"type\":\"claude_chat_viewed\"}",
+    "{\"actor\":{\"email_address\":\"admin@example.com\",\"ip_address\":\"10.0.0.1\",\"type\":\"user_actor\",\"user_agent\":\"Mozilla/5.0\",\"user_id\":\"user_01ABC\"},\"created_at\":\"2026-04-29T09:14:15Z\",\"id\":\"activity_01ABC123\",\"organization_id\":\"org_01XYZ\",\"type\":\"claude_organization_settings_updated\",\"updates\":[{\"current_value\":[{\"org_name\":\"example-org\",\"type\":\"github\"}],\"type\":\"vcs_connections\"}]}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "fluentbit_k8s_wrapped_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "Fluentbit Kubernetes Wrapped",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for Fluentbit Kubernetes Wrapped [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01.123456Z\",\"stream\":\"stdout\",\"_p\":\"F\",\"log\":\"{\\\"ts\\\":\\\"2026-11-28T14:22:01Z\\\",\\\"level\\\":\\\"info\\\",\\\"method\\\":\\\"POST\\\",\\\"path\\\":\\\"/v1/payments/charge\\\",\\\"status\\\":200,\\\"client_ip\\\":\\\"198.51.100.22\\\",\\\"user\\\":\\\"alice@corp.example.com\\\",\\\"latency_ms\\\":42}\",\"kubernetes\":{\"pod_name\":\"payments-api-7f9d4c-x1k2\",\"namespace_name\":\"prod\",\"container_name\":\"api\",\"host\":\"ip-10-20-4-11.corp.example.com\"}}",
+    "{\"time\":\"2026-11-28T14:22:05.234567Z\",\"stream\":\"stderr\",\"_p\":\"F\",\"log\":\"{\\\"ts\\\":\\\"2026-11-28T14:22:05Z\\\",\\\"level\\\":\\\"warn\\\",\\\"method\\\":\\\"POST\\\",\\\"path\\\":\\\"/v1/auth/mfa\\\",\\\"status\\\":401,\\\"client_ip\\\":\\\"203.0.113.77\\\",\\\"user\\\":\\\"bob@corp.example.com\\\",\\\"latency_ms\\\":18,\\\"error\\\":\\\"invalid_totp\\\"}\",\"kubernetes\":{\"pod_name\":\"auth-svc-5b8c2a-m9p1\",\"namespace_name\":\"prod\",\"container_name\":\"auth\",\"host\":\"ip-10-20-4-12.corp.example.com\"}}",
+    "{\"time\":\"2026-11-28T14:22:10.345678Z\",\"stream\":\"stdout\",\"_p\":\"F\",\"log\":\"{\\\"ts\\\":\\\"2026-11-28T14:22:10Z\\\",\\\"level\\\":\\\"info\\\",\\\"method\\\":\\\"GET\\\",\\\"path\\\":\\\"/v1/users/export\\\",\\\"status\\\":200,\\\"client_ip\\\":\\\"10.20.1.15\\\",\\\"user\\\":\\\"svc_bi\\\",\\\"latency_ms\\\":310}\",\"kubernetes\":{\"pod_name\":\"users-api-6d4e1f-q3r4\",\"namespace_name\":\"prod\",\"container_name\":\"api\",\"host\":\"ip-10-20-4-13.corp.example.com\"}}",
+    "{\"time\":\"2026-11-28T14:22:15.456789Z\",\"stream\":\"stderr\",\"_p\":\"F\",\"log\":\"{\\\"ts\\\":\\\"2026-11-28T14:22:15Z\\\",\\\"level\\\":\\\"error\\\",\\\"method\\\":\\\"GET\\\",\\\"path\\\":\\\"/v1/admin/config\\\",\\\"status\\\":403,\\\"client_ip\\\":\\\"192.0.2.88\\\",\\\"user\\\":\\\"anonymous\\\",\\\"latency_ms\\\":4,\\\"error\\\":\\\"rbac_denied\\\"}\",\"kubernetes\":{\"pod_name\":\"admin-gw-8a2c1d-z7w8\",\"namespace_name\":\"prod\",\"container_name\":\"gateway\",\"host\":\"ip-10-20-4-11.corp.example.com\"}}",
+    "{\"time\":\"2026-11-28T14:22:20.567890Z\",\"stream\":\"stdout\",\"_p\":\"F\",\"log\":\"{\\\"ts\\\":\\\"2026-11-28T14:22:20Z\\\",\\\"level\\\":\\\"info\\\",\\\"method\\\":\\\"PUT\\\",\\\"path\\\":\\\"/v1/orders/8812\\\",\\\"status\\\":200,\\\"client_ip\\\":\\\"2001:db8:10::25\\\",\\\"user\\\":\\\"charlie@corp.example.com\\\",\\\"latency_ms\\\":27}\",\"kubernetes\":{\"pod_name\":\"orders-api-9c3f2e-v4n5\",\"namespace_name\":\"prod\",\"container_name\":\"api\",\"host\":\"ip-10-20-4-14.corp.example.com\"}}",
+    "{\"time\":\"2026-11-28T14:22:25.678901Z\",\"stream\":\"stderr\",\"_p\":\"F\",\"log\":\"{\\\"ts\\\":\\\"2026-11-28T14:22:25Z\\\",\\\"level\\\":\\\"error\\\",\\\"method\\\":\\\"POST\\\",\\\"path\\\":\\\"/v1/webhooks/ingest\\\",\\\"status\\\":500,\\\"client_ip\\\":\\\"203.0.113.199\\\",\\\"user\\\":\\\"svc_partner\\\",\\\"latency_ms\\\":1005,\\\"error\\\":\\\"upstream_timeout\\\"}\",\"kubernetes\":{\"pod_name\":\"webhook-api-4e1a9b-t2y3\",\"namespace_name\":\"prod\",\"container_name\":\"ingest\",\"host\":\"ip-10-20-4-12.corp.example.com\"}}",
+    "{\"time\":\"2026-11-28T14:22:30.789012Z\",\"stream\":\"stdout\",\"_p\":\"F\",\"log\":\"{\\\"ts\\\":\\\"2026-11-28T14:22:30Z\\\",\\\"level\\\":\\\"info\\\",\\\"method\\\":\\\"DELETE\\\",\\\"path\\\":\\\"/v1/sessions/sess-991\\\",\\\"status\\\":204,\\\"client_ip\\\":\\\"10.20.1.16\\\",\\\"user\\\":\\\"dave@corp.example.com\\\",\\\"latency_ms\\\":9}\",\"kubernetes\":{\"pod_name\":\"auth-svc-5b8c2a-m9p1\",\"namespace_name\":\"prod\",\"container_name\":\"auth\",\"host\":\"ip-10-20-4-12.corp.example.com\"}}"
+  ]
+}

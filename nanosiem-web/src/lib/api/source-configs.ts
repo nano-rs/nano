@@ -14,6 +14,8 @@ import type {
   SourceConfigDeploymentResult,
   RoutingRuleReachability,
   RoutingRuleReachabilityRequest,
+  TestPullSourceRequest,
+  TestPullSourceResponse,
 } from './types';
 
 export class SourceConfigsApi {
@@ -222,5 +224,17 @@ export class SourceConfigsApi {
         body: JSON.stringify(request),
       }
     );
+  }
+
+  /**
+   * Non-destructive Cloud Pull connection test & live sample peek
+   * (`POST /api/source-configurations/test-pull`).
+   */
+  async testPullSource(request: TestPullSourceRequest): Promise<TestPullSourceResponse> {
+    return this.request<TestPullSourceResponse>('/api/source-configurations/test-pull', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
   }
 }

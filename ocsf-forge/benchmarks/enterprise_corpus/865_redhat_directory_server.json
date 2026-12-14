@@ -1,0 +1,25 @@
+{
+  "id": "redhat_directory_server",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Red Hat Directory Server LDAP",
+  "description": "Google SecOps [REDHAT_DIRECTORY_SERVER] (JSON + SYSLOG + KV) — Red Hat Directory Server (389ds) ns-slapd syslog KV LDAP audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:40:00 rhds01.corp.internal ns-slapd[1840]: timestamp=\"2026-11-15T12:40:00Z\" conn=3100 op=0 BIND dn=\"uid=alice,ou=people,dc=corp,dc=example\" method=128 version=3 src=\"10.14.2.11\" err=0 etime=0.001",
+    "<134>Nov 15 12:43:00 rhds01.corp.internal ns-slapd[1841]: timestamp=\"2026-11-15T12:43:00Z\" conn=3101 op=1 SRCH dn=\"uid=bob,ou=people,dc=corp,dc=example\" base=\"dc=corp,dc=example\" scope=2 src=\"10.14.2.12\" err=0 etime=0.002",
+    "<134>Nov 15 12:46:00 rhds01.corp.internal ns-slapd[1842]: timestamp=\"2026-11-15T12:46:00Z\" conn=3102 op=2 BIND dn=\"uid=carol,ou=people,dc=corp,dc=example\" method=128 version=3 src=\"10.14.2.13\" err=49 etime=0.003",
+    "<134>Nov 15 12:49:00 rhds01.corp.internal ns-slapd[1843]: timestamp=\"2026-11-15T12:49:00Z\" conn=3103 op=3 MOD dn=\"uid=dave,ou=people,dc=corp,dc=example\" attrs=\"mail\" src=\"10.14.2.14\" err=0 etime=0.004",
+    "<134>Nov 15 12:52:00 rhds01.corp.internal ns-slapd[1844]: timestamp=\"2026-11-15T12:52:00Z\" conn=3104 op=4 ADD dn=\"uid=eve,ou=people,dc=corp,dc=example\" objectClass=\"inetOrgPerson\" src=\"10.14.2.15\" err=0 etime=0.005",
+    "<134>Nov 15 12:55:00 rhds01.corp.internal ns-slapd[1845]: timestamp=\"2026-11-15T12:55:00Z\" conn=3105 op=5 DEL dn=\"uid=frank,ou=people,dc=corp,dc=example\" target=\"temp_entry\" src=\"10.14.2.16\" err=0 etime=0.006",
+    "<134>Nov 15 12:58:00 rhds01.corp.internal ns-slapd[1846]: timestamp=\"2026-11-15T12:58:00Z\" conn=3106 op=6 UNBIND dn=\"uid=grace,ou=people,dc=corp,dc=example\" reason=client_close src=\"10.14.2.17\" err=0 etime=0.007"
+  ]
+}

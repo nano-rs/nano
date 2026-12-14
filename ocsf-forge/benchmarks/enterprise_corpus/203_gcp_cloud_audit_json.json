@@ -1,0 +1,22 @@
+{
+  "id": "gcp_cloud_audit_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "GCP Cloud Audit",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for GCP Cloud Audit [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"insertId\":\"gcp-aud-0001\",\"timestamp\":\"2026-11-28T14:22:01.120Z\",\"severity\":\"NOTICE\",\"logName\":\"projects/corp-prod/logs/cloudaudit.example.com%2Factivity\",\"resource\":{\"type\":\"project\",\"labels\":{\"project_id\":\"corp-prod\"}},\"protoPayload\":{\"serviceName\":\"iam.example.com\",\"methodName\":\"google.iam.admin.v1.CreateServiceAccountKey\",\"resourceName\":\"projects/corp-prod/serviceAccounts/ci-deployer@corp.example.com\",\"authenticationInfo\":{\"principalEmail\":\"alice@corp.example.com\"},\"requestMetadata\":{\"callerIp\":\"203.0.113.10\",\"callerSuppliedUserAgent\":\"gcloud/495.0.0\"},\"status\":{\"code\":0}}}",
+    "{\"insertId\":\"gcp-aud-0002\",\"timestamp\":\"2026-11-28T14:22:06.230Z\",\"severity\":\"ERROR\",\"logName\":\"projects/corp-prod/logs/cloudaudit.example.com%2Fdata_access\",\"resource\":{\"type\":\"gcs_bucket\",\"labels\":{\"bucket_name\":\"corp-prod-finance\"}},\"protoPayload\":{\"serviceName\":\"storage.example.com\",\"methodName\":\"storage.objects.get\",\"resourceName\":\"projects/_/buckets/corp-prod-finance/objects/q4_ledger.csv\",\"authenticationInfo\":{\"principalEmail\":\"eve@corp.example.com\"},\"requestMetadata\":{\"callerIp\":\"203.0.113.77\",\"callerSuppliedUserAgent\":\"gsutil/5.30\"},\"status\":{\"code\":7,\"message\":\"PERMISSION_DENIED\"}}}",
+    "{\"insertId\":\"gcp-aud-0003\",\"timestamp\":\"2026-11-28T14:22:11.340Z\",\"severity\":\"NOTICE\",\"logName\":\"projects/corp-prod/logs/cloudaudit.example.com%2Factivity\",\"resource\":{\"type\":\"gce_firewall_rule\",\"labels\":{\"project_id\":\"corp-prod\"}},\"protoPayload\":{\"serviceName\":\"compute.example.com\",\"methodName\":\"v1.compute.firewalls.insert\",\"resourceName\":\"projects/corp-prod/global/firewalls/allow-ssh-bastion\",\"authenticationInfo\":{\"principalEmail\":\"charlie@corp.example.com\"},\"requestMetadata\":{\"callerIp\":\"10.20.1.18\",\"callerSuppliedUserAgent\":\"Terraform/1.9.8\"},\"status\":{\"code\":0}}}",
+    "{\"insertId\":\"gcp-aud-0004\",\"timestamp\":\"2026-11-28T14:22:16.450Z\",\"severity\":\"NOTICE\",\"logName\":\"projects/corp-prod/logs/cloudaudit.example.com%2Factivity\",\"resource\":{\"type\":\"project\",\"labels\":{\"project_id\":\"corp-prod\"}},\"protoPayload\":{\"serviceName\":\"cloudresourcemanager.example.com\",\"methodName\":\"SetIamPolicy\",\"resourceName\":\"projects/corp-prod\",\"authenticationInfo\":{\"principalEmail\":\"secadmin@corp.example.com\"},\"requestMetadata\":{\"callerIp\":\"10.20.0.5\",\"callerSuppliedUserAgent\":\"gcloud/495.0.0\"},\"status\":{\"code\":0}}}",
+    "{\"insertId\":\"gcp-aud-0005\",\"timestamp\":\"2026-11-28T14:22:21.560Z\",\"severity\":\"NOTICE\",\"logName\":\"projects/corp-prod/logs/cloudaudit.example.com%2Fdata_access\",\"resource\":{\"type\":\"bigquery_dataset\",\"labels\":{\"project_id\":\"corp-prod\",\"dataset_id\":\"siem_logs\"}},\"protoPayload\":{\"serviceName\":\"bigquery.example.com\",\"methodName\":\"jobservice.insert\",\"resourceName\":\"projects/corp-prod/jobs/bq-job-1001\",\"authenticationInfo\":{\"principalEmail\":\"svc_analytics@corp.example.com\"},\"requestMetadata\":{\"callerIp\":\"10.20.3.12\",\"callerSuppliedUserAgent\":\"google-cloud-python/3.25\"},\"status\":{\"code\":0}}}",
+    "{\"insertId\":\"gcp-aud-0006\",\"timestamp\":\"2026-11-28T14:22:26.670Z\",\"severity\":\"WARNING\",\"logName\":\"projects/corp-prod/logs/cloudaudit.example.com%2Factivity\",\"resource\":{\"type\":\"gke_cluster\",\"labels\":{\"cluster_name\":\"prod-us-east1\"}},\"protoPayload\":{\"serviceName\":\"container.example.com\",\"methodName\":\"google.container.v1.ClusterManager.UpdateCluster\",\"resourceName\":\"projects/corp-prod/locations/us-east1/clusters/prod-us-east1\",\"authenticationInfo\":{\"principalEmail\":\"dave@corp.example.com\"},\"requestMetadata\":{\"callerIp\":\"203.0.113.55\",\"callerSuppliedUserAgent\":\"gcloud/495.0.0\"},\"status\":{\"code\":0}}}"
+  ]
+}

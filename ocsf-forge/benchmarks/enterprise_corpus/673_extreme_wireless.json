@@ -1,0 +1,23 @@
+{
+  "id": "extreme_wireless",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Extreme Wireless",
+  "description": "Google SecOps [EXTREME_WIRELESS] (SYSLOG) — Extreme Networks Wireless WiNG / ExtremeCloud controller syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 12:45:01 ewlc-01.corp.internal dot11: Nov 15 12:45:01 ewlc-01 %DOT11-6-CLIENT_ASSOC: Client 00:50:56:aa:11:01 ip=10.33.4.18 associated to AP ap-hq-04 ssid=\"Corp-WiFi\" vlan=330 radio=5GHz",
+    "<134>Nov 15 12:45:29 ewlc-01.corp.internal dot11: Nov 15 12:45:29 ewlc-01 %DOT11-6-CLIENT_AUTH: Client 00:50:56:aa:11:01 user=alvarez@corp.example 802.1X authentication succeeded on ap-hq-04",
+    "<134>Nov 15 12:46:14 ewlc-01.corp.internal dot11: Nov 15 12:46:14 ewlc-01 %DOT11-4-CLIENT_AUTH_FAIL: Client 00:50:56:aa:11:09 user=baduser 802.1X authentication failed on ap-hq-02",
+    "<134>Nov 15 12:46:48 ewlc-01.corp.internal dot11: Nov 15 12:46:48 ewlc-01 %DOT11-6-CLIENT_ROAM: Client 00:50:56:aa:11:01 roamed from ap-hq-04 to ap-hq-05 ssid=\"Corp-WiFi\"",
+    "<134>Nov 15 12:47:22 ewlc-01.corp.internal wips: Nov 15 12:47:22 ewlc-01 %WIPS-3-ROGUE_AP: Rogue AP de:ad:be:ef:22:01 detected by ap-hq-03 channel=44",
+    "<134>Nov 15 12:48:08 ewlc-01.corp.internal dot11: Nov 15 12:48:08 ewlc-01 %DOT11-6-CLIENT_DISASSOC: Client 00:50:56:aa:11:03 ip=10.33.4.22 disassociated from ap-hq-01 reason=session_timeout",
+    "<134>Nov 15 12:48:45 ewlc-01.corp.internal aaa: Nov 15 12:48:45 ewlc-01 %AAA-5-ADMIN_LOGIN: Admin netops logged in via HTTPS from 10.10.2.30"
+  ]
+}

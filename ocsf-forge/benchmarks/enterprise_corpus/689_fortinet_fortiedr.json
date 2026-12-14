@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_fortiedr",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Fortinet FortiEDR",
+  "description": "Google SecOps [FORTINET_FORTIEDR] (SYSLOG + KV) — Fortinet FortiEDR endpoint detection and blocking syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 22:35:01 fortiedr-agg01.corp.internal FortiEDR: MessageType=\"SecurityEvent\" EventID=\"882910\" FirstSeen=\"2026-11-15T22:35:01Z\" Severity=\"Critical\" Action=\"Blocked\" Classification=\"Malicious\" Rule=\"Execution Prevention - Process Hollowing\" Device=\"wkstn-hr-08.corp.internal\" DeviceIP=\"10.14.4.88\" Process=\"svchost.exe\" User=\"CORP\\mgarcia\" DestinationIP=\"198.51.100.162\" DestinationPort=\"443\"",
+    "<134>Nov 15 22:35:29 fortiedr-agg01.corp.internal FortiEDR: MessageType=\"SecurityEvent\" EventID=\"882911\" FirstSeen=\"2026-11-15T22:35:29Z\" Severity=\"High\" Action=\"Blocked\" Classification=\"Malicious\" Rule=\"Exfiltration Prevention - LSASS Access\" Device=\"wkstn-fin-09.corp.internal\" DeviceIP=\"10.14.3.19\" Process=\"rundll32.exe\" User=\"CORP\\alvarez\" DestinationIP=\"10.10.0.10\" DestinationPort=\"445\"",
+    "<134>Nov 15 22:36:14 fortiedr-agg01.corp.internal FortiEDR: MessageType=\"SecurityEvent\" EventID=\"882912\" FirstSeen=\"2026-11-15T22:36:14Z\" Severity=\"High\" Action=\"Blocked\" Classification=\"Suspicious\" Rule=\"Ransomware Prevention - Shadow Copy Delete\" Device=\"wkstn-sales-12.corp.internal\" DeviceIP=\"10.14.6.32\" Process=\"vssadmin.exe\" User=\"CORP\\rjohnson\" DestinationIP=\"10.14.6.32\" DestinationPort=\"0\"",
+    "<134>Nov 15 22:36:48 fortiedr-agg01.corp.internal FortiEDR: MessageType=\"SecurityEvent\" EventID=\"882913\" FirstSeen=\"2026-11-15T22:36:48Z\" Severity=\"Medium\" Action=\"Logged\" Classification=\"PUP\" Rule=\"Script Control - Encoded PowerShell\" Device=\"wkstn-dev-04.corp.internal\" DeviceIP=\"10.14.9.18\" Process=\"powershell.exe\" User=\"CORP\\ekim\" DestinationIP=\"198.51.100.40\" DestinationPort=\"443\"",
+    "<134>Nov 15 22:37:22 fortiedr-agg01.corp.internal FortiEDR: MessageType=\"SecurityEvent\" EventID=\"882914\" FirstSeen=\"2026-11-15T22:37:22Z\" Severity=\"Critical\" Action=\"Blocked\" Classification=\"Malicious\" Rule=\"Network Protection - Known C2 Connection\" Device=\"wkstn-eng-14.corp.internal\" DeviceIP=\"10.14.4.18\" Process=\"loader.exe\" User=\"CORP\\mchen\" DestinationIP=\"192.0.2.144\" DestinationPort=\"8443\"",
+    "<134>Nov 15 22:38:08 fortiedr-agg01.corp.internal FortiEDR: MessageType=\"SecurityEvent\" EventID=\"882915\" FirstSeen=\"2026-11-15T22:38:08Z\" Severity=\"High\" Action=\"Blocked\" Classification=\"Malicious\" Rule=\"Execution Prevention - Dynamic Code Injection\" Device=\"srv-app-02.corp.internal\" DeviceIP=\"10.20.2.15\" Process=\"w3wp.exe\" User=\"IIS APPPOOL\\Default\" DestinationIP=\"198.51.100.180\" DestinationPort=\"443\"",
+    "<134>Nov 15 22:38:45 fortiedr-agg01.corp.internal FortiEDR: MessageType=\"SecurityEvent\" EventID=\"882916\" FirstSeen=\"2026-11-15T22:38:45Z\" Severity=\"Low\" Action=\"Allowed\" Classification=\"Safe\" Rule=\"Audit Mode - Administrative Tool Execution\" Device=\"wkstn-ops-02.corp.internal\" DeviceIP=\"10.14.2.50\" Process=\"psexec64.exe\" User=\"CORP\\netadmin\" DestinationIP=\"10.20.1.10\" DestinationPort=\"445\""
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "verba_rec",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Verba Recording System",
+  "description": "Google SecOps [VERBA_REC] (CSV) — Verba (VFC) enterprise recording system audit headered CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "Timestamp,EventId,Severity,User,SourceIP,Module,Action,CallId,Channel,Status,Details",
+    "2026-11-15T18:00:05Z,VRB-5001,INFO,a.morgan,10.12.4.15,WebPlayer,CALL_PLAYBACK,CALL-77102,CiscoCUCM,SUCCESS,\"Played recorded voice conversation\"",
+    "2026-11-16T18:10:18Z,VRB-5002,WARN,b.patel,10.12.4.28,ExportMgr,RECORDING_EXPORT,CALL-77109,MSTeams,SUCCESS,\"Exported MP4 screen recording for audit\"",
+    "2026-11-17T18:20:31Z,VRB-5003,INFO,c.rivera,10.15.8.21,Auth,USER_LOGIN,NONE,Portal,SUCCESS,\"Authenticated via ADFS SAML\"",
+    "2026-11-18T18:30:44Z,VRB-5004,HIGH,d.kim,10.18.2.44,Auth,LOGIN_FAILED,NONE,Portal,FAILURE,\"Account locked after 5 failed attempts\"",
+    "2026-11-19T18:40:57Z,VRB-5005,WARN,e.vance,10.22.5.14,Policy,RETENTION_EDIT,NONE,Admin,SUCCESS,\"Modified legal hold rule on Trading desk\"",
+    "2026-11-15T18:50:11Z,VRB-5006,INFO,f.okonkwo,10.28.4.19,WebPlayer,CALL_DOWNLOAD_DENIED,CALL-77144,CiscoCUCM,DENIED,\"Missing download privilege for restricted group\""
+  ]
+}

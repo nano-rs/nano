@@ -1,0 +1,24 @@
+{
+  "id": "jamf",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "JAMF CMDB",
+  "description": "Google SecOps [JAMF] (JSON) — Jamf Pro CMDB JSON managed macOS computer inventory snapshots",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"id\":1040,\"udid\":\"550e8400-e29b-41d4-a716-446655440001\",\"general\":{\"name\":\"MAC-ENG-041\",\"serial_number\":\"C02ZN100MD6T\",\"ip_address\":\"10.14.2.11\",\"last_contact_time\":\"2026-11-15T08:20:00Z\",\"managed\":true},\"hardware\":{\"model\":\"MacBook Pro (16-inch)\",\"os_name\":\"macOS\",\"os_version\":\"15.1\",\"filevault2_status\":\"All Partitions Encrypted\"},\"location\":{\"username\":\"alice\",\"email_address\":\"alice@corp.example\",\"department\":\"Engineering\"}}",
+    "{\"id\":1041,\"udid\":\"550e8400-e29b-41d4-a716-446655440002\",\"general\":{\"name\":\"MAC-FIN-042\",\"serial_number\":\"C02ZN101MD6T\",\"ip_address\":\"10.14.2.12\",\"last_contact_time\":\"2026-11-15T08:24:00Z\",\"managed\":true},\"hardware\":{\"model\":\"MacBook Air (15-inch)\",\"os_name\":\"macOS\",\"os_version\":\"15.1\",\"filevault2_status\":\"All Partitions Encrypted\"},\"location\":{\"username\":\"bob\",\"email_address\":\"bob@corp.example\",\"department\":\"Finance\"}}",
+    "{\"id\":1042,\"udid\":\"550e8400-e29b-41d4-a716-446655440003\",\"general\":{\"name\":\"MAC-SEC-043\",\"serial_number\":\"C02ZN102MD6T\",\"ip_address\":\"10.14.2.13\",\"last_contact_time\":\"2026-11-15T08:28:00Z\",\"managed\":true},\"hardware\":{\"model\":\"MacBook Pro (14-inch)\",\"os_name\":\"macOS\",\"os_version\":\"15.0\",\"filevault2_status\":\"All Partitions Encrypted\"},\"location\":{\"username\":\"carol\",\"email_address\":\"carol@corp.example\",\"department\":\"Security\"}}",
+    "{\"id\":1043,\"udid\":\"550e8400-e29b-41d4-a716-446655440004\",\"general\":{\"name\":\"MAC-IT-044\",\"serial_number\":\"C02ZN103MD6T\",\"ip_address\":\"10.14.2.14\",\"last_contact_time\":\"2026-11-15T08:32:00Z\",\"managed\":true},\"hardware\":{\"model\":\"Mac Studio\",\"os_name\":\"macOS\",\"os_version\":\"15.1\",\"filevault2_status\":\"All Partitions Encrypted\"},\"location\":{\"username\":\"dave\",\"email_address\":\"dave@corp.example\",\"department\":\"IT\"}}",
+    "{\"id\":1044,\"udid\":\"550e8400-e29b-41d4-a716-446655440005\",\"general\":{\"name\":\"MAC-SAL-045\",\"serial_number\":\"C02ZN104MD6T\",\"ip_address\":\"10.14.2.15\",\"last_contact_time\":\"2026-11-15T08:36:00Z\",\"managed\":true},\"hardware\":{\"model\":\"MacBook Pro (16-inch)\",\"os_name\":\"macOS\",\"os_version\":\"14.7\",\"filevault2_status\":\"Not Encrypted\"},\"location\":{\"username\":\"eve\",\"email_address\":\"eve@corp.example\",\"department\":\"Sales\"}}",
+    "{\"id\":1045,\"udid\":\"550e8400-e29b-41d4-a716-446655440006\",\"general\":{\"name\":\"MAC-LEG-046\",\"serial_number\":\"C02ZN105MD6T\",\"ip_address\":\"10.14.2.16\",\"last_contact_time\":\"2026-11-15T08:40:00Z\",\"managed\":true},\"hardware\":{\"model\":\"iMac (24-inch)\",\"os_name\":\"macOS\",\"os_version\":\"15.1\",\"filevault2_status\":\"All Partitions Encrypted\"},\"location\":{\"username\":\"frank\",\"email_address\":\"frank@corp.example\",\"department\":\"Legal\"}}",
+    "{\"id\":1046,\"udid\":\"550e8400-e29b-41d4-a716-446655440007\",\"general\":{\"name\":\"MAC-HR-047\",\"serial_number\":\"C02ZN106MD6T\",\"ip_address\":\"10.14.2.17\",\"last_contact_time\":\"2026-11-15T08:44:00Z\",\"managed\":false},\"hardware\":{\"model\":\"MacBook Air (13-inch)\",\"os_name\":\"macOS\",\"os_version\":\"15.1\",\"filevault2_status\":\"All Partitions Encrypted\"},\"location\":{\"username\":\"grace\",\"email_address\":\"grace@corp.example\",\"department\":\"HR\"}}"
+  ]
+}

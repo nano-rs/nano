@@ -1,0 +1,25 @@
+{
+  "id": "tipping_point",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Trend Micro",
+  "description": "Google SecOps [TIPPING_POINT] (SYSLOG) — Trend Micro TippingPoint SMS syslog intrusion prevention alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:30:00 tpsms01.corp.internal TippingPoint: timestamp=\"2026-11-15T12:30:00Z\" action=\"Block\" severity=\"High\" policy=\"Corp_Perimeter_IPS\" sigName=\"HTTP: Malicious Request Pattern\" srcIP=\"203.0.113.10\" srcPort=52100 dstIP=\"10.10.20.5\" dstPort=443 proto=\"TCP\" hitCount=1 device=\"TPS-TX8200-01\"",
+    "<134>Nov 15 12:34:00 tpsms01.corp.internal TippingPoint: timestamp=\"2026-11-15T12:34:00Z\" action=\"Permit\" severity=\"Low\" policy=\"Corp_Perimeter_IPS\" sigName=\"DNS: Suspicious Query Rate\" srcIP=\"203.0.113.24\" srcPort=52101 dstIP=\"10.10.20.6\" dstPort=53 proto=\"UDP\" hitCount=2 device=\"TPS-TX8200-01\"",
+    "<134>Nov 15 12:38:00 tpsms01.corp.internal TippingPoint: timestamp=\"2026-11-15T12:38:00Z\" action=\"Block\" severity=\"Critical\" policy=\"Corp_Perimeter_IPS\" sigName=\"SMB: Unauthorized Protocol Probe\" srcIP=\"203.0.113.38\" srcPort=52102 dstIP=\"10.10.20.7\" dstPort=445 proto=\"TCP\" hitCount=3 device=\"TPS-TX8200-01\"",
+    "<134>Nov 15 12:42:00 tpsms01.corp.internal TippingPoint: timestamp=\"2026-11-15T12:42:00Z\" action=\"Block\" severity=\"High\" policy=\"Corp_Perimeter_IPS\" sigName=\"TLS: Deprecated Cipher Handshake\" srcIP=\"203.0.113.52\" srcPort=52103 dstIP=\"10.10.20.8\" dstPort=443 proto=\"TCP\" hitCount=4 device=\"TPS-TX8200-01\"",
+    "<134>Nov 15 12:46:00 tpsms01.corp.internal TippingPoint: timestamp=\"2026-11-15T12:46:00Z\" action=\"Block\" severity=\"Medium\" policy=\"Corp_Perimeter_IPS\" sigName=\"SSH: Repeated Auth Scan\" srcIP=\"192.0.2.15\" srcPort=52104 dstIP=\"10.10.20.9\" dstPort=22 proto=\"TCP\" hitCount=5 device=\"TPS-TX8200-01\"",
+    "<134>Nov 15 12:50:00 tpsms01.corp.internal TippingPoint: timestamp=\"2026-11-15T12:50:00Z\" action=\"Permit\" severity=\"Medium\" policy=\"Corp_Perimeter_IPS\" sigName=\"HTTP: Automated Directory Scan\" srcIP=\"192.0.2.44\" srcPort=52105 dstIP=\"10.10.20.10\" dstPort=80 proto=\"TCP\" hitCount=6 device=\"TPS-TX8200-01\"",
+    "<134>Nov 15 12:54:00 tpsms01.corp.internal TippingPoint: timestamp=\"2026-11-15T12:54:00Z\" action=\"Block\" severity=\"High\" policy=\"Corp_Perimeter_IPS\" sigName=\"SMTP: Malformed Command Sequence\" srcIP=\"198.51.100.88\" srcPort=52106 dstIP=\"10.10.20.11\" dstPort=25 proto=\"TCP\" hitCount=7 device=\"TPS-TX8200-01\""
+  ]
+}

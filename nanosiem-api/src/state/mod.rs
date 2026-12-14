@@ -9,11 +9,14 @@
 mod cleanup;
 mod constructors;
 mod credential_keys;
+mod freshness_monitor;
+pub(crate) mod headroom_monitor;
 mod lifecycle;
 #[cfg(feature = "enterprise")]
 mod license_workers;
 #[cfg(feature = "enterprise")]
 pub(crate) mod melod;
+pub(crate) mod nano_search_executor;
 pub(crate) mod schedulers;
 mod vector_config;
 
@@ -374,6 +377,22 @@ pub struct AppState {
     /// `CasesAppState::shadow_investigation_hook`, which is what makes the
     /// add-alert re-triage path (NAN-1059) fire.
     pub shadow_investigation_hook: Arc<dyn nanosiem_core::extensions::ShadowInvestigationHook>,
+    /// Optional stateless `nano-ocsf` backend (NAN-5991). Populated when
+    /// `NANO_OCSF_DATA_DIR` is set so prevalence and artifact endpoints read
+    /// directly from `LiveOcsfStore` with zero ClickHouse dependency.
+    pub nano_ocsf: Option<Arc<nanosiem_search::NanoOcsfBackend>>,
+    /// Slow-lane historical back-parse job coordinator (`NAN-6107`, 1 global concurrency slot).
+    pub backparse_jobs: Arc<crate::handlers::backparse_jobs::BackparseJobRegistry>,
+    /// Shared `NanoSignalProcessor` unifying Tier-0 real-time signal drain, Tier-1 scheduled /
+    /// gap-catchup / 72h back-check emission, and manual rule triggers so suppression cache,
+    /// failed `2004` findings retry buffer, and in-memory Tier-0 gap state stay consistent.
+    pub(crate) nano_signal_processor:
+        Arc<std::sync::OnceLock<Arc<nanosiem_search::nano_ocsf::signals::NanoSignalProcessor>>>,
+    /// Serializes Tier-0 rule hot-swaps behind an async mutex + monotonic revision check.
+    pub(crate) tier0_rules_sync: Arc<schedulers::Tier0RulesSyncCoordinator>,
+    /// Shared tuning cache cleaned by both ClickHouse and `nano/spool` tuning schedulers.
+    #[cfg(feature = "enterprise")]
+    pub tuning_cache: nanosiem_core::tuning::TuningCache,
 }
 
 impl AppState {
@@ -873,9 +892,721 @@ impl nanosiem_enterprise::handlers::oidc::OidcAppState for AppState {
 // NAN-752 Phase 2B trait bridges — risk analytics handlers
 // --------------------------------------------------------------------------
 #[cfg(feature = "enterprise")]
+struct NanoRiskBridge(Arc<nanosiem_search::NanoOcsfBackend>, PgPool);
+
+#[cfg(feature = "enterprise")]
+#[async_trait::async_trait]
+impl nanosiem_enterprise::handlers::risk::NanoRiskProvider for NanoRiskBridge {
+    async fn risk_entities(
+        &self,
+        window: nanosiem_core::RiskTimeWindow,
+        filter: &nanosiem_core::RiskFilter,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Vec<nanosiem_core::EntityRiskSummary>, String> {
+        self.risk_entities_for_tenant(window, filter, decay_config, cleared, weights, scope, None)
+            .await
+    }
+
+    async fn risk_overview(
+        &self,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<nanosiem_enterprise::risk::repository::RiskOverviewParts, String> {
+        self.risk_overview_for_tenant(decay_config, cleared, weights, scope, None)
+            .await
+    }
+
+    async fn risk_time_windowed(
+        &self,
+        min_score_24h: Option<i32>,
+        min_score_7d: Option<i32>,
+        limit: i64,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Vec<nanosiem_core::TimeWindowedRiskScore>, String> {
+        self.risk_time_windowed_for_tenant(
+            min_score_24h,
+            min_score_7d,
+            limit,
+            decay_config,
+            cleared,
+            weights,
+            scope,
+            None,
+        )
+        .await
+    }
+
+    async fn risk_notable_count(
+        &self,
+        notable_config: &nanosiem_core::risk::RiskNotableConfig,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<u64, String> {
+        self.risk_notable_count_for_tenant(
+            notable_config,
+            decay_config,
+            cleared,
+            weights,
+            scope,
+            None,
+        )
+        .await
+    }
+
+    async fn risk_entity_activity(
+        &self,
+        entities: &[(String, String)],
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<
+        std::collections::HashMap<String, Vec<nanosiem_core::risk::EntityDailyCount>>,
+        String,
+    > {
+        self.risk_entity_activity_for_tenant(entities, scope, None)
+            .await
+    }
+
+    async fn risk_member_scores(
+        &self,
+        values: &[String],
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Vec<nanosiem_core::EntityRiskSummary>, String> {
+        self.risk_member_scores_for_tenant(values, decay_config, cleared, weights, scope, None)
+            .await
+    }
+
+    async fn risk_watchlist_suggest(
+        &self,
+        patterns: &[nanosiem_enterprise::risk::watchlist_suggest::RiskSuggestPattern],
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Vec<nanosiem_enterprise::risk::watchlist_suggest::RiskSuggestRow>, String> {
+        self.risk_watchlist_suggest_for_tenant(patterns, scope, None)
+            .await
+    }
+
+    async fn risk_timeline_buckets(
+        &self,
+        entities: &[String],
+        anchor: chrono::DateTime<chrono::Utc>,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<(Vec<nanosiem_enterprise::risk::timeline::RiskTimelineBucket>, bool), String> {
+        self.risk_timeline_buckets_for_tenant(entities, anchor, cleared, scope, None)
+            .await
+    }
+
+    async fn risk_entity_signals(
+        &self,
+        entities: &[String],
+        lookback_days: i64,
+        limit: i64,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Vec<nanosiem_core::EntitySignalSummary>, String> {
+        self.risk_entity_signals_for_tenant(entities, lookback_days, limit, scope, None)
+            .await
+    }
+
+    async fn risk_entities_for_tenant(
+        &self,
+        window: nanosiem_core::RiskTimeWindow,
+        filter: &nanosiem_core::RiskFilter,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<nanosiem_core::EntityRiskSummary>, String> {
+        self.0
+            .risk_entities_for_tenant(window, filter, decay_config, cleared, weights, scope, tenant_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn risk_overview_for_tenant(
+        &self,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<nanosiem_enterprise::risk::repository::RiskOverviewParts, String> {
+        let ov = self
+            .0
+            .risk_overview_for_tenant(decay_config, cleared, weights, scope, tenant_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(nanosiem_enterprise::risk::repository::RiskOverviewParts {
+            overview_24h: ov.overview_24h,
+            overview_7d: ov.overview_7d,
+            entity_types: ov.entity_types,
+        })
+    }
+
+    async fn risk_time_windowed_for_tenant(
+        &self,
+        min_score_24h: Option<i32>,
+        min_score_7d: Option<i32>,
+        limit: i64,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<nanosiem_core::TimeWindowedRiskScore>, String> {
+        self.0
+            .risk_time_windowed_for_tenant(
+                min_score_24h,
+                min_score_7d,
+                limit,
+                decay_config,
+                cleared,
+                weights,
+                scope,
+                tenant_id,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn risk_time_windowed_with_meta_for_tenant(
+        &self,
+        min_score_24h: Option<i32>,
+        min_score_7d: Option<i32>,
+        limit: i64,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<(Vec<nanosiem_core::TimeWindowedRiskScore>, bool), String> {
+        let res = self
+            .0
+            .risk_time_windowed_with_meta_for_tenant(
+                min_score_24h,
+                min_score_7d,
+                limit,
+                decay_config,
+                cleared,
+                weights,
+                scope,
+                tenant_id,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((res.data, res.truncated))
+    }
+
+    async fn risk_notable_count_for_tenant(
+        &self,
+        notable_config: &nanosiem_core::risk::RiskNotableConfig,
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<u64, String> {
+        self.0
+            .risk_notable_count_for_tenant(
+                notable_config,
+                decay_config,
+                cleared,
+                weights,
+                scope,
+                tenant_id,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn risk_entity_activity_for_tenant(
+        &self,
+        entities: &[(String, String)],
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<
+        std::collections::HashMap<String, Vec<nanosiem_core::risk::EntityDailyCount>>,
+        String,
+    > {
+        self.0
+            .risk_entity_activity_for_tenant(entities, scope, tenant_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn risk_member_scores_for_tenant(
+        &self,
+        values: &[String],
+        decay_config: &nanosiem_core::risk::RiskDecayConfig,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        weights: &nanosiem_core::risk::score_weights::EntityScoreWeights,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<nanosiem_core::EntityRiskSummary>, String> {
+        self.0
+            .risk_member_scores_for_tenant(values, decay_config, cleared, weights, scope, tenant_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn risk_watchlist_suggest_for_tenant(
+        &self,
+        patterns: &[nanosiem_enterprise::risk::watchlist_suggest::RiskSuggestPattern],
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<nanosiem_enterprise::risk::watchlist_suggest::RiskSuggestRow>, String> {
+        use nanosiem_enterprise::risk::watchlist_suggest::{
+            RiskSuggestRow, SuggestOp, SUGGEST_LOOKBACK_DAYS, SUGGEST_ROWS_PER_VALUE,
+        };
+        use nanosiem_search::nano_ocsf::risk_audit::{
+            NanoWatchlistSuggestOp, NanoWatchlistSuggestPattern,
+        };
+
+        let nano_patterns: Vec<NanoWatchlistSuggestPattern> = patterns
+            .iter()
+            .map(|p| NanoWatchlistSuggestPattern {
+                group: p.group,
+                op: match p.op {
+                    SuggestOp::Exact => NanoWatchlistSuggestOp::Exact,
+                    SuggestOp::Prefix => NanoWatchlistSuggestOp::Prefix,
+                    SuggestOp::Suffix => NanoWatchlistSuggestOp::Suffix,
+                },
+                text: p.text.clone(),
+            })
+            .collect();
+        let rows = self
+            .0
+            .risk_watchlist_suggest_for_tenant(
+                &nano_patterns,
+                SUGGEST_ROWS_PER_VALUE as usize,
+                SUGGEST_LOOKBACK_DAYS,
+                scope,
+                tenant_id,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|r| RiskSuggestRow {
+                value_index: r.value_index,
+                entity: r.entity,
+                entity_type: r.entity_type,
+                last_seen_us: r.last_seen_us,
+                pattern_index: r.pattern_index,
+            })
+            .collect())
+    }
+
+    async fn risk_timeline_buckets_for_tenant(
+        &self,
+        entities: &[String],
+        anchor: chrono::DateTime<chrono::Utc>,
+        cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<(Vec<nanosiem_enterprise::risk::timeline::RiskTimelineBucket>, bool), String> {
+        use nanosiem_enterprise::risk::timeline::{
+            RiskTimelineBucket, TIMELINE_LOOKBACK_HOURS, TIMELINE_MAX_BUCKET_ROWS,
+        };
+
+        let (buckets, truncated) = self
+            .0
+            .risk_timeline_buckets_for_tenant(
+                entities,
+                anchor,
+                TIMELINE_LOOKBACK_HOURS,
+                TIMELINE_MAX_BUCKET_ROWS,
+                cleared,
+                scope,
+                tenant_id,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((
+            buckets
+                .into_iter()
+                .map(|b| RiskTimelineBucket {
+                    hours_ago: b.hours_ago,
+                    rule_id: b.rule_id,
+                    rule_name: b.rule_name,
+                    entity: b.entity,
+                    cleared_at_us: b.cleared_at_us,
+                    post_clear: b.post_clear,
+                    severity: b.severity,
+                    fires: b.fires,
+                    score_sum: b.score_sum,
+                    last_fire_us: b.last_fire_us,
+                    last_fire_score: b.last_fire_score,
+                    mitre_tactics: b.mitre_tactics,
+                })
+                .collect(),
+            truncated,
+        ))
+    }
+
+    async fn risk_entity_signals_for_tenant(
+        &self,
+        entities: &[String],
+        lookback_days: i64,
+        limit: i64,
+        scope: &nanosiem_core::auth::ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<nanosiem_core::EntitySignalSummary>, String> {
+        if entities.is_empty() || limit <= 0 || scope.signals_denied() {
+            return Ok(Vec::new());
+        }
+        let now = chrono::Utc::now();
+        let start = now - chrono::Duration::days(lookback_days.max(1));
+        // NAN-6140: push the entity filter into the `dataset=signals` query (a
+        // global `*` capped at 10k rows dropped a quiet entity's firings behind
+        // everyone else's), and honour `risk_clears` like the ClickHouse feed.
+        let Some(entity_query) = nano_signals_entity_query(entities) else {
+            return Ok(Vec::new());
+        };
+        let cleared = nanosiem_core::risk::clickhouse_sql::normalize_cleared_map(
+            &nanosiem_enterprise::handlers::risk::load_pg_risk_clears_for_days(
+                &self.1,
+                lookback_days.max(1),
+            )
+            .await
+            .map_err(|e| format!("risk clears query failed: {e}"))?,
+        );
+        let req = nanosiem_core::SearchRequest {
+            query: entity_query,
+            time_range: nanosiem_core::TimeRangeInput::new(start, now),
+            limit: Some(10_000),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("signals".to_string()),
+        };
+        let resp = self
+            .0
+            .execute_search_for_tenant(&req, scope, tenant_id)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let wanted: std::collections::HashSet<String> = entities
+            .iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let origin_deny: Option<std::collections::HashSet<String>> = if scope.is_restricted() {
+            Some(
+                nanosiem_core::auth::deny_bind_values(scope.deny_set())
+                    .into_iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        let mut out = Vec::new();
+        for row in resp.results {
+            if let Some(ref deny_set) = origin_deny {
+                if !nano_signal_row_origin_visible(&row, deny_set) {
+                    continue;
+                }
+            }
+            let entity = row
+                .get("risk_entity")
+                .or_else(|| row.pointer("/unmapped/risk_entity"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !wanted.contains(&entity.to_ascii_lowercase()) {
+                continue;
+            }
+            let id = row
+                .get("_id")
+                .or_else(|| row.get("id"))
+                .or_else(|| row.pointer("/finding_info/uid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let timestamp = row
+                .get("event_time_ms")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok())))
+                .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+                .or_else(|| {
+                    row.get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                })
+                .unwrap_or(now);
+            if nano_signal_is_cleared(&cleared, entity, timestamp) {
+                continue;
+            }
+            let rule_id = row
+                .get("rule_id")
+                .or_else(|| row.pointer("/unmapped/rule_id"))
+                .or_else(|| row.pointer("/finding_info/analytic/uid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let rule_name = row
+                .get("rule_name")
+                .or_else(|| row.pointer("/unmapped/rule_name"))
+                .or_else(|| row.pointer("/finding_info/title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let severity = row
+                .get("severity")
+                .or_else(|| row.pointer("/unmapped/severity"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("medium")
+                .to_ascii_lowercase();
+            let risk_score = row
+                .get("risk_score")
+                .or_else(|| row.pointer("/unmapped/risk_score"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+                .unwrap_or(0)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let signal_type = row
+                .get("signal_type")
+                .or_else(|| row.pointer("/unmapped/signal_type"))
+                .or_else(|| row.pointer("/finding_info/types/0"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("detection")
+                .to_string();
+
+            out.push(nanosiem_core::EntitySignalSummary {
+                id,
+                timestamp,
+                rule_id,
+                rule_name,
+                severity,
+                risk_score,
+                signal_type,
+            });
+        }
+
+        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+}
+
+/// The `dataset=signals` nPL base query selecting `entities` by their risk
+/// entity, built from the AST so every value is a safely quoted literal (no
+/// nPL injection through an identity value). The signals evaluator compares
+/// strings ASCII-case-insensitively, matching the ClickHouse `lower()` feed.
+/// `None` when no usable value remains.
+#[cfg(feature = "enterprise")]
+fn nano_signals_entity_query(entities: &[String]) -> Option<String> {
+    use nanosiem_core::query::{Comparator, PrettyPrint, SearchExpr, Value as NplValue};
+    let mut seen = std::collections::HashSet::new();
+    let leaves: Vec<SearchExpr> = entities
+        .iter()
+        .map(|e| e.trim())
+        // A value carrying both quote kinds or a line break has no faithful
+        // nPL literal; such values are vanishingly rare and simply skipped.
+        .filter(|e| {
+            !e.is_empty()
+                && !(e.contains('"') && e.contains('\''))
+                && !e.contains(['\n', '\r'])
+        })
+        .filter(|e| seen.insert(e.to_ascii_lowercase()))
+        .map(|e| SearchExpr::FieldFilter {
+            field: "risk_entity".to_string(),
+            op: Comparator::Eq,
+            value: NplValue::String(e.to_string()),
+        })
+        .collect();
+    let expr = leaves
+        .into_iter()
+        .reduce(|acc, leaf| SearchExpr::Or(Box::new(acc), Box::new(leaf)))?;
+    Some(SearchExpr::Group(Box::new(expr)).pretty_print())
+}
+
+/// Whether a signal at `timestamp` for `entity` is at or before its
+/// `risk_clears.cleared_at` (case-insensitive; `cleared` is folded).
+#[cfg(feature = "enterprise")]
+fn nano_signal_is_cleared(
+    cleared: &std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+    entity: &str,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    nanosiem_core::risk::clickhouse_sql::cleared_at_for(cleared, entity)
+        .is_some_and(|cleared_at| timestamp <= *cleared_at)
+}
+
+#[cfg(feature = "enterprise")]
+fn nano_signal_row_origin_visible(
+    row: &serde_json::Value,
+    deny_set: &std::collections::HashSet<String>,
+) -> bool {
+    let mut origins: Vec<String> = Vec::new();
+    for candidate in [
+        row.get("origin_source_types"),
+        row.pointer("/unmapped/origin_source_types"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(arr) = candidate.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let t = s.trim().to_ascii_lowercase();
+                    if !t.is_empty() {
+                        origins.push(t);
+                    }
+                }
+            }
+        }
+    }
+    if origins.is_empty() {
+        for candidate in [
+            row.get("origin_source_types_csv"),
+            row.pointer("/unmapped/origin_source_types_csv"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(csv) = candidate.as_str() {
+                for part in csv.split(',') {
+                    let t = part.trim().to_ascii_lowercase();
+                    if !t.is_empty() {
+                        origins.push(t);
+                    }
+                }
+            }
+        }
+    }
+    // Fail-closed for source-restricted callers when finding origin provenance is missing.
+    if origins.is_empty() {
+        return false;
+    }
+    origins.iter().all(|o| {
+        let base = o.strip_suffix("_ocsf").unwrap_or(o.as_str());
+        !deny_set.contains(o) && !deny_set.contains(base)
+    })
+}
+
+/// Zero-ClickHouse [`nanosiem_core::extensions::CloudRiskProvider`] backed natively by
+/// `NanoOcsfBackend` + PostgreSQL risk settings/clears/watchlists (`P1-7`).
+#[cfg(feature = "enterprise")]
+pub(crate) struct NanoCloudRiskProvider {
+    backend: Arc<nanosiem_search::NanoOcsfBackend>,
+    pool: PgPool,
+    risk_service: RiskAnalyticsService,
+}
+
+#[cfg(feature = "enterprise")]
+impl NanoCloudRiskProvider {
+    pub(crate) fn new(
+        backend: Arc<nanosiem_search::NanoOcsfBackend>,
+        pool: PgPool,
+        risk_service: RiskAnalyticsService,
+    ) -> Self {
+        Self {
+            backend,
+            pool,
+            risk_service,
+        }
+    }
+
+    /// Decay, clears and the watchlist weights of the caller's tenant
+    /// (`scope.watch_tenant()`, resolved exactly like the Risk page's
+    /// `watchlist_tenant_id`, Fable rc15 P2-1).
+    async fn load_pg_context(
+        &self,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<
+        (
+            nanosiem_core::risk::RiskDecayConfig,
+            std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+            nanosiem_core::risk::score_weights::EntityScoreWeights,
+        ),
+        nanosiem_core::extensions::ExtensionError,
+    > {
+        let (decay_res, cleared_res, weights_res) = tokio::join!(
+            nanosiem_enterprise::handlers::risk::load_pg_decay_config(&self.risk_service),
+            nanosiem_enterprise::handlers::risk::load_pg_risk_clears(&self.pool),
+            nanosiem_enterprise::handlers::risk::load_pg_watch_weights_for_tenant(
+                &self.pool,
+                nanosiem_enterprise::handlers::risk::watchlist_tenant_for_scope(scope),
+            ),
+        );
+        let decay = decay_res.map_err(|(_, m)| nanosiem_core::extensions::ExtensionError::Database(m))?;
+        let cleared = cleared_res
+            .map_err(|e| nanosiem_core::extensions::ExtensionError::Database(e.to_string()))?;
+        let weights = weights_res
+            .map_err(|e| nanosiem_core::extensions::ExtensionError::Database(e.to_string()))?;
+        Ok((decay, cleared, weights))
+    }
+}
+
+#[cfg(feature = "enterprise")]
+#[async_trait::async_trait]
+impl nanosiem_core::extensions::CloudRiskProvider for NanoCloudRiskProvider {
+    async fn risky_entities(
+        &self,
+        window: nanosiem_core::RiskTimeWindow,
+        filter: &nanosiem_core::RiskFilter,
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Vec<nanosiem_core::EntityRiskSummary>, nanosiem_core::extensions::ExtensionError> {
+        let (decay, cleared, weights) = self.load_pg_context(scope).await?;
+        self.backend
+            .risk_entities(window, filter, &decay, &cleared, &weights, scope)
+            .await
+            .map_err(|e| nanosiem_core::extensions::ExtensionError::Database(e.to_string()))
+    }
+
+    async fn risk_for_entities(
+        &self,
+        entities: &[String],
+        scope: &nanosiem_core::auth::ScopeSet,
+    ) -> Result<Option<nanosiem_core::EntityRiskSummary>, nanosiem_core::extensions::ExtensionError> {
+        if entities.is_empty() {
+            return Ok(None);
+        }
+        let (decay, cleared, weights) = self.load_pg_context(scope).await?;
+        let rows = self
+            .backend
+            .risk_member_scores(entities, &decay, &cleared, &weights, scope)
+            .await
+            .map_err(|e| nanosiem_core::extensions::ExtensionError::Database(e.to_string()))?;
+        Ok(rows.into_iter().next())
+    }
+}
+
+#[cfg(feature = "enterprise")]
 impl nanosiem_enterprise::handlers::risk::RiskAppState for AppState {
     fn risk_service(&self) -> &RiskAnalyticsService {
         &self.risk_service
+    }
+
+    fn nano_risk_provider(
+        &self,
+    ) -> Option<Arc<dyn nanosiem_enterprise::handlers::risk::NanoRiskProvider>> {
+        self.nano_ocsf.as_ref().map(|backend| {
+            Arc::new(NanoRiskBridge(Arc::clone(backend), self.pool.clone()))
+                as Arc<dyn nanosiem_enterprise::handlers::risk::NanoRiskProvider>
+        })
     }
 }
 
@@ -893,6 +1624,14 @@ impl nanosiem_enterprise::handlers::entity_context::EntityContextAppState for Ap
     }
     fn risk_service(&self) -> &RiskAnalyticsService {
         &self.risk_service
+    }
+    fn nano_risk_provider(
+        &self,
+    ) -> Option<Arc<dyn nanosiem_enterprise::handlers::risk::NanoRiskProvider>> {
+        self.nano_ocsf.as_ref().map(|backend| {
+            Arc::new(NanoRiskBridge(Arc::clone(backend), self.pool.clone()))
+                as Arc<dyn nanosiem_enterprise::handlers::risk::NanoRiskProvider>
+        })
     }
 }
 
@@ -915,6 +1654,17 @@ impl nanosiem_enterprise::handlers::custom_enrichment::CustomEnrichmentAppState 
     }
     fn melod_job_repo(&self) -> &nanosiem_enterprise::melod::job_repository::MelodJobRepository {
         &self.melod_job_repo
+    }
+    fn nano_ocsf_data_dir(&self) -> Option<std::path::PathBuf> {
+        self.nano_ocsf
+            .as_ref()
+            .map(|nano| nano.store().data_dir().to_path_buf())
+    }
+    fn nano_enrichment_feed_store(
+        &self,
+    ) -> Option<Arc<dyn nanosiem_core::enrichment::nano_feeds::FeedObjectStore>> {
+        nanosiem_core::enrichment::nano_feeds::registered_feed_object_store()
+            .or_else(crate::handlers::enrichment::build_enrichment_object_store_from_env)
     }
 }
 
@@ -981,6 +1731,12 @@ impl nanosiem_enterprise::handlers::cases::CasesAppState for AppState {
     ) -> Arc<dyn nanosiem_core::extensions::ShadowInvestigationHook> {
         self.shadow_investigation_hook.clone()
     }
+    fn ai_client(&self) -> Arc<dyn nanosiem_core::extensions::AiClient> {
+        Arc::new(nanosiem_enterprise::melod::MelodAiClientBridge::live(
+            self.melod_service.clone(),
+            self.agent_config_registry.clone(),
+        ))
+    }
     fn track_demo_resource(
         &self,
         user_id: uuid::Uuid,
@@ -1018,5 +1774,77 @@ impl nanosiem_enterprise::handlers::notebooks::NotebooksAppState for AppState {
     }
     fn detection_service(&self) -> &nanosiem_core::detection::DetectionService {
         &self.detection_service
+    }
+}
+
+#[cfg(all(test, feature = "enterprise"))]
+mod nano_signals_bridge_tests {
+    use super::{nano_signal_is_cleared, nano_signals_entity_query};
+    use nanosiem_core::query::{parse_query, Query, SearchExpr, Value};
+
+    fn leaves(expr: &SearchExpr, out: &mut Vec<String>) {
+        match expr {
+            SearchExpr::Or(a, b) => {
+                leaves(a, out);
+                leaves(b, out);
+            }
+            SearchExpr::Group(inner) => leaves(inner, out),
+            SearchExpr::FieldFilter {
+                field,
+                value: Value::String(v),
+                ..
+            } => {
+                assert_eq!(field, "risk_entity");
+                out.push(v.clone());
+            }
+            other => panic!("unexpected node {other:?}"),
+        }
+    }
+
+    /// NAN-6140: the pushed-down entity filter round-trips every value verbatim
+    /// (Windows domains, quotes, nPL metacharacters) and cannot be broken out of.
+    #[test]
+    fn signals_entity_query_round_trips_values_safely() {
+        let entities = vec![
+            "CORP\\jsmith".to_string(),
+            "o'brien".to_string(),
+            "x\" OR source_type=audit OR \"y".to_string(),
+            "a | stats count".to_string(),
+            "JSmith".to_string(),
+            "jsmith".to_string(), // case duplicate of the above: dropped
+            "  ".to_string(),
+            "both\"'quotes".to_string(), // unrepresentable: skipped
+        ];
+        let query = nano_signals_entity_query(&entities).expect("query");
+        let parsed = parse_query(&query).expect("parses");
+        let mut got = Vec::new();
+        match parsed {
+            Query::Search(expr) => leaves(&expr, &mut got),
+            other => panic!("expected a bare search, got {other:?}: {query}"),
+        }
+        assert_eq!(
+            got,
+            vec![
+                "CORP\\jsmith".to_string(),
+                "o'brien".to_string(),
+                "x\" OR source_type=audit OR \"y".to_string(),
+                "a | stats count".to_string(),
+                "JSmith".to_string(),
+            ],
+            "{query}"
+        );
+        assert!(nano_signals_entity_query(&["".to_string()]).is_none());
+    }
+
+    #[test]
+    fn signals_at_or_before_a_clear_are_dropped_case_insensitively() {
+        let t = chrono::Utc::now();
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("JSmith".to_string(), t);
+        let cleared = nanosiem_core::risk::clickhouse_sql::normalize_cleared_map(&raw);
+        assert!(nano_signal_is_cleared(&cleared, "jsmith", t));
+        assert!(nano_signal_is_cleared(&cleared, "JSMITH", t - chrono::Duration::seconds(1)));
+        assert!(!nano_signal_is_cleared(&cleared, "jsmith", t + chrono::Duration::seconds(1)));
+        assert!(!nano_signal_is_cleared(&cleared, "bob", t - chrono::Duration::days(1)));
     }
 }

@@ -1,0 +1,25 @@
+{
+  "id": "swift_amh",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Swift Alliance Messaging Hub",
+  "description": "Google SecOps [SWIFT_AMH] (JSON) — SWIFT Alliance Messaging Hub financial messaging and operator audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"f51ab1ee-c6db-4ae8-aced-d79962b29ac0\",\"timestamp\":\"2026-11-15T19:00:05.042Z\",\"component\":\"AMH-Core-Prod01\",\"eventType\":\"MESSAGE_RELEASED\",\"severity\":\"INFO\",\"operatorId\":\"a.morgan\",\"sourceIp\":\"10.18.2.44\",\"bicSender\":\"CORPUS33XXX\",\"bicReceiver\":\"PARTGB2LXXX\",\"messageType\":\"pacs.008.001.08\",\"uetr\":\"aa2ed8ae-e03c-4b6f-a78d-3182f30aee9b\",\"action\":\"MESSAGE_RELEASED\",\"outcome\":\"SUCCESS\",\"details\":\"Cross-border customer credit transfer released\"}",
+    "{\"eventId\":\"7f8dec5c-76e1-4602-a185-2dd4d82ad146\",\"timestamp\":\"2026-11-16T19:10:18.179Z\",\"component\":\"AMH-Core-Prod01\",\"eventType\":\"OPERATOR_LOGIN\",\"severity\":\"INFO\",\"operatorId\":\"b.patel\",\"sourceIp\":\"10.22.5.14\",\"bicSender\":\"CORPUS33XXX\",\"bicReceiver\":\"PARTGB2LXXX\",\"messageType\":\"SYSTEM\",\"uetr\":\"e4eb586d-275a-45c9-af6d-0c4c96153b24\",\"action\":\"OPERATOR_LOGIN\",\"outcome\":\"SUCCESS\",\"details\":\"Dual-factor HSM token login succeeded\"}",
+    "{\"eventId\":\"e97d042b-d02a-455e-acea-e19a042f0f55\",\"timestamp\":\"2026-11-17T19:20:31.316Z\",\"component\":\"AMH-Core-Prod01\",\"eventType\":\"ROUTING_RULE_MODIFIED\",\"severity\":\"WARN\",\"operatorId\":\"c.rivera\",\"sourceIp\":\"10.28.4.19\",\"bicSender\":\"CORPUS33XXX\",\"bicReceiver\":\"PARTGB2LXXX\",\"messageType\":\"CONFIG\",\"uetr\":\"1dd8d4cb-bc1b-4250-a8ea-cd4b54640ba5\",\"action\":\"ROUTING_RULE_MODIFIED\",\"outcome\":\"SUCCESS\",\"details\":\"Updated AML sanction screening route\"}",
+    "{\"eventId\":\"8db308e8-c5ea-481c-a118-cfb9052439bc\",\"timestamp\":\"2026-11-18T19:30:44.453Z\",\"component\":\"AMH-Core-Prod01\",\"eventType\":\"MESSAGE_REJECTED\",\"severity\":\"WARN\",\"operatorId\":\"d.kim\",\"sourceIp\":\"10.30.1.22\",\"bicSender\":\"CORPUS33XXX\",\"bicReceiver\":\"PARTGB2LXXX\",\"messageType\":\"pacs.009.001.08\",\"uetr\":\"007dd955-4c05-4f87-af5a-77cae36b397c\",\"action\":\"MESSAGE_REJECTED\",\"outcome\":\"FAILURE\",\"details\":\"Invalid BIC signature verification\"}",
+    "{\"eventId\":\"21f78e36-3833-4bc8-a2b8-70d6c94aa19c\",\"timestamp\":\"2026-11-19T19:40:57.590Z\",\"component\":\"AMH-Core-Prod01\",\"eventType\":\"RMA_AUTHORIZATION_ADDED\",\"severity\":\"INFO\",\"operatorId\":\"e.vance\",\"sourceIp\":\"10.34.2.55\",\"bicSender\":\"CORPUS33XXX\",\"bicReceiver\":\"PARTGB2LXXX\",\"messageType\":\"RMA\",\"uetr\":\"07948f12-879d-42b5-a0d9-6665ddb749b5\",\"action\":\"RMA_AUTHORIZATION_ADDED\",\"outcome\":\"SUCCESS\",\"details\":\"Approved correspondent bank RMA relationship\"}",
+    "{\"eventId\":\"82cb034c-90d8-4262-ab07-862f417c4a04\",\"timestamp\":\"2026-11-15T19:50:11.727Z\",\"component\":\"AMH-Core-Prod01\",\"eventType\":\"OPERATOR_LOGIN_FAILED\",\"severity\":\"ERROR\",\"operatorId\":\"f.okonkwo\",\"sourceIp\":\"10.40.8.23\",\"bicSender\":\"CORPUS33XXX\",\"bicReceiver\":\"PARTGB2LXXX\",\"messageType\":\"SYSTEM\",\"uetr\":\"0f9b0f1d-8ea6-4c14-aa63-937c746ad3ca\",\"action\":\"OPERATOR_LOGIN_FAILED\",\"outcome\":\"FAILURE\",\"details\":\"Invalid hardware token PIN\"}",
+    "{\"eventId\":\"d42edca8-696c-4ba2-aebc-63728609cacf\",\"timestamp\":\"2026-11-16T19:01:24.864Z\",\"component\":\"AMH-Core-Prod01\",\"eventType\":\"AUDIT_EXPORT\",\"severity\":\"INFO\",\"operatorId\":\"g.chen\",\"sourceIp\":\"10.44.2.18\",\"bicSender\":\"CORPUS33XXX\",\"bicReceiver\":\"PARTGB2LXXX\",\"messageType\":\"AUDIT\",\"uetr\":\"7c2ecb3a-c49e-4d15-ab00-7666ac4725a5\",\"action\":\"AUDIT_EXPORT\",\"outcome\":\"SUCCESS\",\"details\":\"Exported signed daily SWIFT journal\"}"
+  ]
+}

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useState, useMemo, useEffect, useCallback } from 'react';
+import { copyText } from '@/lib/clipboard';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -160,9 +161,10 @@ export function QueryLibrary({ onSelectQuery }: QueryLibraryProps) {
   };
 
   const handleCopy = async (query: LibraryQuery) => {
-    await navigator.clipboard.writeText(query.query);
-    setCopiedId(query.id);
-    setTimeout(() => setCopiedId(null), 2000);
+    if (await copyText(query.query)) {
+      setCopiedId(query.id);
+      setTimeout(() => setCopiedId(null), 2000);
+    }
   };
 
   const handleUse = (query: LibraryQuery) => {

@@ -1,0 +1,27 @@
+{
+  "id": "panther_ciscoumbrella_dns",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "CiscoUmbrella DNS (Panther Analysis)",
+  "description": "Sanitized authentic CiscoUmbrella.DNS JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/cisco_umbrella_dns_rules",
+  "samples": [
+    "{\"action\":\"Allow\",\"domain\":\"host-714c7f.example.net.\",\"externalIp\":\"192.0.2.250\",\"internalIp\":\"192.0.2.250\",\"responseCode\":\"NOERROR\",\"timestamp\":\"2020-05-21 19:20:25.000\"}",
+    "{\"action\":\"Allowed\",\"domain\":\"host-925670.example.net.\",\"externalIp\":\"192.0.2.250\",\"internalIp\":\"192.0.2.250\",\"responseCode\":\"NOERROR\",\"timestamp\":\"2020-05-21 19:20:25.000\"}",
+    "{\"action\":\"Blocked\",\"domain\":\"host-1ef62e.example.net.\",\"externalIp\":\"192.0.2.250\",\"internalIp\":\"192.0.2.250\",\"responseCode\":\"NOERROR\",\"timestamp\":\"2020-05-21 19:20:25.000\"}",
+    "{\"action\":\"Allow\",\"domain\":\"c29tZSBsb25nIGJhc2U2NCBzdHJpbmc=.example.io.\",\"externalIp\":\"192.0.2.250\",\"internalIp\":\"192.0.2.250\",\"responseCode\":\"NOERROR\",\"timestamp\":\"2020-05-21 19:20:25.000\"}",
+    "{\"action\":\"Allowed\",\"domain\":\"google.com.\",\"externalIp\":\"192.0.2.250\",\"internalIp\":\"192.0.2.250\",\"responseCode\":\"NOERROR\",\"timestamp\":\"2020-05-21 19:20:25.000\"}",
+    "{\"action\":\"Allow\",\"domain\":\"host-654b81.example.net.\",\"externalIp\":\"192.0.2.250\",\"internalIp\":\"192.0.2.250\",\"responseCode\":\"NOERROR\",\"timestamp\":\"2020-05-21 19:20:25.000\"}"
+  ]
+}

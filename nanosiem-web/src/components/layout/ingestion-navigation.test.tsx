@@ -35,6 +35,6 @@ it('keeps Repositories out of the Log Sources tabs, and one page called Credenti
     ['Log sources', '/ingestion/log-sources'],
     ['Credentials', '/ingestion/log-sources/credentials'],
     ['Cloud pull', '/ingestion/log-sources/cloud-pull'],
-    ['Pull feeds', '/ingestion/log-sources/pull-feeds'],
+    ['3rd-Party Feeds', '/ingestion/log-sources/pull-feeds'],
   ]);
 });

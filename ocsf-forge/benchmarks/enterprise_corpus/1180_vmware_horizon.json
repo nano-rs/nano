@@ -1,0 +1,25 @@
+{
+  "id": "vmware_horizon",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "VMware Horizon",
+  "description": "Google SecOps [VMWARE_HORIZON] (SYSLOG, KV) — VMware Horizon VDI Connection Server audit logs over syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 vdi-cs01.corp.internal vdm-audit: 2026-11-15T22:00:05Z EventType=BROKER_USERLOGGEDIN Severity=AUDIT_SUCCESS UserDisplayName=CORP\\a.morgan DesktopId=win11-pool-04 ClientIpAddress=192.0.2.219 BrokerHost=vdi-cs01.corp.internal Message=\"User logged in to Horizon Connection Server\"",
+    "<134>Nov 16 22:12:18 vdi-cs01.corp.internal vdm-audit: 2026-11-16T22:12:18Z EventType=BROKER_MACHINE_ALLOCATED Severity=AUDIT_SUCCESS UserDisplayName=CORP\\b.patel DesktopId=win11-pool-04 ClientIpAddress=198.51.100.19 BrokerHost=vdi-cs01.corp.internal Message=\"Allocated virtual desktop VM-VDI-108\"",
+    "<134>Nov 17 22:24:31 vdi-cs01.corp.internal vdm-audit: 2026-11-17T22:24:31Z EventType=BROKER_USERLOGGEDOUT Severity=AUDIT_SUCCESS UserDisplayName=CORP\\c.rivera DesktopId=win11-pool-04 ClientIpAddress=198.51.100.34 BrokerHost=vdi-cs01.corp.internal Message=\"User session logged out cleanly\"",
+    "<134>Nov 18 22:36:44 vdi-cs01.corp.internal vdm-audit: 2026-11-18T22:36:44Z EventType=BROKER_USER_AUTHFAILED Severity=AUDIT_FAIL UserDisplayName=CORP\\d.kim DesktopId=win11-pool-04 ClientIpAddress=198.51.100.52 BrokerHost=vdi-cs01.corp.internal Message=\"Authentication failed: bad credentials\"",
+    "<134>Nov 19 22:48:57 vdi-cs01.corp.internal vdm-audit: 2026-11-19T22:48:57Z EventType=ADMIN_DESKTOP_ENTITLEMENT_ADDED Severity=AUDIT_SUCCESS UserDisplayName=CORP\\e.vance DesktopId=fin-secure-pool ClientIpAddress=198.51.100.74 BrokerHost=vdi-cs01.corp.internal Message=\"Added AD group Finance_Users to pool\"",
+    "<134>Nov 15 22:01:11 vdi-cs01.corp.internal vdm-audit: 2026-11-15T22:01:11Z EventType=BROKER_MACHINE_RECONNECTED Severity=AUDIT_SUCCESS UserDisplayName=CORP\\f.okonkwo DesktopId=eng-gpu-pool-02 ClientIpAddress=198.51.100.99 BrokerHost=vdi-cs01.corp.internal Message=\"User reconnected to existing Blast Extreme session\"",
+    "<134>Nov 16 22:13:24 vdi-cs01.corp.internal vdm-audit: 2026-11-16T22:13:24Z EventType=ADMIN_POOL_UPDATED Severity=AUDIT_SUCCESS UserDisplayName=CORP\\g.chen DesktopId=win11-pool-04 ClientIpAddress=198.51.100.118 BrokerHost=vdi-cs01.corp.internal Message=\"Updated clipboard redirection policy to disabled\""
+  ]
+}

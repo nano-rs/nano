@@ -1,0 +1,22 @@
+{
+  "id": "cisco_firepower_estreamer_json",
+  "category": "ids_ips_ndr",
+  "vendor": "Cisco Firepower Estreamer",
+  "description": "Enterprise ids ips ndr telemetry (JSON) for Cisco Firepower Estreamer [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"EventType\": \"IntrusionEvent\", \"EventSecond\": 1795875721, \"EventMicrosecond\": 123456, \"DeviceUUID\": \"11bc8e94-f604-11ef-bcfe-eeb1de9c8a63\", \"InstanceID\": 1, \"ConnectionID\": 2001, \"InitiatorIP\": \"203.0.113.88\", \"ResponderIP\": \"198.51.100.10\", \"InitiatorPort\": 52110, \"ResponderPort\": 443, \"Protocol\": \"TCP\", \"GeneratorID\": 1, \"SignatureID\": 25988, \"SignatureRevision\": 6, \"Message\": \"SQL-INJECTION UNION SELECT attempt\", \"Classification\": \"Web Application Attack\", \"Priority\": \"High\", \"InlineResult\": \"Dropped\", \"IngressZone\": \"Outside\", \"EgressZone\": \"DMZ\", \"User\": \"unknown\"}",
+    "{\"EventType\": \"IntrusionEvent\", \"EventSecond\": 1795875725, \"EventMicrosecond\": 234567, \"DeviceUUID\": \"11bc8e94-f604-11ef-bcfe-eeb1de9c8a63\", \"InstanceID\": 1, \"ConnectionID\": 2002, \"InitiatorIP\": \"192.0.2.88\", \"ResponderIP\": \"198.51.100.12\", \"InitiatorPort\": 48811, \"ResponderPort\": 443, \"Protocol\": \"TCP\", \"GeneratorID\": 1, \"SignatureID\": 58722, \"SignatureRevision\": 3, \"Message\": \"SERVER-WEBAPP Apache Log4j JNDI injection\", \"Classification\": \"Attempted User Privilege Gain\", \"Priority\": \"High\", \"InlineResult\": \"Dropped\", \"IngressZone\": \"Outside\", \"EgressZone\": \"DMZ\", \"User\": \"unknown\"}",
+    "{\"EventType\": \"IntrusionEvent\", \"EventSecond\": 1795875730, \"EventMicrosecond\": 345678, \"DeviceUUID\": \"11bc8e94-f604-11ef-bcfe-eeb1de9c8a63\", \"InstanceID\": 1, \"ConnectionID\": 2003, \"InitiatorIP\": \"10.20.8.41\", \"ResponderIP\": \"203.0.113.199\", \"InitiatorPort\": 50100, \"ResponderPort\": 8080, \"Protocol\": \"TCP\", \"GeneratorID\": 1, \"SignatureID\": 33201, \"SignatureRevision\": 4, \"Message\": \"MALWARE-CNC CobaltStrike outbound beacon\", \"Classification\": \"A Network Trojan was detected\", \"Priority\": \"High\", \"InlineResult\": \"Dropped\", \"IngressZone\": \"Inside\", \"EgressZone\": \"Outside\", \"User\": \"eve\"}",
+    "{\"EventType\": \"IntrusionEvent\", \"EventSecond\": 1795875735, \"EventMicrosecond\": 456789, \"DeviceUUID\": \"11bc8e94-f604-11ef-bcfe-eeb1de9c8a63\", \"InstanceID\": 1, \"ConnectionID\": 2004, \"InitiatorIP\": \"10.20.5.33\", \"ResponderIP\": \"10.20.9.5\", \"InitiatorPort\": 49880, \"ResponderPort\": 445, \"Protocol\": \"TCP\", \"GeneratorID\": 1, \"SignatureID\": 41978, \"SignatureRevision\": 5, \"Message\": \"OS-WINDOWS SMB remote code execution attempt\", \"Classification\": \"Attempted Administrator Privilege Gain\", \"Priority\": \"High\", \"InlineResult\": \"Dropped\", \"IngressZone\": \"Corp\", \"EgressZone\": \"Database\", \"User\": \"diana\"}",
+    "{\"EventType\": \"IntrusionEvent\", \"EventSecond\": 1795875740, \"EventMicrosecond\": 567890, \"DeviceUUID\": \"11bc8e94-f604-11ef-bcfe-eeb1de9c8a63\", \"InstanceID\": 1, \"ConnectionID\": 2005, \"InitiatorIP\": \"203.0.113.77\", \"ResponderIP\": \"198.51.100.10\", \"InitiatorPort\": 44100, \"ResponderPort\": 22, \"Protocol\": \"TCP\", \"GeneratorID\": 1, \"SignatureID\": 19559, \"SignatureRevision\": 7, \"Message\": \"INDICATOR-SCAN SSH brute force attempt\", \"Classification\": \"Misc Attack\", \"Priority\": \"Medium\", \"InlineResult\": \"Would have dropped\", \"IngressZone\": \"Outside\", \"EgressZone\": \"DMZ\", \"User\": \"unknown\"}",
+    "{\"EventType\": \"MalwareEvent\", \"EventSecond\": 1795875745, \"EventMicrosecond\": 678901, \"DeviceUUID\": \"11bc8e94-f604-11ef-bcfe-eeb1de9c8a63\", \"InstanceID\": 1, \"ConnectionID\": 2006, \"InitiatorIP\": \"10.20.1.16\", \"ResponderIP\": \"203.0.113.88\", \"InitiatorPort\": 51499, \"ResponderPort\": 443, \"Protocol\": \"TCP\", \"FileName\": \"dropper.exe\", \"FileSHA256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"Disposition\": \"Malware\", \"ThreatName\": \"W32.Trojan.Gen\", \"User\": \"bob\"}"
+  ]
+}

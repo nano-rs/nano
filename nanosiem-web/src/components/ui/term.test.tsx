@@ -129,14 +129,16 @@ describe('Term inside a control', () => {
     expect(ev.defaultPrevented).toBe(false);
   });
 
-  it('lets clicks reach a parent button', () => {
+  it('lets clicks reach a parent button and does not override its cursor with cursor-help', () => {
     const onParent = vi.fn();
     render(
       <button type="button" onClick={onParent}>
         <Term id="signal" />
       </button>,
     );
-    fireEvent.click(screen.getByText(TIP.term));
+    const el = screen.getByText(TIP.term);
+    expect(el.className).not.toContain('cursor-help');
+    fireEvent.click(el);
     expect(onParent).toHaveBeenCalledTimes(1);
   });
 

@@ -1,0 +1,28 @@
+{
+  "id": "panther_github_audit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "GitHub Audit (Panther Analysis)",
+  "description": "Sanitized authentic GitHub.Audit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/github_rules",
+  "samples": [
+    "{\"action\":\"business.add_admin\",\"actor\":\"cat\",\"user\":\"bob\"}",
+    "{\"action\":\"business.invite_admin\",\"actor\":\"cat\",\"user\":\"bob\"}",
+    "{\"@timestamp\":1671111111111,\"_document_id\":\"gAcccccccccccccccccccc\",\"action\":\"business_advanced_security.disabled\",\"actor\":\"bobert\",\"actor_ip\":\"203.0.113.159\",\"actor_location\":{\"country_code\":\"US\"},\"business\":\"example-enterprise\",\"created_at\":1671111111111,\"operation_type\":\"modify\",\"user\":\"bobert\"}",
+    "{\"@timestamp\":1671111111111,\"_document_id\":\"gAcccccccccccccccccccc\",\"action\":\"business_advanced_security.enabled\",\"actor\":\"bobert\",\"actor_ip\":\"203.0.113.159\",\"actor_location\":{\"country_code\":\"US\"},\"business\":\"example-enterprise\",\"created_at\":1671111111111,\"operation_type\":\"modify\",\"user\":\"bobert\"}",
+    "{\"action\":\"dependabot_alerts.disable\",\"actor\":\"bobert\",\"actor_location\":{\"country_code\":\"US\"},\"at_sign_timestamp\":\"2022-08-16 16:56:49.309\",\"created_at\":\"2022-08-16 16:56:49.309\",\"org\":\"an-org\",\"repo\":\"an-org/a-repo\",\"user\":\"bobert\"}",
+    "{\"action\":\"dependabot_alerts_new_repos.disable\",\"actor\":\"bobert\",\"actor_location\":{\"country_code\":\"US\"},\"at_sign_timestamp\":\"2022-08-16 16:56:49.309\",\"created_at\":\"2022-08-16 16:56:49.309\",\"org\":\"an-org\",\"repo\":\"an-org/a-repo\",\"user\":\"bobert\"}",
+    "{\"action\":\"dependabot_security_updates.disable\",\"actor\":\"bobert\",\"actor_location\":{\"country_code\":\"US\"},\"at_sign_timestamp\":\"2022-08-16 16:56:49.309\",\"created_at\":\"2022-08-16 16:56:49.309\",\"org\":\"an-org\",\"repo\":\"an-org/a-repo\",\"user\":\"bobert\"}",
+    "{\"action\":\"dependabot_security_updates_new_repos.disable\",\"actor\":\"bobert\",\"actor_location\":{\"country_code\":\"US\"},\"at_sign_timestamp\":\"2022-08-16 16:56:49.309\",\"created_at\":\"2022-08-16 16:56:49.309\",\"org\":\"an-org\",\"repo\":\"an-org/a-repo\",\"user\":\"bobert\"}"
+  ]
+}

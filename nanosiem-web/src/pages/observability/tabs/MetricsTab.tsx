@@ -36,12 +36,13 @@ import {
 } from '@/components/observability/MetricsExplorer';
 import { MetricMonitorsList } from '@/components/observability/MetricMonitorsList';
 import type { TimeRange } from '@/lib/api/types';
+import type { TimeRangeValue } from '@/hooks/use-api';
 import type { ObservabilityTabProps } from '../types';
 
 /** Upper bound on explorer panels in the tab. */
 export const MAX_METRIC_PANELS = 6;
 
-export function MetricsTab({ apiTimeRange }: ObservabilityTabProps) {
+export function MetricsTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
   const catalog = useQuery({
     queryKey: ['metric-names'],
     queryFn: () => api.observability.listMetricNames(),
@@ -124,6 +125,7 @@ export function MetricsTab({ apiTimeRange }: ObservabilityTabProps) {
         <MetricPanels
           metricNames={metricNames}
           catalog={catalogStatus}
+          timeRange={timeRange}
           apiTimeRange={apiTimeRange}
           onMonitorCreated={() => setMonitorReloadKey((k) => k + 1)}
         />
@@ -137,11 +139,13 @@ export function MetricsTab({ apiTimeRange }: ObservabilityTabProps) {
 function MetricPanels({
   metricNames,
   catalog,
+  timeRange,
   apiTimeRange,
   onMonitorCreated,
 }: {
   metricNames: string[];
   catalog: MetricCatalogStatus;
+  timeRange: TimeRangeValue;
   apiTimeRange: TimeRange;
   onMonitorCreated: () => void;
 }) {
@@ -163,6 +167,7 @@ function MetricPanels({
           key={id}
           metricNames={metricNames}
           catalog={catalog}
+          timeRange={timeRange}
           apiTimeRange={apiTimeRange}
           onMonitorCreated={onMonitorCreated}
           onRemove={panels.length > 1 ? () => removePanel(id) : undefined}

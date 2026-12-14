@@ -1,0 +1,25 @@
+{
+  "id": "cyber_2_ids",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Cyber 2.0 IDS",
+  "description": "Google SecOps [CYBER_2_IDS] (SYSLOG+JSON) — Cyber 2.0 lateral-movement IDS syslog+JSON events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:10:01 cyber2-mgr01.corp.internal cyber2_ids: {\"timestamp\": \"2026-11-15T22:10:01Z\", \"alert_id\": \"c2-49100\", \"event_type\": \"UNAUTHORIZED_LATERAL_ACCESS\", \"severity\": \"CRITICAL\", \"src_host\": \"wkstn-dev-04\", \"src_ip\": \"10.14.9.18\", \"src_port\": 52910, \"dst_host\": \"srv-ad-01\", \"dst_ip\": \"10.10.0.10\", \"dst_port\": 445, \"protocol\": \"TCP\", \"process\": \"psexec.exe\", \"action\": \"BLOCKED\"}",
+    "<134>Nov 15 22:10:29 cyber2-mgr01.corp.internal cyber2_ids: {\"timestamp\": \"2026-11-15T22:10:29Z\", \"alert_id\": \"c2-49101\", \"event_type\": \"UNREGISTERED_PROCESS_NETWORK\", \"severity\": \"HIGH\", \"src_host\": \"wkstn-fin-09\", \"src_ip\": \"10.14.3.19\", \"src_port\": 54120, \"dst_host\": \"srv-erp-01\", \"dst_ip\": \"10.20.8.10\", \"dst_port\": 1433, \"protocol\": \"TCP\", \"process\": \"powershell.exe\", \"action\": \"BLOCKED\"}",
+    "<134>Nov 15 22:11:14 cyber2-mgr01.corp.internal cyber2_ids: {\"timestamp\": \"2026-11-15T22:11:14Z\", \"alert_id\": \"c2-49102\", \"event_type\": \"CHAOS_PORT_VIOLATION\", \"severity\": \"CRITICAL\", \"src_host\": \"wkstn-sales-12\", \"src_ip\": \"10.14.6.32\", \"src_port\": 59011, \"dst_host\": \"srv-backup-01\", \"dst_ip\": \"10.20.9.10\", \"dst_port\": 3389, \"protocol\": \"TCP\", \"process\": \"mstsc.exe\", \"action\": \"BLOCKED\"}",
+    "<134>Nov 15 22:11:48 cyber2-mgr01.corp.internal cyber2_ids: {\"timestamp\": \"2026-11-15T22:11:48Z\", \"alert_id\": \"c2-49103\", \"event_type\": \"PORT_SCAN_DETECTED\", \"severity\": \"HIGH\", \"src_host\": \"wkstn-hr-08\", \"src_ip\": \"10.14.5.31\", \"src_port\": 51400, \"dst_host\": \"srv-web-01\", \"dst_ip\": \"10.20.1.10\", \"dst_port\": 22, \"protocol\": \"TCP\", \"process\": \"nmap.exe\", \"action\": \"BLOCKED\"}",
+    "<134>Nov 15 22:12:22 cyber2-mgr01.corp.internal cyber2_ids: {\"timestamp\": \"2026-11-15T22:12:22Z\", \"alert_id\": \"c2-49104\", \"event_type\": \"AUTHORIZED_INTERNAL_FLOW\", \"severity\": \"INFO\", \"src_host\": \"srv-web-01\", \"src_ip\": \"10.20.1.10\", \"src_port\": 52811, \"dst_host\": \"srv-db-01\", \"dst_ip\": \"10.20.5.10\", \"dst_port\": 5432, \"protocol\": \"TCP\", \"process\": \"nginx\", \"action\": \"ALLOWED\"}",
+    "<134>Nov 15 22:13:08 cyber2-mgr01.corp.internal cyber2_ids: {\"timestamp\": \"2026-11-15T22:13:08Z\", \"alert_id\": \"c2-49105\", \"event_type\": \"WMI_LATERAL_ATTEMPT\", \"severity\": \"CRITICAL\", \"src_host\": \"wkstn-dev-04\", \"src_ip\": \"10.14.9.18\", \"src_port\": 60211, \"dst_host\": \"dc02\", \"dst_ip\": \"10.10.0.11\", \"dst_port\": 135, \"protocol\": \"TCP\", \"process\": \"wmic.exe\", \"action\": \"BLOCKED\"}",
+    "<134>Nov 15 22:13:45 cyber2-mgr01.corp.internal cyber2_ids: {\"timestamp\": \"2026-11-15T22:13:45Z\", \"alert_id\": \"c2-49106\", \"event_type\": \"WINRM_UNAUTHORIZED\", \"severity\": \"HIGH\", \"src_host\": \"wkstn-mkt-04\", \"src_ip\": \"10.14.8.15\", \"src_port\": 55410, \"dst_host\": \"srv-app-02\", \"dst_ip\": \"10.20.2.15\", \"dst_port\": 5985, \"protocol\": \"TCP\", \"process\": \"winrs.exe\", \"action\": \"BLOCKED\"}"
+  ]
+}

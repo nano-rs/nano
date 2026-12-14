@@ -445,3 +445,66 @@ fn reversed_placeholders_bind_to_their_own_end() {
     let r = conv("SELECT * FROM logs WHERE timestamp >= toDateTime('2026-11-01 00:00:00', 'Asia/Tokyo')", &udm());
     assert!(r.unsupported.is_some());
 }
+
+// === f045: unbounded expression depth is refused, never a stack overflow ===
+
+/// Run on a deliberately small stack: an unguarded recursive walk over a
+/// thousands-deep chain aborts the process here.
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new().stack_size(256 * 1024).spawn(f).unwrap().join().unwrap()
+}
+
+#[test]
+fn f045_deep_left_nested_chains_are_refused_cleanly() {
+    let shapes: Vec<String> = vec![
+        // Arithmetic chain in the SELECT list (sqlparser builds it left-deep in a loop).
+        format!("SELECT {} AS x FROM {{events}} WHERE {W}", vec!["b"; 2_500].join(" + ")),
+        // The deepest tree 16 KiB can hold: two bytes per level, ~8,000 levels.
+        {
+            let head = format!("SELECT count() FROM {{events}} WHERE {W} AND ");
+            let n = (MAX_SQL_BYTES - head.len() - 8) / 2;
+            format!("{head}{} = 1", vec!["b"; n].join("+"))
+        },
+        // OR chain in WHERE.
+        format!(
+            "SELECT count() FROM {{events}} WHERE {W} AND ({})",
+            (0..1_200).map(|i| format!("a = {i}")).collect::<Vec<_>>().join(" OR ")
+        ),
+        // Inside an aggregate condition.
+        format!(
+            "SELECT countIf({}) AS c FROM {{events}} WHERE {W}",
+            (0..1_200).map(|i| format!("a = {i}")).collect::<Vec<_>>().join(" OR ")
+        ),
+    ];
+    for sql in shapes {
+        assert!(sql.len() <= MAX_SQL_BYTES, "{}", sql.len());
+        let t = std::time::Instant::now();
+        let r = on_small_stack(move || convert_sql_to_npl(&sql, &ocsf()));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        // Refused with a reason, never an abort. Which check refuses it first depends on the
+        // shape; the depth-limit message itself is pinned by the test below.
+        let u = r.unsupported.expect("a thousands-deep chain must be refused");
+        assert!(!u.reason.is_empty());
+    }
+    // The depth guard is per conversion: a normal query still converts afterwards.
+    let ok = on_small_stack(|| convert_sql_to_npl(&format!("SELECT count() FROM {{events}} WHERE {W} AND a = 1"), &ocsf()));
+    assert!(ok.unsupported.is_none(), "{:?}", ok.unsupported);
+}
+
+#[test]
+fn f045_depth_limit_reports_a_specific_reason() {
+    // 200 chained ORs: under every byte cap, over MAX_CONVERT_DEPTH.
+    let sql = format!(
+        "SELECT count() FROM {{events}} WHERE {W} AND ({})",
+        (0..200).map(|i| format!("a = {i}")).collect::<Vec<_>>().join(" OR ")
+    );
+    let r = convert_sql_to_npl(&sql, &ocsf());
+    let reason = r.unsupported.map(|u| u.reason).unwrap_or_default();
+    assert!(
+        reason.contains(&format!("more than {} levels deep", convert::MAX_CONVERT_DEPTH)),
+        "{reason}"
+    );
+    // A short OR list is unaffected.
+    let sql = format!("SELECT count() FROM {{events}} WHERE {W} AND (a = 1 OR a = 2 OR a = 3)");
+    assert!(convert_sql_to_npl(&sql, &ocsf()).unsupported.is_none());
+}

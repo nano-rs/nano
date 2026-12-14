@@ -1,0 +1,26 @@
+{
+  "id": "ibm_lto",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "IBM Tape Storages",
+  "description": "Google SecOps [IBM_LTO] (Syslog) — IBM TS4500 / LTO Tape Library syslog cartridge mount, door alert, and KMIP encryption logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    3002,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 14:05:09 ts4500-lib01.corp.internal ibm-lto: 2026-11-18T14:05:09Z severity=INFO library=TS4500-01 user=tape_ops src_ip=10.10.3.55 event=CARTRIDGE_MOUNT volume=L90412L9 drive=F1C1R1 encryption=KMIP_AES256 status=SUCCESS msg=\"Mounted encrypted LTO-9 cartridge L90412L9\"",
+    "<134>Nov 18 14:13:28 ts4500-lib01.corp.internal ibm-lto: 2026-11-18T14:13:28Z severity=INFO library=TS4500-01 user=tape_ops src_ip=10.10.3.55 event=CARTRIDGE_UNMOUNT volume=L90412L9 drive=F1C1R1 encryption=KMIP_AES256 status=SUCCESS msg=\"Unmounted LTO-9 cartridge L90412L9 to slot 1044\"",
+    "<134>Nov 18 14:21:55 ts4500-lib01.corp.internal ibm-lto: 2026-11-18T14:21:55Z severity=WARNING library=TS4500-01 user=dc_tech02 src_ip=10.50.4.12 event=DOOR_OPENED volume=N/A drive=FRAME1 encryption=NONE status=ALERT msg=\"Front access door opened on TS4500 Frame 1\"",
+    "<134>Nov 18 14:30:19 ts4500-lib01.corp.internal ibm-lto: 2026-11-18T14:30:19Z severity=INFO library=TS4500-01 user=tape_ops src_ip=10.10.3.55 event=CARTRIDGE_EJECT volume=L90418L9 drive=IO_STATION_1 encryption=KMIP_AES256 status=SUCCESS msg=\"Exported encrypted offsite archive tape L90418L9 to I/O station\"",
+    "<134>Nov 18 14:38:44 ts4500-lib01.corp.internal ibm-lto: 2026-11-18T14:38:44Z severity=WARNING library=TS4500-01 user=unknown_usr src_ip=10.22.6.88 event=WEBUI_LOGIN volume=N/A drive=MGMT encryption=TLS1.3 status=FAILURE msg=\"Failed login attempt on TS4500 management GUI\"",
+    "<134>Nov 18 14:47:12 ts4500-lib01.corp.internal ibm-lto: 2026-11-18T14:47:12Z severity=INFO library=TS4500-01 user=sec_admin src_ip=10.10.2.18 event=KMIP_KEY_ROTATE volume=L90420L9 drive=F1C2R1 encryption=KMIP_AES256 status=SUCCESS msg=\"Verified KMIP encryption key rotation for logical library PROD_LTO9\"",
+    "<134>Nov 18 14:55:39 ts4500-lib01.corp.internal ibm-lto: 2026-11-18T14:55:39Z severity=ERROR library=TS4500-01 user=system src_ip=10.10.3.50 event=DRIVE_MEDIA_WARN volume=L90399L9 drive=F1C3R2 encryption=KMIP_AES256 status=DEGRADED msg=\"Drive F1C3R2 reported read retry threshold warning on cartridge L90399L9\""
+  ]
+}

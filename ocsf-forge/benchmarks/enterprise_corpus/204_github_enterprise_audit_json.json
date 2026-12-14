@@ -1,0 +1,23 @@
+{
+  "id": "github_enterprise_audit_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Github Enterprise Audit",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Github Enterprise Audit [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"@timestamp\":1795875721120,\"action\":\"repo.access\",\"actor\":\"alice\",\"actor_ip\":\"203.0.113.10\",\"actor_location\":{\"country_code\":\"US\"},\"org\":\"corp-example\",\"repo\":\"corp-example/nanosiem\",\"operation_type\":\"modify\",\"visibility\":\"private\",\"transport_protocol_name\":\"http\",\"business\":\"CorpExample\"}",
+    "{\"@timestamp\":1795875725230,\"action\":\"protected_branch.destroy\",\"actor\":\"eve\",\"actor_ip\":\"203.0.113.77\",\"actor_location\":{\"country_code\":\"NL\"},\"org\":\"corp-example\",\"repo\":\"corp-example/prod-infra\",\"branch\":\"main\",\"operation_type\":\"remove\",\"transport_protocol_name\":\"http\",\"business\":\"CorpExample\"}",
+    "{\"@timestamp\":1795875730340,\"action\":\"org.add_member\",\"actor\":\"secadmin\",\"actor_ip\":\"10.20.0.5\",\"actor_location\":{\"country_code\":\"US\"},\"org\":\"corp-example\",\"user\":\"grace\",\"permission\":\"member\",\"operation_type\":\"create\",\"transport_protocol_name\":\"http\",\"business\":\"CorpExample\"}",
+    "{\"@timestamp\":1795875735450,\"action\":\"git.clone\",\"actor\":\"charlie\",\"actor_ip\":\"203.0.113.44\",\"actor_location\":{\"country_code\":\"US\"},\"org\":\"corp-example\",\"repo\":\"corp-example/secrets-templates\",\"operation_type\":\"access\",\"transport_protocol_name\":\"ssh\",\"business\":\"CorpExample\"}",
+    "{\"@timestamp\":1795875740560,\"action\":\"personal_access_token.create\",\"actor\":\"bob\",\"actor_ip\":\"10.20.1.16\",\"actor_location\":{\"country_code\":\"US\"},\"org\":\"corp-example\",\"operation_type\":\"create\",\"transport_protocol_name\":\"http\",\"business\":\"CorpExample\"}",
+    "{\"@timestamp\":1795875745670,\"action\":\"workflows.created_workflow_run\",\"actor\":\"svc_ci\",\"actor_ip\":\"10.20.4.12\",\"actor_location\":{\"country_code\":\"US\"},\"org\":\"corp-example\",\"repo\":\"corp-example/nanosiem\",\"operation_type\":\"create\",\"transport_protocol_name\":\"http\",\"business\":\"CorpExample\"}",
+    "{\"@timestamp\":1795875750780,\"action\":\"org.remove_member\",\"actor\":\"secadmin\",\"actor_ip\":\"10.20.0.5\",\"actor_location\":{\"country_code\":\"US\"},\"org\":\"corp-example\",\"user\":\"eve\",\"operation_type\":\"remove\",\"transport_protocol_name\":\"http\",\"business\":\"CorpExample\"}"
+  ]
+}

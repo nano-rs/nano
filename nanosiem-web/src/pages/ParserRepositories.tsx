@@ -24,10 +24,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { contentBranchFor } from '@/lib/schema-fields';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useSyncCompleteEffect } from '@/hooks/use-sync-complete';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ArrowUpRight, ChevronDown, Eye, Rocket } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, ChevronDown, Eye, Hammer, Rocket } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -37,6 +37,7 @@ import { cn } from '@/lib/utils';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import { useAirGap } from '@/hooks/use-air-gap';
 import type {
@@ -57,6 +58,7 @@ import {
   ReposToolbar,
 } from '@/components/parser-repositories/ParserReposTable';
 import { ParserRepoPreview } from '@/components/parser-repositories/ParserRepoPreview';
+import { OcsfForgePanel } from '@/components/parser/OcsfForgePanel';
 import { SyncHistoryDrawer } from '@/components/parser-repositories/ParserRepoDrawers';
 import {
   buildParserView,
@@ -89,8 +91,68 @@ export function ParserRepositories() {
   useDocumentTitle('Parser Repositories');
   const { toast } = useToast();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { hasPermission } = useAuth();
+  const canViewForge = hasPermission('parsers:view');
+  const canManageRepos = hasPermission('parser_repositories:manage');
+  const canSyncRepos = hasPermission('parser_repositories:sync');
+  // Surface OCSF Forge (OCSF 1.10.0) as the default primary parser surface ONLY
+  // when the user has `parsers:view`; otherwise default to the Git parser
+  // catalog so `parser_repositories:view`-only users never hit an immediate 403.
+  const requestedView = searchParams.get('view');
+  const activeView: 'forge' | 'catalog' =
+    requestedView === 'catalog' || !canViewForge ? 'catalog' : 'forge';
+  const setActiveView = (next: 'forge' | 'catalog') => {
+    if (next === 'forge' && !canViewForge) return;
+    if (next === 'catalog') {
+      setSearchParams({ view: 'catalog' }, { replace: true });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
+  };
+  const viewToggle = (
+    <div
+      role="tablist"
+      aria-label="Parsers view"
+      className="inline-flex items-center rounded-md border border-border bg-background overflow-hidden ml-1"
+      data-testid="parsers-view-toggle"
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeView === 'forge'}
+        disabled={!canViewForge}
+        title={!canViewForge ? 'Requires parsers:view permission' : undefined}
+        onClick={() => setActiveView('forge')}
+        className={cn(
+          'h-[24px] px-2.5 text-[11px] font-medium inline-flex items-center gap-1',
+          !canViewForge
+            ? 'text-muted-foreground/50 cursor-not-allowed'
+            : activeView === 'forge'
+              ? 'bg-primary/15 text-foreground'
+              : 'text-muted-foreground hover:text-foreground',
+        )}
+      >
+        <Hammer className="w-3 h-3" strokeWidth={1.5} />
+        OCSF Forge
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeView === 'catalog'}
+        onClick={() => setActiveView('catalog')}
+        className={cn(
+          'h-[24px] px-2.5 text-[11px] font-medium border-l border-border',
+          activeView === 'catalog'
+            ? 'bg-primary/15 text-foreground'
+            : 'text-muted-foreground hover:text-foreground',
+        )}
+      >
+        Catalog
+      </button>
+    </div>
+  );
   const previewAccess = parserPreviewAccess(hasPermission);
   const diffAccess = parserDiffAccess(hasPermission);
   const dismissAccess = parserDismissAccess(hasPermission);
@@ -145,7 +207,13 @@ export function ParserRepositories() {
   // Queries
   // ----------------------------------------------------------------
 
-  const { data: reposData, isLoading: reposLoading } = useQuery({
+  const {
+    data: reposData,
+    isLoading: reposLoading,
+    isError: reposIsError,
+    error: reposError,
+    refetch: refetchRepos,
+  } = useQuery({
     queryKey: ['parser-repositories'],
     queryFn: () => api.parserRepositories.listRepositories(),
     refetchInterval: (q) => {
@@ -169,6 +237,8 @@ export function ParserRepositories() {
   const {
     data: parsersData = [],
     isLoading: parsersLoading,
+    isError: parsersIsError,
+    error: parsersError,
     refetch: refetchParsers,
   } = useQuery({
     queryKey: ['parser-repository-parsers', activeRepoId],
@@ -270,6 +340,54 @@ export function ParserRepositories() {
   const importedCount = parserViews.filter((parser) => parser.raw.is_imported).length;
 
   const selectedParser = parserViews.find((p) => p.id === selectedParserId) ?? null;
+
+  usePivtPage({
+    icon: 'GitBranch',
+    getContext: () => ({
+      pageKey: 'parser-repositories',
+      title: activeView === 'forge' ? 'OCSF Parser Forge' : activeRepo ? `Parser Repo · ${activeRepo.name}` : 'Parser Repositories',
+      entity: selectedParser ? { kind: 'repo_parser', id: selectedParser.id, name: selectedParser.name } : undefined,
+      facts: [
+        { label: 'view', value: activeView },
+        { label: 'parsers', value: `${filtered.length} of ${parserViews.length} (${importedCount} imported)` },
+        ...(activeRepo ? [{ label: 'repo', value: `${activeRepo.name} · ${activeRepo.raw.last_sync_status ?? 'idle'}` }] : []),
+        ...(selectedParser ? [{ label: 'selected', value: `${selectedParser.name} (${selectedParser.sourceType})` }] : []),
+      ],
+      data: {
+        active_view: activeView,
+        active_repo: activeRepo
+          ? {
+              id: activeRepo.id,
+              name: activeRepo.name,
+              last_sync_status: activeRepo.raw.last_sync_status ?? null,
+              last_sync_error: activeRepo.raw.last_sync_error ?? null,
+              upstream_updates: upstreamData?.updates?.length ?? 0,
+            }
+          : null,
+        filters: { category: activeCat, import_status: importStatus, query: query || null },
+        selected_parser: selectedParser
+          ? {
+              id: selectedParser.id,
+              name: selectedParser.name,
+              source_type: selectedParser.sourceType,
+              status: selectedParser.status,
+              vendor: selectedParser.vendor ?? null,
+              product: selectedParser.product ?? null,
+            }
+          : null,
+        parsers: filtered.slice(0, 15).map((p) => ({
+          id: p.id,
+          name: p.name,
+          source_type: p.sourceType,
+          status: p.status,
+        })),
+      },
+    }),
+    suggestions: [
+      'Which parsers have upstream updates or local drift?',
+      'Help me pick or forge an OCSF parser for a new log source',
+    ],
+  });
   const selectedRawParsers = useMemo(
     () => filtered.filter((p) => selected.has(p.id)).map((p) => p.raw),
     [filtered, selected],
@@ -358,6 +476,7 @@ export function ParserRepositories() {
   // ----------------------------------------------------------------
 
   useEffect(() => {
+    setSourceTypeInput('');
     if (!selectedParser) {
       setImportPreview(null);
       return;
@@ -376,9 +495,7 @@ export function ParserRepositories() {
     onSuccess: (preview) => {
       setImportPreview(preview);
       // Default the source-type input from the proposed name; user can override.
-      if (!sourceTypeInput) {
-        setSourceTypeInput(preview.repository_parser.name ?? '');
-      }
+      setSourceTypeInput((prev) => prev || preview.repository_parser.name || '');
     },
     onError: (err: Error) => {
       toast({ title: 'Preview failed', description: err.message, variant: 'destructive' });
@@ -408,10 +525,18 @@ export function ParserRepositories() {
       setActiveRepoId(repo.id);
       toast({ title: `${repo.name} added. Syncing…` });
       // Kick off the first sync immediately so the parser list populates.
-      api.parserRepositories
-        .syncRepository(repo.id)
-        .then(() => queryClient.invalidateQueries({ queryKey: ['parser-repositories'] }))
-        .catch(() => {});
+      if (canSyncRepos && !airGap) {
+        api.parserRepositories
+          .syncRepository(repo.id)
+          .then(() => queryClient.invalidateQueries({ queryKey: ['parser-repositories'] }))
+          .catch((err: unknown) => {
+            toast({
+              title: 'Initial sync failed to start',
+              description: err instanceof Error ? err.message : String(err),
+              variant: 'destructive',
+            });
+          });
+      }
     },
     onError: (err: Error) => {
       toast({
@@ -654,15 +779,18 @@ export function ParserRepositories() {
     );
   }
 
-  // Empty state — first-run with no repos.
+  // Empty state — first-run with no repos (still exposes OCSF Forge tab!).
   if (!activeRepo) {
     return (
       <TooltipProvider>
         <div className="-m-3 flex h-[calc(100%+1.5rem)] min-h-0 flex-col overflow-hidden [contain:layout]">
           <div className="border-b border-border bg-card/30 px-5 py-3.5 flex items-center gap-4">
             <div className="flex-1 min-w-0">
-              <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
-                <Term id="parser-repository">Parser repositories</Term>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
+                  <Term id="parser-repository">Parser repositories</Term>
+                </div>
+                {viewToggle}
               </div>
               {airGap && (
                 <div className="text-[10.5px] font-mono text-muted-foreground mt-0.5">offline · signed bundles only</div>
@@ -676,6 +804,31 @@ export function ParserRepositories() {
               />
             )}
           </div>
+          {activeView === 'forge' ? (
+            <OcsfForgePanel />
+          ) : reposIsError ? (
+            <div className="flex-1 flex items-center justify-center p-8 text-center">
+              <div
+                role="alert"
+                data-testid="parser-repos-error"
+                className="max-w-md rounded-md border border-destructive/40 bg-destructive/[0.06] px-5 py-4 space-y-2.5"
+              >
+                <div className="text-[13px] font-medium text-destructive">
+                  Failed to load parser repositories
+                </div>
+                <div className="text-[11.5px] text-muted-foreground">
+                  {reposError instanceof Error ? reposError.message : 'An unexpected error occurred.'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refetchRepos()}
+                  className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground"
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          ) : (
           <div className="flex-1 flex items-center justify-center p-8 text-center">
             <div className="max-w-md">
               <div className="text-[14px] font-medium text-foreground mb-2">
@@ -699,31 +852,38 @@ export function ParserRepositories() {
                   <div className="text-[12px] text-muted-foreground leading-relaxed mb-4">
                     Official library: <code className="font-mono text-foreground/80">nano-rs/parsers</code>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      createMutation.mutate({
-                        name: 'nano parsers',
-                        url: 'https://github.com/nano-rs/parsers',
-                        description: 'Official nano parsers for common log sources',
-                        // NAN-4903: OCSF installs follow `main`; UDM installs
-                        // stay on the frozen `legacy/clickhouse` channel.
-                        branch: contentBranchFor(schemaMap.profile),
-                        parsers_path: 'parsers/',
-                        // NAN-4940: the first-party catalogs follow upstream hourly.
-                        auto_sync_enabled: true,
-                        sync_interval_hours: 1,
-                      })
-                    }
-                    disabled={createMutation.isPending || !schemaMap.ready}
-                    className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium"
-                  >
-                    {createMutation.isPending ? 'Adding…' : 'Add nano parsers'}
-                  </button>
+                  {canManageRepos ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        createMutation.mutate({
+                          name: 'nano parsers',
+                          url: 'https://github.com/nano-rs/parsers',
+                          description: 'Official nano parsers for common log sources',
+                          // NAN-4903: OCSF installs follow `main`; UDM installs
+                          // stay on the frozen `legacy/clickhouse` channel.
+                          branch: contentBranchFor(schemaMap.profile),
+                          parsers_path: 'parsers/',
+                          // NAN-4940: the first-party catalogs follow upstream hourly.
+                          auto_sync_enabled: true,
+                          sync_interval_hours: 1,
+                        })
+                      }
+                      disabled={createMutation.isPending || !schemaMap.ready}
+                      className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      {createMutation.isPending ? 'Adding…' : 'Add nano parsers'}
+                    </button>
+                  ) : (
+                    <div className="text-[11px] font-mono text-muted-foreground">
+                      Requires parser_repositories:manage to connect repositories.
+                    </div>
+                  )}
                 </>
               )}
             </div>
           </div>
+          )}
         </div>
       </TooltipProvider>
     );
@@ -736,10 +896,12 @@ export function ParserRepositories() {
           repo={activeRepo}
           onSyncNow={() => syncMutation.mutate(activeRepo.id)}
           onOpenHistory={() => setHistoryOpen(true)}
+          canSync={canSyncRepos && !airGap}
           syncing={
             (syncMutation.isPending && syncMutation.variables === activeRepo.id) ||
             activeRepo.raw.last_sync_status === 'syncing'
           }
+          viewToggleSlot={viewToggle}
           airgapSlot={
             airGap ? (
               <ImportBundleButton
@@ -751,6 +913,9 @@ export function ParserRepositories() {
           }
         />
 
+        {activeView === 'forge' ? (
+          <OcsfForgePanel />
+        ) : (
         <div
           className="flex-1 min-h-0 grid"
           style={{
@@ -772,6 +937,9 @@ export function ParserRepositories() {
             }}
             onDelete={(id) => setDeleteRepoId(id)}
             syncingId={syncMutation.isPending ? (syncMutation.variables as string) : null}
+            canSync={canSyncRepos && !airGap}
+            canDelete={canManageRepos}
+            airGap={airGap}
           />
 
           <div className="flex flex-col min-h-0 min-w-0">
@@ -818,6 +986,28 @@ export function ParserRepositories() {
               <div className="flex-1 flex items-center justify-center text-[12px] text-muted-foreground">
                 Loading parsers…
               </div>
+            ) : parsersIsError ? (
+              <div className="flex-1 flex items-center justify-center p-6 text-center">
+                <div
+                  role="alert"
+                  data-testid="parser-repo-parsers-error"
+                  className="max-w-md rounded-md border border-destructive/40 bg-destructive/[0.06] px-4 py-3 space-y-2"
+                >
+                  <div className="text-[12.5px] font-medium text-destructive">
+                    Failed to load parsers for this repository
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {parsersError instanceof Error ? parsersError.message : 'An unexpected error occurred.'}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void refetchParsers()}
+                    className="h-[26px] px-2.5 rounded-md border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground"
+                  >
+                    Retry
+                  </button>
+                </div>
+              </div>
             ) : (
               <ReposTable
                 parsers={filtered}
@@ -856,12 +1046,14 @@ export function ParserRepositories() {
             />
           )}
         </div>
+        )}
 
         <SyncHistoryDrawer
           open={historyOpen}
           onClose={() => setHistoryOpen(false)}
           repo={activeRepo}
           syncing={syncMutation.isPending && syncMutation.variables === activeRepo.id}
+          canSync={canSyncRepos && !airGap}
           onSyncNow={(id) => syncMutation.mutate(id)}
         />
 

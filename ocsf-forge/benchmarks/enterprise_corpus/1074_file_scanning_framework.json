@@ -1,0 +1,26 @@
+{
+  "id": "file_scanning_framework",
+  "category": "gsec_w9_security_infra",
+  "vendor": "File Scanning Framework",
+  "description": "Google SecOps [FILE_SCANNING_FRAMEWORK] (JSON) — File Scanning Framework (FSF) YARA and static file analysis JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6007,
+    2004,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"Timestamp\":\"2026-11-15T21:00:05.042Z\",\"Host\":\"fsf-scanner01.corp.internal\",\"Filename\":\"invoice_nov2026.pdf\",\"Source\":\"email_gateway\",\"Alert\":true,\"Disposition\":\"MALICIOUS\",\"ClientIP\":\"10.40.8.23\",\"YaraMatches\":[\"PDF_Embedded_JS\",\"Suspicious_Launch_Action\"],\"Summary\":{\"MD5\":\"2d21c5ac7798dbc114f3deb13c3376cf\",\"SHA256\":\"a4c539744bd51c4a26e4d64a724e0a24a21880d49c7af38953e4f13094f6df4c\",\"FileSize\":184210,\"FileType\":\"PDF\"}}",
+    "{\"Timestamp\":\"2026-11-16T21:07:18.179Z\",\"Host\":\"fsf-scanner01.corp.internal\",\"Filename\":\"quarterly_report.docx\",\"Source\":\"proxy_tap\",\"Alert\":false,\"Disposition\":\"CLEAN\",\"ClientIP\":\"10.44.2.18\",\"YaraMatches\":[],\"Summary\":{\"MD5\":\"6107794c1df96db327c00ff91182c3e0\",\"SHA256\":\"0552148c4be1b67252826013ee3c7b2ed05e0397668576be008c9aa4b5d40808\",\"FileSize\":92400,\"FileType\":\"OOXML\"}}",
+    "{\"Timestamp\":\"2026-11-17T21:14:31.316Z\",\"Host\":\"fsf-scanner01.corp.internal\",\"Filename\":\"setup_update.exe\",\"Source\":\"endpoint_upload\",\"Alert\":true,\"Disposition\":\"MALICIOUS\",\"ClientIP\":\"10.50.2.14\",\"YaraMatches\":[\"UPX_Packed_Suspicious\",\"Dropper_Mutex\"],\"Summary\":{\"MD5\":\"c2235871a5a01d11cc427fac8cdc2ae7\",\"SHA256\":\"24de3d167cd277ff70351c46613ef64c96ea86179a5e1e10cfe30888887ac685\",\"FileSize\":512840,\"FileType\":\"PE32\"}}",
+    "{\"Timestamp\":\"2026-11-18T21:21:44.453Z\",\"Host\":\"fsf-scanner01.corp.internal\",\"Filename\":\"macros_payroll.xlsm\",\"Source\":\"email_gateway\",\"Alert\":true,\"Disposition\":\"SUSPICIOUS\",\"ClientIP\":\"10.60.4.12\",\"YaraMatches\":[\"VBA_AutoOpen_Shell\"],\"Summary\":{\"MD5\":\"91697d4802518f1cb89613d65ee302fe\",\"SHA256\":\"41e83e34c23633b42c28fa07ff05bbd6755c5be50a175df1fa581940297a48f5\",\"FileSize\":128900,\"FileType\":\"OOXML\"}}",
+    "{\"Timestamp\":\"2026-11-19T21:28:57.590Z\",\"Host\":\"fsf-scanner01.corp.internal\",\"Filename\":\"archive_logs.tar.gz\",\"Source\":\"sftp_drop\",\"Alert\":false,\"Disposition\":\"CLEAN\",\"ClientIP\":\"10.64.9.31\",\"YaraMatches\":[],\"Summary\":{\"MD5\":\"02d9cff0acb10ec0d5fd9b69681f16de\",\"SHA256\":\"f58bfaf7e4df2856760a6cf321fd3e29f169a45f7e8195418023885ffdc0007c\",\"FileSize\":1048576,\"FileType\":\"GZIP\"}}",
+    "{\"Timestamp\":\"2026-11-15T21:35:11.727Z\",\"Host\":\"fsf-scanner01.corp.internal\",\"Filename\":\"loader.dll\",\"Source\":\"sandbox_ingest\",\"Alert\":true,\"Disposition\":\"MALICIOUS\",\"ClientIP\":\"10.70.4.19\",\"YaraMatches\":[\"Reflective_DLL_Loader\"],\"Summary\":{\"MD5\":\"93bdea9ffd74b663a5747bcd08f8929e\",\"SHA256\":\"4308b0db1bbff5b1fb6b767f1df27d757f938974225e0f99522b4fa21bc8e55b\",\"FileSize\":248120,\"FileType\":\"PE32+\"}}",
+    "{\"Timestamp\":\"2026-11-16T21:42:24.864Z\",\"Host\":\"fsf-scanner01.corp.internal\",\"Filename\":\"contract_draft.rtf\",\"Source\":\"email_gateway\",\"Alert\":true,\"Disposition\":\"MALICIOUS\",\"ClientIP\":\"10.75.6.27\",\"YaraMatches\":[\"RTF_Equation_Exploit\"],\"Summary\":{\"MD5\":\"e465eeb030b647193184cc38eb8a316c\",\"SHA256\":\"04291faf8e77141a058bb1bc36ab9c1e28088f46d3d95db04435320437a96b05\",\"FileSize\":64120,\"FileType\":\"RTF\"}}"
+  ]
+}

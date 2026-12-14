@@ -162,6 +162,7 @@ async function main() {
   });
   const page = await browser.newPage();
   await page.setViewport({ width: 1440, height: 900 });
+  page.on('dialog', (d) => d.accept().catch(() => {}));
 
   // Per-page buffers, filled by listeners, reset before each navigation.
   const buffers = { network: [], console: [] };

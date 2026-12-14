@@ -1,0 +1,23 @@
+{
+  "id": "barracuda_webfilter",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Barracuda Web Filter",
+  "description": "Google SecOps [BARRACUDA_WEBFILTER] (SYSLOG) — Barracuda Web Security Gateway proxy filter syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 16:20:01 bwf01.corp.internal webfilter: 1794759601 1 10.14.2.18 198.51.100.25 text/html 4820 GET http://news.portal.example/tech/article1 DIRECT ALLOW Default_Policy News_and_Media jdoe",
+    "<134>Nov 15 16:20:29 bwf01.corp.internal webfilter: 1794759629 1 10.14.2.25 198.51.100.91 text/html 512 GET http://phish-login.bad.example/signin DIRECT BLOCK Threat_Block Phishing rjohnson",
+    "<134>Nov 15 16:21:14 bwf01.corp.internal webfilter: 1794759674 1 10.14.3.14 198.51.100.40 application/json 14280 POST https://api.vendor.example/v2/sync DIRECT ALLOW Business_Policy Information_Technology mchen",
+    "<134>Nov 15 16:21:48 bwf01.corp.internal webfilter: 1794759708 1 10.14.4.33 192.0.2.144 application/octet-stream 0 GET http://drop.malware.example/payload.exe DIRECT BLOCK Malware_Block Malware alvarez",
+    "<134>Nov 15 16:22:22 bwf01.corp.internal webfilter: 1794759742 1 10.14.5.12 198.51.100.62 application/pdf 98420 GET https://docs.partner.example/spec.pdf DIRECT ALLOW Default_Policy Business kpatel",
+    "<134>Nov 15 16:23:08 bwf01.corp.internal webfilter: 1794759788 1 10.14.6.19 198.51.100.80 text/html 620 GET https://gambling.blocked.example/play DIRECT BLOCK AUP_Policy Gambling lpatel",
+    "<134>Nov 15 16:23:45 bwf01.corp.internal webfilter: 1794759825 1 10.14.7.21 198.51.100.33 image/png 24100 GET https://cdn.assets.example/logo.png DIRECT ALLOW Default_Policy Content_Delivery ekim"
+  ]
+}

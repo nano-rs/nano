@@ -7,9 +7,42 @@
 // instead, which the data backs.
 
 import { useMemo } from 'react';
-import { Filter } from 'lucide-react';
+import { AlertTriangle, Filter, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { extractEventTime, relTime, type MatchView } from './helpers';
+import { extractEventTime, relTime, type MatchDispositionValue, type MatchView } from './helpers';
+
+// Compact disposition badge for classified matches; unclassified shows nothing.
+const DISPOSITION_BADGE: Partial<Record<MatchDispositionValue, { label: string; title: string; tone: string }>> = {
+  true_positive: { label: 'TP', title: 'True positive', tone: 'var(--destructive)' },
+  false_positive: { label: 'FP', title: 'False positive', tone: 'var(--warning)' },
+  benign: { label: 'Benign', title: 'Benign', tone: 'var(--success)' },
+};
+
+function DispositionBadge({ disposition }: { disposition: MatchDispositionValue }) {
+  const meta = DISPOSITION_BADGE[disposition];
+  if (!meta) return null;
+  return (
+    <span
+      title={meta.title}
+      className="text-[9px] font-mono font-semibold uppercase tracking-[0.08em] px-1 h-[14px] flex items-center rounded-sm"
+      style={{ background: `color-mix(in srgb, ${meta.tone} 14%, transparent)`, color: meta.tone }}
+    >
+      {meta.label}
+    </span>
+  );
+}
+
+function formatDuration(ms: number): string {
+  const mins = ms / 60000;
+  if (mins < 1) return `${Math.round(ms / 1000)}s`;
+  if (mins < 120) return `${mins.toFixed(1)}m`;
+  return `${(mins / 60).toFixed(1)}h`;
+}
+
+function eventCountLabel(view: MatchView): string {
+  const n = view.eventCount.toLocaleString();
+  return view.eventsTruncated ? `${n}+` : n;
+}
 
 // Event burst sparkline — bins events by time into 8 buckets. Reads times
 // through `extractEventTime` so it honours the canonical `_match_event_time`
@@ -69,7 +102,8 @@ function EntityGlyph({ type }: { type: MatchView['entity']['type'] }) {
     : type === 'service' ? 'S'
     : type === 'host' ? 'H'
     : type === 'ip' ? 'I'
-    : 'U';
+    : type === 'user' ? 'U'
+    : '?';
   return (
     <div
       className="w-[18px] h-[18px] rounded-[3px] flex items-center justify-center font-mono text-[9.5px] font-bold shrink-0"
@@ -89,7 +123,7 @@ interface MatchRowProps {
 }
 
 function MatchRow({ view, selected, onSelect, alertGenerated, now }: MatchRowProps) {
-  const hasMultipleEvents = view.events.length > 1;
+  const hasMultipleEvents = view.events.length > 1 && !view.isAggregate;
   return (
     <button
       type="button"
@@ -117,6 +151,7 @@ function MatchRow({ view, selected, onSelect, alertGenerated, now }: MatchRowPro
             Alert
           </span>
         )}
+        <DispositionBadge disposition={view.disposition} />
         <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
           {relTime(view.detectedAt, now)}
         </span>
@@ -129,10 +164,11 @@ function MatchRow({ view, selected, onSelect, alertGenerated, now }: MatchRowPro
             <span
               className={cn(
                 'tabular-nums font-medium',
-                view.events.length > 100 ? 'text-destructive' : 'text-foreground',
+                view.eventCount > 100 ? 'text-destructive' : 'text-foreground',
               )}
+              title={view.eventsTruncated ? `${view.eventCount.toLocaleString()} matched · ${view.events.length} stored` : undefined}
             >
-              {view.events.length}
+              {eventCountLabel(view)}
             </span>
           </div>
           <span className="text-muted-foreground/60 text-[10px]">·</span>
@@ -143,13 +179,26 @@ function MatchRow({ view, selected, onSelect, alertGenerated, now }: MatchRowPro
             <>
               <span className="text-muted-foreground/60 text-[10px]">·</span>
               <span className="font-mono text-[10.5px] text-muted-foreground">
-                {(view.durationMs / 60000).toFixed(1)}m
+                {formatDuration(view.durationMs)}
               </span>
             </>
           )}
           <div className="ml-auto">
             <BurstSpark view={view} />
           </div>
+        </div>
+      ) : view.isAggregate ? (
+        <div className="mt-1 flex items-center gap-2 pl-[26px] min-w-0">
+          <span
+            className="font-mono text-[10.5px] text-foreground truncate"
+            title={view.aggregateHighlight || view.topActionName}
+          >
+            {view.aggregateHighlight || view.topActionName || 'Aggregate match'}
+          </span>
+          <span className="ml-auto flex items-center gap-1.5 shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+            {view.events.length > 1 && <span>{view.events.length} rows</span>}
+            {view.durationMs > 0 && <span>{formatDuration(view.durationMs)}</span>}
+          </span>
         </div>
       ) : (
         <div className="mt-1 flex items-center gap-2 pl-[26px]">
@@ -175,6 +224,17 @@ interface MatchesListProps {
   loading: boolean;
   /** Fill a bounded desktop pane instead of using the web page's sticky rail. */
   contained?: boolean;
+  /** Active entity filter (from the hero's top identities). */
+  entityFilter?: string | null;
+  onClearEntityFilter?: () => void;
+  /** More matches exist beyond the loaded pages. */
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  /** Total matches for the rule (for the "N of M" caption). */
+  totalMatches?: number;
+  /** The matches request failed. */
+  error?: string | null;
 }
 
 export function MatchesList({
@@ -186,18 +246,31 @@ export function MatchesList({
   alertedMatchIds,
   loading,
   contained = false,
+  entityFilter = null,
+  onClearEntityFilter,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  totalMatches,
+  error = null,
 }: MatchesListProps) {
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- re-anchor "now" when the list refreshes
   const now = useMemo(() => new Date(), [views]);
 
+  const scoped = useMemo(
+    () => (entityFilter ? views.filter((v) => v.entity.id === entityFilter) : views),
+    [views, entityFilter],
+  );
+
   const filters = [
-    { id: 'all' as const, label: 'All', count: views.length },
-    { id: 'alerts' as const, label: 'Alerts', count: alertedMatchIds.size },
+    { id: 'all' as const, label: 'All', count: scoped.length },
+    { id: 'alerts' as const, label: 'Alerts', count: scoped.filter((v) => alertedMatchIds.has(v.id)).length },
   ];
 
   const filtered = useMemo(() => {
-    if (filter === 'alerts') return views.filter((v) => alertedMatchIds.has(v.id));
-    return views;
-  }, [views, filter, alertedMatchIds]);
+    if (filter === 'alerts') return scoped.filter((v) => alertedMatchIds.has(v.id));
+    return scoped;
+  }, [scoped, filter, alertedMatchIds]);
 
   return (
     <div
@@ -236,22 +309,53 @@ export function MatchesList({
         ))}
       </div>
 
+      {entityFilter && (
+        <div className="px-3 py-1.5 border-b border-border/60 flex items-center gap-2">
+          <span className="font-mono text-[9.5px] uppercase tracking-[0.1em] text-muted-foreground">Entity</span>
+          <span className="font-mono text-[11px] text-foreground truncate flex-1" title={entityFilter}>{entityFilter}</span>
+          {onClearEntityFilter && (
+            <button
+              type="button"
+              onClick={onClearEntityFilter}
+              aria-label="Clear entity filter"
+              className="h-5 w-5 rounded flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
+            >
+              <X className="w-3 h-3" strokeWidth={1.5} />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Header metadata */}
       <div className="px-3 py-1.5 border-b border-border/60 flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-[0.1em] text-muted-foreground">
         <span>{filtered.length} matches</span>
+        {typeof totalMatches === 'number' && totalMatches > views.length && (
+          <>
+            <span className="text-muted-foreground/60">·</span>
+            <span>{views.length.toLocaleString()} of {totalMatches.toLocaleString()} loaded</span>
+          </>
+        )}
         <span className="text-muted-foreground/60">·</span>
         <span>newest first</span>
       </div>
 
       {/* Scrollable list */}
       <div className="flex-1 overflow-y-auto">
-        {loading ? (
+        {loading && views.length === 0 ? (
           <div className="p-6 text-center text-[11px] text-muted-foreground">Loading matches…</div>
+        ) : error && views.length === 0 ? (
+          <div className="p-6 text-center flex flex-col items-center gap-1.5" role="alert">
+            <AlertTriangle className="w-5 h-5 text-destructive" strokeWidth={1.5} />
+            <div className="text-[12px] text-foreground font-medium">Matches could not be loaded</div>
+            <div className="text-[10.5px] text-muted-foreground">{error}</div>
+          </div>
         ) : filtered.length === 0 ? (
           <div className="p-6 text-center flex flex-col items-center gap-1.5">
             <Filter className="w-5 h-5 text-muted-foreground/60" strokeWidth={1.5} />
             <div className="text-[12px] text-foreground font-medium">
-              {filter === 'all' ? 'No matches to show' : 'No alerts in this window'}
+              {entityFilter && views.length > 0
+                ? 'No loaded matches for this entity'
+                : filter === 'all' ? 'No matches to show' : 'No alerts in this window'}
             </div>
             <div className="text-[10.5px] text-muted-foreground">
               {filter === 'all'
@@ -279,6 +383,18 @@ export function MatchesList({
               now={now}
             />
           ))
+        )}
+        {hasMore && onLoadMore && views.length > 0 && (
+          <div className="p-2 border-t border-border/60">
+            <button
+              type="button"
+              onClick={onLoadMore}
+              disabled={loadingMore}
+              className="w-full h-7 rounded-md border border-border text-[11px] text-foreground hover:bg-foreground/5 disabled:opacity-50"
+            >
+              {loadingMore ? 'Loading…' : 'Load more'}
+            </button>
+          </div>
         )}
       </div>
     </div>

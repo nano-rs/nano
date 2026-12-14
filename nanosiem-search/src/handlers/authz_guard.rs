@@ -229,8 +229,12 @@ fn stored_result_reads_are_wired_to_the_scope_predicate() {
         "get_search_job's durable branch must read through load_readable_job (scope re-check)"
     );
     assert!(
-        admin.contains(".filter(|job| job.result_visible_under(viewer_scope.deny_set()))"),
-        "admin_list_search_jobs must filter durable jobs by the admin's current scope"
+        admin.contains("job.result_visible_under(viewer_scope.deny_set())"),
+        "admin_list_search_jobs must filter durable ClickHouse jobs by the admin's current scope"
+    );
+    assert!(
+        admin.contains("is_visible_under(job.id, &viewer_scope)"),
+        "admin_list_search_jobs must filter durable nano/spool jobs by the admin's full viewer scope"
     );
     let bg = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),

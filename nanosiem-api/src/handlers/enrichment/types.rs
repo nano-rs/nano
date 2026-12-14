@@ -34,6 +34,20 @@ pub struct EnrichmentStatsResponse {
     pub total_ip_records: i64,
 }
 
+/// Local IOC feed match returned alongside GeoIP/ASN data in `GET /api/enrichment/lookup/{ip}`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct IpLookupIocMatch {
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub malware: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
 /// Response for IP lookup
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct IpLookupResponse {
@@ -46,6 +60,9 @@ pub struct IpLookupResponse {
     pub asn: Option<String>,
     pub as_name: Option<String>,
     pub as_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(inline)]
+    pub ioc_matches: Vec<IpLookupIocMatch>,
 }
 
 // NAN-1111: ConfigureThreatFoxRequest, IocLookupResponse, IocStatsResponse,

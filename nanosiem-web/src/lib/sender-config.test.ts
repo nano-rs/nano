@@ -63,8 +63,65 @@ describe('sender templates', () => {
     for (const t of curls) expect(t.body).toMatch(/^curl -sS --fail-with-body /);
   });
 
+  it('renders Tenzir TQL sinks for HTTP JSON (Bearer) and HEC (Splunk), both retryable and gzip', () => {
+    const values = senderValuesFromEndpoint(endpoint, { token: 'nit_abc', label: 'tz' });
+    const httpTpl = SENDER_TEMPLATES.find((t) => t.id === 'tenzir-http')!;
+    const hecTpl = SENDER_TEMPLATES.find((t) => t.id === 'tenzir-hec')!;
+    expect(httpTpl).toMatchObject({ sender: 'tenzir', sender_name: 'Tenzir', protocol: 'nano_https', format: 'tql' });
+    expect(hecTpl).toMatchObject({ sender: 'tenzir', sender_name: 'Tenzir', protocol: 'hec', format: 'tql' });
+    expect(templatesForProtocol('nano_https').map((t) => t.id)).toContain('tenzir-http');
+    expect(templatesForProtocol('hec').map((t) => t.id)).toContain('tenzir-hec');
+    expect(templatesForProtocol('otlp_http').map((t) => t.sender)).not.toContain('tenzir');
+
+    const http = renderSenderTemplate(httpTpl, values);
+    expect(http).toContain('to_http "https://siem.example/ingest",');
+    expect(http).toContain('"Authorization": "Bearer nit_abc"');
+    expect(http).toContain('"Content-Encoding": "gzip"');
+    expect(http).toContain('buffer_all=true');
+    expect(http).toContain('write_ndjson strip_null_fields=true');
+    expect(http).toContain('compress_gzip');
+
+    const hec = renderSenderTemplate(hecTpl, values);
+    expect(hec).toContain('to_http "http://siem.example:8088/services/collector/event",');
+    expect(hec).toContain('"Authorization": "Splunk nit_abc"');
+    expect(hec).toMatch(/"X-Splunk-Request-Channel": "[0-9a-f-]{36}"/);
+    expect(hec).toContain('select event=this');
+    expect(hec).toContain('buffer_all=true');
+    expect(hec).toContain('compress_gzip');
+  });
+
   it('reduces labels to identifiers', () => {
     expect(identifierLabel('  ')).toBe('ingest');
     expect(identifierLabel('A-b.c')).toBe('a_b_c');
+  });
+
+  it('sets TLS On for HTTPS Fluent Bit HEC and TLS Off for HTTP Fluent Bit HEC', () => {
+    const fbHec = SENDER_TEMPLATES.find((t) => t.id === 'fluent-bit-hec')!;
+    const httpRendered = renderSenderTemplate(fbHec, senderValuesFromEndpoint(endpoint, { token: 'nit_abc', label: 'fb' }));
+    expect(httpRendered).toMatch(/TLS\s+Off/);
+
+    const httpsEndpoint = {
+      ...endpoint,
+      hec_url: 'https://siem.example:18080',
+      hec_event_url: 'https://siem.example:18080/services/collector/event',
+    };
+    const httpsRendered = renderSenderTemplate(fbHec, senderValuesFromEndpoint(httpsEndpoint, { token: 'nit_abc', label: 'fb' }));
+    expect(httpsRendered).toMatch(/TLS\s+On/);
+  });
+
+  it('renders Direct OCSF templates (Tenzir, curl, Cribl) targeting /v1/direct-ocsf', () => {
+    const directTemplates = templatesForProtocol('direct_ocsf');
+    expect(directTemplates.map((t) => t.id)).toEqual(
+      expect.arrayContaining(['tenzir-direct-ocsf', 'curl-direct-ocsf', 'cribl-direct-ocsf']),
+    );
+    const values = senderValuesFromEndpoint(
+      { ...endpoint, direct_ocsf_url: 'https://siem.example/v1/direct-ocsf' },
+      { token: 'nit_ocsf', label: 'tz_ocsf' },
+    );
+    for (const tpl of directTemplates) {
+      const rendered = renderSenderTemplate(tpl, values);
+      expect(rendered).toContain('https://siem.example/v1/direct-ocsf');
+      expect(rendered).toContain('nit_ocsf');
+    }
   });
 });

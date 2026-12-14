@@ -109,7 +109,7 @@ def test_wizard_http_json_bad_vrl_then_publish_and_search_ocsf(
         page, client = persona.page, persona.client
         page.goto("/ingestion/log-sources/new")
         page.wait_for({"testid": "add-feed-linear"})
-        page.click({"text": "Custom source", "exact": True, "within": {"testid": "source-catalog"}})
+        page.click({"testid": "choose-custom-source"})
         page.fill(uilib.field({"css": "#add-source-name"}, f"Deep HTTP {mark[-6:]}"))
         page.click({"testid": "source-continue"})
         page.fill(uilib.field({"testid": "feed-identifier"}, rk))

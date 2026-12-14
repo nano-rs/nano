@@ -415,7 +415,7 @@ function SqsConfigForm({ config, onChange, credentialId, onCredentialChange, dis
                   client_concurrency: e.target.value ? Number(e.target.value) : undefined,
                 })
               }
-              placeholder="Vector default"
+              placeholder="Default"
               disabled={disabled}
               className={INPUT_MONO}
             />
@@ -694,11 +694,11 @@ function S3ConfigForm({ config, onChange, credentialId, onCredentialChange, disa
         <Input
           value={(config.endpoint as string) || ''}
           onChange={(e) => onChange({ ...config, endpoint: e.target.value || undefined })}
-          placeholder="https://minio.example.com:9000"
+          placeholder="https://rustfs.example.com:9000"
           disabled={disabled}
           className={INPUT_MONO}
         />
-        <p className={HELP_TEXT}>For S3-compatible storage like MinIO</p>
+        <p className={HELP_TEXT}>For S3-compatible storage such as RustFS (latest) or Cloudflare R2</p>
       </div>
 
       {/* NAN-2188: behind a disclosure so the default path stays uncluttered —
@@ -744,12 +744,12 @@ function S3ConfigForm({ config, onChange, credentialId, onCredentialChange, disa
                   client_concurrency: e.target.value ? Number(e.target.value) : undefined,
                 })
               }
-              placeholder="Vector default"
+              placeholder="Default"
               disabled={disabled}
               className={INPUT_MONO}
             />
             <p className={HELP_TEXT}>
-              Parallel S3 fetches; raise for many small objects. Blank uses Vector&apos;s default.
+              Parallel S3 fetches; raise for many small objects. Blank uses the default.
             </p>
           </div>
 
@@ -772,7 +772,7 @@ function S3ConfigForm({ config, onChange, credentialId, onCredentialChange, disa
             />
             <p className={HELP_TEXT}>
               Must exceed the time to process one object, or events are duplicated. New sources
-              start at 60; blank uses Vector&apos;s 300.
+              start at 60; blank uses the default (300).
             </p>
           </div>
         </div>

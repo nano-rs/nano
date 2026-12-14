@@ -16,6 +16,16 @@ impl RuleRepositoryService {
     // Coverage Analysis
     // =========================================================================
 
+    /// Populate available field data from an external inventory (e.g. `nanostore`)
+    /// without querying ClickHouse.
+    pub async fn set_coverage_inventory(
+        &self,
+        fields_by_source: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    ) {
+        let mut analyzer = self.coverage_analyzer.write().await;
+        analyzer.set_available_fields_from_field_names(fields_by_source);
+    }
+
     /// Refresh available field data from ClickHouse
     pub async fn refresh_coverage_data(&self) -> Result<(), RuleRepositoryError> {
         let mut analyzer = self.coverage_analyzer.write().await;

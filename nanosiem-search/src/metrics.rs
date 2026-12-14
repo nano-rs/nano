@@ -6,7 +6,7 @@
 
 use axum::http::StatusCode;
 use axum::{Router, routing::get};
-use axum_prometheus::PrometheusMetricLayer;
+use axum_prometheus::{EndpointLabel, PrometheusMetricLayer, PrometheusMetricLayerBuilder};
 use axum_prometheus::metrics_exporter_prometheus::PrometheusHandle;
 use metrics::histogram;
 
@@ -17,9 +17,17 @@ pub struct SearchMetrics {
 }
 
 impl SearchMetrics {
-    /// Create new application metrics with the Prometheus layer
+    /// Create new application metrics with the Prometheus layer.
+    ///
+    /// Carbon-139 P0: collapse unmatched 404/OPTIONS paths to a constant `"__unmatched__"` label
+    /// so random path probes cannot trigger unbounded Prometheus cardinality OOM.
     pub fn new() -> (Self, PrometheusMetricLayer<'static>) {
-        let (prometheus_layer, metric_handle) = PrometheusMetricLayer::pair();
+        let (prometheus_layer, metric_handle) = PrometheusMetricLayerBuilder::new()
+            .with_endpoint_label_type(EndpointLabel::MatchedPathWithFallbackFn(|_| {
+                "__unmatched__".to_string()
+            }))
+            .with_default_metrics()
+            .build_pair();
 
         (
             Self {

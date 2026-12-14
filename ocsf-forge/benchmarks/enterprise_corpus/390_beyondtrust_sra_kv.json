@@ -1,0 +1,23 @@
+{
+  "id": "beyondtrust_sra_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "BeyondTrust Secure Remote Access",
+  "description": "Google SecOps [BEYONDTRUST_REMOTE_ACCESS] (SYSLOG + KV) — BeyondTrust Privileged Remote Access BG syslog+KV audit events",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 pra-appliance-01.corp.example.com BG: site=pra.example.com when=2026-11-28T14:22:01Z who=alice@example.com who_ip=198.51.100.44 event=login_success status=succeeded target=pra-console session_id=bt-sra-44101",
+    "<132>Nov 28 14:22:07 pra-appliance-01.corp.example.com BG: site=pra.example.com when=2026-11-28T14:22:07Z who=bob@example.com who_ip=203.0.113.77 event=login_failure status=failed target=pra-console session_id=bt-sra-44102",
+    "<134>Nov 28 14:22:13 pra-appliance-01.corp.example.com BG: site=pra.example.com when=2026-11-28T14:22:13Z who=adm_carol@example.com who_ip=10.20.0.45 event=jump_session_start status=succeeded target=db-prod-01.corp.example.com session_id=bt-sra-44103",
+    "<134>Nov 28 14:22:19 pra-appliance-01.corp.example.com BG: site=pra.example.com when=2026-11-28T14:22:19Z who=adm_dave@example.com who_ip=10.20.0.42 event=credential_injected status=succeeded target=dc01.corp.example.com session_id=bt-sra-44104",
+    "<132>Nov 28 14:22:25 pra-appliance-01.corp.example.com BG: site=pra.example.com when=2026-11-28T14:22:25Z who=eve@example.com who_ip=192.0.2.88 event=access_denied status=denied target=vault-prod-01.corp.example.com session_id=bt-sra-44105",
+    "<134>Nov 28 14:22:31 pra-appliance-01.corp.example.com BG: site=pra.example.com when=2026-11-28T14:22:31Z who=adm_carol@example.com who_ip=10.20.0.45 event=jump_session_end status=succeeded target=db-prod-01.corp.example.com session_id=bt-sra-44103",
+    "<134>Nov 28 14:22:38 pra-appliance-01.corp.example.com BG: site=pra.example.com when=2026-11-28T14:22:38Z who=grace@example.com who_ip=198.51.100.62 event=logout status=succeeded target=pra-console session_id=bt-sra-44107"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "ca_acf2_mainframe_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "CA ACF2",
+  "description": "Google SecOps [CA_ACF2] (LEEF) — Broadcom CA ACF2 z/OS mainframe authentication & dataset access LEEF 2.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 zos-acf2-01.corp.example.com LEEF:2.0|Broadcom|CA ACF2|16.0|ACF2_LOGON|0x09|devTime=Nov 28 2026 14:22:01\tusrName=ALICE01\tsrc=10.20.1.15\taction=LOGON\tresult=ALLOWED\tresource=TSO\tjobName=ALICE01\tsmfType=230\tsystemId=ZOS1\tmsg=ACF01134 LOGONID ALICE01 ACCEPTED",
+    "<132>Nov 28 14:22:07 zos-acf2-01.corp.example.com LEEF:2.0|Broadcom|CA ACF2|16.0|ACF2_LOGON_FAIL|0x09|devTime=Nov 28 2026 14:22:07\tusrName=BOB02\tsrc=203.0.113.77\taction=LOGON\tresult=DENIED\tresource=TSO\tjobName=BOB02\tsmfType=230\tsystemId=ZOS1\tmsg=ACF01012 PASSWORD NOT MATCHED",
+    "<132>Nov 28 14:22:13 zos-acf2-01.corp.example.com LEEF:2.0|Broadcom|CA ACF2|16.0|ACF2_VIOLATION|0x09|devTime=Nov 28 2026 14:22:13\tusrName=EVE05\tsrc=10.20.8.41\taction=READ\tresult=DENIED\tresource=SYS1.PROCLIB\tjobName=BATCH91\tsmfType=230\tsystemId=ZOS1\tmsg=ACF99913 ACF2 VIOLATION-08,05",
+    "<134>Nov 28 14:22:19 zos-acf2-02.corp.example.com LEEF:2.0|Broadcom|CA ACF2|16.0|ACF2_LID_MOD|0x09|devTime=Nov 28 2026 14:22:19\tusrName=SECADM1\tsrc=10.20.0.40\taction=CHANGE\tresult=ALLOWED\tresource=LOGONID.EVE05\tjobName=SECADM1\tsmfType=230\tsystemId=ZOS2\tmsg=LOGONID SUSPENDED BY SECURITY ADMIN",
+    "<134>Nov 28 14:22:25 zos-acf2-01.corp.example.com LEEF:2.0|Broadcom|CA ACF2|16.0|ACF2_LOGON|0x09|devTime=Nov 28 2026 14:22:25\tusrName=CAROL03\tsrc=10.20.1.18\taction=LOGON\tresult=ALLOWED\tresource=CICSPRD1\tjobName=CAROL03\tsmfType=230\tsystemId=ZOS1\tmsg=ACF01134 LOGONID CAROL03 ACCEPTED",
+    "<132>Nov 28 14:22:31 zos-acf2-02.corp.example.com LEEF:2.0|Broadcom|CA ACF2|16.0|ACF2_LOGON_FAIL|0x09|devTime=Nov 28 2026 14:22:31\tusrName=SYSUSER\tsrc=192.0.2.88\taction=LOGON\tresult=DENIED\tresource=OMVS\tjobName=SSHD1\tsmfType=230\tsystemId=ZOS2\tmsg=ACF01007 LOGONID SUSPENDED",
+    "<134>Nov 28 14:22:38 zos-acf2-01.corp.example.com LEEF:2.0|Broadcom|CA ACF2|16.0|ACF2_LOGOFF|0x09|devTime=Nov 28 2026 14:22:38\tusrName=ALICE01\tsrc=10.20.1.15\taction=LOGOFF\tresult=ALLOWED\tresource=TSO\tjobName=ALICE01\tsmfType=230\tsystemId=ZOS1\tmsg=SESSION TERMINATED NORMALLY"
+  ]
+}

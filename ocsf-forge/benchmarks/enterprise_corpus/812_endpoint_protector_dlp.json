@@ -1,0 +1,25 @@
+{
+  "id": "endpoint_protector_dlp",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "CoSoSys Protector",
+  "description": "Google SecOps [ENDPOINT_PROTECTOR_DLP] (SYSLOG + KV) — CoSoSys Endpoint Protector DLP syslog KV content and device control logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:02:00 epp01.corp.internal EndpointProtector: timestamp=\"2026-11-15T09:02:00Z\" event_type=\"ContentAwareProtection\" action=\"Blocked\" policy=\"PCI_Cardholder_Data\" user=\"alice\" computer=\"WKST-011\" src_ip=\"10.14.2.11\" destination=\"USB Storage\" file_name=\"audit_report_2026.pdf\" matched_content=\"PAN\" severity=\"High\"",
+    "<134>Nov 15 09:06:00 epp01.corp.internal EndpointProtector: timestamp=\"2026-11-15T09:06:00Z\" event_type=\"DeviceControl\" action=\"Blocked\" policy=\"USB_ReadOnly_Policy\" user=\"bob\" computer=\"WKST-012\" src_ip=\"10.14.2.12\" destination=\"Mass Storage\" file_name=\"q4_forecast.xlsx\" matched_content=\"DeviceBlocked\" severity=\"Medium\"",
+    "<134>Nov 15 09:10:00 epp01.corp.internal EndpointProtector: timestamp=\"2026-11-15T09:10:00Z\" event_type=\"ContentAwareProtection\" action=\"Reported\" policy=\"Confidential_Finance\" user=\"carol\" computer=\"WKST-013\" src_ip=\"10.14.2.13\" destination=\"Chrome Upload\" file_name=\"roadmap_2027.pptx\" matched_content=\"KeywordMatch\" severity=\"Medium\"",
+    "<134>Nov 15 09:14:00 epp01.corp.internal EndpointProtector: timestamp=\"2026-11-15T09:14:00Z\" event_type=\"ContentAwareProtection\" action=\"Blocked\" policy=\"HIPAA_PHI_Policy\" user=\"dave\" computer=\"WKST-014\" src_ip=\"10.14.2.14\" destination=\"Outlook Attachment\" file_name=\"customer_export.csv\" matched_content=\"SSN\" severity=\"High\"",
+    "<134>Nov 15 09:18:00 epp01.corp.internal EndpointProtector: timestamp=\"2026-11-15T09:18:00Z\" event_type=\"DeviceControl\" action=\"Allowed\" policy=\"Approved_Encrypted_USB\" user=\"eve\" computer=\"WKST-015\" src_ip=\"10.14.2.15\" destination=\"Encrypted USB\" file_name=\"merger_terms.docx\" matched_content=\"TrustedSerial\" severity=\"Low\"",
+    "<134>Nov 15 09:22:00 epp01.corp.internal EndpointProtector: timestamp=\"2026-11-15T09:22:00Z\" event_type=\"ContentAwareProtection\" action=\"Blocked\" policy=\"SourceCode_Protection\" user=\"frank\" computer=\"WKST-016\" src_ip=\"10.14.2.16\" destination=\"Slack Desktop\" file_name=\"hr_compensation.xlsx\" matched_content=\"SourcePattern\" severity=\"High\"",
+    "<134>Nov 15 09:26:00 epp01.corp.internal EndpointProtector: timestamp=\"2026-11-15T09:26:00Z\" event_type=\"eDiscovery\" action=\"Encrypted\" policy=\"Local_PII_Remediation\" user=\"grace\" computer=\"WKST-017\" src_ip=\"10.14.2.17\" destination=\"Local Disk\" file_name=\"source_archive.zip\" matched_content=\"TaxID\" severity=\"Medium\""
+  ]
+}

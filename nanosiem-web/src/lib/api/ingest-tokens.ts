@@ -21,12 +21,20 @@ export interface BindableSource {
   deployed?: boolean;
 }
 
+export type IngestMode = 'standard' | 'direct_ocsf';
+
+export interface CreateIngestTokenOptions {
+  ingest_mode?: IngestMode;
+  skip_enrichment?: boolean;
+  skip_pipelines?: boolean;
+}
+
 export interface IngestToken {
   credential_id: string;
   name: string;
   /** `nit_` + 8 characters; the only part of the value ever shown again. */
   token_prefix: string;
-  /** `unbound`: no source (it was deleted), so Vector refuses it until an admin binds it. */
+  /** `unbound`: no source (it was deleted), so ingest refuses it until an admin binds it. */
   state: 'active' | 'unbound' | 'revoked';
   source_id?: string | null;
   source_name?: string | null;
@@ -34,7 +42,7 @@ export interface IngestToken {
   source_bound_at?: string | null;
   /** The token this one replaced, when it was issued by a rotation. */
   rotated_from?: string | null;
-  /** Requests Vector accepted with this token (sampled, approximate). */
+  /** Requests ingest accepted with this token (sampled, approximate). */
   request_count?: number;
   created_at: string;
   created_by?: string | null;
@@ -42,6 +50,10 @@ export interface IngestToken {
   revoked_at?: string | null;
   revoked_by?: string | null;
   revocable: boolean;
+  /** `standard` (default) or `direct_ocsf` (accepts pre-normalized OCSF on `/v1/direct-ocsf`). */
+  ingest_mode?: IngestMode;
+  skip_enrichment?: boolean;
+  skip_pipelines?: boolean;
 }
 
 export type InstallTokenMode = 'strict' | 'legacy_multiplex';
@@ -111,10 +123,16 @@ export class IngestTokensApi {
   }
 
   /** Issues a token bound to `sourceId` (required; a binding never changes). */
-  create(name: string, sourceId: string): Promise<IssuedIngestToken> {
+  create(name: string, sourceId: string, options?: CreateIngestTokenOptions): Promise<IssuedIngestToken> {
+    const payload: Record<string, unknown> = { name, source_id: sourceId };
+    if (options?.ingest_mode && options.ingest_mode !== 'standard') {
+      payload.ingest_mode = options.ingest_mode;
+      if (options.skip_enrichment !== undefined) payload.skip_enrichment = options.skip_enrichment;
+      if (options.skip_pipelines !== undefined) payload.skip_pipelines = options.skip_pipelines;
+    }
     return this.request<IssuedIngestToken>('/api/ingest-tokens', {
       method: 'POST',
-      body: JSON.stringify({ name, source_id: sourceId }),
+      body: JSON.stringify(payload),
       cache: 'no-store',
     });
   }

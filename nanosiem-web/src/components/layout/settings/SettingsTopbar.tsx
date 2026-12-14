@@ -7,8 +7,9 @@
  */
 
 import { Link, useLocation } from 'react-router-dom';
-import { Clock } from 'lucide-react';
+import { Clock, Menu } from 'lucide-react';
 import { Separator } from '@/components/ui/separator';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { PivtSummon } from '@/enterprise/components/pivt/PivtSummon';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -24,9 +25,10 @@ interface SettingsTopbarProps {
   onOpenAudit: () => void;
   auditOpen: boolean;
   pivt: PivtState;
+  onMobileMenuOpen?: () => void;
 }
 
-export function SettingsTopbar({ onOpenAudit, auditOpen, pivt }: SettingsTopbarProps) {
+export function SettingsTopbar({ onOpenAudit, auditOpen, pivt, onMobileMenuOpen }: SettingsTopbarProps) {
   const location = useLocation();
   const { capabilities } = useCapabilities();
 
@@ -46,9 +48,21 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt }: SettingsTopbarP
 
   return (
     <div
-      className="col-start-2 row-start-1 flex items-center px-3.5 gap-3.5 border-b border-border h-[42px]"
+      className="col-start-1 md:col-start-2 row-start-1 flex items-center px-3.5 gap-3.5 border-b border-border h-[42px]"
       style={{ background: 'var(--panel)' }}
     >
+      {onMobileMenuOpen && (
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={onMobileMenuOpen}
+          className="h-[22px] w-[22px] shrink-0 md:hidden"
+          aria-label="Open settings menu"
+          title="Open settings menu"
+        >
+          <Menu className="h-[15px] w-[15px]" />
+        </Button>
+      )}
       {/* Breadcrumb */}
       <nav className="text-[13px] flex items-center gap-2 whitespace-nowrap min-w-0 overflow-hidden" aria-label="Breadcrumb">
         {canOpenLanding ? (
@@ -72,6 +86,12 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt }: SettingsTopbarP
           <>
             <span className="text-muted-foreground/40">/</span>
             <span className="text-foreground font-medium truncate">{section.label}</span>
+          </>
+        )}
+        {!section && location.pathname === '/settings/user' && (
+          <>
+            <span className="text-muted-foreground/40">/</span>
+            <span className="text-foreground font-medium truncate">Account</span>
           </>
         )}
       </nav>

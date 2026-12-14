@@ -1,0 +1,23 @@
+{
+  "id": "vmware_vcenter_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "VMware vCenter",
+  "description": "Google SecOps [VMWARE_VCENTER] (LEEF) — VMware vCenter Server virtualization lifecycle and admin LEEF 1.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 vcsa-01.corp.example.com LEEF:1.0|VMware|vCenter|8.0.2|VmPoweredOffEvent|devTime=2026-11-28T14:22:01Z\tsev=5\tsrc=10.20.0.40\tusrName=CORP\\adm_alice\taction=VmPoweredOffEvent\tvmName=prod-web-03\tdatacenter=DC-East\tcluster=Prod-Cluster-01\tresult=Success\tmsg=Virtual machine prod-web-03 powered off",
+    "<134>Nov 28 14:22:07 vcsa-01.corp.example.com LEEF:1.0|VMware|vCenter|8.0.2|UserLoginSessionEvent|devTime=2026-11-28T14:22:07Z\tsev=3\tsrc=10.20.0.42\tusrName=CORP\\adm_dave\taction=UserLoginSessionEvent\tvmName=vcsa-01\tdatacenter=DC-East\tcluster=Mgmt-Cluster\tresult=Success\tmsg=User logged in to vSphere Client",
+    "<132>Nov 28 14:22:13 vcsa-01.corp.example.com LEEF:1.0|VMware|vCenter|8.0.2|BadUsernameSessionEvent|devTime=2026-11-28T14:22:13Z\tsev=7\tsrc=203.0.113.77\tusrName=administrator@vsphere.local\taction=BadUsernameSessionEvent\tvmName=vcsa-01\tdatacenter=DC-East\tcluster=Mgmt-Cluster\tresult=Failure\tmsg=Cannot complete login due to incorrect username or password",
+    "<134>Nov 28 14:22:19 vcsa-01.corp.example.com LEEF:1.0|VMware|vCenter|8.0.2|VmReconfiguredEvent|devTime=2026-11-28T14:22:19Z\tsev=5\tsrc=10.20.0.45\tusrName=CORP\\adm_carol\taction=VmReconfiguredEvent\tvmName=prod-db-01\tdatacenter=DC-East\tcluster=Prod-Cluster-01\tresult=Success\tmsg=Reconfigured virtual machine memory and vCPU",
+    "<132>Nov 28 14:22:25 vcsa-01.corp.example.com LEEF:1.0|VMware|vCenter|8.0.2|PermissionAddedEvent|devTime=2026-11-28T14:22:25Z\tsev=8\tsrc=10.20.0.40\tusrName=CORP\\adm_alice\taction=PermissionAddedEvent\tvmName=DC-East\tdatacenter=DC-East\tcluster=Prod-Cluster-01\tresult=Success\tmsg=Administrator role granted to svc_backup",
+    "<134>Nov 28 14:22:31 vcsa-01.corp.example.com LEEF:1.0|VMware|vCenter|8.0.2|VmCreatedEvent|devTime=2026-11-28T14:22:31Z\tsev=4\tsrc=10.20.3.20\tusrName=CORP\\svc_terraform\taction=VmCreatedEvent\tvmName=app-stage-09\tdatacenter=DC-West\tcluster=Stage-Cluster-02\tresult=Success\tmsg=Created virtual machine app-stage-09",
+    "<132>Nov 28 14:22:38 vcsa-01.corp.example.com LEEF:1.0|VMware|vCenter|8.0.2|VmRemovedEvent|devTime=2026-11-28T14:22:38Z\tsev=7\tsrc=10.20.0.42\tusrName=CORP\\adm_dave\taction=VmRemovedEvent\tvmName=legacy-app-01\tdatacenter=DC-West\tcluster=Stage-Cluster-02\tresult=Success\tmsg=Removed virtual machine from inventory and disk"
+  ]
+}

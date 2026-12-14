@@ -67,3 +67,133 @@ fn ai_searches_are_not_handoff_eligible() {
     // An unparseable query keeps the existing behaviour.
     assert!(handoff_eligible("| | |"));
 }
+
+/// NAN-6099: `load_readable_job` and `load_owned_job` enforce symmetric tenant matching:
+/// - tenant-less callers (even `settings:system` admins) cannot read or cancel tenant-scoped jobs;
+/// - tenant-scoped callers cannot read or cancel untenant-scoped jobs.
+#[tokio::test]
+async fn nan_6099_symmetric_tenant_gate_on_readable_and_owned_jobs() {
+    use chrono::Utc;
+    use nanosiem_core::{
+        DualPool, TimeRangeInput,
+        auth::types::TokenClaims,
+    };
+    use std::sync::Arc;
+    use crate::{AuthContext, AuthState, SearchState, nano_ocsf::NanoOcsfBackend};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nan_6099_bg_sym_tenant_{}",
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+    let pool = DualPool::new_lazy_standalone("postgres://unused@127.0.0.1:1/nanosiem").unwrap();
+    let state = SearchState::new_standalone(pool, AuthState::disabled(), Arc::clone(&backend)).await;
+
+    let now = Utc::now();
+    let req = SearchRequest {
+        query: "*".to_string(),
+        time_range: TimeRangeInput::new(
+            now - chrono::Duration::minutes(15),
+            now + chrono::Duration::minutes(1),
+        ),
+        limit: Some(10),
+        offset: Some(0),
+        include_sql: None,
+        skip_histogram: true,
+        skip_field_stats: true,
+        use_cache: false,
+        table_view: false,
+        request_id: None,
+        async_mode: true,
+        priority: None,
+        dataset: None,
+    };
+
+    let mk_auth = |sub: uuid::Uuid, tenant: Option<&str>, is_admin: bool| -> AuthContext {
+        let mut perms = vec![permissions::SEARCH_EXECUTE.to_string()];
+        if is_admin {
+            perms.push(permissions::SETTINGS_SYSTEM.to_string());
+        }
+        let roles = tenant.map(|t| vec![format!("tenant:{t}")]).unwrap_or_default();
+        AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: "nanosiem".to_string(),
+            aud: "nanosiem-search".to_string(),
+            sub,
+            roles,
+            permissions: perms,
+            exp: i64::MAX,
+            iat: 0,
+            jti: uuid::Uuid::now_v7(),
+            purpose: "access".to_string(),
+        })
+    };
+
+    let user_a = uuid::Uuid::now_v7();
+    let user_global = uuid::Uuid::now_v7();
+    let auth_a = mk_auth(user_a, Some("tenant_a"), false);
+    let auth_a_admin = mk_auth(uuid::Uuid::now_v7(), Some("tenant_a"), true);
+    let auth_b_admin = mk_auth(uuid::Uuid::now_v7(), Some("tenant_b"), true);
+    let auth_global_owner = mk_auth(user_global, None, false);
+    let auth_global_admin = mk_auth(uuid::Uuid::now_v7(), None, true);
+    let scope_a = crate::handlers::search::effective_scope(&auth_a);
+    let scope_global = crate::handlers::search::effective_scope(&auth_global_owner);
+
+    let job_a = submit_job(&state, &auth_a, &req, &scope_a, JobOrigin::Submitted)
+        .await
+        .unwrap()
+        .job
+        .public_id();
+    let job_global = submit_job(
+        &state,
+        &auth_global_owner,
+        &req,
+        &scope_global,
+        JobOrigin::Submitted,
+    )
+    .await
+    .unwrap()
+    .job
+    .public_id();
+
+    // 1. Tenant-less admin (`None`) MUST get 404 for `tenant_a`'s job on BOTH readable & owned!
+    assert!(matches!(
+        load_readable_job(&state, &auth_global_admin, &job_a).await,
+        Err(SearchError::NotFound(_))
+    ));
+    assert!(matches!(
+        load_owned_job(&state, &auth_global_admin, &job_a).await,
+        Err(SearchError::NotFound(_))
+    ));
+
+    // 2. `tenant_a` admin MUST get 404 for global (`None`) job on BOTH readable & owned!
+    assert!(matches!(
+        load_readable_job(&state, &auth_a_admin, &job_global).await,
+        Err(SearchError::NotFound(_))
+    ));
+    assert!(matches!(
+        load_owned_job(&state, &auth_a_admin, &job_global).await,
+        Err(SearchError::NotFound(_))
+    ));
+
+    // 3. Cross-tenant admin (`tenant_b`) gets 404 for `tenant_a`'s job.
+    assert!(matches!(
+        load_readable_job(&state, &auth_b_admin, &job_a).await,
+        Err(SearchError::NotFound(_))
+    ));
+    assert!(matches!(
+        load_owned_job(&state, &auth_b_admin, &job_a).await,
+        Err(SearchError::NotFound(_))
+    ));
+
+    // 4. Matching tenant owner & same-tenant admin succeed!
+    assert!(load_readable_job(&state, &auth_a, &job_a).await.is_ok());
+    assert!(load_owned_job(&state, &auth_a, &job_a).await.is_ok());
+    assert!(load_readable_job(&state, &auth_a_admin, &job_a).await.is_ok());
+    assert!(load_owned_job(&state, &auth_a_admin, &job_a).await.is_ok());
+    assert!(load_readable_job(&state, &auth_global_owner, &job_global).await.is_ok());
+    assert!(load_owned_job(&state, &auth_global_admin, &job_global).await.is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

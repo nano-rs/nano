@@ -1,0 +1,22 @@
+{
+  "id": "teleport_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Teleport Audit JSON",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Teleport Audit JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"uid\":\"tp-0001\",\"code\":\"T2000I\",\"event\":\"session.start\",\"time\":\"2026-11-28T14:22:01.112Z\",\"user\":\"alice@corp.example.com\",\"login\":\"ubuntu\",\"addr.remote\":\"203.0.113.15:54321\",\"addr.local\":\"10.20.4.15:3022\",\"server_hostname\":\"prod-app-01.corp.example.com\",\"server_id\":\"srv-001\",\"cluster_name\":\"teleport.example.com\",\"sid\":\"sid-9001\",\"success\":true}",
+    "{\"uid\":\"tp-0002\",\"code\":\"T4000I\",\"event\":\"session.command\",\"time\":\"2026-11-28T14:22:05.224Z\",\"user\":\"alice@corp.example.com\",\"login\":\"ubuntu\",\"server_hostname\":\"prod-app-01.corp.example.com\",\"program\":\"sudo\",\"argv\":[\"systemctl\",\"restart\",\"payments-api\"],\"pid\":18204,\"ppid\":18190,\"sid\":\"sid-9001\",\"cluster_name\":\"teleport.example.com\"}",
+    "{\"uid\":\"tp-0003\",\"code\":\"T1000W\",\"event\":\"user.login\",\"time\":\"2026-11-28T14:22:10.336Z\",\"user\":\"eve@corp.example.com\",\"method\":\"oidc\",\"addr.remote\":\"203.0.113.77:48210\",\"success\":false,\"error\":\"access denied: MFA verification failed\",\"cluster_name\":\"teleport.example.com\"}",
+    "{\"uid\":\"tp-0004\",\"code\":\"T3009I\",\"event\":\"kube.request\",\"time\":\"2026-11-28T14:22:15.448Z\",\"user\":\"bob@corp.example.com\",\"kubernetes_cluster\":\"prod-eks-use1\",\"kubernetes_users\":[\"bob@corp.example.com\"],\"kubernetes_groups\":[\"system:masters\"],\"verb\":\"get\",\"request_path\":\"/api/v1/namespaces/prod/secrets\",\"response_code\":200,\"addr.remote\":\"10.20.1.16:52104\"}",
+    "{\"uid\":\"tp-0005\",\"code\":\"TDB02I\",\"event\":\"db.session.query\",\"time\":\"2026-11-28T14:22:20.560Z\",\"user\":\"charlie@corp.example.com\",\"db_service\":\"pg-prod-01\",\"db_protocol\":\"postgres\",\"db_user\":\"readonly\",\"db_name\":\"billing\",\"db_query\":\"SELECT count(*) FROM invoices WHERE status='paid'\",\"addr.remote\":\"10.20.1.18:53011\",\"success\":true}",
+    "{\"uid\":\"tp-0006\",\"code\":\"T2004I\",\"event\":\"session.end\",\"time\":\"2026-11-28T14:22:25.672Z\",\"user\":\"alice@corp.example.com\",\"server_hostname\":\"prod-app-01.corp.example.com\",\"sid\":\"sid-9001\",\"session_recording\":\"node\",\"interactive\":true,\"enhanced_recording\":true}"
+  ]
+}

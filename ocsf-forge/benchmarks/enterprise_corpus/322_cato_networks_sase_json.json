@@ -1,0 +1,25 @@
+{
+  "id": "cato_networks_sase_json",
+  "category": "proxies_waf_sase",
+  "vendor": "Cato Networks Sase",
+  "description": "Enterprise proxies waf sase telemetry (JSON) for Cato Networks Sase [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01Z\",\"event_id\":\"cato-1001\",\"event_type\":\"Internet Firewall\",\"event_sub_type\":\"Allow\",\"action\":\"Allow\",\"src_ip\":\"10.20.1.15\",\"src_port\":51422,\"dest_ip\":\"198.51.100.44\",\"dest_port\":443,\"ip_protocol\":\"TCP\",\"application\":\"HTTPS\",\"user_name\":\"alice@corp.example.com\",\"rule_name\":\"Allow-Corp-Web\",\"pop_name\":\"Ashburn\",\"bytes_upstream\":1220,\"bytes_downstream\":4800}",
+    "{\"time\":\"2026-11-28T14:22:05Z\",\"event_id\":\"cato-1002\",\"event_type\":\"Internet Firewall\",\"event_sub_type\":\"Block\",\"action\":\"Block\",\"src_ip\":\"10.20.8.41\",\"src_port\":50100,\"dest_ip\":\"203.0.113.199\",\"dest_port\":8080,\"ip_protocol\":\"TCP\",\"application\":\"Unknown\",\"user_name\":\"eve@corp.example.com\",\"rule_name\":\"Block-C2-Egress\",\"pop_name\":\"Ashburn\",\"bytes_upstream\":120,\"bytes_downstream\":0}",
+    "{\"time\":\"2026-11-28T14:22:09Z\",\"event_id\":\"cato-1003\",\"event_type\":\"WAN Firewall\",\"event_sub_type\":\"Block\",\"action\":\"Block\",\"src_ip\":\"10.20.5.33\",\"src_port\":49880,\"dest_ip\":\"10.20.9.5\",\"dest_port\":445,\"ip_protocol\":\"TCP\",\"application\":\"SMB\",\"user_name\":\"diana@corp.example.com\",\"rule_name\":\"Block-Lateral-SMB\",\"pop_name\":\"Chicago\",\"bytes_upstream\":180,\"bytes_downstream\":0}",
+    "{\"time\":\"2026-11-28T14:22:13Z\",\"event_id\":\"cato-1004\",\"event_type\":\"HTTP\",\"event_sub_type\":\"URL Filtering\",\"action\":\"Block\",\"src_ip\":\"10.20.2.25\",\"src_port\":49102,\"dest_ip\":\"192.0.2.66\",\"dest_port\":443,\"ip_protocol\":\"TCP\",\"http_method\":\"POST\",\"http_host\":\"phish.example.org\",\"url\":\"https://phish.example.org/oauth/login\",\"category\":\"Phishing\",\"user_name\":\"dave@corp.example.com\",\"pop_name\":\"Ashburn\"}",
+    "{\"time\":\"2026-11-28T14:22:17Z\",\"event_id\":\"cato-1005\",\"event_type\":\"IPS\",\"event_sub_type\":\"Threat Prevention\",\"action\":\"Block\",\"src_ip\":\"203.0.113.77\",\"src_port\":51422,\"dest_ip\":\"198.51.100.10\",\"dest_port\":443,\"ip_protocol\":\"TCP\",\"signature_id\":\"204412\",\"signature_name\":\"HTTP SQL Injection Attempt\",\"severity\":\"High\",\"pop_name\":\"Frankfurt\"}",
+    "{\"time\":\"2026-11-28T14:22:21Z\",\"event_id\":\"cato-1006\",\"event_type\":\"WAN Firewall\",\"event_sub_type\":\"Allow\",\"action\":\"Allow\",\"src_ip\":\"10.20.3.12\",\"src_port\":47210,\"dest_ip\":\"10.20.9.20\",\"dest_port\":5432,\"ip_protocol\":\"TCP\",\"application\":\"PostgreSQL\",\"user_name\":\"svc_app@corp.example.com\",\"rule_name\":\"Allow-App-DB\",\"pop_name\":\"Ashburn\",\"bytes_upstream\":4096,\"bytes_downstream\":16384}",
+    "{\"time\":\"2026-11-28T14:22:25Z\",\"event_id\":\"cato-1007\",\"event_type\":\"HTTP\",\"event_sub_type\":\"SWG\",\"action\":\"Allow\",\"src_ip\":\"10.20.1.18\",\"src_port\":53011,\"dest_ip\":\"198.51.100.12\",\"dest_port\":443,\"ip_protocol\":\"TCP\",\"http_method\":\"GET\",\"http_host\":\"docs.example.com\",\"url\":\"https://docs.example.com/manual.pdf\",\"category\":\"Business\",\"user_name\":\"charlie@corp.example.com\",\"pop_name\":\"London\"}",
+    "{\"time\":\"2026-11-28T14:22:29Z\",\"event_id\":\"cato-1008\",\"event_type\":\"IPS\",\"event_sub_type\":\"Anti-Malware\",\"action\":\"Block\",\"src_ip\":\"10.20.1.16\",\"src_port\":51499,\"dest_ip\":\"203.0.113.88\",\"dest_port\":443,\"ip_protocol\":\"TCP\",\"signature_id\":\"309811\",\"signature_name\":\"Trojan.Agent.Dropper Download\",\"severity\":\"Critical\",\"user_name\":\"bob@corp.example.com\",\"pop_name\":\"Ashburn\"}",
+    "{\"time\":\"2026-11-28T14:22:33Z\",\"event_id\":\"cato-1009\",\"event_type\":\"Internet Firewall\",\"event_sub_type\":\"Allow\",\"action\":\"Allow\",\"src_ip\":\"10.20.1.25\",\"src_port\":55210,\"dest_ip\":\"198.51.100.88\",\"dest_port\":8443,\"ip_protocol\":\"TCP\",\"application\":\"HTTPS\",\"user_name\":\"bob@corp.example.com\",\"rule_name\":\"Allow-Corp-Web\",\"pop_name\":\"Ashburn\",\"bytes_upstream\":2048,\"bytes_downstream\":8192}"
+  ]
+}

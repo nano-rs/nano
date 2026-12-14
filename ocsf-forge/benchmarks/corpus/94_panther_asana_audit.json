@@ -1,0 +1,28 @@
+{
+  "id": "panther_asana_audit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Asana Audit (Panther Analysis)",
+  "description": "Sanitized authentic Asana.Audit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/asana_rules",
+  "samples": [
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-d64380@corp-78f4.example.com\",\"gid\":\"12345\",\"name\":\"Homer Simpson\"},\"context\":{\"client_ip_address\":\"203.0.113.159\",\"context_type\":\"web\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36\"},\"created_at\":\"2022-12-16 19:28:18.396\",\"details\":{},\"event_category\":\"apps\",\"event_type\":\"service_account_created\",\"gid\":\"12345\",\"resource\":{\"gid\":\"12345\",\"name\":\"Slack Service Account\",\"resource_type\":\"user\"}}",
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-d64380@corp-78f4.example.com\",\"gid\":\"12345\",\"name\":\"Homer Simpson\"},\"context\":{\"client_ip_address\":\"203.0.113.159\",\"context_type\":\"web\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36\"},\"created_at\":\"2022-12-16 19:35:21.026\",\"details\":{\"new_value\":\"public\"},\"event_category\":\"access_control\",\"event_type\":\"team_privacy_settings_changed\",\"gid\":\"12345\",\"resource\":{\"gid\":\"12345\",\"name\":\"Example Team Name\",\"resource_type\":\"team\"}}",
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-7df0dc@corp-35cb.example.com\",\"gid\":\"2222222\",\"name\":\"Homer\"},\"context\":{\"client_ip_address\":\"203.0.113.141\",\"context_type\":\"web\"},\"created_at\":\"2021-10-21T23:38:10.364Z\",\"details\":{\"method\":[\"ONE_TIME_KEY\"]},\"event_category\":\"logins\",\"event_type\":\"user_login_failed\",\"gid\":\"222222222\",\"resource\":{\"email\":\"user-7df0dc@corp-35cb.example.com\",\"gid\":\"2222222\",\"name\":\"homer\",\"resource_type\":\"user\"}}",
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-6c825e@corp-7a7c.example.com\",\"gid\":\"1234567890\",\"name\":\"Homer Simpson\"},\"context\":{\"client_ip_address\":\"192.0.2.149\",\"context_type\":\"web\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36\"},\"created_at\":\"2023-02-01 18:05:08.413\",\"details\":{\"method\":[\"SAML\"]},\"event_category\":\"logins\",\"event_type\":\"user_login_succeeded\",\"gid\":\"123456789\",\"resource\":{\"email\":\"user-6c825e@corp-7a7c.example.com\",\"gid\":\"1234567890\",\"name\":\"Homer Simpson\",\"resource_type\":\"user\"}}",
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-4de804@corp-8031.example.com\",\"gid\":\"1234\",\"name\":\"Homer Simpson\"},\"context\":{\"client_ip_address\":\"203.0.113.159\",\"context_type\":\"web\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36\"},\"created_at\":\"2022-12-16 19:32:22.377\",\"details\":{\"group\":{\"gid\":\"1234\",\"name\":\"Workspace Name\",\"resource_type\":\"workspace\"},\"new_value\":\"domain_admin\",\"old_value\":\"member\"},\"event_category\":\"roles\",\"event_type\":\"user_workspace_admin_role_changed\",\"gid\":\"1234\",\"resource\":{\"email\":\"user-ca6924@corp-8031.example.com\",\"gid\":\"1234\",\"name\":\"Bart Simpson\",\"resource_type\":\"user\"}}",
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-4de804@corp-8031.example.com\",\"gid\":\"12345\",\"name\":\"Homer Simpson\"},\"context\":{\"client_ip_address\":\"203.0.113.159\",\"context_type\":\"web\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36\"},\"created_at\":\"2022-12-16 19:30:26.15\",\"details\":{\"new_value\":\"host-99ab71.example.net\"},\"event_category\":\"admin_settings\",\"event_type\":\"workspace_associated_email_domain_added\",\"gid\":\"12345\",\"resource\":{\"gid\":\"12345\",\"name\":\"Example IO\",\"resource_type\":\"workspace\"}}",
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-74ff45@corp-8031.example.com\",\"gid\":\"12345\",\"name\":\"Homer Simpson\"},\"context\":{\"client_ip_address\":\"203.0.113.159\",\"context_type\":\"web\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36\"},\"created_at\":\"2022-12-16 19:31:13.887\",\"details\":{\"new_value\":\"never\",\"old_value\":\"14 days\"},\"event_category\":\"admin_settings\",\"event_type\":\"workspace_default_session_duration_changed\",\"gid\":\"12345\",\"resource\":{\"gid\":\"12345\",\"name\":\"Acme Co\",\"resource_type\":\"workspace\"}}",
+    "{\"actor\":{\"actor_type\":\"user\",\"email\":\"user-74ff45@corp-8031.example.com\",\"gid\":\"12345\",\"name\":\"Homer Simpson\"},\"context\":{\"client_ip_address\":\"203.0.113.159\",\"context_type\":\"web\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36\"},\"created_at\":\"2022-12-16 19:26:08.434\",\"details\":{},\"event_category\":\"content_export\",\"event_type\":\"workspace_export_started\",\"gid\":\"12345\",\"resource\":{\"gid\":\"12345\",\"name\":\"Example IO\",\"resource_type\":\"workspace\"}}"
+  ]
+}

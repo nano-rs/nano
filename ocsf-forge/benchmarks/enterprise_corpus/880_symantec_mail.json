@@ -1,0 +1,25 @@
+{
+  "id": "symantec_mail",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Symantec Messaging Gateway",
+  "description": "Google SecOps [SYMANTEC_MAIL] (JSON) — Symantec Messaging Gateway JSON email verdict and delivery logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T11:40:00Z\",\"host\":\"smg01.corp.internal\",\"audit_id\":\"smg-8801\",\"direction\":\"inbound\",\"sender\":\"partner@vendor-co.example\",\"recipient\":\"alice@corp.example\",\"source_ip\":\"203.0.113.10\",\"subject\":\"Q4 Financial Review\",\"verdict\":\"clean\",\"action\":\"deliver\",\"tls\":\"TLSv1.3\",\"size_bytes\":24120}",
+    "{\"timestamp\":\"2026-11-15T11:43:00Z\",\"host\":\"smg01.corp.internal\",\"audit_id\":\"smg-8802\",\"direction\":\"inbound\",\"sender\":\"ceo-urgent@spoof-mail.example\",\"recipient\":\"bob@corp.example\",\"source_ip\":\"203.0.113.24\",\"subject\":\"Urgent Wire Transfer Request\",\"verdict\":\"spam\",\"action\":\"quarantine\",\"tls\":\"TLSv1.3\",\"size_bytes\":11200}",
+    "{\"timestamp\":\"2026-11-15T11:46:00Z\",\"host\":\"smg01.corp.internal\",\"audit_id\":\"smg-8803\",\"direction\":\"inbound\",\"sender\":\"billing@invoice-portal.example\",\"recipient\":\"carol@corp.example\",\"source_ip\":\"203.0.113.38\",\"subject\":\"Invoice #44210 Overdue\",\"verdict\":\"malware\",\"action\":\"delete\",\"tls\":\"TLSv1.3\",\"size_bytes\":89400}",
+    "{\"timestamp\":\"2026-11-15T11:49:00Z\",\"host\":\"smg01.corp.internal\",\"audit_id\":\"smg-8804\",\"direction\":\"outbound\",\"sender\":\"hr-alerts@benefits-hub.example\",\"recipient\":\"dave@corp.example\",\"source_ip\":\"203.0.113.52\",\"subject\":\"Updated Benefits Enrollment\",\"verdict\":\"clean\",\"action\":\"deliver\",\"tls\":\"TLSv1.3\",\"size_bytes\":31500}",
+    "{\"timestamp\":\"2026-11-15T11:52:00Z\",\"host\":\"smg01.corp.internal\",\"audit_id\":\"smg-8805\",\"direction\":\"inbound\",\"sender\":\"pm@client-org.example\",\"recipient\":\"eve@corp.example\",\"source_ip\":\"192.0.2.15\",\"subject\":\"Project Roadmap Sync\",\"verdict\":\"phish\",\"action\":\"quarantine\",\"tls\":\"TLSv1.3\",\"size_bytes\":16400}",
+    "{\"timestamp\":\"2026-11-15T11:55:00Z\",\"host\":\"smg01.corp.internal\",\"audit_id\":\"smg-8806\",\"direction\":\"outbound\",\"sender\":\"updates@saas-notify.example\",\"recipient\":\"frank@corp.example\",\"source_ip\":\"192.0.2.44\",\"subject\":\"Security Patch Notice\",\"verdict\":\"dlp_violation\",\"action\":\"hold\",\"tls\":\"TLSv1.3\",\"size_bytes\":74200}",
+    "{\"timestamp\":\"2026-11-15T11:58:00Z\",\"host\":\"smg01.corp.internal\",\"audit_id\":\"smg-8807\",\"direction\":\"inbound\",\"sender\":\"counsel@law-firm.example\",\"recipient\":\"grace@corp.example\",\"source_ip\":\"198.51.100.88\",\"subject\":\"Signed Vendor NDA\",\"verdict\":\"clean\",\"action\":\"deliver\",\"tls\":\"TLSv1.3\",\"size_bytes\":19800}"
+  ]
+}

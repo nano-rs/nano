@@ -110,6 +110,12 @@ pub struct ListDashboardsQuery {
     /// Filter: "my" for user's own dashboards, "all" for all accessible
     #[serde(default = "default_filter")]
     pub filter: String,
+    /// Page size, clamped to 1..=1000 (default 1000)
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Rows to skip, clamped to >= 0 (default 0)
+    #[serde(default)]
+    pub offset: Option<i64>,
 }
 
 fn default_filter() -> String {

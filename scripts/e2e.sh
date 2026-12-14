@@ -7,7 +7,7 @@
 # It never touches the nanoch-* dev stack or any other compose project.
 #
 #   scripts/e2e.sh up      [--app native|docker|image:<tag>] [--edition enterprise|open]
-#                          [--release] [--no-build] [--infra-only]
+#                          [--backend clickhouse|spool] [--release] [--no-build] [--infra-only]
 #                          [--profile mock-vendor|connector-live|ai-stub|soar-lab|recon-fast] [--defer-admin]
 #                          [--acceptance-trust]
 #                          (a bare `up` builds the RELEASE trust config: production
@@ -48,7 +48,7 @@
 #                          anonymous volumes, orphaned e2e Chrome processes and
 #                          stale e2e Chrome profiles. Refuses while any nanoe2e
 #                          stack is running (lanes may be mid-start) unless --force
-#   scripts/e2e.sh svc     <restart|stop|start|kill> <api|search|jobs|vector> [--run <id>]
+#   scripts/e2e.sh svc     <restart|stop|start|kill> <api|search|jobs|connector|vector|spool> [--run <id>]
 #   scripts/e2e.sh status  [--run <id>]
 #   scripts/e2e.sh license-ids [--run <id>]      installation_id + organization_id of a
 #                                                kept enterprise stack (to issue a C05 trial)
@@ -121,7 +121,7 @@ CMD="${1:-}"; [[ $# -gt 0 ]] && shift
 # Edition default follows the tree: the open-core mirror strips
 # nanosiem-enterprise, so a stripped checkout builds and tests EDITION=open.
 if [[ -d "$ROOT/nanosiem-enterprise" ]]; then DEFAULT_EDITION=enterprise; else DEFAULT_EDITION=open; fi
-APP_MODE=""; APP_MODE_EXPLICIT=0; EDITION="${E2E_EDITION:-$DEFAULT_EDITION}"; RUN_ID=""; NEW_RUN_ID="${E2E_NEW_RUN_ID:-}"
+APP_MODE=""; APP_MODE_EXPLICIT=0; EDITION="${E2E_EDITION:-$DEFAULT_EDITION}"; BACKEND="${NANO_E2E_BACKEND:-clickhouse}"; BACKEND_EXPLICIT=0; RUN_ID=""; NEW_RUN_ID="${E2E_NEW_RUN_ID:-}"
 KEEP=0; FRESH=0; ALLOW_SKIPS="${E2E_ALLOW_SKIPS:-0}"; PURGE=0; NO_BUILD=0; RELEASE=0; GC_HOURS=6; GC_CLOUD=0; GC_ALL_LOCAL=0; GC_SWEEP=0; SWEEP_FORCE=0; INFRA_ONLY=0
 DEFER_ADMIN=0; PROFILES=(); TARGET=own; ACCEPTANCE_TRUST=0; SEED_PROFILE="${E2E_SEED_PROFILE:-}"
 POSITIONAL=(); PYTEST_EXTRA=()
@@ -129,6 +129,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --app) APP_MODE="${2:?--app needs a value}"; APP_MODE_EXPLICIT=1; shift 2 ;;
         --app=*) APP_MODE="${1#*=}"; APP_MODE_EXPLICIT=1; shift ;;
+        --backend) BACKEND="${2:?--backend needs a value}"; BACKEND_EXPLICIT=1; shift 2 ;;
+        --backend=*) BACKEND="${1#*=}"; BACKEND_EXPLICIT=1; shift ;;
         --edition) EDITION="${2:?--edition needs a value}"; shift 2 ;;
         --run) RUN_ID="${2:?--run needs a run id}"; shift 2 ;;
         --keep) KEEP=1; shift ;;
@@ -158,6 +160,13 @@ done
 [[ "$EDITION" =~ ^(enterprise|open)$ ]] || die "--edition must be enterprise or open"
 [[ "$EDITION" == open || -d "$ROOT/nanosiem-enterprise" ]] || die "--edition enterprise needs nanosiem-enterprise (open-core tree)"
 if [[ ! "$GC_HOURS" =~ ^[0-9]+$ ]] || (( GC_HOURS < 1 )); then die "--hours must be an integer >= 1"; fi
+[[ "$BACKEND" == nanostore ]] && BACKEND=spool
+[[ "$BACKEND" =~ ^(clickhouse|spool)$ ]] || die "--backend must be clickhouse or spool"
+if [[ "$BACKEND" == spool ]]; then
+    INFRA=(postgres dragonfly)
+    [[ -n "$APP_MODE" ]] || APP_MODE=native
+    [[ "$APP_MODE" == native ]] || die "--backend spool currently requires --app native"
+fi
 if [[ -z "$APP_MODE" ]]; then
     if [[ "$OS" == Darwin ]]; then APP_MODE=native; else APP_MODE=docker; fi
 fi
@@ -245,8 +254,9 @@ dc() (
     # Native app on Linux: the edge's relay to the host processes (start_edge).
     [[ "$(env_get "$RUN_DIR/run.env" E2E_APP_MODE)" == native && "$(uname -s)" == Linux ]] \
         && profile+=(--profile native-relay)
-    # NAN-5880: native enterprise: the native gate's path to zz-agentlane-gate.xml.
-    [[ "$(env_get "$RUN_DIR/run.env" E2E_APP_MODE)" == native && "$(env_get "$RUN_DIR/run.env" E2E_EDITION)" == enterprise ]] \
+    # NAN-5880: native enterprise: the native gate's path to zz-agentlane-gate.xml
+    # (ClickHouse only; Agent Lane runs natively over the API plane on spool).
+    [[ "$(env_get "$RUN_DIR/run.env" E2E_APP_MODE)" == native && "$(env_get "$RUN_DIR/run.env" E2E_EDITION)" == enterprise && "$(env_get "$RUN_DIR/run.env" E2E_BACKEND)" != spool ]] \
         && profile+=(--profile native-gate-upstream)
     # NAN-5880: the Agent Lane gate container (enterprise docker/image runs).
     [[ "$(env_get "$RUN_DIR/run.env" E2E_APP_MODE)" != native && "$(env_get "$RUN_DIR/run.env" E2E_EDITION)" == enterprise ]] \
@@ -429,18 +439,22 @@ render_resource_sizing() {
 # network allow-list plus this host's own addresses. Enterprise only.
 render_agentlane_env() {
     [[ "$EDITION" == enterprise ]] || return 0
-    local helper="$ROOT/deploy/compose/agentlane.py" internal
+    local helper="$ROOT/deploy/compose/agentlane.py" internal networks_xml="$RUN_DIR/clickhouse/networks.xml"
     [[ -f "$helper" ]] || die "deploy/compose/agentlane.py is missing (enterprise tree expected)"
-    internal="$(python3 -I - "$helper" "$RUN_DIR/clickhouse/networks.xml" <<'PY'
+    [[ "$BACKEND" == spool ]] && networks_xml=""
+    internal="$(python3 -I - "$helper" "$networks_xml" <<'PY'
 import importlib.util, sys, xml.etree.ElementTree as ET
 spec = importlib.util.spec_from_file_location("agentlane", sys.argv[1])
 al = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(al)
-pools = al.networks_xml_entries(ET.parse(sys.argv[2]).getroot())
+if sys.argv[2]:
+    pools = al.networks_xml_entries(ET.parse(sys.argv[2]).getroot())
+else:
+    pools = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
 print(",".join(al.internal_cidrs(pools, al.host_own_networks())))
 PY
 )" || die "could not compute NANO_AGENTLANE_INTERNAL_CIDRS"
-    [[ -n "$internal" ]] || die "no internal networks for Agent Lane (empty ClickHouse allow-list and no host addresses)"
+    [[ -n "$internal" ]] || die "no internal networks for Agent Lane (empty allow-list and no host addresses)"
     {
         put NANO_AGENTLANE_INTERNAL_CIDRS "$internal"
         put NANO_AGENTLANE_GATE_TOKEN "$(openssl rand -hex 32)"
@@ -592,6 +606,11 @@ native_build() {
         nice -n 10 "$cargo" build -p nanosiem-api -p nanosiem-search "${features[@]}" "${mode[@]}") \
         > "$RUN_DIR/artifacts/build.log" 2>&1 \
         || { tail -n 30 "$RUN_DIR/artifacts/build.log" >&2; die "cargo build failed"; }
+    if [[ "$(env_get "$RUN_DIR/run.env" E2E_BACKEND)" == spool ]]; then
+        (cd "$ROOT" && PATH="$(dirname "$cargo"):$PATH" nice -n 10 "$cargo" build -p nano-spool --bin nano-spool "${mode[@]}") \
+            >> "$RUN_DIR/artifacts/build.log" 2>&1 \
+            || { tail -n 30 "$RUN_DIR/artifacts/build.log" >&2; die "cargo build (nano-spool) failed"; }
+    fi
     if run_has_runner; then
         # Separate invocation: the runner crate has no `enterprise` feature.
         (cd "$ROOT" && PATH="$(dirname "$cargo"):$PATH" nice -n 10 "$cargo" build -p nano-connector --bin nano-connector-runner "${mode[@]}") \
@@ -685,14 +704,21 @@ native_hunts_runner_cidr() {
 write_app_env() {
     # Environment of the native api/search/jobs/migrator. Values are generated
     # hex/URLs only; written %q-quoted so the file is safe to source.
-    local f="$RUN_DIR/app.env" pg ch redis vhttp vmet hunts_cidr
+    local f="$RUN_DIR/app.env" pg ch redis vhttp vmet hunts_cidr backend hec_port syslog_port
     load_env_file "$RUN_DIR/compose.env"
+    backend="$(env_get "$RUN_DIR/run.env" E2E_BACKEND)"
     pg="$(env_get "$RUN_DIR/run.env" E2E_PG_PORT)"; ch="$(env_get "$RUN_DIR/run.env" E2E_CH_HTTP_PORT)"
-    hunts_cidr="${NANO_HUNTS_RUNNER_CIDR:-$(native_hunts_runner_cidr "$ch")}"
-    if [[ -n "$hunts_cidr" ]]; then
-        log "server hunt runner HOST IP: $hunts_cidr (NANO_HUNTS_RUNNER_CIDR)"
+    hec_port="$(env_get "$RUN_DIR/run.env" E2E_HEC_PORT)"
+    syslog_port="$(env_get "$RUN_DIR/run.env" E2E_SYSLOG_PORT)"
+    if [[ "$backend" == spool ]]; then
+        hunts_cidr="${NANO_HUNTS_RUNNER_CIDR:-}"
     else
-        warn "could not read the address ClickHouse sees for this host; server hunt sweeps will stay queued"
+        hunts_cidr="${NANO_HUNTS_RUNNER_CIDR:-$(native_hunts_runner_cidr "$ch")}"
+        if [[ -n "$hunts_cidr" ]]; then
+            log "server hunt runner HOST IP: $hunts_cidr (NANO_HUNTS_RUNNER_CIDR)"
+        else
+            warn "could not read the address ClickHouse sees for this host; server hunt sweeps will stay queued"
+        fi
     fi
     redis="$(env_get "$RUN_DIR/run.env" E2E_REDIS_PORT)"
     vhttp="$(env_get "$RUN_DIR/run.env" E2E_VECTOR_HTTP_PORT)"; vmet="$(env_get "$RUN_DIR/run.env" E2E_VECTOR_METRICS_PORT)"
@@ -750,6 +776,30 @@ write_app_env() {
                 printf 'export %s=%q\n' "${kv%%=*}" "${kv#*=}"
             done
             [[ -n "$hunts_cidr" ]] && printf 'export NANO_HUNTS_RUNNER_CIDR=%q\n' "$hunts_cidr"
+            if [[ "$backend" == spool ]]; then
+                mkdir -p "$RUN_DIR/data/spool" "$RUN_DIR/data/spool-scratch" "$RUN_DIR/data/forge-profiles"
+                for kv in \
+                    CLICKHOUSE_URL= \
+                    LOOKUP_STORAGE_BACKEND=nanostore \
+                    NANO_INGEST_TOKENS_DELIVERY=http \
+                    "NANO_OCSF_DATA_DIR=$RUN_DIR/data/spool" \
+                    "NANO_OCSF_SCRATCH_DIR=$RUN_DIR/data/spool-scratch" \
+                    "NANO_CACHE_DIR=$RUN_DIR/data/spool-scratch/nvme_cache" \
+                    "NANO_FORGE_PROFILES_DIR=$RUN_DIR/data/forge-profiles" \
+                    "NANO_PARSERS_DIR=$ROOT/deploy/parsers-ocsf" \
+                    "NANO_OCSF_INGEST_URL=http://127.0.0.1:${hec_port}" \
+                    "NANO_OCSF_INGEST_URLS=http://127.0.0.1:${hec_port}" \
+                    "INGEST_SERVICE_URL=http://127.0.0.1:${hec_port}/health" \
+                    "NANO_INGEST_PUBLIC_BASE_URL=http://127.0.0.1:${hec_port}" \
+                    "NANO_INGEST_HEC_PORT=${hec_port}" \
+                    "NANO_INGEST_TOKEN=$NANO_PLATFORM_INGEST_TOKEN" \
+                    "NANO_INTERNAL_CONTROL_TOKEN=$VECTOR_AUTH_TOKEN" \
+                    "NANO_OCSF_SYSLOG_UDP_ADDR=127.0.0.1:${syslog_port}" \
+                    "NANO_OCSF_SYSLOG_TCP_ADDR=127.0.0.1:${syslog_port}" \
+                    "NANO_OCSF_SYSLOG_ALLOW_CIDRS=127.0.0.0/8,::1/128"; do
+                    printf 'export %s=%q\n' "${kv%%=*}" "${kv#*=}"
+                done
+            fi
             # NAN-5880: Agent Lane (render_agentlane_env; enterprise only). The
             # native gate listens on its own free loopback port.
             if [[ -n "${NANO_AGENTLANE_INTERNAL_CIDRS:-}" ]]; then
@@ -852,6 +902,20 @@ render_edge_conf() {
         -e "s#http://nano-search:3002#http://${search}#" \
         -e 's#proxy_pass \$nano_web;#root /srv/web; try_files $uri /index.html;#' \
         "$ROOT/config/nginx/nginx.opensource.conf" > "$out"
+    if [[ "$(env_get "$RUN_DIR/run.env" E2E_BACKEND)" == spool ]]; then
+        local spool_up
+        if [[ "$(uname -s)" == Linux ]]; then
+            spool_up="host.docker.internal:$(env_get "$RUN_DIR/run.env" E2E_RELAY_INGEST_PORT)"
+        else
+            spool_up="host.docker.internal:$(env_get "$RUN_DIR/run.env" E2E_HEC_PORT)"
+        fi
+        local stmp="$out.spool"
+        sed -e "s#http://vector:8080#http://${spool_up}#g" \
+            -e "s#http://vector:8090#http://${spool_up}#g" \
+            -e "s#http://vector:4318#http://${spool_up}#g" \
+            -e "s#http://nano-spool:18080#http://${spool_up}#g" "$out" > "$stmp"
+        cat "$stmp" > "$out"; rm -f "$stmp"
+    fi
     grep -q "root /srv/web" "$out" || die "edge: could not rewrite the SPA location in nginx.opensource.conf"
     if [[ "$api" == host.docker.internal:* ]]; then
         # Native mode: the upstreams are host processes reached through Docker
@@ -904,12 +968,20 @@ start_native_relay() {
     done
     api="$(env_get "$RUN_DIR/run.env" E2E_API_PORT)"; search="$(env_get "$RUN_DIR/run.env" E2E_SEARCH_PORT)"
     rapi="$(env_get "$RUN_DIR/run.env" E2E_RELAY_API_PORT)"; rsearch="$(env_get "$RUN_DIR/run.env" E2E_RELAY_SEARCH_PORT)"
+    local ingest_line=""
+    if [[ "$(env_get "$RUN_DIR/run.env" E2E_BACKEND)" == spool ]]; then
+        local hec ringest
+        hec="$(env_get "$RUN_DIR/run.env" E2E_HEC_PORT)"
+        ringest="$(env_get "$RUN_DIR/run.env" E2E_RELAY_INGEST_PORT)"
+        ingest_line="    server { listen ${gw}:${ringest}; proxy_pass 127.0.0.1:${hec}; }"
+    fi
     printf '%s\n' \
         'worker_processes 1;' 'pid /tmp/nginx.pid;' 'error_log /dev/stderr warn;' \
         'events { worker_connections 1024; }' 'stream {' \
         "    allow ${subnet}; allow ${gw};${own} deny all;" \
         "    server { listen ${gw}:${rapi}; proxy_pass 127.0.0.1:${api}; }" \
         "    server { listen ${gw}:${rsearch}; proxy_pass 127.0.0.1:${search}; }" \
+        ${ingest_line:+"$ingest_line"} \
         '}' > "$RUN_DIR/edge/relay.conf"
     dc up -d native-relay >> "$RUN_DIR/artifacts/compose-up.log" 2>&1 \
         || { tail -n 30 "$RUN_DIR/artifacts/compose-up.log" >&2; die "compose up native-relay failed"; }
@@ -969,6 +1041,7 @@ native_start() {
         api) bin=nanosiem-api ;; search) bin=nanosiem-search ;; jobs) bin=nanosiem-jobs ;;
         connector) bin=nano-connector-runner ;;
         gate) bin=nanosiem-api ;;  # nanosiem-api --agentlane-gate (NAN-5880)
+        spool) bin=nano-spool ;;
         *) die "unknown native service $svc" ;;
     esac
     local exe; exe="$(target_dir)/$(env_get "$RUN_DIR/run.env" E2E_PROFILE_DIR)/$bin"
@@ -1026,6 +1099,19 @@ native_start() {
         fi
         export E2E_PROC_OWNER="$token"
         cd "$ROOT"
+        if [[ "$svc" == spool ]]; then
+            local hec_port; hec_port="$(env_get "$RUN_DIR/run.env" E2E_HEC_PORT)"
+            exec "$exe" serve \
+                --addr "127.0.0.1:${hec_port}" \
+                --out-dir "$RUN_DIR/data/spool" \
+                --parsers-dir "$ROOT/deploy/parsers-ocsf" \
+                --enrich \
+                --flush-secs 2 \
+                --wal true \
+                --compact-threshold 4 \
+                --l2-compact-threshold 4 \
+                >>"$RUN_DIR/pids/$svc.log" 2>&1 </dev/null
+        fi
         exec "$exe" >>"$RUN_DIR/pids/$svc.log" 2>&1 </dev/null
     ) &
     pid=$!
@@ -1067,6 +1153,7 @@ native_health_url() {
         api) port="$(env_get "$RUN_DIR/run.env" E2E_API_PORT)" ;;
         search) port="$(env_get "$RUN_DIR/run.env" E2E_SEARCH_PORT)" ;;
         jobs) port="$(env_get "$RUN_DIR/run.env" E2E_JOBS_PORT)" ;;
+        spool) port="$(env_get "$RUN_DIR/run.env" E2E_HEC_PORT)" ;;
     esac
     printf 'http://127.0.0.1:%s/health' "$port"
 }
@@ -1214,24 +1301,29 @@ cmd_up() {
         "$RUN_DIR"/vector-dynamic/{sources/parsers,sources/configs,ingest-tokens} "$RUN_DIR"/vector-validation
     chmod 700 "$RUN_DIR"
     share_container_dirs
-    initialize_e2e_clickhouse_config
+    if [[ "$BACKEND" != spool ]]; then
+        initialize_e2e_clickhouse_config
+    fi
     ln -sfn "$RUN_ID" "$E2E_HOME/current"
     # A failed bring-up must not leave containers or processes behind
     # (unless --keep, for debugging). Artifacts are kept either way.
     UP_DONE=0
     trap 'up_exit_guard' EXIT
-    log "e2e run $RUN_ID (project $PROJECT, app $APP_MODE, edition $EDITION, profiles: ${PROFILES[*]:-none}, trust: $(expected_trust))"
+    log "e2e run $RUN_ID (project $PROJECT, backend $BACKEND, app $APP_MODE, edition $EDITION, profiles: ${PROFILES[*]:-none}, trust: $(expected_trust))"
     trust_banner "$(expected_trust)"
 
     log "run dir: $RUN_DIR"
 
     gen_secrets
-    render_e2e_workload_users
-    render_resource_sizing
+    if [[ "$BACKEND" != spool ]]; then
+        render_e2e_workload_users
+        render_resource_sizing
+    fi
     render_agentlane_env
     if [[ "$APP_MODE" != native ]]; then docker_images >> "$RUN_DIR/compose.env"; fi
     {
         put E2E_RUN_ID "$RUN_ID"; put E2E_PROJECT "$PROJECT"; put E2E_APP_MODE "${APP_MODE%%:*}"
+        put E2E_BACKEND "$BACKEND"
         put E2E_EDITION "$EDITION"; put E2E_PROFILE_DIR "$(profile_dir)"
         put E2E_PERSONA_AI_MODE "${E2E_PERSONA_AI_MODE:-stub}"
         put E2E_PROFILES "${PROFILES[*]}"; put E2E_ADMIN_DEFERRED "$DEFER_ADMIN"
@@ -1277,7 +1369,9 @@ cmd_up() {
     log "starting infra: ${INFRA[*]}"
     dc up -d "${INFRA[@]}" > "$RUN_DIR/artifacts/compose-up.log" 2>&1 \
         || { tail -n 30 "$RUN_DIR/artifacts/compose-up.log" >&2; die "compose up failed"; }
-    wait_http "http://127.0.0.1:$(env_get "$RUN_DIR/run.env" E2E_CH_HTTP_PORT)/ping" ClickHouse 90
+    if [[ "$BACKEND" != spool ]]; then
+        wait_http "http://127.0.0.1:$(env_get "$RUN_DIR/run.env" E2E_CH_HTTP_PORT)/ping" ClickHouse 90
+    fi
     # The postgres image answers pg_isready from its temporary init server,
     # then restarts; require three consecutive successes 2s apart.
     local streak=0
@@ -1312,9 +1406,14 @@ cmd_up() {
         write_app_env
         native_migrate
         seed_installation_identity
-        # Vector after the migrator, so its sinks start against the schema.
-        dc up -d vector >> "$RUN_DIR/artifacts/compose-up.log" 2>&1 \
-            || { tail -n 30 "$RUN_DIR/artifacts/compose-up.log" >&2; die "compose up vector failed"; }
+        if [[ "$BACKEND" == spool ]]; then
+            native_start spool
+            wait_http "$(native_health_url spool)" "nano/spool ingest" 90 "$RUN_DIR/pids/spool.pid"
+        else
+            # Vector after the migrator, so its sinks start against the schema.
+            dc up -d vector >> "$RUN_DIR/artifacts/compose-up.log" 2>&1 \
+                || { tail -n 30 "$RUN_DIR/artifacts/compose-up.log" >&2; die "compose up vector failed"; }
+        fi
         local svc
         for svc in search jobs api; do native_start "$svc"; done
         for svc in search jobs api; do
@@ -1325,7 +1424,7 @@ cmd_up() {
             native_start connector
             wait_connector
         fi
-        if [[ "$EDITION" == enterprise ]]; then
+        if [[ "$EDITION" == enterprise && "$BACKEND" != spool ]]; then
             start_native_gate_upstream
             write_gate_env
             native_start gate
@@ -1391,7 +1490,7 @@ up_exit_guard() {
 allocate_ports() {
     # One distinct free port per published endpoint (and the native app).
     local name port seen=" "
-    for name in PG CH_HTTP CH_NATIVE REDIS VECTOR_HTTP HEC OTLP_HTTP VECTOR_METRICS API SEARCH JOBS MOCK_VENDOR AI_STUB EDGE CONTENT_FIXTURE SOAR_VENDOR SOAR_SMTP SOAR_MAILPIT_API AGENTLANE RELAY_API RELAY_SEARCH CH_GATE; do
+    for name in PG CH_HTTP CH_NATIVE REDIS VECTOR_HTTP HEC OTLP_HTTP VECTOR_METRICS SYSLOG API SEARCH JOBS MOCK_VENDOR AI_STUB EDGE CONTENT_FIXTURE SOAR_VENDOR SOAR_SMTP SOAR_MAILPIT_API AGENTLANE RELAY_API RELAY_SEARCH RELAY_INGEST CH_GATE; do
         while :; do
             port="$(free_port)"
             [[ "$seen" != *" $port "* ]] && break
@@ -1426,7 +1525,12 @@ write_stack_env() {
     otlp="$(env_get "$r" E2E_OTLP_HTTP_PORT)"; vmet="$(env_get "$r" E2E_VECTOR_METRICS_PORT)"
     ai_stub="$(env_get "$r" E2E_AI_STUB_PORT)"
     pgurl="postgres://nanosiem:$(env_get "$c" POSTGRES_PASSWORD)@127.0.0.1:${pg}/nanosiem"
-    churl="http://127.0.0.1:${ch}"
+    local stack_backend; stack_backend="$(env_get "$r" E2E_BACKEND)"
+    if [[ "$stack_backend" == spool || -z "$ch" ]]; then
+        churl=""
+    else
+        churl="http://127.0.0.1:${ch}"
+    fi
     local chpw chadm rawsql
     chpw="$(env_get "$c" CLICKHOUSE_PASSWORD)"; chadm="$(env_get "$c" CLICKHOUSE_ADMIN_PASSWORD)"
     rawsql="$(env_get "$c" CLICKHOUSE_RAWSQL_PASSWORD)"
@@ -1438,13 +1542,22 @@ write_stack_env() {
             echo "# nano-e2e stack.env for run $RUN_ID (generated; contains throwaway secrets)"
             put E2E_RUN_ID "$RUN_ID"; put E2E_PROJECT "$PROJECT"; put E2E_RUN_DIR "$RUN_DIR"
             put E2E_ARTIFACT_DIR "$RUN_DIR/artifacts"; put E2E_APP_MODE "$(env_get "$r" E2E_APP_MODE)"
+            put E2E_BACKEND "$(env_get "$r" E2E_BACKEND)"
             put E2E_EDITION "$(env_get "$r" E2E_EDITION)"; put E2E_RUNNER "$ROOT/scripts/e2e.sh"
             put E2E_VECTOR_CONTAINER "${PROJECT}-vector"; put E2E_VECTOR_DYNAMIC_DIR "$RUN_DIR/vector-dynamic"
             # app endpoints
             put NANOSIEM_API_URL "http://127.0.0.1:$api"; put NANOSIEM_SEARCH_URL "http://127.0.0.1:$search"
             put NANOSIEM_JOBS_URL "http://127.0.0.1:$jobs"; put NANOSIEM_HEC_URL "http://127.0.0.1:$hec"
-            put NANOSIEM_VECTOR_HTTP_URL "http://127.0.0.1:$vhttp"; put NANOSIEM_OTLP_HTTP_URL "http://127.0.0.1:$otlp"
-            put NANOSIEM_VECTOR_METRICS_URL "http://127.0.0.1:$vmet/metrics"
+            if [[ "$stack_backend" == spool ]]; then
+                put NANOSIEM_VECTOR_HTTP_URL "http://127.0.0.1:$hec"; put NANOSIEM_OTLP_HTTP_URL "http://127.0.0.1:$hec"
+                put E2E_TARGET_NANOSTORE_INGEST_URL "http://127.0.0.1:$hec"
+                put E2E_RELAY_INGEST_PORT "$(env_get "$r" E2E_RELAY_INGEST_PORT)"
+                put NANO_E2E_SYSLOG_ADDR "127.0.0.1:$(env_get "$r" E2E_SYSLOG_PORT)"
+                put NANOSIEM_VECTOR_METRICS_URL "http://127.0.0.1:$hec/metrics"
+            else
+                put NANOSIEM_VECTOR_HTTP_URL "http://127.0.0.1:$vhttp"; put NANOSIEM_OTLP_HTTP_URL "http://127.0.0.1:$otlp"
+                put NANOSIEM_VECTOR_METRICS_URL "http://127.0.0.1:$vmet/metrics"
+            fi
             put NANOSIEM_API_KEY "$(env_get "$a" NANOSIEM_API_KEY)"
             put NANO_ADMIN_EMAIL "admin@e2e.nano.local"; put NANO_ADMIN_PASSWORD "$(env_get "$c" NANO_ADMIN_PASSWORD)"
             # NAN-5237: first-run setup bearer (docker app mode; native has none).
@@ -1479,6 +1592,7 @@ write_stack_env() {
             put E2E_SOAR_KEY_PATH "$RUN_DIR/soar-lab/key.pem"
             put NANOSIEM_ENCRYPTION_KEY "$(env_get "$c" NANOSIEM_ENCRYPTION_KEY)"
             put VECTOR_AUTH_TOKEN "$(env_get "$c" VECTOR_AUTH_TOKEN)"
+            put NANO_PLATFORM_INGEST_TOKEN "$(env_get "$c" NANO_PLATFORM_INGEST_TOKEN)"
             # ClickHouse (every legacy spelling)
             for k in NANOSIEM_TEST_CLICKHOUSE_URL CLICKHOUSE_TEST_URL CLICKHOUSE_URL SOAR_TEST_CLICKHOUSE_URL MIGRATOR_BOOTSTRAP_CH_TEST_URL; do
                 put "$k" "$churl"
@@ -1696,14 +1810,23 @@ stack_suite_paths() {
 }
 
 # A live stack from a previous `up` (the `current` run with a stack.env and a
-# running Vector). `run` without --run reuses it, so
+# running Vector or nano-spool ingest). `run` without --run reuses it, so
 # `up && run base && down` drives one stack; --fresh forces a new one.
 current_live() {
-    local id
+    local id live_backend
     [[ -L "$E2E_HOME/current" ]] || return 1
     id="$(basename "$(readlink "$E2E_HOME/current")")"
     [[ -f "$E2E_HOME/$id/stack.env" ]] || return 1
-    [[ -n "$(docker ps -q --filter "name=^nanoe2e-$id-vector$" 2>/dev/null)" ]] || return 1
+    live_backend="$(env_get "$E2E_HOME/$id/run.env" E2E_BACKEND)"
+    [[ -n "$live_backend" ]] || live_backend=clickhouse
+    if (( BACKEND_EXPLICIT )) && [[ "$live_backend" != "$BACKEND" ]]; then
+        return 1
+    fi
+    if [[ "$live_backend" == spool ]]; then
+        pid_alive "$E2E_HOME/$id/pids/spool.pid" || return 1
+    else
+        [[ -n "$(docker ps -q --filter "name=^nanoe2e-$id-vector$" 2>/dev/null)" ]] || return 1
+    fi
     RUN_ID="$id"
 }
 
@@ -2021,6 +2144,12 @@ cmd_run() {
         trap 'exit 143' TERM
     else
         resolve_run
+        local run_backend
+        run_backend="$(env_get "$RUN_DIR/run.env" E2E_BACKEND)"
+        [[ -n "$run_backend" ]] || run_backend=clickhouse
+        if (( BACKEND_EXPLICIT )) && [[ "$run_backend" != "$BACKEND" ]]; then
+            die "run $RUN_ID uses backend '$run_backend', not '$BACKEND'; omit --run or use --fresh"
+        fi
         if content_acceptance_selected && [[ "$(env_get "$RUN_DIR/run.env" E2E_CONTENT_ACCEPTANCE)" != 1 ]]; then
             die "run $RUN_ID was not created for content_acceptance; use --fresh"
         fi
@@ -2037,7 +2166,12 @@ cmd_run() {
         # promises to reuse that owned stack, so restore any missing native
         # services and prove their health before handing pytest dead URLs.
         if [[ "$(env_get "$RUN_DIR/run.env" E2E_APP_MODE)" == native ]]; then
-            local svc
+            local svc live_backend
+            live_backend="$(env_get "$RUN_DIR/run.env" E2E_BACKEND)"
+            if [[ "$live_backend" == spool ]]; then
+                native_start spool
+                wait_http "$(native_health_url spool)" "nano/spool ingest" 90 "$RUN_DIR/pids/spool.pid"
+            fi
             for svc in search jobs api; do native_start "$svc"; done
             for svc in search jobs api; do
                 wait_http "$(native_health_url "$svc")" "nano-$svc" 150 "$RUN_DIR/pids/$svc.pid"
@@ -2235,7 +2369,7 @@ collect_artifacts() {
     for svc in postgres clickhouse dragonfly vector vector-tap nano-api nano-search nano-jobs ai-stub soar-mailpit edge native-relay agentlane-gate native-gate-upstream; do
         dc logs --no-color "$svc" > "$a/logs/$svc.log" 2>/dev/null || rm -f "$a/logs/$svc.log"
     done
-    for svc in api search jobs connector gate content-fixture; do
+    for svc in api search jobs connector gate content-fixture spool; do
         [[ -f "$RUN_DIR/pids/$svc.log" ]] && cp "$RUN_DIR/pids/$svc.log" "$a/logs/native-$svc.log"
     done
     # Rendered Vector config, through the structured redactor: pull source
@@ -2246,15 +2380,22 @@ collect_artifacts() {
         guard redact-rendered "$RUN_DIR/vector-dynamic/sources" "$a/vector-rendered" >/dev/null \
             || { rm -rf "$a/vector-rendered"; warn "rendered Vector config not collected (redactor failed)"; }
     fi
-    local metrics; metrics="$(env_get "$RUN_DIR/run.env" E2E_VECTOR_METRICS_PORT)"
-    [[ -n "$metrics" ]] && curl -fsS --max-time 5 "http://127.0.0.1:$metrics/metrics" > "$a/vector-metrics-end.prom" 2>/dev/null || true
-    # ClickHouse diagnostics for the run window (query_log is the first place
-    # to look when an assertion saw the wrong rows).
-    local started; started="$(env_get "$RUN_DIR/compose.env" E2E_STARTED)"
-    ch_admin "SELECT event_time, query_duration_ms, read_rows, result_rows, exception_code, substring(query, 1, 2000) AS query FROM system.query_log WHERE event_time >= toDateTime($started) AND type != 'QueryStart' AND (exception_code != 0 OR query_duration_ms > 1000 OR query ILIKE '%nano-e2e%') ORDER BY event_time FORMAT TSVWithNames" \
-        > "$a/ch-query-log.tsv" 2>/dev/null || true
-    ch_admin "SELECT name, code, value, last_error_time, last_error_message FROM system.errors WHERE last_error_time >= toDateTime($started) ORDER BY value DESC FORMAT TSVWithNames" \
-        > "$a/ch-errors.tsv" 2>/dev/null || true
+    local backend metrics hec_port
+    backend="$(env_get "$RUN_DIR/run.env" E2E_BACKEND)"
+    if [[ "$backend" == spool ]]; then
+        hec_port="$(env_get "$RUN_DIR/run.env" E2E_HEC_PORT)"
+        [[ -n "$hec_port" ]] && curl -fsS --max-time 5 "http://127.0.0.1:$hec_port/metrics" > "$a/spool-metrics-end.prom" 2>/dev/null || true
+    else
+        metrics="$(env_get "$RUN_DIR/run.env" E2E_VECTOR_METRICS_PORT)"
+        [[ -n "$metrics" ]] && curl -fsS --max-time 5 "http://127.0.0.1:$metrics/metrics" > "$a/vector-metrics-end.prom" 2>/dev/null || true
+        # ClickHouse diagnostics for the run window (query_log is the first place
+        # to look when an assertion saw the wrong rows).
+        local started; started="$(env_get "$RUN_DIR/compose.env" E2E_STARTED)"
+        ch_admin "SELECT event_time, query_duration_ms, read_rows, result_rows, exception_code, substring(query, 1, 2000) AS query FROM system.query_log WHERE event_time >= toDateTime($started) AND type != 'QueryStart' AND (exception_code != 0 OR query_duration_ms > 1000 OR query ILIKE '%nano-e2e%') ORDER BY event_time FORMAT TSVWithNames" \
+            > "$a/ch-query-log.tsv" 2>/dev/null || true
+        ch_admin "SELECT name, code, value, last_error_time, last_error_message FROM system.errors WHERE last_error_time >= toDateTime($started) ORDER BY value DESC FORMAT TSVWithNames" \
+            > "$a/ch-errors.tsv" 2>/dev/null || true
+    fi
     # Redacted copy of stack.env (structure only).
     [[ -f "$RUN_DIR/stack.env" ]] && sed -E 's/^([A-Z0-9_]*(PASSWORD|SECRET|KEY|TOKEN|DATABASE_URL)[A-Z0-9_]*)=.*/\1=<redacted>/' \
         "$RUN_DIR/stack.env" > "$a/stack.env.redacted"
@@ -2298,7 +2439,7 @@ cmd_down() {
     log "tearing down $PROJECT"
     [[ -f "$RUN_DIR/compose.env" ]] && { collect_artifacts >/dev/null 2>&1 || true; }
     stop_content_fixture
-    native_stop TERM gate connector api jobs search
+    native_stop TERM gate connector api jobs search spool
     leak_guard_capture_compose_project "$PROJECT"
     dc down -v --remove-orphans > "$RUN_DIR/artifacts/compose-down.log" 2>&1 || warn "compose down reported errors"
     # Compose can fail partway through daemon shutdown. Remove only resources
@@ -2378,9 +2519,14 @@ docker_svc_up() {
 }
 
 cmd_svc() {
-    local action="${POSITIONAL[0]:-}" svc="${POSITIONAL[1]:-}"
-    [[ "$action" =~ ^(restart|stop|start|kill)$ ]] || die "usage: svc <restart|stop|start|kill> <api|search|jobs|connector|vector>"
+    local action="${POSITIONAL[0]:-}" svc="${POSITIONAL[1]:-}" backend
+    [[ "$action" =~ ^(restart|stop|start|kill)$ ]] || die "usage: svc <restart|stop|start|kill> <api|search|jobs|connector|vector|spool>"
     resolve_run
+    backend="$(env_get "$RUN_DIR/run.env" E2E_BACKEND)"
+    if [[ "$svc" == vector && "$backend" == spool ]]; then
+        die "vector does not run on --backend spool (use 'svc $action spool')"
+    fi
+    [[ "$svc" != spool || "$backend" == spool ]] || die "spool runs only with --backend spool"
     if [[ "$svc" == vector || "$(env_get "$RUN_DIR/run.env" E2E_APP_MODE)" != native ]]; then
         local csvc="$svc"; [[ "$svc" != vector ]] && csvc="nano-$svc"
         if [[ "$svc" =~ ^(api|search|jobs)$ && "$action" =~ ^(restart|start)$ ]]; then
@@ -2398,7 +2544,7 @@ cmd_svc() {
         fi
         return 0
     fi
-    [[ "$svc" =~ ^(api|search|jobs|connector)$ ]] || die "unknown service $svc"
+    [[ "$svc" =~ ^(api|search|jobs|connector|spool)$ ]] || die "unknown service $svc"
     [[ "$svc" != connector ]] || run_has_runner || die "connector runs only with --profile mock-vendor or connector-live"
     case "$action" in
         stop) native_stop TERM "$svc" ;;
@@ -2407,6 +2553,9 @@ cmd_svc() {
             [[ "$action" == restart ]] && native_stop TERM "$svc"
             if [[ "$svc" == connector ]]; then
                 rm -f "$RUN_DIR/pids/connector.health"; native_start connector; wait_connector
+            elif [[ "$svc" == spool ]]; then
+                native_start spool
+                wait_http "$(native_health_url spool)" "nano/spool ingest" 90 "$RUN_DIR/pids/spool.pid"
             else
                 native_start "$svc"
                 wait_http "$(native_health_url "$svc")" "nano-$svc" 150 "$RUN_DIR/pids/$svc.pid"
@@ -2421,14 +2570,18 @@ cmd_env() { resolve_run; [[ -f "$RUN_DIR/stack.env" ]] || die "stack.env missing
 cmd_status() {
     resolve_run
     dc ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' || true
-    local svc
-    for svc in api search jobs connector; do
+    local svc backend
+    backend="$(env_get "$RUN_DIR/run.env" E2E_BACKEND)"
+    [[ -n "$backend" ]] || backend=clickhouse
+    for svc in api search jobs connector spool; do
         [[ "$svc" == connector ]] && ! run_has_runner && continue
+        [[ "$svc" == spool && "$backend" != spool ]] && continue
         if [[ "$(env_get "$RUN_DIR/run.env" E2E_APP_MODE)" == native ]]; then
             if pid_alive "$RUN_DIR/pids/$svc.pid"; then ok "$svc pid $(cut -f1 "$RUN_DIR/pids/$svc.pid") $(native_health_url "$svc")"
             else warn "$svc not running"; fi
         fi
     done
+    printf 'backend: %s\n' "$backend"
     printf 'trust: %s\n' "$(env_get "$RUN_DIR/run.env" E2E_TRUST)"
     printf 'stack.env: %s\n' "$RUN_DIR/stack.env"
 }

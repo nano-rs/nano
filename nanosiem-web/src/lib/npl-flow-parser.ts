@@ -147,24 +147,36 @@ function splitOnPipes(query: string): string[] {
  */
 function stripComments(query: string): string {
   // Remove block comments
-  let result = query.replace(/\/\*[\s\S]*?\*\//g, '');
-  // Remove line comments (but not inside strings — simplified: just from start of line)
-  result = result
+  const result = query.replace(/\/\*[\s\S]*?\*\//g, '');
+  // Remove line comments. `//` opens a comment only at the start of a line or
+  // after whitespace, and never inside a quoted string — so an unquoted URL
+  // (`url=https://foo | stats …`) keeps its `//` and the pipeline after it.
+  return result
     .split('\n')
     .map((line) => {
-      const idx = line.indexOf('//');
-      if (idx === -1) return line;
-      // Make sure // isn't inside a string (simplified check)
-      const before = line.slice(0, idx);
-      const singleQuotes = (before.match(/'/g) || []).length;
-      const doubleQuotes = (before.match(/"/g) || []).length;
-      if (singleQuotes % 2 === 0 && doubleQuotes % 2 === 0) {
-        return before;
-      }
-      return line;
+      const idx = lineCommentStart(line);
+      return idx < 0 ? line : line.slice(0, idx);
     })
     .join('\n');
-  return result;
+}
+
+/** Index of a `//` line comment in `line`, or -1. Exported for tests. */
+export function lineCommentStart(line: string): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (c === '/' && line[i + 1] === '/' && (i === 0 || /\s/.test(line[i - 1]))) return i;
+  }
+  return -1;
 }
 
 /**

@@ -1,0 +1,22 @@
+{
+  "id": "hashicorp_boundary_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Hashicorp Boundary Audit",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Hashicorp Boundary Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":\"bnd-0001\",\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"type\":\"response\",\"version\":\"v0.1\",\"request_info\":{\"id\":\"req-001\",\"method\":\"POST\",\"path\":\"/v1/auth-methods/amoidc_01:authenticate\",\"client_ip\":\"203.0.113.15\"},\"auth\":{\"user_id\":\"u_alice\",\"user_email\":\"alice@corp.example.com\",\"auth_method_id\":\"amoidc_01\"},\"response\":{\"status_code\":200,\"details\":{\"type\":\"token\"}}}",
+    "{\"id\":\"bnd-0002\",\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"type\":\"response\",\"version\":\"v0.1\",\"request_info\":{\"id\":\"req-002\",\"method\":\"POST\",\"path\":\"/v1/targets/ttcp_prod_db:authorize-session\",\"client_ip\":\"203.0.113.15\"},\"auth\":{\"user_id\":\"u_alice\",\"user_email\":\"alice@corp.example.com\"},\"response\":{\"status_code\":200,\"details\":{\"session_id\":\"s_990101\",\"endpoint\":\"tcp://10.20.9.20:5432\"}}}",
+    "{\"id\":\"bnd-0003\",\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"type\":\"response\",\"version\":\"v0.1\",\"request_info\":{\"id\":\"req-003\",\"method\":\"POST\",\"path\":\"/v1/auth-methods/ampw_01:authenticate\",\"client_ip\":\"203.0.113.77\"},\"auth\":{\"user_id\":\"u_eve\",\"user_email\":\"eve@corp.example.com\"},\"response\":{\"status_code\":401,\"error\":\"authentication failed\"}}",
+    "{\"id\":\"bnd-0004\",\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"type\":\"response\",\"version\":\"v0.1\",\"request_info\":{\"id\":\"req-004\",\"method\":\"POST\",\"path\":\"/v1/targets/tssh_prod_bastion:authorize-session\",\"client_ip\":\"10.20.1.16\"},\"auth\":{\"user_id\":\"u_bob\",\"user_email\":\"bob@corp.example.com\"},\"response\":{\"status_code\":403,\"error\":\"forbidden by grant\"}}",
+    "{\"id\":\"bnd-0005\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"type\":\"response\",\"version\":\"v0.1\",\"request_info\":{\"id\":\"req-005\",\"method\":\"POST\",\"path\":\"/v1/sessions/s_990101:cancel\",\"client_ip\":\"10.20.0.15\"},\"auth\":{\"user_id\":\"u_secops\",\"user_email\":\"secops@corp.example.com\"},\"response\":{\"status_code\":200,\"details\":{\"session_id\":\"s_990101\",\"status\":\"canceling\"}}}",
+    "{\"id\":\"bnd-0006\",\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"type\":\"response\",\"version\":\"v0.1\",\"request_info\":{\"id\":\"req-006\",\"method\":\"POST\",\"path\":\"/v1/roles/r_admin:add-grants\",\"client_ip\":\"10.20.0.15\"},\"auth\":{\"user_id\":\"u_alice\",\"user_email\":\"alice@corp.example.com\"},\"response\":{\"status_code\":200}}"
+  ]
+}

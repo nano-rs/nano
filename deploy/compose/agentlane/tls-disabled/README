@@ -1,0 +1,4 @@
+An intentionally empty directory (no certificate). NAN-5880: the role-split
+Agent Lane gate mounts it as its "web certificate" directory, because a
+ClickHouse host has no web certificate. Choose "Upload a certificate" or "Let
+nano make one" in Settings > Agent Lane for role-split installs.

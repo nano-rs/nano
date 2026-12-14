@@ -153,7 +153,21 @@ export function MetricMonitorDialog({
 
   const thresholdNum = Number(threshold);
   const thresholdValid = threshold.trim() !== '' && Number.isFinite(thresholdNum);
-  const valid = name.trim().length > 0 && thresholdValid;
+  const windowValid = windowSecs >= intervalSecs;
+  const valid = name.trim().length > 0 && thresholdValid && windowValid;
+
+  const fmtCustomDuration = (secs: number): string => {
+    if (secs % 86400 === 0) return `${secs / 86400} days (custom)`;
+    if (secs % 3600 === 0) return `${secs / 3600} hours (custom)`;
+    if (secs % 60 === 0) return `${secs / 60} min (custom)`;
+    return `${secs}s (custom)`;
+  };
+  const windowOptions = WINDOW_OPTS.some(([, s]) => s === windowSecs)
+    ? WINDOW_OPTS
+    : [...WINDOW_OPTS, [fmtCustomDuration(windowSecs), windowSecs] as [string, number]];
+  const intervalOptions = INTERVAL_OPTS.some(([, s]) => s === intervalSecs)
+    ? INTERVAL_OPTS
+    : [...INTERVAL_OPTS, [fmtCustomDuration(intervalSecs), intervalSecs] as [string, number]];
 
   const handleSubmit = async () => {
     if (!valid || submitting) return;
@@ -273,7 +287,7 @@ export function MetricMonitorDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {WINDOW_OPTS.map(([label, secs]) => (
+                  {windowOptions.map(([label, secs]) => (
                     <SelectItem key={secs} value={String(secs)}>
                       {label}
                     </SelectItem>
@@ -291,7 +305,7 @@ export function MetricMonitorDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {INTERVAL_OPTS.map(([label, secs]) => (
+                  {intervalOptions.map(([label, secs]) => (
                     <SelectItem key={secs} value={String(secs)}>
                       {label}
                     </SelectItem>
@@ -300,6 +314,11 @@ export function MetricMonitorDialog({
               </Select>
             </div>
           </div>
+          {!windowValid && (
+            <span className="text-[10.5px] text-danger">
+              Evaluation window must be at least as long as the check interval.
+            </span>
+          )}
 
           {error != null && (
             <div className="rounded-md border border-danger/30 bg-danger/[0.06] px-3 py-2 text-[11px] text-danger">

@@ -10,10 +10,10 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-const mock = vi.hoisted(() => ({ enterprise: false, perms: new Set<string>() }));
+const mock = vi.hoisted(() => ({ enterprise: false, isDemoUser: false, perms: new Set<string>() }));
 
 vi.mock('@/contexts/AuthContext', () => ({
-  useAuth: () => ({ hasPermission: (p: string) => mock.perms.has(p) }),
+  useAuth: () => ({ hasPermission: (p: string) => mock.perms.has(p), isDemoUser: mock.isDemoUser }),
 }));
 vi.mock('@/hooks/use-capabilities', () => ({
   useCapabilities: () => ({
@@ -25,9 +25,12 @@ vi.mock('@/hooks/use-capabilities', () => ({
 import { CommandPalette } from './CommandPalette';
 
 const ALL_PERMS = [
-  'cases:view', 'cases:create', 'search:view', 'detections:view', 'detections:create', 'alerts:view',
-  'risk:view', 'prevalence:view', 'notebooks:view', 'notebooks:create', 'log_sources:view',
-  'settings:system', 'users:view', 'settings:retention',
+  'dashboards:view', 'cases:view', 'cases:create', 'search:view', 'search:execute',
+  'detections:view', 'detections:create', 'alerts:view', 'risk:view', 'prevalence:view',
+  'notebooks:view', 'notebooks:create', 'log_sources:view', 'parsers:view',
+  'lookup:view', 'enrichments:view', 'hunts:view', 'playbooks:view', 'soar:view',
+  'melod:chat', 'settings:ai', 'settings:webhooks', 'settings:system', 'users:view',
+  'settings:retention',
 ];
 
 let landed: { pathname: string; state: unknown } | null = null;
@@ -53,6 +56,7 @@ const labels = () => screen.getAllByRole('option').map((o) => o.textContent?.tri
 
 beforeEach(() => {
   mock.perms = new Set(ALL_PERMS);
+  mock.isDemoUser = false;
   landed = null;
   // cmdk measures with ResizeObserver and scrolls the active item into view.
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -65,36 +69,92 @@ describe('CommandPalette (NAN-5864)', () => {
     mock.enterprise = false;
     openPalette();
     const shown = labels();
-    for (const gone of ['Go to Cases', 'Go to Risk Scoring', 'Go to Notebooks', 'Create New Case', 'Create New Notebook', 'Case Settings']) {
+    for (const gone of [
+      'Go to Cases', 'Go to Risk Scoring', 'Go to Notebooks', 'Go to Hunts', 'Go to Playbooks',
+      'Go to Automation', 'Go to AI Tuning', 'Go to IOC Lists', 'Open pivt Assistant',
+      'Create New Case', 'Create New Notebook', 'Case Settings', 'AI & pivt Settings',
+    ]) {
       expect(shown).not.toContain(gone);
     }
-    expect(shown).toEqual(expect.arrayContaining(['Go to Search', 'Go to Rules', 'Create New Rule', 'Storage Settings']));
+    expect(shown).toEqual(expect.arrayContaining([
+      'Go to Home', 'Go to Dashboards', 'Go to Search', 'Go to Reports', 'Go to Observability',
+      'Go to Rules', 'Go to MITRE Coverage', 'Go to Lookup Tables', 'Go to Marketplace',
+      'Go to Pipelines', 'Go to SIEM Health', 'Create New Rule', 'User Settings',
+      'Notifications Settings', 'Storage Settings',
+    ]));
   });
 
   test('enterprise offers them, without shortcut hints nothing implements', () => {
     mock.enterprise = true;
     openPalette();
-    expect(labels()).toEqual(expect.arrayContaining(['Go to Cases', 'Go to Notebooks', 'Create New Case', 'Case Settings']));
+    expect(labels()).toEqual(expect.arrayContaining([
+      'Go to Cases', 'Go to Notebooks', 'Go to Hunts', 'Go to Playbooks', 'Go to Automation',
+      'Open pivt Assistant', 'Create New Case', 'Case Settings', 'AI & pivt Settings',
+    ]));
     expect(screen.queryByText('G C')).toBeNull();
     expect(screen.queryByText('G S')).toBeNull();
   });
 
-  test('permissions still filter', () => {
+  test('permissions still filter (including Home, Access Control anyPermission, Log Sources fallback, and melod:chat)', () => {
     mock.enterprise = true;
     mock.perms = new Set(['search:view']);
     openPalette();
-    expect(labels()).toEqual(['Go to Dashboard', 'Go to Search']);
+    expect(labels()).toEqual(['Go to Home', 'Go to Search', 'Go to Reports', 'User Settings']);
+
+    cleanup();
+    // Without dashboards:view or search:view, Home is hidden; groups:view opens Access Control; credentials:view opens Log Sources
+    mock.perms = new Set(['groups:view', 'credentials:view']);
+    openPalette();
+    const shown = labels();
+    expect(shown).not.toContain('Go to Home');
+    expect(shown).toContain('Access Control');
+    expect(shown).toContain('Go to Log Sources');
+    expect(shown).not.toContain('Open pivt Assistant');
   });
 
   test('a create command also needs the view permission of the page it lands on', () => {
     mock.enterprise = true;
     mock.perms = new Set(['cases:create', 'notebooks:create']);
     openPalette();
-    expect(labels()).toEqual(['Go to Dashboard']);
+    expect(labels()).toEqual(['User Settings']);
     cleanup();
     mock.perms = new Set(['cases:view', 'cases:create', 'notebooks:view', 'notebooks:create']);
     openPalette();
     expect(labels()).toEqual(expect.arrayContaining(['Create New Case', 'Create New Notebook']));
+  });
+
+  test('PIVT commands require capabilities.melod + melod:chat and AI Settings hides from demo users', () => {
+    mock.enterprise = true;
+    mock.perms = new Set(['settings:ai', 'melod:chat']);
+    mock.isDemoUser = true;
+    openPalette();
+    expect(labels()).toContain('Open pivt Assistant');
+    expect(labels()).not.toContain('AI & pivt Settings');
+
+    cleanup();
+    mock.isDemoUser = false;
+    mock.perms = new Set(['settings:ai']);
+    openPalette();
+    expect(labels()).not.toContain('Open pivt Assistant');
+    expect(labels()).toContain('AI & pivt Settings');
+  });
+
+  test('opens with uppercase K (Caps Lock) and ignores Shift+Ctrl+K', () => {
+    mock.enterprise = false;
+    render(
+      <MemoryRouter initialEntries={['/rules/coverage']}>
+        <CommandPalette />
+        <Routes><Route path="*" element={<Probe />} /></Routes>
+      </MemoryRouter>,
+    );
+    act(() => {
+      fireEvent.keyDown(document, { key: 'K', ctrlKey: true, shiftKey: true });
+    });
+    expect(screen.queryByRole('option')).toBeNull();
+    act(() => {
+      fireEvent.keyDown(document, { key: 'K', ctrlKey: true });
+    });
+    expect(screen.getAllByRole('option').length).toBeGreaterThan(0);
   });
 
   test('Create New Case opens the inbox with the New investigation state', () => {

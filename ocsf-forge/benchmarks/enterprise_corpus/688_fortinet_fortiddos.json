@@ -1,0 +1,25 @@
+{
+  "id": "fortinet_fortiddos",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Fortinet FortiDDoS",
+  "description": "Google SecOps [FORTINET_FORTIDDOS] (KV) — Fortinet FortiDDoS attack mitigation bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "date=2026-11-15 time=10:15:01 devname=\"FDD-Edge-01\" devid=\"FI15000000000001\" logid=\"0100000001\" type=\"attack\" subtype=\"spp\" level=\"alert\" spp=\"SPP-DMZ\" srcip=198.51.100.201 srcport=41902 dstip=203.0.113.50 dstport=443 proto=6 direction=\"inbound\" attack=\"TCP SYN Flood\" action=\"drop\" count=14200 msg=\"Threshold exceeded for SYN packets\"",
+    "date=2026-11-15 time=10:15:29 devname=\"FDD-Edge-01\" devid=\"FI15000000000001\" logid=\"0100000002\" type=\"attack\" subtype=\"spp\" level=\"alert\" spp=\"SPP-DMZ\" srcip=198.51.100.202 srcport=53 dstip=203.0.113.50 dstport=53412 proto=17 direction=\"inbound\" attack=\"DNS Amplification\" action=\"drop\" count=28400 msg=\"UDP response threshold exceeded\"",
+    "date=2026-11-15 time=10:16:14 devname=\"FDD-Edge-01\" devid=\"FI15000000000001\" logid=\"0100000003\" type=\"attack\" subtype=\"spp\" level=\"alert\" spp=\"SPP-DMZ\" srcip=192.0.2.150 srcport=123 dstip=203.0.113.51 dstport=48210 proto=17 direction=\"inbound\" attack=\"NTP Monlist Flood\" action=\"drop\" count=9500 msg=\"NTP reflection signature matched\"",
+    "date=2026-11-15 time=10:16:48 devname=\"FDD-Edge-01\" devid=\"FI15000000000001\" logid=\"0100000004\" type=\"attack\" subtype=\"spp\" level=\"alert\" spp=\"SPP-DMZ\" srcip=198.51.100.205 srcport=51204 dstip=203.0.113.50 dstport=80 proto=6 direction=\"inbound\" attack=\"HTTP Slowloris\" action=\"block\" count=4200 msg=\"Incomplete HTTP header flood\"",
+    "date=2026-11-15 time=10:17:19 devname=\"FDD-Edge-01\" devid=\"FI15000000000001\" logid=\"0100000005\" type=\"attack\" subtype=\"spp\" level=\"alert\" spp=\"SPP-DMZ\" srcip=198.51.100.209 srcport=0 dstip=203.0.113.52 dstport=0 proto=1 direction=\"inbound\" attack=\"ICMP Flood\" action=\"drop\" count=19800 msg=\"ICMP echo request rate limit hit\"",
+    "date=2026-11-15 time=10:18:05 devname=\"FDD-Edge-01\" devid=\"FI15000000000001\" logid=\"0100000006\" type=\"attack\" subtype=\"spp\" level=\"alert\" spp=\"SPP-DMZ\" srcip=192.0.2.162 srcport=59401 dstip=203.0.113.50 dstport=443 proto=6 direction=\"inbound\" attack=\"SSL Renegotiation Flood\" action=\"drop\" count=6100 msg=\"Excessive TLS handshakes per source\"",
+    "date=2026-11-15 time=10:18:44 devname=\"FDD-Edge-01\" devid=\"FI15000000000001\" logid=\"0100000007\" type=\"attack\" subtype=\"spp\" level=\"alert\" spp=\"SPP-DMZ\" srcip=198.51.100.214 srcport=60211 dstip=203.0.113.53 dstport=443 proto=6 direction=\"inbound\" attack=\"TCP ACK Flood\" action=\"drop\" count=11300 msg=\"Out-of-state TCP ACK surge\""
+  ]
+}

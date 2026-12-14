@@ -1,0 +1,23 @@
+{
+  "id": "cisco_wsm",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Cisco Web Services Manager",
+  "description": "Google SecOps [CISCO_WSM] (SYSLOG) — Cisco Web Services Manager (WSM/WSA) Squid-style proxy syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 16:55:01 cisco-wsm01.corp.internal wsm_access: 1794761701.214 45 10.14.5.19 TCP_MISS/200 18420 GET https://docs.vendor.example/api/v2/guide jdoe DIRECT/198.51.100.32 application/json ALLOW_DEFAULT",
+    "<134>Nov 15 16:55:29 cisco-wsm01.corp.internal wsm_access: 1794761729.214 12 10.14.5.24 TCP_DENIED/403 512 GET http://phish-portal.bad.example/login rjohnson DIRECT/198.51.100.91 text/html BLOCK_PHISHING",
+    "<134>Nov 15 16:56:14 cisco-wsm01.corp.internal wsm_access: 1794761774.214 68 10.14.6.11 TCP_TUNNEL/200 48210 CONNECT api.saas-app.example:443 mchen DIRECT/198.51.100.65 - ALLOW_SAAS",
+    "<134>Nov 15 16:56:48 cisco-wsm01.corp.internal wsm_access: 1794761808.214 22 10.14.6.30 TCP_HIT/200 9420 GET http://cdn.updates.example/manifest.xml alvarez DIRECT/198.51.100.40 application/xml ALLOW_DEFAULT",
+    "<134>Nov 15 16:57:22 cisco-wsm01.corp.internal wsm_access: 1794761842.214 15 10.14.7.18 TCP_DENIED/403 480 POST https://drop.malware.example/gate.php kpatel DIRECT/192.0.2.144 text/plain BLOCK_MALWARE",
+    "<134>Nov 15 16:58:08 cisco-wsm01.corp.internal wsm_access: 1794761888.214 91 10.14.8.22 TCP_MISS/200 128400 GET https://packages.mirror.example/release.tar.gz ekim DIRECT/198.51.100.55 application/gzip ALLOW_DEV",
+    "<134>Nov 15 16:58:45 cisco-wsm01.corp.internal wsm_access: 1794761925.214 31 10.14.9.14 TCP_MISS/302 820 GET https://sso.partner.example/oauth lpatel DIRECT/198.51.100.70 text/html ALLOW_DEFAULT"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "circleci",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "CircleCI",
+  "description": "Google SecOps [CIRCLECI] (CSV + JSON) — CircleCI Audit Log CSV export with embedded JSON payload column",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003,
+    3001,
+    1006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "id,action,actor.id,actor.name,actor.type,target.id,target.name,target.type,occurred_at,scope.id,scope.name,scope.type,success,request.id,metadata,payload",
+    "5704622d-a2a5-4aec-a342-d49b82933063,workflow.job.start,7523332a-6edf-4438-aa8e-e39a896c6ec2,a.morgan,user,79a5d213-29cf-4fbe-ac8d-eb0f6f6c6883,payments-api,project,2026-11-15T19:00:05.042Z,7f221615-fb0c-463a-a1df-78673eb3ff8d,corp-engineering,organization,true,3cfee7d3-3c3e-4c45-afd3-d07453129cb3,\"{}\",\"{\"\"branch\"\":\"\"main\"\",\"\"job_name\"\":\"\"build_and_test\"\",\"\"ip_address\"\":\"\"192.0.2.14\"\"}\"",
+    "18a2da4a-ec21-4183-a72c-e19773404ca0,context.env_var.create,745e20d9-ffd3-4e30-a169-53fc3e5b4af7,b.patel,user,bc2c2da9-ee49-4828-a675-a7e1631326f5,prod-deploy-ctx,context,2026-11-16T19:08:18.179Z,7f221615-fb0c-463a-a1df-78673eb3ff8d,corp-engineering,organization,true,76428948-9d73-4c07-aa05-70d273d9d678,\"{}\",\"{\"\"env_var\"\":\"\"DEPLOY_REGION\"\",\"\"ip_address\"\":\"\"192.0.2.27\"\"}\"",
+    "ccdb85e1-f16a-43a8-a23b-686806b6097b,project.ssh_key.create,87f9e0fd-7a1e-4481-a2ce-a667a0b6cbab,c.rivera,user,26603db7-f9ca-4aa7-a01a-46b73cbb5b2c,core-infra,project,2026-11-17T19:16:31.316Z,7f221615-fb0c-463a-a1df-78673eb3ff8d,corp-engineering,organization,true,fb6b2e53-1890-495e-ac6a-eca3c7d66b29,\"{}\",\"{\"\"fingerprint\"\":\"\"aa:bb:cc:dd:ee:01\"\",\"\"ip_address\"\":\"\"192.0.2.48\"\"}\"",
+    "53f4d146-19f2-4204-a5a3-9402f58d08ba,org.user.invite,dc7f713c-3ac2-42fc-a8c1-dd59fc0847be,d.kim,user,7f3b36bb-de2c-47fd-ab0e-9d9471a43d5e,corp-engineering,organization,2026-11-18T19:24:44.453Z,7f221615-fb0c-463a-a1df-78673eb3ff8d,corp-engineering,organization,true,e93c9660-cd36-4ccf-a081-01e84a0c33e0,\"{}\",\"{\"\"invited_email\"\":\"\"new.dev@corp.example\"\",\"\"ip_address\"\":\"\"192.0.2.63\"\"}\"",
+    "a6d90d82-e00e-4893-aaef-c67bdb9d4995,workflow.approval.approve,e1336397-17a4-49fb-ae96-0e6a2e21de35,e.vance,user,6531c497-3787-4f0f-a09c-39f963381516,release-v4-19,workflow,2026-11-19T19:32:57.590Z,7f221615-fb0c-463a-a1df-78673eb3ff8d,corp-engineering,organization,true,cdcbbdda-19c7-46fe-a6e0-59d868fe7043,\"{}\",\"{\"\"job_name\"\":\"\"hold_for_prod_approval\"\",\"\"ip_address\"\":\"\"192.0.2.77\"\"}\"",
+    "5b568da2-cf71-4931-a404-7ec8ec9b13af,context.restriction.delete,3d648f88-acb1-4e71-a333-7a585cb70ffb,f.okonkwo,user,d6a65bbc-7a42-424e-a69a-bf88a5947523,staging-ctx,context,2026-11-15T19:40:11.727Z,7f221615-fb0c-463a-a1df-78673eb3ff8d,corp-engineering,organization,false,cd2e09fe-143b-4f0e-a08b-374a187216d1,\"{}\",\"{\"\"reason\"\":\"\"insufficient_permissions\"\",\"\"ip_address\"\":\"\"192.0.2.91\"\"}\""
+  ]
+}

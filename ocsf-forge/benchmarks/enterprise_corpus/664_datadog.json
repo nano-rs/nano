@@ -1,0 +1,23 @@
+{
+  "id": "datadog",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Datadog",
+  "description": "Google SecOps [DATADOG] (JSON) — Datadog Cloud SIEM network security signal JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\": \"dd-sig-901280\", \"timestamp\": \"2026-11-15T22:15:01Z\", \"type\": \"signal\", \"title\": \"Outbound Connection to Known C2 IP\", \"status\": \"high\", \"service\": \"network-monitoring\", \"source\": \"datadog-siem\", \"network\": {\"client\": {\"ip\": \"10.20.3.18\", \"port\": 53412}, \"destination\": {\"ip\": \"198.51.100.180\", \"port\": 443}, \"protocol\": \"tcp\", \"bytes_written\": 2410, \"bytes_read\": 12040}, \"host\": \"srv-api-03.corp.internal\", \"tags\": [\"env:prod\", \"attack:t1071\"]}",
+    "{\"id\": \"dd-sig-901281\", \"timestamp\": \"2026-11-15T22:15:29Z\", \"type\": \"signal\", \"title\": \"SSH Brute Force on Bastion Host\", \"status\": \"critical\", \"service\": \"network-monitoring\", \"source\": \"datadog-siem\", \"network\": {\"client\": {\"ip\": \"198.51.100.91\", \"port\": 49102}, \"destination\": {\"ip\": \"203.0.113.15\", \"port\": 22}, \"protocol\": \"tcp\", \"bytes_written\": 4800, \"bytes_read\": 1200}, \"host\": \"bastion01.corp.internal\", \"tags\": [\"env:prod\", \"attack:t1110\"]}",
+    "{\"id\": \"dd-sig-901282\", \"timestamp\": \"2026-11-15T22:16:14Z\", \"type\": \"signal\", \"title\": \"Anomalous DNS Query Volume\", \"status\": \"medium\", \"service\": \"network-monitoring\", \"source\": \"datadog-siem\", \"network\": {\"client\": {\"ip\": \"10.20.4.22\", \"port\": 59011}, \"destination\": {\"ip\": \"10.10.0.53\", \"port\": 53}, \"protocol\": \"udp\", \"bytes_written\": 14200, \"bytes_read\": 28400}, \"host\": \"srv-worker-04.corp.internal\", \"tags\": [\"env:prod\", \"attack:t1048\"]}",
+    "{\"id\": \"dd-sig-901283\", \"timestamp\": \"2026-11-15T22:16:48Z\", \"type\": \"signal\", \"title\": \"SQL Injection Signature in Edge Proxy\", \"status\": \"high\", \"service\": \"network-monitoring\", \"source\": \"datadog-siem\", \"network\": {\"client\": {\"ip\": \"192.0.2.88\", \"port\": 51400}, \"destination\": {\"ip\": \"203.0.113.60\", \"port\": 443}, \"protocol\": \"tcp\", \"bytes_written\": 1240, \"bytes_read\": 512}, \"host\": \"edge-lb01.corp.internal\", \"tags\": [\"env:prod\", \"attack:t1190\"]}",
+    "{\"id\": \"dd-sig-901284\", \"timestamp\": \"2026-11-15T22:17:22Z\", \"type\": \"signal\", \"title\": \"Kubernetes API Unauthenticated Probe\", \"status\": \"high\", \"service\": \"network-monitoring\", \"source\": \"datadog-siem\", \"network\": {\"client\": {\"ip\": \"10.20.9.18\", \"port\": 60211}, \"destination\": {\"ip\": \"10.20.0.5\", \"port\": 6443}, \"protocol\": \"tcp\", \"bytes_written\": 840, \"bytes_read\": 412}, \"host\": \"k8s-cp01.corp.internal\", \"tags\": [\"env:prod\", \"attack:t1613\"]}",
+    "{\"id\": \"dd-sig-901285\", \"timestamp\": \"2026-11-15T22:18:08Z\", \"type\": \"signal\", \"title\": \"Lateral SMB Traffic Spike\", \"status\": \"high\", \"service\": \"network-monitoring\", \"source\": \"datadog-siem\", \"network\": {\"client\": {\"ip\": \"10.14.6.32\", \"port\": 52811}, \"destination\": {\"ip\": \"10.10.0.10\", \"port\": 445}, \"protocol\": \"tcp\", \"bytes_written\": 9420, \"bytes_read\": 48200}, \"host\": \"dc01.corp.internal\", \"tags\": [\"env:corp\", \"attack:t1021\"]}",
+    "{\"id\": \"dd-sig-901286\", \"timestamp\": \"2026-11-15T22:18:45Z\", \"type\": \"signal\", \"title\": \"Suspicious Outbound Cryptomining Stratum\", \"status\": \"medium\", \"service\": \"network-monitoring\", \"source\": \"datadog-siem\", \"network\": {\"client\": {\"ip\": \"10.20.6.15\", \"port\": 55410}, \"destination\": {\"ip\": \"198.51.100.195\", \"port\": 3333}, \"protocol\": \"tcp\", \"bytes_written\": 3120, \"bytes_read\": 6420}, \"host\": \"srv-ci-02.corp.internal\", \"tags\": [\"env:ci\", \"attack:t1496\"]}"
+  ]
+}

@@ -25,7 +25,9 @@ import { AssetPrevalenceCard } from './AssetPrevalenceCard';
 import { AssetStream } from './AssetStream';
 import { computeBucketWindow, formatTimestampHMS, withAssetIdentity } from './helpers';
 import { nplExactEquals } from '@/lib/npl-quote';
-import { profileEntityFilter } from '@/lib/asset-pivot';
+import { prevalencePivotFilter } from '@/lib/prevalence/pivot';
+import type { PrevalenceScatterArtifactType } from '@/components/prevalence/PrevalenceScatterPlot';
+import { isOcsfUserIdentityField, profileEntityFilter } from '@/lib/asset-pivot';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import {
   assetConceptDrill,
@@ -37,8 +39,7 @@ import {
 
 // nPL `| where` snippets used by more than one drilldown, built from the
 // profile-aware field map (NAN-4903) so each pivot names the active schema's
-// columns. `prevalence_dest_domain` has no cross-profile concept and stays
-// as-is. Event-KIND drilldowns (auth / logon type / file) are concepts, not
+// columns. Event-KIND drilldowns (auth / logon type / file) are concepts, not
 // columns: `assetConceptDrill` (NAN-5271 E).
 function assetNpl(m: SchemaFieldMap) {
   const dnsQuery = m.field('dnsQuery');
@@ -46,10 +47,12 @@ function assetNpl(m: SchemaFieldMap) {
   const destIp = m.field('destIp');
   return {
     TOP_DOMAINS: `| where ${dnsQuery}!="" | stats count by ${dnsQuery} | sort -count`,
-    // NEW_DOMAINS mirrors the backend tile: uniqExactIf(dest_host, prevalence_dest_domain < 5).
-    // Don't reuse TOP_DOMAINS — that aggregates the DNS-question field, which is
-    // empty on the asset's network rows.
-    NEW_DOMAINS: `| where ${destHost}!="" AND prevalence_dest_domain<5 | stats count by ${destHost} | sort -count`,
+    // NEW_DOMAINS mirrors the backend tile (destination domains seen on fewer
+    // than 5 hosts). NAN-6140: through the nPL `prevalence` filter command, not
+    // the ClickHouse-only `prevalence_dest_domain` column, so the drilldown
+    // runs on every search backend. Don't reuse TOP_DOMAINS — that aggregates
+    // the DNS-question field, which is empty on the asset's network rows.
+    NEW_DOMAINS: `| where ${destHost}!="" | prevalence domain_prevalence < 5 | stats count by ${destHost} | sort -count`,
     TOP_DESTINATIONS_BY_BYTES:
       `| where ${destIp}!="" | stats count, sum(${m.field('bytesOut')}) as bytes by ${destIp}, ${destHost} | sort -bytes`,
     TOP_DESTINATIONS_BY_COUNT: `| where ${destIp}!="" | stats count by ${destIp}, ${destHost} | sort -count`,
@@ -134,8 +137,14 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
   const schemaMap = useSchemaFieldMap();
   const npl = useMemo(() => assetNpl(schemaMap), [schemaMap]);
 
+  // NAN-6140: a user id / email identifier (`user.uid`, `actor.user.email_addr`)
+  // is a user, not a host.
   const kind: 'host' | 'user' =
-    isSchemaField(identifierField, 'user') || isSchemaField(identifierField, 'srcUser') ? 'user' : 'host';
+    isSchemaField(identifierField, 'user') ||
+    isSchemaField(identifierField, 'srcUser') ||
+    isOcsfUserIdentityField(identifierField)
+      ? 'user'
+      : 'host';
 
   // NAN-1455: when `| asset` re-anchored to the entity's last activity (the
   // requested window was empty), drive every window-scoped fetch off that
@@ -268,15 +277,25 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
 
   // Prevalence scatter drill — narrow the asset's events to a clicked artifact.
   // Reuses handleAssetDrilldown so the asset identity + view window ride along;
-  // the hash/domain OR-expression goes through as a pre-built raw clause.
+  // on OCSF, `prevalencePivotFilter` builds exact multi-column clauses across all 8 kinds.
   const handleArtifactDrilldown = useCallback(
-    (artifact: string, artifactType: 'hash' | 'domain') => {
-      // Escape like the field=value drilldown builder — a log-derived artifact
-      // with `"`/`\` must not break out of the quoted comparison.
-      const concepts: SemanticField[] =
-        artifactType === 'hash' ? ['fileHash', 'processHash'] : ['destHost', 'dnsQuery', 'domain'];
-      const cols = [...new Set(concepts.flatMap((k) => [...schemaMap.candidates(k)]))];
-      const rawClause = `(${cols.map((c) => nplExactEquals(c, artifact)).join(' OR ')})`;
+    (artifact: string, artifactType: PrevalenceScatterArtifactType) => {
+      const rawClause = schemaMap.isOcsf
+        ? prevalencePivotFilter(artifactType, artifact)
+        : (() => {
+            const concepts: SemanticField[] =
+              artifactType === 'hash'
+                ? ['fileHash', 'processHash']
+                : artifactType === 'ip'
+                  ? ['destIp']
+                  : artifactType === 'src_ip' || artifactType === 'web_src_ip'
+                    ? ['srcIp']
+                    : artifactType === 'process_name' || artifactType === 'parent_child_process'
+                      ? ['processName']
+                      : ['destHost', 'dnsQuery', 'domain'];
+            const cols = [...new Set(concepts.flatMap((k) => [...schemaMap.candidates(k)]))];
+            return `(${cols.map((c) => nplExactEquals(c, artifact)).join(' OR ')})`;
+          })();
       handleAssetDrilldown({ _rawClause: rawClause });
     },
     [handleAssetDrilldown, schemaMap],
@@ -580,6 +599,7 @@ const IDENTIFIER_ENTITY_TYPE: Partial<Record<SemanticField, string>> = {
 };
 
 function mapFieldToEntityType(field: string): string {
+  if (isOcsfUserIdentityField(field)) return 'user';
   for (const concept of semanticFieldsFor(field)) {
     const t = IDENTIFIER_ENTITY_TYPE[concept];
     if (t) return t;

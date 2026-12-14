@@ -1,0 +1,26 @@
+{
+  "id": "veritas_netbackup",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Veritas NetBackup",
+  "description": "Google SecOps [VERITAS_NETBACKUP] (SYSLOG) — Veritas NetBackup audit trail logs forwarded via syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    3002,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 nbu-master01.corp.internal nbaudit: 2026-11-15T19:00:05Z Category=POLICY Action=MODIFIED User=a.morgan@CORP SrcIP=10.30.1.22 Object=\"SQL_Prod_Daily\" Status=SUCCESS Message=\"Retention level updated from 30d to 90d\"",
+    "<134>Nov 16 19:09:18 nbu-master01.corp.internal nbaudit: 2026-11-16T19:09:18Z Category=JOB Action=RESTORE_STARTED User=b.patel@CORP SrcIP=10.34.2.55 Object=\"VM_Finance_ERP01\" Status=SUCCESS Message=\"Initiated point-in-time VM restore\"",
+    "<134>Nov 17 19:18:31 nbu-master01.corp.internal nbaudit: 2026-11-17T19:18:31Z Category=AUTH Action=LOGIN_SUCCESS User=c.rivera@CORP SrcIP=10.40.8.23 Object=\"NetBackupWebUI\" Status=SUCCESS Message=\"RBAC administrator authenticated\"",
+    "<134>Nov 18 19:27:44 nbu-master01.corp.internal nbaudit: 2026-11-18T19:27:44Z Category=IMAGE Action=EXPIRED User=d.kim@CORP SrcIP=10.44.2.18 Object=\"img_staging_20251011\" Status=SUCCESS Message=\"Manual backup image expiration executed\"",
+    "<134>Nov 19 19:36:57 nbu-master01.corp.internal nbaudit: 2026-11-19T19:36:57Z Category=AUTH Action=LOGIN_FAILED User=e.vance@CORP SrcIP=10.50.2.14 Object=\"NetBackupWebUI\" Status=FAILURE Message=\"Invalid administrator credentials\"",
+    "<134>Nov 15 19:45:11 nbu-master01.corp.internal nbaudit: 2026-11-15T19:45:11Z Category=SECURITY Action=IMMUTABILITY_CHECK User=f.okonkwo@CORP SrcIP=10.60.4.12 Object=\"MSDP_WORM_Pool01\" Status=SUCCESS Message=\"Verified WORM lock clock integrity\"",
+    "<134>Nov 16 19:54:24 nbu-master01.corp.internal nbaudit: 2026-11-16T19:54:24Z Category=RBAC Action=ROLE_UPDATED User=g.chen@CORP SrcIP=10.64.9.31 Object=\"Backup_Operator\" Status=SUCCESS Message=\"Revoked image delete permission from operator role\""
+  ]
+}

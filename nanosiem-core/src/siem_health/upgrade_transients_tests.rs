@@ -71,6 +71,7 @@ fn ingestion_with_oom(last_at: &str) -> IngestionMetrics {
             count_24h: 1523,
             count_prior_24h: 1500,
             change_pct: 1.5,
+            baseline: None,
         }],
         total_events_24h: 1523,
         total_events_prior_24h: 1500,

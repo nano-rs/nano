@@ -34,6 +34,10 @@ import { RetroSummary } from './RetroSummary';
 import { RetroCampaign } from './RetroCampaign';
 import { RetroPivot } from './RetroPivot';
 import { nplExactEquals } from '@/lib/npl-quote';
+import { csvExportFilename, downloadCsv } from '@/lib/csv-download';
+import { OCSF_EXTRA_HOST_IDENTITY_FIELDS, OCSF_EXTRA_USER_IDENTITY_FIELDS } from '@/lib/asset-pivot';
+import { retroCsv } from './retro-csv';
+import { rewriteRetroQuery, type RetroViewId as ViewId } from './rewrite-query';
 
 /** Local row shape — matches the sibling special views' `SearchResult`. */
 interface SearchResult {
@@ -64,7 +68,6 @@ export interface RetroViewProps {
   onAddToQuery?: (field: string, value: string, exclude: boolean) => void;
 }
 
-type ViewId = 'summary' | 'list' | 'asset' | 'user';
 
 const VIEWS: { id: ViewId; label: string }[] = [
   { id: 'summary', label: 'Summary' },
@@ -72,39 +75,6 @@ const VIEWS: { id: ViewId; label: string }[] = [
   { id: 'asset', label: 'By asset' },
   { id: 'user', label: 'By user' },
 ];
-
-/**
- * Rewrite the `| retro` segment of the running query for a view-switcher pick.
- * - summary: drop any `in [..]`/`feed()` source AND the `by …` axis suffix.
- * - list:    keep the source (or fall back to ioc=<indicator>), drop `by …`.
- * - asset/user: keep everything, set the `by <axis>` suffix.
- */
-function rewriteRetroQuery(
-  query: string | undefined,
-  pick: ViewId,
-  indicator: string | null
-): string | null {
-  if (!query) return null;
-  const m = query.match(/\|\s*retro\b/i);
-  if (!m) return null;
-
-  // head = everything before `| retro` (the ioc source clause).
-  const head = query.slice(0, m.index).trim();
-
-  if (pick === 'summary') {
-    // Collapse to a single-indicator hunt. Prefer the known indicator; else the
-    // existing `ioc=…` clause; else leave the head as-is (server resolves).
-    const iocEq = head.match(/ioc\s*=\s*"?([^"\s|]+)"?/i);
-    const value = indicator || (iocEq ? iocEq[1] : null);
-    const base = value ? `ioc=${value}` : head || 'ioc';
-    return `${base} | retro`;
-  }
-
-  // list / asset / user keep the source clause from the head.
-  const base = head || (indicator ? `ioc=${indicator}` : 'ioc');
-  if (pick === 'list') return `${base} | retro`;
-  return `${base} | retro by ${pick}`;
-}
 
 function RetroHeader({
   scope,
@@ -116,6 +86,7 @@ function RetroHeader({
   onExpandFields,
   onPick,
   cacheNotice,
+  onDownload,
 }: {
   scope: React.ReactNode;
   count?: string;
@@ -126,6 +97,8 @@ function RetroHeader({
   onExpandFields?: () => void;
   onPick: (id: ViewId) => void;
   cacheNotice?: React.ReactNode;
+  /** Export the shown rows as CSV; the button is hidden when nothing is shown. */
+  onDownload?: () => void;
 }) {
   return (
     <div className="py-2 px-3 border-b border-border flex items-center gap-2 font-mono text-[10.5px] tracking-[0.12em] uppercase text-fg/70 font-semibold whitespace-nowrap">
@@ -167,9 +140,17 @@ function RetroHeader({
           </button>
         ))}
       </div>
-      <span className="text-fg-3 p-1">
-        <Download className="w-[12px] h-[12px]" />
-      </span>
+      {onDownload && (
+        <button
+          type="button"
+          onClick={onDownload}
+          title="Download shown rows as CSV"
+          aria-label="Download retro hunt rows as CSV"
+          className="text-fg-3 hover:text-fg p-1 rounded-[4px] transition-colors"
+        >
+          <Download className="w-[12px] h-[12px]" />
+        </button>
+      )}
     </div>
   );
 }
@@ -253,8 +234,15 @@ export function RetroView({
     // NAN-4903: columns from the profile-aware field map; none until known.
     if (!fieldMap.ready) return fieldMap.guard(() => {})();
     const keys: SemanticField[] = kind === 'user' ? ['user'] : ['srcHost', 'destHost', 'srcIp', 'destIp'];
+    // NAN-6140: under OCSF a rollup row can name a user id / email or the
+    // reporting device, so search those columns too.
+    const extra = fieldMap.isOcsf
+      ? kind === 'user'
+        ? OCSF_EXTRA_USER_IDENTITY_FIELDS
+        : OCSF_EXTRA_HOST_IDENTITY_FIELDS
+      : [];
     const q = fieldMap
-      .columnsOf(keys)
+      .columnsOf(keys, extra)
       .map((col) => nplExactEquals(col, name))
       .join(' OR ');
     drillToEvents(q, firstSeen, lastSeen);
@@ -272,6 +260,8 @@ export function RetroView({
       : marker.feed
         ? marker.feed
         : marker.indicator ?? 'campaign';
+
+  const csv = useMemo(() => retroCsv(data), [data]);
 
   let scope: React.ReactNode;
   let count: string | undefined;
@@ -313,6 +303,7 @@ export function RetroView({
         onExpandFields={onExpandFields}
         onPick={pick}
         cacheNotice={<CachedNotice meta={cacheMeta} onRefresh={refresh} refreshing={loading} />}
+        onDownload={csv ? () => downloadCsv(csv, csvExportFilename('retro')) : undefined}
       />
 
       {error && (

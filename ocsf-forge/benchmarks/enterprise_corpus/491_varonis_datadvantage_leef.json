@@ -1,0 +1,23 @@
+{
+  "id": "varonis_datadvantage_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "Varonis",
+  "description": "Google SecOps [VARONIS] (LEEF) — Varonis DatAdvantage file server access and permission audit LEEF 1.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 varonis-01.corp.example.com LEEF:1.0|Varonis Inc.|DatAdvantage|8.7.0|File Opened|devTime=Nov 28 2026 14:22:01\tcat=File Server\tsev=4\tsrc=10.20.1.15\tdst=10.20.9.20\tusrName=CORP\\alice\tfileName=budget_2026.xlsx\tfilePath=\\\\fs01.corp.example.com\\Finance\\budget_2026.xlsx\tact=File Opened\tresult=Success",
+    "<132>Nov 28 14:22:07 varonis-01.corp.example.com LEEF:1.0|Varonis Inc.|DatAdvantage|8.7.0|File Deleted|devTime=Nov 28 2026 14:22:07\tcat=File Server\tsev=7\tsrc=10.20.8.41\tdst=10.20.9.20\tusrName=CORP\\eve\tfileName=q4_audit.pdf\tfilePath=\\\\fs01.corp.example.com\\Finance\\q4_audit.pdf\tact=File Deleted\tresult=Success",
+    "<134>Nov 28 14:22:13 varonis-01.corp.example.com LEEF:1.0|Varonis Inc.|DatAdvantage|8.7.0|File Modified|devTime=Nov 28 2026 14:22:13\tcat=File Server\tsev=5\tsrc=10.20.2.21\tdst=10.20.9.20\tusrName=CORP\\bob\tfileName=payroll.csv\tfilePath=\\\\fs01.corp.example.com\\HR\\payroll.csv\tact=File Modified\tresult=Success",
+    "<132>Nov 28 14:22:19 varonis-01.corp.example.com LEEF:1.0|Varonis Inc.|DatAdvantage|8.7.0|File Renamed|devTime=Nov 28 2026 14:22:19\tcat=File Server\tsev=9\tsrc=10.20.8.41\tdst=10.20.9.20\tusrName=CORP\\eve\tfileName=contract.docx.locked\tfilePath=\\\\fs01.corp.example.com\\Legal\\contract.docx.locked\tact=File Renamed\tresult=Success",
+    "<132>Nov 28 14:22:25 varonis-01.corp.example.com LEEF:1.0|Varonis Inc.|DatAdvantage|8.7.0|Access Denied|devTime=Nov 28 2026 14:22:25\tcat=File Server\tsev=6\tsrc=10.20.2.25\tdst=10.20.9.21\tusrName=CORP\\dave\tfileName=board_minutes.pdf\tfilePath=\\\\fs02.corp.example.com\\Executive\\board_minutes.pdf\tact=File Opened\tresult=Failed",
+    "<134>Nov 28 14:22:31 varonis-01.corp.example.com LEEF:1.0|Varonis Inc.|DatAdvantage|8.7.0|File Created|devTime=Nov 28 2026 14:22:31\tcat=File Server\tsev=3\tsrc=10.20.1.18\tdst=10.20.9.20\tusrName=CORP\\carol\tfileName=design_spec_v2.docx\tfilePath=\\\\fs01.corp.example.com\\Engineering\\design_spec_v2.docx\tact=File Created\tresult=Success",
+    "<132>Nov 28 14:22:38 varonis-01.corp.example.com LEEF:1.0|Varonis Inc.|DatAdvantage|8.7.0|Permissions Changed|devTime=Nov 28 2026 14:22:38\tcat=File Server\tsev=8\tsrc=10.20.0.40\tdst=10.20.9.20\tusrName=CORP\\adm_alice\tfileName=M_and_A_Folder\tfilePath=\\\\fs01.corp.example.com\\Executive\\M_and_A_Folder\tact=ACL Modified\tresult=Success"
+  ]
+}

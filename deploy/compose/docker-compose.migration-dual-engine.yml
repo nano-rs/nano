@@ -1,0 +1,215 @@
+# NanoSIEM Dual-Engine Migration Compose Overlay (ClickHouse + Nanostore) — NAN-6107 (A7.1 / A7.4)
+#
+# Runs BOTH ClickHouse (`clickhouse`) and `nano-spool` (`nanostore`) side by side on the
+# same Docker Compose network, exposing `CLICKHOUSE_URL`, `NANO_OCSF_INGEST_URL`, and
+# `NANO_OCSF_DATA_DIR` to `nanosiem-api`, `nanosiem-search`, and `nanosiem-jobs`.
+#
+# Recommended usage (layered over the single-VM nanostore stack):
+#   docker compose \
+#     -f deploy/compose/docker-compose.nanostore.yml \
+#     -f deploy/compose/docker-compose.migration-dual-engine.yml \
+#     up -d
+#
+# Or layered over the local dev stack (`docker-compose.yml` — set CH config bind paths to root):
+#   NANO_CLICKHOUSE_CONFIG_DIR=./clickhouse/config.d \
+#   NANO_CLICKHOUSE_USERS_DIR=./clickhouse/users.d \
+#   docker compose \
+#     -f docker-compose.yml \
+#     -f deploy/compose/docker-compose.migration-dual-engine.yml \
+#     up -d
+#
+# 3-Step Zero-Data-Loss Cutover & Rollback Runbook:
+#   1. Backfill & Parity Verification (dual-engine running side by side):
+#      - Via CLI with exact live nanostore search parity verification:
+#          python3 -I scripts/nano-ch-to-nanostore.py \
+#            --ch-url http://127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123} \
+#            --ch-user "${CLICKHOUSE_USER:-nanosiem}" \
+#            --nanostore-url http://127.0.0.1:${NANO_MIGRATION_INGEST_PORT:-18081} \
+#            --search-url http://127.0.0.1:${NANO_SEARCH_PORT:-3002} \
+#            --checkpoint /var/tmp/nano-ch-to-nanostore.checkpoint.json
+#      - Or via the in-API storage migration drainer:
+#          POST /api/admin/storage-migration/start  (monitor via GET /api/admin/storage-migration/status)
+#   2. Cutover to Nanostore:
+#      - Run: ./install.sh --cutover-to-nanostore
+#        On a single-host install this is an IN-PLACE switch of the installed compose project
+#        (deploy/compose/docker-compose.inplace-nanostore.yml, scripts/lib/storage-cutover.sh),
+#        not of this overlay: nanostore on its own volume, canary, then NANO_STORAGE_ENGINE last.
+#   3. Rollback to ClickHouse:
+#      - Run: ./install.sh --rollback-to-clickhouse (same journal; nanostore data kept)
+#   This overlay remains for side-by-side backfill and parity checks only.
+x-dual-engine-clickhouse-env: &dual-engine-clickhouse-env
+  CLICKHOUSE_URL: ${CLICKHOUSE_URL:-http://clickhouse:8123}
+  CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nanosiem}
+  CLICKHOUSE_CLUSTER: ${CLICKHOUSE_CLUSTER:-}
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER:-nanosiem}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-nanosiem}
+  CLICKHOUSE_RAWSQL_PASSWORD: ${CLICKHOUSE_RAWSQL_PASSWORD:-${CLICKHOUSE_PASSWORD:-nanosiem}}
+  CLICKHOUSE_RAWSQL_NOAUDIT_PASSWORD: ${CLICKHOUSE_RAWSQL_NOAUDIT_PASSWORD:-${CLICKHOUSE_PASSWORD:-nanosiem}}
+  CLICKHOUSE_ADMIN_USER: ${CLICKHOUSE_ADMIN_USER:-nanosiem_admin}
+  CLICKHOUSE_ADMIN_PASSWORD: ${CLICKHOUSE_ADMIN_PASSWORD:-nanosiem_admin_secret}
+  CLICKHOUSE_SELF_USER: ${CLICKHOUSE_SELF_USER:-nanosiem}
+
+x-dual-engine-nanostore-env: &dual-engine-nanostore-env
+  # Toggle engine during cutover / rollback:
+  # - Cutover (default): NANO_STORAGE_ENGINE=nanostore + NANO_OCSF_DATA_DIR=/var/lib/nanostore
+  # - Rollback:          NANO_STORAGE_ENGINE=clickhouse + NANO_OCSF_DATA_DIR="" (empty clears nanostore mode)
+  NANO_STORAGE_ENGINE: ${NANO_STORAGE_ENGINE:-nanostore}
+  NANO_OCSF_DATA_DIR: ${NANO_OCSF_DATA_DIR-/var/lib/nanostore}
+  NANO_OCSF_INGEST_URL: ${NANO_OCSF_INGEST_URL:-http://nano-spool:18080}
+  NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-http://nano-spool:18080}
+  NANO_INTERNAL_CONTROL_TOKEN: ${NANO_INTERNAL_CONTROL_TOKEN:?set an internal control token (e.g. openssl rand -hex 32)}
+  NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set an ingest token (e.g. openssl rand -hex 32)}
+
+services:
+  # ── ClickHouse (retained side by side for backfill draining & rollback window) ─
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.10.4.207@sha256:4f491abc44d9f4a1747c033c35ddd5bc385521305d85ca8251ba0824ff597035
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CLICKHOUSE_ADMIN_PASSWORD: ${CLICKHOUSE_ADMIN_PASSWORD:-nanosiem_admin_secret}
+      CLICKHOUSE_NANOSIEM_PASSWORD: ${CLICKHOUSE_PASSWORD:-nanosiem}
+      CLICKHOUSE_INGEST_PASSWORD: ${CLICKHOUSE_INGEST_PASSWORD:-nanosiem_ingest}
+      CLICKHOUSE_VECTOR_PASSWORD: ${CLICKHOUSE_VECTOR_PASSWORD:-nanosiem_vector_secret}
+      CLICKHOUSE_RAWSQL_PASSWORD: ${CLICKHOUSE_RAWSQL_PASSWORD:-${CLICKHOUSE_PASSWORD:-nanosiem}}
+      CLICKHOUSE_RAWSQL_NOAUDIT_PASSWORD: ${CLICKHOUSE_RAWSQL_NOAUDIT_PASSWORD:-${CLICKHOUSE_PASSWORD:-nanosiem}}
+    ports:
+      # Loopback-only host exposure for scripts/nano-ch-to-nanostore.py and operator inspection.
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - clickhouse-logs:/var/log/clickhouse-server
+      - ${NANO_CLICKHOUSE_CONFIG_DIR:-../../clickhouse/config.d}:/etc/clickhouse-server/config.d:ro
+      - ${NANO_CLICKHOUSE_USERS_DIR:-../../clickhouse/users.d}:/etc/clickhouse-server/users.d:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "clickhouse-client --user \"${CLICKHOUSE_USER:-nanosiem}\" --password \"${CLICKHOUSE_PASSWORD:-nanosiem}\" --query 'SELECT 1'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: ${CLICKHOUSE_MEM_LIMIT:-4G}
+
+  # ── Nanostore (`nano-spool` --role all) running side by side with ClickHouse ─
+  nano-spool:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      default:
+        aliases:
+          - nano-ocsf-poc
+    command:
+      - serve
+      - --role
+      - all
+      - --addr
+      - 0.0.0.0:18080
+      - --out-dir
+      - /var/lib/nanostore
+      - --parsers-dir
+      - ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      - --wal
+      - "true"
+      - --flush-rows
+      - "${NANO_OCSF_FLUSH_ROWS:-65536}"
+      - --flush-secs
+      - "${NANO_OCSF_FLUSH_SECS:-5}"
+    ports:
+      # Loopback-only direct admin/replay port (:18081 -> :18080) so host-side
+      # `scripts/nano-ch-to-nanostore.py` and `install.sh --cutover-to-nanostore`
+      # can reach `/readyz` and `/ingest` (X-Nano-Replay: true) without clashing with lb:18080.
+      - "127.0.0.1:${NANO_MIGRATION_INGEST_PORT:-18081}:18080"
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      NANO_ROLE: all
+      NANO_PARSERS_DIR: ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      NANO_OCSF_DATA_DIR: /var/lib/nanostore
+      NANO_INTERNAL_CONTROL_TOKEN: ${NANO_INTERNAL_CONTROL_TOKEN:?set an internal control token (e.g. openssl rand -hex 32)}
+      NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set an ingest token (e.g. openssl rand -hex 32)}
+    volumes:
+      - nanosiem-nvme-data:/var/lib/nanostore
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_OCSF_MEM_LIMIT:-4G}
+
+  # ── Dual-Engine Schema Migrator (runs BOTH PostgreSQL AND ClickHouse DDL) ────
+  nanosiem-migrator:
+    environment:
+      <<: *dual-engine-clickhouse-env
+      # Empty NANO_OCSF_DATA_DIR enables ClickHouse DDL alongside PostgreSQL migrations.
+      NANO_OCSF_DATA_DIR: ""
+      # Leave ClickHouse TTL untouched unless explicitly configured by operator.
+      NANO_RETENTION_DAYS: ${NANO_RETENTION_DAYS:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  # ── Control-Plane API wired to BOTH ClickHouse (drainer/rollback) and Nanostore ─
+  nanosiem-api:
+    environment:
+      <<: [*dual-engine-clickhouse-env, *dual-engine-nanostore-env]
+      SEARCH_SERVICE_URL: ${SEARCH_SERVICE_URL:-http://nanosiem-search:3002}
+      NANO_OCSF_SEARCH_URL: ${NANO_OCSF_SEARCH_URL:-http://nanosiem-search:3002}
+    volumes:
+      - nanosiem-nvme-data:/var/lib/nanostore:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      nano-spool:
+        condition: service_healthy
+
+  # ── Search Service wired to BOTH ClickHouse and Nanostore for parity & rollback ─
+  nanosiem-search:
+    environment:
+      <<: [*dual-engine-clickhouse-env, *dual-engine-nanostore-env]
+    volumes:
+      - nanosiem-nvme-data:/var/lib/nanostore:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      nano-spool:
+        condition: service_healthy
+
+  # ── Background Jobs Service following active NANO_STORAGE_ENGINE / NANO_OCSF_DATA_DIR ─
+  nanosiem-jobs:
+    environment:
+      <<: [*dual-engine-clickhouse-env, *dual-engine-nanostore-env]
+      SEARCH_SERVICE_URL: ${SEARCH_SERVICE_URL:-http://nanosiem-search:3002}
+    volumes:
+      - nanosiem-nvme-data:/var/lib/nanostore:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      nano-spool:
+        condition: service_healthy
+
+volumes:
+  nanosiem-nvme-data:
+    driver: local
+  clickhouse-data:
+    driver: local
+  clickhouse-logs:
+    driver: local

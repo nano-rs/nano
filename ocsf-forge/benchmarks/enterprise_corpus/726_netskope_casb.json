@@ -1,0 +1,24 @@
+{
+  "id": "netskope_casb",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Netskope CASB",
+  "description": "Google SecOps [NETSKOPE_CASB] (JSON, SYSLOG+JSON) — Netskope CASB DLP, malware, and cloud policy JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": 1794767101, \"type\": \"nspolicy\", \"alert_type\": \"DLP\", \"app\": \"Google Drive\", \"appcategory\": \"Cloud Storage\", \"user\": \"mchen@corp.example\", \"srcip\": \"10.14.11.15\", \"dstip\": \"198.51.100.80\", \"activity\": \"Upload\", \"object\": \"Payroll_2026.csv\", \"action\": \"block\", \"policy\": \"DLP-Finance-Upload\", \"dlp_profile\": \"Financial-Data\", \"severity\": \"high\", \"ur_normalized\": \"mchen@corp.example\"}",
+    "{\"timestamp\": 1794767129, \"type\": \"nspolicy\", \"alert_type\": \"Policy\", \"app\": \"Slack\", \"appcategory\": \"Collaboration\", \"user\": \"alvarez@corp.example\", \"srcip\": \"10.14.11.20\", \"dstip\": \"198.51.100.81\", \"activity\": \"Share\", \"object\": \"Board_Deck.pptx\", \"action\": \"alert\", \"policy\": \"Monitor-External-Slack\", \"dlp_profile\": \"Confidential\", \"severity\": \"medium\", \"ur_normalized\": \"alvarez@corp.example\"}",
+    "{\"timestamp\": 1794767174, \"type\": \"nspolicy\", \"alert_type\": \"Malware\", \"app\": \"Box\", \"appcategory\": \"Cloud Storage\", \"user\": \"rjohnson@corp.example\", \"srcip\": \"10.14.11.24\", \"dstip\": \"198.51.100.82\", \"activity\": \"Download\", \"object\": \"invoice_macro.docm\", \"action\": \"block\", \"policy\": \"Cloud-AV-Block\", \"dlp_profile\": \"Malware\", \"severity\": \"critical\", \"ur_normalized\": \"rjohnson@corp.example\"}",
+    "{\"timestamp\": 1794767208, \"type\": \"nspolicy\", \"alert_type\": \"DLP\", \"app\": \"Microsoft OneDrive\", \"appcategory\": \"Cloud Storage\", \"user\": \"mgarcia@corp.example\", \"srcip\": \"10.14.11.31\", \"dstip\": \"198.51.100.83\", \"activity\": \"Edit\", \"object\": \"HR_Directory.xlsx\", \"action\": \"allow\", \"policy\": \"Audit-HR-Access\", \"dlp_profile\": \"HR-Data\", \"severity\": \"low\", \"ur_normalized\": \"mgarcia@corp.example\"}",
+    "{\"timestamp\": 1794767242, \"type\": \"nspolicy\", \"alert_type\": \"Anomaly\", \"app\": \"Salesforce\", \"appcategory\": \"CRM\", \"user\": \"ekim@corp.example\", \"srcip\": \"198.51.100.91\", \"dstip\": \"198.51.100.84\", \"activity\": \"Export\", \"object\": \"Leads_Full_Dump.csv\", \"action\": \"block\", \"policy\": \"UEBA-Bulk-Export\", \"dlp_profile\": \"CRM-Bulk\", \"severity\": \"high\", \"ur_normalized\": \"ekim@corp.example\"}",
+    "{\"timestamp\": 1794767288, \"type\": \"nspolicy\", \"alert_type\": \"Policy\", \"app\": \"GitHub\", \"appcategory\": \"Developer Tools\", \"user\": \"kpatel@corp.example\", \"srcip\": \"10.14.11.42\", \"dstip\": \"198.51.100.85\", \"activity\": \"Push\", \"object\": \"config-repo\", \"action\": \"alert\", \"policy\": \"Secrets-Scan-Monitor\", \"dlp_profile\": \"DevSecOps\", \"severity\": \"medium\", \"ur_normalized\": \"kpatel@corp.example\"}",
+    "{\"timestamp\": 1794767325, \"type\": \"nspolicy\", \"alert_type\": \"DLP\", \"app\": \"Dropbox\", \"appcategory\": \"Cloud Storage\", \"user\": \"lpatel@corp.example\", \"srcip\": \"10.14.11.55\", \"dstip\": \"198.51.100.86\", \"activity\": \"Upload\", \"object\": \"Customer_Contracts.zip\", \"action\": \"block\", \"policy\": \"Block-Unsanctioned-Upload\", \"dlp_profile\": \"Legal-Docs\", \"severity\": \"high\", \"ur_normalized\": \"lpatel@corp.example\"}"
+  ]
+}

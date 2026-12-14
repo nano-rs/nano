@@ -42,6 +42,8 @@ from nano_e2e.client import Nano, expect
 from nano_e2e.stack import Stack
 from nano_e2e.waits import eventually
 
+pytestmark = pytest.mark.clickhouse_only("tests ClickHouse partition eviction and filler tables")
+
 FORCED = {
     "DISK_PRESSURE_CHECK_INTERVAL_SECS": "5",
     "DISK_PRESSURE_CRITICAL_THRESHOLD": "0.999",

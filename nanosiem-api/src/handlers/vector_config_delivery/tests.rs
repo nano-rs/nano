@@ -430,8 +430,10 @@ mod install_token_switch_db {
     use nanosiem_core::deployment_posture::resolve_vector_config_delivery;
     use nanosiem_core::ingest_tokens::IngestTokenService;
 
-    const MIGRATION: &str =
-        include_str!("../../../../migrations/postgres/290_ingest_tokens.sql");
+    const MIGRATION: &str = concat!(
+    include_str!("../../../../migrations/postgres/290_ingest_tokens.sql"),
+    include_str!("../../../../migrations/postgres/416_ingest_token_direct_ocsf.sql"),
+);
 
     async fn service() -> Option<(IngestTokenService, sqlx::PgPool, String)> {
         let url = nanosiem_test_db::pg_url().ok()?;

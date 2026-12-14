@@ -1,0 +1,66 @@
+# Agent Lane gate: the certificate of the OLD host setup (enterprise,
+# NAN-5880). Only on a single host upgraded from v2.0.23-v2.0.35 whose root
+# helper (nano-agentlane-host apply) staged a listener certificate in
+# /var/lib/nano/agentlane/tls. install.sh / `nano upgrade` copy this file to
+# <install dir>/docker-compose.agentlane-imported-tls.yml and record it while
+# that directory exists, and drop it once it is gone (`nano-agentlane-host
+# remove`). Settings > Agent Lane shows that certificate as "Imported from the
+# old host setup" until the admin picks another one.
+#
+# The staged key is root-only (0400 in a 0700 root directory) and the gate
+# never runs as root. This small anchor-style container runs as uid 0 with
+# ONLY CAP_CHOWN (no network, read-only root, no-new-privileges) and copies the
+# pair into a memory-only volume the gate reads, owned by the gate's user. The
+# old nano-agentlane-check.timer finds it (it mounts
+# /etc/nano/agentlane-tls-source) and restages a renewed certificate with
+# `docker exec -u 0 ... nano-agentlane-tls-entrypoint --restage`, as it did
+# for ClickHouse.
+
+services:
+  agentlane-gate-tls:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    container_name: nano-agentlane-gate-tls
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/usr/local/bin/nano-agentlane-tls-entrypoint"]
+    command: ["/bin/sh", "-ec", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $$!; done"]
+    network_mode: none
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Stage for the gate's user, under the names the gate reads.
+      NANO_AGENTLANE_TLS_RUNTIME_USER: ${NANO_AGENTLANE_GATE_USER:-65534:65534}
+      NANO_AGENTLANE_TLS_RUNTIME_DIR: /run/nano-agentlane-gate-imported
+      NANO_AGENTLANE_TLS_LAYOUT: pem
+    volumes:
+      - /var/lib/nano/agentlane/tls:/etc/nano/agentlane-tls-source:ro
+      - ./deploy/compose/agentlane/nano-agentlane-tls-entrypoint:/usr/local/bin/nano-agentlane-tls-entrypoint:ro
+      - nano-agentlane-gate-imported:/run/nano-agentlane-gate-imported
+    deploy:
+      resources:
+        limits:
+          memory: 16M
+          cpus: "0.05"
+
+  agentlane-gate:
+    environment:
+      NANO_AGENTLANE_GATE_IMPORTED_CERT_DIR: /run/nano-agentlane-gate-imported
+    volumes:
+      - nano-agentlane-gate-imported:/run/nano-agentlane-gate-imported:ro
+    depends_on:
+      agentlane-gate-tls:
+        condition: service_started
+
+volumes:
+  # Memory only: the key never lands on a disk.
+  nano-agentlane-gate-imported:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0700,nodev,nosuid,noexec"

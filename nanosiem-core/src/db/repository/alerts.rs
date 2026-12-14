@@ -159,6 +159,22 @@ pub fn distinct_source_types_of(events: &[serde_json::Value]) -> Vec<String> {
             {
                 insert_normalized(st, &mut set);
             }
+            // OCSF events carry their source as `metadata.log_source`, either
+            // as a flat dotted key (projected rows) or nested (typed event
+            // JSON). A pure-OCSF alert without it would stamp `'{}'` and be
+            // visible to every per-source-restricted analyst. Ingest-controlled
+            // like `source_type`, so the reserved sentinel is refused here too.
+            for st in [
+                event.get("metadata.log_source"),
+                event.get("metadata").and_then(|m| m.get("log_source")),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .filter(|st| !crate::auth::is_reserved_source_type(st))
+            {
+                insert_normalized(st, &mut set);
+            }
             if let Some(arr) = event.get("_nano_source_types").and_then(|v| v.as_array()) {
                 for v in arr {
                     if let Some(st) = v.as_str() {
@@ -295,6 +311,70 @@ fn map_status_counts(results: Vec<(String, i64)>) -> Vec<(AlertStatus, i64)> {
             status.map(|s| (s, count))
         })
         .collect()
+}
+
+/// Sort order of the alert list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlertSort {
+    /// Newest first (`created_at DESC, id DESC`). The triage-queue default:
+    /// a fresh medium alert is never buried behind a page of older criticals.
+    #[default]
+    Newest,
+    /// Severity rank, then newest first.
+    Severity,
+}
+
+impl AlertSort {
+    /// The `ORDER BY` body for the joined list query (alias `a`). Both orders
+    /// end in `id DESC` so a given `OFFSET` is deterministic within a snapshot.
+    pub fn order_by_sql(self) -> &'static str {
+        match self {
+            AlertSort::Newest => "a.created_at DESC, a.id DESC",
+            AlertSort::Severity => {
+                "CASE a.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 \
+                 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END, \
+                 a.created_at DESC, a.id DESC"
+            }
+        }
+    }
+}
+
+/// Filters of [`AlertRepository::list_with`]. `Default` = no filter, newest
+/// first, every kind but `hunt_finding`.
+#[derive(Debug, Clone, Default)]
+pub struct AlertListFilter<'a> {
+    pub status: Option<AlertStatus>,
+    pub severity: Option<Severity>,
+    pub rule_id: Option<Uuid>,
+    pub kinds: Option<&'a [String]>,
+    /// Demo isolation: alerts of these rules are left out. Alerts with no
+    /// rule (observability, risk notables) are always kept.
+    pub exclude_rule_ids: &'a [Uuid],
+    pub created_after: Option<DateTime<Utc>>,
+    pub created_before: Option<DateTime<Utc>>,
+    /// Free text: rule name, producer id, matched-event text, or an exact
+    /// alert id (typeid or UUID).
+    pub q: Option<&'a str>,
+    pub sort: AlertSort,
+}
+
+/// `q` → (`ILIKE` pattern with `%`/`_`/`\` escaped, exact alert id if `q`
+/// parses as an alert typeid or UUID). Blank `q` → no search.
+fn search_terms(q: Option<&str>) -> (Option<String>, Option<Uuid>) {
+    let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) else {
+        return (None, None);
+    };
+    let escaped: String = q
+        .chars()
+        .flat_map(|c| match c {
+            '\\' | '%' | '_' => vec!['\\', c],
+            c => vec![c],
+        })
+        .collect();
+    let id = crate::typeid::parse_any(q).ok().and_then(|(prefix, uuid)| {
+        (prefix.is_empty() || prefix == crate::typeid::alert::PREFIX).then_some(uuid)
+    });
+    (Some(format!("%{escaped}%")), id)
 }
 
 impl AlertRepository {
@@ -562,6 +642,7 @@ impl AlertRepository {
             SELECT
                 a.*,
                 r.name as rule_name,
+                r.query as rule_query,
                 -- A13 (NAN-1752): prefer the TRUE match count persisted in
                 -- `matched_event_count` at insert; fall back to the stored SAMPLE
                 -- size for legacy rows (NULL column). `matched_events` is capped
@@ -636,14 +717,43 @@ impl AlertRepository {
         offset: i64,
         deny: &BTreeSet<String>,
     ) -> Result<Vec<Alert>, AlertRepositoryError> {
-        let kinds_filter = normalize_kinds(kinds);
-        let (scope_sql, scope_bind) = scope_clause(deny, "a.source_types", 7);
+        self.list_with(
+            &AlertListFilter {
+                status,
+                severity,
+                rule_id,
+                kinds,
+                ..AlertListFilter::default()
+            },
+            limit,
+            offset,
+            deny,
+        )
+        .await
+    }
+
+    /// The full filtered list behind `GET /api/alerts`. Every filter —
+    /// including the demo-isolation rule exclusion, the time range and the
+    /// free-text search — is applied in SQL, so `LIMIT` / `OFFSET` paging
+    /// never loses rows to a post-query filter in Rust.
+    pub async fn list_with(
+        &self,
+        filter: &AlertListFilter<'_>,
+        limit: i64,
+        offset: i64,
+        deny: &BTreeSet<String>,
+    ) -> Result<Vec<Alert>, AlertRepositoryError> {
+        let kinds_filter = normalize_kinds(filter.kinds);
+        let (scope_sql, scope_bind) = scope_clause(deny, "a.source_types", 12);
         let kinds_sql = kinds_filter_sql("a.kind", 6);
+        let order_sql = filter.sort.order_by_sql();
+        let (q_pattern, q_id) = search_terms(filter.q);
         let sql = format!(
             r#"
             SELECT
                 a.*,
                 r.name as rule_name,
+                r.query as rule_query,
                 -- A13 (NAN-1752): prefer the TRUE match count persisted at insert
                 -- in `matched_event_count`; fall back to the stored SAMPLE size
                 -- (`jsonb_array_length`) for legacy rows whose column is NULL.
@@ -664,27 +774,31 @@ impl AlertRepository {
             WHERE ($1::text IS NULL OR a.status = $1)
               AND ($2::text IS NULL OR a.severity = $2)
               AND ($5::uuid IS NULL OR a.rule_id = $5)
+              AND (a.rule_id IS NULL OR NOT (a.rule_id = ANY($7::uuid[])))
+              AND ($8::timestamptz IS NULL OR a.created_at >= $8)
+              AND ($9::timestamptz IS NULL OR a.created_at < $9)
+              AND ($10::text IS NULL
+                   OR r.name ILIKE $10 ESCAPE '\'
+                   OR a.source_id ILIKE $10 ESCAPE '\'
+                   OR a.matched_events::text ILIKE $10 ESCAPE '\'
+                   OR a.id = $11::uuid)
               AND {kinds_sql}{scope_sql}
-            ORDER BY
-                CASE a.severity
-                    WHEN 'critical' THEN 1
-                    WHEN 'high' THEN 2
-                    WHEN 'medium' THEN 3
-                    WHEN 'low' THEN 4
-                    ELSE 5
-                END,
-                a.created_at DESC,
-                a.id DESC
+            ORDER BY {order_sql}
             LIMIT $3 OFFSET $4
             "#
         );
         let mut query = sqlx::query_as::<_, Alert>(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(status.map(|s| format!("{:?}", s).to_lowercase()))
-            .bind(severity.map(|s| format!("{:?}", s).to_lowercase()))
+            .bind(filter.status.map(|s| format!("{:?}", s).to_lowercase()))
+            .bind(filter.severity.map(|s| format!("{:?}", s).to_lowercase()))
             .bind(limit)
             .bind(offset)
-            .bind(rule_id)
-            .bind(kinds_filter);
+            .bind(filter.rule_id)
+            .bind(kinds_filter)
+            .bind(filter.exclude_rule_ids)
+            .bind(filter.created_after)
+            .bind(filter.created_before)
+            .bind(q_pattern)
+            .bind(q_id);
         if let Some(denied) = &scope_bind {
             query = query.bind(denied);
         }
@@ -706,6 +820,7 @@ impl AlertRepository {
             SELECT
                 a.*,
                 r.name as rule_name,
+                r.query as rule_query,
                 -- A13 (NAN-1752): true persisted count, falling back to the
                 -- stored sample size for legacy NULL rows.
                 COALESCE(a.matched_event_count, jsonb_array_length(a.matched_events)) as matched_event_count
@@ -738,6 +853,7 @@ impl AlertRepository {
             SELECT
                 a.*,
                 r.name as rule_name,
+                r.query as rule_query,
                 -- A13 (NAN-1752): true persisted count, falling back to the
                 -- stored sample size for legacy NULL rows.
                 COALESCE(a.matched_event_count, jsonb_array_length(a.matched_events)) as matched_event_count
@@ -791,7 +907,7 @@ impl AlertRepository {
         let result = query.fetch_optional(&self.pool).await?;
 
         match result {
-            Some(alert) => Ok(alert),
+            Some(alert) => Ok(self.hydrate(alert, deny).await),
             None => {
                 // Check if alert exists (and is visible to this viewer) to
                 // provide the appropriate error
@@ -840,7 +956,7 @@ impl AlertRepository {
         let result = query.fetch_optional(&self.pool).await?;
 
         match result {
-            Some(alert) => Ok(alert),
+            Some(alert) => Ok(self.hydrate(alert, deny).await),
             None => {
                 // Check if alert exists (and is visible to this viewer) to
                 // provide the appropriate error
@@ -891,7 +1007,21 @@ impl AlertRepository {
             .await?
             .ok_or(AlertRepositoryError::NotFound(id))?;
 
-        Ok(result)
+        Ok(self.hydrate(result, deny).await)
+    }
+
+    /// Re-read a just-mutated alert through the joined SELECT so the response
+    /// keeps `rule_name`, `rule_query`, `matched_event_count` and the triage
+    /// verdict (a bare `RETURNING *` has none of them). The mutation already
+    /// committed, so a failed re-read falls back to the bare row.
+    async fn hydrate(&self, alert: Alert, deny: &BTreeSet<String>) -> Alert {
+        match self.find_by_id(alert.id, deny).await {
+            Ok(full) => full,
+            Err(error) => {
+                tracing::warn!(%error, alert_id = %alert.id, "could not re-read a mutated alert");
+                alert
+            }
+        }
     }
 
     /// Bulk acknowledge alerts.
@@ -953,6 +1083,34 @@ impl AlertRepository {
             .bind(&disposition)
             .bind(closed_by)
             .bind(Utc::now());
+        if let Some(denied) = &scope_bind {
+            query = query.bind(denied);
+        }
+        let result = query.execute(&self.pool).await?;
+
+        Ok(result.rows_affected() as usize)
+    }
+
+    /// Bulk assign alerts to one assignee, stamping the assigner and time like
+    /// [`Self::assign`]. Deny-scoped like [`Self::bulk_acknowledge`].
+    pub async fn bulk_assign(
+        &self,
+        ids: &[Uuid],
+        assignee: &str,
+        assigned_by: &str,
+        deny: &BTreeSet<String>,
+    ) -> Result<usize, AlertRepositoryError> {
+        let (scope_sql, scope_bind) = scope_clause(deny, "source_types", 4);
+        let sql = format!(
+            r#"
+            UPDATE alerts SET assigned_to = $2, assigned_by = $3, assigned_at = NOW()
+            WHERE id = ANY($1){scope_sql}
+            "#
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(ids)
+            .bind(assignee)
+            .bind(assigned_by);
         if let Some(denied) = &scope_bind {
             query = query.bind(denied);
         }
@@ -1025,6 +1183,35 @@ impl AlertRepository {
         Ok(map_status_counts(results))
     }
 
+    /// Count alerts by severity under the same scoping as the status counts:
+    /// the `kinds` filter, the demo-isolation rule exclusion (empty = none;
+    /// rule-less alerts always kept) and the viewer's per-source deny set.
+    /// Keys are the lowercase severity names (`critical` … `informational`).
+    pub async fn count_by_severity(
+        &self,
+        kinds: Option<&[String]>,
+        exclude_rule_ids: &[Uuid],
+        deny: &BTreeSet<String>,
+    ) -> Result<Vec<(String, i64)>, AlertRepositoryError> {
+        let kinds_filter = normalize_kinds(kinds);
+        let (scope_sql, scope_bind) = scope_clause(deny, "source_types", 3);
+        let kinds_sql = kinds_filter_sql("kind", 1);
+        let sql = format!(
+            r#"SELECT severity::text, COUNT(*) FROM alerts
+               WHERE {kinds_sql}
+                 AND (rule_id IS NULL OR NOT (rule_id = ANY($2::uuid[]))){scope_sql}
+               GROUP BY severity"#
+        );
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(kinds_filter)
+            .bind(exclude_rule_ids);
+        if let Some(denied) = &scope_bind {
+            query = query.bind(denied);
+        }
+        let results: Vec<(String, i64)> = query.fetch_all(&self.pool).await?;
+        Ok(results)
+    }
+
     /// List alerts created after a specific timestamp and ID (for cursor-based
     /// streaming; e.g. the `/api/alerts/stream` SOAR poller).
     ///
@@ -1051,16 +1238,18 @@ impl AlertRepository {
         limit: i64,
         deny: &BTreeSet<String>,
         include_hunt_findings: bool,
+        exclude_rule_ids: &[Uuid],
     ) -> Result<Vec<Alert>, AlertRepositoryError> {
         let cutoff = apply_safety_lag(Utc::now(), stream_safety_lag_secs());
         // NAN-5577: hunt-finding alerts only when the consumer opts in.
         let kind_sql = if include_hunt_findings { "" } else { "\n              AND a.kind <> 'hunt_finding'" };
-        let (scope_sql, scope_bind) = scope_clause(deny, "a.source_types", 5);
+        let (scope_sql, scope_bind) = scope_clause(deny, "a.source_types", 6);
         let sql = format!(
             r#"
             SELECT
                 a.*,
                 r.name as rule_name,
+                r.query as rule_query,
                 -- A13 (NAN-1752): prefer the persisted TRUE match count; fall back
                 -- to the stored SAMPLE size for legacy NULL rows. See the note in
                 -- `list_filtered`.
@@ -1077,7 +1266,8 @@ impl AlertRepository {
                 ORDER BY alert_id, created_at DESC
             ) t ON t.alert_id = a.id
             WHERE ((a.created_at > $1) OR (a.created_at = $1 AND a.id > $2))
-              AND a.created_at <= $4{kind_sql}{scope_sql}
+              AND a.created_at <= $4
+              AND (a.rule_id IS NULL OR NOT (a.rule_id = ANY($5::uuid[]))){kind_sql}{scope_sql}
             ORDER BY a.created_at ASC, a.id ASC
             LIMIT $3
             "#
@@ -1086,7 +1276,8 @@ impl AlertRepository {
             .bind(after_timestamp)
             .bind(after_id)
             .bind(limit)
-            .bind(cutoff);
+            .bind(cutoff)
+            .bind(exclude_rule_ids);
         if let Some(denied) = &scope_bind {
             query = query.bind(denied);
         }
@@ -1223,6 +1414,64 @@ mod tests {
                 "windows_event_log".to_string(),
             ]
         );
+    }
+
+    /// Pure-OCSF events name their source in `metadata.log_source` (flat
+    /// dotted key or nested). They must stamp it, or the alert reads `'{}'`
+    /// and slips past per-source RBAC.
+    #[test]
+    fn distinct_source_types_reads_ocsf_metadata_log_source() {
+        let events = serde_json::json!([
+            {"class_uid": 3002, "metadata.log_source": " Okta_System_Log "},
+            {"class_uid": 1007, "metadata": {"log_source": "Windows_Sysmon", "version": "1.3.0"}},
+            {"class_uid": 4001, "metadata": {"log_source": 42}},
+            {"class_uid": 4001, "metadata": "not an object"}
+        ]);
+        assert_eq!(
+            distinct_source_types(&events),
+            vec!["okta_system_log".to_string(), "windows_sysmon".to_string()]
+        );
+    }
+
+    /// `metadata.log_source` is ingest-controlled like `source_type`: a sender
+    /// naming their source after the unresolved-provenance sentinel must not
+    /// get the sentinel stamped (it would hide their alerts from restricted
+    /// analysts).
+    #[test]
+    fn distinct_source_types_refuses_reserved_sentinel_from_ocsf_field() {
+        let sentinel = crate::auth::UNRESOLVED_SOURCE_SENTINEL;
+        let events = serde_json::json!([
+            {"metadata.log_source": sentinel},
+            {"metadata": {"log_source": sentinel}},
+            {"metadata": {"log_source": "aws_cloudtrail"}}
+        ]);
+        assert_eq!(distinct_source_types(&events), vec!["aws_cloudtrail".to_string()]);
+    }
+
+    #[test]
+    fn search_terms_escapes_like_wildcards_and_reads_alert_ids() {
+        assert_eq!(search_terms(None), (None, None));
+        assert_eq!(search_terms(Some("   ")), (None, None));
+        let (pattern, id) = search_terms(Some(" 50%_off\\ "));
+        assert_eq!(pattern.as_deref(), Some("%50\\%\\_off\\\\%"));
+        assert!(id.is_none());
+
+        let uuid = Uuid::now_v7();
+        let typeid = crate::typeid::encode(crate::typeid::alert::PREFIX, &uuid);
+        assert_eq!(search_terms(Some(&typeid)).1, Some(uuid));
+        assert_eq!(search_terms(Some(&uuid.to_string())).1, Some(uuid));
+        // Another resource's typeid is not an alert id.
+        let rule = crate::typeid::encode(crate::typeid::rule::PREFIX, &uuid);
+        assert_eq!(search_terms(Some(&rule)).1, None);
+    }
+
+    #[test]
+    fn alert_sort_defaults_to_newest_and_orders_deterministically() {
+        assert_eq!(AlertSort::default(), AlertSort::Newest);
+        assert_eq!(AlertSort::Newest.order_by_sql(), "a.created_at DESC, a.id DESC");
+        let sev = AlertSort::Severity.order_by_sql();
+        assert!(sev.starts_with("CASE a.severity WHEN 'critical' THEN 1"));
+        assert!(sev.ends_with("a.created_at DESC, a.id DESC"));
     }
 
     /// NAN-1800: producers whose events carry no source_type (observability /

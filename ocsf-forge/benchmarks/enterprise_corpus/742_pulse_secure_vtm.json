@@ -1,0 +1,24 @@
+{
+  "id": "pulse_secure_vtm",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Pulse Secure Virtual Traffic Manager",
+  "description": "Google SecOps [PULSE_SECURE_VTM] (SYSLOG) — Pulse Secure / Ivanti Virtual Traffic Manager (vTM) ADC syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:50:01 vtm-lb01.corp.internal zxtm[4120]: 2026-11-15T18:50:01Z vs=\"api-https-vs\" pool=\"api-backend-pool\" node=\"10.20.2.11:8443\" client_ip=\"198.51.100.51\" method=\"GET\" uri=\"/v1/catalog\" status=200 bytes=12480 response_time_ms=14 action=ALLOW",
+    "<134>Nov 15 18:50:29 vtm-lb01.corp.internal zxtm[4120]: 2026-11-15T18:50:29Z vs=\"api-https-vs\" pool=\"api-backend-pool\" node=\"10.20.2.12:8443\" client_ip=\"198.51.100.62\" method=\"POST\" uri=\"/v1/checkout\" status=201 bytes=4820 response_time_ms=28 action=ALLOW",
+    "<134>Nov 15 18:51:14 vtm-lb01.corp.internal zxtm[4120]: 2026-11-15T18:51:14Z vs=\"web-https-vs\" pool=\"web-backend-pool\" node=\"10.20.1.11:443\" client_ip=\"198.51.100.91\" method=\"GET\" uri=\"/admin/sql?id=1'--\" status=403 bytes=512 response_time_ms=2 action=BLOCK",
+    "<134>Nov 15 18:51:48 vtm-lb01.corp.internal zxtm[4120]: 2026-11-15T18:51:48Z vs=\"api-https-vs\" pool=\"api-backend-pool\" node=\"10.20.2.11:8443\" client_ip=\"192.0.2.84\" method=\"POST\" uri=\"/v1/auth\" status=429 bytes=256 response_time_ms=1 action=RATE_LIMIT",
+    "<134>Nov 15 18:52:22 vtm-lb01.corp.internal zxtm[4120]: 2026-11-15T18:52:22Z vs=\"web-https-vs\" pool=\"web-backend-pool\" node=\"10.20.1.12:443\" client_ip=\"203.0.113.44\" method=\"GET\" uri=\"/static/bundle.js\" status=200 bytes=94200 response_time_ms=8 action=ALLOW",
+    "<134>Nov 15 18:53:08 vtm-lb01.corp.internal zxtm[4120]: 2026-11-15T18:53:08Z vs=\"api-https-vs\" pool=\"api-backend-pool\" node=\"10.20.2.12:8443\" client_ip=\"198.51.100.77\" method=\"DELETE\" uri=\"/v1/users/1\" status=403 bytes=412 response_time_ms=3 action=DENY",
+    "<134>Nov 15 18:53:45 vtm-lb01.corp.internal zxtm[4120]: 2026-11-15T18:53:45Z vs=\"web-https-vs\" pool=\"web-backend-pool\" node=\"10.20.1.11:443\" client_ip=\"198.51.100.38\" method=\"GET\" uri=\"/healthz\" status=200 bytes=128 response_time_ms=4 action=ALLOW"
+  ]
+}

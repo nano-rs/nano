@@ -222,19 +222,25 @@ function ServicesList({ services, onOpen }: { services: ServiceSummary[]; onOpen
 function ServiceCard({ s, onOpen }: { s: ServiceSummary; onOpen: (svc: string) => void }) {
   const h = toDesignHealth(s.health);
   const errPct = s.error_rate * 100;
+  const errSeries = s.sparkline.some((p) => p.error_rate != null)
+    ? s.sparkline.map((p) => (p.error_rate ?? 0) * 100)
+    : [];
+  const p95Series = s.sparkline.some((p) => p.p95_ms != null)
+    ? s.sparkline.map((p) => p.p95_ms ?? 0)
+    : [];
   const metrics: Array<{ k: string; v: string; series: number[]; color: string; cls: string }> = [
     { k: 'rps', v: fmtRate(s.rate_per_sec), series: spark(s), color: 'var(--color-brand)', cls: 'text-fg' },
     {
       k: 'err',
       v: fmtPct(errPct),
-      series: spark(s),
+      series: errSeries,
       color: errPct >= 1 ? 'var(--color-danger)' : 'var(--color-fg-3)',
       cls: errPct >= 5 ? 'text-danger' : errPct >= 1 ? 'text-warn' : 'text-fg',
     },
     {
       k: 'p95',
       v: fmtMs(s.p95_ms),
-      series: spark(s),
+      series: p95Series,
       color: 'var(--color-brand)',
       cls: s.p95_ms >= 600 ? 'text-warn' : 'text-fg',
     },

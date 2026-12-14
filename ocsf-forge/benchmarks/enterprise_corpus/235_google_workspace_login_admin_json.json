@@ -1,0 +1,22 @@
+{
+  "id": "google_workspace_login_admin_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Google Workspace Login",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Google Workspace Login [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:01.112Z\",\"uniqueQualifier\":\"100001\",\"applicationName\":\"login\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"alice@corp.example.com\",\"profileId\":\"1001\"},\"ownerDomain\":\"corp.example.com\",\"ipAddress\":\"203.0.113.15\",\"events\":[{\"type\":\"login\",\"name\":\"login_success\",\"parameters\":[{\"name\":\"login_type\",\"value\":\"google_password\"},{\"name\":\"is_suspicious\",\"boolValue\":false},{\"name\":\"login_challenge_method\",\"multiValue\":[\"security_key\"]}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:05.224Z\",\"uniqueQualifier\":\"100002\",\"applicationName\":\"login\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"bob@corp.example.com\",\"profileId\":\"1002\"},\"ownerDomain\":\"corp.example.com\",\"ipAddress\":\"203.0.113.77\",\"events\":[{\"type\":\"login\",\"name\":\"login_failure\",\"parameters\":[{\"name\":\"login_failure_type\",\"value\":\"login_failure_invalid_password\"},{\"name\":\"is_suspicious\",\"boolValue\":true}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:10.336Z\",\"uniqueQualifier\":\"100003\",\"applicationName\":\"admin\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"alice@corp.example.com\",\"profileId\":\"1001\"},\"ownerDomain\":\"corp.example.com\",\"ipAddress\":\"203.0.113.10\",\"events\":[{\"type\":\"DELEGATED_ADMIN_SETTINGS\",\"name\":\"ASSIGN_ROLE\",\"parameters\":[{\"name\":\"ROLE_NAME\",\"value\":\"_SEED_ADMIN_ROLE\"},{\"name\":\"USER_EMAIL\",\"value\":\"charlie@corp.example.com\"}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:15.448Z\",\"uniqueQualifier\":\"100004\",\"applicationName\":\"login\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"eve@corp.example.com\",\"profileId\":\"1005\"},\"ownerDomain\":\"corp.example.com\",\"ipAddress\":\"192.0.2.88\",\"events\":[{\"type\":\"account_warning\",\"name\":\"suspicious_login\",\"parameters\":[{\"name\":\"affected_email_address\",\"value\":\"eve@corp.example.com\"},{\"name\":\"login_type\",\"value\":\"exchange\"}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:20.560Z\",\"uniqueQualifier\":\"100005\",\"applicationName\":\"admin\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"alice@corp.example.com\",\"profileId\":\"1001\"},\"ownerDomain\":\"corp.example.com\",\"ipAddress\":\"203.0.113.10\",\"events\":[{\"type\":\"USER_SETTINGS\",\"name\":\"SUSPEND_USER\",\"parameters\":[{\"name\":\"USER_EMAIL\",\"value\":\"eve@corp.example.com\"}]}]}",
+    "{\"kind\":\"admin#reports#activity\",\"id\":{\"time\":\"2026-11-28T14:22:25.672Z\",\"uniqueQualifier\":\"100006\",\"applicationName\":\"token\",\"customerId\":\"C01example\"},\"actor\":{\"email\":\"dave@corp.example.com\",\"profileId\":\"1004\"},\"ownerDomain\":\"corp.example.com\",\"ipAddress\":\"10.20.1.25\",\"events\":[{\"type\":\"authorize\",\"name\":\"authorize\",\"parameters\":[{\"name\":\"app_name\",\"value\":\"Calendar Sync Helper\"},{\"name\":\"client_id\",\"value\":\"cli-99102.example.com\"}]}]}"
+  ]
+}

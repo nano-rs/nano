@@ -619,15 +619,22 @@ fn timechart_useother(input: &str) -> ParseResult<'_, bool> {
 
 /// Parse duration: 1h, 5m, 30s, 1d
 pub(super) fn duration_fn(input: &str) -> ParseResult<'_, Duration> {
+    let orig = input;
     let (input, num) = map_res(digit1, |s: &str| s.parse::<u64>()).parse(input)?;
     let (input, unit) = one_of("smhdSMHD").parse(input)?;
 
-    let seconds = match unit.to_ascii_lowercase() {
-        's' => num,
-        'm' => num * 60,
-        'h' => num * 3600,
-        'd' => num * 86400,
+    let mult: u64 = match unit.to_ascii_lowercase() {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
         _ => unreachable!(),
+    };
+    let Some(seconds) = num.checked_mul(mult) else {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            orig,
+            nom::error::ErrorKind::Digit,
+        )));
     };
 
     Ok((input, Duration::from_secs(seconds)))

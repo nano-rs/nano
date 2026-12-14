@@ -1,0 +1,26 @@
+{
+  "id": "salesforce_commerce_cloud",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Salesforce Commerce Cloud",
+  "description": "Google SecOps [SALESFORCE_COMMERCE_CLOUD] (SYSLOG, JSON) — Salesforce B2C Commerce Cloud Business Manager and OCAPI audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    4002,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T16:00:05.042Z\",\"instance_id\":\"prd-01.commerce.corp.example\",\"realm\":\"abcd\",\"site_id\":\"StorefrontUS\",\"event_type\":\"BM_LOGIN_SUCCESS\",\"severity\":\"INFO\",\"user_login\":\"a.morgan@corp.example\",\"client_ip\":\"192.0.2.63\",\"request_id\":\"70b31762-ddf5-4131-a801-91566a0dcab1\",\"http_method\":\"POST\",\"request_uri\":\"/on/demandware.store/Sites-Site/default/ViewApplication-Login\",\"status_code\":200,\"message\":\"Business Manager login succeeded\"}",
+    "{\"timestamp\":\"2026-11-16T16:15:18.179Z\",\"instance_id\":\"prd-01.commerce.corp.example\",\"realm\":\"abcd\",\"site_id\":\"StorefrontUS\",\"event_type\":\"OCAPI_TOKEN_GRANT\",\"severity\":\"INFO\",\"user_login\":\"b.patel@corp.example\",\"client_ip\":\"192.0.2.77\",\"request_id\":\"30bbc291-ac84-4e70-a53d-35e9feca6779\",\"http_method\":\"POST\",\"request_uri\":\"/dw/oauth2/access_token\",\"status_code\":200,\"message\":\"Issued OCAPI client credentials token\"}",
+    "{\"timestamp\":\"2026-11-17T16:30:31.316Z\",\"instance_id\":\"prd-01.commerce.corp.example\",\"realm\":\"abcd\",\"site_id\":\"StorefrontUS\",\"event_type\":\"SITE_PREF_CHANGED\",\"severity\":\"WARN\",\"user_login\":\"c.rivera@corp.example\",\"client_ip\":\"192.0.2.91\",\"request_id\":\"1a164c60-3d70-4a6c-a67c-fd3e243b5d8e\",\"http_method\":\"PUT\",\"request_uri\":\"/s/-/dw/data/v24_5/sites/StorefrontUS/site_preferences\",\"status_code\":200,\"message\":\"Modified payment gateway webhook URL\"}",
+    "{\"timestamp\":\"2026-11-18T16:45:44.453Z\",\"instance_id\":\"prd-01.commerce.corp.example\",\"realm\":\"abcd\",\"site_id\":\"StorefrontUS\",\"event_type\":\"CODE_DEPLOY\",\"severity\":\"INFO\",\"user_login\":\"d.kim@corp.example\",\"client_ip\":\"192.0.2.104\",\"request_id\":\"f054e872-9d25-4dad-a134-85417fa92eb8\",\"http_method\":\"POST\",\"request_uri\":\"/on/demandware.servlet/webdav/Sites/Cartridges/v26_11\",\"status_code\":201,\"message\":\"Activated cartridge release v26_11\"}",
+    "{\"timestamp\":\"2026-11-19T16:01:57.590Z\",\"instance_id\":\"prd-01.commerce.corp.example\",\"realm\":\"abcd\",\"site_id\":\"StorefrontUS\",\"event_type\":\"BM_LOGIN_FAILED\",\"severity\":\"WARN\",\"user_login\":\"e.vance@corp.example\",\"client_ip\":\"192.0.2.118\",\"request_id\":\"958956f3-e38e-42b2-a49f-2635f84137a3\",\"http_method\":\"POST\",\"request_uri\":\"/on/demandware.store/Sites-Site/default/ViewApplication-Login\",\"status_code\":401,\"message\":\"Invalid credentials for admin user\"}",
+    "{\"timestamp\":\"2026-11-15T16:16:11.727Z\",\"instance_id\":\"prd-01.commerce.corp.example\",\"realm\":\"abcd\",\"site_id\":\"StorefrontUS\",\"event_type\":\"CUSTOMER_EXPORT\",\"severity\":\"INFO\",\"user_login\":\"f.okonkwo@corp.example\",\"client_ip\":\"192.0.2.131\",\"request_id\":\"efff64df-96ff-4fd3-ae61-e8ea745afebd\",\"http_method\":\"POST\",\"request_uri\":\"/s/-/dw/data/v24_5/jobs/ExportCustomerList/executions\",\"status_code\":202,\"message\":\"Started scheduled customer list export\"}",
+    "{\"timestamp\":\"2026-11-16T16:31:24.864Z\",\"instance_id\":\"prd-01.commerce.corp.example\",\"realm\":\"abcd\",\"site_id\":\"StorefrontUS\",\"event_type\":\"WAF_RULE_TRIGGERED\",\"severity\":\"ERROR\",\"user_login\":\"g.chen@corp.example\",\"client_ip\":\"192.0.2.149\",\"request_id\":\"ec73d8be-e6ad-45d6-a4ce-fc01ae5158a2\",\"http_method\":\"GET\",\"request_uri\":\"/on/demandware.store/Sites-US-Site/default/Search-Show\",\"status_code\":403,\"message\":\"Blocked SQL injection pattern in query parameter\"}"
+  ]
+}

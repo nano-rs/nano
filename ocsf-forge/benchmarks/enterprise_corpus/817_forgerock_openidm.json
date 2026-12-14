@@ -1,0 +1,25 @@
+{
+  "id": "forgerock_openidm",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Forgerock OpenIdM",
+  "description": "Google SecOps [FORGEROCK_OPENIDM] (JSON) — ForgeRock OpenIDM JSON identity management and provisioning audit logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"_id\":\"idm-evt-1001\",\"timestamp\":\"2026-11-15T10:30:00.125Z\",\"eventName\":\"activity\",\"transactionId\":\"tx-idm-1001\",\"userId\":\"alice@corp.example\",\"client\":{\"ip\":\"198.51.100.11\",\"port\":51400},\"server\":{\"ip\":\"10.10.2.20\",\"port\":8443},\"http\":{\"request\":{\"method\":\"POST\",\"path\":\"/openidm/managed/user\"}},\"response\":{\"status\":\"SUCCESSFUL\",\"statusCode\":\"201\",\"elapsedTime\":14},\"roles\":[\"openidm-authorized\"]}",
+    "{\"_id\":\"idm-evt-1002\",\"timestamp\":\"2026-11-15T10:33:00.125Z\",\"eventName\":\"activity\",\"transactionId\":\"tx-idm-1002\",\"userId\":\"bob@corp.example\",\"client\":{\"ip\":\"198.51.100.12\",\"port\":51401},\"server\":{\"ip\":\"10.10.2.20\",\"port\":8443},\"http\":{\"request\":{\"method\":\"PATCH\",\"path\":\"/openidm/managed/user/bob\"}},\"response\":{\"status\":\"SUCCESSFUL\",\"statusCode\":\"200\",\"elapsedTime\":17},\"roles\":[\"openidm-authorized\"]}",
+    "{\"_id\":\"idm-evt-1003\",\"timestamp\":\"2026-11-15T10:36:00.125Z\",\"eventName\":\"access\",\"transactionId\":\"tx-idm-1003\",\"userId\":\"carol@corp.example\",\"client\":{\"ip\":\"198.51.100.13\",\"port\":51402},\"server\":{\"ip\":\"10.10.2.20\",\"port\":8443},\"http\":{\"request\":{\"method\":\"GET\",\"path\":\"/openidm/managed/user/carol\"}},\"response\":{\"status\":\"SUCCESSFUL\",\"statusCode\":\"200\",\"elapsedTime\":20},\"roles\":[\"openidm-authorized\"]}",
+    "{\"_id\":\"idm-evt-1004\",\"timestamp\":\"2026-11-15T10:39:00.125Z\",\"eventName\":\"activity\",\"transactionId\":\"tx-idm-1004\",\"userId\":\"dave@corp.example\",\"client\":{\"ip\":\"198.51.100.14\",\"port\":51403},\"server\":{\"ip\":\"10.10.2.20\",\"port\":8443},\"http\":{\"request\":{\"method\":\"DELETE\",\"path\":\"/openidm/managed/user/temp01\"}},\"response\":{\"status\":\"SUCCESSFUL\",\"statusCode\":\"200\",\"elapsedTime\":23},\"roles\":[\"openidm-authorized\"]}",
+    "{\"_id\":\"idm-evt-1005\",\"timestamp\":\"2026-11-15T10:42:00.125Z\",\"eventName\":\"authentication\",\"transactionId\":\"tx-idm-1005\",\"userId\":\"eve@corp.example\",\"client\":{\"ip\":\"198.51.100.15\",\"port\":51404},\"server\":{\"ip\":\"10.10.2.20\",\"port\":8443},\"http\":{\"request\":{\"method\":\"POST\",\"path\":\"/openidm/authentication\"}},\"response\":{\"status\":\"FAILED\",\"statusCode\":\"401\",\"elapsedTime\":26},\"roles\":[\"openidm-authorized\"]}",
+    "{\"_id\":\"idm-evt-1006\",\"timestamp\":\"2026-11-15T10:45:00.125Z\",\"eventName\":\"activity\",\"transactionId\":\"tx-idm-1006\",\"userId\":\"frank@corp.example\",\"client\":{\"ip\":\"198.51.100.16\",\"port\":51405},\"server\":{\"ip\":\"10.10.2.20\",\"port\":8443},\"http\":{\"request\":{\"method\":\"PUT\",\"path\":\"/openidm/managed/role/finance\"}},\"response\":{\"status\":\"SUCCESSFUL\",\"statusCode\":\"200\",\"elapsedTime\":29},\"roles\":[\"openidm-authorized\"]}",
+    "{\"_id\":\"idm-evt-1007\",\"timestamp\":\"2026-11-15T10:48:00.125Z\",\"eventName\":\"sync\",\"transactionId\":\"tx-idm-1007\",\"userId\":\"grace@corp.example\",\"client\":{\"ip\":\"198.51.100.17\",\"port\":51406},\"server\":{\"ip\":\"10.10.2.20\",\"port\":8443},\"http\":{\"request\":{\"method\":\"POST\",\"path\":\"/openidm/recon\"}},\"response\":{\"status\":\"SUCCESSFUL\",\"statusCode\":\"200\",\"elapsedTime\":32},\"roles\":[\"openidm-authorized\"]}"
+  ]
+}

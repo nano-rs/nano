@@ -1,0 +1,25 @@
+{
+  "id": "cyberark_epm",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "CyberArk Endpoint Privilege Manager (EPM)",
+  "description": "Google SecOps [CYBERARK_EPM] (JSON) — CyberArk Endpoint Privilege Manager JSON elevation and application control events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3003,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"eventId\":\"epm-44100\",\"eventType\":\"Elevate\",\"arrivalTime\":\"2026-11-15T09:10:00Z\",\"agentId\":\"ag-44100\",\"computerName\":\"WKST-011\",\"userName\":\"CORP\\\\alice\",\"fileName\":\"installer_pkg.msi\",\"filePath\":\"C:\\\\Users\\\\alice\\\\Downloads\\\\installer_pkg.msi\",\"publisher\":\"Verified Corp Publisher\",\"policyName\":\"Allow Signed Installers\",\"action\":\"Allow\",\"justification\":\"Quarterly tool update\",\"sourceIp\":\"10.14.2.11\"}",
+    "{\"eventId\":\"epm-44101\",\"eventType\":\"Block\",\"arrivalTime\":\"2026-11-15T09:13:00Z\",\"agentId\":\"ag-44101\",\"computerName\":\"WKST-012\",\"userName\":\"CORP\\\\bob\",\"fileName\":\"untrusted_tool.exe\",\"filePath\":\"C:\\\\Users\\\\bob\\\\Downloads\\\\untrusted_tool.exe\",\"publisher\":\"Unknown\",\"policyName\":\"Block Unsigned Binaries\",\"action\":\"Block\",\"justification\":\"Blocked unsigned executable\",\"sourceIp\":\"10.14.2.12\"}",
+    "{\"eventId\":\"epm-44102\",\"eventType\":\"Elevate\",\"arrivalTime\":\"2026-11-15T09:16:00Z\",\"agentId\":\"ag-44102\",\"computerName\":\"WKST-013\",\"userName\":\"CORP\\\\carol\",\"fileName\":\"vpn_client_setup.exe\",\"filePath\":\"C:\\\\Users\\\\carol\\\\Downloads\\\\vpn_client_setup.exe\",\"publisher\":\"Verified Corp Publisher\",\"policyName\":\"IT Approved Tools\",\"action\":\"Allow\",\"justification\":\"VPN upgrade\",\"sourceIp\":\"10.14.2.13\"}",
+    "{\"eventId\":\"epm-44103\",\"eventType\":\"Audit\",\"arrivalTime\":\"2026-11-15T09:19:00Z\",\"agentId\":\"ag-44103\",\"computerName\":\"WKST-014\",\"userName\":\"CORP\\\\dave\",\"fileName\":\"powershell.exe\",\"filePath\":\"C:\\\\Users\\\\dave\\\\Downloads\\\\powershell.exe\",\"publisher\":\"Unknown\",\"policyName\":\"Monitor Script Hosts\",\"action\":\"Audit\",\"justification\":\"Administrative diagnostic script\",\"sourceIp\":\"10.14.2.14\"}",
+    "{\"eventId\":\"epm-44104\",\"eventType\":\"Block\",\"arrivalTime\":\"2026-11-15T09:22:00Z\",\"agentId\":\"ag-44104\",\"computerName\":\"WKST-015\",\"userName\":\"CORP\\\\eve\",\"fileName\":\"remote_viewer.exe\",\"filePath\":\"C:\\\\Users\\\\eve\\\\Downloads\\\\remote_viewer.exe\",\"publisher\":\"Unknown\",\"policyName\":\"Restrict Remote Access\",\"action\":\"Block\",\"justification\":\"Unauthorized remote tool\",\"sourceIp\":\"10.14.2.15\"}",
+    "{\"eventId\":\"epm-44105\",\"eventType\":\"Elevate\",\"arrivalTime\":\"2026-11-15T09:25:00Z\",\"agentId\":\"ag-44105\",\"computerName\":\"WKST-016\",\"userName\":\"CORP\\\\frank\",\"fileName\":\"printer_driver.exe\",\"filePath\":\"C:\\\\Users\\\\frank\\\\Downloads\\\\printer_driver.exe\",\"publisher\":\"Verified Corp Publisher\",\"policyName\":\"Hardware Driver Policy\",\"action\":\"Allow\",\"justification\":\"Office printer driver\",\"sourceIp\":\"10.14.2.16\"}",
+    "{\"eventId\":\"epm-44106\",\"eventType\":\"CredentialProtection\",\"arrivalTime\":\"2026-11-15T09:28:00Z\",\"agentId\":\"ag-44106\",\"computerName\":\"WKST-017\",\"userName\":\"CORP\\\\grace\",\"fileName\":\"lsass_probe.exe\",\"filePath\":\"C:\\\\Users\\\\grace\\\\Downloads\\\\lsass_probe.exe\",\"publisher\":\"Unknown\",\"policyName\":\"Credential Guard Policy\",\"action\":\"Block\",\"justification\":\"Blocked credential access attempt\",\"sourceIp\":\"10.14.2.17\"}"
+  ]
+}

@@ -89,7 +89,7 @@ impl EvictorBand {
 /// The used fraction at which `component`'s volume warns.
 pub fn warn_fraction_for(component: DiskComponent, band: &EvictorBand) -> f64 {
     match component {
-        DiskComponent::Clickhouse => band.clickhouse_warn_fraction(),
+        DiskComponent::Clickhouse | DiskComponent::Nanostore => band.clickhouse_warn_fraction(),
         _ => DISK_WARN_FRACTION,
     }
 }
@@ -163,6 +163,7 @@ pub fn classify_usage_from(fraction: f64, warn: f64) -> DiskLevel {
 #[serde(rename_all = "snake_case")]
 pub enum DiskComponent {
     Clickhouse,
+    Nanostore,
     Postgres,
     VectorBuffer,
 }
@@ -171,6 +172,7 @@ impl DiskComponent {
     pub fn as_str(self) -> &'static str {
         match self {
             DiskComponent::Clickhouse => "clickhouse",
+            DiskComponent::Nanostore => "nanostore",
             DiskComponent::Postgres => "postgres",
             DiskComponent::VectorBuffer => "vector_buffer",
         }
@@ -179,6 +181,7 @@ impl DiskComponent {
     pub fn label(self) -> &'static str {
         match self {
             DiskComponent::Clickhouse => "ClickHouse disk",
+            DiskComponent::Nanostore => "nano/spool disk",
             DiskComponent::Postgres => "PostgreSQL volume",
             DiskComponent::VectorBuffer => "Vector disk buffers",
         }
@@ -257,14 +260,36 @@ impl DiskVolumeHealth {
         )
     }
 
-    /// `ClickHouse disk default on ch-0`.
+    /// `ClickHouse disk default on ch-0` (or `nano/spool disk` in zero-ClickHouse mode).
     pub fn display_name(&self) -> String {
-        let mut s = format!("{} {}", self.component.label(), self.name);
+        let mut s = if matches!(self.component, DiskComponent::Clickhouse | DiskComponent::Nanostore)
+            && (self.name.eq_ignore_ascii_case("nanostore")
+                || self.name.eq_ignore_ascii_case("nano/spool"))
+        {
+            "nano/spool disk".to_string()
+        } else {
+            format!("{} {}", self.component.label(), self.name)
+        };
         if let Some(host) = &self.host {
             s.push_str(" on ");
             s.push_str(host);
         }
         s
+    }
+
+    /// Pre-upgrade volume keys for volumes whose `DiskComponent` variant or
+    /// display volume name changed, so 6h forecast sample windows and active
+    /// health alerts transition seamlessly across upgrades.
+    pub fn legacy_keys(&self) -> &'static [&'static str] {
+        if self.component == DiskComponent::Nanostore && self.host.is_none() {
+            if self.name == "nano/spool" {
+                return &["nanostore:-:nanostore", "clickhouse:-:nanostore"];
+            }
+            if self.name == "nanostore" {
+                return &["clickhouse:-:nanostore"];
+            }
+        }
+        &[]
     }
 }
 
@@ -390,11 +415,11 @@ pub fn apply_forecast(volume: &mut DiskVolumeHealth, samples: &[(DateTime<Utc>, 
         return;
     };
     let full_fraction = match volume.component {
-        DiskComponent::Clickhouse => band.pause.clamp(0.0, 1.0),
+        DiskComponent::Clickhouse | DiskComponent::Nanostore => band.pause.clamp(0.0, 1.0),
         _ => 1.0,
     };
     // Bytes left until "full". To 100 %: the reported free bytes, as before
-    // (a PostgreSQL volume on the ClickHouse filesystem reports only its own
+    // (a PostgreSQL volume on the primary data filesystem reports only its own
     // used bytes, so total - used would be wrong). To the pause threshold:
     // from the disk's total and used bytes.
     let free = match (full_fraction >= 1.0, volume.free_bytes, volume.total_bytes, volume.used_bytes) {
@@ -404,7 +429,7 @@ pub fn apply_forecast(volume: &mut DiskVolumeHealth, samples: &[(DateTime<Utc>, 
     };
     let hours = hours_to_full(free, growth);
     let escalate_floor = match volume.component {
-        DiskComponent::Clickhouse => band.high,
+        DiskComponent::Clickhouse | DiskComponent::Nanostore => band.high,
         _ => DISK_WARN_FRACTION,
     };
     let escalate = matches!(volume.level, DiskLevel::Ok | DiskLevel::Warning)
@@ -506,6 +531,22 @@ pub fn apply_forecasts(
     for v in report.volumes.iter_mut() {
         let Some(used) = v.used_bytes else { continue };
         let mut series = samples.get(&v.key()).cloned().unwrap_or_default();
+        // Preserve 6h forecast continuity across upgrades from pre-`DiskComponent::Nanostore`
+        // (`clickhouse:-:nanostore`) and pre-rename (`nanostore:-:nanostore`) releases.
+        let legacy_keys = v.legacy_keys();
+        if !legacy_keys.is_empty() {
+            let mut merged = false;
+            for old_key in legacy_keys {
+                if let Some(legacy) = samples.get(*old_key) {
+                    series.extend(legacy.iter().copied());
+                    merged = true;
+                }
+            }
+            if merged {
+                series.sort_by_key(|(t, _)| *t);
+                series.dedup_by_key(|(t, _)| *t);
+            }
+        }
         series.retain(|(t, _)| *t < now);
         series.push((now, used));
         apply_forecast(v, &series, band);
@@ -736,18 +777,26 @@ pub fn postgres_volume(
     };
     match (capacity, clickhouse_local) {
         (PostgresCapacity::SharesClickHouseDisk, Some(ch)) => {
+            let shared_fs = if ch.component == DiskComponent::Nanostore
+                || ch.name.eq_ignore_ascii_case("nanostore")
+                || ch.name.eq_ignore_ascii_case("nano/spool")
+            {
+                "nano/spool"
+            } else {
+                "ClickHouse"
+            };
             v.shared_with = Some(ch.key());
             v.total_bytes = ch.total_bytes;
             v.free_bytes = ch.free_bytes;
             v.usage_fraction = ch.usage_fraction;
             v.level = ch.level;
             v.detail = format!(
-                "{sizes}; shares the ClickHouse filesystem, usage is that filesystem's ({})",
+                "{sizes}; shares the {shared_fs} filesystem, usage is that filesystem's ({})",
                 ch.usage_fraction.map(pct).unwrap_or_else(|| "unknown".into())
             );
         }
         (PostgresCapacity::SharesClickHouseDisk, None) => {
-            v.detail = format!("{sizes}; the shared ClickHouse filesystem could not be read");
+            v.detail = format!("{sizes}; the shared data filesystem could not be read");
         }
         (PostgresCapacity::VolumeBytes(total), _) => {
             let usage = fraction(own, *total);

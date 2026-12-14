@@ -7,17 +7,19 @@
  *
  * The token is bound to the source and decides it: every event sent with it
  * lands there over HEC, HTTP JSON or OTLP, whatever source type the sender
- * declares, and before any parser is published. The token lives only in this
- * component's state: never in React Query, storage or the URL.
+ * declares, and before any parser is published. Freshly issued tokens are kept
+ * in tab-scoped JS heap memory (`recent-issued-tokens.ts`, 15 min TTL — never
+ * localStorage, URL, or DB) so an accidental mouse Back click doesn't lose the
+ * key, and the operator can click "Re-show key" or "Forget key" cleanly.
  *
  * `linear` (the Add source Connect step) renders main's fixed order: create a
- * credential → send data with it → first events. Otherwise (Log Source detail)
- * it is a form with the token, snippets and first-event checklist below.
+ * credential → send data with it → first events + live auto-parse. Otherwise
+ * (Log Source detail) it is a form with the token, snippets and checklist below.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, KeyRound } from 'lucide-react';
+import { AlertTriangle, Eye, KeyRound, Trash2 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { Button } from '@/components/ui/button';
@@ -36,13 +38,21 @@ import {
 } from '@/lib/add-data-sources';
 import { describeIngestCredentialError, type IngestCredentialProblem } from '@/lib/ingest-credential-errors';
 import { issueIngestCredential, type IssuedCredential } from '@/lib/ingest-credential-issuance';
+import {
+  forgetRecentToken,
+  getRecentIssuedTokens,
+  markRecentTokenCopied,
+  rememberIssuedToken,
+  setRecentTokenHidden,
+  type RecentIssuedToken,
+} from '@/lib/recent-issued-tokens';
 import { firstEventFacts } from '@/lib/first-event';
 import { cn } from '@/lib/utils';
 import { authHeader, connectStage, type ConnectStage } from '@/lib/connect-stage';
 import { ConnectStep, type ConnectStepState } from './ConnectStep';
 import { CopyButton } from './CopyButton';
 import { IngestEndpointCard } from './IngestEndpointCard';
-import { FirstEventPanel } from './FirstEventPanel';
+import { FirstEventPanel, type FirstEventAutoParseHandoff } from './FirstEventPanel';
 import { OneTimeToken } from './OneTimeToken';
 import { SenderSnippets } from './SenderSnippets';
 import { Term } from '@/components/ui/term';
@@ -50,7 +60,7 @@ import { Term } from '@/components/ui/term';
 /** Issuing an ingest token is a token-management action on this product. */
 export const ISSUE_TOKEN_PERMISSION = 'settings:system';
 
-type Shown = IssuedCredential & { copied: boolean; issuedAt: string };
+type Shown = Pick<RecentIssuedToken, keyof IssuedCredential | 'copied' | 'hidden' | 'issuedAt'>;
 
 /** A copied token whose first event the panel is waiting for. */
 type Watched = { requestId: string; credentialId: string; issuedAt: string; sourceSlugs: string[] };
@@ -63,6 +73,7 @@ function headerProtocol(protocol: string): 'hec' | 'http' | 'otlp' {
 export function IssueCredentialPanel({
   endpoint,
   source,
+  sourceName,
   logSourceId,
   initialProtocol,
   linear = false,
@@ -70,12 +81,17 @@ export function IssueCredentialPanel({
   onIssued,
   onBusyChange,
   onStageChange,
+  onReviewParser,
+  onFinishToSearch,
+  onSearchableChange,
   signal,
   searchField,
 }: {
   endpoint: IngestEndpoint;
   /** The source the token is bound to. */
   source: AddDataSource;
+  /** Human-readable display name for agent bundle handoff. */
+  sourceName?: string;
   /** The log source to bind (defaults to `source.logSource.id`). */
   logSourceId?: string;
   initialProtocol?: DirectProtocol;
@@ -90,6 +106,12 @@ export function IssueCredentialPanel({
   searchField?: string;
   /** Called after a token was issued (e.g. to refresh the token list). */
   onIssued?: (credential: Pick<IssuedCredential, 'requestId' | 'credentialId'>) => void;
+  /** Hands captured samples and synthesized VRL into the VRL editor. */
+  onReviewParser?: (handoff: FirstEventAutoParseHandoff) => void;
+  /** Finishes onboarding and opens Search scoped to this source. */
+  onFinishToSearch?: (searchHref: string) => void;
+  /** Notifies parent when an embedded FirstEventPanel has searchable events & active actions. */
+  onSearchableChange?: (searchable: boolean) => void;
 }) {
   const { hasPermission } = useAuth();
   const queryClient = useQueryClient();
@@ -112,11 +134,43 @@ export function IssueCredentialPanel({
 
   const [problem, setProblem] = useState<IngestCredentialProblem | null>(null);
   const [busy, setBusy] = useState(false);
-  const [shown, setShown] = useState<Shown[]>([]);
-  // The latest token this panel issued: the Send step is built from it.
-  const [latest, setLatest] = useState<Omit<Shown, 'token' | 'copied'> | null>(null);
-  // The first-event checklist starts once a token is copied and outlives dismissing it.
-  const [watched, setWatched] = useState<Watched[]>([]);
+
+  // Hydrate any freshly issued tokens for this log source from tab memory so
+  // an accidental Back/Forward navigation never loses the newly minted key.
+  const initialRecent = bindId ? getRecentIssuedTokens(bindId) : [];
+  const [shown, setShown] = useState<Shown[]>(() => initialRecent);
+  const [latest, setLatest] = useState<Omit<Shown, 'token' | 'copied' | 'hidden'> | null>(() => {
+    const first = initialRecent[0];
+    if (!first) return null;
+    const { token: _t, copied: _c, hidden: _h, ...rest } = first;
+    void _t; void _c; void _h;
+    return rest;
+  });
+  const [watched, setWatched] = useState<Watched[]>(() =>
+    initialRecent
+      .filter((e) => linear || e.copied)
+      .map((e) => ({ requestId: e.requestId, credentialId: e.credentialId, issuedAt: e.issuedAt, sourceSlugs: e.sourceSlugs })),
+  );
+
+  // Re-hydrate if bindId changes (e.g. resuming a draft asynchronously).
+  const hydratedBindIdRef = useRef<string | undefined>(bindId);
+  useEffect(() => {
+    if (!bindId || hydratedBindIdRef.current === bindId) return;
+    hydratedBindIdRef.current = bindId;
+    const recent = getRecentIssuedTokens(bindId);
+    if (recent.length === 0) return;
+    setShown(recent);
+    const { token: _t, copied: _c, hidden: _h, ...rest } = recent[0];
+    void _t; void _c; void _h;
+    setLatest(rest);
+    setWatched(
+      recent
+        .filter((e) => linear || e.copied)
+        .map((e) => ({ requestId: e.requestId, credentialId: e.credentialId, issuedAt: e.issuedAt, sourceSlugs: e.sourceSlugs })),
+    );
+    if (recent.some((e) => e.copied || e.hidden)) onTokenSaved?.();
+  }, [bindId, linear, onTokenSaved]);
+
   const watch = useCallback((cred: Shown) => {
     setWatched((prev) =>
       prev.some((w) => w.requestId === cred.requestId)
@@ -132,8 +186,10 @@ export function IssueCredentialPanel({
   const labelValid = trimmedLabel.length > 0 && trimmedLabel.length <= 128;
   const canIssue = canIssueToken && !busy && labelValid && !blocked && !!bindId;
 
+  const visibleShown = shown.filter((s) => !s.hidden);
+
   // Leaving now would lose a token that was never copied.
-  const unsaved = shown.some((s) => !s.copied);
+  const unsaved = visibleShown.some((s) => !s.copied);
   useEffect(() => {
     if (!unsaved) return;
     const handler = (e: BeforeUnloadEvent) => {
@@ -155,11 +211,13 @@ export function IssueCredentialPanel({
         logSourceId: bindId,
         sourceSlug: source.slug,
       });
-      // A new token never replaces one still on screen: they stack until each is dismissed.
-      const shownCredential: Shown = { ...credential, copied: false, issuedAt: new Date().toISOString() };
+      const issuedAt = new Date().toISOString();
+      const stored = rememberIssuedToken(bindId, credential, { issuedAt, copied: false, hidden: false });
+      const shownCredential: Shown = { ...stored };
+      // A new token never replaces one still on screen: they stack until each is hidden/forgotten.
       setShown((prev) => [shownCredential, ...prev]);
-      const { token: _token, copied: _copied, ...rest } = shownCredential;
-      void _token; void _copied;
+      const { token: _token, copied: _copied, hidden: _hidden, ...rest } = shownCredential;
+      void _token; void _copied; void _hidden;
       setLatest(rest);
       if (linear) watch(shownCredential);
       labelTouched.current = false;
@@ -194,8 +252,13 @@ export function IssueCredentialPanel({
         credentialId={w.credentialId}
         issuedAt={w.issuedAt}
         sourceSlugs={w.sourceSlugs}
+        sourceName={sourceName}
         parserHref={parserHref}
         searchField={searchField}
+        autoParse={linear}
+        onReviewParser={onReviewParser}
+        onFinishToSearch={onFinishToSearch}
+        onSearchableChange={onSearchableChange}
       />
     ) : null;
 
@@ -269,7 +332,7 @@ export function IssueCredentialPanel({
       <div className="flex items-center gap-2">
         <Button size="sm" className={cn('h-8 gap-1.5 text-[11.5px]', linear && 'shadow-none')} disabled={!canIssue} onClick={() => void issue()}>
           {busy ? <LoadingIcon className="w-3.5 h-3.5" /> : <KeyRound className="w-3.5 h-3.5" strokeWidth={1.5} />}
-          {problem && !problem.terminal ? 'Try again' : shown.length > 0 ? 'Issue another token' : 'Issue token'}
+          {problem && !problem.terminal ? 'Try again' : visibleShown.length > 0 ? 'Issue another token' : 'Issue token'}
         </Button>
         {busy && <span className="text-[11px] text-muted-foreground" role="status">Issuing…</span>}
         {!canIssueToken && (
@@ -282,23 +345,77 @@ export function IssueCredentialPanel({
   );
 
   const tokenSaved = (cred: Shown) => {
+    if (bindId) markRecentTokenCopied(bindId, cred.requestId);
     setShown((prev) => prev.map((s) => (s.requestId === cred.requestId ? { ...s, copied: true } : s)));
     watch(cred);
     onTokenSaved?.();
   };
+
+  const hideToken = (cred: Shown) => {
+    if (bindId) setRecentTokenHidden(bindId, cred.requestId, true);
+    setShown((prev) => prev.map((s) => (s.requestId === cred.requestId ? { ...s, hidden: true } : s)));
+    onTokenSaved?.();
+  };
+
+  const reshowToken = (requestId: string) => {
+    if (bindId) setRecentTokenHidden(bindId, requestId, false);
+    setShown((prev) => prev.map((s) => (s.requestId === requestId ? { ...s, hidden: false } : s)));
+  };
+
+  const forgetToken = (requestId: string) => {
+    if (bindId) forgetRecentToken(bindId, requestId);
+    setShown((prev) => prev.filter((s) => s.requestId !== requestId));
+  };
+
   const tokenCard = (cred: Shown) => (
     <OneTimeToken
       key={cred.requestId}
       credential={cred}
       copied={cred.copied}
       onCopied={() => tokenSaved(cred)}
-      onDismiss={() => { setShown((prev) => prev.filter((s) => s.requestId !== cred.requestId)); onTokenSaved?.(); }}
+      onDismiss={() => hideToken(cred)}
     />
+  );
+
+  const hiddenRecallBar = (cred: Shown) => (
+    <div
+      key={cred.requestId}
+      className="flex items-center gap-2 rounded-md border border-border bg-background/60 px-3 h-8 text-[11px] text-muted-foreground"
+      data-testid="hidden-token-recall"
+    >
+      <KeyRound className="w-3 h-3 text-emerald-500 shrink-0" strokeWidth={1.5} />
+      <span className="truncate">
+        Token <span className="font-mono text-[10.5px] text-foreground/85">{cred.label}</span> ({cred.tokenPrefix}…) is ready.
+      </span>
+      <span className="flex-1" />
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-6 px-2 text-[10.5px] gap-1 shadow-none"
+        data-testid="reshow-token-btn"
+        onClick={() => reshowToken(cred.requestId)}
+      >
+        <Eye className="w-3 h-3" strokeWidth={1.5} />
+        Re-show key
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-6 px-1.5 text-[10.5px] text-muted-foreground hover:text-destructive"
+        data-testid="forget-token-btn"
+        title="Clear key from this browser tab"
+        onClick={() => forgetToken(cred.requestId)}
+      >
+        <Trash2 className="w-3 h-3" strokeWidth={1.5} />
+      </Button>
+    </div>
   );
 
   if (linear) {
     const sendProtocol = latest?.protocol ?? protocol;
-    const onScreenCredential = latest ? shown.find((s) => s.requestId === latest.requestId) : undefined;
+    const onScreenCredential = latest ? visibleShown.find((s) => s.requestId === latest.requestId) : undefined;
     const onScreenToken = onScreenCredential?.token;
     const header = authHeader(headerProtocol(sendProtocol), onScreenToken);
     const step1: { state: ConnectStepState; status: string } =
@@ -312,7 +429,8 @@ export function IssueCredentialPanel({
           <ConnectStep n={1} title="Create a credential" testId="connect-step-credential" {...step1}>
             {issued ? (
               <>
-                {shown.map(tokenCard)}
+                {visibleShown.map(tokenCard)}
+                {shown.filter((s) => s.hidden).map(hiddenRecallBar)}
                 {shown.length === 0 && latest && (
                   <div className="text-[11px] text-muted-foreground">
                     Token <span className="font-mono text-[10.5px] text-foreground/80">{latest.label}</span> is ready.
@@ -369,15 +487,21 @@ export function IssueCredentialPanel({
   return (
     <div className="space-y-3" data-testid="issue-credential-panel">
       {form}
-      {shown.map((cred) => (
+      {visibleShown.map((cred) => (
         <div key={cred.requestId} className="space-y-2">
           {tokenCard(cred)}
           <SenderSnippets endpoint={endpoint} protocol={cred.protocol} label={cred.label} token={cred.token} />
           {watched.filter((w) => w.requestId === cred.requestId).map(renderFirstEvent)}
         </div>
       ))}
+      {shown.filter((s) => s.hidden).map((cred) => (
+        <div key={cred.requestId} className="space-y-2">
+          {hiddenRecallBar(cred)}
+          {watched.filter((w) => w.requestId === cred.requestId).map(renderFirstEvent)}
+        </div>
+      ))}
 
-      {/* Tokens already dismissed keep their checklist. */}
+      {/* Tokens already forgotten keep their checklist. */}
       {watched.filter((w) => !shown.some((s) => s.requestId === w.requestId)).map(renderFirstEvent)}
     </div>
   );

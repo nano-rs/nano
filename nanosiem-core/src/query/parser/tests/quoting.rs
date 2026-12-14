@@ -123,6 +123,109 @@ fn spl_escaped_recovery_repairs_every_rex_stage_in_one_pipeline() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// rex follows Splunk double-layer escaping
+// ---------------------------------------------------------------------------
+//
+// In a double-quoted SPL `rex "..."`, the string parser collapses `\\` to `\`
+// first and PCRE parses what is left. So `\\d+` and `\d+` both hand `\d+` to
+// the regex engine, and a literal backslash in the data needs `\\\\`.
+
+/// ClickHouse SQL for a query on the OCSF profile.
+fn rex_sql(npl: &str) -> String {
+    use crate::query::clickhouse_sql_gen::ClickHouseSqlGenerator;
+    use crate::query::TimeRange;
+    use crate::schema::OcsfProfile;
+    let q = parse_query(npl).unwrap_or_else(|e| panic!("{npl} must parse: {e:?}"));
+    let tr = TimeRange {
+        start: "2026-10-08T00:00:00Z".parse().unwrap(),
+        end: "2026-10-08T01:00:00Z".parse().unwrap(),
+    };
+    ClickHouseSqlGenerator::new()
+        .with_profile(std::sync::Arc::new(OcsfProfile::new()))
+        .generate(&q, &tr)
+        .unwrap_or_else(|e| panic!("{npl} must generate SQL: {e}"))
+}
+
+#[test]
+fn rex_double_and_single_backslash_digit_class_both_reach_the_regex_as_one() {
+    let doubled = rex_pattern(r#"* | rex field=message "id=(?<n>\\d+)""#);
+    let single = rex_pattern(r#"* | rex field=message "id=(?<n>\d+)""#);
+    assert_eq!(doubled, r"id=(?<n>\d+)");
+    assert_eq!(single, r"id=(?<n>\d+)");
+    let re = regex::Regex::new(&doubled).expect("valid regex");
+    assert_eq!(
+        re.captures("id=4625").and_then(|c| c.name("n")).map(|m| m.as_str()),
+        Some("4625")
+    );
+    // Both spellings produce the same SQL. The SQL literal doubles the
+    // backslash once, so ClickHouse's regex sees `\d+`.
+    let sql_doubled = rex_sql(r#"* | rex field=message "id=(?<n>\\d+)""#);
+    let sql_single = rex_sql(r#"* | rex field=message "id=(?<n>\d+)""#);
+    assert_eq!(sql_doubled, sql_single);
+    assert!(sql_doubled.contains(r"'id=(\\d+)'"), "{sql_doubled}");
+}
+
+#[test]
+fn rex_quadruple_backslash_is_a_literal_backslash_for_domain_user() {
+    let npl = r#"* | rex field=user "(?P<domain>[^\\\\]+)\\\\(?P<username>.+)""#;
+    let pat = rex_pattern(npl);
+    assert_eq!(pat, r"(?P<domain>[^\\]+)\\(?P<username>.+)");
+    let re = regex::Regex::new(&pat).expect("parsed rex pattern must be a valid regex");
+    let caps = re.captures(r"CORP\alice").expect("must match DOMAIN\\user");
+    assert_eq!(caps.name("domain").map(|m| m.as_str()), Some("CORP"));
+    assert_eq!(caps.name("username").map(|m| m.as_str()), Some("alice"));
+    let sql = rex_sql(npl);
+    assert!(sql.contains(r"'([^\\\\]+)\\\\(.+)'"), "{sql}");
+}
+
+#[test]
+fn rex_unc_path_needs_four_backslashes_per_literal_backslash() {
+    // Data `\\server\share`: two literal backslashes, then one.
+    let npl = r#"* | rex field=file.path "\\\\\\\\(?<host>[^\\\\]+)\\\\(?<share>[^\\\\]+)""#;
+    let pat = rex_pattern(npl);
+    assert_eq!(pat, r"\\\\(?<host>[^\\]+)\\(?<share>[^\\]+)");
+    let re = regex::Regex::new(&pat).expect("valid regex");
+    let caps = re.captures(r"\\fs01\finance").expect("must match a UNC path");
+    assert_eq!(caps.name("host").map(|m| m.as_str()), Some("fs01"));
+    assert_eq!(caps.name("share").map(|m| m.as_str()), Some("finance"));
+    let sql = rex_sql(npl);
+    assert!(
+        sql.contains(r"'\\\\\\\\([^\\\\]+)\\\\([^\\\\]+)'"),
+        "{sql}"
+    );
+}
+
+#[test]
+fn rex_mode_sed_ignores_delimiter_inside_regex_char_class() {
+    let npl = r#"* | rex mode=sed "s/([A-Za-z0-9+/]{20,}={0,2})/[BASE64_REDACTED]/g""#;
+    let parsed = parse_query(npl).expect("sed with '/' inside [...] must parse");
+    let Query::Piped {
+        command:
+            Command::Rex {
+                pattern,
+                mode:
+                    crate::query::RexMode::Sed {
+                        pattern: sed_pat,
+                        replacement,
+                    },
+                ..
+            },
+        ..
+    } = parsed
+    else {
+        panic!("expected RexMode::Sed");
+    };
+    assert_eq!(pattern, "([A-Za-z0-9+/]{20,}={0,2})");
+    assert_eq!(sed_pat, "([A-Za-z0-9+/]{20,}={0,2})");
+    assert_eq!(replacement, "[BASE64_REDACTED]");
+    let re = regex::Regex::new(&sed_pat).expect("sed pattern must be a valid regex");
+    assert_eq!(
+        re.replace_all("tok=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=", replacement.as_str()),
+        "tok=[BASE64_REDACTED]"
+    );
+}
+
 #[test]
 fn escaped_quote_diagnostic_does_not_hijack_unrelated_syntax_errors() {
     // A trailing-backslash Windows path CONTAINS `\"` but is perfectly valid;
@@ -331,5 +434,118 @@ fn eval_arithmetic_is_still_arithmetic() {
     // interval parser is reachable only from the commands that take a span.
     for query in ["* | timechart span=1h count", "* | head 100"] {
         assert!(crate::query::parse_query(query).is_ok(), "{query}");
+    }
+}
+
+#[test]
+fn quoted_unmapped_segments_parse_without_breaking_eval_concat() {
+    let q1 = crate::query::parse_query(
+        r#"unmapped.kubernetes.labels."app.kubernetes.io/name"=*"#,
+    )
+    .expect("quoted unmapped presence filter must parse");
+    let dbg1 = format!("{q1:?}");
+    assert!(
+        dbg1.contains("unmapped.kubernetes.labels.app.kubernetes.io/name"),
+        "expected unquoted dotted/slashed field name, got {dbg1}"
+    );
+
+    let q2 = crate::query::parse_query(
+        r#"unmapped.kubernetes.labels."app.kubernetes.io/name"="web" | table unmapped.kubernetes.labels."app.kubernetes.io/name""#,
+    )
+    .expect("quoted unmapped equality + table must parse");
+    let dbg2 = format!("{q2:?}");
+    assert!(
+        dbg2.contains("unmapped.kubernetes.labels.app.kubernetes.io/name"),
+        "expected unquoted field in table too, got {dbg2}"
+    );
+
+    let q3 = crate::query::parse_query(r#"unmapped."a.b".sub="ok""#)
+        .expect("quoted unmapped segment followed by dotted tail must parse");
+    assert!(format!("{q3:?}").contains("unmapped.a.b.sub"));
+
+    // Whitespace before quote (`unmapped.host . " suffix"`) MUST still parse as eval concatenation.
+    let q_concat = crate::query::parse_query(r#"* | eval out = unmapped.host . " suffix""#)
+        .expect("eval string concat after unmapped field must still parse");
+    let dbg_c = format!("{q_concat:?}");
+    assert!(
+        dbg_c.contains("Concat") && dbg_c.contains("unmapped.host"),
+        "expected Concat with unmapped.host, got {dbg_c}"
+    );
+}
+
+#[test]
+fn glued_string_concat_after_unmapped_preserves_concat_and_quoted_paths() {
+    use crate::query::{BinaryOperator, EvalExpression};
+
+    // Fable P2 #7: glued concat `unmapped.vendor.":".unmapped.product` MUST parse as
+    // Concat(Concat(Field("unmapped.vendor"), Literal(":")), Field("unmapped.product")),
+    // NOT a single field `unmapped.vendor.:.unmapped.product`!
+    let q_concat = crate::query::parse_query(r#"* | eval key = unmapped.vendor.":".unmapped.product"#)
+        .expect("glued concat after unmapped.* must parse");
+    match q_concat {
+        Query::Piped {
+            command: Command::Eval { assignments },
+            ..
+        } => {
+            assert_eq!(assignments.len(), 1);
+            assert_eq!(assignments[0].field, "key");
+            match &assignments[0].expression {
+                EvalExpression::BinaryOp {
+                    left,
+                    op: BinaryOperator::Concat,
+                    right,
+                } => {
+                    assert_eq!(
+                        right.as_ref(),
+                        &EvalExpression::Field("unmapped.product".to_string())
+                    );
+                    match left.as_ref() {
+                        EvalExpression::BinaryOp {
+                            left: ll,
+                            op: BinaryOperator::Concat,
+                            right: lr,
+                        } => {
+                            assert_eq!(
+                                ll.as_ref(),
+                                &EvalExpression::Field("unmapped.vendor".to_string())
+                            );
+                            assert_eq!(
+                                lr.as_ref(),
+                                &EvalExpression::Literal(Value::String(":".to_string()))
+                            );
+                        }
+                        other => panic!("expected nested Concat, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Concat expression, got {other:?}"),
+            }
+        }
+        other => panic!("expected Eval command, got {other:?}"),
+    }
+
+    // Also verify chained glued literal concat `unmapped.vendor."x"."y"`.
+    let q_chained = crate::query::parse_query(r#"* | eval k = unmapped.vendor."x"."y""#)
+        .expect("chained glued concat must parse");
+    let dbg_chained = format!("{q_chained:?}");
+    assert!(
+        dbg_chained.contains("Concat")
+            && dbg_chained.contains(r#"Field("unmapped.vendor")"#)
+            && dbg_chained.contains(r#"String("x")"#)
+            && dbg_chained.contains(r#"String("y")"#),
+        "expected chained Concat AST, got {dbg_chained}"
+    );
+
+    // Leaf quoted path segments MUST continue to parse as single field names!
+    for (npl, expected_field) in [
+        (r#"unmapped."foo.bar"="baz""#, "unmapped.foo.bar"),
+        (r#"unmapped.vendor."a/b"=1"#, "unmapped.vendor.a/b"),
+        (r#"unmapped."a:b"=1"#, "unmapped.a:b"),
+    ] {
+        match crate::query::parse_query(npl).unwrap_or_else(|e| panic!("{npl} must parse: {e:?}")) {
+            Query::Search(SearchExpr::FieldFilter { field, .. }) => {
+                assert_eq!(field, expected_field, "query: {npl}");
+            }
+            other => panic!("{npl}: expected FieldFilter, got {other:?}"),
+        }
     }
 }

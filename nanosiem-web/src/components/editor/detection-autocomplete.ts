@@ -30,6 +30,7 @@ import {
   type CompletionRange,
 } from './search-autocomplete';
 import { api } from '@/lib/api';
+import { fieldCompletionType } from '@/lib/field-suggestion-ranking';
 import {
   schemaField,
   toSchemaProfile,
@@ -90,7 +91,8 @@ export const YAML_FIELD_OPTIONS: Record<string, YamlOption[]> = {
     { value: 'critical', label: 'Critical', description: 'Immediate action required' },
     { value: 'high', label: 'High', description: 'Urgent attention needed' },
     { value: 'medium', label: 'Medium', description: 'Standard priority' },
-    { value: 'low', label: 'Low', description: 'Informational' },
+    { value: 'low', label: 'Low', description: 'Low priority' },
+    { value: 'informational', label: 'Informational', description: 'Context only, no action needed' },
   ],
   mode: [
     { value: 'staging', label: 'Staging', description: 'Development/testing - not executed' },
@@ -197,7 +199,8 @@ function queryOptionsToCompletions(
         completion.type = 'function';
         break;
       case 'field':
-        completion.type = 'property';
+        // `#` numeric / `a` everything else, never CodeMirror's `property` square.
+        completion.type = fieldCompletionType(opt.dataType);
         // Add category as section if available
         if (opt.category) {
           completion.detail = opt.category;
@@ -209,7 +212,7 @@ function queryOptionsToCompletions(
         completion.apply = `${opt.value}()`;
         break;
       case 'parameter':
-        completion.type = 'property';
+        completion.type = 'field-param';
         break;
       case 'argument_value':
         // Plain value (span=1h, type=inner): never append `()` (NAN-3193).
@@ -308,7 +311,7 @@ const yamlFieldSnippets: Completion[] = [
   snippetCompletion('title: ${name}', { label: 'title', info: 'Rule name (snake_case)' }),
   snippetCompletion('description: ${description}', { label: 'description', info: 'Rule description' }),
   snippetCompletion('author: ${author}', { label: 'author', info: 'Rule author' }),
-  snippetCompletion('severity: ${1|critical,high,medium,low|}', { label: 'severity', info: 'Alert severity' }),
+  snippetCompletion('severity: ${1|critical,high,medium,low,informational|}', { label: 'severity', info: 'Alert severity' }),
   snippetCompletion('mode: ${1|staging,live,alerting,paused|}', { label: 'mode', info: 'Rule mode' }),
   snippetCompletion('detection_mode: ${1|realtime,scheduled|}', { label: 'detection_mode', info: 'Detection mode' }),
   snippetCompletion('dataset: ${1|logs,spans,metrics,risk|}', { label: 'dataset', info: 'Dataset the rule queries (non-logs are scheduled-only)' }),

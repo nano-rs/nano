@@ -1,0 +1,26 @@
+{
+  "id": "sap_hana_audit",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "SAP Hana Audit",
+  "description": "Google SecOps [SAP_HANA_AUDIT] (CSV , JSON+CSV, JSON+SYSLOG,JSON, SYSLOG, SYSLOG+KV) — SAP HANA Audit Trail RFC 5424 syslog key-value privilege, export, and logon audit records",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    3005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-19T16:05:04.212Z hana-db01.corp.internal HDB_AUDIT 4120 - - timestamp=2026-11-19T16:05:04.212Z service=indexserver host=hana-db01.corp.internal port=30003 client_ip=10.35.4.12 user=HANA_DBA policy=\"Critical_Privilege_Changes\" status=SUCCESSFUL level=CRITICAL action=\"GRANT PRIVILEGE\" schema=SYS object=\"DATA ADMIN\" target_user=DEV_USER04 statement=\"GRANT DATA ADMIN TO DEV_USER04\"",
+    "<134>1 2026-11-19T16:13:22.104Z hana-db01.corp.internal HDB_AUDIT 4120 - - timestamp=2026-11-19T16:13:22.104Z service=indexserver host=hana-db01.corp.internal port=30003 client_ip=10.22.5.91 user=SYSTEM policy=\"System_Logon_Failures\" status=UNSUCCESSFUL level=ALERT action=\"CONNECT\" schema=SYS object=\"SYSTEM\" target_user=SYSTEM statement=\"Invalid username or password for SYSTEM\"",
+    "<134>1 2026-11-19T16:21:49.512Z hana-db01.corp.internal HDB_AUDIT 4120 - - timestamp=2026-11-19T16:21:49.512Z service=indexserver host=hana-db01.corp.internal port=30003 client_ip=10.10.2.15 user=SEC_ADMIN policy=\"Audit_Policy_Tamper\" status=SUCCESSFUL level=CRITICAL action=\"ALTER AUDIT POLICY\" schema=SYS object=\"PCI_Audit\" target_user=SEC_ADMIN statement=\"ALTER AUDIT POLICY PCI_Audit ENABLE\"",
+    "<134>1 2026-11-19T16:30:11.884Z hana-db01.corp.internal HDB_AUDIT 4120 - - timestamp=2026-11-19T16:30:11.884Z service=indexserver host=hana-db01.corp.internal port=30003 client_ip=10.35.1.11 user=SAPHANADB policy=\"Sensitive_Data_Export\" status=SUCCESSFUL level=WARNING action=\"EXPORT\" schema=SAPHANADB object=\"PA0002\" target_user=SAPHANADB statement=\"EXPORT SAPHANADB.PA0002 AS CSV INTO '/tmp/hr_dump'\"",
+    "<134>1 2026-11-19T16:38:38.219Z hana-db01.corp.internal HDB_AUDIT 4120 - - timestamp=2026-11-19T16:38:38.219Z service=indexserver host=hana-db01.corp.internal port=30003 client_ip=10.10.2.15 user=HANA_DBA policy=\"User_Lifecycle\" status=SUCCESSFUL level=INFO action=\"ALTER USER\" schema=SYS object=\"SVC_ETL\" target_user=SVC_ETL statement=\"ALTER USER SVC_ETL DISABLE PASSWORD LIFETIME\"",
+    "<134>1 2026-11-19T16:47:02.640Z hana-db01.corp.internal HDB_AUDIT 4120 - - timestamp=2026-11-19T16:47:02.640Z service=indexserver host=hana-db01.corp.internal port=30003 client_ip=10.35.2.19 user=SVC_BACKUP policy=\"Backup_Audit\" status=SUCCESSFUL level=INFO action=\"BACKUP DATA\" schema=SYS object=\"SYSTEMDB\" target_user=SVC_BACKUP statement=\"BACKUP DATA USING FILE ('/hana/backup/COMPLETE_20261119')\"",
+    "<134>1 2026-11-19T16:55:29.902Z hana-db01.corp.internal HDB_AUDIT 4120 - - timestamp=2026-11-19T16:55:29.902Z service=indexserver host=hana-db01.corp.internal port=30003 client_ip=10.24.3.44 user=FIN_RO policy=\"Unauthorized_DML\" status=UNSUCCESSFUL level=WARNING action=\"DELETE\" schema=FIN_MART object=\"LEDGER\" target_user=FIN_RO statement=\"DELETE FROM FIN_MART.LEDGER WHERE YEAR = 2026\""
+  ]
+}

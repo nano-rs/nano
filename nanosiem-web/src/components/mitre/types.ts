@@ -13,6 +13,9 @@ export interface CoveringRule {
   mode: string;
   /** Source-type / parser identifier the rule queries (e.g. "aws_cloudtrail", "okta", "windows_sysmon"). May be empty if not derivable. */
   source?: string;
+  /** `retro_hunt` for retro-hunt rules (edited on /rules/retro-hunt/:id).
+   *  Optional: older APIs omit it and every rule opens in the query editor. */
+  kind?: string;
 }
 
 export type DataSourceReadiness = 'active' | 'stale' | 'unknown';

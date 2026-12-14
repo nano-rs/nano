@@ -1,0 +1,26 @@
+{
+  "id": "fortra_powertech_siem_agent",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "Fortra Powertech SIEM Agent",
+  "description": "Google SecOps [FORTRA_POWERTECH_SIEM_AGENT] (SYSLOG, CEF) — Fortra Powertech SIEM Agent for IBM i CEF security audit events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002,
+    3001,
+    1008
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 ibmi01.corp.internal CEF:0|Fortra|Powertech SIEM Agent|4.5|PW|Invalid Password Attempt|7|rt=Nov 15 2026 19:00:05 UTC src=10.15.8.21 dhost=ibmi01.corp.internal suser=QUSER act=DENY msg=Incorrect password entered for IBM i profile",
+    "<134>Nov 16 19:08:18 ibmi01.corp.internal CEF:0|Fortra|Powertech SIEM Agent|4.5|AD|Auditing Change|6|rt=Nov 16 2026 19:08:18 UTC src=10.18.2.44 dhost=ibmi01.corp.internal suser=QSECOFR act=MODIFY msg=Changed system auditing value QAUDLVL",
+    "<134>Nov 17 19:16:31 ibmi01.corp.internal CEF:0|Fortra|Powertech SIEM Agent|4.5|AF|Authority Failure|8|rt=Nov 17 2026 19:16:31 UTC src=10.22.5.14 dhost=ibmi01.corp.internal suser=APPUSR01 act=DENY msg=Not authorized to object PAYROLL/SALARIES",
+    "<134>Nov 18 19:24:44 ibmi01.corp.internal CEF:0|Fortra|Powertech SIEM Agent|4.5|CP|User Profile Changed|6|rt=Nov 18 2026 19:24:44 UTC src=10.28.4.19 dhost=ibmi01.corp.internal suser=SECADM01 act=MODIFY msg=Granted *ALLOBJ special authority to profile",
+    "<134>Nov 19 19:32:57 ibmi01.corp.internal CEF:0|Fortra|Powertech SIEM Agent|4.5|JS|Job Started|2|rt=Nov 19 2026 19:32:57 UTC src=10.30.1.22 dhost=ibmi01.corp.internal suser=BATCHUSR act=ALLOW msg=Submitted batch job EOD_LEDGER in subsystem QBATCH",
+    "<134>Nov 15 19:40:11 ibmi01.corp.internal CEF:0|Fortra|Powertech SIEM Agent|4.5|OM|Object Moved|4|rt=Nov 15 2026 19:40:11 UTC src=10.34.2.55 dhost=ibmi01.corp.internal suser=DEVOPS02 act=ALLOW msg=Moved program object PGMPAY from QTEMP to PRODLIB",
+    "<134>Nov 16 19:48:24 ibmi01.corp.internal CEF:0|Fortra|Powertech SIEM Agent|4.5|SV|System Value Changed|7|rt=Nov 16 2026 19:48:24 UTC src=10.40.8.23 dhost=ibmi01.corp.internal suser=QSECOFR act=MODIFY msg=Modified QSECURITY system value audit setting"
+  ]
+}

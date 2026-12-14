@@ -7,6 +7,20 @@ impl AppState {
     /// started only by `start_leader_schedulers`; every pass and retry batch is
     /// bounded, while per-generation backoff remains durable in PostgreSQL.
     pub fn start_lookup_generation_cleanup(&self) -> tokio::task::JoinHandle<()> {
+        let lookup_backend =
+            crate::config::effective_lookup_storage_backend(self.nano_ocsf.is_some());
+        if !matches!(
+            lookup_backend,
+            nanosiem_core::lookup::LookupStorageBackend::ClickHouse
+        ) {
+            let shutdown = self.shutdown_token();
+            tracing::info!(
+                "Skipping ClickHouse lookup generation cleanup (LOOKUP_STORAGE_BACKEND=postgres)"
+            );
+            return tokio::spawn(async move {
+                shutdown.cancelled().await;
+            });
+        }
         let reconciler = nanosiem_core::lookup::LookupGenerationReconciler::new(
             self.pool.clone(),
             self.dual_pool.clickhouse().clone(),
@@ -147,11 +161,24 @@ impl AppState {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60 * 60));
             interval.tick().await; // Skip initial tick
 
+            let settings_repo =
+                nanosiem_core::settings::DeveloperSettingsRepository::new(pool.clone());
             let repo = AgentEnrichmentRepository::new(pool);
             let mut consecutive_errors: u32 = 0;
 
             loop {
                 interval.tick().await;
+
+                if !settings_repo
+                    .is_enrichment_sync_scheduler_enabled()
+                    .await
+                    .unwrap_or(true)
+                {
+                    tracing::debug!(
+                        "Enrichment cache cleanup skipped: enrichment_sync_scheduler_enabled=false"
+                    );
+                    continue;
+                }
 
                 match repo.cleanup_expired_cache().await {
                     Ok(deleted) => {
@@ -280,6 +307,15 @@ impl AppState {
     /// exception only (matching `siem_health::dict_is_unhealthy`) — a healthy
     /// CACHE dict reporting LOADED with `element_count 0` is normal (lazy).
     pub fn start_prevalence_dict_health_monitor(&self) -> tokio::task::JoinHandle<()> {
+        if self.nano_ocsf.is_some() {
+            let shutdown = self.shutdown_token();
+            tracing::info!(
+                "Skipping ClickHouse prevalence-dictionary health monitor (nanostore mode active)"
+            );
+            return tokio::spawn(async move {
+                shutdown.cancelled().await;
+            });
+        }
         let dual_pool = self.dual_pool.clone();
 
         tokio::spawn(async move {

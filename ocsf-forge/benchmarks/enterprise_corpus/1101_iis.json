@@ -1,0 +1,24 @@
+{
+  "id": "iis",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "Microsoft IIS",
+  "description": "Google SecOps [IIS] (SYSLOG + KV, JSON, XML) — Microsoft IIS web server access events in structured JSON wire format",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T21:00:05.042Z\",\"s_sitename\":\"W3SVC1\",\"s_computername\":\"WIN-IIS-WEB01\",\"s_ip\":\"10.12.4.15\",\"s_port\":443,\"cs_method\":\"GET\",\"cs_uri_stem\":\"/owa/auth/logon.aspx\",\"cs_uri_query\":\"replaceCurrent=1\",\"cs_username\":\"a.morgan\",\"c_ip\":\"192.0.2.118\",\"cs_user_agent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"sc_status\":200,\"sc_substatus\":0,\"sc_win32_status\":0,\"sc_bytes\":14820,\"cs_bytes\":412,\"time_taken\":34}",
+    "{\"timestamp\":\"2026-11-16T21:06:18.179Z\",\"s_sitename\":\"W3SVC1\",\"s_computername\":\"WIN-IIS-WEB01\",\"s_ip\":\"10.12.4.15\",\"s_port\":443,\"cs_method\":\"POST\",\"cs_uri_stem\":\"/autodiscover/autodiscover.xml\",\"cs_uri_query\":\"-\",\"cs_username\":\"b.patel\",\"c_ip\":\"192.0.2.131\",\"cs_user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"sc_status\":200,\"sc_substatus\":0,\"sc_win32_status\":0,\"sc_bytes\":3910,\"cs_bytes\":680,\"time_taken\":22}",
+    "{\"timestamp\":\"2026-11-17T21:12:31.316Z\",\"s_sitename\":\"W3SVC1\",\"s_computername\":\"WIN-IIS-WEB01\",\"s_ip\":\"10.12.4.15\",\"s_port\":443,\"cs_method\":\"GET\",\"cs_uri_stem\":\"/api/v1/customers\",\"cs_uri_query\":\"page=2&limit=50\",\"cs_username\":\"c.rivera\",\"c_ip\":\"192.0.2.149\",\"cs_user_agent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"sc_status\":200,\"sc_substatus\":0,\"sc_win32_status\":0,\"sc_bytes\":28410,\"cs_bytes\":320,\"time_taken\":48}",
+    "{\"timestamp\":\"2026-11-18T21:18:44.453Z\",\"s_sitename\":\"W3SVC1\",\"s_computername\":\"WIN-IIS-WEB01\",\"s_ip\":\"10.12.4.15\",\"s_port\":443,\"cs_method\":\"POST\",\"cs_uri_stem\":\"/api/v1/auth/login\",\"cs_uri_query\":\"-\",\"cs_username\":\"d.kim\",\"c_ip\":\"192.0.2.162\",\"cs_user_agent\":\"curl/8.9.1\",\"sc_status\":401,\"sc_substatus\":2,\"sc_win32_status\":0,\"sc_bytes\":1290,\"cs_bytes\":510,\"time_taken\":15}",
+    "{\"timestamp\":\"2026-11-19T21:24:57.590Z\",\"s_sitename\":\"W3SVC1\",\"s_computername\":\"WIN-IIS-WEB01\",\"s_ip\":\"10.12.4.15\",\"s_port\":443,\"cs_method\":\"GET\",\"cs_uri_stem\":\"/admin/backup.zip\",\"cs_uri_query\":\"-\",\"cs_username\":\"-\",\"c_ip\":\"192.0.2.188\",\"cs_user_agent\":\"Python-urllib/3.12\",\"sc_status\":404,\"sc_substatus\":0,\"sc_win32_status\":0,\"sc_bytes\":1412,\"cs_bytes\":290,\"time_taken\":8}",
+    "{\"timestamp\":\"2026-11-15T21:30:11.727Z\",\"s_sitename\":\"W3SVC1\",\"s_computername\":\"WIN-IIS-WEB01\",\"s_ip\":\"10.12.4.15\",\"s_port\":443,\"cs_method\":\"POST\",\"cs_uri_stem\":\"/ews/exchange.asmx\",\"cs_uri_query\":\"-\",\"cs_username\":\"f.okonkwo\",\"c_ip\":\"192.0.2.201\",\"cs_user_agent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"sc_status\":200,\"sc_substatus\":0,\"sc_win32_status\":0,\"sc_bytes\":9410,\"cs_bytes\":1840,\"time_taken\":67}",
+    "{\"timestamp\":\"2026-11-16T21:36:24.864Z\",\"s_sitename\":\"W3SVC1\",\"s_computername\":\"WIN-IIS-WEB01\",\"s_ip\":\"10.12.4.15\",\"s_port\":443,\"cs_method\":\"GET\",\"cs_uri_stem\":\"/portal/reports/q4.pdf\",\"cs_uri_query\":\"download=true\",\"cs_username\":\"g.chen\",\"c_ip\":\"192.0.2.219\",\"cs_user_agent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"sc_status\":403,\"sc_substatus\":14,\"sc_win32_status\":0,\"sc_bytes\":1520,\"cs_bytes\":310,\"time_taken\":11}"
+  ]
+}

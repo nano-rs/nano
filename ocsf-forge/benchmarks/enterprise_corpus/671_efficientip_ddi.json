@@ -1,0 +1,24 @@
+{
+  "id": "efficientip_ddi",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "EfficientIP DDI",
+  "description": "Google SecOps [EFFICIENTIP_DDI] (SYSLOG + KV) — EfficientIP SOLIDserver DNS Guardian syslog+KV query and mitigation logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 08:30:05 solidserver01 dns-guardian[3102]: time=\"2026-11-15T08:30:05Z\" client_ip=\"10.40.2.18\" client_port=\"53104\" server_ip=\"10.40.0.53\" qname=\"update.service.example\" qtype=\"A\" rcode=\"NOERROR\" action=\"allow\" policy=\"default-dns\" answer=\"203.0.113.15\"",
+    "<134>Nov 15 08:30:29 solidserver01 dns-guardian[3102]: time=\"2026-11-15T08:30:29Z\" client_ip=\"10.40.2.24\" client_port=\"54910\" server_ip=\"10.40.0.53\" qname=\"malware-dl.bad.example\" qtype=\"A\" rcode=\"NXDOMAIN\" action=\"block\" policy=\"dns-guardian-rpz\" answer=\"0.0.0.0\"",
+    "<134>Nov 15 08:31:14 solidserver01 dns-guardian[3102]: time=\"2026-11-15T08:31:14Z\" client_ip=\"10.40.3.11\" client_port=\"51200\" server_ip=\"10.40.0.53\" qname=\"app.corp.internal\" qtype=\"AAAA\" rcode=\"NOERROR\" action=\"allow\" policy=\"internal-view\" answer=\"2001:db8:2::11\"",
+    "<134>Nov 15 08:31:48 solidserver01 dns-guardian[3102]: time=\"2026-11-15T08:31:48Z\" client_ip=\"10.40.4.32\" client_port=\"59822\" server_ip=\"10.40.0.53\" qname=\"exfil-chunk01.tunnel.example\" qtype=\"TXT\" rcode=\"REFUSED\" action=\"quarantine\" policy=\"dns-tunnel-detect\" answer=\"0.0.0.0\"",
+    "<134>Nov 15 08:32:20 solidserver01 dns-guardian[3102]: time=\"2026-11-15T08:32:20Z\" client_ip=\"10.40.5.19\" client_port=\"49123\" server_ip=\"10.40.0.53\" qname=\"mx1.vendor.example\" qtype=\"MX\" rcode=\"NOERROR\" action=\"allow\" policy=\"default-dns\" answer=\"198.51.100.38\"",
+    "<134>Nov 15 08:33:07 solidserver01 dns-guardian[3102]: time=\"2026-11-15T08:33:07Z\" client_ip=\"10.40.6.44\" client_port=\"55019\" server_ip=\"10.40.0.53\" qname=\"sso.partner.example\" qtype=\"CNAME\" rcode=\"NOERROR\" action=\"allow\" policy=\"default-dns\" answer=\"198.51.100.40\"",
+    "<134>Nov 15 08:33:51 solidserver01 dns-guardian[3102]: time=\"2026-11-15T08:33:51Z\" client_ip=\"10.40.7.15\" client_port=\"61420\" server_ip=\"10.40.0.53\" qname=\"sinkhole-hit.bad.example\" qtype=\"A\" rcode=\"NOERROR\" action=\"redirect\" policy=\"threat-sinkhole\" answer=\"192.0.2.254\""
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_pureftpd_logs",
+  "category": "cat1_syslog_network",
+  "vendor": "Pureftpd (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (fulljackz/pureftpd-logs): Parse pureftpd logs for bruteforce attempts.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/fulljackz/pureftpd-logs.yaml",
+  "samples": [
+    "Jan  7 14:20:06 ftpcdr pure-ftpd: (?@172.21.10.2) [INFO] user-f02f61@corp-99ab.example.com is now logged in",
+    "Jan  7 14:19:31 ftpcdr pure-ftpd: (?@172.21.10.2) [WARNING] Authentication failed for user [root]",
+    "Jan  7 14:19:32 ftpcdr pure-ftpd: (?@172.21.10.2) [WARNING] Authentication failed for user [root]",
+    "Jan  7 14:19:33 ftpcdr pure-ftpd: (?@172.21.10.2) [WARNING] Authentication failed for user [root]",
+    "Jan  7 14:19:34 ftpcdr pure-ftpd: (?@172.21.10.2) [WARNING] Authentication failed for user [root]",
+    "Jan  7 14:19:35 ftpcdr pure-ftpd: (?@172.21.10.2) [WARNING] Authentication failed for user [root]",
+    "Jan  7 14:19:36 ftpcdr pure-ftpd: (?@172.21.10.2) [WARNING] Authentication failed for user [root]",
+    "Jan  7 14:19:37 ftpcdr pure-ftpd: (?@172.21.10.2) [WARNING] Authentication failed for user [root]"
+  ]
+}

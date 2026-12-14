@@ -1,0 +1,23 @@
+{
+  "id": "trellix_mwg_elff",
+  "category": "proxies_waf_sase",
+  "vendor": "Trellix Mwg Elff",
+  "description": "Enterprise proxies waf sase telemetry (TSV/CSV/Pipe/ELFF) for Trellix Mwg Elff [wave2]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "[28/Nov/2026:14:22:01 +0000] \"alice\" 10.20.1.15 200 \"GET https://api.example.com/v1/users HTTP/1.1\" \"Information Technology\" \"Minimal Risk\" \"application/json\" 4821 310 \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\" \"\" \"0\" \"\"",
+    "[28/Nov/2026:14:22:05 +0000] \"bob\" 10.20.1.16 403 \"GET https://malware.example.net/dropper.exe HTTP/1.1\" \"Malicious Sites\" \"High Risk\" \"application/x-msdownload\" 0 280 \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\" \"Blocked by URL Filter\" \"80\" \"Trojan.Generic\"",
+    "[28/Nov/2026:14:22:10 +0000] \"dave\" 10.20.2.25 403 \"POST https://phish.example.org/oauth/login HTTP/1.1\" \"Phishing\" \"High Risk\" \"text/html\" 0 340 \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\" \"Blocked by Category\" \"80\" \"\"",
+    "[28/Nov/2026:14:22:15 +0000] \"charlie\" 10.20.1.18 200 \"GET https://docs.example.com/handbook.pdf HTTP/1.1\" \"Business\" \"Minimal Risk\" \"application/pdf\" 88200 420 \"Mozilla/5.0 (X11; Linux x86_64)\" \"\" \"0\" \"\"",
+    "[28/Nov/2026:14:22:20 +0000] \"eve\" 10.20.8.41 403 \"POST http://c2.example.net/beacon?id=7 HTTP/1.1\" \"Command and Control\" \"High Risk\" \"application/octet-stream\" 0 210 \"curl/8.7.1\" \"Blocked by Reputation\" \"80\" \"C2.Beacon\"",
+    "[28/Nov/2026:14:22:25 +0000] \"svc_ci\" 10.20.4.12 200 \"GET https://registry.example.com/v2/app/latest HTTP/1.1\" \"Software/Hardware\" \"Minimal Risk\" \"application/json\" 3120 640 \"docker/27.1\" \"\" \"0\" \"\"",
+    "[28/Nov/2026:14:22:30 +0000] \"frank\" 10.20.1.40 201 \"PUT https://storage.example.net/upload/q4.pdf HTTP/1.1\" \"Online Storage\" \"Medium Risk\" \"application/pdf\" 512 524288 \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\" \"\" \"0\" \"\""
+  ]
+}

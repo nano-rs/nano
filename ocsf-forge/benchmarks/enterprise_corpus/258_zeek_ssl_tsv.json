@@ -1,0 +1,24 @@
+{
+  "id": "zeek_ssl_tsv",
+  "category": "ids_ips_ndr",
+  "vendor": "Zeek Ssl TSV",
+  "description": "Enterprise ids ips ndr telemetry (TSV/CSV/Pipe/ELFF) for Zeek Ssl TSV [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tversion\tcipher\tcurve\tserver_name\tresumed\tlast_alert\tnext_protocol\testablished\tssl_history\tcert_chain_fps\tissuer\tsubject\tvalidation_status",
+    "1795875721.123456\tCZs1a2b3c4d5e6f7\t10.20.1.15\t51422\t198.51.100.44\t443\tTLSv13\tTLS_AES_256_GCM_SHA384\tx25519\tapi.example.com\tF\t-\th2\tT\tCsxknI\tsha256:0001\tCN=Corp CA,O=Example\tCN=api.example.com\tok",
+    "1795875725.234567\tCZs2b3c4d5e6f7a8\t10.20.1.16\t51499\t203.0.113.88\t443\tTLSv12\tTLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\tsecp256r1\tmalware.example.net\tF\t-\thttp/1.1\tT\tCsxknI\tsha256:0002\tCN=SelfSigned\tCN=malware.example.net\tself signed certificate",
+    "1795875730.345678\tCZs3c4d5e6f7a8b9\t10.20.1.18\t53011\t198.51.100.12\t443\tTLSv13\tTLS_AES_128_GCM_SHA256\tx25519\tportal.example.com\tT\t-\th2\tT\tCsI\t-\t-\t-\t-",
+    "1795875735.456789\tCZs4d5e6f7a8b9c0\t10.20.1.25\t55210\t198.51.100.88\t8443\tTLSv13\tTLS_AES_256_GCM_SHA384\tx25519\tci.example.com\tF\t-\thttp/1.1\tT\tCsxknI\tsha256:0004\tCN=Corp CA,O=Example\tCN=ci.example.com\tok",
+    "1795875740.567890\tCZs5e6f7a8b9c0d1\t10.20.8.41\t50100\t203.0.113.199\t443\tTLSv12\tTLS_RSA_WITH_AES_256_CBC_SHA\t-\tc2.example.net\tF\tbad_certificate\t-\tF\tCsx\tsha256:0005\tCN=Expired CA\tCN=c2.example.net\tcertificate has expired",
+    "1795875745.678901\tCZs6f7a8b9c0d1e2\t10.20.1.40\t55321\t198.51.100.90\t443\tTLSv13\tTLS_CHACHA20_POLY1305_SHA256\tx25519\tdocs.example.com\tF\t-\th2\tT\tCsxknI\tsha256:0006\tCN=Corp CA,O=Example\tCN=docs.example.com\tok"
+  ]
+}

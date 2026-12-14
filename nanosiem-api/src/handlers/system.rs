@@ -107,19 +107,29 @@ pub async fn get_system_overview(
 
     // NAN-2060: one deny-set drives every log-derived number below.
     let log_deny = auth.effective_source_deny_set();
+    let viewer_scope = auth.effective_viewer_scope();
 
-    // Get event counts for current and previous periods
-    let events_current = get_event_count(&state, start_time, now, &log_deny).await?;
-    let events_previous = get_event_count(
-        &state,
-        start_time - Duration::hours(hours as i64),
-        start_time,
-        &log_deny,
-    )
-    .await?;
-
-    // Get event counts for last hour
-    let events_1h = get_event_count(&state, now - Duration::hours(1), now, &log_deny).await?;
+    // Get event counts for current, previous, and last-hour windows (O(segments)
+    // header-only in nano-ocsf mode; ClickHouse system.parts/rollup otherwise).
+    let (events_current, events_previous, events_1h) = if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(auth.explicit_tenant_id())) {
+        let counts = nano.system_overview_counts(hours as i64, now, &viewer_scope);
+        (
+            i64::try_from(counts.events_current).unwrap_or(i64::MAX),
+            i64::try_from(counts.events_previous).unwrap_or(i64::MAX),
+            i64::try_from(counts.events_1h).unwrap_or(i64::MAX),
+        )
+    } else {
+        let events_current = get_event_count(&state, start_time, now, &log_deny).await?;
+        let events_previous = get_event_count(
+            &state,
+            start_time - Duration::hours(hours as i64),
+            start_time,
+            &log_deny,
+        )
+        .await?;
+        let events_1h = get_event_count(&state, now - Duration::hours(1), now, &log_deny).await?;
+        (events_current, events_previous, events_1h)
+    };
 
     // Calculate trend
     let events_trend = if events_previous > 0 {
@@ -200,7 +210,11 @@ pub async fn get_system_overview(
     };
 
     // Get activity timeline (hourly buckets for the last 24 hours)
-    let activity = get_activity_timeline(&state, now - Duration::hours(24), now, &log_deny).await?;
+    let activity = if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(auth.explicit_tenant_id())) {
+        get_activity_timeline_nano(&nano, now - Duration::hours(24), now, &viewer_scope).await?
+    } else {
+        get_activity_timeline(&state, now - Duration::hours(24), now, &log_deny).await?
+    };
 
     tracing::debug!(
         events_24h = events_current,
@@ -431,6 +445,35 @@ async fn get_active_rules_count_at_time(
         .count() as i64;
     Ok(active_count)
 }
+async fn get_activity_timeline_nano(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<Vec<ActivityPoint>, ApiError> {
+    let window_hours = (end - start).num_hours().max(1);
+    let (counts, _data_start) = nano
+        .hourly_source_counts(None, window_hours, end, scope)
+        .await
+        .map_err(|e| ApiError::InternalError(e.to_string()))?;
+
+    let mut by_hour: std::collections::BTreeMap<DateTime<Utc>, i64> =
+        std::collections::BTreeMap::new();
+    for entry in counts {
+        let slot = by_hour.entry(entry.hour).or_insert(0);
+        *slot = slot.saturating_add(entry.events);
+    }
+
+    Ok(by_hour
+        .into_iter()
+        .map(|(hour, event_count)| ActivityPoint {
+            time: hour.to_rfc3339(),
+            event_count,
+            alert_count: 0,
+        })
+        .collect())
+}
+
 async fn get_activity_timeline(
     state: &AppState,
     start: DateTime<Utc>,
@@ -577,7 +620,7 @@ pub(crate) fn refuse_git_egress_when_air_gapped(state: &AppState) -> Result<(), 
     git_egress_allowed(state.config.airgap)
 }
 
-fn git_egress_allowed(air_gap: bool) -> Result<(), ApiError> {
+pub(crate) fn git_egress_allowed(air_gap: bool) -> Result<(), ApiError> {
     if air_gap {
         return Err(ApiError::Conflict(
             "Unavailable in air-gapped mode: syncing a Git repository needs outbound internet. \

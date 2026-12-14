@@ -14,10 +14,16 @@ members = [
     # NAN-5967: test-only DB URL / pool helper. Dev-dependency only, never in
     # a release binary.
     "nanosiem-test-db",
+    # NAN-5989: stateless native-OCSF storage + Two-Gear Native-nPL engine spike
+    "nano-spool",
+    # NAN-6003..6006: standalone Auto-OCSF 1.9.0 CEGIS parser compiler crate + CLI
+    "ocsf-forge",
+    # Pillar 4: standalone sandboxed CLI-harness AI bridge + autonomous hunt worker
+    "nano-agent-worker",
 ]
 
 [workspace.package]
-version = "2.0.38"
+version = "2.6.1"
 edition = "2021"
 authors = ["NanoSIEM Team"]
 license = "AGPL-3.0-or-later"
@@ -27,7 +33,7 @@ license = "AGPL-3.0-or-later"
 tokio = { version = "1.48", features = ["full"] }
 
 # Database
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "rust_decimal", "migrate", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "json", "rust_decimal", "migrate", "macros"] }
 clickhouse = { version = "0.15", features = ["uuid", "time", "rustls-tls-aws-lc", "rustls-tls-webpki-roots"] }
 rust_decimal = { version = "1.36", features = ["serde"] }
 

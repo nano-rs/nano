@@ -1,0 +1,24 @@
+{
+  "id": "vercel_waf",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Vercel WAF",
+  "description": "Google SecOps [VERCEL_WAF] (JSON) — Vercel Firewall / WAF log drain JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T19:45:01Z\", \"projectId\": \"prj_corp_web01\", \"deploymentId\": \"dpl_9910280\", \"host\": \"app.corp.example\", \"path\": \"/api/v1/search\", \"method\": \"GET\", \"statusCode\": 403, \"clientIp\": \"198.51.100.104\", \"ja4Digest\": \"t13d1516h2_8daaf6152771_e5627efa2ab0\", \"wafAction\": \"deny\", \"wafRuleId\": \"rule_rate_limit_api\", \"country\": \"US\", \"asn\": 64512, \"userAgent\": \"Go-http-client/2.0\"}",
+    "{\"timestamp\": \"2026-11-15T19:45:29Z\", \"projectId\": \"prj_corp_web01\", \"deploymentId\": \"dpl_9910281\", \"host\": \"app.corp.example\", \"path\": \"/api/v1/login\", \"method\": \"POST\", \"statusCode\": 403, \"clientIp\": \"198.51.100.105\", \"ja4Digest\": \"t13d1516h2_8daaf6152771_e5627efa2ab1\", \"wafAction\": \"challenge\", \"wafRuleId\": \"rule_bot_mitigation\", \"country\": \"DE\", \"asn\": 64512, \"userAgent\": \"HeadlessChrome/128.0\"}",
+    "{\"timestamp\": \"2026-11-15T19:46:14Z\", \"projectId\": \"prj_corp_web01\", \"deploymentId\": \"dpl_9910282\", \"host\": \"app.corp.example\", \"path\": \"/products/list\", \"method\": \"GET\", \"statusCode\": 200, \"clientIp\": \"198.51.100.32\", \"ja4Digest\": \"t13d1516h2_8daaf6152771_e5627efa2ab2\", \"wafAction\": \"allow\", \"wafRuleId\": \"rule_default\", \"country\": \"US\", \"asn\": 64512, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"timestamp\": \"2026-11-15T19:46:48Z\", \"projectId\": \"prj_corp_web01\", \"deploymentId\": \"dpl_9910283\", \"host\": \"app.corp.example\", \"path\": \"/api/v1/items?id=1%20OR%201=1\", \"method\": \"GET\", \"statusCode\": 403, \"clientIp\": \"192.0.2.88\", \"ja4Digest\": \"t13d1516h2_8daaf6152771_e5627efa2ab3\", \"wafAction\": \"deny\", \"wafRuleId\": \"owasp_sqli_core\", \"country\": \"NL\", \"asn\": 64512, \"userAgent\": \"sqlmap/1.8\"}",
+    "{\"timestamp\": \"2026-11-15T19:47:22Z\", \"projectId\": \"prj_corp_web01\", \"deploymentId\": \"dpl_9910284\", \"host\": \"app.corp.example\", \"path\": \"/.env\", \"method\": \"GET\", \"statusCode\": 403, \"clientIp\": \"203.0.113.91\", \"ja4Digest\": \"t13d1516h2_8daaf6152771_e5627efa2ab4\", \"wafAction\": \"deny\", \"wafRuleId\": \"rule_block_dotfiles\", \"country\": \"RO\", \"asn\": 64512, \"userAgent\": \"curl/8.4.0\"}",
+    "{\"timestamp\": \"2026-11-15T19:48:08Z\", \"projectId\": \"prj_corp_web01\", \"deploymentId\": \"dpl_9910285\", \"host\": \"app.corp.example\", \"path\": \"/api/v1/profile\", \"method\": \"PUT\", \"statusCode\": 200, \"clientIp\": \"198.51.100.44\", \"ja4Digest\": \"t13d1516h2_8daaf6152771_e5627efa2ab5\", \"wafAction\": \"log\", \"wafRuleId\": \"rule_monitor_writes\", \"country\": \"GB\", \"asn\": 64512, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"timestamp\": \"2026-11-15T19:48:45Z\", \"projectId\": \"prj_corp_web01\", \"deploymentId\": \"dpl_9910286\", \"host\": \"app.corp.example\", \"path\": \"/api/v1/comment\", \"method\": \"POST\", \"statusCode\": 403, \"clientIp\": \"198.51.100.112\", \"ja4Digest\": \"t13d1516h2_8daaf6152771_e5627efa2ab6\", \"wafAction\": \"deny\", \"wafRuleId\": \"owasp_xss_core\", \"country\": \"FR\", \"asn\": 64512, \"userAgent\": \"python-requests/2.31\"}"
+  ]
+}

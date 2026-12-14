@@ -1,0 +1,28 @@
+{
+  "id": "crowdsec_gitea_logs",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Gitea (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (LePresidente/gitea-logs): Parse gitea logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/LePresidente/gitea-logs.yaml",
+  "samples": [
+    "2022/03/01 12:57:58 ...ers/web/auth/auth.go:200:SignInPost() [I] Failed authentication attempt for test from 198.51.100.66:39522: user does not exist [uid: 0, name: test, keyid: 0]",
+    "2022/03/01 12:57:59 ...ers/web/auth/auth.go:200:SignInPost() [I] Failed authentication attempt for test@example.com from 198.51.100.66:39522: user does not exist [uid: 1, name: test, keyid: 0]",
+    "2023/10/05 16:48:46 ...ers/web/auth/auth.go:206:SignInPost() [I] Failed authentication attempt for toto from 198.51.100.66:39522: user's password is invalid [uid: 1, name: asd]",
+    "2023/05/12 12:17:34 ...ers/web/auth/auth.go:206:SignInPost() [I] [645e123e] Failed authentication attempt for test from [1234::5678]:0: user does not exist [uid: 0, name: asd, keyid: 0]",
+    "2023/05/12 12:17:35 ...ers/web/auth/auth.go:206:SignInPost() [I] [645e123e] Failed authentication attempt for test@example.com from [1234::5678]:0: user does not exist [uid: 0, name: asd, keyid: 0]",
+    "2025/04/29 12:35:50 ...ers/web/auth/auth.go:217:SignInPost() [W] Failed authentication attempt for test from 198.51.100.66:48860: user does not exist [uid: 0, name: test]",
+    "2025/04/29 12:33:54 ...ers/web/auth/auth.go:217:SignInPost() [W] Failed authentication attempt for test@example.com from 198.51.100.66:48560: Email address does not exist [email: test@example.com]"
+  ]
+}

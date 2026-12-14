@@ -1,0 +1,24 @@
+{
+  "id": "revivesec",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "ReviveSec",
+  "description": "Google SecOps [REVIVESEC] (SYSLOG) — ReviveSec application security guard logs forwarded via syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 appsec01.corp.internal revivesec: 2026-11-15T19:00:05Z level=WARN module=auth_guard src_ip=192.0.2.201 user=a.morgan action=BLOCKED_REQUEST uri=/admin/config reason=invalid_csrf_token status=403",
+    "<134>Nov 16 19:08:18 appsec01.corp.internal revivesec: 2026-11-16T19:08:18Z level=ERROR module=waf_filter src_ip=192.0.2.219 user=b.patel action=SQLI_BLOCKED uri=/api/v1/search reason=union_select_pattern status=403",
+    "<134>Nov 17 19:16:31 appsec01.corp.internal revivesec: 2026-11-17T19:16:31Z level=INFO module=session_mgr src_ip=198.51.100.19 user=c.rivera action=SESSION_CREATED uri=/login reason=mfa_verified status=200",
+    "<134>Nov 18 19:24:44 appsec01.corp.internal revivesec: 2026-11-18T19:24:44Z level=WARN module=rate_limiter src_ip=198.51.100.34 user=d.kim action=THROTTLED uri=/api/v1/otp/verify reason=burst_limit_exceeded status=429",
+    "<134>Nov 19 19:32:57 appsec01.corp.internal revivesec: 2026-11-19T19:32:57Z level=ERROR module=xss_filter src_ip=198.51.100.52 user=e.vance action=XSS_BLOCKED uri=/comments/submit reason=script_tag_detected status=403",
+    "<134>Nov 15 19:40:11 appsec01.corp.internal revivesec: 2026-11-15T19:40:11Z level=INFO module=access_ctrl src_ip=198.51.100.74 user=f.okonkwo action=REQUEST_ALLOWED uri=/api/v1/reports reason=rbac_pass status=200",
+    "<134>Nov 16 19:48:24 appsec01.corp.internal revivesec: 2026-11-16T19:48:24Z level=WARN module=bot_shield src_ip=198.51.100.99 user=g.chen action=CHALLENGED uri=/checkout reason=automated_fingerprint status=403"
+  ]
+}

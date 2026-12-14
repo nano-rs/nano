@@ -1,0 +1,25 @@
+{
+  "id": "nginx_extended_json_kv",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "NGINX Extended KV Access Log",
+  "description": "Extended NGINX key-value access logs containing X-Forwarded-For chains, upstream_addr/upstream_response_time timings, TLSv1.3 ciphers, quoted request lines, and '-' cache-hit nulls.",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method",
+    "http_response.code"
+  ],
+  "samples": [
+    "time=\"2026-11-27T13:15:01+00:00\" remote_addr=198.51.100.45 xff=\"203.0.113.9, 198.51.100.45\" host=\"shop.example.com\" method=POST uri=\"/api/v2/checkout\" status=200 body_bytes_sent=4213 request_time=0.042 upstream_addr=\"10.20.1.5:8080\" upstream_response_time=0.038 ssl_protocol=TLSv1.3 ssl_cipher=TLS_AES_256_GCM_SHA384 user_agent=\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\"",
+    "time=\"2026-11-27T13:15:05+00:00\" remote_addr=203.0.113.55 xff=\"203.0.113.55\" host=\"api.example.com\" method=GET uri=\"/v2/admin/keys\" status=401 body_bytes_sent=128 request_time=0.004 upstream_addr=\"10.20.1.6:8080\" upstream_response_time=0.003 ssl_protocol=TLSv1.3 ssl_cipher=TLS_AES_128_GCM_SHA256 user_agent=\"curl/8.5.0\"",
+    "time=\"2026-11-27T13:15:12+00:00\" remote_addr=198.51.100.14 xff=\"198.51.100.14\" host=\"cdn.example.com\" method=GET uri=\"/static/logo.svg\" status=200 body_bytes_sent=8192 request_time=0.001 upstream_addr=\"-\" upstream_response_time=\"-\" ssl_protocol=TLSv1.3 ssl_cipher=TLS_CHACHA20_POLY1305_SHA256 user_agent=\"Mozilla/5.0\"",
+    "time=\"2026-11-27T13:15:20+00:00\" remote_addr=192.0.2.44 xff=\"198.51.100.2, 192.0.2.44\" host=\"api.example.com\" method=PUT uri=\"/v2/orders/510\" status=200 body_bytes_sent=640 request_time=0.115 upstream_addr=\"10.20.1.5:8080\" upstream_response_time=0.112 ssl_protocol=TLSv1.2 ssl_cipher=ECDHE-RSA-AES128-GCM-SHA256 user_agent=\"okhttp/4.12\"",
+    "time=\"2026-11-27T13:15:28+00:00\" remote_addr=203.0.113.88 xff=\"203.0.113.88\" host=\"api.example.com\" method=DELETE uri=\"/v2/users/1\" status=403 body_bytes_sent=210 request_time=0.009 upstream_addr=\"10.20.1.7:8080\" upstream_response_time=0.008 ssl_protocol=TLSv1.3 ssl_cipher=TLS_AES_256_GCM_SHA384 user_agent=\"python-requests/2.32\"",
+    "time=\"2026-11-27T13:15:35+00:00\" remote_addr=198.51.100.33 xff=\"198.51.100.33\" host=\"shop.example.com\" method=GET uri=\"/products?cat=books\" status=502 body_bytes_sent=552 request_time=5.002 upstream_addr=\"10.20.1.8:8080\" upstream_response_time=5.001 ssl_protocol=TLSv1.3 ssl_cipher=TLS_AES_256_GCM_SHA384 user_agent=\"Mozilla/5.0\"",
+    "time=\"2026-11-27T13:15:42+00:00\" remote_addr=10.20.4.12 xff=\"-\" host=\"internal.corp.example\" method=HEAD uri=\"/readyz\" status=200 body_bytes_sent=0 request_time=0.001 upstream_addr=\"10.20.1.5:8080\" upstream_response_time=0.001 ssl_protocol=\"-\" ssl_cipher=\"-\" user_agent=\"kube-probe/1.30\""
+  ]
+}

@@ -105,11 +105,11 @@ export const SETTINGS_GLOSSARY = scopeGuards(SETTINGS_SURFACES, {
   'metadata-storage': {
     term: 'Metadata storage',
     short: 'Metadata storage holds everything except events, such as rules, alerts, dashboards, saved searches and settings.',
-    more: 'It lives in PostgreSQL. Events live in ClickHouse.',
+    more: 'It lives in PostgreSQL. Events live in nanostore.',
   },
   clickhouse: {
-    term: 'ClickHouse',
-    short: 'ClickHouse is the database where nano stores your events and runs searches.',
+    term: 'nanostore',
+    short: 'nanostore is the OCSF event store where nano keeps your events and runs searches.',
   },
   postgresql: {
     term: 'PostgreSQL',

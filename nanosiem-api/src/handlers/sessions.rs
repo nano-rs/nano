@@ -272,6 +272,33 @@ pub async fn terminate_session(
         return Err(api_key_forbidden());
     }
 
+    // Carbon-21 P1-6: terminating ANOTHER user's session requires authority over that
+    // principal (matching `DELETE /api/sessions/user/{user_id}`).
+    let target_session = state.session_service.get_session(*id).await.map_err(|e| {
+        let (status, err) = SessionApiError::from_service_error(&e);
+        (status, Json(err))
+    })?;
+    if auth.is_api_key || target_session.user_id != requesting_user_id {
+        if !is_admin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(SessionApiError::new(
+                    "permission_denied",
+                    "Cannot terminate another user's session",
+                )),
+            ));
+        }
+        crate::handlers::grant_authz::ensure_can_manage_principal(
+            &auth,
+            &state.pool,
+            permissions::USERS_EDIT,
+            target_session.user_id,
+            None,
+        )
+        .await
+        .map_err(|g| (g.status, Json(SessionApiError::new(g.code, &g.message))))?;
+    }
+
     state
         .session_service
         .terminate_session(

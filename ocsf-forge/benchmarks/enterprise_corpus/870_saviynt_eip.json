@@ -1,0 +1,25 @@
+{
+  "id": "saviynt_eip",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Saviynt Enterprise Identity Cloud",
+  "description": "Google SecOps [SAVIYNT_EIP] (JSON, JSON+KV) — Saviynt Enterprise Identity Cloud JSON governance and access request logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3005,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventTime\":\"2026-11-15T13:10:00Z\",\"eventType\":\"AccessRequestApproved\",\"actor\":\"manager@corp.example\",\"targetUser\":\"alice@corp.example\",\"endpoint\":\"AWS-Prod\",\"entitlement\":\"ReadOnlyAuditor\",\"requestKey\":\"REQ-55100\",\"srcIp\":\"198.51.100.11\",\"status\":\"APPROVED\",\"details\":\"action=approve risk=low\"}",
+    "{\"eventTime\":\"2026-11-15T13:13:00Z\",\"eventType\":\"AccessRequestRejected\",\"actor\":\"manager@corp.example\",\"targetUser\":\"bob@corp.example\",\"endpoint\":\"SAP-Finance\",\"entitlement\":\"PaymentApprover\",\"requestKey\":\"REQ-55101\",\"srcIp\":\"198.51.100.12\",\"status\":\"REJECTED\",\"details\":\"action=reject risk=high\"}",
+    "{\"eventTime\":\"2026-11-15T13:16:00Z\",\"eventType\":\"EntitlementProvisioned\",\"actor\":\"manager@corp.example\",\"targetUser\":\"carol@corp.example\",\"endpoint\":\"Snowflake\",\"entitlement\":\"Analyst_RO\",\"requestKey\":\"REQ-55102\",\"srcIp\":\"198.51.100.13\",\"status\":\"COMPLETED\",\"details\":\"action=provision connector=scim\"}",
+    "{\"eventTime\":\"2026-11-15T13:19:00Z\",\"eventType\":\"EntitlementRevoked\",\"actor\":\"manager@corp.example\",\"targetUser\":\"dave@corp.example\",\"endpoint\":\"GitHub-Enterprise\",\"entitlement\":\"OrgOwner\",\"requestKey\":\"REQ-55103\",\"srcIp\":\"198.51.100.14\",\"status\":\"COMPLETED\",\"details\":\"action=revoke campaign=Q4_Cert\"}",
+    "{\"eventTime\":\"2026-11-15T13:22:00Z\",\"eventType\":\"SoDViolationDetected\",\"actor\":\"manager@corp.example\",\"targetUser\":\"eve@corp.example\",\"endpoint\":\"Oracle-ERP\",\"entitlement\":\"AP_Vendor_Create\",\"requestKey\":\"REQ-55104\",\"srcIp\":\"198.51.100.15\",\"status\":\"OPEN\",\"details\":\"action=alert rule=SOD_AP_01\"}",
+    "{\"eventTime\":\"2026-11-15T13:25:00Z\",\"eventType\":\"EmergencyAccessGranted\",\"actor\":\"manager@corp.example\",\"targetUser\":\"frank@corp.example\",\"endpoint\":\"AWS-Prod\",\"entitlement\":\"BreakGlassAdmin\",\"requestKey\":\"REQ-55105\",\"srcIp\":\"198.51.100.16\",\"status\":\"APPROVED\",\"details\":\"action=firefighter duration=2h\"}",
+    "{\"eventTime\":\"2026-11-15T13:28:00Z\",\"eventType\":\"CertificationCompleted\",\"actor\":\"manager@corp.example\",\"targetUser\":\"grace@corp.example\",\"endpoint\":\"ActiveDirectory\",\"entitlement\":\"Engineering_Group\",\"requestKey\":\"REQ-55106\",\"srcIp\":\"198.51.100.17\",\"status\":\"CERTIFIED\",\"details\":\"action=certify reviewer=mgr\"}"
+  ]
+}

@@ -41,9 +41,16 @@ import {
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { TimezonePicker } from '@/components/log-sources/TimezonePicker';
+import {
+  CloudPullSetup,
+  summarizePullTarget,
+  type CloudPullSetupResult,
+  type PullProviderId,
+} from '@/components/cloud-pull/CloudPullSetup';
 import { timezoneDisplay } from '@/lib/source-timezones';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
@@ -54,22 +61,43 @@ import {
   Database,
   FileText,
   Globe,
+  Hammer,
   Info,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  Rocket,
   Route as RouteIcon,
   Rss,
   Search as SearchIcon,
+  ShieldCheck,
+  Terminal,
   X,
   Zap,
 } from 'lucide-react';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { InfoTip } from '@/components/ui/info-tip';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { IssueCredentialPanel } from '@/components/add-data/IssueCredentialPanel';
+import { VectorMtlsBundleCard } from '@/components/add-data/VectorMtlsPanel';
+import { FirstEventPanel, type FirstEventAutoParseHandoff } from '@/components/add-data/FirstEventPanel';
 import { CopyButton } from '@/components/add-data/CopyButton';
+import {
+  QuickConnectFlow,
+  type QuickConnectVrlHandoff,
+} from '@/components/add-data/QuickConnectFlow';
+import { ForgeAgentBundleSheet } from '@/components/parser/ForgeAgentBundleSheet';
 import { Badge } from '@/components/ui/badge';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
@@ -87,7 +115,16 @@ import {
   type DirectProtocol,
 } from '@/lib/add-data-sources';
 import { CONNECT_STATUS_QUERY_KEY } from '@/lib/api/log-source-connect';
+import {
+  sanitizeVectorSenderName,
+  VECTOR_MTLS_CERTS_QUERY_KEY,
+  VECTOR_MTLS_STATUS_QUERY_KEY,
+  VECTOR_MTLS_VALIDITY_OPTIONS,
+  type IssuedVectorMtlsCertResponse,
+} from '@/lib/api/vector-mtls';
+import { CLOUD_PULL_PATH, isPullConfigType } from '@/lib/cloud-pull';
 import { CONNECT_SUMMARY, type ConnectStage } from '@/lib/connect-stage';
+import { nplFieldEquals } from '@/lib/npl-quote';
 import { parserSlug, systemSource, useSourceCatalog } from '@/lib/source-catalog';
 import { Link } from 'react-router-dom';
 import { DeployGatePanel } from '@/components/add-data/DeployGatePanel';
@@ -108,6 +145,7 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import {
   PARSER_JOB_MAX_WAIT_MS,
   formatElapsed,
@@ -126,6 +164,7 @@ import type {
   SourceConfiguration,
   VrlDiagnostic,
 } from '@/lib/api';
+import type { ForgeSynthResponse } from '@/lib/api/parsers-forge';
 import { cn } from '@/lib/utils';
 import { vrlErrorToastDescription } from '@/lib/vrl-error-toast';
 import {
@@ -282,6 +321,19 @@ const SOURCE_TYPE_LABEL: Record<string, string> = {
 // Top-level page
 // ------------------------------------------------------------------
 type SourceConfigWithEvents = SourceConfiguration & { events_24h?: number | null };
+type WizardPushProtocol = DirectProtocol | 'syslog' | 'vector_native';
+
+const WIZARD_PROTOCOL_LABEL: Record<WizardPushProtocol, string> = {
+  hec: PROTOCOL_LABEL.hec ?? 'HEC',
+  nano_https: PROTOCOL_LABEL.nano_https ?? 'HTTP JSON',
+  otlp_http: PROTOCOL_LABEL.otlp_http ?? 'OTLP',
+  syslog: 'Syslog',
+  vector_native: 'Vector native',
+};
+
+function isTokenPushProtocol(protocol: WizardPushProtocol): protocol is DirectProtocol {
+  return protocol === 'hec' || protocol === 'nano_https' || protocol === 'otlp_http';
+}
 
 /** A pivt chat answer and the parser it was asked about (NAN-6109). */
 type PivtSuggestion = { response: MelodEditParserResponse; baseVrl: string };
@@ -349,6 +401,7 @@ function AddFeedWizard({
   const { hasPermission } = useAuth();
   const { capabilities } = useCapabilities();
   const canUseParserAi = capabilities.melod && hasPermission('melod:parser');
+  const canViewSourceConfigs = hasPermission('source_configs:view');
   const [routerSearchParams, setSearchParams] = useSearchParams();
   const searchParams = useMemo(
     () =>
@@ -357,13 +410,44 @@ function AddFeedWizard({
         : routerSearchParams,
     [routerSearchParams, staleSearch],
   );
+  // Wave 23: `?mode=quick` renders the 3-step Quick Connect & Live Auto-Parse flow;
+  // default `/ingestion/log-sources/new` keeps the full linear wizard untouched.
+  const isQuickMode = searchParams.get('mode') === 'quick';
+  const [quickUnsavedToken, setQuickUnsavedToken] = useState(false);
+  const handleSetMode = useCallback(
+    (nextMode: 'quick' | 'wizard') => {
+      if (
+        isQuickMode &&
+        nextMode === 'wizard' &&
+        quickUnsavedToken &&
+        !window.confirm('The token is shown once. Leave without copying it?')
+      ) {
+        return;
+      }
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextMode === 'quick') next.set('mode', 'quick');
+          else next.delete('mode');
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [isQuickMode, quickUnsavedToken, setSearchParams],
+  );
+  const [quickSummary, setQuickSummary] = useState<{ slug: string; transportLabel: string } | null>(null);
+  const [agentBundleOpen, setAgentBundleOpen] = useState(false);
   // How data arrives: pushed with an ingest token (the token decides the
   // source) or routed by a source configuration (pull / listener transports).
   const [transport, setTransport] = useState<'push' | 'pull'>('push');
-  // NAN-4922: which push protocol the Connect step shows (any token takes all three).
-  const [protocol, setProtocol] = useState<DirectProtocol>(() => {
+  // NAN-4922 / Wave 23: which push transport Step 4 Connect shows.
+  const [protocol, setProtocol] = useState<WizardPushProtocol>(() => {
     const requested = searchParams.get('transport');
-    return requested === 'hec' || requested === 'otlp_http' ? requested : 'nano_https';
+    if (requested === 'hec' || requested === 'otlp_http' || requested === 'syslog' || requested === 'vector_native') {
+      return requested;
+    }
+    return 'nano_https';
   });
   const [otlpSignal, setOtlpSignal] = useState('log');
   const queryClient = useQueryClient();
@@ -437,6 +521,52 @@ function AddFeedWizard({
   const [tests, setTests] = useState<Array<{ name: string; status: 'pass' | 'fail'; extracted: number; error?: string }>>([]);
   const [isTesting, setIsTesting] = useState(false);
 
+  // Never include issued ingest tokens or secret values in page context.
+  usePivtPage({
+    icon: 'Package',
+    getContext: () => ({
+      pageKey: 'add-source',
+      title: name ? `Add Source · ${name}` : 'Add Log Source',
+      facts: [
+        { label: 'mode', value: isQuickMode ? 'quick connect' : `wizard · ${transport}` },
+        { label: 'protocol', value: transport === 'push' ? protocol : 'pull/config' },
+        ...(feedId ? [{ label: 'source_type', value: feedId }] : []),
+        ...(validation.syntaxValid !== null
+          ? [{ label: 'vrl', value: validation.syntaxValid ? 'valid' : `${validation.errorMessages.length} errors` }]
+          : []),
+      ],
+      data: {
+        mode: isQuickMode ? 'quick' : 'wizard',
+        transport,
+        protocol,
+        catalog_type: catalogType,
+        source_type: feedId || null,
+        name: name || null,
+        vendor: vendor || null,
+        product: product || null,
+        category: category || null,
+        entry_path: entryPath,
+        sample_lines: sampleText ? sampleText.split(/\r?\n/).filter((l) => l.trim()).length : 0,
+        vrl_length: vrl.length,
+        vrl_snippet: vrl ? vrl.slice(0, 500) : null,
+        validation: {
+          syntax_valid: validation.syntaxValid,
+          error_messages: validation.errorMessages.slice(0, 8),
+          diagnostic_count: validation.diagnostics.length,
+        },
+        tests: {
+          passed: tests.filter((t) => t.status === 'pass').length,
+          failed: tests.filter((t) => t.status === 'fail').length,
+          errors: tests.filter((t) => t.error).slice(0, 5).map((t) => ({ name: t.name, error: t.error })),
+        },
+      },
+    }),
+    suggestions: [
+      'Help me write or fix the VRL parser for these sample logs',
+      'Which OCSF class_uid and fields fit this log source?',
+    ],
+  });
+
   // PIVT (AI tab) state — stable session id per page load.
   const sessionIdRef = useRef<string>(`add-feed-${Date.now()}`);
   const [pivtMessage, setPivtMessage] = useState('');
@@ -505,6 +635,7 @@ function AddFeedWizard({
     sourceConfigEnabled: boolean;
     sourceConfigDeployed: boolean;
     checked: boolean;
+    error?: string;
   } | null>(null);
   const [namespaceCheck, setNamespaceCheck] = useState<{ valid: boolean; error?: string; checked: boolean } | null>(null);
 
@@ -519,8 +650,14 @@ function AddFeedWizard({
   const [sourceConfigs, setSourceConfigs] = useState<SourceConfigWithEvents[]>([]);
   const [loadingConfigs, setLoadingConfigs] = useState(true);
   const [existingRules, setExistingRules] = useState<RoutingRule[]>([]);
+  const [pulledSamples, setPulledSamples] = useState<string[]>([]);
 
   useEffect(() => {
+    if (!canViewSourceConfigs) {
+      setSourceConfigs((prev) => (prev.length === 0 ? prev : []));
+      setLoadingConfigs(false);
+      return;
+    }
     let cancelled = false;
     const load = async () => {
       try {
@@ -542,13 +679,13 @@ function AddFeedWizard({
     return () => {
       cancelled = true;
     };
-  }, [toast]);
+  }, [canViewSourceConfigs, toast]);
 
   // Fetch routing rules whenever the selected source config changes — used
   // for the "Existing routing targets" picker (NAN-522 step 4 behavior).
   useEffect(() => {
-    if (!sourceConfigId) {
-      setExistingRules([]);
+    if (!canViewSourceConfigs || !sourceConfigId) {
+      setExistingRules((prev) => (prev.length === 0 ? prev : []));
       return;
     }
     let cancelled = false;
@@ -558,12 +695,12 @@ function AddFeedWizard({
         if (!cancelled) setExistingRules(rules);
       })
       .catch(() => {
-        if (!cancelled) setExistingRules([]);
+        if (!cancelled) setExistingRules((prev) => (prev.length === 0 ? prev : []));
       });
     return () => {
       cancelled = true;
     };
-  }, [sourceConfigId]);
+  }, [canViewSourceConfigs, sourceConfigId]);
 
   // ------------ Auto-populate name from feedId ------------
   // Mirror feedId into name on every keystroke until the user manually edits
@@ -589,6 +726,7 @@ function AddFeedWizard({
   const canOpenAiSettings = hasPermission('settings:agent_models');
 
   const sourceConfig = sourceConfigs.find((c) => c.id === sourceConfigId);
+  const isNativeCloudPull = transport === 'pull' && Boolean(sourceConfig && isPullConfigType(sourceConfig.config_type));
   // NAN-6036: the wizard adds a routing rule to the chosen source configuration
   // (and a library import binds to it), which needs source_configs:edit.
   // A rule on a deployed configuration and any redeploy also need
@@ -643,11 +781,13 @@ function AddFeedWizard({
     transportReady: reachability?.checked ? reachability.transportReady : null,
     transportLabel:
       reachability?.checked && !reachability.transportReady
-        ? !reachability.sourceConfigEnabled
-          ? 'Transport · source config disabled'
-          : !reachability.sourceConfigDeployed
-            ? 'Transport · source config not deployed'
-            : 'Transport · not ready'
+        ? reachability.error
+          ? `Transport · ${reachability.error}`
+          : !reachability.sourceConfigEnabled
+            ? 'Transport · source config disabled'
+            : !reachability.sourceConfigDeployed
+              ? 'Transport · source config not deployed'
+              : 'Transport · not ready'
         : undefined,
     connection: connectDetail.data
       ? {
@@ -671,6 +811,67 @@ function AddFeedWizard({
   };
   // NAN-6109: no publish while "Fix with pivt" may still replace the parser.
   const canDeploy = deployGate.canDeploy && !repairing;
+
+  // ------------ First-class OCSF Forge (OCSF 1.10.0) synthesis ------------
+  const [forgingOcsf, setForgingOcsf] = useState(false);
+  const [promotingOcsf, setPromotingOcsf] = useState(false);
+  const [forgeResult, setForgeResult] = useState<ForgeSynthResponse | null>(null);
+
+  const handleForgeOcsf = useCallback(
+    async (promote: boolean) => {
+      const samples = splitSamples(sampleText);
+      if (samples.length === 0) {
+        toast({
+          title: 'No samples',
+          description: 'Paste or load at least one raw log sample to forge an OCSF 1.10.0 parser.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      if (promote) setPromotingOcsf(true);
+      else setForgingOcsf(true);
+      try {
+        const res = await api.parsersForge.synth({
+          samples,
+          source_hint: feedId.trim() || null,
+          promote,
+        });
+        setForgeResult(res);
+        if (res.parser_vrl?.trim()) {
+          setVrl(res.parser_vrl);
+        }
+        if (promote && res.promoted) {
+          toast({
+            title: `OCSF Forge promoted ${res.parser_name}`,
+            description: `OCSF ${res.ocsf_version} 5-Gate passed · live hot-swap in ${res.hotswap_us} µs (gen ${res.generation ?? '—'}).`,
+          });
+        } else if (promote && !res.promoted) {
+          toast({
+            title: 'Promotion blocked by 5-Gate check',
+            description: res.rejection_reason || 'Review OCSF Forge gate diagnostics before promoting.',
+            variant: 'destructive',
+          });
+        } else {
+          toast({
+            title: res.verification.passed
+              ? `Forged ${res.parser_name} (OCSF ${res.ocsf_version})`
+              : `Draft forged (${res.parser_name})`,
+            description: res.verification.passed
+              ? `5-Gate passed via ${res.backend_used} in ${res.rounds_used} round(s).`
+              : res.rejection_reason || 'One or more OCSF 5-Gate checks failed.',
+            variant: res.verification.passed ? 'default' : 'destructive',
+          });
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'OCSF Forge synthesis failed';
+        toast({ title: 'OCSF Forge failed', description: message, variant: 'destructive' });
+      } finally {
+        if (promote) setPromotingOcsf(false);
+        else setForgingOcsf(false);
+      }
+    },
+    [feedId, sampleText, toast],
+  );
 
   // ------------ Validation runner ------------
   // NAN-6109: every check runs on an explicit parser and publishes its result
@@ -787,7 +988,7 @@ function AddFeedWizard({
           api.melodCreateParserJob({
             log_source_type: feedId,
             sample_logs: samples,
-            message: `Generate a VRL parser for "${feedId}" logs from these ${samples.length} sample event(s). The .source_type field is ALREADY SET — do NOT modify it. Extract all useful fields into the UDM schema.`,
+            message: `Generate an OCSF 1.10.0 parser for "${feedId}" logs from these ${samples.length} sample event(s). Preserve metadata.log_source="${feedId}" and map all extracted fields to canonical OCSF 1.10.0 attributes (class_uid, category_uid, activity_id, time, endpoints, actor/user, process, file, observables).`,
           }),
         {
           maxWaitMs: PARSER_JOB_MAX_WAIT_MS,
@@ -1023,10 +1224,14 @@ function AddFeedWizard({
       try {
         const result = await api.validateNamespace(namespaceFull);
         if (!cancelled) setNamespaceCheck({ valid: result.valid, error: result.error, checked: true });
-      } catch {
-        // Endpoint may not be live yet (backend in parallel) — treat as valid
-        // and surface a soft note in the UI rather than blocking deploy.
-        if (!cancelled) setNamespaceCheck({ valid: true, checked: true });
+      } catch (err) {
+        if (!cancelled) {
+          setNamespaceCheck({
+            valid: false,
+            error: err instanceof Error ? err.message : 'Namespace validation check failed',
+            checked: true,
+          });
+        }
       }
     })();
     return () => {
@@ -1053,14 +1258,14 @@ function AddFeedWizard({
             checked: true,
           });
         }
-      } catch {
-        // Endpoint may not be live yet — soft-allow.
+      } catch (err) {
         if (!cancelled) {
           setReachability({
-            transportReady: true,
-            sourceConfigEnabled: true,
-            sourceConfigDeployed: true,
+            transportReady: false,
+            sourceConfigEnabled: false,
+            sourceConfigDeployed: false,
             checked: true,
+            error: err instanceof Error ? err.message : 'Reachability check failed',
           });
         }
       }
@@ -1437,7 +1642,8 @@ function AddFeedWizard({
   // NAN-6036: the last Transport → Continue failure, shown on the step. The
   // choices stay as they were; once the source exists the user may go on.
   const [prepareError, setPrepareError] = useState<string | null>(null);
-  const nextStepAfterTransport = transport === 'push' ? 2 : repositorySource ? 4 : 3;
+  const nextStepAfterTransport =
+    transport === 'push' || (isNativeCloudPull && !repositorySource) ? 2 : repositorySource ? 4 : 3;
   const prepareConnection = useCallback(async () => {
     setPreparing(true);
     setPrepareError(null);
@@ -1480,6 +1686,83 @@ function AddFeedWizard({
         if (result.success === false) throw new Error(result.message || 'The repository source could not be deployed.');
         setRepositoryDeployed(true);
       }
+      // Native Cloud Pull live wiring: bind `default_source_type` when the pull
+      // source has no target yet and ensure it is enabled + deployed so
+      // `nano-connector-runner` (`CloudPullSupervisor`) immediately stamps pulled
+      // events with `feedId` and streams them into nanostore for Step 4 auto-parse.
+      if (isNativeCloudPull && !repositorySource && sourceConfig && feedId) {
+        const canMutateConfig =
+          canEditSourceConfigs &&
+          (!sourceConfig.deployed || canDeploySourceConfigs) &&
+          (!sourceConfig.credential_id || canUseCredentials);
+        let latestConfig = sourceConfig;
+        const existingDefault = sourceConfig.default_source_type?.trim() || '';
+        const defaultClaimedByOtherSource =
+          Boolean(existingDefault) &&
+          existingDefault !== feedId &&
+          (registryQuery.data ?? []).some((s) =>
+            (s.match_values ?? []).includes(existingDefault),
+          );
+        const wiringIssues: string[] = [];
+        if (
+          canMutateConfig &&
+          existingRules.length === 0 &&
+          (!existingDefault || (!defaultClaimedByOtherSource && existingDefault !== feedId)) &&
+          typeof api.updateSourceConfig === 'function'
+        ) {
+          try {
+            const updated = await api.updateSourceConfig(sourceConfig.id, {
+              default_source_type: feedId,
+            });
+            latestConfig = { ...latestConfig, ...updated, default_source_type: updated.default_source_type ?? feedId };
+          } catch (err) {
+            wiringIssues.push(
+              `bind default_source_type: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        if (canEditSourceConfigs && !latestConfig.enabled && typeof api.toggleSourceConfig === 'function') {
+          try {
+            const toggled = await api.toggleSourceConfig(latestConfig.id, true);
+            latestConfig = { ...latestConfig, ...toggled, enabled: true };
+          } catch (err) {
+            wiringIssues.push(
+              `enable pull source: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        if (
+          !latestConfig.deployed &&
+          canDeploySourceConfigs &&
+          (!latestConfig.credential_id || canUseCredentials) &&
+          typeof api.deploySourceConfig === 'function'
+        ) {
+          try {
+            const dep = await api.deploySourceConfig(latestConfig.id);
+            if (dep && dep.success === false) {
+              wiringIssues.push(`deploy pull source: ${dep.message || 'deployment failed'}`);
+            } else {
+              latestConfig = { ...latestConfig, enabled: true, deployed: true };
+            }
+          } catch (err) {
+            wiringIssues.push(
+              `deploy pull source: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        if (wiringIssues.length > 0) {
+          toast({
+            title: 'Cloud pull wiring needs attention',
+            description: `Some steps did not complete (${wiringIssues.join('; ')}). Check Cloud Pull settings before waiting for events.`,
+            variant: 'destructive',
+          });
+        }
+        if (latestConfig !== sourceConfig) {
+          setSourceConfigs((prev) =>
+            prev.map((cfg) => (cfg.id === latestConfig.id ? { ...cfg, ...latestConfig } : cfg)),
+          );
+        }
+      }
       void queryClient.invalidateQueries({ queryKey: CONNECT_STATUS_QUERY_KEY });
       setActiveStep(nextStepAfterTransport);
     } catch (err) {
@@ -1489,7 +1772,54 @@ function AddFeedWizard({
     } finally {
       setPreparing(false);
     }
-  }, [catalog.data, catalogType, ensureDraft, feedId, nextStepAfterTransport, pairingFor, queryClient, repositoryDeployed, repositorySource, sourceConfig, sourceConfigId, toast, transport]);
+  }, [
+    canDeploySourceConfigs,
+    canEditSourceConfigs,
+    canUseCredentials,
+    catalog.data,
+    catalogType,
+    ensureDraft,
+    existingRules.length,
+    feedId,
+    isNativeCloudPull,
+    nextStepAfterTransport,
+    pairingFor,
+    queryClient,
+    registryQuery.data,
+    repositoryDeployed,
+    repositorySource,
+    sourceConfig,
+    sourceConfigId,
+    toast,
+    transport,
+  ]);
+
+  const handleRebindPullDefault = useCallback(
+    async (targetSlug: string) => {
+      if (!sourceConfig || !targetSlug || typeof api.updateSourceConfig !== 'function') return;
+      try {
+        const updated = await api.updateSourceConfig(sourceConfig.id, { default_source_type: targetSlug });
+        setSourceConfigs((prev) =>
+          prev.map((cfg) =>
+            cfg.id === sourceConfig.id
+              ? { ...cfg, ...updated, default_source_type: updated.default_source_type ?? targetSlug }
+              : cfg,
+          ),
+        );
+        toast({
+          title: 'Pull target updated',
+          description: `${sourceConfig.name} now routes events to ${targetSlug}.`,
+        });
+      } catch (err) {
+        toast({
+          title: 'Could not update pull target',
+          description: err instanceof Error ? err.message : 'Unknown error',
+          variant: 'destructive',
+        });
+      }
+    },
+    [sourceConfig, toast],
+  );
   // NAN-6036: once the source exists, a failed go-live does not trap the user
   // on Transport. The next step can finish it (Review publishes again; Connect
   // works on a saved source).
@@ -2014,7 +2344,7 @@ function AddFeedWizard({
   }, [activeStep, catalogType, category, description, draftId, entryPath, feedId, name, nsPrefix, nsSuffix, otlpSignal, persistedSourceType, product, protocol, repair, repairNotice, repositoryDeployed, revealedStep, sampleText, sourceConfigId, timezone, transport, vendor, vrl]);
   const onNewSessionId = useCallback((id: string) => setSessionId(id), []);
   const autosave = useAddFeedAutosave({
-    enabled: canSaveProgress && restore === 'ready' && !deploying,
+    enabled: canSaveProgress && restore === 'ready' && !deploying && !isQuickMode,
     snapshot,
     sessionId,
     onSessionId: onNewSessionId,
@@ -2074,11 +2404,81 @@ function AddFeedWizard({
   const onGateAction = useCallback(
     (action: GateAction) => {
       if (action === 'step1') setActiveStep(6);
-      else if (action === 'connect') setActiveStep(transport === 'push' ? 2 : 5);
+      else if (action === 'connect') setActiveStep(transport === 'push' || (isNativeCloudPull && !repositorySource) ? 2 : 5);
       else if (action === 'step2') setActiveStep(3);
       else void testNow(vrl, testSamples);
     },
-    [testNow, testSamples, transport, vrl],
+    [isNativeCloudPull, repositorySource, testNow, testSamples, transport, vrl],
+  );
+
+  // Wave 23: handoff from Step 4 FirstEventPanel live auto-parse → Step 5 Parse VRL editor.
+  const handleConnectReviewParser = useCallback((handoff: FirstEventAutoParseHandoff) => {
+    if (handoff.samples.length > 0) {
+      receivedAutoLoaded.current = true;
+      setSampleText(handoff.samples.join('\n'));
+      setEntryPath('paste');
+    }
+    if (handoff.vrl) {
+      setVrl(handoff.vrl);
+    }
+    if (handoff.forgeResult) {
+      setForgeResult(handoff.forgeResult);
+    }
+    setRevealedStep((prev) => Math.max(prev, LINEAR_ORDER.indexOf(3)));
+    setActiveStep(3);
+  }, []);
+
+  const handleConnectFinishToSearch = useCallback(
+    (searchHref: string) => {
+      void queryClient.invalidateQueries({ queryKey: CONNECT_STATUS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
+      navigate(searchHref);
+    },
+    [navigate, queryClient],
+  );
+
+  // Wave 23: seamless handoff from QuickConnectFlow → full wizard Step 5 Parse (VRL workbench).
+  const handleQuickFinishInVrlEditor = useCallback(
+    (handoff: QuickConnectVrlHandoff) => {
+      draftIdRef.current = handoff.sourceId;
+      setDraftId(handoff.sourceId);
+      resumedRef.current = handoff.sourceId;
+      nameTouched.current = true;
+      identifierTouched.current = true;
+      setCatalogType('custom');
+      setName(handoff.name);
+      setFeedId(handoff.slug);
+      setTransport('push');
+      if (handoff.transport !== 'syslog_vector') {
+        setProtocol(handoff.transport);
+      }
+      if (handoff.samples.length > 0) {
+        receivedAutoLoaded.current = true;
+        setSampleText(handoff.samples.join('\n'));
+        setEntryPath('paste');
+      }
+      if (handoff.vrl) {
+        setVrl(handoff.vrl);
+      }
+      setForgeResult(handoff.forgeResult);
+      if (handoff.credentialIssued) {
+        setCredentialIssued(true);
+        setTokenSaved(true);
+      }
+      setRevealedStep(LINEAR_ORDER.indexOf(3));
+      setActiveStep(3);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete('mode');
+          next.set('source_id', handoff.sourceId);
+          next.set('stage', 'parse');
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
   );
 
   // ------------ Render (main's linear "Add source" flow, NAN-4922) ------------
@@ -2087,21 +2487,35 @@ function AddFeedWizard({
     : null;
   const needsParserWork = !repositorySource;
   const finishHref = `/ingestion/log-sources${draftId ? `?highlight=${encodeURIComponent(draftId)}` : ''}`;
-  const parseWide = activeStep === 3 && needsParserWork;
+  const parseWide = !isQuickMode && activeStep === 3 && needsParserWork;
   return (
     <div className="col-start-2 row-start-2 min-h-0 relative flex flex-col bg-background">
       <AddFeedHero
-        feedId={feedId}
+        mode={isQuickMode ? 'quick' : 'wizard'}
+        onModeChange={handleSetMode}
+        feedId={isQuickMode ? (quickSummary?.slug ?? '') : feedId}
         transport={transport}
         protocol={protocol}
+        quickTransportLabel={isQuickMode ? quickSummary?.transportLabel : undefined}
         sourceConfig={sourceConfig}
         hostname={endpointQuery.data?.hostname}
-        saveStatus={canSaveProgress && restore === 'ready' ? autosave.status : null}
+        saveStatus={canSaveProgress && restore === 'ready' && !isQuickMode ? autosave.status : null}
       />
 
       <div className="flex-1 min-h-0 overflow-auto scrollbar-thin">
-        {/* NAN-4945: the column is full width. Steps keep a readable width; Sample & parse
-            uses the whole page while it is open (three panes: samples | VRL | diagnostics). */}
+        {isQuickMode ? (
+          <div className="w-full px-6 py-5 space-y-4">
+            <QuickConnectFlow
+              endpoint={endpointQuery.data}
+              endpointError={endpointQuery.error}
+              onSummaryChange={setQuickSummary}
+              onUnsavedTokenChange={setQuickUnsavedToken}
+              onFinishInVrlEditor={handleQuickFinishInVrlEditor}
+            />
+          </div>
+        ) : (
+        /* NAN-4945: the column is full width. Steps keep a readable width; Sample & parse
+            uses the whole page while it is open (three panes: samples | VRL | diagnostics). */
         <div className="w-full px-6 py-5 space-y-4" data-testid="add-feed-linear" data-parse-wide={parseWide || undefined}>
           {restore === 'checking' && (
             <div className={cn(READABLE_COLUMN, 'text-[11.5px] text-muted-foreground')} role="status" data-testid="add-feed-restoring">
@@ -2225,6 +2639,30 @@ function AddFeedWizard({
               otherTargets={otherTargets}
               onUseTarget={(target) => { identifierTouched.current = true; setFeedId(target); }}
               feedId={feedId}
+              defaultPullName={name || feedId}
+              isLibrarySource={repositorySource}
+              canCreatePull={hasPermission('source_configs:create')}
+              onCreatedPullSource={(result) => {
+                setSourceConfigs((prev) => {
+                  const exists = prev.some((c) => c.id === result.sourceConfig.id);
+                  return exists
+                    ? prev.map((c) => (c.id === result.sourceConfig.id ? (result.sourceConfig as SourceConfigWithEvents) : c))
+                    : [result.sourceConfig as SourceConfigWithEvents, ...prev];
+                });
+                setSourceConfigId(result.sourceConfig.id);
+                if (result.samples.length > 0) {
+                  setPulledSamples(result.samples);
+                  setSampleText(result.samples.join('\n'));
+                  setEntryPath('paste');
+                }
+              }}
+              onPulledSamples={(samples) => {
+                if (samples.length > 0) {
+                  setPulledSamples(samples);
+                  setSampleText(samples.join('\n'));
+                  setEntryPath('paste');
+                }
+              }}
               pairingFor={pairingFor}
               choicesLocked={transportChoiceLocked({ sourceExists: !!draftId, repositorySource, persistedSourceType })}
               prepareError={prepareError}
@@ -2232,7 +2670,7 @@ function AddFeedWizard({
             />
             </div>
           )}
-          {revealedStep >= 3 && transport === 'push' && (
+          {revealedStep >= 3 && (transport === 'push' || (isNativeCloudPull && !repositorySource)) && (
             <div className={READABLE_COLUMN}>
             <Step4Connect
               expanded={activeStep === 2}
@@ -2240,9 +2678,23 @@ function AddFeedWizard({
               endpoint={endpointQuery.data}
               endpointError={endpointQuery.error}
               source={issueSource}
+              sourceName={name}
               logSourceId={draftId ?? undefined}
               protocol={protocol}
               otlpSignal={otlpSignal}
+              pullConfig={isNativeCloudPull ? sourceConfig : undefined}
+              pullExistingRules={isNativeCloudPull ? existingRules : undefined}
+              canEditPullConfig={
+                Boolean(
+                  isNativeCloudPull &&
+                    sourceConfig &&
+                    canEditSourceConfigs &&
+                    (!sourceConfig.deployed || canDeploySourceConfigs) &&
+                    (!sourceConfig.credential_id || canUseCredentials),
+                )
+              }
+              onRebindPullDefault={isNativeCloudPull ? handleRebindPullDefault : undefined}
+              initialPullSamples={isNativeCloudPull ? pulledSamples : undefined}
               searchField={searchSourceField}
               receivingNow={(connectDetail.data?.events_24h ?? 0) > 0}
               onBusyChange={setCredentialBusy}
@@ -2251,6 +2703,8 @@ function AddFeedWizard({
                 setCredentialIssued(true);
                 void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
               }}
+              onReviewParser={needsParserWork ? handleConnectReviewParser : undefined}
+              onFinishToSearch={handleConnectFinishToSearch}
               onContinue={needsParserWork ? goParse : undefined}
               onFinish={() => {
                 void queryClient.invalidateQueries({ queryKey: CONNECT_STATUS_QUERY_KEY });
@@ -2261,8 +2715,8 @@ function AddFeedWizard({
               }}
               // Main waited for the parser here because a hosted token was only issued once the
               // source was enrolled. A draft receives as soon as it exists, so Finish only needs
-              // the token saved; the list then offers "Build parser" for the unparsed source.
-              canFinish={tokenSaved}
+              // the token saved (or immediately for tokenless Syslog / Vector native / Cloud pull).
+              canFinish={isNativeCloudPull || tokenSaved || !isTokenPushProtocol(protocol)}
               onSkip={connectionLocked ? undefined : () => {
                 void queryClient.invalidateQueries({ queryKey: CONNECT_STATUS_QUERY_KEY });
                 navigate(finishHref);
@@ -2306,6 +2760,11 @@ function AddFeedWizard({
               genStatus={genStatus}
               onRegenerate={handleRegenerate}
               onCancelGenerate={handleCancelGenerate}
+              forgingOcsf={forgingOcsf}
+              promotingOcsf={promotingOcsf}
+              forgeResult={forgeResult}
+              onForgeOcsf={handleForgeOcsf}
+              onOpenAgentBundle={() => setAgentBundleOpen(true)}
               onValidate={() => runValidate(true)}
               isValidating={isValidating}
               isTesting={isTesting}
@@ -2421,7 +2880,22 @@ function AddFeedWizard({
           </div>
           </>)}
         </div>
+        )}
       </div>
+      <ForgeAgentBundleSheet
+        open={agentBundleOpen}
+        onOpenChange={setAgentBundleOpen}
+        logSourceSlug={feedId || 'custom_source'}
+        sourceName={name}
+        logSourceId={draftId}
+        fingerprint={forgeResult?.fingerprint}
+        ocsfVersion={forgeResult?.ocsf_version ?? '1.10.0'}
+        samples={splitSamples(sampleText)}
+        parserYaml={forgeResult?.parser_yaml}
+        parserVrl={vrl || forgeResult?.vrl_code || forgeResult?.parser_vrl}
+        verification={forgeResult?.verification}
+        rejectionReason={forgeResult?.rejection_reason}
+      />
       <ConfirmDialog
         open={startOverTarget !== null}
         onOpenChange={(open) => {
@@ -2463,16 +2937,22 @@ export default AddFeed;
 // Hero
 // ==================================================================
 function AddFeedHero({
+  mode,
+  onModeChange,
   feedId,
   transport,
   protocol,
+  quickTransportLabel,
   sourceConfig,
   hostname,
   saveStatus,
 }: {
+  mode: 'quick' | 'wizard';
+  onModeChange: (next: 'quick' | 'wizard') => void;
   feedId: string;
   transport: 'push' | 'pull';
-  protocol: DirectProtocol;
+  protocol: WizardPushProtocol;
+  quickTransportLabel?: string;
   sourceConfig?: SourceConfigWithEvents;
   /** This deployment's ingest host (`GET /api/log-sources/ingest-endpoint`). */
   hostname?: string;
@@ -2488,10 +2968,45 @@ function AddFeedHero({
         <div className="flex items-center gap-2.5 flex-wrap">
           <h1 className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">Add source</h1>
           <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px whitespace-nowrap">
-            Wizard
+            {mode === 'quick' ? 'Quick connect' : 'Wizard'}
           </span>
           {saveStatus && saveStatus !== 'idle' && <SaveIndicator status={saveStatus} />}
         </div>
+      </div>
+      <div
+        className="inline-flex items-center h-7 rounded-md border border-border bg-background p-0.5 shrink-0"
+        role="group"
+        aria-label="Onboarding mode"
+        data-testid="add-feed-mode-toggle"
+      >
+        <button
+          type="button"
+          aria-pressed={mode === 'quick'}
+          data-testid="mode-quick-btn"
+          onClick={() => onModeChange('quick')}
+          className={cn(
+            'h-[22px] px-2.5 rounded-[4px] text-[11px] font-medium transition-colors whitespace-nowrap',
+            mode === 'quick'
+              ? 'bg-primary/15 text-primary'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          Quick connect
+        </button>
+        <button
+          type="button"
+          aria-pressed={mode === 'wizard'}
+          data-testid="mode-wizard-btn"
+          onClick={() => onModeChange('wizard')}
+          className={cn(
+            'h-[22px] px-2.5 rounded-[4px] text-[11px] font-medium transition-colors whitespace-nowrap',
+            mode === 'wizard'
+              ? 'bg-primary/15 text-primary'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          Full wizard
+        </button>
       </div>
       <div className="hidden md:flex items-center gap-3 shrink-0">
         <div className="flex flex-col items-end">
@@ -2502,7 +3017,13 @@ function AddFeedHero({
         <div className="flex flex-col items-end">
           <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/60">VIA</span>
           <span className="text-[12.5px] font-mono text-foreground">
-            {transport === 'push' ? `${PROTOCOL_LABEL[protocol]} · ${hostname ?? '—'}` : sourceConfig ? sourceConfig.name : '—'}
+            {quickTransportLabel
+              ? `${quickTransportLabel} · ${hostname ?? '—'}`
+              : transport === 'push'
+                ? `${WIZARD_PROTOCOL_LABEL[protocol]} · ${hostname ?? '—'}`
+                : sourceConfig
+                  ? sourceConfig.name
+                  : '—'}
           </span>
         </div>
       </div>
@@ -2734,6 +3255,243 @@ function NamespaceCombobox({
 // ==================================================================
 // SourceConfigCard
 // ==================================================================
+/**
+ * Scalable searchable dropdown for choosing an existing Cloud Pull source
+ * inside Step 3. Handles 1 to 100+ pull sources per provider cleanly without
+ * exploding the wizard into dozens of cards.
+ */
+function PullSourceDropdown({
+  providerLabel,
+  configs,
+  selectedId,
+  onSelect,
+  pairingFor,
+  choicesLocked,
+  canCreatePull,
+  onAddNew,
+}: {
+  providerLabel: string;
+  configs: SourceConfigWithEvents[];
+  selectedId: string;
+  onSelect: (id: string) => void;
+  pairingFor: (config: SourceConfigWithEvents) => SourceConfigPairing;
+  choicesLocked: boolean;
+  canCreatePull: boolean;
+  onAddNew: () => void;
+}) {
+  const selected = configs.find((c) => c.id === selectedId) ?? null;
+  const selectedPairing = selected ? pairingFor(selected) : null;
+  const hasUsableSelected = Boolean(selected && selectedPairing?.usable);
+
+  // Start collapsed when a usable source is already picked (compact 1-line bar);
+  // start open when the user still needs to pick from multiple sources (or see
+  // why an unconfigured/unusable single source cannot be picked).
+  const [open, setOpen] = useState(!hasUsableSelected && !choicesLocked);
+  const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    if (choicesLocked) {
+      setOpen(false);
+    } else if (!hasUsableSelected) {
+      setOpen(true);
+    }
+  }, [choicesLocked, hasUsableSelected]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return configs;
+    return configs.filter((c) => {
+      const hay = [c.name, summarizePullTarget(c), c.config_type]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [configs, query]);
+
+  const SelectedIcon = selected ? SOURCE_ICON_FOR_TYPE(selected.config_type) : Cloud;
+  const selectedEvents = selected ? formatEventsCount(selected.events_24h) : null;
+
+  return (
+    <div className="space-y-2" data-testid="pull-source-dropdown">
+      {/* Compact single-row selected/trigger bar */}
+      <button
+        type="button"
+        disabled={choicesLocked}
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        data-testid={
+          !open && selected ? `source-config-${selected.id}` : 'pull-source-dropdown-trigger'
+        }
+        onClick={() => {
+          if (!choicesLocked) setOpen((v) => !v);
+        }}
+        className={cn(
+          'w-full flex items-center gap-2.5 rounded-md border px-3 py-2 text-left transition-colors',
+          selected && selectedPairing?.usable
+            ? 'border-primary bg-primary/[0.08]'
+            : 'border-border bg-card hover:bg-muted/40',
+          choicesLocked && 'cursor-default',
+        )}
+      >
+        <div
+          className={cn(
+            'shrink-0 w-7 h-7 rounded flex items-center justify-center',
+            selected && selectedPairing?.usable
+              ? 'bg-primary/15 text-primary'
+              : 'bg-muted text-muted-foreground',
+          )}
+        >
+          <SelectedIcon className="w-3.5 h-3.5" />
+        </div>
+        <div className="min-w-0 flex-1">
+          {selected ? (
+            <>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[12px] font-medium text-foreground truncate">
+                  {selected.name}
+                </span>
+                {selectedPairing?.usable && (
+                  <span className="inline-flex items-center gap-0.5 font-mono text-[9.5px] uppercase tracking-wider text-primary shrink-0">
+                    <Check className="w-3 h-3" />
+                    Selected
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 font-mono text-[10.5px] text-muted-foreground mt-0.5 min-w-0">
+                <span className="truncate">{summarizePullTarget(selected)}</span>
+                <span className="shrink-0 text-muted-foreground/70">
+                  · {selectedEvents ? `${selectedEvents} / 24h` : 'no traffic yet'}
+                </span>
+              </div>
+            </>
+          ) : (
+            <div className="text-[12px] text-muted-foreground">
+              Select a {providerLabel} pull source ({configs.length} available)…
+            </div>
+          )}
+        </div>
+        {!choicesLocked && (
+          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground shrink-0">
+            {selected && configs.length > 1 ? 'Switch' : null}
+            <ChevronDown className={cn('w-3.5 h-3.5 transition-transform', open && 'rotate-180')} />
+          </span>
+        )}
+      </button>
+
+      {/* Searchable, bounded scrollable option list (handles 1 to 100+ pull sources) */}
+      {open && !choicesLocked && (
+        <div
+          className="rounded-md border border-border bg-card overflow-hidden shadow-xs"
+          data-testid="pull-source-dropdown-menu"
+        >
+          {configs.length > 1 && (
+            <div className="relative border-b border-border px-2.5 py-1.5 bg-muted/20">
+              <SearchIcon className="w-3.5 h-3.5 text-muted-foreground absolute left-4 top-1/2 -translate-y-1/2" />
+              <Input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={`Search ${configs.length} ${providerLabel} pull sources by name or target…`}
+                aria-label={`Search ${providerLabel} pull sources`}
+                data-testid="pull-source-search"
+                className="h-7 pl-7 text-[11.5px] bg-background"
+              />
+            </div>
+          )}
+
+          <div
+            role="listbox"
+            aria-label={`${providerLabel} pull sources`}
+            className="max-h-56 overflow-y-auto divide-y divide-border/60"
+          >
+            {filtered.length === 0 ? (
+              <div className="px-3 py-4 text-center text-[11.5px] text-muted-foreground">
+                No {providerLabel} pull sources match &ldquo;{query}&rdquo;.
+              </div>
+            ) : (
+              filtered.map((c) => {
+                const pairing = pairingFor(c);
+                const disabled = !pairing.usable;
+                const isSelected = selectedId === c.id;
+                const events = formatEventsCount(c.events_24h);
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    disabled={disabled}
+                    aria-disabled={disabled || undefined}
+                    data-testid={`source-config-${c.id}`}
+                    onClick={() => {
+                      if (disabled) return;
+                      onSelect(c.id);
+                      setOpen(false);
+                      setQuery('');
+                    }}
+                    className={cn(
+                      'w-full flex items-start justify-between gap-2.5 px-3 py-2 text-left transition-colors',
+                      disabled
+                        ? 'opacity-60 cursor-not-allowed bg-card'
+                        : isSelected
+                          ? 'border-l-2 border-primary bg-primary/[0.07]'
+                          : 'hover:bg-muted/40',
+                    )}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[12px] font-medium text-foreground truncate">
+                          {c.name}
+                        </span>
+                        {isSelected && <Check className="w-3 h-3 text-primary shrink-0" />}
+                      </div>
+                      <div className="font-mono text-[10.5px] text-muted-foreground truncate mt-0.5">
+                        {summarizePullTarget(c)}
+                      </div>
+                      {!pairing.usable && (
+                        <div
+                          className="text-[11px] text-amber-600 dark:text-amber-400 mt-0.5"
+                          data-testid={`source-config-${c.id}-reason`}
+                        >
+                          {pairing.reason}
+                        </div>
+                      )}
+                    </div>
+                    <span className="font-mono text-[10px] text-muted-foreground shrink-0 pt-0.5 tabular-nums">
+                      {events ? `${events} · 24h` : 'no traffic yet'}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {canCreatePull && (
+            <div className="border-t border-border bg-muted/20 px-2.5 py-1.5 flex items-center justify-between">
+              <span className="text-[10.5px] text-muted-foreground">
+                Need a separate queue or subscription?
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 gap-1 text-[11px] text-primary"
+                onClick={() => {
+                  setOpen(false);
+                  onAddNew();
+                }}
+              >
+                <Plus className="w-3 h-3" />
+                Set up new {providerLabel}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SourceConfigCard({
   config,
   selected,
@@ -2777,12 +3535,19 @@ function SourceConfigCard({
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-1.5">
           <span className="text-[12px] font-medium text-foreground truncate">{config.name}</span>
-          {selected && <Check className="w-3 h-3 text-primary shrink-0" />}
+          {selected && (
+            <span className="inline-flex items-center gap-0.5 font-mono text-[9.5px] uppercase tracking-wider text-primary shrink-0">
+              <Check className="w-3 h-3" />
+              Selected
+            </span>
+          )}
         </div>
-        <div className="text-[9.5px] font-mono uppercase tracking-wider text-muted-foreground/60 mt-0.5">
-          {SOURCE_TYPE_LABEL[config.config_type] ?? config.config_type}
+        <div className="text-[10.5px] font-mono text-muted-foreground truncate mt-0.5">
+          {isPullConfigType(config.config_type)
+            ? summarizePullTarget(config)
+            : (SOURCE_TYPE_LABEL[config.config_type] ?? config.config_type)}
         </div>
-        <div className="text-[10.5px] font-mono text-muted-foreground mt-0.5">
+        <div className="text-[10px] font-mono text-muted-foreground/75 mt-0.5">
           {events ? `${events} · 24h` : 'no traffic yet'}
         </div>
         {disabledReason && (
@@ -2870,57 +3635,134 @@ function SourceStep({
 }) {
   const catalog = useSourceCatalog();
   const navigate = useNavigate();
+  const [customView, setCustomView] = useState(false);
+  const customInputRef = useRef<HTMLInputElement>(null);
   const ok = !!name && !!feedId;
   // Your sources: an existing source takes another credential on its detail page.
   const yourSources = tenantSources.filter((source) => source.lifecycle_status !== 'draft' &&
     (source.match_values ?? [source.source_type]).some((slug) => !systemSource(slug)));
   const repositories = new Map((catalog.data ?? []).map((parser) => [parser.repository_id, parser.repository_name]));
   const picked = catalogType === 'custom' ? null : catalog.data?.find((p) => p.id === catalogType);
+
+  useEffect(() => {
+    if (catalogType === 'custom' && name) {
+      setCustomView(true);
+    }
+  }, [catalogType, name]);
+
+  useEffect(() => {
+    if (customView && expanded) {
+      customInputRef.current?.focus();
+    }
+  }, [customView, expanded]);
+
   return (
     <StepCard n={1} title="Source" eyebrow="STEP 1 · Source" locked={locked} expanded={expanded} ok={ok && !expanded}
       onActivate={onActivate}
       summary={<span className="font-mono text-[11px] text-muted-foreground">Source: {name || '—'}{catalogType === 'custom' ? ' (custom)' : picked ? ` (${picked.repository_name})` : ''}</span>}
       footer={<><div className="flex-1" /><Button size="sm" className="h-8 gap-1.5" onClick={onContinue} disabled={!ok} data-testid="source-continue">Continue · details <ArrowRight className="w-3.5 h-3.5" /></Button></>}>
-      <Command className="rounded-md border border-border" data-testid="source-catalog">
-        <CommandInput aria-label="Search supported sources" placeholder="Search sources and repositories…" />
-        <CommandList>
-          <CommandItem className="text-[11.5px]" forceMount value="Custom source" onSelect={() => chooseCatalog('custom')}>
-            <Plus className="w-3.5 h-3.5 mr-2" />Custom source{catalogType === 'custom' && <Check className="w-3 h-3 ml-auto" />}
-          </CommandItem>
-          {yourSources.length > 0 && <CommandGroup heading="Your sources">
-            {yourSources.map((source) => <CommandItem key={source.id} className="text-[11.5px]" value={`Your sources ${source.name} ${(source.match_values ?? []).join(' ')}`}
-              onSelect={() => navigate(`/ingestion/log-sources/${source.id}?action=add-credential#source-credentials`)}>
-              {source.name}<span className="ml-auto font-mono text-muted-foreground">Add credential</span>
-            </CommandItem>)}
-          </CommandGroup>}
-          {catalog.isLoading && <CommandItem disabled>Loading supported sources…</CommandItem>}
-          {catalog.isError && <CommandItem onSelect={() => void catalog.refetch()}>Could not load supported sources. Retry</CommandItem>}
-          {repositories.size > 0 && <CommandGroup heading="From repositories" forceMount>
-            {Array.from(repositories, ([id, repoName]) => <CommandGroup heading={repoName} key={id}>
-              {(catalog.data ?? []).filter((parser) => parser.repository_id === id).map((parser) => {
-                // Sources imported before NAN-5264 were keyed on the parser name.
-                const keys = [parser.match_value, parserSlug(parser)];
-                const existing = tenantSources.find((source) => (source.match_values ?? []).some((value) => keys.includes(value)));
-                return <CommandItem className="text-[11.5px]" key={parser.id}
-                  value={`${repoName} ${parser.display_name ?? parser.name} ${parser.vendor ?? ''}`} onSelect={() => {
-                    if (existing) navigate(`/ingestion/log-sources/${existing.id}?action=add-credential#source-credentials`);
-                    else chooseCatalog(parser.id);
-                  }}>
-                  {parser.display_name ?? parser.name}
-                  <span className="ml-auto" />{existing?.deployed && <Badge variant="secondary">Installed</Badge>}
-                  {catalogType === parser.id && <Check className="w-3 h-3 ml-2" />}
-                </CommandItem>;
-              })}
-            </CommandGroup>)}
-          </CommandGroup>}
-          <CommandEmpty>No matching sources. Choose Custom source.</CommandEmpty>
-        </CommandList>
-      </Command>
-      <div className="mt-3">
-        <label className="block text-[11px] text-foreground/80 mb-1.5" htmlFor="add-source-name">Source name</label>
-        <input id="add-source-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Vercel"
-          className="h-9 w-full rounded-md border border-input bg-background px-3 text-[13px] text-foreground focus:border-primary focus:outline-none" />
-      </div>
+      {customView ? (
+        <div className="rounded-md border border-border bg-card/40 p-3 space-y-3" data-testid="custom-source-panel">
+          <div className="flex items-center gap-2 pb-2 border-b border-border/70">
+            <button
+              type="button"
+              data-testid="custom-source-back"
+              onClick={() => setCustomView(false)}
+              className="inline-flex items-center gap-1 h-6 px-2 rounded border border-border bg-background text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+            >
+              <ArrowLeft className="w-3 h-3" strokeWidth={1.5} />
+              All sources
+            </button>
+            <span className="font-mono text-[10px] uppercase tracking-[0.06em] px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary">
+              Custom source
+            </span>
+            <span className="text-[11px] text-muted-foreground truncate">
+              Any proprietary app, syslog format, or custom JSON feed
+            </span>
+          </div>
+          <div>
+            <label className="block text-[11px] font-medium text-foreground/85 mb-1.5" htmlFor="add-source-name">
+              Source name <span className="text-destructive">*</span>
+            </label>
+            <input
+              ref={customInputRef}
+              id="add-source-name"
+              aria-label="Source name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && ok) {
+                  event.preventDefault();
+                  onContinue();
+                }
+              }}
+              placeholder="e.g. Palo Alto PAN-OS, Vercel, or CrowdStrike Falcon"
+              className="h-9 w-full rounded-md border border-input bg-background px-3 text-[13px] text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+            />
+            {feedId && (
+              <div className="mt-1.5 font-mono text-[10.5px] text-muted-foreground">
+                Route key: <span className="text-foreground/85">metadata.log_source={feedId}</span>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          <Command className="rounded-md border border-border" data-testid="source-catalog">
+            <CommandInput aria-label="Search supported sources" placeholder="Search sources and repositories…" />
+            <CommandList>
+              <CommandItem
+                className="text-[11.5px] font-medium text-primary"
+                forceMount
+                value="Custom source"
+                data-testid="choose-custom-source"
+                onSelect={() => {
+                  chooseCatalog('custom');
+                  setCustomView(true);
+                }}
+              >
+                <Plus className="w-3.5 h-3.5 mr-2" strokeWidth={1.5} />
+                Custom source
+                <span className="ml-auto font-mono text-[10px] text-muted-foreground">Create new →</span>
+              </CommandItem>
+              {yourSources.length > 0 && <CommandGroup heading="Your sources">
+                {yourSources.map((source) => <CommandItem key={source.id} className="text-[11.5px]" value={`Your sources ${source.name} ${(source.match_values ?? []).join(' ')}`}
+                  onSelect={() => navigate(`/ingestion/log-sources/${source.id}?action=add-credential#source-credentials`)}>
+                  {source.name}<span className="ml-auto font-mono text-muted-foreground">Add credential</span>
+                </CommandItem>)}
+              </CommandGroup>}
+              {catalog.isLoading && <CommandItem disabled>Loading supported sources…</CommandItem>}
+              {catalog.isError && <CommandItem onSelect={() => void catalog.refetch()}>Could not load supported sources. Retry</CommandItem>}
+              {repositories.size > 0 && <CommandGroup heading="From repositories" forceMount>
+                {Array.from(repositories, ([id, repoName]) => <CommandGroup heading={repoName} key={id}>
+                  {(catalog.data ?? []).filter((parser) => parser.repository_id === id).map((parser) => {
+                    // Sources imported before NAN-5264 were keyed on the parser name.
+                    const keys = [parser.match_value, parserSlug(parser)];
+                    const existing = tenantSources.find((source) => (source.match_values ?? []).some((value) => keys.includes(value)));
+                    return <CommandItem className="text-[11.5px]" key={parser.id}
+                      value={`${repoName} ${parser.display_name ?? parser.name} ${parser.vendor ?? ''}`} onSelect={() => {
+                        if (existing) navigate(`/ingestion/log-sources/${existing.id}?action=add-credential#source-credentials`);
+                        else chooseCatalog(parser.id);
+                      }}>
+                      {parser.display_name ?? parser.name}
+                      <span className="ml-auto" />{existing?.deployed && <Badge variant="secondary">Installed</Badge>}
+                      {catalogType === parser.id && <Check className="w-3 h-3 ml-2" />}
+                    </CommandItem>;
+                  })}
+                </CommandGroup>)}
+              </CommandGroup>}
+              <CommandEmpty>No matching sources. Choose Custom source above.</CommandEmpty>
+            </CommandList>
+          </Command>
+          {picked && (
+            <div className="mt-3">
+              <label className="block text-[11px] text-foreground/80 mb-1.5" htmlFor="add-source-name">Source name</label>
+              <input id="add-source-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Okta"
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-[13px] text-foreground focus:border-primary focus:outline-none" />
+            </div>
+          )}
+        </>
+      )}
     </StepCard>
   );
 }
@@ -3017,11 +3859,26 @@ function DetailsStep({
           </div>
           <div className="col-span-12 md:col-span-4">
             <FieldLabel>Category</FieldLabel>
-            <select aria-label="Category" value={category} onChange={(e) => setCategory(e.target.value)}
-              className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-[13px] text-foreground focus:border-primary focus:outline-none appearance-none cursor-pointer">
-              <option value="">—</option>
-              {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
+            <Select
+              value={category || '__none__'}
+              onValueChange={(val) => setCategory(val === '__none__' ? '' : val)}
+            >
+              <SelectTrigger
+                aria-label="Category"
+                data-testid="details-category-select"
+                className="h-9 bg-background border-input text-[13px] capitalize focus:ring-0 focus:border-primary"
+              >
+                <SelectValue placeholder="—" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">—</SelectItem>
+                {CATEGORIES.map((c) => (
+                  <SelectItem key={c} value={c} className="capitalize">
+                    {c}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         </div>
         <Collapsible>
@@ -3047,11 +3904,26 @@ function DetailsStep({
 // ==================================================================
 // Step 3 — Transport
 // ==================================================================
-const TRANSPORT_OPTIONS: Array<{ id: DirectProtocol | 'pull'; label: string; description: string }> = [
+const PUSH_TRANSPORT_OPTIONS: Array<{ id: WizardPushProtocol; label: string; description: string }> = [
   { id: 'hec', label: 'HEC', description: 'For HEC forwarders and security tools that speak HEC.' },
   { id: 'nano_https', label: 'HTTP JSON', description: 'For apps and scripts sending JSON over HTTP(S).' },
   { id: 'otlp_http', label: 'OTLP', description: 'For OpenTelemetry logs, metrics and traces.' },
-  { id: 'pull', label: 'Source configuration', description: 'Kafka, S3/SQS, Pub/Sub or a listener reads it; routed by a rule at publish.' },
+  { id: 'syslog', label: 'Syslog (UDP / TCP / TLS)', description: 'RFC 3164 / 5424 syslog sent directly to nano’s native syslog listener.' },
+  { id: 'vector_native', label: 'Vector native (mTLS)', description: 'Vector v2 gRPC/protobuf sink over mTLS (:6000 / :16000).' },
+];
+
+const PULL_PROVIDER_OPTIONS: Array<{
+  id: 'aws_s3' | 'gcp_pubsub' | 'azure_event_hubs' | 'kafka' | 'aws_sqs' | 'crowdstrike_fdr';
+  label: string;
+  description: string;
+  icon: 'cloud' | 'database';
+}> = [
+  { id: 'aws_s3', label: 'AWS S3 + SQS', description: 'S3 bucket objects via SQS notifications.', icon: 'cloud' },
+  { id: 'gcp_pubsub', label: 'GCP Pub/Sub', description: 'Google Cloud Pub/Sub subscription.', icon: 'cloud' },
+  { id: 'azure_event_hubs', label: 'Azure Event Hubs', description: 'Event Hub consumer group + checkpoint.', icon: 'cloud' },
+  { id: 'kafka', label: 'Kafka', description: 'Consume one or more Kafka topics.', icon: 'database' },
+  { id: 'aws_sqs', label: 'AWS SQS', description: 'Consume an SQS queue directly.', icon: 'cloud' },
+  { id: 'crowdstrike_fdr', label: 'CrowdStrike FDR', description: 'Falcon Data Replicator S3 + SQS feed.', icon: 'cloud' },
 ];
 
 function TransportStep({
@@ -3073,6 +3945,11 @@ function TransportStep({
   otherTargets,
   onUseTarget,
   feedId,
+  defaultPullName,
+  isLibrarySource,
+  canCreatePull,
+  onCreatedPullSource,
+  onPulledSamples,
   pairingFor,
   choicesLocked,
   prepareError,
@@ -3085,8 +3962,8 @@ function TransportStep({
   preparing: boolean;
   transport: 'push' | 'pull';
   setTransport: (v: 'push' | 'pull') => void;
-  protocol: DirectProtocol;
-  setProtocol: (v: DirectProtocol) => void;
+  protocol: WizardPushProtocol;
+  setProtocol: (v: WizardPushProtocol) => void;
   otlpSignal: string;
   setOtlpSignal: (v: string) => void;
   sourceConfigs: SourceConfigWithEvents[];
@@ -3096,6 +3973,11 @@ function TransportStep({
   otherTargets: RoutingRule[];
   onUseTarget: (target: string) => void;
   feedId: string;
+  defaultPullName: string;
+  isLibrarySource?: boolean;
+  canCreatePull: boolean;
+  onCreatedPullSource: (result: CloudPullSetupResult) => void;
+  onPulledSamples: (samples: string[]) => void;
   /** NAN-6036: whether each source configuration can be used for this source. */
   pairingFor: (config: SourceConfigWithEvents) => SourceConfigPairing;
   /** NAN-6036: the source exists with a fixed transport; the choice can no longer change here. */
@@ -3105,29 +3987,103 @@ function TransportStep({
   /** Set once the source exists: lets the user go on even though the last step failed. */
   onSkipPrepare?: () => void;
 }) {
-  const value = transport === 'pull' ? 'pull' : protocol;
+  const [selectedPullProvider, setSelectedPullProvider] = useState<string | null>(null);
+  const [showListenerConfigs, setShowListenerConfigs] = useState(false);
+  const [addingInlinePull, setAddingInlinePull] = useState(false);
+  const [pulledSamplesCount, setPulledSamplesCount] = useState(0);
+
+  const pullConfigs = useMemo(
+    () => sourceConfigs.filter((c) => isPullConfigType(c.config_type)),
+    [sourceConfigs],
+  );
+  const listenerConfigs = useMemo(
+    () => sourceConfigs.filter((c) => !isPullConfigType(c.config_type)),
+    [sourceConfigs],
+  );
   const selectedConfig = sourceConfigs.find((c) => c.id === sourceConfigId);
+  const activePullProvider =
+    selectedPullProvider ??
+    (selectedConfig && isPullConfigType(selectedConfig.config_type) ? selectedConfig.config_type : null);
+  const matchingPullConfigs = useMemo(
+    () => (activePullProvider ? pullConfigs.filter((c) => c.config_type === activePullProvider) : pullConfigs),
+    [activePullProvider, pullConfigs],
+  );
+  const selectedProviderMeta = PULL_PROVIDER_OPTIONS.find((p) => p.id === activePullProvider) ?? null;
+
   const selectedPairing = selectedConfig ? pairingFor(selectedConfig) : null;
   const ok = transport === 'push' || (!!selectedConfig && !!selectedPairing?.usable);
+  const summaryLabel =
+    transport === 'pull'
+      ? selectedConfig
+        ? `Pull · ${selectedConfig.name}`
+        : selectedProviderMeta
+          ? `Pull · ${selectedProviderMeta.label}`
+          : 'Cloud & queue pull'
+      : WIZARD_PROTOCOL_LABEL[protocol];
+
+  const handleSelectPullProvider = (providerId: string) => {
+    if (choicesLocked) return;
+    setTransport('pull');
+    setSelectedPullProvider(providerId);
+    setShowListenerConfigs(false);
+    setAddingInlinePull(false);
+    const matches = pullConfigs.filter((c) => c.config_type === providerId);
+    if (matches.length === 1 && pairingFor(matches[0]).usable) {
+      setSourceConfigId(matches[0].id);
+    } else if (!matches.some((c) => c.id === sourceConfigId)) {
+      setSourceConfigId('');
+    }
+  };
+
   return (
     <StepCard locked={locked} n={3} title="How will you send it?" eyebrow="STEP 3 · Transport" expanded={expanded} ok={!expanded && ok} onActivate={onActivate}
-      summary={<span className="font-mono text-[11px] text-muted-foreground">Transport: {transport === 'pull' ? 'Source configuration' : PROTOCOL_LABEL[protocol]}</span>}
-      footer={<><div className="flex-1" /><Button size="sm" className="h-8 gap-1.5" disabled={preparing || !ok || !feedId} onClick={onContinue} data-testid="transport-continue">
-        {preparing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : null}
-        {transport === 'push' ? 'Continue · connect' : 'Continue · sample & parse'} <ArrowRight className="w-3.5 h-3.5" />
-      </Button></>}>
+      summary={<span className="font-mono text-[11px] text-muted-foreground">Transport: {summaryLabel}</span>}
+      footer={
+        <>
+          {transport === 'push' && (
+            <TooltipProvider delayDuration={200}>
+              <div className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <span>What happens next</span>
+                <InfoTip
+                  label="How push delivery works"
+                  side="top"
+                  align="start"
+                  contentClassName="max-w-[320px]"
+                >
+                  {isTokenPushProtocol(protocol)
+                    ? 'Continue creates the source (a draft until its parser is published). The token you issue next decides the source: events sent with it land here whatever source type the sender declares, and are searchable before the parser exists.'
+                    : `Continue creates the draft source and gives you copy-paste ${WIZARD_PROTOCOL_LABEL[protocol]} config + live arrival & auto-parse monitoring (no HTTP ingest token required).`}
+                </InfoTip>
+              </div>
+            </TooltipProvider>
+          )}
+          <div className="flex-1" />
+          <Button size="sm" className="h-8 gap-1.5" disabled={preparing || !ok || !feedId} onClick={onContinue} data-testid="transport-continue">
+            {preparing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : null}
+            {transport === 'push'
+              ? 'Continue · connect'
+              : selectedConfig && isPullConfigType(selectedConfig.config_type) && !isLibrarySource
+                ? 'Continue · pull & auto-parse'
+                : 'Continue · sample & parse'}{' '}
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Button>
+        </>
+      }>
       {choicesLocked && (
         <div className="mb-2 text-[10.5px] text-muted-foreground leading-relaxed" data-testid="transport-locked">
           This source is already saved with this way of sending data, so it can't change here. Press Continue to go on.
           To change it later, edit the source on its Log Sources page.
         </div>
       )}
-      <RadioGroup disabled={choicesLocked} value={value} onValueChange={(next) => {
+      <RadioGroup disabled={choicesLocked} value={transport === 'push' ? protocol : ''} onValueChange={(next) => {
         if (choicesLocked) return;
-        if (next === 'pull') setTransport('pull');
-        else { setTransport('push'); setProtocol(next as DirectProtocol); }
-      }} aria-label="Transport">
-        {TRANSPORT_OPTIONS.map((option) => (
+        setTransport('push');
+        setSelectedPullProvider(null);
+        setSourceConfigId('');
+        setAddingInlinePull(false);
+        setProtocol(next as WizardPushProtocol);
+      }} aria-label="Push transport">
+        {PUSH_TRANSPORT_OPTIONS.map((option) => (
           <label key={option.id} className="flex items-center gap-3 rounded-md border border-border px-3 py-2 text-[12px] cursor-pointer" data-testid={`transport-${option.id}`}>
             <RadioGroupItem value={option.id} aria-label={option.label} />
             <span><span className="block text-foreground">{option.label}</span><FieldHint className="mt-0.5">{option.description}</FieldHint></span>
@@ -3141,41 +4097,244 @@ function TransportStep({
           ))}
         </RadioGroup>
       )}
-      {transport === 'push' && (
-        <FieldHint>
-          Continue creates the source (a draft until its parser is published). The token you issue next decides the source:
-          events sent with it land here whatever source type the sender declares, and are searchable before the parser exists.
-        </FieldHint>
-      )}
-      {transport === 'pull' && (
-        <div className="mt-3 space-y-2">
-          {loadingConfigs ? (
-            <div className="rounded-md border border-border bg-card/40 p-4 text-[11.5px] text-muted-foreground">Loading source configurations…</div>
-          ) : sourceConfigs.length === 0 ? (
-            <div className="rounded-md border border-dashed border-border bg-card/40 p-4 text-[11.5px] text-muted-foreground">
-              No pull sources yet.{' '}
-              <Link to="/ingestion/log-sources/cloud-pull" className="text-primary hover:underline">Add one under <Term nested id="cloud-pull">Cloud pull</Term></Link>, then come back.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {sourceConfigs.map((c) => {
-                const pairing = pairingFor(c);
-                return (
-                  <SourceConfigCard
-                    key={c.id}
-                    config={c}
-                    selected={sourceConfigId === c.id}
-                    onSelect={() => { if (!choicesLocked) setSourceConfigId(c.id); }}
-                    disabledReason={pairing.usable ? undefined : pairing.reason}
-                    frozen={choicesLocked && sourceConfigId !== c.id}
-                  />
-                );
-              })}
-            </div>
-          )}
-          {sourceConfigId && otherTargets.length > 0 && <ExistingTargetsPanel targets={otherTargets} onUseTarget={onUseTarget} />}
+
+      <hr className="my-3.5 border-border" />
+
+      <div className="space-y-2.5" data-testid="transport-pull">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-[11.5px] font-medium text-foreground">Cloud &amp; queue pull</div>
+            <FieldHint className="mt-0">Nano pulls directly from your cloud buckets, queues, subscriptions, or Kafka topics.</FieldHint>
+          </div>
+          <Link to={CLOUD_PULL_PATH} className="text-[10.5px] text-primary hover:underline shrink-0">
+            Manage pull sources →
+          </Link>
         </div>
-      )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Cloud pull transport">
+          {PULL_PROVIDER_OPTIONS.map((provider) => {
+            const count = pullConfigs.filter((c) => c.config_type === provider.id).length;
+            const activeCategory = transport === 'pull' && activePullProvider === provider.id && !showListenerConfigs;
+            // Only highlight the provider card with the primary selection ring
+            // while setting up a new source; once a concrete pull source card is
+            // selected inside the nested panel below, keep the provider button as
+            // a subtle neutral category tab so two cards never look selected at once.
+            const concreteSelectedBelow =
+              activeCategory &&
+              matchingPullConfigs.length > 0 &&
+              !addingInlinePull &&
+              Boolean(selectedConfig && selectedConfig.config_type === provider.id);
+            const Icon = provider.icon === 'database' ? Database : Cloud;
+            return (
+              <button
+                key={provider.id}
+                type="button"
+                role="radio"
+                aria-checked={activeCategory}
+                disabled={choicesLocked && !activeCategory}
+                onClick={() => handleSelectPullProvider(provider.id)}
+                data-testid={`transport-pull-${provider.id}`}
+                className={cn(
+                  'flex items-start gap-2.5 rounded-md border px-3 py-2 text-left transition-colors',
+                  concreteSelectedBelow
+                    ? 'border-foreground/30 bg-muted/50'
+                    : activeCategory
+                      ? 'border-primary bg-primary/[0.06]'
+                      : 'border-border bg-card/40 hover:bg-muted/40',
+                  choicesLocked && !activeCategory && 'opacity-50 cursor-not-allowed',
+                )}
+              >
+                <Icon
+                  className={cn(
+                    'w-4 h-4 mt-0.5 shrink-0',
+                    concreteSelectedBelow
+                      ? 'text-foreground'
+                      : activeCategory
+                        ? 'text-primary'
+                        : 'text-muted-foreground',
+                  )}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[12px] font-medium text-foreground truncate">{provider.label}</span>
+                    <span
+                      className={cn(
+                        'font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0',
+                        count > 0
+                          ? 'bg-emerald-500/10 text-emerald-500'
+                          : 'bg-muted text-muted-foreground',
+                      )}
+                    >
+                      {count > 0 ? `${count} ready` : 'Set up'}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] text-muted-foreground leading-snug mt-0.5">{provider.description}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {transport === 'pull' && !showListenerConfigs && (
+          <div className="pt-1 space-y-2.5">
+            {loadingConfigs ? (
+              <div className="rounded-md border border-border bg-card/40 p-3 text-[11.5px] text-muted-foreground">Loading pull sources…</div>
+            ) : matchingPullConfigs.length === 0 ? (
+              <div className="space-y-2" data-testid="pull-empty-state">
+                {canCreatePull && activePullProvider && !choicesLocked ? (
+                  <CloudPullSetup
+                    initialProvider={activePullProvider as PullProviderId}
+                    lockProvider
+                    compact
+                    defaultName={defaultPullName}
+                    defaultSourceType={feedId || undefined}
+                    onSamplesPulled={(samples) => {
+                      setPulledSamplesCount(samples.length);
+                      onPulledSamples(samples);
+                    }}
+                    onComplete={(result) => {
+                      setAddingInlinePull(false);
+                      if (result.samples.length > 0) setPulledSamplesCount(result.samples.length);
+                      onCreatedPullSource(result);
+                    }}
+                  />
+                ) : (
+                  <div className="rounded-md border border-dashed border-border bg-card/40 p-3 text-[11.5px] text-muted-foreground">
+                    No {selectedProviderMeta ? `${selectedProviderMeta.label} ` : ''}pull sources configured yet.{' '}
+                    <Link to={CLOUD_PULL_PATH} className="text-primary hover:underline">
+                      Add one under <Term nested id="cloud-pull">Cloud pull</Term>
+                    </Link>
+                    , then come back to attach this source.
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                className="rounded-md border border-border bg-muted/20 p-3 space-y-2.5"
+                data-testid="pull-provider-panel"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-[11px] font-mono uppercase tracking-[0.1em] text-muted-foreground">
+                    {selectedProviderMeta?.label ?? 'Cloud pull'} ·{' '}
+                    {matchingPullConfigs.length === 1 ? 'Configured pull source' : 'Pick a pull source'}
+                  </div>
+                  {canCreatePull && activePullProvider && !choicesLocked && !addingInlinePull && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-6 gap-1 px-2 text-[10.5px]"
+                      onClick={() => setAddingInlinePull(true)}
+                      data-testid="add-inline-pull-source"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Add another
+                    </Button>
+                  )}
+                </div>
+
+                {!addingInlinePull && (
+                  <PullSourceDropdown
+                    key={activePullProvider ?? 'pull'}
+                    providerLabel={selectedProviderMeta?.label ?? 'Cloud pull'}
+                    configs={matchingPullConfigs}
+                    selectedId={sourceConfigId}
+                    onSelect={(id) => {
+                      if (!choicesLocked) {
+                        setSourceConfigId(id);
+                        setAddingInlinePull(false);
+                      }
+                    }}
+                    pairingFor={pairingFor}
+                    choicesLocked={choicesLocked}
+                    canCreatePull={canCreatePull}
+                    onAddNew={() => setAddingInlinePull(true)}
+                  />
+                )}
+
+                {!addingInlinePull && pulledSamplesCount > 0 && (
+                  <div className="rounded-md border border-emerald-500/35 bg-emerald-500/[0.06] px-3 py-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                    {pulledSamplesCount} live sample{pulledSamplesCount === 1 ? '' : 's'} loaded from test pull — click{' '}
+                    <span className="font-medium">
+                      {isLibrarySource ? 'Continue · sample & parse' : 'Continue · pull & auto-parse'}
+                    </span>{' '}
+                    below.
+                  </div>
+                )}
+
+                {canCreatePull && activePullProvider && !choicesLocked && addingInlinePull && (
+                  <CloudPullSetup
+                    initialProvider={activePullProvider as PullProviderId}
+                    lockProvider
+                    compact
+                    defaultName={defaultPullName}
+                    defaultSourceType={feedId || undefined}
+                    onCancel={() => setAddingInlinePull(false)}
+                    onSamplesPulled={(samples) => {
+                      setPulledSamplesCount(samples.length);
+                      onPulledSamples(samples);
+                    }}
+                    onComplete={(result) => {
+                      setAddingInlinePull(false);
+                      if (result.samples.length > 0) setPulledSamplesCount(result.samples.length);
+                      onCreatedPullSource(result);
+                    }}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {listenerConfigs.length > 0 && (
+          <Collapsible
+            open={showListenerConfigs || (transport === 'pull' && !!selectedConfig && !isPullConfigType(selectedConfig.config_type))}
+            onOpenChange={(open) => {
+              setShowListenerConfigs(open);
+              if (open && !choicesLocked) {
+                setTransport('pull');
+                setSelectedPullProvider(null);
+              }
+            }}
+          >
+            <CollapsibleTrigger
+              type="button"
+              data-testid="toggle-listener-configs"
+              className="flex items-center gap-1.5 text-[10.5px] text-muted-foreground hover:text-foreground pt-1"
+            >
+              <ChevronRight className={cn('w-3 h-3 transition-transform', (showListenerConfigs || (transport === 'pull' && !!selectedConfig && !isPullConfigType(selectedConfig.config_type))) && 'rotate-90')} />
+              <span>Advanced · route on an existing push listener ({listenerConfigs.map((c) => c.name).join(', ')})</span>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {listenerConfigs.map((c) => {
+                  const pairing = pairingFor(c);
+                  return (
+                    <SourceConfigCard
+                      key={c.id}
+                      config={c}
+                      selected={transport === 'pull' && sourceConfigId === c.id}
+                      onSelect={() => {
+                        if (choicesLocked) return;
+                        setTransport('pull');
+                        setSelectedPullProvider(null);
+                        setShowListenerConfigs(true);
+                        setSourceConfigId(c.id);
+                      }}
+                      disabledReason={pairing.usable ? undefined : pairing.reason}
+                      frozen={choicesLocked && sourceConfigId !== c.id}
+                    />
+                  );
+                })}
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+        )}
+
+        {transport === 'pull' && sourceConfigId && otherTargets.length > 0 && (
+          <ExistingTargetsPanel targets={otherTargets} onUseTarget={onUseTarget} />
+        )}
+      </div>
       {prepareError && (
         <div className="mt-3 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11.5px]" role="alert" data-testid="transport-error">
           <div className="text-foreground">Could not finish this step: {prepareError}</div>
@@ -3200,20 +4359,343 @@ function TransportStep({
 // ==================================================================
 // Step 4 — Connect (main's Step4Issue): credential → send → first events
 // ==================================================================
+function NativeTransportSnippets({
+  protocol,
+  hostname,
+  slug,
+}: {
+  protocol: 'syslog' | 'vector_native';
+  hostname: string;
+  slug: string;
+}) {
+  const { hasPermission } = useAuth();
+  const queryClient = useQueryClient();
+  const canManageVectorCerts = hasPermission('settings:system');
+
+  const [syslogTab, setSyslogTab] = useState<'rsyslog' | 'syslog_ng'>('rsyslog');
+  const [senderName, setSenderName] = useState(() => sanitizeVectorSenderName(slug));
+  const [validityDays, setValidityDays] = useState<string>('365');
+  const [useCsr, setUseCsr] = useState(false);
+  const [csrPem, setCsrPem] = useState('');
+  const [minting, setMinting] = useState(false);
+  const [mintError, setMintError] = useState<string | null>(null);
+  const [issuedBundle, setIssuedBundle] = useState<IssuedVectorMtlsCertResponse | null>(null);
+
+  useEffect(() => {
+    setSenderName(sanitizeVectorSenderName(slug));
+    setIssuedBundle(null);
+    setMintError(null);
+  }, [slug]);
+
+  const safeId = slug.replace(/[^a-z0-9_]/g, '_') || 'source';
+  const activeCertName = issuedBundle?.cert.name ?? 'client';
+
+  const body = useMemo(() => {
+    if (protocol === 'vector_native') {
+      if (issuedBundle?.vector_toml) {
+        return issuedBundle.vector_toml.trimEnd();
+      }
+      return `[transforms.tag_${safeId}]
+type = "remap"
+inputs = ["your_input"]
+source = '''
+."metadata.log_source" = "${slug}"
+'''
+
+[sinks.nano_vector]
+type = "vector"
+inputs = ["tag_${safeId}"]
+address = "${hostname}:6000"
+version = "2"
+tls.enabled = true
+tls.ca_file = "/etc/nano/ca.crt"
+tls.crt_file = "/etc/nano/${activeCertName}.crt"
+tls.key_file = "/etc/nano/${activeCertName}.key"`;
+    }
+    if (syslogTab === 'syslog_ng') {
+      return `# /etc/syslog-ng/conf.d/90-nano-${slug}.conf
+destination d_nano_${safeId} {
+  syslog("${hostname}" transport("tcp") port(514));
+};
+log { source(s_src); destination(d_nano_${safeId}); };
+# Route key: metadata.log_source="${slug}" (local dev: UDP 15514 / TCP 15515)`;
+    }
+    return `# /etc/rsyslog.d/90-nano-${slug}.conf
+# Forward RFC 5424 syslog directly to nano (TCP 514 / TLS 6514; local dev UDP 15514 / TCP 15515)
+*.* action(
+  type="omfwd"
+  target="${hostname}"
+  port="514"
+  protocol="tcp"
+  template="RSYSLOG_SyslogProtocol23Format"
+)
+# Events tagged with metadata.log_source="${slug}" route directly into this draft.`;
+  }, [activeCertName, hostname, issuedBundle, protocol, safeId, slug, syslogTab]);
+
+  const certCmd = `./scripts/nano vector-client-cert ${slug} --out ./certs/${slug}`;
+
+  const handleMintCert = async () => {
+    if (!canManageVectorCerts || minting) return;
+    setMinting(true);
+    setMintError(null);
+    try {
+      const res = await api.vectorMtls.create({
+        name: senderName.trim(),
+        source_slug: slug || undefined,
+        validity_days: Number(validityDays) || 365,
+        csr_pem: useCsr ? csrPem.trim() : undefined,
+      });
+      setIssuedBundle(res);
+      void queryClient.invalidateQueries({ queryKey: VECTOR_MTLS_CERTS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: VECTOR_MTLS_STATUS_QUERY_KEY });
+    } catch (err) {
+      setMintError(err instanceof Error ? err.message : 'Failed to mint client certificate');
+    } finally {
+      setMinting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2.5" data-testid="native-transport-snippets">
+      {protocol === 'syslog' && (
+        <div
+          className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 flex items-start gap-2.5"
+          data-testid="syslog-security-warning"
+          role="note"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" strokeWidth={1.5} />
+          <div className="space-y-1 text-[11.5px] leading-relaxed">
+            <div className="font-medium text-foreground">
+              Private networks only — do not expose Syslog to the internet
+            </div>
+            <p className="text-muted-foreground">
+              Raw Syslog (<code>:514</code> TCP/UDP) has no built-in authentication. Never expose port{' '}
+              <code>514</code> directly to the public internet. Keep it bound to a private VLAN, VPC, or VPN with
+              firewall rules (and optionally <code>NANO_OCSF_SYSLOG_ALLOW_CIDRS</code>). For untrusted or internet
+              senders, use HTTPS/<Term id="hec">HEC</Term>/<Term id="otlp">OTLP</Term> (token-authenticated) or Vector
+              native (mutual TLS).
+            </p>
+          </div>
+        </div>
+      )}
+
+      {protocol === 'vector_native' && (
+        <div className="rounded-md border border-border bg-card" data-testid="vector-mtls-cert-guide">
+          <div className="flex items-center gap-2 px-3 h-8 border-b border-border">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" strokeWidth={1.5} />
+            <span className="text-[11.5px] font-medium text-foreground">
+              1. Generate client mTLS certificate
+            </span>
+            <span className="font-mono text-[10.5px] text-muted-foreground/70">ECDSA P-256 · :6000</span>
+            <span className="flex-1" />
+            {issuedBundle && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-[10.5px]"
+                onClick={() => {
+                  setIssuedBundle(null);
+                  setMintError(null);
+                }}
+              >
+                Mint another
+              </Button>
+            )}
+          </div>
+
+          <div className="px-3 py-2.5 space-y-2.5">
+            {issuedBundle ? (
+              <VectorMtlsBundleCard bundle={issuedBundle} showVectorToml={false} />
+            ) : (
+              <div className="space-y-2">
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  Port <code>:6000</code> requires mutual TLS (no plaintext or token mode). Generate a dedicated
+                  per-sender certificate here and nano hot-swaps its trust anchor onto your ingest nodes immediately.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_130px_auto] gap-2 items-end">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="addfeed-vmtls-name"
+                      className="block text-[10.5px] font-mono text-muted-foreground"
+                    >
+                      Sender name
+                    </label>
+                    <Input
+                      id="addfeed-vmtls-name"
+                      value={senderName}
+                      onChange={(e) => setSenderName(e.target.value)}
+                      placeholder="edge-collector"
+                      className="h-7 font-mono text-[11.5px]"
+                      data-testid="addfeed-vector-mtls-name"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="addfeed-vmtls-validity"
+                      className="block text-[10.5px] font-mono text-muted-foreground"
+                    >
+                      Validity
+                    </label>
+                    <Select value={validityDays} onValueChange={setValidityDays}>
+                      <SelectTrigger
+                        id="addfeed-vmtls-validity"
+                        className="h-7 text-[11.5px]"
+                        data-testid="addfeed-vector-mtls-validity"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {VECTOR_MTLS_VALIDITY_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={String(opt.value)} className="text-[11.5px]">
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 gap-1.5 text-[11.5px]"
+                    disabled={
+                      !canManageVectorCerts ||
+                      minting ||
+                      !senderName.trim() ||
+                      (useCsr && !csrPem.trim())
+                    }
+                    onClick={() => void handleMintCert()}
+                    data-testid="addfeed-vector-mtls-generate"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    {minting ? 'Issuing…' : useCsr ? 'Sign CSR' : 'Generate client certificate'}
+                  </Button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={useCsr}
+                      onChange={(e) => setUseCsr(e.target.checked)}
+                      className="rounded border-border"
+                      data-testid="addfeed-vector-mtls-csr-toggle"
+                    />
+                    Sign existing CSR (keep private key on sender)
+                  </label>
+                  {useCsr && (
+                    <textarea
+                      aria-label="Certificate Signing Request (PEM)"
+                      value={csrPem}
+                      onChange={(e) => setCsrPem(e.target.value)}
+                      rows={4}
+                      placeholder={'-----BEGIN CERTIFICATE REQUEST-----\n...\n-----END CERTIFICATE REQUEST-----'}
+                      className="w-full rounded border border-border bg-background p-2 font-mono text-[10.5px] leading-[1.45] text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                      data-testid="addfeed-vector-mtls-csr-input"
+                    />
+                  )}
+                </div>
+
+                {!canManageVectorCerts && (
+                  <p className="text-[10.5px] text-muted-foreground">
+                    Browser certificate generation requires administrator permissions (<code>settings:system</code>).
+                    Use the CLI command below on your nano host instead.
+                  </p>
+                )}
+
+                {mintError && (
+                  <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500">
+                    {mintError}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <details className="border-t border-border pt-2">
+              <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground select-none">
+                CLI alternative (run on your nano host)
+              </summary>
+              <div className="mt-2 space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <pre className="flex-1 overflow-auto scrollbar-thin font-mono text-[11px] leading-[1.55] text-foreground/90 bg-background border border-border rounded p-2 whitespace-pre">
+                    {certCmd}
+                  </pre>
+                  <CopyButton text={certCmd} aria-label="Copy certificate mint command" />
+                </div>
+                <p className="text-[10.5px] text-muted-foreground leading-relaxed">
+                  Generates <code>ca.crt</code>, <code>{slug}.crt</code>, and <code>{slug}.key</code> on your nano host
+                  and registers the sender CA; copy all three files into <code>/etc/nano/</code> on your sender.
+                </p>
+              </div>
+            </details>
+          </div>
+        </div>
+      )}
+      <div className="rounded-md border border-border bg-card">
+        <div className="flex items-center gap-2 px-3 h-8 border-b border-border">
+          {protocol === 'syslog' ? (
+            <div className="flex items-center gap-1" role="tablist" aria-label="Syslog forwarder">
+              {([
+                { id: 'rsyslog', label: 'rsyslog' },
+                { id: 'syslog_ng', label: 'syslog-ng' },
+              ] as const).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={syslogTab === t.id}
+                  onClick={() => setSyslogTab(t.id)}
+                  className={cn(
+                    'h-6 px-2 rounded text-[11px] font-medium transition-colors',
+                    syslogTab === t.id ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="text-[11.5px] font-medium text-foreground">2. Add the Vector v2 sink config</span>
+          )}
+          <span className="font-mono text-[10.5px] text-muted-foreground/70">
+            {protocol === 'vector_native' ? 'toml' : 'conf'}
+          </span>
+          <span className="flex-1" />
+          <CopyButton text={body} aria-label={`Copy ${WIZARD_PROTOCOL_LABEL[protocol]} config`} />
+        </div>
+        <div className="px-3 py-2">
+          <pre className="max-h-[240px] overflow-auto scrollbar-thin font-mono text-[11px] leading-[1.55] text-foreground/90 bg-background border border-border rounded p-2 whitespace-pre">
+            {body}
+          </pre>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Step4Connect({
   expanded,
   onActivate,
   endpoint,
   endpointError,
   source,
+  sourceName,
   logSourceId,
   protocol,
   otlpSignal,
+  pullConfig,
+  pullExistingRules,
+  canEditPullConfig,
+  onRebindPullDefault,
+  initialPullSamples,
   searchField,
   receivingNow,
   onIssued,
   onBusyChange,
   onTokenSaved,
+  onReviewParser,
+  onFinishToSearch,
   onContinue,
   onFinish,
   canFinish,
@@ -3224,15 +4706,24 @@ function Step4Connect({
   endpoint?: IngestEndpoint;
   endpointError: Error | null;
   source: AddDataSource | null;
+  sourceName?: string;
   logSourceId?: string;
-  protocol: DirectProtocol;
+  protocol: WizardPushProtocol;
   otlpSignal: string;
+  /** Bound native Cloud Pull source config when Step 4 runs in live pull + auto-parse mode. */
+  pullConfig?: SourceConfigWithEvents;
+  pullExistingRules?: RoutingRule[];
+  canEditPullConfig?: boolean;
+  onRebindPullDefault?: (targetSlug: string) => Promise<void>;
+  initialPullSamples?: string[];
   searchField: string;
   /** The source already receives (any token): a resumed source. */
   receivingNow: boolean;
   onIssued: () => void;
   onBusyChange?: (busy: boolean) => void;
   onTokenSaved?: () => void;
+  onReviewParser?: (handoff: FirstEventAutoParseHandoff) => void;
+  onFinishToSearch?: (searchHref: string) => void;
   onContinue?: () => void;
   onFinish: () => void;
   canFinish: boolean;
@@ -3245,20 +4736,63 @@ function Step4Connect({
   // Credential first, then data: the summary names the credential's own state
   // until one is ready, never "waiting for first event" before it exists.
   const [stage, setStage] = useState<ConnectStage>('none');
-  const receiving = stage === 'receiving' || (stage === 'none' && receivingNow);
-  return (
-    <StepCard
-      n={4}
-      title="Connect"
-      eyebrow="STEP 4 · Connect"
-      expanded={expanded}
-      ok={!expanded && receiving}
-      onActivate={onActivate}
-      summary={<span className="font-mono text-[11px] text-muted-foreground">Connect: {PROTOCOL_LABEL[protocol]} · {receiving ? 'receiving' : CONNECT_SUMMARY[stage]}</span>}
-      footer={<>
-        <Link to={INGEST_CREDENTIALS_PATH} target="_blank" rel="noopener noreferrer" className="text-[10.5px] text-primary hover:underline">Log Sources → Credentials</Link>
+  const [panelSearchable, setPanelSearchable] = useState(false);
+  const [panelForgeReady, setPanelForgeReady] = useState(false);
+  const [rebindingPull, setRebindingPull] = useState(false);
+  const [nativeOpenedAt] = useState(() => new Date().toISOString());
+  const [resumedSinceIso] = useState(() => new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+  const isPull = Boolean(pullConfig);
+  const tokenPush = !isPull && isTokenPushProtocol(protocol);
+  const receiving = panelSearchable || stage === 'receiving' || (stage === 'none' && receivingNow);
+  // Once FirstEventPanel has searchable events or a synthesized Forge parser it owns
+  // the live action bar (Promote draft / Review or edit parser / Finish & view in search),
+  // so suppress the duplicate StepCard footer buttons underneath it.
+  const panelOwnsActions =
+    (panelSearchable || panelForgeReady) && Boolean((isPull || endpoint) && source && logSourceId);
+  const parserHref = logSourceId
+    ? `/ingestion/log-sources/new?source_id=${encodeURIComponent(logSourceId)}&stage=parse`
+    : '/ingestion/log-sources';
+  const pullTargetMismatch = Boolean(
+    pullConfig &&
+      source &&
+      pullConfig.default_source_type &&
+      pullConfig.default_source_type !== source.slug &&
+      !(pullExistingRules ?? []).some((r) => r.target_source_type === source.slug),
+  );
+  const PullIcon = pullConfig ? SOURCE_ICON_FOR_TYPE(pullConfig.config_type) : Cloud;
+  const pullProviderLabel = pullConfig
+    ? (PULL_PROVIDER_OPTIONS.find((p) => p.id === pullConfig.config_type)?.label ?? pullConfig.config_type)
+    : '';
+  const connectFooter = panelOwnsActions
+    ? (!canFinish && !onSkip ? (
+        <span className="text-[11px] text-muted-foreground" data-testid="connect-finish-hint">
+          Confirm you saved the token above before leaving. It is shown only once.
+        </span>
+      ) : undefined)
+    : (
+      <>
+        <Link
+          to={isPull ? CLOUD_PULL_PATH : INGEST_CREDENTIALS_PATH}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[10.5px] text-primary hover:underline"
+        >
+          {isPull ? 'Manage Cloud pull' : 'Log Sources → Credentials'}
+        </Link>
         <div className="flex-1" />
-        {onContinue && <Button size="sm" className="h-8 gap-1.5" onClick={onContinue} data-testid="connect-continue">Continue · sample & parse <ArrowRight className="w-3.5 h-3.5" /></Button>}
+        {onContinue && (
+          <Button
+            size="sm"
+            variant={receiving ? 'default' : 'outline'}
+            className="h-8 gap-1.5"
+            onClick={onContinue}
+            data-testid="connect-continue"
+            title={receiving ? undefined : 'Skip waiting for live events and paste sample logs manually in Step 5.'}
+          >
+            {receiving ? 'Continue · sample & parse' : 'Skip live wait · paste samples'}{' '}
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Button>
+        )}
         {!canFinish && onSkip && (
           <Button size="sm" variant="ghost" className="h-8" onClick={onSkip} data-testid="connect-skip" title="The source is saved. You can create a token later under Log Sources → Credentials.">
             Skip for now
@@ -3268,30 +4802,189 @@ function Step4Connect({
           <span className="text-[11px] text-muted-foreground" data-testid="connect-finish-hint">Wait for the token, then confirm you saved it to finish. It is shown only once.</span>
         )}
         <Button size="sm" variant={onContinue ? 'outline' : 'default'} className="h-8 gap-1.5" onClick={onFinish} disabled={!canFinish} data-testid="connect-finish">Finish</Button>
-      </>}
+      </>
+    );
+  return (
+    <StepCard
+      n={4}
+      title={isPull ? 'Pull & auto-parse' : 'Connect'}
+      eyebrow={isPull ? 'STEP 4 · Pull & auto-parse' : 'STEP 4 · Connect'}
+      expanded={expanded}
+      ok={!expanded && (receiving || panelForgeReady)}
+      onActivate={onActivate}
+      summary={
+        isPull && pullConfig ? (
+          <span className="font-mono text-[11px] text-muted-foreground">
+            Pull: {pullConfig.name} · {receiving ? 'receiving' : panelForgeReady ? 'parser ready' : 'pulling'}
+          </span>
+        ) : (
+          <span className="font-mono text-[11px] text-muted-foreground">
+            Connect: {WIZARD_PROTOCOL_LABEL[protocol]} · {receiving ? 'receiving' : tokenPush ? CONNECT_SUMMARY[stage] : 'listening'}
+          </span>
+        )
+      }
+      footer={connectFooter}
     >
       <div className="space-y-3">
-        {endpointError ? (
+        {!isPull && endpointError ? (
           <div className="text-[11.5px] text-red-500" role="alert">Could not load your <Term id="ingest-endpoint">ingest endpoint</Term>: {endpointError.message}</div>
-        ) : !endpoint ? (
+        ) : !isPull && !endpoint ? (
           <div className="text-[11.5px] text-muted-foreground">Loading your ingest endpoint…</div>
         ) : !source || !logSourceId ? (
           <div className="text-[11.5px] text-muted-foreground">Finish the transport step to create the source first.</div>
-        ) : (
-          <IssueCredentialPanel
-            endpoint={endpoint}
-            source={source}
-            logSourceId={logSourceId}
-            initialProtocol={protocol}
-            linear
-            signal={otlpSignal}
-            searchField={searchField}
-            onStageChange={setStage}
-            onTokenSaved={onTokenSaved}
-            onIssued={onIssued}
-            onBusyChange={onBusyChange}
-          />
-        )}
+        ) : isPull && pullConfig ? (
+          <>
+            <div
+              className="rounded-md border border-border bg-card/50 px-3 py-2.5 space-y-2"
+              data-testid="cloud-pull-connect-banner"
+            >
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="w-7 h-7 rounded bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                  <PullIcon className="w-3.5 h-3.5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[12.5px] font-medium text-foreground truncate">{pullConfig.name}</span>
+                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                      {pullProviderLabel}
+                    </span>
+                    {pullConfig.enabled && pullConfig.deployed ? (
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        Pulling live
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-500">
+                        {pullConfig.enabled ? 'Not deployed' : 'Disabled'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground mt-0.5">
+                    <span className="truncate">{summarizePullTarget(pullConfig)}</span>
+                    <span className="text-muted-foreground/60">→</span>
+                    <span className="text-foreground/85">
+                      {searchField}={source.slug}
+                    </span>
+                  </div>
+                </div>
+                <Link
+                  to={CLOUD_PULL_PATH}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] text-primary hover:underline shrink-0"
+                >
+                  Configure →
+                </Link>
+              </div>
+              {pullTargetMismatch && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/35 bg-amber-500/[0.06] px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400"
+                  data-testid="cloud-pull-target-mismatch"
+                >
+                  <span>
+                    This pull source currently routes untagged events to{' '}
+                    <span className="font-mono font-medium">{pullConfig.default_source_type}</span>.
+                  </span>
+                  {canEditPullConfig && onRebindPullDefault && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[10.5px] font-mono text-foreground"
+                      disabled={rebindingPull}
+                      data-testid="cloud-pull-rebind-default"
+                      onClick={() => {
+                        setRebindingPull(true);
+                        void onRebindPullDefault(source.slug).finally(() => setRebindingPull(false));
+                      }}
+                    >
+                      {rebindingPull ? 'Updating…' : `Route to ${source.slug}`}
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+            <FirstEventPanel
+              logSourceId={logSourceId}
+              credentialId=""
+              issuedAt={receivingNow ? resumedSinceIso : nativeOpenedAt}
+              sourceSlugs={[source.slug]}
+              sourceName={sourceName}
+              parserHref={parserHref}
+              searchField={searchField}
+              autoParse
+              tokenless
+              protocol={pullConfig.config_type}
+              pullSourceConfigId={pullConfig.id}
+              initialSamples={initialPullSamples}
+              onReviewParser={onReviewParser}
+              onFinishToSearch={onFinishToSearch}
+              onSearchableChange={setPanelSearchable}
+              onForgeReadyChange={setPanelForgeReady}
+            />
+          </>
+        ) : isTokenPushProtocol(protocol) && endpoint ? (
+          <>
+            <IssueCredentialPanel
+              endpoint={endpoint}
+              source={source}
+              sourceName={sourceName}
+              logSourceId={logSourceId}
+              initialProtocol={protocol}
+              linear
+              signal={otlpSignal}
+              searchField={searchField}
+              onStageChange={setStage}
+              onTokenSaved={onTokenSaved}
+              onIssued={onIssued}
+              onBusyChange={onBusyChange}
+              onReviewParser={onReviewParser}
+              onFinishToSearch={onFinishToSearch}
+              onSearchableChange={setPanelSearchable}
+            />
+            {receivingNow && stage === 'none' && (
+              <FirstEventPanel
+                logSourceId={logSourceId}
+                credentialId=""
+                issuedAt={resumedSinceIso}
+                sourceSlugs={[source.slug]}
+                sourceName={sourceName}
+                parserHref={parserHref}
+                searchField={searchField}
+                autoParse
+                tokenless
+                onReviewParser={onReviewParser}
+                onFinishToSearch={onFinishToSearch}
+                onSearchableChange={setPanelSearchable}
+                onForgeReadyChange={setPanelForgeReady}
+              />
+            )}
+          </>
+        ) : !isTokenPushProtocol(protocol) && endpoint ? (
+          <>
+            <NativeTransportSnippets
+              protocol={protocol}
+              hostname={endpoint.hostname}
+              slug={source.slug}
+            />
+            <FirstEventPanel
+              logSourceId={logSourceId}
+              credentialId=""
+              issuedAt={receivingNow ? resumedSinceIso : nativeOpenedAt}
+              sourceSlugs={[source.slug]}
+              sourceName={sourceName}
+              parserHref={parserHref}
+              searchField={searchField}
+              autoParse
+              tokenless
+              protocol={protocol}
+              onReviewParser={onReviewParser}
+              onFinishToSearch={onFinishToSearch}
+              onSearchableChange={setPanelSearchable}
+              onForgeReadyChange={setPanelForgeReady}
+            />
+          </>
+        ) : null}
       </div>
     </StepCard>
   );
@@ -3315,6 +5008,11 @@ type Step2Props = {
   genStatus: string;
   onRegenerate: () => void;
   onCancelGenerate: () => void;
+  forgingOcsf: boolean;
+  promotingOcsf: boolean;
+  forgeResult: ForgeSynthResponse | null;
+  onForgeOcsf: (promote: boolean) => Promise<void>;
+  onOpenAgentBundle: () => void;
   onValidate: () => Promise<boolean>;
   isValidating: boolean;
   isTesting: boolean;
@@ -3356,6 +5054,11 @@ function Step2Parse(props: Step2Props) {
     genStatus,
     onRegenerate,
     onCancelGenerate,
+    forgingOcsf,
+    promotingOcsf,
+    forgeResult,
+    onForgeOcsf,
+    onOpenAgentBundle,
     onValidate,
     isValidating,
     timezone,
@@ -3453,7 +5156,7 @@ function Step2Parse(props: Step2Props) {
           <Database className="w-3 h-3 text-muted-foreground" />
           <span className="text-muted-foreground">
             <span className="font-mono text-foreground tabular-nums">{receivedEvents.toLocaleString()}</span> events received as{' '}
-            <span className="font-mono text-foreground/80">source_type={feedId}</span>
+            <span className="font-mono text-foreground/80">metadata.log_source={feedId}</span>
           </span>
           <div className="flex-1" />
           <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" disabled={loadingReceived || repairing} onClick={onLoadReceived}>
@@ -3508,6 +5211,12 @@ function Step2Parse(props: Step2Props) {
             genStatus={genStatus}
             onRegenerate={onRegenerate}
             onCancelGenerate={onCancelGenerate}
+            forgingOcsf={forgingOcsf}
+            promotingOcsf={promotingOcsf}
+            forgeResult={forgeResult}
+            onForgeOcsf={onForgeOcsf}
+            onOpenAgentBundle={onOpenAgentBundle}
+            sampleCount={sampleCount}
             onValidate={onValidate}
             isValidating={isValidating}
             sidePane={sidePane}
@@ -3687,6 +5396,8 @@ function SamplesExisting({
   setFeedId?: (v: string) => void;
 }) {
   const { toast } = useToast();
+  const { hasPermission } = useAuth();
+  const canSearch = hasPermission('search:execute');
   const sourceField = useSchemaFieldMap().field('logSource');
   const [rows, setRows] = useState<Array<{ st: string; events: number }>>([]);
   const [loading, setLoading] = useState(true);
@@ -3719,21 +5430,34 @@ function SamplesExisting({
 
   const handlePick = useCallback(
     async (st: string) => {
+      if (!canSearch) {
+        toast({
+          title: 'Permission required',
+          description: 'You need search:execute to pull sample events from ingest.',
+          variant: 'destructive',
+        });
+        return;
+      }
       setSelected(st);
       setFetchingSamples(true);
       try {
         const now = new Date();
         const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+        const filterExpr = nplFieldEquals(sourceField, st);
         const response = await api.search({
-          query: `${sourceField}="${st}"`,
+          query: `${filterExpr} | fields raw_data, message`,
           time_range: { start: yesterday.toISOString(), end: now.toISOString() },
           limit: 10,
           skip_field_stats: true,
         });
         const samples = (response.results ?? [])
           .map((event) => {
-            if (typeof (event as Record<string, unknown>).message === 'string' && (event as Record<string, string>).message.trim()) {
-              return (event as Record<string, string>).message;
+            const rec = event as Record<string, unknown>;
+            if (typeof rec.raw_data === 'string' && rec.raw_data.trim()) {
+              return rec.raw_data;
+            }
+            if (typeof rec.message === 'string' && rec.message.trim()) {
+              return rec.message;
             }
             return JSON.stringify(event);
           })
@@ -3741,13 +5465,16 @@ function SamplesExisting({
         if (samples.length === 0) {
           toast({
             title: 'No samples',
-            description: `No events found for ${sourceField}="${st}".`,
+            description: `No events found for ${filterExpr}.`,
             variant: 'destructive',
           });
           return;
         }
         setSampleText(samples.join('\n'));
-        toast({ title: 'Samples loaded', description: `${samples.length} event${samples.length === 1 ? '' : 's'} from ${sourceField}=${st}` });
+        toast({
+          title: 'Samples loaded',
+          description: `${samples.length} event${samples.length === 1 ? '' : 's'} from ${filterExpr}`,
+        });
       } catch (err) {
         toast({
           title: 'Failed to fetch samples',
@@ -3758,7 +5485,7 @@ function SamplesExisting({
         setFetchingSamples(false);
       }
     },
-    [setSampleText, toast],
+    [canSearch, setSampleText, sourceField, toast],
   );
 
   return (
@@ -3846,24 +5573,18 @@ function SamplesManual({ feedId }: { feedId: string }) {
         <div>
           <div className="text-[12.5px] font-medium text-foreground">Expert mode</div>
           <div className="text-[11px] text-muted-foreground leading-relaxed mt-0.5">
-            Write <Term id="vrl">VRL</Term> by hand. Without samples, deploy warns but does not block.{' '}
-            <a
-              href="https://vector.dev/docs/reference/vrl/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary hover:underline"
-            >
-              VRL reference →
-            </a>
+            Write an <Term id="ocsf">OCSF</Term> 1.10.0 parser or <Term id="vrl">VRL</Term> transform by hand. Without samples, deploy warns but does not block.
           </div>
         </div>
       </div>
       <div className="mt-4 rounded border border-border bg-muted p-2.5">
-        <div className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/60 mb-1">Starter snippet</div>
+        <div className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/60 mb-1">OCSF 1.10.0 starter snippet</div>
         <pre className="font-mono text-[11px] leading-[1.55] text-foreground/80 whitespace-pre">
-{`# Minimum: set source_type and timestamp
-.source_type = "${feedId || '<feed_id>'}"
-.timestamp = parse_timestamp!(.message, format: "%+")`}
+{`# Minimum OCSF 1.10.0 fields: metadata.log_source, class_uid, and time
+."metadata.log_source" = "${feedId || '<feed_id>'}"
+# 0 = Base Event (use a concrete class when known, e.g. 3002 Authentication, 4001 Network, 6003 API Activity)
+.class_uid = 0
+.time = parse_timestamp!(.message, format: "%+")`}
         </pre>
       </div>
     </div>
@@ -3900,6 +5621,12 @@ type VrlPanelProps = {
   genStatus: string;
   onRegenerate: () => void;
   onCancelGenerate: () => void;
+  forgingOcsf: boolean;
+  promotingOcsf: boolean;
+  forgeResult: ForgeSynthResponse | null;
+  onForgeOcsf: (promote: boolean) => Promise<void>;
+  onOpenAgentBundle: () => void;
+  sampleCount: number;
   onValidate: () => Promise<boolean>;
   isValidating: boolean;
   sidePane: 'diag' | 'tests' | 'ai';
@@ -3926,6 +5653,12 @@ function VrlPanel(props: VrlPanelProps) {
     genStatus,
     onRegenerate,
     onCancelGenerate,
+    forgingOcsf,
+    promotingOcsf,
+    forgeResult,
+    onForgeOcsf,
+    onOpenAgentBundle,
+    sampleCount,
     onValidate,
     isValidating,
     sidePane,
@@ -4003,16 +5736,42 @@ function VrlPanel(props: VrlPanelProps) {
   return (
     <div className="rounded-md border border-border overflow-hidden flex flex-col h-[calc(100vh-320px)]">
       {/* Toolbar */}
-      <div className="shrink-0 flex items-center gap-2 px-3 py-1.5 border-b border-border bg-card/40">
-        <Code className="w-3 h-3 text-muted-foreground" />
-        <span className="text-[11px] font-mono text-foreground">{feedId || 'parser'}.vrl</span>
-        <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/60">
-          {vrl.trim() ? 'VRL · pivt-drafted' : 'VRL · empty'}
+      <div className="shrink-0 flex flex-wrap items-center gap-2 px-3 py-1.5 border-b border-border bg-card/40">
+        <Hammer className="w-3 h-3 text-primary" />
+        <span className="text-[11px] font-mono text-foreground">{feedId || 'parser'}.ocsf</span>
+        <span className="text-[9.5px] font-mono uppercase tracking-[0.12em] px-1.5 py-px rounded border border-primary/30 bg-primary/10 text-primary">
+          <Term id="ocsf">OCSF</Term> 1.10.0 · ocsf-forge
         </span>
         <div className="flex-1" />
+        <Button
+          type="button"
+          variant={vrl.trim() ? 'outline' : 'default'}
+          size="sm"
+          className="h-6 gap-1 text-[10.5px]"
+          data-testid="forge-ocsf-btn"
+          onClick={() => void onForgeOcsf(false)}
+          disabled={sampleCount === 0 || forgingOcsf || promotingOcsf}
+          title={sampleCount === 0 ? 'Add at least one sample event to forge an OCSF 1.10.0 parser' : 'Synthesize and 5-Gate verify an OCSF 1.10.0 parser'}
+        >
+          <Hammer className="w-3 h-3" />
+          {forgingOcsf ? 'Forging…' : 'Forge OCSF 1.10.0'}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-6 gap-1 text-[10.5px]"
+          data-testid="forge-ocsf-promote-btn"
+          onClick={() => void onForgeOcsf(true)}
+          disabled={sampleCount === 0 || forgingOcsf || promotingOcsf}
+          title={sampleCount === 0 ? 'Add at least one sample event to forge & promote' : 'Forge, 5-Gate verify, and hot-swap live into nanostore'}
+        >
+          <Rocket className="w-3 h-3" />
+          {promotingOcsf ? 'Promoting…' : 'Forge & Promote'}
+        </Button>
         {canUseParserAi && (
           <Button
-            variant={vrl.trim() ? 'outline' : 'default'}
+            variant="outline"
             size="sm"
             className="h-6 gap-1 text-[10.5px]"
             onClick={onRegenerate}
@@ -4039,7 +5798,57 @@ function VrlPanel(props: VrlPanelProps) {
           <Check className="w-3 h-3" />
           {isValidating ? 'Validating…' : 'Validate'}
         </Button>
+        {(forgeResult || sampleCount > 0) && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-6 gap-1 text-[10.5px]"
+            data-testid="vrl-agent-bundle-btn"
+            onClick={onOpenAgentBundle}
+            title="Copy a sanitized Markdown prompt bundle to finish this parser with a coding agent"
+          >
+            <Terminal className="w-3 h-3" strokeWidth={1.5} />
+            Agent bundle
+          </Button>
+        )}
       </div>
+
+      {/* OCSF Forge 5-Gate verification result banner */}
+      {forgeResult && (
+        <div
+          data-testid="add-feed-forge-result"
+          className="shrink-0 border-b border-border bg-card/60 px-3 py-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px]"
+        >
+          <ShieldCheck
+            className={cn(
+              'w-3.5 h-3.5 shrink-0',
+              forgeResult.verification.passed ? 'text-emerald-400' : 'text-amber-400',
+            )}
+          />
+          <span className="text-foreground font-medium">{forgeResult.parser_name}</span>
+          <span className="text-muted-foreground">OCSF {forgeResult.ocsf_version}</span>
+          <span
+            className={cn(
+              'px-1.5 py-px rounded border text-[9.5px] uppercase',
+              forgeResult.verification.passed
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                : 'border-destructive/30 bg-destructive/10 text-destructive',
+            )}
+          >
+            {forgeResult.verification.passed ? '5-Gate Pass' : '5-Gate Failed'}
+          </span>
+          <span className="text-muted-foreground tabular-nums">
+            coverage {(forgeResult.verification.entity_coverage_score * 100).toFixed(0)}%
+          </span>
+          <span className="text-muted-foreground">{forgeResult.backend_used}</span>
+          {forgeResult.promoted && (
+            <span className="ml-auto text-emerald-400 tabular-nums">
+              PROMOTED · gen {forgeResult.generation ?? '—'} · {forgeResult.hotswap_us} µs
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Generation progress */}
       {canUseParserAi && genState === 'streaming' && (
@@ -4698,7 +6507,7 @@ function Step3Deploy(props: Step3Props) {
             secondary={name || '—'}
             rows={[
               ['name', name || '—'],
-              ['source_type', feedId || '—'],
+              ['metadata.log_source', feedId || '—'],
               ['namespace', namespaceFull],
               ['timezone', timezoneDisplay(timezone)],
               ['category', category || '—'],
@@ -4710,11 +6519,11 @@ function Step3Deploy(props: Step3Props) {
           {transport === 'pull' && <ArtifactCard
             kind="Routing rule"
             icon={RouteIcon}
-            primary={`source_type = "${feedId || '—'}"`}
+            primary={`metadata.log_source = "${feedId || '—'}"`}
             secondary={`on ${sourceConfig?.name || '—'}`}
             rows={[
               ['transport', sourceConfig?.name || '—'],
-              ['match_field', 'source_type'],
+              ['match_field', 'metadata.log_source'],
               ['match_type', 'exact'],
               ['match_value', feedId || '—'],
               ['target', feedId || '—'],
@@ -4743,11 +6552,11 @@ function Step3Deploy(props: Step3Props) {
             <ul className="space-y-1 text-[10.5px] text-muted-foreground">
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />
-                {transport === 'push' ? 'New events are parsed within seconds (Vector reload)' : 'Routing rule activates within 2s'}
+                {transport === 'push' ? 'New events are parsed within seconds (nanostore live hot-swap)' : 'Routing rule activates within 2s'}
               </li>
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />
-                First event appears in <span className="font-mono text-foreground/80">source_type={feedId || '—'}</span>
+                First event appears in <span className="font-mono text-foreground/80">metadata.log_source={feedId || '—'}</span>
               </li>
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />

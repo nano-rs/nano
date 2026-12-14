@@ -1,0 +1,24 @@
+{
+  "id": "keriocontrol",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "KerioControl Firewall",
+  "description": "Google SecOps [KERIOCONTROL] (SYSLOG) — KerioControl threat management firewall packet syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 10:20:03 kerio-fw01 firewall: [15/Nov/2026 10:20:03] PERMIT \"Allow HTTPS Outbound\" packet from LAN, proto:TCP, len:60, ip/port:10.16.1.24:51822 -> 198.51.100.12:443, flags: SYN",
+    "<134>Nov 15 10:20:29 kerio-fw01 firewall: [15/Nov/2026 10:20:29] DENY \"Block Inbound SSH\" packet from WAN, proto:TCP, len:60, ip/port:198.51.100.88:49102 -> 203.0.113.15:22, flags: SYN",
+    "<134>Nov 15 10:21:14 kerio-fw01 firewall: [15/Nov/2026 10:21:14] PERMIT \"Allow Corporate DNS\" packet from LAN, proto:UDP, len:78, ip/port:10.16.1.31:54102 -> 198.51.100.53:53, flags: NONE",
+    "<134>Nov 15 10:21:48 kerio-fw01 firewall: [15/Nov/2026 10:21:48] DROP \"Default Deny All\" packet from WAN, proto:TCP, len:60, ip/port:192.0.2.74:60211 -> 203.0.113.15:3389, flags: SYN",
+    "<134>Nov 15 10:22:22 kerio-fw01 firewall: [15/Nov/2026 10:22:22] PERMIT \"Allow DMZ Web\" packet from WAN, proto:TCP, len:60, ip/port:198.51.100.41:52811 -> 10.16.10.10:443, flags: SYN",
+    "<134>Nov 15 10:23:09 kerio-fw01 firewall: [15/Nov/2026 10:23:09] DENY \"Block Tor Egress\" packet from LAN, proto:TCP, len:60, ip/port:10.16.2.19:55410 -> 198.51.100.190:9001, flags: SYN",
+    "<134>Nov 15 10:23:52 kerio-fw01 firewall: [15/Nov/2026 10:23:52] PERMIT \"Allow NTP Sync\" packet from LAN, proto:UDP, len:76, ip/port:10.16.1.10:123 -> 198.51.100.123:123, flags: NONE"
+  ]
+}

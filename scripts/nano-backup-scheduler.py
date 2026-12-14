@@ -43,6 +43,7 @@ import os
 import pathlib
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import ssl
@@ -210,10 +211,24 @@ LOOKUP_COUNT_SQL = ("SELECT count() FROM (SELECT argMax(deleted, version) AS d F
                     "GROUP BY lookup_table_name, row_id HAVING d = 0) FORMAT TSVRaw")
 
 
+def is_nanostore_env(env: dict[str, str]) -> bool:
+    """True when the host uses pure nano/spool (nanostore) storage without ClickHouse."""
+    engine = (env.get("NANO_STORAGE_ENGINE") or "").strip().lower()
+    if engine in ("nanostore", "spool", "nano/spool", "nano-spool"):
+        return True
+    if (env.get("NANO_STORAGE_INPLACE") or "").strip() == "1":
+        return True
+    for key in ("NANO_COMPOSE_OVERLAYS", "COMPOSE_FILE"):
+        if "docker-compose.inplace-nanostore.yml" in (env.get(key) or ""):
+            return True
+    return False
+
+
 class Config:
     def __init__(self, install_dir: pathlib.Path, env: dict[str, str]):
         self.install_dir = install_dir
         self.env = env
+        self.is_nanostore = is_nanostore_env(env)
         self.enabled = env.get("NANO_BACKUP_ENABLED", "false") == "true"
         self.kind = env.get("NANO_BACKUP_DESTINATION", "")
         self.path = env.get("NANO_BACKUP_PATH", "")
@@ -817,9 +832,11 @@ class Database:
                 raise BackupError(f"unsafe {name}")
         if not re.fullmatch(r"[A-Za-z0-9_-]{0,64}", self.ch_cluster):
             raise BackupError("unsafe ClickHouse cluster name")
-        required = [("NANO_BACKUP_CH_PASSWORD", self.backup_ch_password)]
+        required: list[tuple[str, str]] = []
         if not ch_only:
-            required.insert(0, ("NANO_BACKUP_PG_PASSWORD", self.backup_pg_password))
+            required.append(("NANO_BACKUP_PG_PASSWORD", self.backup_pg_password))
+        if ch_only or not config.is_nanostore:
+            required.append(("NANO_BACKUP_CH_PASSWORD", self.backup_ch_password))
         for name, value in required:
             if not re.fullmatch(r"[0-9a-f]{32,128}", value):
                 raise BackupError(f"{name} is missing from .env; run scripts/nano backup-schedule --configure")
@@ -1058,6 +1075,7 @@ def topology(config: Config) -> dict[str, str]:
 
 HOST_CONFIG_FORMAT = "nano-host-config-v1"
 HOST_CONFIG_DIRS = ("config/nginx/ssl",)
+HOST_CONFIG_FILES = (".cutover-state.json",)
 OVERLAY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml$")
 # `./path` in an overlay: a short-syntax volume (`- ./x:/y:ro`) or a long one
 # (`source: ./x`). Stops at the first `:`, quote, space or comma.
@@ -1125,6 +1143,8 @@ def host_config_items(install_dir: pathlib.Path, env: dict[str, str]) -> tuple[l
 
     for directory in HOST_CONFIG_DIRS:
         add(directory, "TLS directory")
+    for filename in HOST_CONFIG_FILES:
+        add(filename, "cutover state file")
     for name in overlay_names(env):
         add(name, "Compose overlay")
         path = _inside(install_dir, name)
@@ -1304,7 +1324,7 @@ def plan_host_config(install_dir: pathlib.Path, payload: pathlib.Path,
             return True
         if top in HOST_CONFIG_EXCLUDE_TOP:
             return False
-        return relative.startswith(HOST_CONFIG_TLS_DIR) or relative in overlays \
+        return relative in HOST_CONFIG_FILES or relative.startswith(HOST_CONFIG_TLS_DIR) or relative in overlays \
             or any(relative == mount or relative.startswith(mount + "/") for mount in mounts)
 
     same_site = bool(_site(source_env)) and _site(source_env) == _site(target_env)
@@ -1540,7 +1560,14 @@ def network_backup(config: Config, output_root: pathlib.Path, name: str,
             # for the user repair) must not cost the PostgreSQL backup. The
             # bundle then records clickhouse_data=excluded and the run is
             # reported as partial, with the reason, never as success.
-            rows, lookup_warning = capture_lookups(db, payload)
+            # On pure nano/spool hosts ClickHouse is retired, so skip lookup
+            # export cleanly without a warning or partial outcome.
+            if config.is_nanostore:
+                rows, lookup_warning = "0", ""
+                ch_data_scope = "excluded"
+            else:
+                rows, lookup_warning = capture_lookups(db, payload)
+                ch_data_scope = "excluded" if lookup_warning else "lookups"
             with (payload / "postgres.dump").open("wb") as handle:
                 dump = subprocess.run(["pg_dump", f"--snapshot={snapshot}", "-Fc", "--no-owner", "--no-privileges"],
                                       stdout=handle, stderr=subprocess.PIPE, env=db.pg_env(admin=False), check=False)
@@ -1568,8 +1595,11 @@ COMMIT;
                 exporter.kill()
         for path in payload.rglob("*"):
             os.chmod(path, 0o700 if path.is_dir() else 0o600)
-        log(f"captured PostgreSQL (migration {pg_mig})"
-            + (f" and {rows} lookup-table row(s)" if not lookup_warning else " WITHOUT the lookup-table rows"))
+        if config.is_nanostore:
+            log(f"captured PostgreSQL (migration {pg_mig}) (nano/spool)")
+        else:
+            log(f"captured PostgreSQL (migration {pg_mig})"
+                + (f" and {rows} lookup-table row(s)" if not lookup_warning else " WITHOUT the lookup-table rows"))
 
         bundle_parent = work / "out"
         bundle = bundle_parent / ("postgres" if topo["mode"] == "role-split" else name)
@@ -1594,7 +1624,7 @@ COMMIT;
                   # the cluster so the PostgreSQL host can restore it.
                   "true", pg_mig, pg_bytes, "false", "0", "0", "", "", "false", "false",
                   "cluster" if topo["mode"] == "role-split" else "host", "", "",
-                  created, fingerprint, set_id, quiesce, "excluded" if lookup_warning else "lookups"]
+                  created, fingerprint, set_id, quiesce, ch_data_scope]
         written = subprocess.run([sys.executable, "-I", str(manifest_tool), "write-manifest", *values],
                                  capture_output=True, text=True, check=False)
         if written.returncode != 0:
@@ -2084,18 +2114,54 @@ def ensure_keys(install_dir: pathlib.Path, prompter: "Prompter | None", say: Cal
     say("  It is the only thing that can decrypt your backups; restores need it.")
     say("  nano never shows it again, and it must not stay on this server.")
     say("=" * 76)
+    # NAN-6135 review P0-1: copy it off, prove the copy holds the private key
+    # (the live docs' check), and only then remove the server copy.
+    say(recovery_key_steps(recovery, getpass.getuser()))
     if prompter is not None:
-        if prompter.yes_no("Have you copied the recovery key off this server? Answer y to delete it here", False):
+        if prompter.yes_no("Did your copy print match, and is it stored safely? Answer y to remove it from "
+                           "this server", False):
             remove_recovery_key(recovery)
-            say("Recovery key deleted from this server.")
+            say("Recovery key removed from this server.")
         else:
-            say(f"The recovery key is still at {recovery}. Delete it once you have a copy elsewhere.")
+            say(f"The recovery key is still at {recovery}. Backups work either way; remove it only after "
+                "your copy prints match (step 3 above).")
     else:
         # install.sh hands over its answers non-interactively (NAN-5508): the
         # key is never deleted mid-install; copying it off needs a second
-        # terminal, so the installer only says where it is.
-        say(f"Copy or move {recovery} off this server (scp, a vault or a password manager), then delete it here.")
+        # terminal. install.sh repeats these steps as its last output.
+        say(f"Copy or move it off later: the steps above work at any time. The key stays at {recovery} until then.")
     say("")
+
+
+# NAN-6135: the same check as the live upgrade docs and scripts/nano-upgrade.py
+# (scripts/tests checks they agree). Prints only match or MISMATCH.
+RECOVERY_KEY_CHECK_LINES = (
+    "chmod 600 recovery-key.pem",
+    "a=$(openssl pkey -in recovery-key.pem -pubout 2>/dev/null)",
+    "b=$(openssl x509 -in recipient.crt -noout -pubkey 2>/dev/null)",
+    "if [ -n \"$a\" ] && [ \"$a\" = \"$b\" ] && [ \"$(grep -c -e '-----BEGIN' recovery-key.pem)\" = 3 ]; then",
+    "  echo match",
+    "else",
+    "  echo MISMATCH",
+    "fi",
+)
+
+
+def recovery_key_steps(path: pathlib.Path, user: str = "<user>") -> str:
+    recovery = shlex.quote(str(path))
+    recipient = shlex.quote(str(path.parent / "recipient.crt"))
+    check = "\n".join(f"       {line}" for line in RECOVERY_KEY_CHECK_LINES)
+    return "\n".join((
+        "  1. On another computer, in a folder only you can read, copy it and its certificate",
+        "     (the certificate is not secret):",
+        f"       scp {user}@<server>:{recovery} {user}@<server>:{recipient} .",
+        "  2. In that folder, check the copy. It prints match or MISMATCH and never prints a key:",
+        check,
+        "  3. Keep the copy somewhere safe, such as a vault, as well. Only when the copy prints match and",
+        "     is stored safely, you can remove the server copy. This cannot be undone: if your copy is",
+        "     lost or wrong, no backup can ever be restored. If you are not sure, leave it where it is.",
+        f"       rm {recovery}",
+    ))
 
 
 def remove_recovery_key(path: pathlib.Path) -> None:
@@ -2252,21 +2318,25 @@ def configure(install_dir: pathlib.Path, *, from_installer: bool, force: bool) -
     state = install_dir / ".nano-backup" / "state"
     state.mkdir(parents=True, exist_ok=True)
     os.chmod(state, 0o700)
+    nanostore = is_nanostore_env({**env, **updates})
     updates.update({
         "NANO_BACKUP_ASKED": "true", "NANO_BACKUP_ENABLED": "true",
         "NANO_BACKUP_RECIPIENT_CERT": RECIPIENT_CERT, "NANO_BACKUP_SIGNING_KEY": SIGNING_KEY,
         "NANO_BACKUP_STATUS_TOKEN": env.get("NANO_BACKUP_STATUS_TOKEN") or secrets.token_hex(32),
         "NANO_BACKUP_PG_PASSWORD": env.get("NANO_BACKUP_PG_PASSWORD") or secrets.token_hex(32),
-        "NANO_BACKUP_CH_PASSWORD": env.get("NANO_BACKUP_CH_PASSWORD") or secrets.token_hex(32),
         "NANO_BACKUP_UID": str(os.getuid()), "NANO_BACKUP_GID": str(os.getgid()),
         "NANO_BACKUP_TZ": host_timezone(), "NANO_INSTALL_DIR": str(install_dir),
         "NANO_BACKUP_DESTINATION_ID": marker_id,
         "COMPOSE_PROFILES": profiles_with(env.get("COMPOSE_PROFILES", ""), "backup", True),
     })
+    if not nanostore:
+        updates["NANO_BACKUP_CH_PASSWORD"] = env.get("NANO_BACKUP_CH_PASSWORD") or secrets.token_hex(32)
     write_env(env_path, updates)
     label = Config(install_dir, {**env, **updates}).destination_label()
+    scope_desc = ("PostgreSQL and configuration (nano/spool)" if nanostore
+                  else "PostgreSQL, configuration and lookup tables")
     say(f"Automatic backups: daily at {updates['NANO_BACKUP_SCHEDULE']} ({updates['NANO_BACKUP_TZ']}) to {label}, "
-        f"keeping {updates['NANO_BACKUP_KEEP']}; PostgreSQL, configuration and lookup tables.")
+        f"keeping {updates['NANO_BACKUP_KEEP']}; {scope_desc}.")
     return 0
 
 
@@ -2289,7 +2359,9 @@ def show_status(install_dir: pathlib.Path) -> int:
     if config.enabled:
         print(f"destination:  {config.destination_label()}")
         print(f"schedule:     daily {config.schedule} ({config.env.get('NANO_BACKUP_TZ', 'UTC')}), keep {config.keep}")
-        print("scope:        PostgreSQL, configuration and ClickHouse lookup tables")
+        scope_text = ("PostgreSQL and configuration (nano/spool)" if config.is_nanostore
+                      else "PostgreSQL, configuration and ClickHouse lookup tables")
+        print(f"scope:        {scope_text}")
         if config.file(RECOVERY_KEY).exists():
             print(f"WARNING: the recovery key is still on this server: {config.file(RECOVERY_KEY)}")
     success, failure = data.get("last_success"), data.get("last_failure")

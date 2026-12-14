@@ -1,0 +1,23 @@
+{
+  "id": "pure_storage_audit_syslog",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Pure Storage Audit",
+  "description": "Enterprise databases storage mainframe ot telemetry (KV) for Pure Storage Audit [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 fa-prod-01 purearray-audit: time=2026-11-28T14:22:01Z user=alice origin=10.20.1.15 interface=REST command=\"POST /api/2.26/volumes\" subcommand=\"create\" arguments=\"name=db-vol-04 size=2T\" result=success",
+    "<132>Nov 28 14:22:05 fa-prod-01 purearray-audit: time=2026-11-28T14:22:05Z user=eve origin=203.0.113.77 interface=CLI command=\"purevol eradicate\" subcommand=\"eradicate\" arguments=\"name=prod-sql-snap-01\" result=denied reason=\"SafeMode enabled\"",
+    "<134>Nov 28 14:22:10 fa-prod-01 purearray-audit: time=2026-11-28T14:22:10Z user=secadmin origin=10.20.0.5 interface=GUI command=\"POST /api/2.26/login\" subcommand=\"login\" arguments=\"auth=SAML\" result=success",
+    "<134>Nov 28 14:22:15 fa-prod-01 purearray-audit: time=2026-11-28T14:22:15Z user=charlie origin=10.20.1.18 interface=REST command=\"POST /api/2.26/volume-snapshots\" subcommand=\"create\" arguments=\"source=db-vol-04 suffix=pre-upgrade\" result=success",
+    "<132>Nov 28 14:22:20 fa-prod-01 purearray-audit: time=2026-11-28T14:22:20Z user=pureuser origin=192.0.2.88 interface=SSH command=\"login\" subcommand=\"auth\" arguments=\"method=password\" result=failure",
+    "<134>Nov 28 14:22:25 fa-prod-01 purearray-audit: time=2026-11-28T14:22:25Z user=svc_backup origin=10.20.0.12 interface=REST command=\"GET /api/2.26/volume-snapshots\" subcommand=\"list\" arguments=\"filter=prod-*\" result=success",
+    "<134>Nov 28 14:22:30 fa-prod-01 purearray-audit: time=2026-11-28T14:22:30Z user=secadmin origin=10.20.0.5 interface=CLI command=\"pureadmin setattr\" subcommand=\"modify\" arguments=\"user=bob role=readonly\" result=success"
+  ]
+}

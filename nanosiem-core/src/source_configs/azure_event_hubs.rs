@@ -320,10 +320,16 @@ fn str_field<'a>(value: Option<&'a serde_json::Value>, key: &str) -> Option<&'a 
         .filter(|v| !v.is_empty())
 }
 
-/// Write-time validation of an Event Hubs `connection_config`. Point-forward
-/// only, so a `start_position` other than `latest` is refused rather than
-/// ignored.
-pub(crate) fn validate_conn(conn: &serde_json::Value) -> Result<(), SourceConfigServiceError> {
+/// Shared `connection_config` validation for Event Hubs.
+///
+/// When `require_checkpoint_container` is `true` (legacy Vector mode), an Azure
+/// Blob `checkpoint_container` is required. In `nanostore` native cloud-pull
+/// mode checkpoints live in PostgreSQL (`cloud_pull_checkpoints`), so Blob
+/// checkpoint fields are optional (still syntax-checked when explicitly set).
+fn validate_conn_fields(
+    conn: &serde_json::Value,
+    require_checkpoint_container: bool,
+) -> Result<(), SourceConfigServiceError> {
     let invalid = |msg: String| SourceConfigServiceError::InvalidConfig(msg);
     for key in [
         "namespace",
@@ -369,7 +375,9 @@ pub(crate) fn validate_conn(conn: &serde_json::Value) -> Result<(), SourceConfig
                         .into(),
                 ))
             }
-            Some(host) if !azure_host_allowed(&host, AzureService::EventHubs, allowlist_env().as_deref()) => {
+            Some(host)
+                if !azure_host_allowed(&host, AzureService::EventHubs, allowlist_env().as_deref()) =>
+            {
                 return Err(invalid(format!(
                     "azure_event_hubs connection_config.namespace `{host}` is not under an Azure Event Hubs \
                      domain ({}); an administrator can allow other hosts with {AZURE_ENDPOINT_ALLOWLIST_ENV}",
@@ -392,19 +400,24 @@ pub(crate) fn validate_conn(conn: &serde_json::Value) -> Result<(), SourceConfig
             ));
         }
     }
-    let container = field("checkpoint_container").ok_or_else(|| {
-        invalid(
-            "azure_event_hubs connection_config.checkpoint_container is required: \
-             checkpoints are what let a restart resume without loss or duplicates"
-                .into(),
-        )
-    })?;
-    if !azure_blob_container_name(container) {
-        return Err(invalid(
-            "azure_event_hubs connection_config.checkpoint_container must be 3-63 lowercase \
-             letters, digits or single hyphens, starting and ending with a letter or digit"
-                .into(),
-        ));
+    match field("checkpoint_container") {
+        Some(container) => {
+            if !azure_blob_container_name(container) {
+                return Err(invalid(
+                    "azure_event_hubs connection_config.checkpoint_container must be 3-63 lowercase \
+                     letters, digits or single hyphens, starting and ending with a letter or digit"
+                        .into(),
+                ));
+            }
+        }
+        None if require_checkpoint_container => {
+            return Err(invalid(
+                "azure_event_hubs connection_config.checkpoint_container is required: \
+                 checkpoints are what let a restart resume without loss or duplicates"
+                    .into(),
+            ));
+        }
+        None => {}
     }
     if let Some(start) = field("start_position") {
         if start != AZURE_START_POSITION {
@@ -416,6 +429,102 @@ pub(crate) fn validate_conn(conn: &serde_json::Value) -> Result<(), SourceConfig
         }
     }
     Ok(())
+}
+
+/// Write-time validation of an Event Hubs `connection_config` in legacy Vector
+/// mode. Point-forward only, so a `start_position` other than `latest` is
+/// refused rather than ignored, and Azure Blob `checkpoint_container` is
+/// required.
+pub(crate) fn validate_conn(conn: &serde_json::Value) -> Result<(), SourceConfigServiceError> {
+    validate_conn_fields(conn, true)
+}
+
+/// Write-time validation of an Event Hubs `connection_config` in native
+/// `nanostore` cloud-pull mode (NAN-6105): checkpoints live in Postgres
+/// `cloud_pull_checkpoints`, so Azure Blob `checkpoint_container` /
+/// `checkpoint_account` are not required, while `event_hub_name`,
+/// `consumer_group`, optional `namespace` (SSRF-checked), and
+/// `start_position == "latest"` remain strictly enforced.
+pub(crate) fn validate_conn_nanostore_config(
+    conn: &serde_json::Value,
+) -> Result<(), SourceConfigServiceError> {
+    validate_conn_fields(conn, false)
+}
+
+/// Full deploy-time validation of an Event Hubs source in native `nanostore`
+/// cloud-pull mode (NAN-6105).
+///
+/// Checkpoints live natively in PostgreSQL (`cloud_pull_checkpoints`), so
+/// unused Azure Blob `checkpoint_container`, `checkpoint_account`, and
+/// `checkpoint_connection_string` are NOT required. Still strictly enforces:
+/// - `event_hub_name`, `consumer_group`, `start_position == "latest"`,
+/// - Event Hubs `connection_string` (SSRF-checked via `azure_host_allowed`) OR
+///   `namespace` (syntax + `azure_host_allowed`),
+/// - Complete Entra service-principal credentials (`azure_tenant_id`,
+///   `azure_client_id`, `azure_client_secret`) or Managed Identity (none, or
+///   user-assigned `azure_client_id` / `managed_identity_client_id`).
+pub(crate) fn validate_conn_nanostore(
+    conn: &serde_json::Value,
+    creds: Option<&serde_json::Value>,
+) -> Result<(), SourceConfigServiceError> {
+    let invalid =
+        |msg: String| SourceConfigServiceError::InvalidConfig(format!("azure_event_hubs: {msg}"));
+    validate_conn_fields(conn, false)?;
+
+    if let Some(c) = creds {
+        for key in [
+            "connection_string",
+            "azure_tenant_id",
+            "azure_client_id",
+            "azure_client_secret",
+            "managed_identity_client_id",
+        ] {
+            if c.get(key).is_some_and(|v| !v.is_null() && !v.is_string()) {
+                return Err(invalid(format!("credential.{key} must be a string")));
+            }
+        }
+    }
+
+    let allow = allowlist_env();
+    if let Some(conn_str) = str_field(creds, "connection_string") {
+        check_connection_string(conn_str, AzureService::EventHubs, allow.as_deref())
+            .map_err(invalid)?;
+        return Ok(());
+    }
+
+    let namespace = str_field(Some(conn), "namespace")
+        .and_then(azure_namespace_host)
+        .ok_or_else(|| {
+            invalid(
+                "connection_config.namespace is required unless the credential \
+                 carries an Event Hubs connection string"
+                    .into(),
+            )
+        })?;
+    if !azure_host_allowed(&namespace, AzureService::EventHubs, allow.as_deref()) {
+        return Err(invalid(format!(
+            "namespace `{namespace}` is not an Azure Event Hubs host"
+        )));
+    }
+
+    // Validate Entra credentials when provided (matches KafkaPullConfig in
+    // nano-connector: all three for client_credentials, all absent for
+    // system/user-assigned Managed Identity, or client_id alone for
+    // user-assigned Managed Identity).
+    let tenant = str_field(creds, "azure_tenant_id");
+    let client_id = str_field(creds, "azure_client_id");
+    let client_secret = creds
+        .and_then(|c| c.get("azure_client_secret"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    match (tenant, client_id, client_secret) {
+        (Some(_), Some(_), Some(_)) | (None, None, None) | (None, Some(_), None) => Ok(()),
+        _ => Err(invalid(
+            "partial Azure Entra credentials: azure_tenant_id, azure_client_id, and \
+             azure_client_secret must all be set together"
+                .into(),
+        )),
+    }
 }
 
 /// The `[sources.<name>]` table of an Event Hubs source.

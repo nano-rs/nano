@@ -1,0 +1,22 @@
+{
+  "id": "cisco_nxos_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Cisco NX-OS Syslog",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Cisco NX-OS Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<189>Nov 28 14:22:01 n9k-leaf-01 : 2026 Nov 28 14:22:01.123 UTC: %ACLLOG-5-ACLLOG_FLOW_INTERVAL: Src IP: 203.0.113.77, Dst IP: 198.51.100.10, Src Port: 44100, Dst Port: 22, Src Intf: Ethernet1/1, Protocol: \"TCP\"(6), Hit-count = 4, Action: Deny",
+    "<189>Nov 28 14:22:05 n9k-leaf-01 : 2026 Nov 28 14:22:05.234 UTC: %ACLLOG-5-ACLLOG_FLOW_INTERVAL: Src IP: 10.20.5.33, Dst IP: 10.20.9.5, Src Port: 49880, Dst Port: 445, Src Intf: Vlan20, Protocol: \"TCP\"(6), Hit-count = 12, Action: Deny",
+    "<189>Nov 28 14:22:10 n9k-leaf-01 : 2026 Nov 28 14:22:10.345 UTC: %AUTHPRIV-6-SYSTEM_MSG: Accepted publickey for netadmin from 10.20.1.5 port 51200 ssh2 - sshd[18421]",
+    "<189>Nov 28 14:22:15 n9k-leaf-01 : 2026 Nov 28 14:22:15.456 UTC: %VSHD-5-VSHD_SYSLOG_CONFIG_I: Configured from vty by netadmin on 10.20.1.5@pts/0",
+    "<189>Nov 28 14:22:20 n9k-leaf-02 : 2026 Nov 28 14:22:20.567 UTC: %ETHPORT-5-IF_UP: Interface Ethernet1/24 is up in mode trunk",
+    "<189>Nov 28 14:22:25 n9k-leaf-02 : 2026 Nov 28 14:22:25.678 UTC: %ACLLOG-5-ACLLOG_FLOW_INTERVAL: Src IP: 10.20.1.15, Dst IP: 198.51.100.44, Src Port: 51422, Dst Port: 443, Src Intf: Vlan10, Protocol: \"TCP\"(6), Hit-count = 30, Action: Permit"
+  ]
+}

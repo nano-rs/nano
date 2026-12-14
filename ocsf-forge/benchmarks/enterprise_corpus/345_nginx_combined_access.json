@@ -1,0 +1,22 @@
+{
+  "id": "nginx_combined_access",
+  "category": "web_lb_api_cdn",
+  "vendor": "Nginx Combined Access",
+  "description": "Enterprise web lb api cdn telemetry (Syslog prose) for Nginx Combined Access [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "203.0.113.10 - alice [28/Nov/2026:14:22:01 +0000] \"GET /api/v1/users?active=true HTTP/1.1\" 200 4821 \"https://portal.example.com/dashboard\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\"",
+    "192.0.2.88 - - [28/Nov/2026:14:22:05 +0000] \"POST /wp-login.php HTTP/1.1\" 403 312 \"-\" \"python-requests/2.31.0\"",
+    "203.0.113.44 - bob [28/Nov/2026:14:22:10 +0000] \"POST /api/v1/orders HTTP/2.0\" 201 1024 \"https://portal.example.com/orders\" \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\"",
+    "203.0.113.77 - - [28/Nov/2026:14:22:15 +0000] \"GET /.env HTTP/1.1\" 404 162 \"-\" \"curl/8.7.1\"",
+    "10.20.1.15 - charlie [28/Nov/2026:14:22:20 +0000] \"DELETE /api/v1/tokens/99 HTTP/1.1\" 204 0 \"https://portal.example.com/settings\" \"Go-http-client/2.0\"",
+    "203.0.113.99 - - [28/Nov/2026:14:22:25 +0000] \"GET /api/v1/reports HTTP/2.0\" 502 552 \"https://portal.example.com/reports\" \"Mozilla/5.0 (X11; Linux x86_64)\""
+  ]
+}

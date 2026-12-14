@@ -1,0 +1,23 @@
+{
+  "id": "jumpcloud_directory_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Jumpcloud Directory JSON",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Jumpcloud Directory JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":\"jc-0001\",\"timestamp\":\"2026-11-28T14:22:01.120Z\",\"service\":\"sso\",\"event_type\":\"sso_auth\",\"success\":true,\"client_ip\":\"203.0.113.10\",\"initiated_by\":{\"id\":\"u-001\",\"type\":\"user\",\"username\":\"alice\",\"email\":\"alice@corp.example.com\"},\"resource\":{\"type\":\"application\",\"name\":\"Portal SSO\"},\"mfa\":true,\"geoip\":{\"country_code\":\"US\",\"region_name\":\"Virginia\"}}",
+    "{\"id\":\"jc-0002\",\"timestamp\":\"2026-11-28T14:22:05.230Z\",\"service\":\"sso\",\"event_type\":\"sso_auth\",\"success\":false,\"client_ip\":\"192.0.2.88\",\"initiated_by\":{\"id\":\"u-002\",\"type\":\"user\",\"username\":\"bob\",\"email\":\"bob@corp.example.com\"},\"resource\":{\"type\":\"application\",\"name\":\"AWS SSO\"},\"mfa\":false,\"error_message\":\"Invalid password\",\"geoip\":{\"country_code\":\"DE\",\"region_name\":\"Hesse\"}}",
+    "{\"id\":\"jc-0003\",\"timestamp\":\"2026-11-28T14:22:10.340Z\",\"service\":\"radius\",\"event_type\":\"radius_auth\",\"success\":true,\"client_ip\":\"10.20.0.25\",\"initiated_by\":{\"id\":\"u-003\",\"type\":\"user\",\"username\":\"charlie\",\"email\":\"charlie@corp.example.com\"},\"resource\":{\"type\":\"radius_server\",\"name\":\"HQ-WiFi-RADIUS\"},\"mfa\":true}",
+    "{\"id\":\"jc-0004\",\"timestamp\":\"2026-11-28T14:22:15.450Z\",\"service\":\"systems\",\"event_type\":\"login_attempt\",\"success\":true,\"client_ip\":\"10.20.1.15\",\"initiated_by\":{\"id\":\"u-001\",\"type\":\"user\",\"username\":\"alice\",\"email\":\"alice@corp.example.com\"},\"resource\":{\"type\":\"system\",\"hostname\":\"macbook-alice.corp.example.com\",\"os\":\"macOS\"},\"mfa\":true}",
+    "{\"id\":\"jc-0005\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"service\":\"ldap\",\"event_type\":\"ldap_bind\",\"success\":false,\"client_ip\":\"203.0.113.77\",\"initiated_by\":{\"id\":\"u-005\",\"type\":\"user\",\"username\":\"eve\",\"email\":\"eve@corp.example.com\"},\"resource\":{\"type\":\"ldap_server\",\"name\":\"Corp-LDAP\"},\"error_message\":\"Invalid credentials\"}",
+    "{\"id\":\"jc-0006\",\"timestamp\":\"2026-11-28T14:22:25.670Z\",\"service\":\"directory\",\"event_type\":\"admin_login_attempt\",\"success\":true,\"client_ip\":\"10.20.0.5\",\"initiated_by\":{\"id\":\"a-001\",\"type\":\"admin\",\"username\":\"secadmin\",\"email\":\"secadmin@corp.example.com\"},\"resource\":{\"type\":\"admin_portal\",\"name\":\"JumpCloud Admin\"},\"mfa\":true}",
+    "{\"id\":\"jc-0007\",\"timestamp\":\"2026-11-28T14:22:30.780Z\",\"service\":\"sso\",\"event_type\":\"sso_auth\",\"success\":true,\"client_ip\":\"203.0.113.120\",\"initiated_by\":{\"id\":\"u-006\",\"type\":\"user\",\"username\":\"frank\",\"email\":\"frank@corp.example.com\"},\"resource\":{\"type\":\"application\",\"name\":\"GitLab Enterprise\"},\"mfa\":true}"
+  ]
+}

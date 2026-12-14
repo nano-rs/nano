@@ -1,0 +1,22 @@
+{
+  "id": "cyberark_conjur_syslog",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Cyberark Conjur Syslog",
+  "description": "Enterprise identity sso pam directory telemetry (Syslog prose) for Cyberark Conjur Syslog [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.112Z conjur-01.corp.example.com conjur 4201 fetch [auth@43868 authenticator=\"authn-k8s/prod\" service=\"conjur:webservice:authn-k8s/prod\" user=\"corp:host:k8s/payments-api\"] [subject@43868 resource=\"corp:variable:db/prod_password\"] [action@43868 result=\"success\" operation=\"fetch\"] [client@43868 ip=\"10.20.4.18\"] corp:host:k8s/payments-api fetched corp:variable:db/prod_password",
+    "<132>1 2026-11-28T14:22:05.224Z conjur-01.corp.example.com conjur 4201 authn [auth@43868 authenticator=\"authn\" user=\"corp:user:eve\"] [action@43868 result=\"failure\" operation=\"authenticate\"] [client@43868 ip=\"203.0.113.77\"] corp:user:eve failed to authenticate with authenticator authn",
+    "<132>1 2026-11-28T14:22:10.336Z conjur-01.corp.example.com conjur 4201 fetch [auth@43868 authenticator=\"authn-jwt/github\" user=\"corp:host:ci/runner-01\"] [subject@43868 resource=\"corp:variable:aws/root_key\"] [action@43868 result=\"failure\" operation=\"fetch\"] [client@43868 ip=\"10.20.4.40\"] CONJ00076E Variable corp:variable:aws/root_key is empty or not found or unauthorized",
+    "<134>1 2026-11-28T14:22:15.448Z conjur-01.corp.example.com conjur 4201 policy [auth@43868 authenticator=\"authn\" user=\"corp:user:alice\"] [subject@43868 policy=\"corp:policy:prod/db\"] [action@43868 result=\"success\" operation=\"update\"] [client@43868 ip=\"10.20.0.15\"] corp:user:alice updated policy corp:policy:prod/db",
+    "<134>1 2026-11-28T14:22:20.560Z conjur-01.corp.example.com conjur 4201 update [auth@43868 authenticator=\"authn\" user=\"corp:user:svc_rotator\"] [subject@43868 resource=\"corp:variable:db/prod_password\"] [action@43868 result=\"success\" operation=\"update\"] [client@43868 ip=\"10.20.0.22\"] corp:user:svc_rotator rotated secret corp:variable:db/prod_password",
+    "<134>1 2026-11-28T14:22:25.672Z conjur-01.corp.example.com conjur 4201 authn [auth@43868 authenticator=\"authn-oidc/okta\" user=\"corp:user:bob\"] [action@43868 result=\"success\" operation=\"authenticate\"] [client@43868 ip=\"10.20.1.16\"] corp:user:bob successfully authenticated with authenticator authn-oidc/okta"
+  ]
+}

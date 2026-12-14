@@ -1,0 +1,23 @@
+{
+  "id": "open_vpn",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "OpenVPN",
+  "description": "Google SecOps [OPEN_VPN] (SYSLOG + KV + JSON) — OpenVPN server peer connection, TLS auth, and IP pool syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4014,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 15:35:01 ovpn01.corp.internal openvpn[4120]: 198.51.100.55:54120 [jdoe] Peer Connection Initiated with [AF_INET]198.51.100.55:54120",
+    "<134>Nov 15 15:35:03 ovpn01.corp.internal openvpn[4120]: jdoe/198.51.100.55:54120 MULTI_sva: pool returned IPv4=10.8.0.14, IPv6=(Not enabled)",
+    "<132>Nov 15 15:36:14 ovpn01.corp.internal openvpn[4120]: 198.51.100.91:49812 TLS Auth Error: Auth Username/Password verification failed for peer user=baduser",
+    "<134>Nov 15 15:36:48 ovpn01.corp.internal openvpn[4120]: 203.0.113.42:51904 [alvarez] Peer Connection Initiated with [AF_INET]203.0.113.42:51904",
+    "<134>Nov 15 15:36:50 ovpn01.corp.internal openvpn[4120]: alvarez/203.0.113.42:51904 MULTI_sva: pool returned IPv4=10.8.0.15, IPv6=(Not enabled)",
+    "<132>Nov 15 15:37:22 ovpn01.corp.internal openvpn[4120]: 192.0.2.84:60211 TLS Error: TLS key negotiation failed to occur within 60 seconds",
+    "<134>Nov 15 15:38:45 ovpn01.corp.internal openvpn[4120]: jdoe/198.51.100.55:54120 SIGTERM[soft,remote-exit] received, client-instance exiting"
+  ]
+}

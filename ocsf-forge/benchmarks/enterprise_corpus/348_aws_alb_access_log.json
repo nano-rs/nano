@@ -1,0 +1,23 @@
+{
+  "id": "aws_alb_access_log",
+  "category": "wire_format_edge_cases",
+  "vendor": "AWS Alb Access",
+  "description": "Enterprise wire format edge cases telemetry (Syslog prose) for AWS Alb Access [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "https 2026-11-28T14:22:01.123456Z app/prod-web-alb/50dc6c495c0c9188 203.0.113.15:54321 10.20.4.15:8443 0.001 0.042 0.000 200 200 512 4096 \"GET https://api.example.com:443/v2/orders?id=42 HTTP/2.0\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7)\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/api-tg/6d0ecf831eec9f09 \"Root=1-67487d19-0001\" \"api.example.com\" \"arn:aws:acm:us-east-1:111122223333:certificate/cert-01\" 0 2026-11-28T14:22:01.080000Z \"forward\" \"-\" \"-\" \"10.20.4.15:8443\" \"200\" \"-\" \"-\" TID_0001",
+    "https 2026-11-28T14:22:05.234567Z app/prod-web-alb/50dc6c495c0c9188 203.0.113.77:48210 10.20.4.16:8443 0.002 0.031 0.000 401 401 640 284 \"POST https://auth.example.com:443/oauth2/token HTTP/1.1\" \"python-requests/2.32.3\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/auth-tg/7e1fda942ffd0a10 \"Root=1-67487d1d-0002\" \"auth.example.com\" \"arn:aws:acm:us-east-1:111122223333:certificate/cert-01\" 0 2026-11-28T14:22:05.200000Z \"forward\" \"-\" \"-\" \"10.20.4.16:8443\" \"401\" \"-\" \"-\" TID_0002",
+    "https 2026-11-28T14:22:10.345678Z app/prod-web-alb/50dc6c495c0c9188 192.0.2.88:59104 - -1 -1 -1 403 - 420 198 \"GET https://api.example.com:443/v2/users?q=%27OR%201=1 HTTP/1.1\" \"curl/8.7.1\" TLS_AES_128_GCM_SHA256 TLSv1.3 - \"Root=1-67487d22-0003\" \"api.example.com\" \"arn:aws:acm:us-east-1:111122223333:certificate/cert-01\" 0 2026-11-28T14:22:10.344000Z \"waf\" \"-\" \"WAFBlock\" \"-\" \"-\" \"-\" \"-\" TID_0003",
+    "h2 2026-11-28T14:22:15.456789Z app/prod-web-alb/50dc6c495c0c9188 198.51.100.44:61012 10.20.4.15:8443 0.001 0.125 0.001 200 200 1024 32768 \"POST https://api.example.com:443/graphql HTTP/2.0\" \"ApolloClient/3.11\" TLS_AES_256_GCM_SHA384 TLSv1.3 arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/api-tg/6d0ecf831eec9f09 \"Root=1-67487d27-0004\" \"api.example.com\" \"arn:aws:acm:us-east-1:111122223333:certificate/cert-01\" 0 2026-11-28T14:22:15.329000Z \"waf,forward\" \"-\" \"-\" \"10.20.4.15:8443\" \"200\" \"-\" \"-\" TID_0004",
+    "https 2026-11-28T14:22:20.567890Z app/prod-web-alb/50dc6c495c0c9188 203.0.113.199:51120 10.20.4.17:8443 0.001 5.002 -1 502 - 388 564 \"POST https://api.example.com:443/v2/export HTTP/1.1\" \"Go-http-client/2.0\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/api-tg/6d0ecf831eec9f09 \"Root=1-67487d2c-0005\" \"api.example.com\" \"arn:aws:acm:us-east-1:111122223333:certificate/cert-01\" 0 2026-11-28T14:22:15.560000Z \"forward\" \"-\" \"TargetResponseError\" \"10.20.4.17:8443\" \"-\" \"-\" \"-\" TID_0005",
+    "http 2026-11-28T14:22:25.678901Z app/prod-web-alb/50dc6c495c0c9188 198.51.100.31:49200 - -1 -1 -1 301 - 210 154 \"GET http://www.example.com:80/login HTTP/1.1\" \"Mozilla/5.0\" - - - \"Root=1-67487d31-0006\" \"-\" \"-\" 0 2026-11-28T14:22:25.678000Z \"redirect\" \"https://www.example.com:443/login\" \"-\" \"-\" \"-\" \"-\" \"-\" TID_0006",
+    "https 2026-11-28T14:22:30.789012Z app/prod-web-alb/50dc6c495c0c9188 [2001:db8:10::44]:55810 10.20.4.15:8443 0.001 0.019 0.000 204 204 410 0 \"DELETE https://api.example.com:443/v2/tokens/tok-88 HTTP/2.0\" \"Mozilla/5.0\" TLS_AES_128_GCM_SHA256 TLSv1.3 arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/api-tg/6d0ecf831eec9f09 \"Root=1-67487d36-0007\" \"api.example.com\" \"arn:aws:acm:us-east-1:111122223333:certificate/cert-01\" 0 2026-11-28T14:22:30.768000Z \"forward\" \"-\" \"-\" \"10.20.4.15:8443\" \"204\" \"-\" \"-\" TID_0007"
+  ]
+}

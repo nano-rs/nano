@@ -1057,6 +1057,10 @@ impl ContentConsumer {
                 tracing::warn!("content bundle trust includes acceptance keys (non-shippable debug composition)");
             }
             if !self.config.auto_update {
+                // Carbon-32 P0-1: park until shutdown instead of returning immediately under
+                // `TaskPolicy::Loop` (which otherwise triggers `std::process::exit(70)` after 5s
+                // in air-gap mode or when `CONTENT_CHANNELS_AUTO_UPDATE=false`).
+                shutdown.cancelled().await;
                 return;
             }
             let wake = Arc::new(tokio::sync::Notify::new());

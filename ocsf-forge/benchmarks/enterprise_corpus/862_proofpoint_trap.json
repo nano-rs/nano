@@ -1,0 +1,25 @@
+{
+  "id": "proofpoint_trap",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Proofpoint Threat Response",
+  "description": "Google SecOps [PROOFPOINT_TRAP] (SYSLOG, JSON) — Proofpoint Threat Response Auto-Pull JSON incident and quarantine events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2005,
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"incident_id\":4410,\"created_at\":\"2026-11-15T11:20:00Z\",\"state\":\"Closed\",\"summary\":\"Auto-quarantined reported phishing message\",\"severity\":\"High\",\"type\":\"Abuse Mailbox\",\"quarantine_results\":{\"total\":12,\"quarantined\":12,\"failed\":0},\"sender\":\"partner@vendor-co.example\",\"recipients\":[\"alice@corp.example\"],\"subject\":\"Q4 Financial Review\",\"source_ip\":\"203.0.113.10\"}",
+    "{\"incident_id\":4411,\"created_at\":\"2026-11-15T11:23:00Z\",\"state\":\"Open\",\"summary\":\"Auto-pull executed for credential phish campaign\",\"severity\":\"Critical\",\"type\":\"TAP Alert\",\"quarantine_results\":{\"total\":45,\"quarantined\":44,\"failed\":1},\"sender\":\"ceo-urgent@spoof-mail.example\",\"recipients\":[\"bob@corp.example\"],\"subject\":\"Urgent Wire Transfer Request\",\"source_ip\":\"203.0.113.24\"}",
+    "{\"incident_id\":4412,\"created_at\":\"2026-11-15T11:26:00Z\",\"state\":\"Closed\",\"summary\":\"Quarantined spoofed vendor invoice\",\"severity\":\"Medium\",\"type\":\"Abuse Mailbox\",\"quarantine_results\":{\"total\":3,\"quarantined\":3,\"failed\":0},\"sender\":\"billing@invoice-portal.example\",\"recipients\":[\"carol@corp.example\"],\"subject\":\"Invoice #44210 Overdue\",\"source_ip\":\"203.0.113.38\"}",
+    "{\"incident_id\":4413,\"created_at\":\"2026-11-15T11:29:00Z\",\"state\":\"Closed\",\"summary\":\"Classified as benign marketing email\",\"severity\":\"Low\",\"type\":\"User Report\",\"quarantine_results\":{\"total\":1,\"quarantined\":0,\"failed\":1},\"sender\":\"hr-alerts@benefits-hub.example\",\"recipients\":[\"dave@corp.example\"],\"subject\":\"Updated Benefits Enrollment\",\"source_ip\":\"203.0.113.52\"}",
+    "{\"incident_id\":4414,\"created_at\":\"2026-11-15T11:32:00Z\",\"state\":\"Open\",\"summary\":\"Auto-pull removed malicious attachment\",\"severity\":\"High\",\"type\":\"TAP Alert\",\"quarantine_results\":{\"total\":18,\"quarantined\":18,\"failed\":0},\"sender\":\"pm@client-org.example\",\"recipients\":[\"eve@corp.example\"],\"subject\":\"Project Roadmap Sync\",\"source_ip\":\"192.0.2.15\"}",
+    "{\"incident_id\":4415,\"created_at\":\"2026-11-15T11:35:00Z\",\"state\":\"Closed\",\"summary\":\"Quarantined BEC impersonation messages\",\"severity\":\"High\",\"type\":\"Abuse Mailbox\",\"quarantine_results\":{\"total\":9,\"quarantined\":9,\"failed\":0},\"sender\":\"updates@saas-notify.example\",\"recipients\":[\"frank@corp.example\"],\"subject\":\"Security Patch Notice\",\"source_ip\":\"192.0.2.44\"}",
+    "{\"incident_id\":4416,\"created_at\":\"2026-11-15T11:38:00Z\",\"state\":\"Closed\",\"summary\":\"Quarantined suspicious URL delivery\",\"severity\":\"Medium\",\"type\":\"SIEM Alert\",\"quarantine_results\":{\"total\":5,\"quarantined\":5,\"failed\":0},\"sender\":\"counsel@law-firm.example\",\"recipients\":[\"grace@corp.example\"],\"subject\":\"Signed Vendor NDA\",\"source_ip\":\"198.51.100.88\"}"
+  ]
+}

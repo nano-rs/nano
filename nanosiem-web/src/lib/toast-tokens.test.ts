@@ -84,8 +84,10 @@ test('sonner is only ever handed light or dark', () => {
   }
   assert.equal(sonnerAppearance('light'), 'light');
   assert.equal(sonnerAppearance('paper'), 'light');
+  assert.equal(sonnerAppearance('catppuccin-latte'), 'light');
   assert.equal(sonnerAppearance('matte'), 'dark');
   assert.equal(sonnerAppearance('dark-pink'), 'dark');
+  assert.equal(sonnerAppearance('catppuccin-mocha'), 'dark');
 });
 
 test('index.css maps every sonner surface token to an app token', () => {

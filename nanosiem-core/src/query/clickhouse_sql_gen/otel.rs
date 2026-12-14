@@ -1255,7 +1255,9 @@ pub fn services_sparkline_sql(time_range: &TimeRange, step_secs: u64, is_cluster
     format!(
         "SELECT service_name AS service,\n       \
                 toStartOfInterval(minute, toIntervalSecond({step})) AS bucket,\n       \
-                sum(request_count) AS v\n\
+                sum(request_count) AS v,\n       \
+                sum(error_count) AS error_count,\n       \
+                quantilesTDigestMerge(0.95)(duration_state)[1] AS p95_ms\n\
          FROM {table}\n\
          WHERE {table_ref}.minute BETWEEN '{start}' AND '{end}'\n\
          GROUP BY service, bucket\n\

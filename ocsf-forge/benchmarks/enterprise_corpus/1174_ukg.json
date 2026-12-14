@@ -1,0 +1,26 @@
+{
+  "id": "ukg",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "UKG",
+  "description": "Google SecOps [UKG] (JSON) — UKG Pro / Ready HR and payroll platform audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"95b5f8a5-5650-44b0-a7a3-ce4fdad9d08d\",\"eventTimestamp\":\"2026-11-15T21:00:05Z\",\"category\":\"AUTHENTICATION\",\"eventType\":\"USER_LOGIN\",\"module\":\"CoreHR\",\"actorUsername\":\"a.morgan@corp.example\",\"actorEmployeeId\":\"E60100\",\"targetEmployeeId\":\"E60200\",\"sourceIp\":\"192.0.2.91\",\"action\":\"USER_LOGIN\",\"status\":\"SUCCESS\",\"details\":\"SSO authentication completed\"}",
+    "{\"eventId\":\"e2ec141c-a3cb-468d-a372-2c61b1db0f94\",\"eventTimestamp\":\"2026-11-16T21:12:18Z\",\"category\":\"PAYROLL\",\"eventType\":\"DIRECT_DEPOSIT_CHANGE\",\"module\":\"Payroll\",\"actorUsername\":\"b.patel@corp.example\",\"actorEmployeeId\":\"E60101\",\"targetEmployeeId\":\"E60201\",\"sourceIp\":\"192.0.2.104\",\"action\":\"DIRECT_DEPOSIT_CHANGE\",\"status\":\"SUCCESS\",\"details\":\"Updated employee direct deposit account\"}",
+    "{\"eventId\":\"b494e4ff-fb73-4e64-a02e-b28665c6671e\",\"eventTimestamp\":\"2026-11-17T21:24:31Z\",\"category\":\"SECURITY\",\"eventType\":\"ROLE_ASSIGNED\",\"module\":\"SystemAdmin\",\"actorUsername\":\"c.rivera@corp.example\",\"actorEmployeeId\":\"E60102\",\"targetEmployeeId\":\"E60202\",\"sourceIp\":\"192.0.2.118\",\"action\":\"ROLE_ASSIGNED\",\"status\":\"SUCCESS\",\"details\":\"Assigned Payroll Administrator role\"}",
+    "{\"eventId\":\"16de5f40-3296-47f2-a43a-5ded742aeeef\",\"eventTimestamp\":\"2026-11-18T21:36:44Z\",\"category\":\"REPORTING\",\"eventType\":\"BI_REPORT_EXPORT\",\"module\":\"PeopleAnalytics\",\"actorUsername\":\"d.kim@corp.example\",\"actorEmployeeId\":\"E60103\",\"targetEmployeeId\":\"E60203\",\"sourceIp\":\"192.0.2.131\",\"action\":\"BI_REPORT_EXPORT\",\"status\":\"SUCCESS\",\"details\":\"Exported compensation summary CSV\"}",
+    "{\"eventId\":\"f84e4082-26d4-42ef-a15f-f0b9390e28eb\",\"eventTimestamp\":\"2026-11-19T21:48:57Z\",\"category\":\"AUTHENTICATION\",\"eventType\":\"LOGIN_FAILED\",\"module\":\"CoreHR\",\"actorUsername\":\"e.vance@corp.example\",\"actorEmployeeId\":\"E60104\",\"targetEmployeeId\":\"E60204\",\"sourceIp\":\"192.0.2.149\",\"action\":\"LOGIN_FAILED\",\"status\":\"FAILURE\",\"details\":\"Invalid MFA token\"}",
+    "{\"eventId\":\"4ee07fa0-e881-4146-a8cd-dc2a263c1f6b\",\"eventTimestamp\":\"2026-11-15T21:01:11Z\",\"category\":\"HR_DATA\",\"eventType\":\"EMPLOYEE_TERMINATED\",\"module\":\"CoreHR\",\"actorUsername\":\"f.okonkwo@corp.example\",\"actorEmployeeId\":\"E60105\",\"targetEmployeeId\":\"E60205\",\"sourceIp\":\"192.0.2.162\",\"action\":\"EMPLOYEE_TERMINATED\",\"status\":\"SUCCESS\",\"details\":\"Processed involuntary termination record\"}",
+    "{\"eventId\":\"2df74891-a7d7-4bd3-a972-3a4c649aaf22\",\"eventTimestamp\":\"2026-11-16T21:13:24Z\",\"category\":\"INTEGRATION\",\"eventType\":\"API_KEY_ROTATED\",\"module\":\"IntegrationHub\",\"actorUsername\":\"g.chen@corp.example\",\"actorEmployeeId\":\"E60106\",\"targetEmployeeId\":\"E60206\",\"sourceIp\":\"192.0.2.188\",\"action\":\"API_KEY_ROTATED\",\"status\":\"SUCCESS\",\"details\":\"Rotated service account API credential\"}"
+  ]
+}

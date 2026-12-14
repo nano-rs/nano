@@ -1,0 +1,23 @@
+{
+  "id": "cisco_ucm",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco UCM",
+  "description": "Google SecOps [CISCO_UCM] (SYSLOG + KV) — Cisco Unified Communications Manager (%UC_AUDITLOG-) syslog+KV audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 12:15:01 cucm-pub01.corp.internal local7 6 : 4102: cucm-pub01.corp.internal: Nov 15 2026 12:15:01.112 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=cucmadmin][ClientAddress=10.10.2.50][Severity=6][EventType=UserLogging][ResourceAccessed=CUCM Admin][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco CUCM Administration][AuditDetails=Admin login successful]",
+    "<134>Nov 15 12:15:29 cucm-pub01.corp.internal local7 6 : 4103: cucm-pub01.corp.internal: Nov 15 2026 12:15:29.112 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=cucmadmin][ClientAddress=10.10.2.50][Severity=6][EventType=GeneralConfigurationUpdate][ResourceAccessed=Device Phone SEP005056AA1101][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco CUCM Administration][AuditDetails=Updated line extension 4102]",
+    "<134>Nov 15 12:16:14 cucm-pub01.corp.internal local7 4 : 4104: cucm-pub01.corp.internal: Nov 15 2026 12:16:14.112 UTC : %UC_AUDITLOG-4-AdministrativeEvent: %[UserID=badactor][ClientAddress=10.10.9.77][Severity=4][EventType=UserLogging][ResourceAccessed=CUCM Admin][EventStatus=Failure][AuditCategory=AdministrativeEvent][ComponentID=Cisco CUCM Administration][AuditDetails=Invalid credentials supplied]",
+    "<134>Nov 15 12:16:48 cucm-pub01.corp.internal local7 6 : 4105: cucm-pub01.corp.internal: Nov 15 2026 12:16:48.112 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=voiceops][ClientAddress=10.10.2.51][Severity=6][EventType=UserRoleMembershipUpdate][ResourceAccessed=EndUser jdoe][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco CUCM Administration][AuditDetails=Assigned Standard CCM End Users role]",
+    "<134>Nov 15 12:17:22 cucm-pub01.corp.internal local7 6 : 4106: cucm-pub01.corp.internal: Nov 15 2026 12:17:22.112 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=cucmadmin][ClientAddress=10.10.2.50][Severity=6][EventType=GeneralConfigurationUpdate][ResourceAccessed=SIP Trunk Corp-GW][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco CUCM Administration][AuditDetails=Enabled TLS transport on SIP trunk]",
+    "<134>Nov 15 12:18:08 cucm-pub01.corp.internal local7 6 : 4107: cucm-pub01.corp.internal: Nov 15 2026 12:18:08.112 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=voiceops][ClientAddress=10.10.2.51][Severity=6][EventType=AuditLogConfigUpdate][ResourceAccessed=Audit Service][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco CUCM Administration][AuditDetails=Syslog destination verified]",
+    "<134>Nov 15 12:18:45 cucm-pub01.corp.internal local7 6 : 4108: cucm-pub01.corp.internal: Nov 15 2026 12:18:45.112 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=cucmadmin][ClientAddress=10.10.2.50][Severity=6][EventType=UserLogging][ResourceAccessed=CUCM Admin][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco CUCM Administration][AuditDetails=Admin logout completed]"
+  ]
+}

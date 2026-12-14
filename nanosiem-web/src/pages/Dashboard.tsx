@@ -33,7 +33,9 @@ import {
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { SHELL_READ_PERMISSIONS } from '@/lib/shell-permissions';
+import { INBOX_LINKS } from '@/lib/inbox-links';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { QuickPivotIntake } from '@/components/dashboard/QuickPivotIntake';
@@ -148,13 +150,32 @@ function PulseCard({ p }: { p: Pulse }) {
 // Stable empty CoverageFilters so useMitreCoverage's effect deps don't churn.
 const NO_COVERAGE_FILTERS = { severity: [], mode: [] };
 
+/** Home reads: the permission (and capability) each one needs server-side. */
+function homeReadAccess(
+  hasPermission: (p: string) => boolean,
+  capabilities: { cases: boolean; notebooks: boolean; siemHealth: boolean },
+) {
+  const detections = hasPermission('detections:view');
+  return {
+    detectionHealth: detections,
+    noisyRules: detections,
+    // GET /api/mitre/coverage needs mitre:view AND detections:view.
+    mitreCoverage: detections && hasPermission('mitre:view'),
+    myCases: hasPermission(SHELL_READ_PERMISSIONS.myCases) && capabilities.cases,
+    notebooks: hasPermission('notebooks:view') && capabilities.notebooks,
+    siemHealth: hasPermission(SHELL_READ_PERMISSIONS.siemHealth) && capabilities.siemHealth,
+  };
+}
+
 function PulseStrip() {
   // NAN-5325: only read what this role may read (no 403 + audited denial).
   const { hasPermission } = useAuth();
-  const { data: myCases } = useMyCases(20, { skip: !hasPermission(SHELL_READ_PERMISSIONS.myCases) });
-  const { data: health } = useDetectionHealthSummary();
-  const { data: siemHealth } = useSiemHealthLatest({ skip: !hasPermission(SHELL_READ_PERMISSIONS.siemHealth) });
-  const { data: coverage } = useMitreCoverage(NO_COVERAGE_FILTERS);
+  const { capabilities } = useCapabilities();
+  const access = homeReadAccess(hasPermission, capabilities);
+  const { data: myCases } = useMyCases(20, { skip: !access.myCases });
+  const { data: health } = useDetectionHealthSummary({ skip: !access.detectionHealth });
+  const { data: siemHealth } = useSiemHealthLatest({ skip: !access.siemHealth });
+  const { data: coverage } = useMitreCoverage(NO_COVERAGE_FILTERS, { skip: !access.mitreCoverage });
 
   const forYouCount = (myCases?.length ?? 0) + (health?.needs_tuning ?? 0);
 
@@ -204,8 +225,9 @@ function PulseStrip() {
     ? 'every technique has a live rule'
     : `${uncoveredTechniques} technique${uncoveredTechniques === 1 ? '' : 's'} with no live rule`;
 
-  const pulses: Pulse[] = [
+  const allPulses: (Pulse & { visible: boolean })[] = [
     {
+      visible: true,
       id: 'mine',
       label: 'For you today',
       value: forYouCount,
@@ -213,9 +235,10 @@ function PulseStrip() {
       status: forYouCount > 0 ? 'attention' : 'neutral',
       delta: `${myCases?.length ?? 0} cases, ${health?.needs_tuning ?? 0} tuning`,
       hint: forYouCount === 0 ? 'nothing needs your attention' : 'click to open your queue',
-      href: '/cases?filter=my',
+      href: access.myCases ? INBOX_LINKS.mine : undefined,
     },
     {
+      visible: true,
       id: 'ingest',
       label: 'Ingest',
       value: scoreToLabel(siemHealth?.ingestion_score),
@@ -225,6 +248,7 @@ function PulseStrip() {
       href: '/ingestion/log-sources',
     },
     {
+      visible: access.detectionHealth,
       id: 'detections',
       label: 'Detection health',
       value: health ? `${health.noisy_count + health.silent_count} need tuning` : '—',
@@ -234,6 +258,7 @@ function PulseStrip() {
       href: '/rules/tuning',
     },
     {
+      visible: access.mitreCoverage,
       id: 'coverage',
       label: 'MITRE coverage',
       value: coverage ? uncoveredTactics.length : '—',
@@ -244,6 +269,8 @@ function PulseStrip() {
       href: '/rules/coverage',
     },
   ];
+  // Cards a role cannot read are dropped, not shown as a permanent "—".
+  const pulses: Pulse[] = allPulses.filter((p) => p.visible);
 
   return (
     <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -329,7 +356,7 @@ function HeroIntake({ attentionCount }: { attentionCount: number | null }) {
       return;
     }
     if (canViewCases) {
-      navigate('/cases?filter=my');
+      navigate(INBOX_LINKS.mine);
     }
   };
 
@@ -340,11 +367,14 @@ function HeroIntake({ attentionCount }: { attentionCount: number | null }) {
     }
   };
 
+  // A chip submits through PIVT (AI on) or search: with neither it would be
+  // a silent no-op, so none render. "Catch me up" has its own cases fallback.
+  const canSubmit = (canUseAi && aiAvailable) || canSearch;
   const chips: (string | null)[] = [
     canViewCases ? 'Catch me up on my open cases' : null,
-    "What's been noisy in the last 24 hours?",
-    canCreateDetections ? 'Help me write a new detection' : null,
-    'Search for suspicious authentication activity',
+    canSubmit ? "What's been noisy in the last 24 hours?" : null,
+    canSubmit && canCreateDetections ? 'Help me write a new detection' : null,
+    canSubmit ? 'Search for suspicious authentication activity' : null,
   ];
   const suggestions = chips.filter((c): c is string => !!c);
 
@@ -376,11 +406,13 @@ function HeroIntake({ attentionCount }: { attentionCount: number | null }) {
         <div className="rounded-xl border border-border bg-card overflow-hidden">
           <div className="px-3 py-1.5 border-b border-border flex items-center gap-2">
             <span className="text-[10px] uppercase tracking-[0.12em] font-medium text-primary">
-              <EnterpriseTerm id="pivt">PIVT</EnterpriseTerm> intake
+              <span className="normal-case">
+                <EnterpriseTerm id="pivt">pivt</EnterpriseTerm>
+              </span>{' '}
+              intake
             </span>
             <span className="text-muted-foreground/60">::</span>
             <span className="text-[10px] uppercase tracking-[0.08em] text-muted-foreground">Notebook or Search</span>
-            <span className="ml-auto text-[10px] font-mono text-muted-foreground/60">⌘K</span>
           </div>
           <div className="flex items-center gap-2 px-3 py-2.5">
             <div className="w-6 h-6 rounded-md bg-primary/15 flex items-center justify-center shrink-0">
@@ -516,12 +548,13 @@ function NotebookRow({ n }: { n: NotebookSummary }) {
 function MyWorkColumn() {
   const { hasPermission } = useAuth();
   const { capabilities } = useCapabilities();
-  const canViewCases = hasPermission('cases:view') && capabilities.cases;
-  const canViewNotebooks = hasPermission('notebooks:view') && capabilities.notebooks;
+  const access = homeReadAccess(hasPermission, capabilities);
+  const canViewCases = access.myCases;
+  const canViewNotebooks = access.notebooks;
 
   const { data: myCases } = useMyCases(5, { skip: !canViewCases });
   const { data: unassigned } = useUnassignedCases(5, { skip: !canViewCases });
-  const { data: notebooks } = useRecentNotebooks(3);
+  const { data: notebooks } = useRecentNotebooks(3, { skip: !canViewNotebooks });
 
   const myList = (myCases ?? []).filter((c) => c.status !== 'resolved' && c.status !== 'closed');
   const unassignedList = unassigned ?? [];
@@ -534,7 +567,7 @@ function MyWorkColumn() {
     <div className="flex flex-col gap-4">
       {canViewCases && (
         <div>
-          <SectionHead eyebrow="My cases" count={myList.length} action="view all" href="/cases?filter=my" />
+          <SectionHead eyebrow="My cases" count={myList.length} action="view all" href={INBOX_LINKS.mine} />
           {myList.length === 0 ? (
             <div className="text-[11.5px] text-muted-foreground/70 px-1">No active cases assigned.</div>
           ) : (
@@ -547,7 +580,7 @@ function MyWorkColumn() {
 
       {canViewCases && (
         <div>
-          <SectionHead eyebrow="Unassigned" count={unassignedList.length} action="triage queue" href="/cases?status=open,in_progress,pending" />
+          <SectionHead eyebrow="Unassigned" count={unassignedList.length} action="triage queue" href={INBOX_LINKS.triage} />
           {unassignedList.length === 0 ? (
             <div className="text-[11.5px] text-muted-foreground/70 px-1">No unassigned cases.</div>
           ) : (
@@ -621,11 +654,12 @@ function FleetChangeRow({ a }: { a: AuditLogEntry }) {
   );
 }
 
-function NoisyRuleRow({ r }: { r: NoisyRule }) {
+function NoisyRuleRow({ r, canEdit }: { r: NoisyRule; canEdit: boolean }) {
   const trendUp = r.trend === 'up';
   return (
     <Link
-      to={`/rules/${r.rule_id}`}
+      // Read-only analysts open the matches page; the editor would deny them.
+      to={canEdit ? `/rules/${r.rule_id}` : `/rules/${r.rule_id}/matches`}
       className="group flex items-center gap-2.5 px-2.5 py-1.5 hover:bg-[var(--card-2)] transition-colors"
     >
       <div className="flex-1 min-w-0">
@@ -643,7 +677,11 @@ function NoisyRuleRow({ r }: { r: NoisyRule }) {
 }
 
 function FleetColumn() {
-  const canReadAudit = useAuth().hasPermission(SHELL_READ_PERMISSIONS.audit);
+  const { hasPermission } = useAuth();
+  const { capabilities } = useCapabilities();
+  const canReadAudit = hasPermission(SHELL_READ_PERMISSIONS.audit);
+  const canViewDetections = hasPermission('detections:view');
+  const canEditDetections = hasPermission('detections:edit');
   // "Fleet — last 24h": audit log tail of system-level changes. We can't perfectly
   // filter to rule-only events here without a richer API; surface everything recent
   // and let the visual kind heuristic classify.
@@ -653,7 +691,7 @@ function FleetColumn() {
     return d.toISOString();
   }, []);
   const { data: audit } = useRecentAuditChanges({ start_time: since, limit: 6 }, { skip: !canReadAudit });
-  const { data: noisy } = useNoisyRules(5);
+  const { data: noisy } = useNoisyRules(5, { skip: !canViewDetections });
 
   const changes = audit?.logs ?? [];
   const rules = noisy?.rules ?? [];
@@ -673,16 +711,23 @@ function FleetColumn() {
       </div>
       )}
 
+      {canViewDetections && (
       <div>
-        <SectionHead eyebrow="Noisiest rules" count={rules.length} action="tuning queue" href="/rules/tuning" />
+        <SectionHead
+          eyebrow="Noisiest rules"
+          count={rules.length}
+          action={capabilities.melod ? 'tuning queue' : undefined}
+          href={capabilities.melod ? '/rules/tuning' : undefined}
+        />
         {rules.length === 0 ? (
           <div className="text-[11.5px] text-muted-foreground/70 px-1">No noisy rules right now.</div>
         ) : (
           <div className="rounded border border-border/50 bg-card divide-y divide-border/50">
-            {rules.map((r) => <NoisyRuleRow key={r.rule_id} r={r} />)}
+            {rules.map((r) => <NoisyRuleRow key={r.rule_id} r={r} canEdit={canEditDetections} />)}
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -796,7 +841,8 @@ export function Dashboard() {
   // ("N things need your attention today. Catch me up"). In open-core builds
   // (no cases capability) the count is null → the hero falls back to its
   // generic copy.
-  const { data: myCases } = useMyCases(20, { skip: !hasPermission(SHELL_READ_PERMISSIONS.myCases) || !capabilities.cases });
+  const access = homeReadAccess(hasPermission, capabilities);
+  const { data: myCases } = useMyCases(20, { skip: !access.myCases });
   const attentionCount = capabilities.cases && myCases
     ? myCases.filter((c) => c.status !== 'resolved' && c.status !== 'closed').length
     : null;
@@ -805,9 +851,30 @@ export function Dashboard() {
   // collapse the two-column grid to single column so FleetColumn doesn't
   // float in column 1 with column 2 blank.
   const canSeeIngest = hasPermission(SHELL_READ_PERMISSIONS.ingestionHistory);
-  const showMyWork =
-    (hasPermission('cases:view') && capabilities.cases) ||
-    (hasPermission('notebooks:view') && capabilities.notebooks);
+  const showMyWork = access.myCases || access.notebooks;
+
+  usePivtPage({
+    icon: 'Home',
+    getContext: () => ({
+      pageKey: 'home',
+      title: 'Home',
+      facts: [
+        { label: 'viewing', value: 'SOC home dashboard' },
+        ...(attentionCount !== null ? [{ label: 'my open cases', value: String(attentionCount) }] : []),
+      ],
+      data: {
+        attention_count: attentionCount,
+        my_cases: (myCases ?? []).slice(0, 10).map((c) => ({
+          id: c.id,
+          case_number: c.case_number,
+          title: c.title,
+          status: c.status,
+          severity: c.severity,
+        })),
+      },
+    }),
+    suggestions: ['What changed while I was away?', 'Triage my queue'],
+  });
 
   return (
     <div className="h-full overflow-y-auto scrollbar-thin">

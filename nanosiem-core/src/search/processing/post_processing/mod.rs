@@ -35,12 +35,15 @@ use crate::search::evaluator::helpers::compare_json_values;
 use crate::search::SearchError;
 
 use self::condition::evaluate_condition_on_json;
-use self::eval::evaluate_eval_expression;
-use self::stats::{
-    apply_stats_post_processing_with_limit, apply_timechart_post_processing,
-    apply_top_rare_post_processing,
+use self::eval::{
+    evaluate_eval_expression, evaluate_eval_expression_with_budget, retained_json_value_bytes,
+    EvalStringBudget,
 };
-use self::rex::apply_rex_post_processing;
+use self::rex::apply_rex_post_processing_with_budget;
+use self::stats::{
+    apply_stats_post_processing_with_limits, apply_timechart_post_processing_with_limit,
+    apply_top_rare_post_processing_with_limit, DEFAULT_MAX_GROUP_ARRAY_SIZE,
+};
 
 use crate::search::field_utils::normalize_field_alias;
 
@@ -74,16 +77,33 @@ pub fn apply_post_prevalence_commands(
     apply_post_prevalence_commands_with_limit(results, commands, 1_000_000)
 }
 
-/// Apply post-prevalence commands with a configurable group limit for stats/top/rare
+/// Apply post-prevalence commands with a configurable group limit for stats/top/rare/timechart
 pub fn apply_post_prevalence_commands_with_limit(
+    results: Vec<serde_json::Value>,
+    commands: &[Command],
+    max_post_processing_groups: usize,
+) -> Result<PostProcessingResult, SearchError> {
+    apply_post_prevalence_commands_with_limits(
+        results,
+        commands,
+        max_post_processing_groups,
+        DEFAULT_MAX_GROUP_ARRAY_SIZE,
+    )
+}
+
+/// Apply post-prevalence commands with configurable group and `values()`/`list()` array limits.
+pub fn apply_post_prevalence_commands_with_limits(
     mut results: Vec<serde_json::Value>,
     commands: &[Command],
     max_post_processing_groups: usize,
+    max_group_array_size: usize,
 ) -> Result<PostProcessingResult, SearchError> {
     let mut runtime_warnings: Vec<String> = Vec::new();
     // NAN-3055: a later `| risk` pipe accumulates onto an earlier one, like the
     // SQL generator's `has_prior_risk` branch.
     let mut prior_risk = false;
+    // Shared stage string/array budget across `eval` and `rex` stages (`1 MiB` value, `4 MiB` row, `128 MiB` stage).
+    let mut eval_rex_budget = EvalStringBudget::for_stage();
 
     tracing::debug!(
         "Applying {} post-prevalence commands to {} results",
@@ -203,11 +223,12 @@ pub fn apply_post_prevalence_commands_with_limit(
                 // Skip post-processing for ClickHouse backend - stats are already in SQL
                 // Only apply post-processing for PostgreSQL or when stats come after other commands
                 // that can't be expressed in SQL
-                let (stats_results, groups_capped) = apply_stats_post_processing_with_limit(
+                let (stats_results, groups_capped) = apply_stats_post_processing_with_limits(
                     &results,
                     aggregations,
                     group_by.as_ref(),
                     max_post_processing_groups,
+                    max_group_array_size,
                 )?;
                 results = stats_results;
                 if groups_capped {
@@ -245,21 +266,15 @@ pub fn apply_post_prevalence_commands_with_limit(
                 };
             }
             Command::Rename { mappings } => {
-                results = results
-                    .into_iter()
-                    .map(|row| {
-                        if let Some(mut obj) = row.as_object().cloned() {
-                            for mapping in mappings {
-                                if let Some(val) = obj.remove(&mapping.from) {
-                                    obj.insert(mapping.to.clone(), val);
-                                }
+                for row in &mut results {
+                    if let serde_json::Value::Object(obj) = row {
+                        for mapping in mappings {
+                            if let Some(val) = obj.remove(&mapping.from) {
+                                obj.insert(mapping.to.clone(), val);
                             }
-                            serde_json::Value::Object(obj)
-                        } else {
-                            row
                         }
-                    })
-                    .collect();
+                    }
+                }
             }
             Command::Fields { fields, keep } => {
                 results = results
@@ -301,7 +316,7 @@ pub fn apply_post_prevalence_commands_with_limit(
                 show_percent,
                 ..
             } => {
-                let (top_results, capped) = apply_top_rare_post_processing(
+                let (top_results, capped) = apply_top_rare_post_processing_with_limit(
                     &results,
                     field,
                     *limit,
@@ -309,6 +324,7 @@ pub fn apply_post_prevalence_commands_with_limit(
                     *show_count,
                     *show_percent,
                     false,
+                    max_post_processing_groups,
                 )?;
                 results = top_results;
                 if capped {
@@ -326,7 +342,7 @@ pub fn apply_post_prevalence_commands_with_limit(
                 show_percent,
                 ..
             } => {
-                let (rare_results, capped) = apply_top_rare_post_processing(
+                let (rare_results, capped) = apply_top_rare_post_processing_with_limit(
                     &results,
                     field,
                     *limit,
@@ -334,6 +350,7 @@ pub fn apply_post_prevalence_commands_with_limit(
                     *show_count,
                     *show_percent,
                     true,
+                    max_post_processing_groups,
                 )?;
                 results = rare_results;
                 if capped {
@@ -347,24 +364,18 @@ pub fn apply_post_prevalence_commands_with_limit(
                 value,
                 fields: fill_fields,
             } => {
-                results = results
-                    .into_iter()
-                    .map(|row| {
-                        if let Some(mut obj) = row.as_object().cloned() {
-                            let fields_to_check: Vec<String> = fill_fields
-                                .clone()
-                                .unwrap_or_else(|| obj.keys().cloned().collect());
-                            for field in fields_to_check {
-                                if obj.get(&field).map(|v| v.is_null()).unwrap_or(true) {
-                                    obj.insert(field, serde_json::Value::String(value.clone()));
-                                }
+                for row in &mut results {
+                    if let serde_json::Value::Object(obj) = row {
+                        let fields_to_check: Vec<String> = fill_fields
+                            .clone()
+                            .unwrap_or_else(|| obj.keys().cloned().collect());
+                        for field in fields_to_check {
+                            if obj.get(&field).map(|v| v.is_null()).unwrap_or(true) {
+                                obj.insert(field, serde_json::Value::String(value.clone()));
                             }
-                            serde_json::Value::Object(obj)
-                        } else {
-                            row
                         }
-                    })
-                    .collect();
+                    }
+                }
             }
             Command::Eval { assignments } => {
                 // NAN-4902: functions are checked against the capability table
@@ -373,23 +384,35 @@ pub fn apply_post_prevalence_commands_with_limit(
                 for assignment in assignments {
                     condition::validate_post_stage_expression(&assignment.expression)?;
                 }
-                results = results
-                    .into_iter()
-                    .map(|row| {
-                        if let Some(mut obj) = row.as_object().cloned() {
-                            for assignment in assignments {
-                                // `eval x=<expr>` always replaces `x`, as the SQL
-                                // alias does; a NULL result is an explicit null.
-                                let val = evaluate_eval_expression(&assignment.expression, &obj)
-                                    .unwrap_or(serde_json::Value::Null);
-                                obj.insert(assignment.field.clone(), val);
+                for row in &mut results {
+                    eval_rex_budget.begin_row();
+                    if let serde_json::Value::Object(obj) = row {
+                        for assignment in assignments {
+                            // `eval x=<expr>` always replaces `x`, as the SQL
+                            // alias does; a NULL result is an explicit null.
+                            let stage_before = eval_rex_budget.checkpoint_stage();
+                            let val = evaluate_eval_expression_with_budget(
+                                &assignment.expression,
+                                obj,
+                                &mut eval_rex_budget,
+                            );
+                            if let Some(err_msg) = eval_rex_budget.exceeded_error() {
+                                return Err(SearchError::ResourceLimit(err_msg.to_string()));
                             }
-                            serde_json::Value::Object(obj)
-                        } else {
-                            row
+                            let next_val = val.unwrap_or(serde_json::Value::Null);
+                            let new_bytes = retained_json_value_bytes(&next_val);
+                            let old_bytes = obj
+                                .insert(assignment.field.clone(), next_val)
+                                .as_ref()
+                                .map_or(0, retained_json_value_bytes);
+                            eval_rex_budget.commit_retained_delta(
+                                stage_before,
+                                old_bytes,
+                                new_bytes,
+                            );
                         }
-                    })
-                    .collect();
+                    }
+                }
             }
             Command::Timechart {
                 span,
@@ -397,14 +420,34 @@ pub fn apply_post_prevalence_commands_with_limit(
                 split_by,
                 ..
             } => {
-                results = apply_timechart_post_processing(&results, *span, aggregations, split_by)?;
+                let (tc_results, capped) = apply_timechart_post_processing_with_limit(
+                    &results,
+                    *span,
+                    aggregations,
+                    split_by,
+                    max_post_processing_groups,
+                    max_group_array_size,
+                )?;
+                results = tc_results;
+                if capped {
+                    runtime_warnings.push(format!(
+                        "Timechart buckets were capped at {} groups. Some buckets may be missing from the output.",
+                        max_post_processing_groups
+                    ));
+                }
             }
             Command::Rex {
                 field,
                 pattern,
                 mode,
             } => {
-                results = apply_rex_post_processing(results, field.as_deref(), pattern, mode)?;
+                results = apply_rex_post_processing_with_budget(
+                    results,
+                    field.as_deref(),
+                    pattern,
+                    mode,
+                    &mut eval_rex_budget,
+                )?;
             }
             Command::Risk {
                 score,

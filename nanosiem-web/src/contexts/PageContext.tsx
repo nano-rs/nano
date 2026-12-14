@@ -15,7 +15,7 @@
 // - `useHereCardOverride` is a fire-and-forget effect: pages call it on
 //   mount, and it clears on unmount so navigating away resets to the
 //   static default.
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { matchPath, useLocation } from 'react-router-dom';
 
 /** Labelled pair rendered in the Here card meta block. */
@@ -42,7 +42,7 @@ interface PageContextValue {
   /** Live override, if any. `null` means "fall back to the static
       registry for `pageKey`". */
   hereCard: HereCardData | null;
-  setHereCard: (data: HereCardData | null) => void;
+  setHereCard: (data: HereCardData | null, token?: number) => void;
 }
 
 const PageContextImpl = createContext<PageContextValue | null>(null);
@@ -77,6 +77,7 @@ const PAGE_ROUTES: ReadonlyArray<readonly [pattern: string, pageKey: string]> = 
   ['/rules/retro-hunt/*', 'retro-hunt'],
   ['/rules/ioc-lists', 'ioc-lists'],
   ['/rules/lookup-tables/*', 'lookup-tables'],
+  ['/upload', 'upload'],
   ['/rules', 'rules'],
 
   ['/hunts', 'hunts'],
@@ -113,6 +114,8 @@ const PAGE_ROUTES: ReadonlyArray<readonly [pattern: string, pageKey: string]> = 
   ['/playbooks/repositories', 'playbook-repositories'],
   ['/automation/flows', 'automation-flows'],
   ['/automation/flows/:id', 'automation-flow'],
+  ['/automation/approvals', 'automation-approvals'],
+  ['/automation/approvals/:id', 'automation-approvals'],
   ['/automation/capabilities', 'automation-capabilities'],
   ['/automation/*', 'automation-runs'],
 
@@ -155,6 +158,14 @@ export function pageKeyFor(pathname: string): string {
   return 'home';
 }
 
+interface HereCardEntry {
+  id: number;
+  pageKey: string;
+  card: HereCardData;
+}
+
+let nextHereCardToken = 0;
+
 interface PageContextProviderProps {
   children: ReactNode;
 }
@@ -162,18 +173,32 @@ interface PageContextProviderProps {
 export function PageContextProvider({ children }: PageContextProviderProps) {
   const location = useLocation();
   const pageKey = useMemo(() => pageKeyFor(location.pathname), [location.pathname]);
-  // An override belongs to the page that set it. NAN-4597: this used to be
-  // cleared by a `[pageKey]` effect, but parent effects run after child
-  // effects, so the reset wiped the override a page had just registered on
-  // mount (and on every navigation) and the Here card fell back to the
-  // static entry. Tagging the override with its pageKey resets it on route
-  // changes without racing the page's own effect.
-  const [override, setOverride] = useState<{ pageKey: string; card: HereCardData } | null>(null);
-  const hereCard = override && override.pageKey === pageKey ? override.card : null;
+  // Overrides are tracked in a token-keyed LIFO stack tagged by pageKey:
+  // - NAN-4597: tagging each entry with its pageKey resets on route changes
+  //   without racing the new page's mount effect.
+  // - Nested drawers/editors register with their own higher monotonic token
+  //   so unmounting the drawer restores the parent page's Here card instead
+  //   of wiping it to `null`.
+  const [stack, setStack] = useState<HereCardEntry[]>([]);
+  const hereCard = useMemo(() => {
+    let top: HereCardEntry | null = null;
+    for (const entry of stack) {
+      if (entry.pageKey === pageKey && (!top || entry.id > top.id)) {
+        top = entry;
+      }
+    }
+    return top ? top.card : null;
+  }, [stack, pageKey]);
 
   const setHereCard = useCallback(
-    (data: HereCardData | null) => {
-      setOverride(data ? { pageKey, card: data } : null);
+    (data: HereCardData | null, token = 0) => {
+      setStack((prev) => {
+        const without = prev.filter((e) => e.id !== token);
+        if (!data) {
+          return without.length === prev.length ? prev : without;
+        }
+        return [...without, { id: token, pageKey, card: data }];
+      });
     },
     [pageKey],
   );
@@ -224,12 +249,19 @@ export function usePageContext(): PageContextValue {
  */
 export function useHereCardOverride(card: HereCardData | null): void {
   const { setHereCard } = usePageContext();
+  const tokenRef = useRef<number | null>(null);
+  if (tokenRef.current === null) {
+    tokenRef.current = ++nextHereCardToken;
+  }
+  const token = tokenRef.current;
   // Stringify the payload so the effect only re-fires when contents
   // actually change — callers don't need to `useMemo` their object.
   const key = card ? JSON.stringify(card) : null;
   useEffect(() => {
-    setHereCard(card);
-    return () => setHereCard(null);
+    setHereCard(card, token);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, setHereCard]);
+  }, [key, setHereCard, token]);
+  useEffect(() => {
+    return () => setHereCard(null, token);
+  }, [setHereCard, token]);
 }

@@ -1,0 +1,24 @@
+{
+  "id": "rsa_netwitness",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "RSA NetWitness",
+  "description": "Google SecOps [RSA_NETWITNESS] (SYSLOG, CEF, JSON) — RSA NetWitness Platform CEF ESA correlation alert logs",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 11:20:00 nw-server.corp.internal CEF:0|RSA|NetWitness|12.4|NW-ALERT-101|Suspicious Authentication Spike|7|rt=Nov 15 2026 11:20:00 UTC suser=alice@corp.example src=198.51.100.11 dst=10.10.0.10 act=Alert cs1=ESA_Auth_Anomaly cs1Label=RuleName msg=Suspicious Authentication Spike triggered by correlation rule ESA_Auth_Anomaly",
+    "<134>Nov 15 11:24:00 nw-server.corp.internal CEF:0|RSA|NetWitness|12.4|NW-ALERT-102|Anomalous Outbound Data Transfer|8|rt=Nov 15 2026 11:24:00 UTC suser=bob@corp.example src=198.51.100.12 dst=10.10.0.11 act=Alert cs1=ESA_Exfil_Volume cs1Label=RuleName msg=Anomalous Outbound Data Transfer triggered by correlation rule ESA_Exfil_Volume",
+    "<134>Nov 15 11:28:00 nw-server.corp.internal CEF:0|RSA|NetWitness|12.4|NW-ALERT-103|Privilege Group Membership Change|6|rt=Nov 15 2026 11:28:00 UTC suser=carol@corp.example src=198.51.100.13 dst=10.10.0.12 act=Alert cs1=ESA_AD_GroupMod cs1Label=RuleName msg=Privilege Group Membership Change triggered by correlation rule ESA_AD_GroupMod",
+    "<134>Nov 15 11:32:00 nw-server.corp.internal CEF:0|RSA|NetWitness|12.4|NW-ALERT-104|New External DNS Beaconing Pattern|8|rt=Nov 15 2026 11:32:00 UTC suser=dave@corp.example src=198.51.100.14 dst=10.10.0.13 act=Alert cs1=ESA_DNS_Beacon cs1Label=RuleName msg=New External DNS Beaconing Pattern triggered by correlation rule ESA_DNS_Beacon",
+    "<134>Nov 15 11:36:00 nw-server.corp.internal CEF:0|RSA|NetWitness|12.4|NW-ALERT-105|Multiple Failed VPN Logins|5|rt=Nov 15 2026 11:36:00 UTC suser=eve@corp.example src=198.51.100.15 dst=10.10.0.14 act=Alert cs1=ESA_VPN_Brute cs1Label=RuleName msg=Multiple Failed VPN Logins triggered by correlation rule ESA_VPN_Brute",
+    "<134>Nov 15 11:40:00 nw-server.corp.internal CEF:0|RSA|NetWitness|12.4|NW-ALERT-106|Sensitive File Share Enumeration|7|rt=Nov 15 2026 11:40:00 UTC suser=frank@corp.example src=198.51.100.16 dst=10.10.0.15 act=Alert cs1=ESA_SMB_Enum cs1Label=RuleName msg=Sensitive File Share Enumeration triggered by correlation rule ESA_SMB_Enum",
+    "<134>Nov 15 11:44:00 nw-server.corp.internal CEF:0|RSA|NetWitness|12.4|NW-ALERT-107|Unusual After-Hours Admin Access|6|rt=Nov 15 2026 11:44:00 UTC suser=grace@corp.example src=198.51.100.17 dst=10.10.0.16 act=Alert cs1=ESA_Admin_Hours cs1Label=RuleName msg=Unusual After-Hours Admin Access triggered by correlation rule ESA_Admin_Hours"
+  ]
+}

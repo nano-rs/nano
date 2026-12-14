@@ -1,0 +1,23 @@
+{
+  "id": "oracle_solaris_auth_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Solaris system",
+  "description": "Google SecOps [SOLARIS_SYSTEM] (SYSLOG) — Oracle Solaris [ID NNNNNN facility.level] authentication syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<38>Nov 28 14:22:01 sol-prod-01.corp.example.com sshd[19401]: [ID 800047 auth.info] Accepted publickey for alice from 10.20.1.15 port 52104 ssh2",
+    "<36>Nov 28 14:22:07 sol-prod-01.corp.example.com sshd[19404]: [ID 800047 auth.notice] Failed password for bob from 203.0.113.77 port 49102 ssh2",
+    "<34>Nov 28 14:22:13 sol-prod-01.corp.example.com su: [ID 810491 auth.crit] 'su root' failed for eve on /dev/pts/1",
+    "<37>Nov 28 14:22:19 sol-prod-01.corp.example.com su: [ID 366847 auth.notice] 'su root' succeeded for adm_alice on /dev/pts/0",
+    "<38>Nov 28 14:22:25 sol-prod-02.corp.example.com sshd[19412]: [ID 800047 auth.info] Accepted keyboard-interactive/pam for carol from 10.20.1.18 port 53011 ssh2",
+    "<36>Nov 28 14:22:31 sol-prod-02.corp.example.com login: [ID 721912 auth.notice] ROOT LOGIN /dev/console",
+    "<36>Nov 28 14:22:38 sol-prod-02.corp.example.com sshd[19420]: [ID 800047 auth.notice] Failed password for invalid user oracle from 192.0.2.88 port 55812 ssh2"
+  ]
+}

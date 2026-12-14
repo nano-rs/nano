@@ -1,0 +1,22 @@
+{
+  "id": "cohesity_audit_syslog",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Cohesity Audit Syslog",
+  "description": "Enterprise databases storage mainframe ot telemetry (JSON) for Cohesity Audit Syslog [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.120Z cohesity-prod-01 cohesity_audit - - - {\"timestampUsecs\":1795875721120000,\"timestamp\":\"2026-11-28T14:22:01.120Z\",\"clusterName\":\"cohesity-prod-01\",\"userName\":\"alice\",\"domain\":\"corp.example.com\",\"action\":\"CreateProtectionJob\",\"entityType\":\"ProtectionJob\",\"entityName\":\"Prod-VM-Backup\",\"sourceIp\":\"10.20.1.15\",\"status\":\"Success\",\"details\":\"Created immutable protection job with 30-day DataLock\"}",
+    "<132>1 2026-11-28T14:22:06.230Z cohesity-prod-01 cohesity_audit - - - {\"timestampUsecs\":1795875726230000,\"timestamp\":\"2026-11-28T14:22:06.230Z\",\"clusterName\":\"cohesity-prod-01\",\"userName\":\"eve\",\"domain\":\"corp.example.com\",\"action\":\"DeleteSnapshot\",\"entityType\":\"ProtectionRun\",\"entityName\":\"Prod-SQL-Daily\",\"sourceIp\":\"203.0.113.77\",\"status\":\"Denied\",\"details\":\"Snapshot locked by WORM DataLock policy\"}",
+    "<134>1 2026-11-28T14:22:11.340Z cohesity-prod-01 cohesity_audit - - - {\"timestampUsecs\":1795875731340000,\"timestamp\":\"2026-11-28T14:22:11.340Z\",\"clusterName\":\"cohesity-prod-01\",\"userName\":\"secadmin\",\"domain\":\"corp.example.com\",\"action\":\"Login\",\"entityType\":\"User\",\"entityName\":\"secadmin\",\"sourceIp\":\"10.20.0.5\",\"status\":\"Success\",\"details\":\"Authenticated via SAML SSO\"}",
+    "<134>1 2026-11-28T14:22:16.450Z cohesity-prod-01 cohesity_audit - - - {\"timestampUsecs\":1795875736450000,\"timestamp\":\"2026-11-28T14:22:16.450Z\",\"clusterName\":\"cohesity-prod-01\",\"userName\":\"charlie\",\"domain\":\"corp.example.com\",\"action\":\"RestoreFiles\",\"entityType\":\"View\",\"entityName\":\"Finance-SMB-Share\",\"sourceIp\":\"10.20.1.18\",\"status\":\"Success\",\"details\":\"Restored 14 files to alternate path\"}",
+    "<132>1 2026-11-28T14:22:21.560Z cohesity-prod-01 cohesity_audit - - - {\"timestampUsecs\":1795875741560000,\"timestamp\":\"2026-11-28T14:22:21.560Z\",\"clusterName\":\"cohesity-prod-01\",\"userName\":\"admin\",\"domain\":\"LOCAL\",\"action\":\"Login\",\"entityType\":\"User\",\"entityName\":\"admin\",\"sourceIp\":\"192.0.2.88\",\"status\":\"Failure\",\"details\":\"Invalid password\"}",
+    "<134>1 2026-11-28T14:22:26.670Z cohesity-prod-01 cohesity_audit - - - {\"timestampUsecs\":1795875746670000,\"timestamp\":\"2026-11-28T14:22:26.670Z\",\"clusterName\":\"cohesity-prod-01\",\"userName\":\"secadmin\",\"domain\":\"corp.example.com\",\"action\":\"UpdateRole\",\"entityType\":\"Role\",\"entityName\":\"BackupOperator\",\"sourceIp\":\"10.20.0.5\",\"status\":\"Success\",\"details\":\"Removed DeleteSnapshot privilege from BackupOperator\"}"
+  ]
+}

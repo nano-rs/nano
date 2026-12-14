@@ -124,6 +124,16 @@ export function isSectionVisible(s: SettingsSection, ctx: SectionVisibilityConte
     || (Array.isArray(s.permissions) ? ctx.hasAnyPermission(s.permissions) : ctx.hasPermission(s.permissions));
 }
 
+/** Build and permission gates for a Settings section child tab. */
+export function isSectionChildVisible(
+  c: SettingsSectionChild,
+  ctx: Pick<SectionVisibilityContext, 'capabilities' | 'hasPermission' | 'hasAnyPermission'>,
+): boolean {
+  if (c.capability && !ctx.capabilities[c.capability]) return false;
+  return !c.permissions
+    || (Array.isArray(c.permissions) ? ctx.hasAnyPermission(c.permissions) : ctx.hasPermission(c.permissions));
+}
+
 /**
  * Who may open the /settings landing (App.tsx carries the same list as a
  * literal for the e2e RBAC parser; hunting-section.test.ts keeps them equal).
@@ -262,7 +272,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
         label: 'Models',
         href: '/settings/ai?tab=models',
         icon: Boxes,
-        permissions: 'settings:agent_models',
+        permissions: ['settings:agent_models', 'settings:ai'],
       },
       {
         id: 'ai-agents',
@@ -290,7 +300,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
         label: 'Monitoring',
         href: '/settings/ai?tab=monitoring',
         icon: Shield,
-        permissions: 'settings:ai',
+        permissions: 'settings:system',
       },
     ],
   },
@@ -378,6 +388,16 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     status: 'ok',
   },
   {
+    id: 'etch',
+    label: 'nano/etch Auto-Heal',
+    group: 'detection',
+    icon: Zap,
+    desc: 'Automatic parser synthesis and drift self-healing.',
+    href: '/settings/etch',
+    permissions: ['settings:view', 'settings:system', 'parsers:view'],
+    status: 'ok',
+  },
+  {
     // NAN-5443: hosts `inputlookup url=` may fetch from (admin list merged
     // with INPUTLOOKUP_ALLOWED_DOMAINS).
     id: 'lookup-urls',
@@ -400,9 +420,9 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     status: 'ok',
     children: [
       {
-        id: 'storage-clickhouse',
-        label: 'ClickHouse · Logs',
-        href: '/settings/storage?tab=clickhouse',
+        id: 'storage-nanostore',
+        label: 'nanostore · OCSF Logs',
+        href: '/settings/storage?tab=nanostore',
         icon: Zap,
         permissions: 'settings:retention',
       },
@@ -425,7 +445,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     desc: 'Users, groups, roles, API keys, sessions.',
     href: '/settings/access-control',
     matchPrefixes: ['/settings/access-control'],
-    permissions: ['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'audit:view'],
+    permissions: ['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'sessions:admin'],
     status: 'ok',
     children: [
       {
@@ -465,7 +485,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
         label: 'Sessions',
         href: '/settings/access-control?tab=sessions',
         matchPrefixes: ['/settings/access-control/sessions'],
-        permissions: 'users:view',
+        permissions: 'sessions:admin',
         icon: MonitorSmartphone,
       },
     ],
@@ -475,7 +495,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     label: 'Source Visibility',
     group: 'admin',
     icon: EyeOff,
-    desc: 'Restrict which groups can see events from a source type.',
+    desc: 'Restrict which groups can see events from a log source (metadata.log_source).',
     href: '/settings/source-scopes',
     matchPrefixes: ['/settings/source-scopes'],
     permissions: 'source_scopes:view',
@@ -498,7 +518,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     label: 'Agent Lane',
     group: 'admin',
     icon: Route,
-    desc: 'Direct ClickHouse SQL for AI agents: switch, tokens, revocation.',
+    desc: 'Read-only nPL & SQL Agent Lane for AI tools: switch, tokens, quotas, Skill Pack.',
     href: '/settings/agentlane',
     matchPrefixes: ['/settings/agentlane'],
     permissions: 'agentlane:manage',

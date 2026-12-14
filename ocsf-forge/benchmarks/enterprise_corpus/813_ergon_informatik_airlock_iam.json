@@ -1,0 +1,25 @@
+{
+  "id": "ergon_informatik_airlock_iam",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Ergon Informatik Airlock IAM",
+  "description": "Google SecOps [ERGON_INFORMATIK_AIRLOCK_IAM] (SYSLOG) — Ergon Informatik Airlock IAM syslog authentication and session events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 10:20:00 airlock-iam01.corp.internal airlock-iam[4410]: timestamp=\"2026-11-15T10:20:00.125Z\" level=\"INFO\" category=\"AUTH\" flow=\"login-fido2\" event=\"AUTHENTICATION_SUCCESS\" userId=\"alice\" clientIp=\"198.51.100.11\" sessionId=\"sess-77410\" app=\"portal.corp.example\" result=\"SUCCESS\"",
+    "<134>Nov 15 10:23:00 airlock-iam01.corp.internal airlock-iam[4411]: timestamp=\"2026-11-15T10:23:00.125Z\" level=\"WARN\" category=\"AUTH\" flow=\"login-password\" event=\"AUTHENTICATION_FAILURE\" userId=\"bob\" clientIp=\"198.51.100.12\" sessionId=\"sess-77411\" app=\"portal.corp.example\" result=\"INVALID_CREDENTIALS\"",
+    "<134>Nov 15 10:26:00 airlock-iam01.corp.internal airlock-iam[4412]: timestamp=\"2026-11-15T10:26:00.125Z\" level=\"INFO\" category=\"AUTH\" flow=\"stepup-push\" event=\"MFA_STEPUP_SUCCESS\" userId=\"carol\" clientIp=\"198.51.100.13\" sessionId=\"sess-77412\" app=\"finance.corp.example\" result=\"SUCCESS\"",
+    "<134>Nov 15 10:29:00 airlock-iam01.corp.internal airlock-iam[4413]: timestamp=\"2026-11-15T10:29:00.125Z\" level=\"INFO\" category=\"AUTH\" flow=\"oidc-auth\" event=\"SESSION_CREATED\" userId=\"dave\" clientIp=\"198.51.100.14\" sessionId=\"sess-77413\" app=\"api.corp.example\" result=\"SUCCESS\"",
+    "<134>Nov 15 10:32:00 airlock-iam01.corp.internal airlock-iam[4414]: timestamp=\"2026-11-15T10:32:00.125Z\" level=\"WARN\" category=\"AUTH\" flow=\"login-password\" event=\"ACCOUNT_LOCKED\" userId=\"eve\" clientIp=\"198.51.100.15\" sessionId=\"sess-77414\" app=\"portal.corp.example\" result=\"LOCKED\"",
+    "<134>Nov 15 10:35:00 airlock-iam01.corp.internal airlock-iam[4415]: timestamp=\"2026-11-15T10:35:00.125Z\" level=\"INFO\" category=\"AUTH\" flow=\"self-service\" event=\"PASSWORD_CHANGED\" userId=\"frank\" clientIp=\"198.51.100.16\" sessionId=\"sess-77415\" app=\"account.corp.example\" result=\"SUCCESS\"",
+    "<134>Nov 15 10:38:00 airlock-iam01.corp.internal airlock-iam[4416]: timestamp=\"2026-11-15T10:38:00.125Z\" level=\"INFO\" category=\"AUTH\" flow=\"session-end\" event=\"LOGOUT\" userId=\"grace\" clientIp=\"198.51.100.17\" sessionId=\"sess-77416\" app=\"portal.corp.example\" result=\"SUCCESS\""
+  ]
+}

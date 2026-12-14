@@ -546,6 +546,60 @@ pub struct RuleVersion {
     pub reverted_from_version: Option<i32>,
 }
 
+impl RuleVersion {
+    /// Build a version snapshot from a [`DetectionRule`], leaving database-assigned
+    /// fields (`id`, `version_number`) at placeholder `0`.
+    pub fn from_rule(
+        rule: &crate::models::DetectionRule,
+        created_by: Option<Uuid>,
+        change_reason: impl Into<String>,
+        is_active: bool,
+        tuning_proposal_id: Option<Uuid>,
+    ) -> Self {
+        use crate::models::detection_rule::{RuleMode, Severity};
+
+        let severity_str = match rule.severity {
+            Severity::Critical => "critical",
+            Severity::High => "high",
+            Severity::Medium => "medium",
+            Severity::Low => "low",
+            Severity::Informational => "informational",
+        };
+
+        Self {
+            id: 0,
+            rule_id: rule.id,
+            version_number: 0,
+            query: rule.query.clone(),
+            name: rule.name.clone(),
+            description: rule.description.clone(),
+            severity: severity_str.to_string(),
+            enabled: rule.mode != RuleMode::Paused && rule.mode != RuleMode::Staging,
+            is_active,
+            created_at: Utc::now(),
+            created_by,
+            change_reason: change_reason.into(),
+            tuning_proposal_id,
+            reverted_from_version: None,
+        }
+    }
+
+    /// Build an inactive `initial_creation` baseline snapshot from a pre-mutation
+    /// [`DetectionRule`], preserving `rule.created_at` so a backfilled `v1` keeps
+    /// its true creation timestamp rather than inheriting the first edit's time.
+    pub fn baseline_from_rule(rule: &crate::models::DetectionRule) -> Self {
+        let mut version = Self::from_rule(
+            rule,
+            None,
+            VersionChangeReason::InitialCreation.to_string(),
+            false,
+            None,
+        );
+        version.created_at = rule.created_at;
+        version
+    }
+}
+
 /// Reason for creating a new rule version
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -855,5 +909,110 @@ mod tests {
         assert!(summary.contains(&"Removed 1 benign condition(s)".to_string()));
         assert!(summary.contains(&"Added 1 suspicious condition(s)".to_string()));
         assert!(summary.contains(&"Updated context".to_string()));
+    }
+
+    #[test]
+    fn test_rule_version_from_rule_and_baseline_from_rule() {
+        use crate::models::detection_rule::{AlertMode, DetectionMode, DetectionRule, RuleMode, Severity};
+        use chrono::TimeZone;
+
+        let created_at = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let make_rule = |severity: Severity, mode: RuleMode| DetectionRule {
+            id: Uuid::now_v7(),
+            name: "suspicious_login".into(),
+            description: Some("Detects suspicious login".into()),
+            query: r#"class_uid=3002 status_id=2"#.into(),
+            severity,
+            mitre_tactics: vec![],
+            mitre_techniques: vec![],
+            schedule_cron: Some("*/5 * * * *".into()),
+            mode,
+            narrative: None,
+            reference_url: None,
+            author: None,
+            tags: vec![],
+            ai_generated: false,
+            realtime_enabled: false,
+            detection_mode: DetectionMode::Scheduled,
+            materialized_view_name: None,
+            risk_score: None,
+            risk_entity_field: None,
+            risk_modifiers: sqlx::types::Json(vec![]),
+            created_at,
+            updated_at: Utc::now(),
+            last_run_at: None,
+            last_match_at: None,
+            match_count: 0,
+            live_match_count: 0,
+            archived: false,
+            folder: None,
+            ai_triage_hints: sqlx::types::Json(Default::default()),
+            lookback_minutes: Some(15),
+            dataset: None,
+            auto_tuning_enabled: true,
+            auto_tuning_min_confidence: 0.8,
+            auto_tuning_critical: false,
+            auto_tuning_disabled_until: None,
+            case_visibility: "public".into(),
+            case_assigned_group: None,
+            alert_mode: AlertMode::Grouped,
+            next_run_at: None,
+            claimed_by: None,
+            claimed_at: None,
+            playbook_selector_mode: "none".into(),
+            playbook_id: None,
+            source_path: None,
+            source_repo_url: None,
+            kind: "standard".into(),
+            alert_cooldown_minutes: None,
+            consecutive_failures: 0,
+            failing_since: None,
+            last_error: None,
+            last_error_at: None,
+        };
+
+        let actor = Uuid::now_v7();
+        let proposal = Uuid::now_v7();
+
+        for (severity, expected_sev) in [
+            (Severity::Critical, "critical"),
+            (Severity::High, "high"),
+            (Severity::Medium, "medium"),
+            (Severity::Low, "low"),
+            (Severity::Informational, "informational"),
+        ] {
+            let rule = make_rule(severity, RuleMode::Alerting);
+            let v = RuleVersion::from_rule(&rule, Some(actor), "manual_edit", true, Some(proposal));
+            assert_eq!(v.rule_id, rule.id);
+            assert_eq!(v.severity, expected_sev);
+            assert_eq!(v.query, rule.query);
+            assert_eq!(v.name, rule.name);
+            assert_eq!(v.description, rule.description);
+            assert!(v.enabled);
+            assert!(v.is_active);
+            assert_eq!(v.created_by, Some(actor));
+            assert_eq!(v.change_reason, "manual_edit");
+            assert_eq!(v.tuning_proposal_id, Some(proposal));
+            assert_eq!(v.reverted_from_version, None);
+        }
+
+        for (mode, expected_enabled) in [
+            (RuleMode::Alerting, true),
+            (RuleMode::Live, true),
+            (RuleMode::Staging, false),
+            (RuleMode::Paused, false),
+        ] {
+            let rule = make_rule(Severity::High, mode);
+            let v = RuleVersion::from_rule(&rule, None, "manual_edit", true, None);
+            assert_eq!(v.enabled, expected_enabled, "mode={mode:?}");
+        }
+
+        let rule = make_rule(Severity::Medium, RuleMode::Live);
+        let baseline = RuleVersion::baseline_from_rule(&rule);
+        assert!(!baseline.is_active);
+        assert_eq!(baseline.change_reason, "initial_creation");
+        assert_eq!(baseline.created_by, None);
+        assert_eq!(baseline.tuning_proposal_id, None);
+        assert_eq!(baseline.created_at, created_at);
     }
 }

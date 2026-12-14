@@ -1,0 +1,23 @@
+{
+  "id": "ipswitch_moveit_transfer_syslog_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Ipswitch MOVEit Transfer",
+  "description": "Google SecOps [IPSWITCH_MOVEIT_TRANSFER] (SYSLOG + CSV) — Progress Ipswitch MOVEit Transfer MFT file transfer audit syslog+CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 moveit-01 MOVEitTransfer: 2026-11-28 14:22:01,file_upload,alice@example.com,198.51.100.44,/Home/Finance/q4_wire_batch.csv,q4_wire_batch.csv,184320,HTTPS,0,Success,org_prod",
+    "<134>Nov 28 14:22:07 moveit-01 MOVEitTransfer: 2026-11-28 14:22:07,file_download,partner_bob@example.net,203.0.113.40,/Shared/Partners/settlement_20261128.xml,settlement_20261128.xml,92160,SFTP,0,Success,org_prod",
+    "<132>Nov 28 14:22:13 moveit-01 MOVEitTransfer: 2026-11-28 14:22:13,file_download,eve@example.com,203.0.113.77,/Restricted/HR/salaries_2026.xlsx,salaries_2026.xlsx,0,HTTPS,2020,Access Denied,org_prod",
+    "<134>Nov 28 14:22:19 moveit-01 MOVEitTransfer: 2026-11-28 14:22:19,file_delete,adm_carol@example.com,10.20.0.45,/Temp/Staging/old_extract.zip,old_extract.zip,512000,HTTPS,0,Success,org_prod",
+    "<134>Nov 28 14:22:25 moveit-01 MOVEitTransfer: 2026-11-28 14:22:25,file_upload,svc_erp@example.com,10.20.3.12,/Inbound/EDI/edi_837_batch.txt,edi_837_batch.txt,419200,FTPS,0,Success,org_prod",
+    "<134>Nov 28 14:22:31 moveit-01 MOVEitTransfer: 2026-11-28 14:22:31,file_rename,dave@example.com,10.20.2.25,/Home/Legal/contract_final.pdf,contract_final.pdf,248100,HTTPS,0,Success,org_prod",
+    "<132>Nov 28 14:22:38 moveit-01 MOVEitTransfer: 2026-11-28 14:22:38,file_upload,guest_ext@example.net,192.0.2.88,/Uploads/payload.exe,payload.exe,0,HTTPS,3110,Blocked By AV Scan,org_prod"
+  ]
+}

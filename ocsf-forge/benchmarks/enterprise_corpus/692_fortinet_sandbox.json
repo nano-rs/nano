@@ -1,0 +1,22 @@
+{
+  "id": "fortinet_sandbox",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Fortinet FortiSandbox",
+  "description": "Google SecOps [FORTINET_SANDBOX] (SYSLOG + KV) — Fortinet FortiSandbox malware detonation verdict syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<189>Nov 15 22:40:01 fsa01.corp.internal date=2026-11-15 time=22:40:01 devname=\"FSA-HQ-01\" devid=\"FSA2000E00000001\" logid=\"0300010001\" type=\"malware\" subtype=\"sandbox\" level=\"alert\" jobid=\"491028\" filename=\"invoice_2026.docm\" sha256=\"00f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\" srcip=\"10.14.5.22\" dstip=\"198.51.100.165\" rating=\"High Risk\" malware=\"W97M/Agent.AB!tr\" action=\"blocked\"",
+    "<189>Nov 15 22:40:29 fsa01.corp.internal date=2026-11-15 time=22:40:29 devname=\"FSA-HQ-01\" devid=\"FSA2000E00000001\" logid=\"0300010002\" type=\"malware\" subtype=\"sandbox\" level=\"alert\" jobid=\"491029\" filename=\"shipping_label.zip\" sha256=\"01f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\" srcip=\"10.14.6.32\" dstip=\"192.0.2.144\" rating=\"High Risk\" malware=\"W32/Emotet.C!tr\" action=\"quarantined\"",
+    "<189>Nov 15 22:41:14 fsa01.corp.internal date=2026-11-15 time=22:41:14 devname=\"FSA-HQ-01\" devid=\"FSA2000E00000001\" logid=\"0300010003\" type=\"malware\" subtype=\"sandbox\" level=\"warning\" jobid=\"491030\" filename=\"macro_report.xlsm\" sha256=\"02f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\" srcip=\"10.14.3.19\" dstip=\"198.51.100.170\" rating=\"Medium Risk\" malware=\"Heuristic.Macro.Suspicious\" action=\"blocked\"",
+    "<189>Nov 15 22:41:48 fsa01.corp.internal date=2026-11-15 time=22:41:48 devname=\"FSA-HQ-01\" devid=\"FSA2000E00000001\" logid=\"0300010004\" type=\"malware\" subtype=\"sandbox\" level=\"notice\" jobid=\"491031\" filename=\"vendor_contract.pdf\" sha256=\"03f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\" srcip=\"10.14.2.50\" dstip=\"198.51.100.40\" rating=\"Clean\" malware=\"None\" action=\"allowed\"",
+    "<189>Nov 15 22:42:22 fsa01.corp.internal date=2026-11-15 time=22:42:22 devname=\"FSA-HQ-01\" devid=\"FSA2000E00000001\" logid=\"0300010005\" type=\"malware\" subtype=\"sandbox\" level=\"alert\" jobid=\"491032\" filename=\"update_patch.exe\" sha256=\"04f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\" srcip=\"10.14.4.18\" dstip=\"198.51.100.175\" rating=\"High Risk\" malware=\"W64/CobaltStrike.Beacon!tr\" action=\"blocked\"",
+    "<189>Nov 15 22:43:08 fsa01.corp.internal date=2026-11-15 time=22:43:08 devname=\"FSA-HQ-01\" devid=\"FSA2000E00000001\" logid=\"0300010006\" type=\"malware\" subtype=\"sandbox\" level=\"warning\" jobid=\"491033\" filename=\"script_bundle.js\" sha256=\"05f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\" srcip=\"10.14.8.15\" dstip=\"203.0.113.88\" rating=\"Low Risk\" malware=\"JS/Obfuscated.Gen\" action=\"logged\"",
+    "<189>Nov 15 22:43:45 fsa01.corp.internal date=2026-11-15 time=22:43:45 devname=\"FSA-HQ-01\" devid=\"FSA2000E00000001\" logid=\"0300010007\" type=\"malware\" subtype=\"sandbox\" level=\"alert\" jobid=\"491034\" filename=\"salary_adjust.iso\" sha256=\"06f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\" srcip=\"10.14.5.14\" dstip=\"198.51.100.180\" rating=\"High Risk\" malware=\"W32/Qakbot.Loader!tr\" action=\"quarantined\""
+  ]
+}

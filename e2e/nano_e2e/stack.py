@@ -51,6 +51,7 @@ class Stack:
     # "own": a throwaway stack the runner brought up. "existing": a stack it did
     # not create (nano_e2e.target, NAN-5586): no restarts, no ClickHouse admin.
     target: str = "own"
+    backend: str = "clickhouse"
 
     @classmethod
     def existing(cls) -> Stack:
@@ -85,10 +86,16 @@ class Stack:
             ch_admin_user="",
             ch_admin_password="",
             target="existing",
+            backend=os.environ.get("E2E_BACKEND", "clickhouse") or "clickhouse",
         )
 
     @classmethod
     def from_env(cls) -> Stack:
+        raw_backend = (os.environ.get("E2E_BACKEND") or "clickhouse").strip().lower()
+        backend = "spool" if raw_backend in ("spool", "nanostore") else raw_backend
+        ch_url = os.environ.get("CLICKHOUSE_URL", "").strip() if backend == "spool" else _req("CLICKHOUSE_URL")
+        if backend == "spool" and ch_url.rstrip("/") == "http://127.0.0.1:":
+            ch_url = ""
         return cls(
             run_id=_req("E2E_RUN_ID"),
             project=_req("E2E_PROJECT"),
@@ -102,7 +109,11 @@ class Stack:
             hec_url=_req("NANOSIEM_HEC_URL").rstrip("/"),
             vector_http_url=_req("NANOSIEM_VECTOR_HTTP_URL").rstrip("/"),
             otlp_http_url=os.environ.get("NANOSIEM_OTLP_HTTP_URL", "").rstrip("/"),
-            vector_metrics_url=_req("NANOSIEM_VECTOR_METRICS_URL"),
+            vector_metrics_url=(
+                os.environ.get("NANOSIEM_VECTOR_METRICS_URL", "")
+                if backend == "spool"
+                else _req("NANOSIEM_VECTOR_METRICS_URL")
+            ),
             api_key=_req("NANOSIEM_API_KEY"),
             admin_email=_req("NANO_ADMIN_EMAIL"),
             admin_password=_req("NANO_ADMIN_PASSWORD"),
@@ -110,9 +121,10 @@ class Stack:
             artifact_dir=Path(_req("E2E_ARTIFACT_DIR")),
             runner=Path(_req("E2E_RUNNER")),
             vector_dynamic_dir=Path(_req("E2E_VECTOR_DYNAMIC_DIR")),
-            ch_url=_req("CLICKHOUSE_URL"),
+            ch_url=ch_url,
             ch_admin_user=os.environ.get("CLICKHOUSE_ADMIN_USER", "nanosiem_admin"),
             ch_admin_password=os.environ.get("CLICKHOUSE_ADMIN_PASSWORD", ""),
+            backend=backend,
         )
 
     @property
@@ -134,7 +146,7 @@ class Stack:
             raise RuntimeError("E2E-INFRA: an existing target's services are not the harness's to restart")
         if action not in {"restart", "stop", "start", "kill"}:
             raise ValueError(action)
-        if service not in {"api", "search", "jobs", "vector"}:
+        if service not in {"api", "search", "jobs", "vector", "spool"}:
             raise ValueError(service)
         app_keys = [k for k in (env or {}) if not k.startswith("E2E_")]
         for k in app_keys:

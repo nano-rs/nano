@@ -1,0 +1,25 @@
+{
+  "id": "accellion",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Accellion",
+  "description": "Google SecOps [ACCELLION] (SYSLOG) — Accellion FTA / Kiteworks syslog managed file transfer and DLP logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6006,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:12:00 fta01.corp.internal accellion[2210]: timestamp=\"2026-11-15T08:12:00Z\" event=\"file_download\" user=\"alice@corp.example\" src_ip=\"198.51.100.11\" file_name=\"audit_report_2026.pdf\" file_size=2451200 folder=\"/Corp/Engineering\" dlp_scan=\"PASSED\" status=\"SUCCESS\"",
+    "<134>Nov 15 08:16:00 fta01.corp.internal accellion[2211]: timestamp=\"2026-11-15T08:16:00Z\" event=\"file_upload\" user=\"bob@corp.example\" src_ip=\"198.51.100.12\" file_name=\"q4_forecast.xlsx\" file_size=8910400 folder=\"/Corp/Finance\" dlp_scan=\"BLOCKED\" status=\"DENIED\"",
+    "<134>Nov 15 08:20:00 fta01.corp.internal accellion[2212]: timestamp=\"2026-11-15T08:20:00Z\" event=\"file_share_external\" user=\"carol@corp.example\" src_ip=\"198.51.100.13\" file_name=\"roadmap_2027.pptx\" file_size=1120500 folder=\"/Corp/Security\" dlp_scan=\"PASSED\" status=\"SUCCESS\"",
+    "<134>Nov 15 08:24:00 fta01.corp.internal accellion[2213]: timestamp=\"2026-11-15T08:24:00Z\" event=\"folder_permission_change\" user=\"dave@corp.example\" src_ip=\"198.51.100.14\" file_name=\"customer_export.csv\" file_size=0 folder=\"/Corp/IT\" dlp_scan=\"NA\" status=\"SUCCESS\"",
+    "<134>Nov 15 08:28:00 fta01.corp.internal accellion[2214]: timestamp=\"2026-11-15T08:28:00Z\" event=\"file_delete\" user=\"eve@corp.example\" src_ip=\"198.51.100.15\" file_name=\"merger_terms.docx\" file_size=540200 folder=\"/Corp/Sales\" dlp_scan=\"NA\" status=\"SUCCESS\"",
+    "<134>Nov 15 08:32:00 fta01.corp.internal accellion[2215]: timestamp=\"2026-11-15T08:32:00Z\" event=\"login_failed\" user=\"frank@corp.example\" src_ip=\"198.51.100.16\" file_name=\"hr_compensation.xlsx\" file_size=0 folder=\"/Corp/Legal\" dlp_scan=\"NA\" status=\"FAILURE\"",
+    "<134>Nov 15 08:36:00 fta01.corp.internal accellion[2216]: timestamp=\"2026-11-15T08:36:00Z\" event=\"file_download\" user=\"grace@corp.example\" src_ip=\"198.51.100.17\" file_name=\"source_archive.zip\" file_size=4420100 folder=\"/Corp/HR\" dlp_scan=\"ALERT\" status=\"SUCCESS\""
+  ]
+}

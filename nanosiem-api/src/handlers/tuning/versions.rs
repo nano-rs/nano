@@ -88,9 +88,26 @@ pub(crate) fn detection_mode_name(mode: DetectionMode) -> &'static str {
     }
 }
 
+/// Validate whether a detection query is compatible with native `nanostore`
+/// Tier-0 real-time in-flight evaluation (zero ClickHouse materialized views).
+pub(crate) fn validate_realtime_revert_for_nano(query: &str) -> Result<(), ApiError> {
+    use nanosiem_search::nano_ocsf::signals::{classify_npl_tier, DetectionTier};
+
+    match classify_npl_tier(query, 1) {
+        Ok(DetectionTier::Tier0Realtime) => Ok(()),
+        Ok(DetectionTier::Tier1Scheduled) => Err(ApiError::ValidationError(
+            "Version is incompatible with real-time execution: query uses piped commands, aggregations, or stateful stages that run on the Tier-1 scheduled engine"
+                .to_string(),
+        )),
+        Err(error) => Err(ApiError::ValidationError(format!(
+            "Version is incompatible with real-time execution: query cannot compile for Tier-0 real-time evaluation ({error})"
+        ))),
+    }
+}
+
 /// Validate the exact post-rollback rule before the PostgreSQL transaction.
-/// In particular, real-time DDL and Alerting prevalence constraints must fail
-/// before the durable state changes.
+/// In particular, real-time DDL (or nanostore Tier-0 classification) and
+/// Alerting prevalence constraints must fail before the durable state changes.
 pub(crate) async fn validate_revert_target(
     state: &AppState,
     rule_id: Uuid,
@@ -109,7 +126,9 @@ pub(crate) async fn validate_revert_target(
     let mut prospective = state.detection_service.get_active_rule(rule_id).await?;
     let parsed = nanosiem_core::parse_query(&target.query)
         .map_err(|error| ApiError::ValidationError(format!("Invalid query: {error}")))?;
-    if prospective.mode == RuleMode::Alerting {
+    // NAN-1691 P1-C: prevalence-pushdown safety is a ClickHouse-only restriction;
+    // nanostore evaluates all 8 `| prevalence` kinds natively (matching `testing.rs`).
+    if prospective.mode == RuleMode::Alerting && state.nano_ocsf.is_none() {
         nanosiem_core::search::query_processing::check_prevalence_pushdown_eligible(&parsed)
             .map_err(|reason| {
                 ApiError::ValidationError(format!(
@@ -123,14 +142,18 @@ pub(crate) async fn validate_revert_target(
     prospective.description = target.description.clone();
     prospective.severity = parse_version_severity(&target.severity)?;
     if prospective.detection_mode == DetectionMode::RealTime {
-        state
-            .materialized_view_generator
-            .generate_view_ddl(&prospective)
-            .map_err(|error| {
-                ApiError::ValidationError(format!(
-                    "Version is incompatible with real-time execution: {error}"
-                ))
-            })?;
+        if state.nano_ocsf.is_some() {
+            validate_realtime_revert_for_nano(&prospective.query)?;
+        } else {
+            state
+                .materialized_view_generator
+                .generate_view_ddl(&prospective)
+                .map_err(|error| {
+                    ApiError::ValidationError(format!(
+                        "Version is incompatible with real-time execution: {error}"
+                    ))
+                })?;
+        }
     }
 
     Ok((target, prospective.mode, prospective.detection_mode))
@@ -567,5 +590,18 @@ mod tests {
             assert_eq!(details["runtime_sync_pending"], true);
             assert_eq!(details["runtime_sync_error"], "ClickHouse unavailable");
         }
+    }
+
+    #[test]
+    fn validate_realtime_revert_for_nano_accepts_tier0_and_rejects_piped_tier1() {
+        assert!(
+            validate_realtime_revert_for_nano(r#"class_uid=3002 status_id=2"#).is_ok(),
+            "pure Tier-0 OCSF filter query must validate without ClickHouse DDL"
+        );
+        let err = validate_realtime_revert_for_nano(
+            r#"class_uid=3002 | stats count by src_endpoint.ip | where count > 5"#,
+        )
+        .expect_err("piped Tier-1 aggregation query must be rejected for real-time revert");
+        assert!(matches!(err, ApiError::ValidationError(_)));
     }
 }

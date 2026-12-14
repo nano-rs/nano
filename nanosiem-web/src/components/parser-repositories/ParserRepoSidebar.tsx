@@ -18,6 +18,9 @@ interface SidebarProps {
   onOpenHistory: (id: string) => void;
   onDelete: (id: string) => void;
   syncingId: string | null;
+  canSync?: boolean;
+  canDelete?: boolean;
+  airGap?: boolean;
 }
 
 export function ParserRepoSidebar({
@@ -28,6 +31,9 @@ export function ParserRepoSidebar({
   onOpenHistory,
   onDelete,
   syncingId,
+  canSync = true,
+  canDelete = true,
+  airGap = false,
 }: SidebarProps) {
   return (
     <div className="flex flex-col h-full min-h-0 border-r border-border bg-card/30">
@@ -49,6 +55,8 @@ export function ParserRepoSidebar({
             repo={r}
             active={activeRepoId === r.id}
             syncing={syncingId === r.id}
+            canSync={canSync}
+            canDelete={canDelete}
             onActivate={() => onActivate(r.id)}
             onSyncNow={() => onSyncNow(r.id)}
             onOpenHistory={() => onOpenHistory(r.id)}
@@ -59,8 +67,8 @@ export function ParserRepoSidebar({
 
       {/* Footer */}
       <div className="border-t border-border px-3 py-2 shrink-0 flex items-center gap-2 text-[10.5px] text-muted-foreground font-mono">
-        <span className="w-1.5 h-1.5 rounded-full bg-success" />
-        <span>registry online</span>
+        <span className={cn('w-1.5 h-1.5 rounded-full', airGap ? 'bg-amber-500' : 'bg-success')} />
+        <span>{airGap ? 'air-gapped · offline' : 'registry online'}</span>
       </div>
     </div>
   );
@@ -70,6 +78,8 @@ interface RepoCardProps {
   repo: ParserRepoView;
   active: boolean;
   syncing: boolean;
+  canSync: boolean;
+  canDelete: boolean;
   onActivate: () => void;
   onSyncNow: () => void;
   onOpenHistory: () => void;
@@ -80,6 +90,8 @@ function RepoCard({
   repo,
   active,
   syncing,
+  canSync,
+  canDelete,
   onActivate,
   onSyncNow,
   onOpenHistory,
@@ -120,23 +132,25 @@ function RepoCard({
             )}
           </div>
         </div>
-        {/* Per-card delete (hover) */}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete();
-              }}
-              className="w-[20px] h-[20px] rounded-md flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/5 opacity-0 group-hover:opacity-100 transition-opacity"
-              aria-label="Remove repository"
-            >
-              <Trash2 className="w-[11px] h-[11px]" strokeWidth={1.5} />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>Remove repository</TooltipContent>
-        </Tooltip>
+        {/* Per-card delete (hover / focus) */}
+        {canDelete && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete();
+                }}
+                className="w-[20px] h-[20px] rounded-md flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                aria-label="Remove repository"
+              >
+                <Trash2 className="w-[11px] h-[11px]" strokeWidth={1.5} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>Remove repository</TooltipContent>
+          </Tooltip>
+        )}
       </div>
 
       {/* Stats grid */}
@@ -191,31 +205,33 @@ function RepoCard({
           </TooltipTrigger>
           <TooltipContent>Sync history</TooltipContent>
         </Tooltip>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSyncNow();
-              }}
-              disabled={syncing}
-              className={cn(
-                'h-[22px] px-2 rounded-md flex items-center gap-1 text-[10px] font-medium border transition',
-                syncing
-                  ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                  : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
-              )}
-            >
-              <RefreshCw
-                className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
-                strokeWidth={1.5}
-              />
-              {syncing ? 'Syncing' : 'Sync'}
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>{syncing ? 'Syncing…' : 'Sync now'}</TooltipContent>
-        </Tooltip>
+        {canSync && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSyncNow();
+                }}
+                disabled={syncing}
+                className={cn(
+                  'h-[22px] px-2 rounded-md flex items-center gap-1 text-[10px] font-medium border transition',
+                  syncing
+                    ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
+                    : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
+                )}
+              >
+                <RefreshCw
+                  className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
+                  strokeWidth={1.5}
+                />
+                {syncing ? 'Syncing' : 'Sync'}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{syncing ? 'Syncing…' : 'Sync now'}</TooltipContent>
+          </Tooltip>
+        )}
       </div>
 
       {/* Needs-update banner */}

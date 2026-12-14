@@ -10,16 +10,20 @@
 //
 // Cases is an enterprise capability — the component self-gates on
 // `capabilities.cases` and renders nothing on open builds (where the backing
-// route is 404 anyway). Manual association only links the alert; it does NOT
+// route is 404 anyway). It also needs `cases:edit` (the link mutates the case)
+// and `alerts:view`; without them the button is hidden rather than failing
+// with a 403 after the analyst picked a case. The picker lists every
+// non-closed case the analyst can see (server-searched), not only theirs. Manual association only links the alert; it does NOT
 // trigger the security shadow-investigation (that fires on case creation /
 // auto-grouping, not on a manual attach).
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderPlus, Search as SearchIcon } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { api, type CaseSummary } from '@/lib/api';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -45,9 +49,15 @@ const SEV_TONE: Record<CaseSummary['severity'], string> = {
   informational: 'text-muted-foreground',
 };
 
+/** Cases an alert can be attached to: not yet closed or resolved. */
+const ATTACHABLE_STATUSES: CaseSummary['status'][] = ['open', 'in_progress', 'pending'];
+const CASE_PICKER_LIMIT = 100;
+
 export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButtonProps) {
   const { capabilities } = useCapabilities();
+  const { hasPermission } = useAuth();
   const { toast } = useToast();
+  const allowed = capabilities.cases && hasPermission('cases:edit') && hasPermission('alerts:view');
 
   const [open, setOpen] = useState(false);
   const [cases, setCases] = useState<CaseSummary[] | null>(null);
@@ -55,24 +65,52 @@ export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButt
   const [query, setQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const loadCases = useCallback(async () => {
-    setLoading(true);
-    try {
-      // Recent open cases are the common attach target; client-side filter
-      // narrows the loaded slice.
-      const mine = await api.getMyCases(50);
-      setCases(mine);
-    } catch {
-      setCases([]);
-      toast({ title: 'Could not load cases', variant: 'destructive' });
-    } finally {
-      setLoading(false);
-    }
-  }, [toast]);
+  // Drops a slow response for a superseded search.
+  const loadSeq = useRef(0);
+  const loadCases = useCallback(
+    async (search: string) => {
+      const seq = ++loadSeq.current;
+      setLoading(true);
+      try {
+        const res = await api.listCases({
+          status: ATTACHABLE_STATUSES,
+          search: search || undefined,
+          sort: 'newest',
+          limit: CASE_PICKER_LIMIT,
+        });
+        if (seq !== loadSeq.current) return;
+        setCases(
+          (res?.cases ?? []).map((c) => ({
+            id: c.id,
+            case_number: c.case_number,
+            title: c.title,
+            severity: c.severity,
+            status: c.status,
+            alert_count: c.alert_count,
+            created_at: c.created_at,
+          })),
+        );
+      } catch {
+        if (seq !== loadSeq.current) return;
+        setCases([]);
+        toast({ title: 'Could not load cases', variant: 'destructive' });
+      } finally {
+        if (seq === loadSeq.current) setLoading(false);
+      }
+    },
+    [toast],
+  );
+
+  // Search server-side (debounced) so a case outside the first page is
+  // still reachable.
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => void loadCases(query.trim()), query ? 300 : 0);
+    return () => clearTimeout(t);
+  }, [open, query, loadCases]);
 
   const onOpenChange = (next: boolean) => {
     setOpen(next);
-    if (next && cases == null) loadCases();
     if (!next) setQuery('');
   };
 
@@ -102,8 +140,9 @@ export function AssociateCaseButton({ alertId, onAssociated }: AssociateCaseButt
     );
   }, [cases, query]);
 
-  // Enterprise-only — Cases doesn't exist on open builds.
-  if (!capabilities.cases) return null;
+  // Enterprise-only — Cases doesn't exist on open builds — and only for an
+  // analyst who may edit cases and view alerts.
+  if (!allowed) return null;
 
   return (
     <>

@@ -1,0 +1,23 @@
+{
+  "id": "ubiquiti_switch",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Ubiquiti UniFi Switch",
+  "description": "Google SecOps [UBIQUITI_SWITCH] (SYSLOG) — Ubiquiti UniFi Switch spanning-tree, link, and SSH syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 14:05:01 usw-pro48-01,7483c2112233,v7.0.50: switch: DOT1S: Port (12) inst(0) role changing from ROLE_DESIGNATED to ROLE_ROOT",
+    "<134>Nov 15 14:05:29 usw-pro48-01,7483c2112233,v7.0.50: switch: TRAPMGR: Link Up: 0/12",
+    "<134>Nov 15 14:06:14 usw-pro48-01,7483c2112233,v7.0.50: dropbear[1422]: Password auth succeeded for 'ubntadmin' from 10.10.2.41:51204",
+    "<132>Nov 15 14:06:48 usw-pro48-01,7483c2112233,v7.0.50: dropbear[1490]: Bad password attempt for 'root' from 198.51.100.88:54102",
+    "<134>Nov 15 14:07:22 usw-pro48-01,7483c2112233,v7.0.50: switch: TRAPMGR: Link Down: 0/18",
+    "<134>Nov 15 14:08:08 usw-pro48-01,7483c2112233,v7.0.50: switch: DOT1X: Client 00:50:56:aa:44:01 authorized on port 0/14 VLAN 120",
+    "<134>Nov 15 14:08:45 usw-pro48-01,7483c2112233,v7.0.50: dropbear[1422]: Exit (ubntadmin): Disconnect received"
+  ]
+}

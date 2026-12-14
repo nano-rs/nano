@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MetricsExplorer, type MetricCatalogStatus } from './MetricsExplorer';
 const { tags, series } = vi.hoisted(() => ({ tags: vi.fn(), series: vi.fn() }));
 vi.mock('@/lib/api', () => ({ api: { observability: { listMetricTags: tags, queryMetricsV2: series } } }));
+vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ hasPermission: () => true }) }));
 vi.mock('./MetricViz', () => ({ MetricViz: () => null }));
 vi.mock('./MetricMonitorDialog', () => ({ MetricMonitorDialog: () => null }));
 vi.mock('./AddMetricToDashboardDialog', () => ({ AddMetricToDashboardDialog: () => null }));

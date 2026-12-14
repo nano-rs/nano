@@ -1,0 +1,25 @@
+{
+  "id": "zimperium",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Zimperium",
+  "description": "Google SecOps [ZIMPERIUM] (SYSLOG + JSON) — Zimperium zIPS Mobile Threat Defense alerts via syslog-wrapped JSON",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 15 23:00:05 zconsole.corp.internal zimperium: {\"event_id\":\"zmp-44010\",\"timestamp\":\"2026-11-15T23:00:05Z\",\"threat_type\":\"MITM_SSL_STRIP\",\"severity\":\"CRITICAL\",\"device_id\":\"mob-99100\",\"device_os\":\"iOS 18.1\",\"user_email\":\"a.morgan@corp.example\",\"src_ip\":\"198.51.100.19\",\"ssid\":\"Airport_Free_WiFi\",\"mitigation\":\"VPN_QUARANTINE\"}",
+    "<132>Nov 16 23:08:18 zconsole.corp.internal zimperium: {\"event_id\":\"zmp-44011\",\"timestamp\":\"2026-11-16T23:08:18Z\",\"threat_type\":\"MALICIOUS_APP_DETECTED\",\"severity\":\"HIGH\",\"device_id\":\"mob-99101\",\"device_os\":\"Android 15\",\"user_email\":\"b.patel@corp.example\",\"src_ip\":\"198.51.100.34\",\"ssid\":\"CorpGuest\",\"mitigation\":\"APP_BLOCKED\"}",
+    "<132>Nov 17 23:16:31 zconsole.corp.internal zimperium: {\"event_id\":\"zmp-44012\",\"timestamp\":\"2026-11-17T23:16:31Z\",\"threat_type\":\"ROGUE_ACCESS_POINT\",\"severity\":\"HIGH\",\"device_id\":\"mob-99102\",\"device_os\":\"iOS 18.1\",\"user_email\":\"c.rivera@corp.example\",\"src_ip\":\"198.51.100.52\",\"ssid\":\"Cafe_Guest_5G\",\"mitigation\":\"DISCONNECTED\"}",
+    "<132>Nov 18 23:24:44 zconsole.corp.internal zimperium: {\"event_id\":\"zmp-44013\",\"timestamp\":\"2026-11-18T23:24:44Z\",\"threat_type\":\"DEVICE_JAILBROKEN\",\"severity\":\"CRITICAL\",\"device_id\":\"mob-99103\",\"device_os\":\"iOS 17.6\",\"user_email\":\"d.kim@corp.example\",\"src_ip\":\"198.51.100.74\",\"ssid\":\"Cellular\",\"mitigation\":\"ACCESS_REVOKED\"}",
+    "<132>Nov 19 23:32:57 zconsole.corp.internal zimperium: {\"event_id\":\"zmp-44014\",\"timestamp\":\"2026-11-19T23:32:57Z\",\"threat_type\":\"PHISHING_URL_CLICKED\",\"severity\":\"HIGH\",\"device_id\":\"mob-99104\",\"device_os\":\"Android 14\",\"user_email\":\"e.vance@corp.example\",\"src_ip\":\"198.51.100.99\",\"ssid\":\"CorpWiFi\",\"mitigation\":\"SITE_BLOCKED\"}",
+    "<132>Nov 15 23:40:11 zconsole.corp.internal zimperium: {\"event_id\":\"zmp-44015\",\"timestamp\":\"2026-11-15T23:40:11Z\",\"threat_type\":\"ARP_SPOOFING_DETECTED\",\"severity\":\"HIGH\",\"device_id\":\"mob-99105\",\"device_os\":\"iOS 18.1\",\"user_email\":\"f.okonkwo@corp.example\",\"src_ip\":\"198.51.100.118\",\"ssid\":\"Hotel_Lobby\",\"mitigation\":\"ALERTED\"}",
+    "<132>Nov 16 23:48:24 zconsole.corp.internal zimperium: {\"event_id\":\"zmp-44016\",\"timestamp\":\"2026-11-16T23:48:24Z\",\"threat_type\":\"OS_VULNERABILITY_HIGH\",\"severity\":\"MEDIUM\",\"device_id\":\"mob-99106\",\"device_os\":\"Android 13\",\"user_email\":\"g.chen@corp.example\",\"src_ip\":\"198.51.100.140\",\"ssid\":\"CorpWiFi\",\"mitigation\":\"UPDATE_PROMPTED\"}"
+  ]
+}

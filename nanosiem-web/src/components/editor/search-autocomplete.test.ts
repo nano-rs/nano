@@ -4,7 +4,10 @@ import { CompletionContext, type CompletionResult } from '@codemirror/autocomple
 import { EditorState } from '@codemirror/state';
 
 const suggestions = vi.hoisted(() => ({
-  next: { options: [] as { value: string; section?: string }[], context: null as string | null },
+  next: {
+    options: [] as { value: string; section?: string; dataType?: string; category?: string }[],
+    context: null as string | null,
+  },
 }));
 
 vi.mock('@/lib/query-autocomplete', () => ({
@@ -14,6 +17,13 @@ vi.mock('./detection-language', () => ({ isInYamlSection: () => false }));
 
 import { searchQueryAutocomplete } from './search-autocomplete';
 import { queryAutocomplete } from './detection-autocomplete';
+import {
+  CURATED_DATASET_FIELDS,
+  CURATED_OCSF_FIELDS,
+  fieldCompletionType,
+  rankFieldSuggestions,
+  type RankableField,
+} from '@/lib/field-suggestion-ranking';
 
 type Source = (ctx: CompletionContext) => Promise<CompletionResult | null>;
 
@@ -119,5 +129,99 @@ describe('search bar field groups (NAN-3812)', () => {
     const sections = result!.options.map((o) => (typeof o.section === 'object' ? o.section : null));
     expect(sections.map((s) => s?.name)).toEqual(['Recent (you)', 'Popular in this workspace', 'Common', 'All fields']);
     expect(sections.map((s) => s?.rank)).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe('fieldCompletionType', () => {
+  it.each([
+    'integer', 'long', 'float', 'double', 'number', 'int64', 'uint32', 'UInt16', 'Int32', 'Float64',
+    'Nullable(UInt16)', 'Decimal(10,2)', 'decimal', 'i64', 'u8', 'f64', ' Integer ',
+    'LowCardinality(Nullable(Int32))',
+  ])('%s -> field-number', (t) => {
+    expect(fieldCompletionType(t)).toBe('field-number');
+  });
+
+  it.each([
+    'string', 'String', 'LowCardinality(String)', 'utf8', 'timestamp', 'DateTime64(3)', 'ip_address',
+    'uuid', 'boolean', 'Bool', 'array', 'Array(UInt16)', 'Nullable(String)', 'interval', 'pointer', '', undefined,
+  ])('%s -> field-alpha', (t) => {
+    expect(fieldCompletionType(t)).toBe('field-alpha');
+  });
+});
+
+describe.each([
+  ['search bar', searchQueryAutocomplete as Source],
+  ['rule editor query', queryAutocomplete as Source],
+])('%s field type glyphs', (_name, source) => {
+  async function typesFor(options: RankableField[]) {
+    suggestions.next = { options, context: 'field' };
+    const result = await source(new CompletionContext(EditorState.create({ doc: '' }), 0, true));
+    return Object.fromEntries(result!.options.map((o) => [o.label, o.type]));
+  }
+
+  it('numeric schema fields get #, everything else gets a', async () => {
+    // Real ranking output over the curated lists (logs + risk dataset).
+    const ranked = [
+      ...rankFieldSuggestions({ partial: '', universe: new Map(), usage: null, curated: CURATED_OCSF_FIELDS }),
+      ...rankFieldSuggestions({ partial: '', universe: new Map(), usage: null, curated: CURATED_DATASET_FIELDS.risk }),
+      ...rankFieldSuggestions({ partial: '', universe: new Map(), usage: null, curated: CURATED_DATASET_FIELDS.signals })
+        .filter((f) => f.value === 'timestamp'),
+    ];
+    const types = await typesFor(ranked);
+    for (const f of ['dst_endpoint.port', 'class_uid', 'category_uid', 'risk_score', 'risk_score_24h']) {
+      expect(types[f], f).toBe('field-number');
+    }
+    for (const f of ['timestamp', 'src_endpoint.ip', 'metadata.log_source', 'process.cmd_line', 'risk_level']) {
+      expect(types[f], f).toBe('field-alpha');
+    }
+  });
+
+  it('live schema type wins over the curated fallback', async () => {
+    const universe = new Map<string, RankableField>([
+      ['dst_endpoint.port', { value: 'dst_endpoint.port', dataType: 'String' }],
+      ['class_uid', { value: 'class_uid', dataType: 'UInt32' }],
+    ]);
+    const ranked = rankFieldSuggestions({ partial: '', universe, usage: null, curated: CURATED_OCSF_FIELDS });
+    const types = await typesFor(ranked);
+    expect(types['dst_endpoint.port']).toBe('field-alpha');
+    expect(types['class_uid']).toBe('field-number');
+  });
+
+  it('untyped fields (e.g. from result columns) fall back to a', async () => {
+    expect(await typesFor([{ value: 'unmapped.foo' }])).toEqual({ 'unmapped.foo': 'field-alpha' });
+  });
+
+  it('never emits the CodeMirror property (hollow square) type', async () => {
+    for (const context of ['field', 'parameter']) {
+      suggestions.next = { options: [{ value: 'span' }, { value: 'class_uid', dataType: 'integer' }], context };
+      const result = await source(new CompletionContext(EditorState.create({ doc: '* | timechart ' }), 14, true));
+      for (const o of result!.options) expect(o.type, `${context}:${o.label}`).not.toBe('property');
+    }
+    suggestions.next = { options: [{ value: 'span' }], context: 'parameter' };
+    const result = await source(new CompletionContext(EditorState.create({ doc: '* | timechart ' }), 14, true));
+    expect(result!.options[0].type).toBe('field-param');
+  });
+});
+
+describe('autocomplete glyph styling', () => {
+  it('styles a / # / = glyphs and themes the selected row via --primary-foreground', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const css = readFileSync(join(__dirname, '..', '..', 'index.css'), 'utf8');
+    const theme = readFileSync(join(__dirname, 'codemirror-theme.ts'), 'utf8');
+    expect(css).toMatch(/\.cm-completionIcon-field-alpha::after \{\s*content: "a";/);
+    expect(css).toMatch(/\.cm-completionIcon-field-number::after \{\s*content: "#";/);
+    expect(css).toMatch(/\.cm-completionIcon-property::after \{\s*content: "=";/);
+    expect(css).toMatch(/li\[aria-selected\] \.cm-completionIcon \{\s*color: var\(--primary-foreground\);\s*opacity: 1;/);
+    expect(theme).toContain(`'.cm-completionIcon-field-alpha::after'`);
+    expect(theme).toContain(`'.cm-completionIcon-field-number::after'`);
+    expect(theme).not.toContain('rgba(255, 255, 255');
+  });
+
+  it('classifies ClickHouse/SQL/Rust extended numeric spellings as field-number', async () => {
+    const { fieldCompletionType } = await import('@/lib/field-suggestion-ranking');
+    for (const t of ['Decimal64(4)', 'Decimal128(18)', 'Int256', 'UInt256', 'BIGINT', 'smallint', 'real', 'i128', 'u128', 'Nullable(Decimal32(2))']) {
+      expect(fieldCompletionType(t), t).toBe('field-number');
+    }
   });
 });

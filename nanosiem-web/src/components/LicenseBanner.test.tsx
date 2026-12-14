@@ -57,12 +57,22 @@ test('shows the exact trial countdown and warning boundary', async () => {
   expect(screen.getByText(/14-day expiry warning/)).toBeTruthy();
 });
 
-test('expired trial keeps core access instead of rendering the paid lockout overlay', async () => {
+test('expired trial shows Trial expired, keeps core access, and formats grace dates in UTC', async () => {
   mock.status = trialStatus('locked', 0, 0);
   render(<MemoryRouter><LicenseBanner /></MemoryRouter>);
-  expect(await screen.findByText('Trial — 0 days left')).toBeTruthy();
+  expect(await screen.findByText('Trial expired')).toBeTruthy();
+  expect(screen.queryByText('Trial — 0 days left')).toBeNull();
   expect(screen.getByText(/search, ingest, and all stored data remain available/)).toBeTruthy();
   await waitFor(() => expect(screen.queryByText('Subscription Expired')).toBeNull());
+});
+
+test('trial grace period formats date in UTC and hides Contact nano CTA from non-admins', async () => {
+  mock.status = trialStatus('grace_period', 0, 0);
+  mock.permissions = [];
+  render(<MemoryRouter><LicenseBanner /></MemoryRouter>);
+  expect(await screen.findByText(/Apr 8, 2026 UTC/)).toBeTruthy();
+  expect(screen.queryByText('Contact nano')).toBeNull();
+  expect(screen.getByText(/Ask your administrator/)).toBeTruthy();
 });
 
 test.each([undefined, null] as const)('an active trial with more than 14 days left shows no warning (warning_days=%s)', async (warningDays) => {

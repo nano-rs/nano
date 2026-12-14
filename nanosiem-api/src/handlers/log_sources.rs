@@ -152,6 +152,8 @@ pub async fn create_log_source(
     }
 
     let log_source = state.log_source_service.create(request).await?;
+    // Round 3 #13: nanostore applies the source's timezone to zone-less timestamps.
+    state.spawn_nano_source_timezone_sync();
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::LogSource, LOG_SOURCE_CREATED)
@@ -216,7 +218,13 @@ pub async fn update_log_source(
     // after), so a no-op or repeated update flags and audits nothing, and one
     // request flags at most once (disabling wins over stale alerting off).
     let before = state.log_source_service.get(*id).await?;
+    // Mythos f036: a source-restricted editor may neither modify a log source
+    // it cannot see nor re-point one it can see at a denied source (name /
+    // source_type / match_values). Refused BEFORE the write, as 404.
+    ensure_log_source_in_scope(&before, &auth)?;
+    ensure_log_source_in_scope(&projected_update(&before, &request), &auth)?;
     let log_source = state.log_source_service.update(*id, request).await?;
+    state.spawn_nano_source_timezone_sync();
     let monitoring = monitoring_changes(monitoring_state(&before), monitoring_state(&log_source));
     let removal = deleted_sources::removal_for_transition(
         (before.enabled, before.stale_alert_enabled),
@@ -297,6 +305,7 @@ pub async fn delete_log_source(
         .map(|(_, outcome)| outcome)
         .ok_or_else(|| ApiError::InternalError("the delete recorded no result".to_string()))?;
     outcome?;
+    state.spawn_nano_source_timezone_sync();
 
     Ok(Json(serde_json::json!({"deleted": true})))
 }
@@ -317,12 +326,126 @@ async fn delete_and_audit(
     let client = client.clone();
     let started = state
         .spawn_tracked(async move {
-            let outcomes = task_state.log_source_service.delete_many(ids).await;
+            let is_nanostore = task_state.nano_ocsf.is_some();
+            let mut pre_delete_sources: std::collections::HashMap<uuid::Uuid, LogSource> =
+                std::collections::HashMap::new();
+            let mut scope_denied: Vec<(uuid::Uuid, Result<DeletedLogSource, LogSourceServiceError>)> =
+                Vec::new();
+            // P2-3 & Round 4 P1: Acquire ONE single-connection batch advisory lock across all
+            // requested IDs BEFORE the viewer-scope precheck and hold it through PG delete and
+            // ingest cleanup (O(1) PG pool connections even for 500-ID bulk deletes, eliminating
+            // both pool exhaustion and pre-lock scope-change TOCTOU).
+            let mut batch_lock = None;
+            let mut lock_failed: Vec<(uuid::Uuid, Result<DeletedLogSource, LogSourceServiceError>)> =
+                Vec::new();
+            let ids = if is_nanostore && !ids.is_empty() {
+                match crate::handlers::pipeline_sync::acquire_nanostore_pipeline_locks(
+                    &task_state.log_source_service,
+                    &ids,
+                )
+                .await
+                {
+                    Ok(guard) => {
+                        batch_lock = Some(guard);
+                        ids
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        for id in ids {
+                            lock_failed.push((
+                                id,
+                                Err(LogSourceServiceError::DeploymentFailed(format!(
+                                    "failed to acquire NanoStore pipeline lock for delete: {msg}"
+                                ))),
+                            ));
+                        }
+                        Vec::new()
+                    }
+                }
+            } else {
+                ids
+            };
+            let ids = if is_nanostore && !ids.is_empty() {
+                let viewer_scope = auth.effective_viewer_scope();
+                let mut allowed = Vec::with_capacity(ids.len());
+                for id in ids {
+                    match task_state.log_source_service.get(id).await {
+                        Ok(ls) => {
+                            if !crate::handlers::parsers_forge::log_source_allowed_for_scope(
+                                &ls,
+                                &viewer_scope,
+                            ) {
+                                scope_denied.push((
+                                    id,
+                                    Err(LogSourceServiceError::RepositoryError(
+                                        nanosiem_core::log_sources::LogSourceRepositoryError::NotFound(
+                                            id.to_string(),
+                                        ),
+                                    )),
+                                ));
+                            } else {
+                                pre_delete_sources.insert(id, ls);
+                                allowed.push(id);
+                            }
+                        }
+                        Err(err) => {
+                            // Fail closed (P1-10): never skip viewer-scope enforcement when get() errors.
+                            scope_denied.push((id, Err(err)));
+                        }
+                    }
+                }
+                allowed
+            } else {
+                ids
+            };
+            let mut outcomes = if is_nanostore {
+                if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    task_state
+                        .log_source_service
+                        .delete_many_nanostore(ids)
+                        .await
+                }
+            } else {
+                task_state.log_source_service.delete_many(ids).await
+            };
+            outcomes.extend(lock_failed);
+            outcomes.extend(scope_denied);
             // NAN-5760: a tombstone lets SIEM Health set the source's route
             // keys aside, so whether one was recorded (and for which keys) is
             // part of the delete's audit trail.
             let deleted_ids: Vec<uuid::Uuid> =
                 outcomes.iter().filter(|(_, r)| r.is_ok()).map(|(id, _)| *id).collect();
+            if is_nanostore && !deleted_ids.is_empty() {
+                let deleted_sources: Vec<LogSource> = deleted_ids
+                    .iter()
+                    .filter_map(|id| pre_delete_sources.get(id).cloned())
+                    .collect();
+                let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+                let ingest_urls =
+                    crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(
+                        &task_state.pool,
+                    )
+                    .await;
+                let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+                crate::handlers::pipeline_sync::cleanup_deleted_nanostore_pipelines(
+                    &deleted_sources,
+                    &tenant_id,
+                    &ingest_urls,
+                    token.as_deref(),
+                )
+                .await;
+                let _ = crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_to_ingest(
+                    &task_state.pool,
+                    &task_state.log_source_service,
+                )
+                .await;
+                task_state.spawn_nano_source_timezone_sync();
+            }
+            if let Some(guard) = batch_lock {
+                guard.release().await;
+            }
             let tombstones =
                 nanosiem_core::siem_health::removed_sources::tombstoned_route_keys(&task_state.pool, &deleted_ids)
                     .await
@@ -578,6 +701,9 @@ pub async fn toggle_log_source(
     ensure_permission(&auth, LOG_SOURCES_EDIT)?;
 
     let before = state.log_source_service.get(*id).await?;
+    // Mythos f036: toggling a source the caller cannot see (enabling or
+    // silencing ingestion of a denied source) is refused before the write.
+    ensure_log_source_in_scope(&before, &auth)?;
     let log_source = state
         .log_source_service
         .toggle(*id, request.enabled)
@@ -677,16 +803,49 @@ pub async fn deploy_log_source(
     ensure_permission(&auth, LOG_SOURCES_DEPLOY)?;
     let request = DeployLogSourceRequest::from_body(&body)?;
 
+    let id = *id;
+    let source = state.log_source_service.get(id).await?;
+    if state.nano_ocsf.is_some() {
+        if !crate::handlers::parsers_forge::log_source_allowed_for_scope(
+            &source,
+            &auth.effective_viewer_scope(),
+        ) {
+            return Err(ApiError::NotFound("Log source not found".into()));
+        }
+        crate::handlers::pipeline_sync::ensure_nanostore_supported_source_kind(&source)?;
+        let identity = crate::handlers::pipeline_sync::resolve_pipeline_identity(&source);
+        crate::handlers::pipeline_sync::validate_pipeline_identity_non_privileged(&identity)?;
+        let active = state.log_source_service.get_active_version(id).await?;
+        let (eff_parser, eff_ext_en, eff_ext_vrl) = match &active {
+            Some(v) => (
+                v.parser_vrl.clone(),
+                v.extension_enabled,
+                v.extension_vrl.clone(),
+            ),
+            None => (
+                source.parser_vrl.clone(),
+                source.extension_enabled,
+                source.extension_vrl.clone(),
+            ),
+        };
+        crate::handlers::pipeline_sync::compile_source_to_nanostore_vrl_async(
+            eff_parser,
+            eff_ext_en,
+            eff_ext_vrl,
+        )
+        .await?;
+    }
+
     // Tier enforcement at the draft→active transition (NAN-1920): a draft is
     // exempt from the data-source cap, so activating one via deploy is the point
     // it starts consuming a slot. Enforce here so feeds can't be staged past the
     // limit as drafts and then deployed. Non-draft sources were already counted
     // at create, so re-deploying an active source skips the check.
-    if state.log_source_service.get(*id).await?.lifecycle_status == "draft" {
+    if source.lifecycle_status == "draft" {
         enforce_data_source_limit(&state).await?;
     }
 
-    let id = *id;
+    let deploy_user_id = auth.user_id();
     let system_install = request.unattested_system_install;
     let gate = nanosiem_core::log_sources::OcsfGateInput {
         samples: request.ocsf_sample_logs,
@@ -719,13 +878,110 @@ pub async fn deploy_log_source(
             .log_source_service
             .ensure_ocsf_generation_unchanged(id, &checked)
             .await?;
-        let result = state
-            .log_source_service
-            .deploy_with_progress(id, progress.as_ref())
+        let result = if state.nano_ocsf.is_some() {
+            let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+            let ingest_urls =
+                crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool)
+                    .await;
+            let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+            let sync_store =
+                crate::handlers::pipeline_sync::ServicePipelineSyncStore::new(&state.log_source_service);
+            let expected_updated_at = Some(checked.revision);
+            let expected_parser_sha256 = (checked.outcome
+                != nanosiem_core::log_sources::OcsfGateOutcome::NotRequired)
+                .then_some(checked.parser_sha256.as_str());
+            let res = crate::handlers::pipeline_sync::deploy_nanostore_pipeline(
+                &sync_store,
+                id,
+                &tenant_id,
+                Some(deploy_user_id),
+                expected_updated_at,
+                expected_parser_sha256,
+                &ingest_urls,
+                token.as_deref(),
+                progress.as_ref(),
+            )
             .await?;
+            if res.success {
+                let _ = crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_to_ingest(
+                    &state.pool,
+                    &state.log_source_service,
+                )
+                .await;
+            }
+            res
+        } else {
+            state
+                .log_source_service
+                .deploy_with_progress(id, progress.as_ref())
+                .await?
+        };
+        if result.success {
+            let tenant_id = if state.nano_ocsf.is_some() {
+                crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id()
+            } else {
+                crate::handlers::parsers_forge::derive_tenant_id(&auth)
+            };
+            spawn_post_deploy_fast_backparse(&state, id, &tenant_id).await;
+        }
         Ok(DeployOk::Result(result))
     })
     .await
+}
+
+/// Best-effort non-blocking fast 20-minute back-parse triggered after a manual log-source
+/// deploy or publish in nanostore mode so newly edited VRL immediately refreshes recent events.
+async fn spawn_post_deploy_fast_backparse(
+    state: &AppState,
+    log_source_id: uuid::Uuid,
+    tenant_id: &str,
+) {
+    let ingest_urls =
+        crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
+    if ingest_urls.is_empty() {
+        return;
+    }
+    let Ok(source) = state.log_source_service.get(log_source_id).await else {
+        return;
+    };
+    let source_types =
+        crate::handlers::backparse_jobs::collect_log_source_backparse_types(&source);
+    if source_types.is_empty() {
+        return;
+    }
+    let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+    let tenant_id = tenant_id.to_string();
+    tokio::spawn(async move {
+        let summary = crate::handlers::backparse_jobs::run_fast_recent_backparse(
+            &ingest_urls,
+            token.as_deref(),
+            &tenant_id,
+            &source_types,
+            crate::handlers::backparse_jobs::DEFAULT_FAST_BACKPARSE_WINDOW_MINS,
+            crate::handlers::backparse_jobs::DEFAULT_FAST_BACKPARSE_MAX_ROWS,
+        )
+        .await;
+        if let Some(err) = summary.error.as_deref() {
+            tracing::warn!(
+                log_source_id = %log_source_id,
+                tenant_id = %tenant_id,
+                source_types = ?source_types,
+                error = %err,
+                "Post-deploy fast 20-min backparse encountered error (non-blocking)"
+            );
+        } else if summary.rows_reparsed > 0 || summary.segments_replaced > 0 {
+            tracing::info!(
+                log_source_id = %log_source_id,
+                tenant_id = %tenant_id,
+                source_types = ?source_types,
+                rows_reparsed = summary.rows_reparsed,
+                rows_reclassified = summary.rows_reclassified,
+                segments_replaced = summary.segments_replaced,
+                duration_ms = summary.duration_ms,
+                "Post-deploy fast 20-min backparse completed"
+            );
+        }
+    });
 }
 
 /// Undeploy a log source from Vector
@@ -758,17 +1014,53 @@ pub async fn undeploy_log_source(
     ensure_permission(&auth, LOG_SOURCES_DEPLOY)?;
 
     // 404 before a job exists for a source that does not.
-    state.log_source_service.get(*id).await?;
+    let source = state.log_source_service.get(*id).await?;
+    if state.nano_ocsf.is_some() {
+        if !crate::handlers::parsers_forge::log_source_allowed_for_scope(
+            &source,
+            &auth.effective_viewer_scope(),
+        ) {
+            return Err(ApiError::NotFound("Log source not found".into()));
+        }
+        crate::handlers::pipeline_sync::ensure_nanostore_supported_source_kind(&source)?;
+    }
 
     let id = *id;
     let flag_auth = auth.clone();
     let flag_client = client.clone();
     let audit = DeployAudit { action: LOG_SOURCE_UNDEPLOYED, auth: auth.clone(), client, extra: None, late_extra: None };
     run_deploy_job(&state, audit, DeployJobKind::Undeploy, Some(id), wait.wait, request_started, move |state, progress| async move {
-        let result = state
-            .log_source_service
-            .undeploy_with_progress(id, progress.as_ref())
+        let result = if state.nano_ocsf.is_some() {
+            let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+            let ingest_urls =
+                crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool)
+                    .await;
+            let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+            let sync_store =
+                crate::handlers::pipeline_sync::ServicePipelineSyncStore::new(&state.log_source_service);
+            let res = crate::handlers::pipeline_sync::undeploy_nanostore_pipeline(
+                &sync_store,
+                id,
+                &tenant_id,
+                &ingest_urls,
+                token.as_deref(),
+                progress.as_ref(),
+            )
             .await?;
+            if res.success {
+                let _ = crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_to_ingest(
+                    &state.pool,
+                    &state.log_source_service,
+                )
+                .await;
+            }
+            res
+        } else {
+            state
+                .log_source_service
+                .undeploy_with_progress(id, progress.as_ref())
+                .await?
+        };
         // NAN-5785: undeploying disables the source; its live stale alert is
         // flagged (attributed, left open) like any other disable. The flag only
         // escalates, so undeploying an already-disabled source sends nothing.
@@ -838,9 +1130,18 @@ pub async fn get_log_source_health(
     // same response an allowed-but-idle source produces. The config row itself
     // stays listable, so this deliberately does NOT 404 (that would be a new
     // existence signal on a resource the caller can already enumerate).
+    let scope = auth.effective_viewer_scope();
+    if let Some(ref nano) = state.nano_ocsf {
+        let log_source = state.log_source_service.get(*id).await?;
+        let health = nano
+            .for_tenant(auth.explicit_tenant_id())
+            .log_source_health(&log_source, &scope, chrono::Utc::now());
+        return Ok(Json(health));
+    }
+
     let health = state
         .log_source_service
-        .get_health(*id, &auth.effective_viewer_scope())
+        .get_health(*id, &scope)
         .await?;
     Ok(Json(health))
 }
@@ -874,9 +1175,33 @@ pub async fn get_all_ingestion_history(
 
     // NAN-2059: same boundary as per-source health — denied source types are
     // omitted from the per-source ingestion series entirely.
+    let scope = auth.effective_viewer_scope();
+    if let Some(ref nano) = state.nano_ocsf {
+        let hours = params.hours.unwrap_or(24).clamp(1, 24 * 365);
+        let (counts, _) = nano
+            .for_tenant(auth.explicit_tenant_id())
+            .hourly_source_counts(None, hours, chrono::Utc::now(), &scope)
+            .await
+            .map_err(|e| ApiError::InternalError(e.to_string()))?;
+        let mut history: Vec<IngestionHistoryPoint> = counts
+            .into_iter()
+            .map(|c| IngestionHistoryPoint {
+                source_type: c.route_key,
+                timestamp: c.hour,
+                count: c.events,
+            })
+            .collect();
+        history.sort_by(|a, b| {
+            a.timestamp
+                .cmp(&b.timestamp)
+                .then_with(|| a.source_type.cmp(&b.source_type))
+        });
+        return Ok(Json(history));
+    }
+
     let history = state
         .log_source_service
-        .get_all_ingestion_history(params.hours, &auth.effective_viewer_scope())
+        .get_all_ingestion_history(params.hours, &scope)
         .await?;
     Ok(Json(history))
 }
@@ -1139,12 +1464,18 @@ async fn test_vrl_live_inner(
         .await
         .map_err(refused)?;
 
-    let limit = request.limit.unwrap_or(10);
+    let limit = request.limit.unwrap_or(10).clamp(1, 20);
     let service = state.log_source_service.clone();
     let scope = auth.effective_viewer_scope();
+    let nano = state
+        .nano_ocsf
+        .as_ref()
+        .map(|n| n.for_tenant(auth.explicit_tenant_id()));
     let results = run_admitted(permit, nanosiem_core::parsers::test_sandbox::admitted(async move {
-        service
-            .test_vrl_live(
+        if let Some(nano) = nano {
+            test_vrl_live_nanostore(
+                &nano,
+                &service,
                 &request.vrl_code,
                 request.current_vrl.as_deref(),
                 &request.source_type,
@@ -1152,10 +1483,164 @@ async fn test_vrl_live_inner(
                 &scope,
             )
             .await
+        } else {
+            service
+                .test_vrl_live(
+                    &request.vrl_code,
+                    request.current_vrl.as_deref(),
+                    &request.source_type,
+                    limit,
+                    &scope,
+                )
+                .await
+        }
     }))
     .await?
     .map_err(parser_test_error)?;
     Ok(Json(results))
+}
+
+/// Extract the best raw sample representation from a `nanostore` OCSF event row:
+/// prefers `raw_data`, then `message`, falling back to the compact JSON event.
+pub(crate) fn extract_nanostore_sample_text(row: &serde_json::Value) -> Option<String> {
+    if let Some(raw) = row
+        .get("raw_data")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(raw.to_string());
+    }
+    if let Some(msg) = row
+        .get("message")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(msg.to_string());
+    }
+    serde_json::to_string(row).ok().filter(|s| !s.is_empty())
+}
+
+/// Fetch recent raw sample events for `source_type` from `nanostore` over the
+/// last 24 hours, strictly honoring the caller's per-source RBAC [`ScopeSet`].
+///
+/// A denied `source_type` yields zero rows and returns the same "No events found"
+/// error as an empty source (no existence oracle).
+pub(crate) async fn fetch_nanostore_recent_samples(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    source_type: &str,
+    limit: usize,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<Vec<String>, LogSourceServiceError> {
+    fetch_nanostore_recent_samples_for_keys(nano, &[source_type], limit, scope).await
+}
+
+/// Fetch recent raw sample events across all `route_keys` aliases of a log source
+/// using OCSF `metadata.log_source="..." OR ...` from `nano/spool` over the last 24h.
+pub(crate) async fn fetch_nanostore_recent_samples_for_keys(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    route_keys: &[&str],
+    limit: usize,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<Vec<String>, LogSourceServiceError> {
+    let limit = limit.clamp(1, 100);
+    let query = nanostore_samples_query(route_keys);
+    if query.is_empty() {
+        // Never an unfiltered read: a blank key would match every source.
+        return Err(LogSourceServiceError::InvalidSourceType(
+            "metadata.log_source is required to fetch recent samples".to_string(),
+        ));
+    }
+    let now = chrono::Utc::now();
+    let start = now - chrono::Duration::hours(24);
+    let request = nanosiem_core::search::SearchRequest {
+        query,
+        time_range: nanosiem_core::search::TimeRangeInput::new(start, now),
+        limit: Some(limit),
+        offset: Some(0),
+        include_sql: Some(false),
+        skip_histogram: true,
+        skip_field_stats: true,
+        use_cache: false,
+        table_view: false,
+        request_id: None,
+        async_mode: false,
+        priority: None,
+        dataset: None,
+    };
+
+    let response = nano.execute_search(&request, scope).await.map_err(|e| {
+        LogSourceServiceError::InvalidVrl(format!(
+            "Failed to fetch recent sample events from nano/spool: {}",
+            e
+        ))
+    })?;
+
+    let samples: Vec<String> = response
+        .results
+        .iter()
+        .filter_map(extract_nanostore_sample_text)
+        .take(limit)
+        .collect();
+
+    if samples.is_empty() {
+        let label = route_keys
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(LogSourceServiceError::InvalidSourceType(format!(
+            "No events found for metadata.log_source '{}' in the last 24 hours",
+            label
+        )));
+    }
+
+    Ok(samples)
+}
+
+/// The OCSF nPL filter for recent samples of one or more route keys:
+/// `metadata.log_source="a" OR metadata.log_source="b"`. Empty and duplicate
+/// keys are dropped; values are quote-escaped.
+pub(crate) fn nanostore_samples_query(route_keys: &[&str]) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    route_keys
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty() && seen.insert(k.to_lowercase()))
+        .map(|k| {
+            let escaped = k.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("metadata.log_source=\"{escaped}\"")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+async fn test_vrl_live_nanostore(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    service: &nanosiem_core::log_sources::LogSourceService,
+    new_vrl: &str,
+    current_vrl: Option<&str>,
+    source_type: &str,
+    limit: usize,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<Vec<LiveTestResult>, LogSourceServiceError> {
+    let samples = fetch_nanostore_recent_samples(nano, source_type, limit.clamp(1, 20), scope).await?;
+    let distinct_current = current_vrl.filter(|vrl| !vrl.trim().is_empty() && *vrl != new_vrl);
+
+    let mut results = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let new_parse = service.test_vrl_chain_ocsf(new_vrl, None, &sample).await?;
+        let current_parse = match distinct_current {
+            Some(vrl) => Some(service.test_vrl_chain_ocsf(vrl, None, &sample).await?),
+            None => None,
+        };
+        results.push(LiveTestResult {
+            input: sample,
+            new_parse,
+            current_parse,
+        });
+    }
+    Ok(results)
 }
 
 /// Retry-After for a refused parser test.
@@ -1200,7 +1685,48 @@ pub async fn deploy_all_log_sources(
     ensure_permission(&auth, LOG_SOURCES_DEPLOY)?;
 
     let audit = DeployAudit { action: LOG_SOURCE_DEPLOY_ALL, auth: auth.clone(), client, extra: None, late_extra: None };
+    let deploy_all_auth = auth.clone();
     run_deploy_job(&state, audit, DeployJobKind::DeployAll, None, wait.wait, request_started, move |state, progress| async move {
+        if state.nano_ocsf.is_some() {
+            progress.phase(DeployPhase::Promoting);
+            let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+            let ingest_urls =
+                crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool)
+                    .await;
+            if ingest_urls.is_empty() {
+                return Err(ApiError::ServiceUnavailable(
+                    "No NanoStore ingest nodes configured (NANO_OCSF_INGEST_URLS / NANO_OCSF_INGEST_URL)"
+                        .to_string(),
+                ));
+            }
+            let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+            let viewer_scope = deploy_all_auth.effective_viewer_scope();
+            let sync_store =
+                crate::handlers::pipeline_sync::ServicePipelineSyncStore::new(&state.log_source_service);
+            let report =
+                crate::handlers::pipeline_sync::reconcile_nanostore_pipelines_to_ingest_with_pool(
+                    &sync_store,
+                    &tenant_id,
+                    &ingest_urls,
+                    token.as_deref(),
+                    Some(&viewer_scope),
+                    Some(&state.pool),
+                )
+                .await?;
+            if report.failed_operations > 0 {
+                return Err(ApiError::ServiceUnavailable(format!(
+                    "NanoStore pipeline deploy-all had {} failed operation(s) across {} eligible pipeline(s)",
+                    report.failed_operations, report.eligible_pipelines
+                )));
+            }
+            return Ok(DeployOk::Done(
+                serde_json::json!({
+                    "deployed": true,
+                    "nanostore_report": report,
+                }),
+                "All enabled NanoStore pipelines deployed".to_string(),
+            ));
+        }
         state
             .log_source_service
             .deploy_all_with_progress(progress.as_ref())
@@ -1426,6 +1952,37 @@ pub async fn publish_log_source(
 
     let request = PublishLogSourceRequest::from_body(&body)?;
     let id = *id;
+    let source = state.log_source_service.get(id).await?;
+    if state.nano_ocsf.is_some() {
+        if !crate::handlers::parsers_forge::log_source_allowed_for_scope(
+            &source,
+            &auth.effective_viewer_scope(),
+        ) {
+            return Err(ApiError::NotFound("Log source not found".into()));
+        }
+        crate::handlers::pipeline_sync::ensure_nanostore_supported_source_kind(&source)?;
+        let identity = crate::handlers::pipeline_sync::resolve_pipeline_identity(&source);
+        crate::handlers::pipeline_sync::validate_pipeline_identity_non_privileged(&identity)?;
+        if let Some(expected) = request.expected_updated_at {
+            if source.updated_at != expected {
+                return Err(LogSourceServiceError::RepositoryError(
+                    nanosiem_core::log_sources::LogSourceRepositoryError::StaleVersion(id),
+                )
+                .into());
+            }
+        }
+        // Fail closed with HTTP 422 (`NANOSTORE_UNSUPPORTED_PIPE_STAGE`) BEFORE creating any
+        // version, enabling the source, or queueing a deploy job.
+        crate::handlers::pipeline_sync::compile_source_to_nanostore_vrl_async(
+            source.parser_vrl.clone(),
+            source.extension_enabled,
+            source.extension_vrl.clone(),
+        )
+        .await?;
+        if source.lifecycle_status == "draft" {
+            enforce_data_source_limit(&state).await?;
+        }
+    }
     let gate = nanosiem_core::log_sources::OcsfGateInput {
         samples: request.ocsf_sample_logs,
         acknowledge_unattested: request.acknowledge_unattested,
@@ -1460,10 +2017,47 @@ pub async fn publish_log_source(
         if checked.outcome == nanosiem_core::log_sources::OcsfGateOutcome::Unattested {
             audit_unattested_go_live(&state, &auth, &client, id, "publish", false);
         }
-        let result = state
-            .log_source_service
-            .publish_with_progress(id, Some(user_id), Some(checked.revision), progress.as_ref())
+        let result = if state.nano_ocsf.is_some() {
+            let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+            let ingest_urls =
+                crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool)
+                    .await;
+            let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+            let sync_store =
+                crate::handlers::pipeline_sync::ServicePipelineSyncStore::new(&state.log_source_service);
+            let res = crate::handlers::pipeline_sync::publish_nanostore_pipeline(
+                &sync_store,
+                id,
+                &tenant_id,
+                Some(user_id),
+                Some(checked.revision),
+                &ingest_urls,
+                token.as_deref(),
+                progress.as_ref(),
+            )
             .await?;
+            if res.success {
+                let _ = crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_to_ingest(
+                    &state.pool,
+                    &state.log_source_service,
+                )
+                .await;
+            }
+            res
+        } else {
+            state
+                .log_source_service
+                .publish_with_progress(id, Some(user_id), Some(checked.revision), progress.as_ref())
+                .await?
+        };
+        if result.success {
+            let tenant_id = if state.nano_ocsf.is_some() {
+                crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id()
+            } else {
+                crate::handlers::parsers_forge::derive_tenant_id(&auth)
+            };
+            spawn_post_deploy_fast_backparse(&state, id, &tenant_id).await;
+        }
         Ok(DeployOk::Result(result))
     })
     .await
@@ -1493,10 +2087,51 @@ pub async fn revert_log_source_version(
 ) -> Result<Json<LogSourceVersion>, ApiError> {
     ensure_permission(&auth, LOG_SOURCES_DEPLOY)?;
 
-    let version = state
-        .log_source_service
-        .revert_to_version(*id, version_id, Some(auth.user_id()))
+    let (version, promoted_live) = if state.nano_ocsf.is_some() {
+        let source = state.log_source_service.get(*id).await?;
+        if !crate::handlers::parsers_forge::log_source_allowed_for_scope(
+            &source,
+            &auth.effective_viewer_scope(),
+        ) {
+            return Err(ApiError::NotFound("Log source not found".into()));
+        }
+        let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+        let ingest_urls =
+            crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool)
+                .await;
+        let token = crate::handlers::parsers_forge::resolve_internal_control_token();
+        let sync_store =
+            crate::handlers::pipeline_sync::ServicePipelineSyncStore::new(&state.log_source_service);
+        let reverted = crate::handlers::pipeline_sync::revert_nanostore_pipeline(
+            &sync_store,
+            *id,
+            version_id,
+            &tenant_id,
+            Some(auth.user_id()),
+            &ingest_urls,
+            token.as_deref(),
+        )
         .await?;
+        if reverted.1 {
+            let _ = crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_to_ingest(
+                &state.pool,
+                &state.log_source_service,
+            )
+            .await;
+        }
+        reverted
+    } else {
+        let version = state
+            .log_source_service
+            .revert_to_version(*id, version_id, Some(auth.user_id()))
+            .await?;
+        (version, false)
+    };
+
+    if promoted_live {
+        let tenant_id = crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id();
+        spawn_post_deploy_fast_backparse(&state, *id, &tenant_id).await;
+    }
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::LogSource, LOG_SOURCE_REVERTED)
@@ -1652,6 +2287,128 @@ impl LogSourcesApiDoc {
         utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
     )> {
         vec![]
+    }
+}
+
+/// Mythos f036: the per-source scope gate every by-id log-source mutation
+/// applies (deploy / undeploy / publish / revert / delete already did; update
+/// and toggle did not). Denied and missing render identically (404) so the
+/// route is not an existence oracle for restricted sources.
+fn ensure_log_source_in_scope(source: &LogSource, auth: &AuthContext) -> Result<(), ApiError> {
+    if crate::handlers::parsers_forge::log_source_allowed_for_scope(
+        source,
+        &auth.effective_viewer_scope(),
+    ) {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound("Log source not found".into()))
+    }
+}
+
+/// The routing identity a log source would have after `request` is applied —
+/// the fields `log_source_allowed_for_scope` keys on.
+fn projected_update(before: &LogSource, request: &UpdateLogSource) -> LogSource {
+    let mut after = before.clone();
+    if let Some(ref name) = request.name {
+        after.name = name.clone();
+    }
+    if let Some(ref source_type) = request.source_type {
+        after.source_type = source_type.clone();
+    }
+    if let Some(ref match_values) = request.match_values {
+        after.match_values = Some(match_values.clone());
+    }
+    after
+}
+
+#[cfg(test)]
+mod f036_scope_tests {
+    use super::*;
+    use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
+    use nanosiem_core::auth::{ScopeSet, TokenClaims};
+
+    #[test]
+    fn nanostore_samples_query_is_ocsf_and_ors_every_key() {
+        assert_eq!(nanostore_samples_query(&["pan_traffic"]), r#"metadata.log_source="pan_traffic""#);
+        assert_eq!(
+            nanostore_samples_query(&["a", " A ", "", "b\"x"]),
+            r#"metadata.log_source="a" OR metadata.log_source="b\"x""#
+        );
+        assert!(!nanostore_samples_query(&["x"]).contains("source_type="));
+        assert_eq!(nanostore_samples_query(&["  "]), "");
+    }
+
+    fn source(name: &str, source_type: &str) -> LogSource {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "name": name,
+            "description": null,
+            "source_type": source_type,
+            "parser_vrl": "",
+            "output_fields": null,
+            "category": null, "vendor": null, "product": null, "icon": null, "color": null,
+            "match_field": null, "match_pattern": null, "match_values": null,
+            "validated": true, "validation_error": null,
+            "deployed": true, "deployed_at": null, "enabled": true,
+            "lifecycle_status": "active",
+            "stale_alert_enabled": false, "stale_threshold_minutes": 60,
+            "sampling_ratio": null, "sampling_exclude_condition": null,
+            "source_parser_repository_id": null, "source_parser_path": null,
+            "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(),
+        }))
+        .expect("log source fixture")
+    }
+
+    fn editor(denied: &[&str]) -> AuthContext {
+        let mut auth = AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: DEFAULT_TOKEN_ISSUER.to_string(),
+            aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+            sub: uuid::Uuid::now_v7(),
+            roles: vec![],
+            permissions: vec![
+                LOG_SOURCES_EDIT.to_string(),
+                nanosiem_core::auth::permissions::AUDIT_VIEW.to_string(),
+            ],
+            exp: i64::MAX,
+            iat: 0,
+            jti: uuid::Uuid::now_v7(),
+            purpose: "access".to_string(),
+        });
+        auth.denied_sources =
+            ScopeSet::from_denied(denied.iter().map(|s| s.to_string()).collect());
+        auth
+    }
+
+    #[test]
+    fn f036_update_and_toggle_of_a_denied_source_are_404() {
+        let hr = source("hr_payroll", "hr_payroll");
+        let err = ensure_log_source_in_scope(&hr, &editor(&["hr_payroll"])).unwrap_err();
+        assert!(matches!(err, ApiError::NotFound(_)));
+    }
+
+    #[test]
+    fn f036_update_cannot_repoint_a_visible_source_at_a_denied_one() {
+        let auth = editor(&["hr_payroll"]);
+        let web = source("web_proxy", "web_proxy");
+        assert!(ensure_log_source_in_scope(&web, &auth).is_ok());
+        let mut req: UpdateLogSource =
+            serde_json::from_value(serde_json::json!({})).expect("empty update");
+        req.source_type = Some("hr_payroll".to_string());
+        let projected = projected_update(&web, &req);
+        assert!(matches!(
+            ensure_log_source_in_scope(&projected, &auth),
+            Err(ApiError::NotFound(_))
+        ));
+        req.source_type = None;
+        req.name = Some("HR_Payroll".to_string());
+        assert!(ensure_log_source_in_scope(&projected_update(&web, &req), &auth).is_err());
+    }
+
+    #[test]
+    fn f036_unrestricted_editor_is_unaffected() {
+        let hr = source("hr_payroll", "hr_payroll");
+        assert!(ensure_log_source_in_scope(&hr, &editor(&[])).is_ok());
     }
 }
 

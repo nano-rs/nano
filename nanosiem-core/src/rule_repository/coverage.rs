@@ -100,6 +100,11 @@ pub struct CoverageAnalyzer {
     /// source, not that it has no fields. Never returned directly — always
     /// filtered through the calling principal's scope.
     available_fields: HashMap<String, HashSet<String>>,
+    /// True once `available_fields` has been populated (either via ClickHouse
+    /// or via an external inventory such as `nanostore`), even if the tenant
+    /// currently has zero ingested sources. Prevents `preview_import` from
+    /// falling back to ClickHouse when an external store legitimately has no data.
+    inventory_populated: bool,
 }
 
 impl CoverageAnalyzer {
@@ -113,7 +118,31 @@ impl CoverageAnalyzer {
             dual_pool,
             profile,
             available_fields: HashMap::new(),
+            inventory_populated: false,
         }
+    }
+
+    /// Populate the raw, unscoped inventory from an external telemetry backend
+    /// (such as `nanostore`) using schema field names per `source_type`.
+    ///
+    /// Each field name is mapped through [`field_census::census_key`] under the
+    /// active schema profile so coverage checks compare against the same census
+    /// keys as ClickHouse refreshes.
+    pub fn set_available_fields_from_field_names(
+        &mut self,
+        fields_by_source: HashMap<String, HashSet<String>>,
+    ) {
+        self.available_fields.clear();
+        for (source_type, raw_fields) in fields_by_source {
+            let mut census = HashSet::new();
+            for field in raw_fields {
+                if let Some(key) = field_census::census_key(self.profile.as_ref(), &field) {
+                    census.insert(key);
+                }
+            }
+            self.available_fields.insert(source_type, census);
+        }
+        self.inventory_populated = true;
     }
 
     /// Get available source types from logs (all time)
@@ -196,6 +225,7 @@ impl CoverageAnalyzer {
             self.available_fields.insert(source_type, census);
         }
 
+        self.inventory_populated = true;
         info!(
             "Refreshed available source types: {} found, {} with a field census",
             self.available_fields.len(),
@@ -210,7 +240,7 @@ impl CoverageAnalyzer {
     /// evaluated against the RAW cache, not a scoped view — otherwise a caller
     /// denied every cached source would re-scan ClickHouse on every request.
     pub fn is_inventory_empty(&self) -> bool {
-        self.available_fields.is_empty()
+        !self.inventory_populated && self.available_fields.is_empty()
     }
 
     /// Get list of source types that have logs, filtered to what `access` allows.

@@ -77,6 +77,19 @@ impl SearchService {
         artifact_scope: &crate::auth::ArtifactScope,
         query_id: &str,
     ) -> Result<Vec<serde_json::Value>, SearchError> {
+        for cmd in prevalence_commands {
+            if let Some(unsupported) = cmd
+                .conditions
+                .iter()
+                .find(|c| !c.field.is_clickhouse_supported())
+            {
+                return Err(SearchError::PrevalenceError(format!(
+                    "`prevalence {}` is only supported on NanoStore (nano-spool); ClickHouse prevalence filters support hash_prevalence, domain_prevalence, hash_first_seen, and domain_first_seen.",
+                    unsupported.field.as_str()
+                )));
+            }
+        }
+
         let prevalence_service = match &self.prevalence_service {
             Some(service) => service,
             None => {
@@ -150,6 +163,12 @@ impl SearchService {
         time_window: PrevalenceTimeWindow,
         artifact_scope: &crate::auth::ArtifactScope,
     ) -> Result<Vec<serde_json::Value>, SearchError> {
+        if !field.is_clickhouse_supported() {
+            return Err(SearchError::PrevalenceError(format!(
+                "`prevalence {}` is only supported on NanoStore (nano-spool); ClickHouse prevalence filters support hash_prevalence, domain_prevalence, hash_first_seen, and domain_first_seen.",
+                field.as_str()
+            )));
+        }
         if results.is_empty() {
             return Ok(results);
         }
@@ -963,6 +982,11 @@ impl SearchService {
                 hash_points: Vec::new(),
                 domain_points: Vec::new(),
                 ip_points: Vec::new(),
+                registered_domain_points: Vec::new(),
+                src_ip_points: Vec::new(),
+                web_src_ip_points: Vec::new(),
+                process_points: Vec::new(),
+                parent_child_points: Vec::new(),
                 rarity_threshold: 3,
                 product_state: None,
             });
@@ -1071,6 +1095,11 @@ impl SearchService {
                 hash_points,
                 domain_points,
                 ip_points,
+                registered_domain_points: Vec::new(),
+                src_ip_points: Vec::new(),
+                web_src_ip_points: Vec::new(),
+                process_points: Vec::new(),
+                parent_child_points: Vec::new(),
                 rarity_threshold: config.rarity_threshold,
                 product_state: Some(state),
             })
@@ -1080,6 +1109,11 @@ impl SearchService {
                 hash_points: Vec::new(),
                 domain_points: Vec::new(),
                 ip_points: Vec::new(),
+                registered_domain_points: Vec::new(),
+                src_ip_points: Vec::new(),
+                web_src_ip_points: Vec::new(),
+                process_points: Vec::new(),
+                parent_child_points: Vec::new(),
                 rarity_threshold: 3,
                 product_state: None,
             })
@@ -1236,9 +1270,22 @@ pub(crate) fn prevalence_passes_filter(
 pub(crate) fn prevalence_filter_kind(field: &PrevalenceField) -> ArtifactKind {
     match field {
         PrevalenceField::HashPrevalence | PrevalenceField::HashFirstSeen => ArtifactKind::Hash,
-        PrevalenceField::DomainPrevalence | PrevalenceField::DomainFirstSeen => {
-            ArtifactKind::Domain
-        }
+        PrevalenceField::DomainPrevalence
+        | PrevalenceField::DomainFirstSeen
+        | PrevalenceField::RegisteredDomainPrevalence
+        | PrevalenceField::RegisteredDomainFirstSeen => ArtifactKind::Domain,
+        PrevalenceField::IpPrevalence
+        | PrevalenceField::IpFirstSeen
+        | PrevalenceField::SrcIpPrevalence
+        | PrevalenceField::SrcIpFirstSeen
+        | PrevalenceField::WebSrcIpPrevalence
+        | PrevalenceField::WebSrcIpFirstSeen => ArtifactKind::Ip,
+        // Spool-only process variants are rejected by `is_clickhouse_supported()` before
+        // ClickHouse filtering ever reaches this helper.
+        PrevalenceField::ProcessPrevalence
+        | PrevalenceField::ProcessFirstSeen
+        | PrevalenceField::ParentChildPrevalence
+        | PrevalenceField::ParentChildFirstSeen => ArtifactKind::Hash,
     }
 }
 
@@ -1283,6 +1330,23 @@ pub(crate) fn prevalence_filter_condition_to_sql(
     let prefix = match cond.field {
         PrevalenceField::HashPrevalence | PrevalenceField::HashFirstSeen => "_hp",
         PrevalenceField::DomainPrevalence | PrevalenceField::DomainFirstSeen => "_dp",
+        PrevalenceField::RegisteredDomainPrevalence
+        | PrevalenceField::RegisteredDomainFirstSeen
+        | PrevalenceField::IpPrevalence
+        | PrevalenceField::IpFirstSeen
+        | PrevalenceField::SrcIpPrevalence
+        | PrevalenceField::SrcIpFirstSeen
+        | PrevalenceField::WebSrcIpPrevalence
+        | PrevalenceField::WebSrcIpFirstSeen
+        | PrevalenceField::ProcessPrevalence
+        | PrevalenceField::ProcessFirstSeen
+        | PrevalenceField::ParentChildPrevalence
+        | PrevalenceField::ParentChildFirstSeen => {
+            return Err(SearchError::PrevalenceError(format!(
+                "`prevalence {}` is only supported on NanoStore (nano-spool); ClickHouse prevalence filters support hash_prevalence, domain_prevalence, hash_first_seen, and domain_first_seen.",
+                cond.field.as_str()
+            )));
+        }
     };
     let op = match cond.operator {
         PrevalenceOperator::Lt => "<",

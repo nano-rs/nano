@@ -15,7 +15,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const perms = vi.hoisted(() => ({ granted: null as Set<string> | null }));
-const calls = vi.hoisted(() => ({ listFeeds: vi.fn(), listSpecs: vi.fn(), create: vi.fn(), plan: vi.fn(), setEnabled: vi.fn(), adoptSpec: vi.fn() }));
+const calls = vi.hoisted(() => ({ listFeeds: vi.fn(), listSpecs: vi.fn(), create: vi.fn(), plan: vi.fn(), setEnabled: vi.fn(), adoptSpec: vi.fn(), checkpoints: vi.fn() }));
 vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ hasPermission: (p: string) => perms.granted === null || perms.granted.has(p) }),
 }));
@@ -32,7 +32,7 @@ vi.mock('@/lib/api', () => ({
     constructor(message: string, public code = 'ERROR', public details?: unknown) { super(message); }
   },
   api: {
-    connectorFeeds: { list: calls.listFeeds, listSpecs: calls.listSpecs, create: calls.create, plan: calls.plan, setEnabled: calls.setEnabled, adoptSpec: calls.adoptSpec },
+    connectorFeeds: { list: calls.listFeeds, listSpecs: calls.listSpecs, create: calls.create, plan: calls.plan, setEnabled: calls.setEnabled, adoptSpec: calls.adoptSpec, get: calls.checkpoints },
     listCredentials: async () => ({
       credentials: [
         { id: 'cred_okta', name: 'Okta token', provider: 'okta', active_version: 2, created_at: '', updated_at: '' },
@@ -74,7 +74,7 @@ function renderPage() {
 
 it('renders as the Pull feeds tab with each feed credential masked and rotatable in place', async () => {
   renderPage();
-  expect(screen.getByRole('link', { name: 'Pull feeds' }).getAttribute('aria-current')).toBe('page');
+  expect(screen.getByRole('link', { name: '3rd-Party Feeds' }).getAttribute('aria-current')).toBe('page');
   const region = await screen.findByTestId('pull-feeds-region');
   const row = (await within(region).findByText('Okta prod')).closest('tr') as HTMLElement;
   expect(await within(row).findByText('Okta token')).toBeTruthy();
@@ -83,22 +83,20 @@ it('renders as the Pull feeds tab with each feed credential masked and rotatable
   expect(await screen.findByRole('button', { name: /Rotate & activate v3/ })).toBeTruthy();
 });
 
-it('manages connector credentials only, with no standalone add (secrets are entered with the feed)', async () => {
+it('keeps the bottom credentials table off 3rd-Party Feeds and links to Credentials instead', async () => {
   renderPage();
-  const store = await screen.findByTestId('credentials-manager');
-  expect(await within(store).findByText('Okta token')).toBeTruthy();
-  expect(within(store).queryByText('AWS prod')).toBeNull();
-  expect(within(store).queryByRole('button', { name: /Add credential/ })).toBeNull();
+  await screen.findByTestId('pull-feeds-region');
+  expect(screen.queryByTestId('credentials-manager')).toBeNull();
+  expect(screen.getByRole('link', { name: /Saved credentials/ }).getAttribute('href')).toBe('/ingestion/log-sources/credentials?tab=secrets');
 });
 
-it('opens for a credentials-only role with the connector credentials and no feed list (NAN-4941 review P1)', async () => {
+it('directs a credentials-only role without log_sources:view to the Credentials tab', async () => {
   perms.granted = new Set(['credentials:view', 'credentials:rotate']);
   renderPage();
-  expect(screen.getByRole('link', { name: 'Pull feeds' }).getAttribute('aria-current')).toBe('page');
-  const store = await screen.findByTestId('credentials-manager');
-  expect(await within(store).findByText('Okta token')).toBeTruthy();
   expect(screen.queryByTestId('pull-feeds-region')).toBeNull();
+  expect(screen.queryByTestId('credentials-manager')).toBeNull();
   expect(screen.queryByRole('button', { name: /New pull feed/ })).toBeNull();
+  expect(screen.getAllByRole('link', { name: 'Credentials' })[0].getAttribute('href')).toBe('/ingestion/log-sources/credentials');
   expect(calls.listFeeds).not.toHaveBeenCalled();
 });
 
@@ -377,4 +375,29 @@ it('shows that setting up log sources can take a few minutes while it runs', asy
   expect(progress.getAttribute('role')).toBe('status');
   finish({ id: 'cfeed_9', credential_id: null, log_sources: [] });
   await vi.waitFor(() => expect(screen.queryByTestId('feed-setup-progress')).toBeNull());
+});
+
+it('surfaces specsQuery error banner with Retry and disables New pull feed', async () => {
+  calls.listSpecs.mockRejectedValueOnce(new Error('connector catalog offline'));
+  renderPage();
+  const alert = await screen.findByTestId('connector-specs-error');
+  expect(alert.textContent).toContain('connector catalog offline');
+  const addBtn = screen.getByRole('button', { name: /New pull feed/ }) as HTMLButtonElement;
+  expect(addBtn.disabled).toBe(true);
+
+  calls.listSpecs.mockResolvedValueOnce([identitySpec]);
+  fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+  await vi.waitFor(() => expect(screen.queryByTestId('connector-specs-error')).toBeNull());
+});
+
+it('shows checkpoint error state with Retry in ResetDialog instead of false empty state', async () => {
+  calls.checkpoints.mockRejectedValueOnce(new Error('checkpoint store unavailable'));
+  renderPage();
+  const region = await screen.findByTestId('pull-feeds-region');
+  const row = (await within(region).findByText('Okta prod')).closest('tr') as HTMLElement;
+  fireEvent.click(within(row).getByRole('button', { name: /Reset/ }));
+
+  const errAlert = await screen.findByTestId('reset-dialog-error');
+  expect(errAlert.textContent).toContain('checkpoint store unavailable');
+  expect(screen.queryByText(/No checkpoints yet/)).toBeNull();
 });

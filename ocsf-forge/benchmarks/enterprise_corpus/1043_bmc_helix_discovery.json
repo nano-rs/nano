@@ -1,0 +1,26 @@
+{
+  "id": "bmc_helix_discovery",
+  "category": "gsec_w9_security_infra",
+  "vendor": "BMC Helix Discovery",
+  "description": "Google SecOps [BMC_HELIX_DISCOVERY] (SYSLOG) — BMC Helix Discovery (Tideway) asset discovery audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    5001,
+    6007,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:05 discovery01.corp.internal tideway: 2026-11-15T17:00:05Z INFO ui.audit user=a.morgan src_ip=10.15.8.21 action=DISCOVERY_RUN_STARTED target=10.40.0.0/24 run_id=RUN-20261115-01 status=SUCCESS",
+    "<134>Nov 16 17:08:18 discovery01.corp.internal tideway: 2026-11-16T17:08:18Z INFO ui.audit user=b.patel src_ip=10.18.2.44 action=DISCOVERY_RUN_COMPLETED target=10.40.0.0/24 run_id=RUN-20261115-02 status=SUCCESS",
+    "<134>Nov 17 17:16:31 discovery01.corp.internal tideway: 2026-11-17T17:16:31Z INFO ui.audit user=c.rivera src_ip=10.22.5.14 action=CREDENTIAL_UPDATED target=Linux_SSH_Vault run_id=RUN-20261115-03 status=SUCCESS",
+    "<134>Nov 18 17:24:44 discovery01.corp.internal tideway: 2026-11-18T17:24:44Z WARN ui.audit user=d.kim src_ip=10.28.4.19 action=LOGIN_FAILED target=DiscoveryUI run_id=RUN-20261115-04 status=FAILURE",
+    "<134>Nov 19 17:32:57 discovery01.corp.internal tideway: 2026-11-19T17:32:57Z INFO ui.audit user=e.vance src_ip=10.30.1.22 action=CMDB_SYNC_COMPLETED target=ServiceNow_Prod run_id=RUN-20261115-05 status=SUCCESS",
+    "<134>Nov 15 17:40:11 discovery01.corp.internal tideway: 2026-11-15T17:40:11Z INFO ui.audit user=f.okonkwo src_ip=10.34.2.55 action=USER_LOGIN target=DiscoveryUI run_id=RUN-20261115-06 status=SUCCESS",
+    "<134>Nov 16 17:48:24 discovery01.corp.internal tideway: 2026-11-16T17:48:24Z WARN ui.audit user=g.chen src_ip=10.40.8.23 action=SCAN_AUTH_FAILURE target=10.44.2.18 run_id=RUN-20261115-07 status=FAILURE"
+  ]
+}

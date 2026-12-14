@@ -31,10 +31,10 @@ import type { IngestEndpoint } from '@/lib/api/types';
 
 export interface SenderTemplate {
   id: string;
-  sender: 'curl' | 'vector' | 'fluent_bit' | 'otel_collector' | 'cribl';
+  sender: 'curl' | 'vector' | 'fluent_bit' | 'otel_collector' | 'cribl' | 'tenzir';
   sender_name: string;
-  protocol: 'hec' | 'nano_https' | 'otlp_http';
-  format: 'shell' | 'toml' | 'yaml' | 'ini' | 'text';
+  protocol: 'hec' | 'nano_https' | 'otlp_http' | 'direct_ocsf';
+  format: 'shell' | 'toml' | 'yaml' | 'ini' | 'text' | 'tql';
   title: string;
   description: string;
   body: string;
@@ -47,7 +47,11 @@ export interface SenderTemplateValues {
   hec_event_url: string;
   /** Vector's HEC listener port. */
   hec_port: string;
+  /** Fluent Bit `TLS` value for the HEC listener: `On` / `Off`. */
+  hec_tls: string;
   nano_https_url: string;
+  /** Direct OCSF 1.x endpoint (`<base>/v1/direct-ocsf`). */
+  direct_ocsf_url: string;
   /** The web edge's port (443 / 80 when the origin has none). */
   base_port: string;
   /** Fluent Bit `TLS` value for the web edge: `On` / `Off`. */
@@ -79,15 +83,24 @@ export function identifierLabel(label: string): string {
 }
 
 export function senderValuesFromEndpoint(
-  endpoint: Pick<IngestEndpoint, 'hostname' | 'hec_url' | 'hec_event_url' | 'nano_https_url' | 'otlp_logs_url'>,
+  endpoint: Pick<
+    IngestEndpoint,
+    'hostname' | 'hec_url' | 'hec_event_url' | 'nano_https_url' | 'otlp_logs_url'
+  > & { direct_ocsf_url?: string },
   credential: { token: string; label: string },
 ): SenderTemplateValues {
+  const normalizedHecUrl = endpoint.hec_url.replace(/\/+$/, '');
+  const normalizedNanoHttpsUrl = endpoint.nano_https_url.replace(/\/+$/, '');
+  const fallbackDirectOcsf = `${normalizedNanoHttpsUrl.replace(/\/ingest$/, '')}/v1/direct-ocsf`;
+  const normalizedDirectOcsf = (endpoint.direct_ocsf_url || fallbackDirectOcsf).replace(/\/+$/, '');
   return {
     hostname: endpoint.hostname,
-    hec_url: endpoint.hec_url.replace(/\/+$/, ''),
+    hec_url: normalizedHecUrl,
     hec_event_url: endpoint.hec_event_url,
     hec_port: urlPort(endpoint.hec_url),
-    nano_https_url: endpoint.nano_https_url.replace(/\/+$/, ''),
+    hec_tls: normalizedHecUrl.startsWith('https:') ? 'On' : 'Off',
+    nano_https_url: normalizedNanoHttpsUrl,
+    direct_ocsf_url: normalizedDirectOcsf,
     base_port: urlPort(endpoint.nano_https_url),
     base_tls: endpoint.nano_https_url.startsWith('https:') ? 'On' : 'Off',
     otlp_logs_url: endpoint.otlp_logs_url,
@@ -103,7 +116,9 @@ export function renderSenderTemplate(template: Pick<SenderTemplate, 'body'>, val
     '{{hec_url}}': values.hec_url,
     '{{hec_event_url}}': values.hec_event_url,
     '{{hec_port}}': values.hec_port,
+    '{{hec_tls}}': values.hec_tls,
     '{{nano_https_url}}': values.nano_https_url,
+    '{{direct_ocsf_url}}': values.direct_ocsf_url,
     '{{base_port}}': values.base_port,
     '{{base_tls}}': values.base_tls,
     '{{otlp_logs_url}}': values.otlp_logs_url,
@@ -175,6 +190,7 @@ request.headers.Content-Type = "application/x-ndjson"
     Port         {{hec_port}}
     Splunk_Token {{token}}
     Channel      9f1c2a3b-4d5e-4f60-8a7b-0c1d2e3f4a5b
+    TLS          {{hec_tls}}
 ` }),
   t({ id: 'fluent-bit-http', sender: 'fluent_bit', sender_name: 'Fluent Bit', protocol: 'nano_https', format: 'ini',
     title: 'Fluent Bit: http output (JSON lines)',
@@ -237,6 +253,79 @@ HEC auth token:      {{token}}
     body: `
 Output ID:           nano_{{label}}
 URL:                 {{nano_https_url}}
+Method:              POST
+Format:              NDJSON
+Authentication type: Auth token
+Token:               {{token}}
+` }),
+  t({ id: 'tenzir-hec', sender: 'tenzir', sender_name: 'Tenzir', protocol: 'hec', format: 'tql',
+    title: 'Tenzir: HEC pipeline sink',
+    description: 'Put at the end of a Tenzir pipeline. Wraps each event as a HEC `event` and sends a gzip batch every 5 seconds. Keep `buffer_all=true` so Tenzir can retry a batch. Channel is any fixed UUID (acknowledgements are on).',
+    body: `
+every 5s {
+  select event=this
+  to_http "{{hec_event_url}}",
+    headers={
+      "Authorization": "Splunk {{token}}",
+      "X-Splunk-Request-Channel": "9f1c2a3b-4d5e-4f60-8a7b-0c1d2e3f4a5b",
+      "Content-Type": "application/json",
+      "Content-Encoding": "gzip",
+    },
+    buffer_all=true {
+    write_ndjson strip_null_fields=true
+    compress_gzip
+  }
+}
+` }),
+  t({ id: 'tenzir-http', sender: 'tenzir', sender_name: 'Tenzir', protocol: 'nano_https', format: 'tql',
+    title: 'Tenzir: HTTP pipeline sink',
+    description: 'Put at the end of a Tenzir pipeline. Sends gzip newline-delimited JSON every 5 seconds. Keep `buffer_all=true` so Tenzir can retry a batch. If your pipeline already produces OCSF 1.x, issue a Direct OCSF token and post to /v1/direct-ocsf instead (zstd supported).',
+    body: `
+every 5s {
+  to_http "{{nano_https_url}}",
+    headers={
+      "Authorization": "Bearer {{token}}",
+      "Content-Type": "application/x-ndjson",
+      "Content-Encoding": "gzip",
+    },
+    buffer_all=true {
+    write_ndjson strip_null_fields=true
+    compress_gzip
+  }
+}
+` }),
+  t({ id: 'tenzir-direct-ocsf', sender: 'tenzir', sender_name: 'Tenzir', protocol: 'direct_ocsf', format: 'tql',
+    title: 'Tenzir: Direct OCSF pipeline sink',
+    description: 'Put at the end of a Tenzir OCSF pipeline. Posts pre-normalized OCSF 1.x NDJSON directly to /v1/direct-ocsf with zstd compression (requires a direct_ocsf token).',
+    body: `
+every 5s {
+  to_http "{{direct_ocsf_url}}",
+    headers={
+      "Authorization": "Bearer {{token}}",
+      "Content-Type": "application/x-ndjson",
+      "Content-Encoding": "zstd",
+    },
+    buffer_all=true {
+    write_ndjson strip_null_fields=true
+    compress_zstd
+  }
+}
+` }),
+  t({ id: 'curl-direct-ocsf', sender: 'curl', sender_name: 'curl', protocol: 'direct_ocsf', format: 'shell',
+    title: 'Send a Direct OCSF 1.x test event',
+    description: 'Posts one pre-normalized OCSF 1.x JSON event directly to /v1/direct-ocsf using a direct_ocsf bearer token.',
+    body: `
+curl -sS --fail-with-body "{{direct_ocsf_url}}" \\
+  -H "Authorization: Bearer {{token}}" \\
+  -H "Content-Type: application/x-ndjson" \\
+  -d '{"class_uid":0,"category_uid":0,"activity_id":0,"type_uid":0,"severity_id":1,"time":1700000000000,"metadata":{"version":"1.10.0"},"message":"hello direct ocsf"}'
+` }),
+  t({ id: 'cribl-direct-ocsf', sender: 'cribl', sender_name: 'Cribl Stream', protocol: 'direct_ocsf', format: 'text',
+    title: 'Cribl Stream: Direct OCSF destination',
+    description: 'Data > Destinations > Webhook > Add Destination for pre-normalized OCSF 1.x streams.',
+    body: `
+Output ID:           nano_{{label}}_ocsf
+URL:                 {{direct_ocsf_url}}
 Method:              POST
 Format:              NDJSON
 Authentication type: Auth token

@@ -1,0 +1,24 @@
+{
+  "id": "opa",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Open Policy Agent",
+  "description": "Google SecOps [OPA] (JSON) — Open Policy Agent (OPA) policy decision log JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3003,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"decision_id\":\"401e81ce-8ed8-45f8-a3ea-38980e168bc4\",\"timestamp\":\"2026-11-15T21:00:05.042Z\",\"labels\":{\"id\":\"5dd03d34-ffbe-4751-a987-fbbc32d01c20\",\"version\":\"0.69.0\"},\"path\":\"authz/http/allow\",\"input\":{\"method\":\"GET\",\"path\":\"/v1/accounts/4412\",\"user\":\"a.morgan@corp.example\",\"src_ip\":\"10.22.5.14\"},\"result\":true,\"requested_by\":\"10.12.4.15:44210\",\"metrics\":{\"timer_rego_query_eval_ns\":214000}}",
+    "{\"decision_id\":\"cdb926ca-3f5f-4ee0-ac3d-399d56303641\",\"timestamp\":\"2026-11-16T21:10:18.179Z\",\"labels\":{\"id\":\"5dd03d34-ffbe-4751-a987-fbbc32d01c20\",\"version\":\"0.69.0\"},\"path\":\"authz/http/allow\",\"input\":{\"method\":\"DELETE\",\"path\":\"/v1/audit/logs\",\"user\":\"b.patel@corp.example\",\"src_ip\":\"10.28.4.19\"},\"result\":false,\"requested_by\":\"10.12.4.28:44211\",\"metrics\":{\"timer_rego_query_eval_ns\":189000}}",
+    "{\"decision_id\":\"befabe67-d007-4c17-ada0-b0aaa389e25d\",\"timestamp\":\"2026-11-17T21:20:31.316Z\",\"labels\":{\"id\":\"5dd03d34-ffbe-4751-a987-fbbc32d01c20\",\"version\":\"0.69.0\"},\"path\":\"authz/k8s/admission\",\"input\":{\"method\":\"POST\",\"path\":\"/apis/apps/v1/namespaces/prod/deployments\",\"user\":\"c.rivera@corp.example\",\"src_ip\":\"10.30.1.22\"},\"result\":true,\"requested_by\":\"10.15.8.21:44212\",\"metrics\":{\"timer_rego_query_eval_ns\":412000}}",
+    "{\"decision_id\":\"0175e34e-eb75-4ca1-a49e-a823a2d1f642\",\"timestamp\":\"2026-11-18T21:30:44.453Z\",\"labels\":{\"id\":\"5dd03d34-ffbe-4751-a987-fbbc32d01c20\",\"version\":\"0.69.0\"},\"path\":\"authz/k8s/admission\",\"input\":{\"method\":\"POST\",\"path\":\"/api/v1/namespaces/prod/pods\",\"user\":\"d.kim@corp.example\",\"src_ip\":\"10.34.2.55\"},\"result\":false,\"requested_by\":\"10.18.2.44:44213\",\"metrics\":{\"timer_rego_query_eval_ns\":358000}}",
+    "{\"decision_id\":\"4065b160-c97a-4857-a2ed-6577dd4cfbf6\",\"timestamp\":\"2026-11-19T21:40:57.590Z\",\"labels\":{\"id\":\"5dd03d34-ffbe-4751-a987-fbbc32d01c20\",\"version\":\"0.69.0\"},\"path\":\"authz/data/export\",\"input\":{\"method\":\"POST\",\"path\":\"/v1/reports/pii-export\",\"user\":\"e.vance@corp.example\",\"src_ip\":\"10.40.8.23\"},\"result\":false,\"requested_by\":\"10.22.5.14:44214\",\"metrics\":{\"timer_rego_query_eval_ns\":276000}}",
+    "{\"decision_id\":\"970362e3-d704-4b1f-ae9b-3a3c84fbc9b2\",\"timestamp\":\"2026-11-15T21:50:11.727Z\",\"labels\":{\"id\":\"5dd03d34-ffbe-4751-a987-fbbc32d01c20\",\"version\":\"0.69.0\"},\"path\":\"authz/http/allow\",\"input\":{\"method\":\"PUT\",\"path\":\"/v1/orders/99104/status\",\"user\":\"f.okonkwo@corp.example\",\"src_ip\":\"10.44.2.18\"},\"result\":true,\"requested_by\":\"10.28.4.19:44215\",\"metrics\":{\"timer_rego_query_eval_ns\":164000}}",
+    "{\"decision_id\":\"427172ec-4f96-4129-afe5-b10cf759cb75\",\"timestamp\":\"2026-11-16T21:01:24.864Z\",\"labels\":{\"id\":\"5dd03d34-ffbe-4751-a987-fbbc32d01c20\",\"version\":\"0.69.0\"},\"path\":\"authz/service/mesh\",\"input\":{\"method\":\"POST\",\"path\":\"/v1/payments/authorize\",\"user\":\"g.chen@corp.example\",\"src_ip\":\"10.50.2.14\"},\"result\":true,\"requested_by\":\"10.30.1.22:44216\",\"metrics\":{\"timer_rego_query_eval_ns\":198000}}"
+  ]
+}

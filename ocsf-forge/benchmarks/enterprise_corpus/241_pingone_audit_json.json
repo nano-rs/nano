@@ -1,0 +1,22 @@
+{
+  "id": "pingone_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Pingone Audit JSON",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Pingone Audit JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":\"p1-aud-0001\",\"recordedAt\":\"2026-11-28T14:22:01.112Z\",\"createdAt\":\"2026-11-28T14:22:01.120Z\",\"action\":{\"type\":\"FLOW.COMPLETED\",\"description\":\"User Authentication Completed\"},\"actors\":{\"user\":{\"id\":\"u-01\",\"name\":\"alice@corp.example.com\",\"type\":\"USER\"}},\"resources\":[{\"id\":\"app-01\",\"name\":\"Portal-OIDC\",\"type\":\"APPLICATION\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"Authenticated via FIDO2\"},\"source\":{\"ipAddress\":\"203.0.113.15\"},\"correlationId\":\"p1-corr-01\"}",
+    "{\"id\":\"p1-aud-0002\",\"recordedAt\":\"2026-11-28T14:22:05.224Z\",\"createdAt\":\"2026-11-28T14:22:05.230Z\",\"action\":{\"type\":\"PASSWORD.CHECK_FAILED\",\"description\":\"Password Check Failed\"},\"actors\":{\"user\":{\"id\":\"u-02\",\"name\":\"bob@corp.example.com\",\"type\":\"USER\"}},\"resources\":[{\"id\":\"u-02\",\"name\":\"bob@corp.example.com\",\"type\":\"USER\"}],\"result\":{\"status\":\"FAILURE\",\"description\":\"INVALID_CREDENTIALS\"},\"source\":{\"ipAddress\":\"203.0.113.77\"},\"correlationId\":\"p1-corr-02\"}",
+    "{\"id\":\"p1-aud-0003\",\"recordedAt\":\"2026-11-28T14:22:10.336Z\",\"createdAt\":\"2026-11-28T14:22:10.340Z\",\"action\":{\"type\":\"MFA_AUTHENTICATION.DENIED\",\"description\":\"MFA Challenge Denied\"},\"actors\":{\"user\":{\"id\":\"u-03\",\"name\":\"charlie@corp.example.com\",\"type\":\"USER\"}},\"resources\":[{\"id\":\"dev-03\",\"name\":\"iPhone-Push\",\"type\":\"DEVICE\"}],\"result\":{\"status\":\"FAILURE\",\"description\":\"USER_DENIED_PUSH\"},\"source\":{\"ipAddress\":\"192.0.2.88\"},\"correlationId\":\"p1-corr-03\"}",
+    "{\"id\":\"p1-aud-0004\",\"recordedAt\":\"2026-11-28T14:22:15.448Z\",\"createdAt\":\"2026-11-28T14:22:15.455Z\",\"action\":{\"type\":\"ROLE_ASSIGNMENT.CREATED\",\"description\":\"Admin Role Assigned\"},\"actors\":{\"user\":{\"id\":\"adm-01\",\"name\":\"alice@corp.example.com\",\"type\":\"USER\"}},\"resources\":[{\"id\":\"u-04\",\"name\":\"dave@corp.example.com\",\"type\":\"USER\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"Environment Admin granted\"},\"source\":{\"ipAddress\":\"203.0.113.10\"},\"correlationId\":\"p1-corr-04\"}",
+    "{\"id\":\"p1-aud-0005\",\"recordedAt\":\"2026-11-28T14:22:20.560Z\",\"createdAt\":\"2026-11-28T14:22:20.568Z\",\"action\":{\"type\":\"TOKEN.ISSUED\",\"description\":\"OAuth2 Access Token Issued\"},\"actors\":{\"client\":{\"id\":\"cli-05\",\"name\":\"CI-Deployer\",\"type\":\"CLIENT\"}},\"resources\":[{\"id\":\"res-05\",\"name\":\"api.example.com\",\"type\":\"RESOURCE\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"client_credentials grant\"},\"source\":{\"ipAddress\":\"10.20.4.40\"},\"correlationId\":\"p1-corr-05\"}",
+    "{\"id\":\"p1-aud-0006\",\"recordedAt\":\"2026-11-28T14:22:25.672Z\",\"createdAt\":\"2026-11-28T14:22:25.680Z\",\"action\":{\"type\":\"RISK_EVALUATION.COMPLETED\",\"description\":\"PingOne Protect High Risk\"},\"actors\":{\"user\":{\"id\":\"u-06\",\"name\":\"eve@corp.example.com\",\"type\":\"USER\"}},\"resources\":[{\"id\":\"pol-01\",\"name\":\"Default-Risk-Policy\",\"type\":\"RISK_POLICY\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"HIGH risk - anonymous network\"},\"source\":{\"ipAddress\":\"203.0.113.199\"},\"correlationId\":\"p1-corr-06\"}"
+  ]
+}

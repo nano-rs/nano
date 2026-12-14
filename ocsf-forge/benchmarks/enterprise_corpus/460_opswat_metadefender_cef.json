@@ -1,0 +1,23 @@
+{
+  "id": "opswat_metadefender_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Opswat Metadefender",
+  "description": "Google SecOps [OPSWAT_METADEFENDER] (SYSLOG + CEF) — OPSWAT MetaDefender Core multi-engine malware scan and CDR SYSLOG+CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 mdcore-01.corp.example.com CEF:0|OPSWAT|MetaDefender Core|5.7.1|THREAT_FOUND|Malicious File Blocked|8|rt=Nov 28 2026 14:22:01 src=10.20.1.18 suser=charlie fname=resume_2026.docm fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220001 act=Blocked cs1=VBA/TrojanDownloader.Agent cs1Label=ThreatName msg=Detected by 14/30 AV engines",
+    "<134>Nov 28 14:22:07 mdcore-01.corp.example.com CEF:0|OPSWAT|MetaDefender Core|5.7.1|CDR_SANITIZED|Active Content Stripped|5|rt=Nov 28 2026 14:22:07 src=10.20.1.15 suser=alice fname=vendor_quote.pdf fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002 act=Sanitized cs1=EmbeddedJavaScript cs1Label=SanitizedObject msg=Deep CDR removed embedded JS",
+    "<130>Nov 28 14:22:13 mdcore-01.corp.example.com CEF:0|OPSWAT|MetaDefender Core|5.7.1|THREAT_FOUND|Ransomware Dropper Quarantined|10|rt=Nov 28 2026 14:22:13 src=10.20.8.41 suser=eve fname=invoice_bin.exe fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220003 act=Quarantined cs1=Win32/LockBit.Gen cs1Label=ThreatName msg=Detected by 26/30 AV engines",
+    "<132>Nov 28 14:22:19 mdcore-01.corp.example.com CEF:0|OPSWAT|MetaDefender Core|5.7.1|DLP_VIOLATION|Sensitive Data Redacted|7|rt=Nov 28 2026 14:22:19 src=10.20.2.21 suser=bob fname=export_batch.csv fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220004 act=Blocked cs1=SSN_Pattern cs1Label=DlpRule msg=Proactive DLP blocked file transfer",
+    "<132>Nov 28 14:22:25 mdcore-01.corp.example.com CEF:0|OPSWAT|MetaDefender Core|5.7.1|ARCHIVE_BOMB|Nested Archive Exceeded Limit|7|rt=Nov 28 2026 14:22:25 src=198.51.100.77 suser=ext_partner fname=logs_bundle.zip fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220005 act=Blocked cs1=MaxRecursionDepth cs1Label=ThreatName msg=Archive exceeded max extraction ratio",
+    "<132>Nov 28 14:22:31 mdcore-01.corp.example.com CEF:0|OPSWAT|MetaDefender Core|5.7.1|THREAT_FOUND|Linux Cryptominer Detected|8|rt=Nov 28 2026 14:22:31 src=10.20.3.12 suser=svc_upload fname=worker_bin fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220006 act=Blocked cs1=ELF/CoinMiner.XMRig cs1Label=ThreatName msg=Detected by 19/30 AV engines",
+    "<134>Nov 28 14:22:38 mdcore-01.corp.example.com CEF:0|OPSWAT|MetaDefender Core|5.7.1|VULN_DETECTED|Vulnerable Installer Flagged|6|rt=Nov 28 2026 14:22:38 src=10.20.2.25 suser=dave fname=old_openssl_pkg.msi fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220007 act=Alert cs1=CVE-2024-5535 cs1Label=ThreatName msg=Known vulnerable binary flagged"
+  ]
+}

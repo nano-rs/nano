@@ -109,6 +109,7 @@ fn high_share_drags_the_ingestion_score() {
             count_24h: 1_000,
             count_prior_24h: 1_000,
             change_pct: 0.0,
+            baseline: None,
         }],
         total_events_24h: 1_000,
         total_events_prior_24h: 1_000,

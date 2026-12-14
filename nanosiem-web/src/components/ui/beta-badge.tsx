@@ -27,11 +27,11 @@ export function BetaBadge({ className }: { className?: string }) {
       title={BETA_BADGE_DESCRIPTION}
       data-testid="beta-badge"
       className={cn(
-        'inline-flex shrink-0 select-none items-center rounded-[3px] border border-primary/40 bg-primary/[0.07] px-[5px] py-px font-mono text-[10px] font-medium uppercase leading-[12px] tracking-[0.06em] text-primary',
+        'inline-flex h-[16px] shrink-0 select-none items-center justify-center rounded-[3px] border border-primary/40 bg-primary/[0.07] px-[5px] font-mono text-[10px] font-medium uppercase leading-none tracking-[0.06em] text-primary',
         className,
       )}
     >
-      <span aria-hidden="true">{BETA_BADGE_TEXT}</span>
+      <span aria-hidden="true" className="leading-none [text-box:trim-both_cap_alphabetic]">{BETA_BADGE_TEXT}</span>
     </span>
   );
 }

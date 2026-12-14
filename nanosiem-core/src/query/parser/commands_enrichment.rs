@@ -336,10 +336,11 @@ fn parse_pattern_value(input: &str) -> ParseResult<'_, String> {
     }
 
     // Try regex pattern: /pattern/
+    // Carbon-12 P1-3: use byte offsets from `char_indices()` instead of char counts so multibyte
+    // UTF-8 regex patterns (`root=/🔥/`, `root=/é/`) never panic or truncate!
     if input.starts_with('/') {
-        let chars: Vec<char> = input[1..].chars().collect();
         let mut escaped = false;
-        for (i, &c) in chars.iter().enumerate() {
+        for (byte_idx, c) in input[1..].char_indices() {
             if escaped {
                 escaped = false;
                 continue;
@@ -347,9 +348,9 @@ fn parse_pattern_value(input: &str) -> ParseResult<'_, String> {
             match c {
                 '\\' => escaped = true,
                 '/' => {
-                    // Found closing slash - return the full pattern including slashes
-                    let pattern = &input[..i + 2]; // +2 for both slashes
-                    let remaining = &input[i + 2..];
+                    let end = 1 + byte_idx + 1;
+                    let pattern = &input[..end];
+                    let remaining = &input[end..];
                     return Ok((remaining, pattern.to_string()));
                 }
                 _ => {}

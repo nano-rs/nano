@@ -1,0 +1,1013 @@
+# NanoSIEM Multi-VM Horizontal Scale Stack (`nanostore` split roles) — NAN-6028 / NAN-6034
+#
+# Zero ClickHouse · Zero Vector · Zero discontinued object-store backends.
+#
+# Architecture:
+#   LB (nginx)
+#     ├─ :18080 /ingest, /services/collector/*, /otlp/* ──► --role ingest (/internal/*, /stats, /metrics blocked 404)
+#     ├─ :6000  Vector v2 gRPC/mTLS TCP passthrough     ──► --role ingest-{1,2}:6000 (end-to-end mTLS, HA failover)
+#     ├─ :80    /api/agentlane/*                        ──► --role agentlane (isolated AI agent pool)
+#     ├─ :80    /api/search*, /api/identity/resolve     ──► --role search (interactive SOC query pool)
+#     ├─ :80    /api/*                                  ──► nanosiem-api (control plane & Forge proxy)
+#     └─ :80    /                                       ──► nanosiem-web (:5173 static React SPA)
+#
+#   Control & Background Plane:
+#     - nanosiem-migrator       (one-shot PG-only) -> converges PostgreSQL schema before services boot
+#     - nanosiem-api            (HTTP control plane + dedicated writable NANO_LICENSE_WITNESS_DIR)
+#     - nanosiem-jobs           (PG leader-elected + dedicated writable NANO_LICENSE_WITNESS_DIR)
+#
+#   Storage & Compaction Plane:
+#     - nano-ocsf-ingest-{1,2}  (--role ingest)    -> flushes collision-free segments to Object Store + PG catalog
+#     - nanosiem-search / -agentlane               -> lazy Range-cached MultiVmCatalogState on disk-backed volumes
+#     - nano-ocsf-compactor     (--role compactor) -> PG advisory-lock leader-elected L1->L2 compaction & GC
+#     - rustfs                  (pinned 1.0.7)     -> default self-hosted S3-compatible object store
+#     - postgres                (PostgreSQL 17)    -> metadata + `nanostore_segments` catalog + leader lock
+#     - redis                   (Redis 7.4 Alpine) -> shared cache & rate-limit state
+#
+# Required environment variables (generate unique random values before boot):
+#   POSTGRES_PASSWORD, JWT_SECRET, NANOSIEM_ENCRYPTION_KEY,
+#   NANO_INTERNAL_CONTROL_TOKEN, NANO_INGEST_TOKEN, RUSTFS_SECRET_KEY
+#
+# Full annotated .env template: deploy/compose/examples/nanostore-multicloud.env.example
+#
+# Optional Prometheus monitoring profile (scrapes ingest :18080/metrics, search :3002/metrics, api :3000/metrics):
+#   docker compose -f deploy/compose/docker-compose.nanostore-multivm.yml --profile monitoring up -d
+#
+# Recommended daily Multi-VM backup cron entry (atomic catalog + PG snapshot via scripts/nano-ocsf-backup.py).
+# Metadata-only by default; the segment catalog and its objects need --include-events.
+#   0 2 * * * python3 -I /opt/nano/scripts/nano-ocsf-backup.py backup --include-events \
+#     --catalog-url "postgres://nanosiem@127.0.0.1:5432/nanosiem" --pg-url "postgres://nanosiem@127.0.0.1:5432/nanosiem" \
+#     --pg-password-file /etc/nano/pg.pass --dest "/var/backups/nanostore-multivm/$(date -u +\%Y\%m\%d)"
+
+name: nanosiem-nanostore-multivm
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+x-nofile-ulimits: &nofile-ulimits
+  nofile:
+    soft: 1048576
+    hard: 1048576
+
+x-internal-admin-env: &internal-admin-env
+  # Wave 6B (R3-a3-10): admin-scope token for nanostore's GDPR erase route. Only the nanostore
+  # ingest nodes and the API / jobs (the erasure worker) get it; the control token every
+  # internal service holds is not accepted there. Unset: erasures are refused (403) and queue.
+  NANO_INTERNAL_ADMIN_TOKEN: ${NANO_INTERNAL_ADMIN_TOKEN:-}
+
+x-internal-auth-env: &internal-auth-env
+  NANO_INTERNAL_CONTROL_TOKEN: ${NANO_INTERNAL_CONTROL_TOKEN:?set an internal control token (e.g. openssl rand -hex 32)}
+  NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set an ingest token (e.g. openssl rand -hex 32)}
+  # Round 3 #6: opt-in internal TLS / mTLS for the nanostore ingest and search RPC listeners
+  # and their callers (api, jobs). Off when unset. To enable, mount one PEM directory into
+  # every service (e.g. `volumes: ["./internal-tls:/etc/nano/internal-tls:ro"]`) and set:
+  #   NANO_INTERNAL_TLS_CERT_FILE=/etc/nano/internal-tls/tls.crt   (server, and mTLS client)
+  #   NANO_INTERNAL_TLS_KEY_FILE=/etc/nano/internal-tls/tls.key
+  #   NANO_INTERNAL_TLS_CA_FILE=/etc/nano/internal-tls/ca.crt      (callers trust this CA)
+  #   NANO_INTERNAL_TLS_CLIENT_CA_FILE=/etc/nano/internal-tls/ca.crt  (servers require client certs)
+  #   NANO_INTERNAL_TLS_CLIENT_CERT_FILE / NANO_INTERNAL_TLS_CLIENT_KEY_FILE (callers' identity)
+  #   NANO_INTERNAL_TLS_REQUIRED=true   (refuse plain HTTP on non-loopback addresses)
+  #   NANO_INTERNAL_SCHEME=https   (internal callers and healthchecks switch to https://)
+  #   NANO_LB_CONF=./config/nanostore-multivm-lb.tls.conf   (LB proxies to ingest over verified
+  #     TLS with the client certificate; also mount the PEM dir into the LB service)
+  # The certificate must cover nano-ocsf-ingest-1, nano-ocsf-ingest-2 and 127.0.0.1.
+  NANO_INTERNAL_TLS_CERT_FILE: ${NANO_INTERNAL_TLS_CERT_FILE:-}
+  NANO_INTERNAL_TLS_KEY_FILE: ${NANO_INTERNAL_TLS_KEY_FILE:-}
+  NANO_INTERNAL_TLS_CA_FILE: ${NANO_INTERNAL_TLS_CA_FILE:-}
+  NANO_INTERNAL_TLS_CLIENT_CA_FILE: ${NANO_INTERNAL_TLS_CLIENT_CA_FILE:-}
+  NANO_INTERNAL_TLS_CLIENT_CERT_FILE: ${NANO_INTERNAL_TLS_CLIENT_CERT_FILE:-}
+  NANO_INTERNAL_TLS_CLIENT_KEY_FILE: ${NANO_INTERNAL_TLS_CLIENT_KEY_FILE:-}
+  NANO_INTERNAL_TLS_REQUIRED: ${NANO_INTERNAL_TLS_REQUIRED:-false}
+
+x-object-store-env: &object-store-env
+  NANO_COLD_TIER_PROVIDER: ${NANO_COLD_TIER_PROVIDER:-rustfs}
+  NANO_COLD_TIER_URI: ${NANO_COLD_TIER_URI:-}
+  NANO_COLD_TIER_ENDPOINT: ${NANO_COLD_TIER_ENDPOINT:-http://rustfs:9000}
+  NANO_COLD_TIER_BUCKET: ${NANO_COLD_TIER_BUCKET:-nanostore}
+  NANO_COLD_TIER_PREFIX: ${NANO_COLD_TIER_PREFIX:-cluster}
+  NANO_COLD_TIER_REGION: ${NANO_COLD_TIER_REGION:-us-east-1}
+  NANO_COLD_TIER_PATH_STYLE: ${NANO_COLD_TIER_PATH_STYLE:-true}
+  NANO_COLD_TIER_ACCESS_KEY_ID: ${NANO_COLD_TIER_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY:-}}
+  NANO_COLD_TIER_SECRET_ACCESS_KEY: ${NANO_COLD_TIER_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY:-}}
+  NANO_COLD_TIER_SESSION_TOKEN: ${NANO_COLD_TIER_SESSION_TOKEN:-}
+  NANO_COLD_TIER_USE_MANAGED_IDENTITY: ${NANO_COLD_TIER_USE_MANAGED_IDENTITY:-false}
+  NANO_COLD_TIER_HOT_DAYS: ${NANO_COLD_TIER_HOT_DAYS:-7}
+  # Native nano/spool .seg (default: fastest queries, smallest storage) or opt-in "parquet"
+  # (for external lakehouse interop like Athena/BigQuery/Spark; slower queries and ~2x larger).
+  # Leave empty in .env so fresh installs default to native .seg while pre-rc.12 upgrades with
+  # existing cold Parquet objects preserve Parquet automatically.
+  NANO_COLD_TIER_FORMAT: ${NANO_COLD_TIER_FORMAT:-}
+  NANO_COLD_TIER_RETENTION_DAYS: ${NANO_COLD_TIER_RETENTION_DAYS:-365}
+  NANO_COLD_TIER_CHECK_SECS: ${NANO_COLD_TIER_CHECK_SECS:-300}
+  # Optional Layer 1 Server-Side Encryption at Rest (S3 SSE-S3/SSE-KMS, GCS CMEK, Azure Encryption Scope)
+  NANO_COLD_TIER_SSE: ${NANO_COLD_TIER_SSE:-}
+  NANO_COLD_TIER_KMS_KEY_ID: ${NANO_COLD_TIER_KMS_KEY_ID:-}
+  NANO_COLD_TIER_BUCKET_KEY_ENABLED: ${NANO_COLD_TIER_BUCKET_KEY_ENABLED:-}
+  NANO_COLD_TIER_TENANT_KMS_KEYS: ${NANO_COLD_TIER_TENANT_KMS_KEYS:-}
+  NANO_COLD_TIER_GCS_KMS_KEY_NAME: ${NANO_COLD_TIER_GCS_KMS_KEY_NAME:-}
+  NANO_COLD_TIER_AZURE_ENCRYPTION_SCOPE: ${NANO_COLD_TIER_AZURE_ENCRYPTION_SCOPE:-}
+  # Multi-cloud GCS / Azure auth passthrough (unused when provider=rustfs|s3|r2)
+  GOOGLE_APPLICATION_CREDENTIALS: ${GOOGLE_APPLICATION_CREDENTIALS:-}
+  GCS_BEARER_TOKEN: ${GCS_BEARER_TOKEN:-}
+  AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+  AZURE_STORAGE_ACCOUNT: ${AZURE_STORAGE_ACCOUNT:-}
+  AZURE_STORAGE_KEY: ${AZURE_STORAGE_KEY:-}
+  AZURE_STORAGE_SAS_TOKEN: ${AZURE_STORAGE_SAS_TOKEN:-}
+  AZURE_STORAGE_BEARER_TOKEN: ${AZURE_STORAGE_BEARER_TOKEN:-}
+
+x-catalog-env: &catalog-env
+  DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD:?set a database password}@postgres:5432/${POSTGRES_DB:-nanosiem}}
+  NANO_CATALOG_URL: ${NANO_CATALOG_URL:-${DATABASE_URL:-postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD:?set a database password}@postgres:5432/${POSTGRES_DB:-nanosiem}}}
+  NANO_CATALOG_MAX_CONNECTIONS: "${NANO_CATALOG_MAX_CONNECTIONS:-8}"
+  # Round 3 #4: ingest replicas share Idempotency-Key dedup and tenant quota through this
+  # Postgres (read only by the ingest server; empty keeps them per replica).
+  NANO_INGEST_SHARED_STATE_URL: ${NANO_INGEST_SHARED_STATE_URL-${DATABASE_URL:-postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD:?set a database password}@postgres:5432/${POSTGRES_DB:-nanosiem}}}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+
+services:
+  postgres:
+    image: postgres:17@sha256:846a7ddaa67a4b354ae1d21087b683901aa6113a4ed626d3787cfbf6c85e3e07
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    shm_size: ${POSTGRES_SHM_SIZE:-256m}
+    command:
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-300}
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-1GB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-3GB}
+      - -c
+      - tcp_keepalives_idle=15
+      - -c
+      - tcp_keepalives_interval=5
+      - -c
+      - tcp_keepalives_count=3
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nanosiem}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a database password}
+      POSTGRES_DB: ${POSTGRES_DB:-nanosiem}
+    volumes:
+      - multivm-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nanosiem} -d ${POSTGRES_DB:-nanosiem}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          memory: ${POSTGRES_MEM_LIMIT:-4G}
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-512mb}
+      - --maxmemory-policy
+      - volatile-lru
+    volumes:
+      - multivm-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${REDIS_MEM_LIMIT:-768M}
+
+  # ── One-Shot PostgreSQL-Only Schema Migrator (NANO_OCSF_DATA_DIR skips CH) ─
+  nanosiem-migrator:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-api:${NANO_VERSION:-2.1.0}
+    restart: "no"
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    command: ["/usr/local/bin/clickhouse_migrator"]
+    environment:
+      <<: *catalog-env
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      NANO_SCHEMA_PROFILE: ocsf
+      NANO_OCSF_DATA_DIR: /var/cache/nanostore
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_MIGRATOR_MEM_LIMIT:-512M}
+
+  # Self-hosted RustFS (digest-pinned) object store for on-prem/sovereign multi-VM clusters.
+  # When pointing NANO_COLD_TIER_PROVIDER at AWS S3, GCS, Azure Blob, or Cloudflare R2,
+  # this service can be scaled to 0 or omitted on cloud deployments.
+  rustfs:
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-${NANO_COLD_TIER_ACCESS_KEY_ID:-rustfsadmin}}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set a RustFS secret key}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_VOLUMES: "/data"
+    ports:
+      - "${RUSTFS_API_BIND:-127.0.0.1}:${RUSTFS_API_PORT:-9000}:9000"
+      - "${RUSTFS_CONSOLE_BIND:-127.0.0.1}:${RUSTFS_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - multivm-rustfs-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: ${RUSTFS_MEM_LIMIT:-2G}
+
+  # ── Horizontal Stateless Ingest Nodes (`--role ingest`) ────────────────────
+  nano-ocsf-ingest-1:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    command:
+      - serve
+      - --role
+      - ingest
+      - --node-id
+      - ingest-1
+      - --addr
+      - 0.0.0.0:18080
+      - --out-dir
+      - /var/lib/nanostore-wal
+      - --parsers-dir
+      - ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      - --wal
+      - "true"
+      - --segment-format
+      - "${NANO_SEGMENT_FORMAT:-seg}"
+      - --syslog-udp-addr
+      - "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+      - --syslog-tcp-addr
+      - "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+    ports:
+      # SECURITY WARNING — Raw Syslog (:514 UDP/TCP) has NO authentication!
+      # Defaults to loopback-only (127.0.0.1). NEVER expose port 514 directly to the public
+      # internet. If binding a private LAN/VPC/VPN IP via NANO_SYSLOG_BIND_ADDR, restrict
+      # source IPs with NANO_OCSF_SYSLOG_ALLOW_CIDRS (narrow sender subnets, e.g.
+      # "10.10.20.0/24,192.168.50.0/24") and host/cloud firewall rules.
+      # NAT CAVEAT: the allowlist sees the post-NAT peer IP — behind Docker Desktop, rootless
+      # Docker, or the Docker userland proxy, containers may see the Docker bridge gateway
+      # (172.17-31.x). Do NOT blindly allow 172.16.0.0/12 (which matches Docker bridges and
+      # would admit every forwarded peer); check `peer_ip` in "Rejected syslog peer" logs and
+      # enforce host firewall rules. For untrusted networks, use HTTPS/HEC (:18080) or Vector
+      # v2 gRPC/mTLS (:6000) instead.
+      - "${NANO_SYSLOG_BIND_ADDR:-127.0.0.1}:${NANO_SYSLOG_PORT:-514}:${NANO_SYSLOG_CONTAINER_PORT:-5514}/udp"
+      - "${NANO_SYSLOG_BIND_ADDR:-127.0.0.1}:${NANO_SYSLOG_PORT:-514}:${NANO_SYSLOG_CONTAINER_PORT:-5514}/tcp"
+    expose:
+      # Optional native Vector v2 gRPC/mTLS port (:6000, NAN-5515 / NAN-6103 — zero plaintext mode).
+      # Routed via `lb` NGINX stream {} TCP/TLS passthrough across ingest-1 and ingest-2 (HA failover).
+      - "6000"
+    environment:
+      <<: [*object-store-env, *catalog-env, *internal-auth-env, *internal-admin-env]
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      NANO_ROLE: ingest
+      NANO_NODE_ID: ingest-1
+      NANO_INGEST_ADVERTISE_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080
+      NANO_PARSERS_DIR: ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      NANO_SEGMENT_FORMAT: ${NANO_SEGMENT_FORMAT:-seg}
+      NANO_OCSF_SYSLOG_UDP_ADDR: "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+      NANO_OCSF_SYSLOG_TCP_ADDR: "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+      # Comma-separated source-IP/CIDR allowlist enforced at UDP/TCP/TLS socket recv/accept
+      # (fail-closed on malformed entries; e.g. "10.10.20.0/24,192.168.50.0/24" — see NAT caveat above).
+      NANO_OCSF_SYSLOG_ALLOW_CIDRS: ${NANO_OCSF_SYSLOG_ALLOW_CIDRS:-}
+      # Opt-in native Vector v2 gRPC/mTLS listener (unset by default so boot succeeds before PKI provisioning).
+      NANO_VECTOR_NATIVE_ADDRESS: ${NANO_VECTOR_NATIVE_ADDRESS:-}
+      NANO_VECTOR_NATIVE_CRT_FILE: ${NANO_VECTOR_NATIVE_CRT_FILE:-/etc/nano/vector-native/server.crt}
+      NANO_VECTOR_NATIVE_KEY_FILE: ${NANO_VECTOR_NATIVE_KEY_FILE:-/etc/nano/vector-native/server.key}
+      NANO_VECTOR_NATIVE_CA_FILE: ${NANO_VECTOR_NATIVE_CA_FILE:-/etc/nano/vector-native/client-ca.crt}
+      NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE: ${NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE:-false}
+      NANO_VECTOR_NATIVE_TENANT_ID: ${NANO_VECTOR_NATIVE_TENANT_ID:-}
+      NANO_OCSF_MAX_WAL_BYTES: ${NANO_OCSF_MAX_WAL_BYTES:-2147483648}
+      NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_IPINFO_MMDB: ${NANO_OCSF_IPINFO_MMDB:-/var/lib/nanosiem/enrichment_feeds/ipinfo.mmdb}
+      NANO_OCSF_IOC_JSON: ${NANO_OCSF_IOC_JSON:-/var/lib/nanosiem/enrichment_feeds/ioc.json}
+    volumes:
+      - multivm-ingest-1-wal:/var/lib/nanostore-wal
+      - multivm-enrichment-feeds:/var/lib/nanosiem/enrichment_feeds
+      # Read-only mTLS cert & sender anchor directory (NAN-5515 / NAN-6103)
+      - ${NANO_VECTOR_NATIVE_TLS_DIR:-../../config/vector-native}:/etc/nano/vector-native:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -k $${NANO_INTERNAL_TLS_CLIENT_CERT_FILE:+--cert $$NANO_INTERNAL_TLS_CLIENT_CERT_FILE --key $$NANO_INTERNAL_TLS_CLIENT_KEY_FILE} ${NANO_INTERNAL_SCHEME:-http}://127.0.0.1:18080/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${INGEST_MEM_LIMIT:-2G}
+    stop_grace_period: 200s
+
+  nano-ocsf-ingest-2:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    stop_grace_period: 200s
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    command:
+      - serve
+      - --role
+      - ingest
+      - --node-id
+      - ingest-2
+      - --addr
+      - 0.0.0.0:18080
+      - --out-dir
+      - /var/lib/nanostore-wal
+      - --parsers-dir
+      - ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      - --wal
+      - "true"
+      - --segment-format
+      - "${NANO_SEGMENT_FORMAT:-seg}"
+      - --syslog-udp-addr
+      - "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+      - --syslog-tcp-addr
+      - "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+    expose:
+      - "${NANO_SYSLOG_CONTAINER_PORT:-5514}/udp"
+      - "${NANO_SYSLOG_CONTAINER_PORT:-5514}/tcp"
+      - "6000"
+    environment:
+      <<: [*object-store-env, *catalog-env, *internal-auth-env, *internal-admin-env]
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      NANO_ROLE: ingest
+      NANO_NODE_ID: ingest-2
+      NANO_INGEST_ADVERTISE_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080
+      NANO_PARSERS_DIR: ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      NANO_SEGMENT_FORMAT: ${NANO_SEGMENT_FORMAT:-seg}
+      NANO_OCSF_SYSLOG_UDP_ADDR: "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+      NANO_OCSF_SYSLOG_TCP_ADDR: "0.0.0.0:${NANO_SYSLOG_CONTAINER_PORT:-5514}"
+      # Comma-separated source-IP/CIDR allowlist enforced at UDP/TCP/TLS socket recv/accept
+      # (fail-closed on malformed entries; e.g. "10.10.20.0/24,192.168.50.0/24" — see NAT caveat above).
+      NANO_OCSF_SYSLOG_ALLOW_CIDRS: ${NANO_OCSF_SYSLOG_ALLOW_CIDRS:-}
+      # Opt-in native Vector v2 gRPC/mTLS listener (unset by default so boot succeeds before PKI provisioning).
+      NANO_VECTOR_NATIVE_ADDRESS: ${NANO_VECTOR_NATIVE_ADDRESS:-}
+      NANO_VECTOR_NATIVE_CRT_FILE: ${NANO_VECTOR_NATIVE_CRT_FILE:-/etc/nano/vector-native/server.crt}
+      NANO_VECTOR_NATIVE_KEY_FILE: ${NANO_VECTOR_NATIVE_KEY_FILE:-/etc/nano/vector-native/server.key}
+      NANO_VECTOR_NATIVE_CA_FILE: ${NANO_VECTOR_NATIVE_CA_FILE:-/etc/nano/vector-native/client-ca.crt}
+      NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE: ${NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE:-false}
+      NANO_VECTOR_NATIVE_TENANT_ID: ${NANO_VECTOR_NATIVE_TENANT_ID:-}
+      NANO_OCSF_MAX_WAL_BYTES: ${NANO_OCSF_MAX_WAL_BYTES:-2147483648}
+      NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_IPINFO_MMDB: ${NANO_OCSF_IPINFO_MMDB:-/var/lib/nanosiem/enrichment_feeds/ipinfo.mmdb}
+      NANO_OCSF_IOC_JSON: ${NANO_OCSF_IOC_JSON:-/var/lib/nanosiem/enrichment_feeds/ioc.json}
+    volumes:
+      - multivm-ingest-2-wal:/var/lib/nanostore-wal
+      - multivm-enrichment-feeds:/var/lib/nanosiem/enrichment_feeds
+      # Read-only mTLS cert & sender anchor directory (NAN-5515 / NAN-6103)
+      - ${NANO_VECTOR_NATIVE_TLS_DIR:-../../config/vector-native}:/etc/nano/vector-native:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -k $${NANO_INTERNAL_TLS_CLIENT_CERT_FILE:+--cert $$NANO_INTERNAL_TLS_CLIENT_CERT_FILE --key $$NANO_INTERNAL_TLS_CLIENT_KEY_FILE} ${NANO_INTERNAL_SCHEME:-http}://127.0.0.1:18080/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${INGEST_MEM_LIMIT:-2G}
+
+  # ── Leader-Elected Compactor & GC (`--role compactor`) ─────────────────────
+  nano-ocsf-compactor:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    command:
+      - serve
+      - --role
+      - compactor
+      - --node-id
+      - compactor-1
+      - --out-dir
+      - /var/lib/nanostore-compactor
+      - --segment-format
+      - "${NANO_COMPACTOR_FORMAT:-seg}"
+    environment:
+      <<: [*object-store-env, *catalog-env, *internal-auth-env]
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      NANO_ROLE: compactor
+      NANO_NODE_ID: compactor-1
+      NANO_SEGMENT_FORMAT: ${NANO_COMPACTOR_FORMAT:-seg}
+      NANO_OCSF_L2_COMPACT_THRESHOLD: ${NANO_OCSF_L2_COMPACT_THRESHOLD:-4}
+      NANO_OCSF_COMPACTION_WORKERS: ${NANO_OCSF_COMPACTION_WORKERS:-}
+      NANO_OCSF_RETENTION_DAYS: ${NANO_OCSF_RETENTION_DAYS:-${NANO_RETENTION_DAYS:-365}}
+      NANO_OCSF_GC_GRACE_SECS: ${NANO_OCSF_GC_GRACE_SECS:-3600}
+      NANO_OCSF_ORPHAN_MIN_AGE_SECS: ${NANO_OCSF_ORPHAN_MIN_AGE_SECS:-7200}
+    volumes:
+      - multivm-compactor-scratch:/var/lib/nanostore-compactor
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          memory: ${COMPACTOR_MEM_LIMIT:-4G}
+
+  # ── Interactive SOC Search Pool (`nanosiem-search --role search`) ──────────
+  nanosiem-search:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-search:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    command: ["/usr/local/bin/nanosiem-search", "--role", "search"]
+    environment:
+      <<: [*object-store-env, *catalog-env, *internal-auth-env]
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      SEARCH_PORT: "3002"
+      PORT: "3002"
+      NANO_SEARCH_ROLE: search
+      NANO_VECTOR_NATIVE_TENANT_ID: ${NANO_VECTOR_NATIVE_TENANT_ID:-}
+      NANO_OCSF_SYSLOG_TENANT_ID: ${NANO_OCSF_SYSLOG_TENANT_ID:-}
+      NANO_TENANT_ID: ${NANO_TENANT_ID:-}
+      LOOKUP_STORAGE_BACKEND: postgres
+      NANO_OCSF_DATA_DIR: /var/cache/nanostore
+      NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
+      NANO_CACHE_MAX_BYTES: ${NANO_CACHE_MAX_BYTES:-21474836480}
+      NANO_OCSF_INGEST_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080
+      NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
+      # Empty defaults trigger cgroup-aware auto-sizing in rc.8+ while remaining rollback-safe with rc.7.
+      NANO_OCSF_DUCKDB_MEMORY_LIMIT: ${NANO_OCSF_DUCKDB_MEMORY_LIMIT:-}
+      NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT: ${NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT:-}
+      NANO_OCSF_MAX_CONCURRENT_DUCKDB: ${NANO_OCSF_MAX_CONCURRENT_DUCKDB:-}
+      NANO_OCSF_MAX_HEAVY_DUCKDB: ${NANO_OCSF_MAX_HEAVY_DUCKDB:-}
+      NANO_OCSF_MAX_POOLED_DUCKDB_CONNS: "${NANO_OCSF_MAX_POOLED_DUCKDB_CONNS:-}"
+      NANO_OCSF_DUCKDB_POOL_MAX: "${NANO_OCSF_DUCKDB_POOL_MAX:-${NANO_OCSF_MAX_POOLED_DUCKDB_CONNS:-}}"
+      NANO_OCSF_DUCKDB_THREADS: ${NANO_OCSF_DUCKDB_THREADS:-}
+      NANO_OCSF_CPU_THREADS: ${NANO_OCSF_CPU_THREADS:-}
+      NANO_OCSF_MAX_CACHED_SEGMENT_READERS: ${NANO_OCSF_MAX_CACHED_SEGMENT_READERS:-}
+      NANO_OCSF_RETENTION_DAYS: ${NANO_OCSF_RETENTION_DAYS:-${NANO_RETENTION_DAYS:-365}}
+      NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
+      JWT_SECRET: ${JWT_SECRET:?set a 32+ byte secret}
+      NANOSIEM_ENCRYPTION_KEY: ${NANOSIEM_ENCRYPTION_KEY:?set a 64-hex key}
+      NANO_DEPLOYMENT_ID: ${NANO_DEPLOYMENT_ID:-}
+      NANO_SENTRY_DSN: ${NANO_SENTRY_DSN:-}
+      NANO_SENTRY_ENVIRONMENT: ${NANO_SENTRY_ENVIRONMENT:-}
+      NANO_SENTRY_RELEASE: ${NANO_SENTRY_RELEASE:-nano@${NANO_VERSION:-2.1.0}}
+      NANO_SENTRY_TRACES_SAMPLE_RATE: ${NANO_SENTRY_TRACES_SAMPLE_RATE:-}
+      NANO_SENTRY_LOG_LEVEL: ${NANO_SENTRY_LOG_LEVEL:-}
+      NANO_SENTRY_IGNORE: ${NANO_SENTRY_IGNORE:-}
+    volumes:
+      - multivm-search-cache:/var/cache/nanostore
+      - multivm-search-scratch:/var/tmp/nanostore-scratch:rw
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      nano-ocsf-ingest-1:
+        condition: service_healthy
+      nano-ocsf-ingest-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3002/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_SEARCH_MEM_LIMIT:-8G}
+
+  # ── Isolated AI Agent Lane Pool (`nanosiem-search --role agentlane`) ───────
+  nanosiem-agentlane:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-search:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    command: ["/usr/local/bin/nanosiem-search", "--role", "agentlane"]
+    environment:
+      <<: [*object-store-env, *catalog-env, *internal-auth-env]
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      SEARCH_PORT: "3003"
+      PORT: "3003"
+      NANO_SEARCH_ROLE: agentlane
+      LOOKUP_STORAGE_BACKEND: postgres
+      NANO_OCSF_DATA_DIR: /var/cache/nanostore
+      NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
+      NANO_CACHE_MAX_BYTES: ${NANO_AGENTLANE_CACHE_MAX_BYTES:-4294967296}
+      NANO_OCSF_INGEST_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080
+      NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
+      NANO_AGENTLANE_QUOTA_TIER: ${NANO_AGENTLANE_QUOTA_TIER:-standard}
+      NANO_AGENTLANE_MAX_CONCURRENT: ${NANO_AGENTLANE_MAX_CONCURRENT:-4}
+      NANO_AGENTLANE_MAX_QPM: ${NANO_AGENTLANE_MAX_QPM:-60}
+      NANO_AGENTLANE_MAX_ROWS: ${NANO_AGENTLANE_MAX_ROWS:-5000}
+      NANO_AGENTLANE_TIMEOUT_SECS: ${NANO_AGENTLANE_TIMEOUT_SECS:-45}
+      NANO_AGENTLANE_MAX_MEMORY_MB: ${NANO_AGENTLANE_MAX_MEMORY_MB:-512}
+      NANO_AGENTLANE_DUCKDB_THREADS: ${NANO_AGENTLANE_DUCKDB_THREADS:-2}
+      NANO_OCSF_RETENTION_DAYS: ${NANO_OCSF_RETENTION_DAYS:-${NANO_RETENTION_DAYS:-365}}
+      NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
+      JWT_SECRET: ${JWT_SECRET:?set a 32+ byte secret}
+      NANOSIEM_ENCRYPTION_KEY: ${NANOSIEM_ENCRYPTION_KEY:?set a 64-hex key}
+      NANO_DEPLOYMENT_ID: ${NANO_DEPLOYMENT_ID:-}
+      NANO_SENTRY_DSN: ${NANO_SENTRY_DSN:-}
+      NANO_SENTRY_ENVIRONMENT: ${NANO_SENTRY_ENVIRONMENT:-}
+      NANO_SENTRY_RELEASE: ${NANO_SENTRY_RELEASE:-nano@${NANO_VERSION:-2.1.0}}
+      NANO_SENTRY_TRACES_SAMPLE_RATE: ${NANO_SENTRY_TRACES_SAMPLE_RATE:-}
+      NANO_SENTRY_LOG_LEVEL: ${NANO_SENTRY_LOG_LEVEL:-}
+      NANO_SENTRY_IGNORE: ${NANO_SENTRY_IGNORE:-}
+    volumes:
+      - multivm-agentlane-cache:/var/cache/nanostore
+      - multivm-agentlane-scratch:/var/tmp/nanostore-scratch:rw
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      nano-ocsf-ingest-1:
+        condition: service_healthy
+      nano-ocsf-ingest-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3003/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_AGENTLANE_MEM_LIMIT:-2G}
+
+  nanosiem-api:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-api:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    environment:
+      <<: [*object-store-env, *catalog-env, *internal-auth-env, *internal-admin-env]
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      API_PORT: "3000"
+      PORT: "3000"
+      NANO_SETUP_TOKEN: ${NANO_SETUP_TOKEN:-}
+      NANO_SCHEMA_PROFILE: ocsf
+      NANO_VECTOR_NATIVE_TENANT_ID: ${NANO_VECTOR_NATIVE_TENANT_ID:-}
+      NANO_OCSF_SYSLOG_TENANT_ID: ${NANO_OCSF_SYSLOG_TENANT_ID:-}
+      NANO_TENANT_ID: ${NANO_TENANT_ID:-}
+      LOOKUP_STORAGE_BACKEND: postgres
+      NANO_PARSERS_DIR: ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      NANO_OCSF_DATA_DIR: /var/cache/nanostore
+      NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
+      NANO_CACHE_MAX_BYTES: ${NANO_API_CACHE_MAX_BYTES:-2147483648}
+      NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
+      NANO_LICENSE_WITNESS_DIR: /var/lib/nanosiem-license-witness
+      NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_INGEST_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080
+      NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
+      SEARCH_SERVICE_URL: http://nanosiem-search:3002
+      NANO_OTEL_REMOTE_SYNC: ${NANO_API_OTEL_REMOTE_SYNC:-false}
+      JWT_SECRET: ${JWT_SECRET:?set a 32+ byte secret}
+      NANOSIEM_ENCRYPTION_KEY: ${NANOSIEM_ENCRYPTION_KEY:?set a 64-hex key}
+      BASE_URL: ${BASE_URL:-http://localhost:8080}
+      NANO_INGEST_HEC_PORT: ${NANO_INGEST_HEC_PORT:-18080}
+      NANO_INGEST_PUBLIC_BASE_URL: ${NANO_INGEST_PUBLIC_BASE_URL:-http://localhost:18080}
+      NANOSIEM_DEV_MODE: ${NANOSIEM_DEV_MODE:-false}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-}
+      DEMO_SESSION_TTL_HOURS: ${DEMO_SESSION_TTL_HOURS:-}
+      DEMO_MAX_SESSIONS_PER_IP: ${DEMO_MAX_SESSIONS_PER_IP:-}
+      # app.nano.rs identity, licensing, managed AI, Sentry, and Agent Lane internal CIDRs
+      NANO_DEPLOYMENT_ID: ${NANO_DEPLOYMENT_ID:-}
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-${DEPLOYMENT_TOKEN:-}}
+      LICENSE_URL: ${LICENSE_URL:-}
+      NANO_LICENSE_MODE: ${NANO_LICENSE_MODE:-}
+      NANO_LICENSE_FILE: ${NANO_LICENSE_FILE:-}
+      MANAGED_AI_API_KEY: ${MANAGED_AI_API_KEY:-}
+      MANAGED_AI_PROVIDER: ${MANAGED_AI_PROVIDER:-}
+      CF_AIG_AUTH_TOKEN: ${CF_AIG_AUTH_TOKEN:-}
+      CLOUDFLARE_AI_GATEWAY_URL: ${CLOUDFLARE_AI_GATEWAY_URL:-}
+      NANO_SENTRY_DSN: ${NANO_SENTRY_DSN:-}
+      NANO_AGENTLANE_INTERNAL_CIDRS: ${NANO_AGENTLANE_INTERNAL_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7}
+      # NanoStore enables isolated RLIMIT/NO_NEW_PRIVS Nano Pipe preview by default; set false to disable.
+      NANO_PIPE_PREVIEW_ENABLED: ${NANO_PIPE_PREVIEW_ENABLED:-true}
+      # Empty defaults trigger cgroup-aware auto-sizing in rc.8+ while remaining rollback-safe with rc.7.
+      NANO_OCSF_MAX_CONCURRENT_DUCKDB: ${NANO_API_OCSF_MAX_CONCURRENT_DUCKDB:-}
+      NANO_OCSF_MAX_HEAVY_DUCKDB: ${NANO_API_OCSF_MAX_HEAVY_DUCKDB:-}
+      NANO_OCSF_DUCKDB_MEMORY_LIMIT: ${NANO_API_OCSF_DUCKDB_MEMORY_LIMIT:-}
+      NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT: ${NANO_API_OCSF_BG_DUCKDB_MEMORY_LIMIT:-}
+      NANO_OCSF_DUCKDB_THREADS: ${NANO_API_OCSF_DUCKDB_THREADS:-}
+      NANO_OCSF_MAX_CACHED_SEGMENT_READERS: ${NANO_API_OCSF_MAX_CACHED_SEGMENT_READERS:-}
+      # Optional hard kill-switch for nano/etch auto-heal (ON by default in Settings; set false to lock off).
+      NANO_ETCH_AUTO_HEAL_ENABLED: ${NANO_ETCH_AUTO_HEAL_ENABLED:-}
+    volumes:
+      - multivm-api-cache:/var/cache/nanostore
+      - multivm-api-scratch:/var/tmp/nanostore-scratch:rw
+      - multivm-license-witness:/var/lib/nanosiem-license-witness
+      - multivm-enrichment-feeds:/var/lib/nanosiem/enrichment_feeds
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      nano-ocsf-ingest-1:
+        condition: service_healthy
+      nano-ocsf-ingest-2:
+        condition: service_healthy
+      nanosiem-search:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_API_MEM_LIMIT:-4G}
+
+  # ── Background Scheduler Service (Tier-0/1 Detections, SOAR, Reports, Sync) ─
+  nanosiem-jobs:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-jobs:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    environment:
+      <<: [*object-store-env, *catalog-env, *internal-auth-env, *internal-admin-env]
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      JOBS_PORT: "3001"
+      JOBS_BIND_ADDR: ${NANO_JOBS_BIND_ADDR:-127.0.0.1}
+      LEADER_ELECTION_ENABLED: "true"
+      NANO_SCHEMA_PROFILE: ocsf
+      NANO_VECTOR_NATIVE_TENANT_ID: ${NANO_VECTOR_NATIVE_TENANT_ID:-}
+      NANO_OCSF_SYSLOG_TENANT_ID: ${NANO_OCSF_SYSLOG_TENANT_ID:-}
+      NANO_TENANT_ID: ${NANO_TENANT_ID:-}
+      LOOKUP_STORAGE_BACKEND: postgres
+      NANO_OCSF_DATA_DIR: /var/cache/nanostore
+      NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
+      NANO_CACHE_MAX_BYTES: ${NANO_JOBS_CACHE_MAX_BYTES:-4294967296}
+      NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
+      NANO_LICENSE_WITNESS_DIR: /var/lib/nanosiem-license-witness
+      NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_INGEST_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080
+      NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
+      NANO_PARSERS_DIR: ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
+      NANO_ETCH_AUTO_HEAL_ENABLED: ${NANO_ETCH_AUTO_HEAL_ENABLED:-}
+      SEARCH_SERVICE_URL: http://nanosiem-search:3002
+      NANO_OTEL_REMOTE_SYNC: ${NANO_JOBS_OTEL_REMOTE_SYNC:-false}
+      NANOSIEM_DATA_DIR: /app/data
+      JWT_SECRET: ${JWT_SECRET:?set a 32+ byte secret}
+      NANOSIEM_ENCRYPTION_KEY: ${NANOSIEM_ENCRYPTION_KEY:?set a 64-hex key}
+      BASE_URL: ${BASE_URL:-http://localhost:8080}
+      NANO_INGEST_HEC_PORT: ${NANO_INGEST_HEC_PORT:-18080}
+      NANO_INGEST_PUBLIC_BASE_URL: ${NANO_INGEST_PUBLIC_BASE_URL:-http://localhost:18080}
+      NANOSIEM_DEV_MODE: ${NANOSIEM_DEV_MODE:-false}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-}
+      DEMO_SESSION_TTL_HOURS: ${DEMO_SESSION_TTL_HOURS:-}
+      DEMO_MAX_SESSIONS_PER_IP: ${DEMO_MAX_SESSIONS_PER_IP:-}
+      # app.nano.rs identity, licensing, managed AI, Sentry, and Agent Lane internal CIDRs
+      NANO_DEPLOYMENT_ID: ${NANO_DEPLOYMENT_ID:-}
+      LICENSE_TOKEN: ${LICENSE_TOKEN:-${DEPLOYMENT_TOKEN:-}}
+      LICENSE_URL: ${LICENSE_URL:-}
+      NANO_LICENSE_MODE: ${NANO_LICENSE_MODE:-}
+      NANO_LICENSE_FILE: ${NANO_LICENSE_FILE:-}
+      MANAGED_AI_API_KEY: ${MANAGED_AI_API_KEY:-}
+      MANAGED_AI_PROVIDER: ${MANAGED_AI_PROVIDER:-}
+      CF_AIG_AUTH_TOKEN: ${CF_AIG_AUTH_TOKEN:-}
+      CLOUDFLARE_AI_GATEWAY_URL: ${CLOUDFLARE_AI_GATEWAY_URL:-}
+      NANO_SENTRY_DSN: ${NANO_SENTRY_DSN:-}
+      NANO_AGENTLANE_INTERNAL_CIDRS: ${NANO_AGENTLANE_INTERNAL_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7}
+      # Enterprise tenant-health export is default-off (enabled only when NANO_HEALTH_EXPORT_OTLP_ENDPOINT is set).
+      NANO_HEALTH_EXPORT_OTLP_ENDPOINT: ${NANO_HEALTH_EXPORT_OTLP_ENDPOINT:-}
+      NANO_HEALTH_EXPORT_TOKEN: ${NANO_HEALTH_EXPORT_TOKEN:-}
+      NANO_HEALTH_EXPORT_CA_FILE: ${NANO_HEALTH_EXPORT_CA_FILE:+/run/nano/health-export-ca.pem}
+      NANO_HEALTH_EXPORT_INTERVAL_SECS: ${NANO_HEALTH_EXPORT_INTERVAL_SECS:-60}
+      NANO_HEALTH_API_URL: ${NANO_HEALTH_API_URL:-http://nanosiem-api:3000/health}
+      NANO_HEALTH_SEARCH_URL: ${NANO_HEALTH_SEARCH_URL:-http://nanosiem-search:3002/health}
+      # Empty defaults trigger cgroup-aware auto-sizing in rc.8+ while remaining rollback-safe with rc.7.
+      NANO_OCSF_CPU_THREADS: ${NANO_JOBS_OCSF_CPU_THREADS:-}
+      NANO_OCSF_MAX_CACHED_SEGMENT_READERS: ${NANO_JOBS_OCSF_MAX_CACHED_SEGMENT_READERS:-}
+      NANO_OCSF_DUCKDB_THREADS: ${NANO_JOBS_OCSF_DUCKDB_THREADS:-}
+      NANO_OCSF_MAX_CONCURRENT_DUCKDB: ${NANO_JOBS_OCSF_MAX_CONCURRENT_DUCKDB:-}
+      NANO_OCSF_MAX_HEAVY_DUCKDB: ${NANO_JOBS_OCSF_MAX_HEAVY_DUCKDB:-}
+      NANO_OCSF_DUCKDB_MEMORY_LIMIT: ${NANO_JOBS_OCSF_DUCKDB_MEMORY_LIMIT:-}
+      NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT: ${NANO_JOBS_OCSF_BG_DUCKDB_MEMORY_LIMIT:-}
+    volumes:
+      - multivm-jobs-cache:/var/cache/nanostore
+      - multivm-jobs-scratch:/var/tmp/nanostore-scratch:rw
+      - multivm-jobs-data:/app/data
+      - multivm-license-witness:/var/lib/nanosiem-license-witness
+      - multivm-enrichment-feeds:/var/lib/nanosiem/enrichment_feeds
+      - type: bind
+        source: ${NANO_HEALTH_EXPORT_CA_FILE:-/dev/null}
+        target: /run/nano/health-export-ca.pem
+        read_only: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      nano-ocsf-ingest-1:
+        condition: service_healthy
+      nano-ocsf-ingest-2:
+        condition: service_healthy
+      nanosiem-search:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_JOBS_MEM_LIMIT:-4G}
+
+  # ── Native Pull-Feed & Cloud Pull Runner (SaaS APIs + S3/SQS + FDR + Pub/Sub + Event Hubs + Kafka)
+  connector-runner:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-connector-runner:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ulimits: *nofile-ulimits
+    environment:
+      <<: *catalog-env
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      NANOSIEM_ENCRYPTION_KEY: ${NANOSIEM_ENCRYPTION_KEY:?set a 64-hex key}
+      NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
+      NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:-}
+      NANO_PLATFORM_INGEST_TOKEN: ${NANO_PLATFORM_INGEST_TOKEN:-${NANO_INGEST_TOKEN:-}}
+      NANO_CLOUD_PULL_ENABLED: "${NANO_CLOUD_PULL_ENABLED:-1}"
+      NANO_AZURE_ENDPOINT_ALLOWLIST: ${NANO_AZURE_ENDPOINT_ALLOWLIST:-}
+      # Wave 6C (C3): sources without keys may use this host's cloud identity (AWS IRSA / ECS /
+      # IMDS, GCE/GKE metadata, Azure managed identity) only when this is true.
+      NANO_CLOUD_PULL_ALLOW_AMBIENT_IAM: "${NANO_CLOUD_PULL_ALLOW_AMBIENT_IAM:-false}"
+      CONNECTOR_POLL_INTERVAL_SECS: "${CONNECTOR_POLL_INTERVAL_SECS:-30}"
+      CONNECTOR_MAX_CONCURRENT: "${CONNECTOR_MAX_CONCURRENT:-4}"
+      CONNECTOR_HEALTH_FILE: /run/nano-connector/healthy
+      NANO_CONNECTOR_SECCOMP: "${NANO_CONNECTOR_SECCOMP:-prefer}"
+      NANO_CONNECTOR_CGROUP: "${NANO_CONNECTOR_CGROUP:-prefer}"
+    tmpfs:
+      - /run/nano-connector:rw,noexec,nosuid,nodev,mode=0755,uid=999,gid=999
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nanosiem-migrator:
+        condition: service_completed_successfully
+      nano-ocsf-ingest-1:
+        condition: service_healthy
+      nano-ocsf-ingest-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$(find /run/nano-connector -name healthy -mmin -2 -print 2>/dev/null)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_CONNECTOR_MEM_LIMIT:-1G}
+
+  nanosiem-web:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-web:${NANO_VERSION:-2.1.0}
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "5173"
+    depends_on:
+      nanosiem-api:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_WEB_MEM_LIMIT:-256M}
+
+  # ── Edge Load Balancer (Ingest + Search + Isolated Agent Lane + Console) ───
+  lb:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${NANO_LB_BIND:-0.0.0.0}:${NANO_WEB_PORT:-8080}:80"
+      - "${NANO_INGEST_BIND:-0.0.0.0}:${NANO_INGEST_PORT:-18080}:18080"
+      # Native Vector v2 gRPC/mTLS (:6000) TCP/TLS passthrough to ingest-1 & ingest-2 (NAN-5515 / NAN-6105).
+      - "${NANO_VECTOR_NATIVE_BIND_ADDR:-127.0.0.1}:${NANO_VECTOR_NATIVE_PORT:-6000}:6000"
+    volumes:
+      - ${NANO_LB_CONF:-./config/nanostore-multivm-lb.conf}:/etc/nginx/nginx.conf:ro
+    depends_on:
+      nano-ocsf-ingest-1:
+        condition: service_healthy
+      nano-ocsf-ingest-2:
+        condition: service_healthy
+      nanosiem-search:
+        condition: service_healthy
+      nanosiem-agentlane:
+        condition: service_healthy
+      nanosiem-api:
+        condition: service_healthy
+      nanosiem-web:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # ── Optional Monitoring Profile (Prometheus scraping :18080, :3002, :3000) ─
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    restart: unless-stopped
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        printf '%s' "$$NANO_INTERNAL_CONTROL_TOKEN" > /run/nano-monitoring/internal-token
+        printf '%s' "$${NANO_SERVICE_TOKEN:-$$NANO_INTERNAL_CONTROL_TOKEN}" > /run/nano-monitoring/service-token
+        unset NANO_INTERNAL_CONTROL_TOKEN NANO_SERVICE_TOKEN
+        cat > /run/nano-monitoring/prometheus.yml <<'PROMCFG'
+        global:
+          scrape_interval: 15s
+          scrape_timeout: 10s
+          evaluation_interval: 15s
+        scrape_configs:
+          - job_name: nano-ocsf-ingest
+            metrics_path: /metrics
+            authorization:
+              type: Bearer
+              credentials_file: /run/nano-monitoring/internal-token
+            static_configs:
+              - targets: ["nano-ocsf-ingest-1:18080", "nano-ocsf-ingest-2:18080"]
+          - job_name: nanosiem-search
+            metrics_path: /metrics
+            authorization:
+              type: Bearer
+              credentials_file: /run/nano-monitoring/service-token
+            static_configs:
+              - targets: ["nanosiem-search:3002", "nanosiem-agentlane:3003"]
+          - job_name: nanosiem-api
+            metrics_path: /metrics
+            authorization:
+              type: Bearer
+              credentials_file: /run/nano-monitoring/service-token
+            static_configs:
+              - targets: ["nanosiem-api:3000"]
+        PROMCFG
+        exec /bin/prometheus \
+          --config.file=/run/nano-monitoring/prometheus.yml \
+          --storage.tsdb.path=/prometheus \
+          --storage.tsdb.retention.time=$${NANO_PROMETHEUS_RETENTION:-15d} \
+          --storage.tsdb.retention.size=$${NANO_PROMETHEUS_RETENTION_SIZE:-4GB} \
+          --web.listen-address=0.0.0.0:9090
+    environment:
+      NANO_INTERNAL_CONTROL_TOKEN: ${NANO_INTERNAL_CONTROL_TOKEN:-}
+      NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
+      NANO_PROMETHEUS_RETENTION: ${NANO_PROMETHEUS_RETENTION:-15d}
+      NANO_PROMETHEUS_RETENTION_SIZE: ${NANO_PROMETHEUS_RETENTION_SIZE:-4GB}
+    tmpfs:
+      - /run/nano-monitoring:rw,noexec,nosuid,nodev,mode=0700,uid=65534,gid=65534
+    volumes:
+      - multivm-prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${NANO_PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      nano-ocsf-ingest-1:
+        condition: service_healthy
+      nano-ocsf-ingest-2:
+        condition: service_healthy
+      nanosiem-search:
+        condition: service_healthy
+      nanosiem-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_PROMETHEUS_MEM_LIMIT:-512M}
+
+volumes:
+  multivm-postgres-data:
+    driver: local
+  multivm-redis-data:
+    driver: local
+  multivm-rustfs-data:
+    driver: local
+  multivm-ingest-1-wal:
+    driver: local
+  multivm-ingest-2-wal:
+    driver: local
+  multivm-search-cache:
+    driver: local
+  multivm-search-scratch:
+    driver: local
+  multivm-agentlane-cache:
+    driver: local
+  multivm-agentlane-scratch:
+    driver: local
+  multivm-api-cache:
+    driver: local
+  multivm-api-scratch:
+    driver: local
+  multivm-jobs-cache:
+    driver: local
+  multivm-jobs-scratch:
+    driver: local
+  multivm-compactor-scratch:
+    driver: local
+  multivm-jobs-data:
+    driver: local
+  multivm-license-witness:
+    driver: local
+  multivm-enrichment-feeds:
+    driver: local
+  multivm-prometheus-data:
+    driver: local

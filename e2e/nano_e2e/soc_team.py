@@ -106,7 +106,7 @@ def fire_rule(
             json={
                 "name": name,
                 "description": f"nano-e2e deep workflows (NAN-5685) {tag}",
-                "query": f'source_type="{lane.lane}" "{mark}" "{name}"',
+                "query": f'metadata.log_source="{lane.lane}" "{mark}" "{name}"',
                 "severity": severity,
                 # Only the explicit /trigger calls fire it: a 1-minute
                 # schedule could raise an extra alert between waves.
@@ -209,9 +209,9 @@ def audit_actions(client: Nano, *, action: str, since: str, **params: Any) -> li
 
 def now_iso() -> str:
     """A scenario's start for server-side time filters (a minute early: clock skew)."""
-    from datetime import UTC, datetime, timedelta
+    from datetime import datetime, timedelta, timezone
 
-    return (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    return (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
 
 
 def notifications(client: Nano) -> list[dict[str, Any]]:

@@ -1,0 +1,25 @@
+{
+  "id": "siteminder_sso",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Layer7 SiteMinder",
+  "description": "Google SecOps [SITEMINDER_SSO] (KV+JSON, SYSLOG, JSON) — Broadcom Layer7 SiteMinder Policy Server syslog authentication and authorization logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 13:50:00 sm-ps01.corp.internal SiteMinder: AuthAccept alice [15/Nov/2026:13:50:00 +0000] \"198.51.100.11 /portal/home\" [idletime=3600;maxtime=28800;authlevel=5] [0] [corp-web-agent] [uid=alice,ou=people,dc=corp,dc=example]",
+    "<134>Nov 15 13:53:00 sm-ps01.corp.internal SiteMinder: AuthReject bob [15/Nov/2026:13:53:00 +0000] \"198.51.100.12 /portal/home\" [idletime=3600;maxtime=28800;authlevel=0] [24] [corp-web-agent] [uid=bob,ou=people,dc=corp,dc=example]",
+    "<134>Nov 15 13:56:00 sm-ps01.corp.internal SiteMinder: AzAccept carol [15/Nov/2026:13:56:00 +0000] \"198.51.100.13 /finance/reports\" [idletime=3600;maxtime=28800;authlevel=5] [0] [corp-web-agent] [uid=carol,ou=people,dc=corp,dc=example]",
+    "<134>Nov 15 13:59:00 sm-ps01.corp.internal SiteMinder: AzReject dave [15/Nov/2026:13:59:00 +0000] \"198.51.100.14 /admin/console\" [idletime=3600;maxtime=28800;authlevel=5] [31] [corp-web-agent] [uid=dave,ou=people,dc=corp,dc=example]",
+    "<134>Nov 15 14:02:00 sm-ps01.corp.internal SiteMinder: ValidateAccept eve [15/Nov/2026:14:02:00 +0000] \"198.51.100.15 /api/v1/profile\" [idletime=3600;maxtime=28800;authlevel=5] [0] [corp-web-agent] [uid=eve,ou=people,dc=corp,dc=example]",
+    "<134>Nov 15 14:05:00 sm-ps01.corp.internal SiteMinder: AuthAccept frank [15/Nov/2026:14:05:00 +0000] \"198.51.100.16 /hr/benefits\" [idletime=3600;maxtime=28800;authlevel=5] [0] [corp-web-agent] [uid=frank,ou=people,dc=corp,dc=example]",
+    "<134>Nov 15 14:08:00 sm-ps01.corp.internal SiteMinder: AuthLogout grace [15/Nov/2026:14:08:00 +0000] \"198.51.100.17 /portal/logout\" [idletime=3600;maxtime=28800;authlevel=5] [0] [corp-web-agent] [uid=grace,ou=people,dc=corp,dc=example]"
+  ]
+}

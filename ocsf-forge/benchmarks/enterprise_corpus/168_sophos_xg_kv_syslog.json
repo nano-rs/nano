@@ -1,0 +1,22 @@
+{
+  "id": "sophos_xg_kv_syslog",
+  "category": "firewalls_ngfw",
+  "vendor": "Sophos Xg KV",
+  "description": "Enterprise firewalls ngfw telemetry (KV) for Sophos Xg KV [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>device_name=\"SFW\" timestamp=\"2026-11-28T14:22:01+0000\" device_model=\"XGS2100\" device_serial_id=\"X21001234567\" log_id=\"010101600001\" log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Allowed\" status=\"Allow\" priority=\"Information\" duration=12 fw_rule_id=\"14\" nat_rule_id=\"2\" policy_type=1 user_name=\"alice@corp.example.com\" user_group=\"Engineering\" application_name=\"HTTPS\" in_interface=\"Port1\" out_interface=\"Port2\" src_mac=\"00:11:22:33:44:55\" src_ip=\"10.20.1.15\" dst_ip=\"198.51.100.44\" protocol=\"TCP\" src_port=51422 dst_port=443 sent_pkts=10 recv_pkts=12 sent_bytes=1220 recv_bytes=4800",
+    "<134>device_name=\"SFW\" timestamp=\"2026-11-28T14:22:05+0000\" device_model=\"XGS2100\" device_serial_id=\"X21001234567\" log_id=\"010101600002\" log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Denied\" status=\"Deny\" priority=\"Warning\" duration=0 fw_rule_id=\"0\" nat_rule_id=\"0\" policy_type=0 user_name=\"\" user_group=\"\" application_name=\"SSH\" in_interface=\"Port2\" out_interface=\"\" src_mac=\"aa:bb:cc:dd:ee:ff\" src_ip=\"203.0.113.77\" dst_ip=\"198.51.100.10\" protocol=\"TCP\" src_port=44100 dst_port=22 sent_pkts=1 recv_pkts=0 sent_bytes=60 recv_bytes=0",
+    "<134>device_name=\"SFW\" timestamp=\"2026-11-28T14:22:10+0000\" device_model=\"XGS2100\" device_serial_id=\"X21001234567\" log_id=\"010101600001\" log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Allowed\" status=\"Allow\" priority=\"Information\" duration=2 fw_rule_id=\"5\" nat_rule_id=\"2\" policy_type=1 user_name=\"charlie@corp.example.com\" user_group=\"Sales\" application_name=\"DNS\" in_interface=\"Port1\" out_interface=\"Port2\" src_mac=\"00:11:22:33:44:66\" src_ip=\"10.20.1.18\" dst_ip=\"192.0.2.53\" protocol=\"UDP\" src_port=53011 dst_port=53 sent_pkts=1 recv_pkts=1 sent_bytes=96 recv_bytes=192",
+    "<134>device_name=\"SFW\" timestamp=\"2026-11-28T14:22:15+0000\" device_model=\"XGS2100\" device_serial_id=\"X21001234567\" log_id=\"010101600002\" log_type=\"Firewall\" log_component=\"Invalid Traffic\" log_subtype=\"Denied\" status=\"Deny\" priority=\"Warning\" duration=0 fw_rule_id=\"0\" nat_rule_id=\"0\" policy_type=0 user_name=\"\" user_group=\"\" application_name=\"SMB\" in_interface=\"Port1\" out_interface=\"Port3\" src_mac=\"00:11:22:33:44:77\" src_ip=\"10.20.5.33\" dst_ip=\"10.20.9.5\" protocol=\"TCP\" src_port=49880 dst_port=445 sent_pkts=2 recv_pkts=0 sent_bytes=120 recv_bytes=0",
+    "<134>device_name=\"SFW\" timestamp=\"2026-11-28T14:22:20+0000\" device_model=\"XGS2100\" device_serial_id=\"X21001234567\" log_id=\"010101600001\" log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Allowed\" status=\"Allow\" priority=\"Information\" duration=45 fw_rule_id=\"14\" nat_rule_id=\"2\" policy_type=1 user_name=\"bob@corp.example.com\" user_group=\"Engineering\" application_name=\"HTTPS\" in_interface=\"Port1\" out_interface=\"Port2\" src_mac=\"00:11:22:33:44:88\" src_ip=\"10.20.1.25\" dst_ip=\"198.51.100.88\" protocol=\"TCP\" src_port=55210 dst_port=8443 sent_pkts=18 recv_pkts=24 sent_bytes=2048 recv_bytes=8192",
+    "<134>device_name=\"SFW\" timestamp=\"2026-11-28T14:22:25+0000\" device_model=\"XGS2100\" device_serial_id=\"X21001234567\" log_id=\"010101600002\" log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Denied\" status=\"Deny\" priority=\"Warning\" duration=0 fw_rule_id=\"99\" nat_rule_id=\"0\" policy_type=1 user_name=\"eve@corp.example.com\" user_group=\"Marketing\" application_name=\"HTTP\" in_interface=\"Port1\" out_interface=\"Port2\" src_mac=\"00:11:22:33:44:99\" src_ip=\"10.20.8.41\" dst_ip=\"203.0.113.199\" protocol=\"TCP\" src_port=50100 dst_port=8080 sent_pkts=1 recv_pkts=0 sent_bytes=64 recv_bytes=0"
+  ]
+}

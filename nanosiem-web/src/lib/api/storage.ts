@@ -35,7 +35,7 @@ export class StorageApi {
     return this.request('/api/settings/tiering/stats');
   }
 
-  /** Reads one cold part with the ClickHouse filesystem cache bypassed. */
+  /** Runs a read-only reachability probe against the active cold object-storage tier. */
   async testColdTier(): Promise<TieringConnectionTestResult> {
     return this.request('/api/settings/tiering/test', { method: 'POST' });
   }

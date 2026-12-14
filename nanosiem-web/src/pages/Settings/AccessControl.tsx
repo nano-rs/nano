@@ -16,6 +16,7 @@ import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { useTierContext } from '@/hooks/use-tier';
 import { AccessHeader, type AccessTabId } from '@/components/settings/access-control/AccessHeader';
 import { AccessSubnav } from '@/components/settings/access-control/AccessSubnav';
@@ -25,14 +26,12 @@ import { RolesView } from '@/components/settings/access-control/RolesView';
 import { ApiKeysView } from '@/components/settings/access-control/ApiKeysView';
 import { SessionsView } from '@/components/settings/access-control/SessionsView';
 
-import { OidcProvidersContent } from '@/enterprise/pages/Settings/OidcProviders';
-
 const TAB_PERMISSION: Record<AccessTabId, string[]> = {
   users: ['users:view'],
   groups: ['groups:view'],
   roles: ['roles:view'],
   'api-keys': ['apikeys:view'],
-  sessions: ['users:view'],
+  sessions: ['sessions:admin'],
 };
 
 function useResolveTab(): AccessTabId {
@@ -65,6 +64,17 @@ export function AccessControlPage() {
   useDocumentTitle('Access Control');
   const tab = useResolveTab();
 
+  usePivtPage({
+    icon: 'Key',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: `Access Control · ${tab}`,
+      facts: [{ label: 'tab', value: tab }],
+      data: { active_tab: tab },
+    }),
+    suggestions: ['Explain nano role permissions and least-privilege setup', 'How should I scope source visibility for a team?'],
+  });
+
   return (
     <div className="h-full flex flex-col min-h-0">
       <AccessHeader tab={tab} />
@@ -82,10 +92,5 @@ function AccessControlBody({ tab }: { tab: AccessTabId }) {
   if (tab === 'sessions') return <SessionsView />;
   return null;
 }
-
-// Keep OidcProvidersContent reachable as a default export so it can be reused
-// by the standalone `/settings/oidc` route until SSO is folded back into the
-// Access Control track.
-export const _AccessControlOidcRef = OidcProvidersContent;
 
 export default AccessControlPage;

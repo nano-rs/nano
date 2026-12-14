@@ -1,0 +1,26 @@
+{
+  "id": "sap_successfactors",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "SAP SuccessFactors",
+  "description": "Google SecOps [SAP_SUCCESSFACTORS] (CSV) — SAP SuccessFactors HCM Read/Change/Login Audit export CSV (header + 6 data rows)",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003,
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "TIMESTAMP,COMPANY_ID,USER_ID,USERNAME,SOURCE_IP,EVENT_TYPE,MODULE,TARGET_ENTITY,TARGET_USER,FIELD_CHANGED,STATUS,DETAILS",
+    "2026-11-19T19:05:11Z,CORP_PROD,usr_10412,hr.admin@corp.example,198.51.100.41,READ_AUDIT,EmployeeCentral,PersonalInfo,emp_88412,nationalId,SUCCESS,Viewed employee national identifier during onboarding verification",
+    "2026-11-19T19:13:29Z,CORP_PROD,usr_10418,payroll.mgr@corp.example,198.51.100.45,CHANGE_AUDIT,Compensation,PaymentInformation,emp_88501,bankAccountNumber,SUCCESS,Updated employee direct deposit account information",
+    "2026-11-19T19:22:04Z,CORP_PROD,usr_10401,sf.secadmin@corp.example,10.10.2.18,CHANGE_AUDIT,RBP,PermissionRole,role_hr_super,permissions,SUCCESS,Granted Manage Security Center permission to temp.hr@corp.example",
+    "2026-11-19T19:30:41Z,CORP_PROD,usr_10490,svc_workday_sync,10.31.4.22,API_EXPORT,IntegrationCenter,CompoundEmployee,ALL,bulk_export,SUCCESS,OData API exported 3420 active employee records",
+    "2026-11-19T19:39:18Z,CORP_PROD,usr_unknown,exec.assist@corp.example,203.0.113.188,LOGIN_AUDIT,Platform,Session,exec.assist@corp.example,auth,FAILURE,Failed SuccessFactors login outside allowed SSO policy",
+    "2026-11-19T19:47:55Z,CORP_PROD,usr_10425,recruiter.02@corp.example,198.51.100.62,READ_AUDIT,Recruiting,CandidateProfile,cand_44120,resumeAttachment,SUCCESS,Downloaded candidate background check report"
+  ]
+}

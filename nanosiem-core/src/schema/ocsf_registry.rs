@@ -34,10 +34,16 @@ use serde::Deserialize;
 
 /// Embedded OCSF contracts, OLDEST FIRST. Adding an OCSF version is one line
 /// here plus the generated file (see the module docs and the design doc).
-const CONTRACTS: &[(&str, &[u8])] = &[(
-    "1.9.0",
-    include_bytes!("ocsf_contracts/ocsf-1.9.0-contract.json.gz"),
-)];
+const CONTRACTS: &[(&str, &[u8])] = &[
+    (
+        "1.9.0",
+        include_bytes!("ocsf_contracts/ocsf-1.9.0-contract.json.gz"),
+    ),
+    (
+        "1.10.0",
+        include_bytes!("ocsf_contracts/ocsf-1.10.0-contract.json.gz"),
+    ),
+];
 
 /// Superseded-path → replacement-path map (cross-version renames), applied by
 /// field resolution so one nPL name covers rows written under either version.
@@ -421,12 +427,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embeds_1_9_and_resolves_scalar_leaves() {
-        assert_eq!(versions(), vec!["1.9.0"]);
+    fn embeds_1_9_and_1_10_and_resolves_scalar_leaves() {
+        assert_eq!(versions(), vec!["1.9.0", "1.10.0"]);
         let i = known("process.cmd_line").expect("process.cmd_line is OCSF");
         assert_eq!(i.leaf, OcsfLeafType::String);
         assert!(!i.is_multi_valued());
-        assert_eq!(i.version, "1.9.0");
+        assert_eq!(i.version, "1.10.0");
         assert_eq!(known("src_endpoint.port").unwrap().leaf, OcsfLeafType::Integer);
         assert_eq!(known("time").unwrap().leaf, OcsfLeafType::Long);
         assert_eq!(known("is_mfa").unwrap().leaf, OcsfLeafType::Boolean);

@@ -154,7 +154,7 @@ export function RepoPreview({
   useEffect(() => {
     if (!preview) return;
     setSeverity((s) => s || (preview.proposed_severity as Severity));
-    setMergeMode(hasMultipleSourceTypes);
+    setMergeMode(hasMultipleSourceTypes && missingTypes.length > 0);
     if (missingTypes.length > 0) {
       const init: Record<string, string> = {};
       for (const m of missingTypes) {
@@ -291,7 +291,7 @@ export function RepoPreview({
             >
               {t.label}
               {t.id === 'diff' && rule.status === 'DRIFT' && (
-                <span className="ml-1 font-mono text-[9.5px] text-destructive"><Term id="rule-drift" nested>DRIFT</Term></span>
+                <span className="ml-1 font-mono text-[9.5px] text-destructive">DRIFT</span>
               )}
             </button>
           ))}
@@ -763,7 +763,7 @@ function SourceMappingTab({
         <div className="flex flex-col gap-1">
           {required.length === 0 && (
             <div className="text-[11px] text-muted-foreground italic">
-              No source_type filter detected in this rule.
+              No metadata.log_source filter detected in this rule.
             </div>
           )}
           {required.map((s) => {
@@ -912,8 +912,8 @@ function SourceMappingTab({
         <Info className="w-[12px] h-[12px] text-muted-foreground mt-0.5" strokeWidth={1.5} />
         <div className="text-[10.5px] text-muted-foreground leading-relaxed">
           {mergeMode
-            ? "Merge collapses the rule's source-type filter into one value before import."
-            : 'Field references stay as-is; only the source_type predicate is rewritten.'}
+            ? "Merge collapses the rule's metadata.log_source filter into one value before import."
+            : 'Field references stay as-is; only the metadata.log_source predicate is rewritten.'}
         </div>
       </div>
     </div>

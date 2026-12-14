@@ -18,7 +18,7 @@ import { authenticatedFetch } from '../authenticated-fetch';
 import { AuthApi } from './auth';
 import { SearchApi } from './search';
 import { ObservabilityApi } from './observability';
-import { DetectionsApi } from './detections';
+import { DetectionsApi, type AlertListPage } from './detections';
 import { CredentialsApi } from './credentials';
 import { ConnectorFeedsApi } from './connector-feeds';
 import { MelodApi } from '@/enterprise/api/melod';
@@ -59,6 +59,7 @@ import { ContextApi } from './context';
 import { RuleRepositoriesApi } from './rule-repositories';
 import { DetectionCodeTargetsApi } from './detection-code-targets';
 import { ParserRepositoriesApi } from './parser-repositories';
+import { LogSourceBackparseApi, ParsersForgeApi } from './parsers-forge';
 import { WebhooksApi } from './webhooks';
 import { MarketplaceApi } from './marketplace';
 import { IntegrationsApi } from './integrations';
@@ -66,6 +67,7 @@ import { GdprApi } from './gdpr';
 import { TierApi } from './tier';
 import { IpAllowlistApi } from './ip-allowlist';
 import { IngestTokensApi } from './ingest-tokens';
+import { VectorMtlsApi } from './vector-mtls';
 import { LogSourceConnectApi } from './log-source-connect';
 import { AddFeedSessionsApi } from './add-feed-sessions';
 import { OnboardingApi } from './onboarding';
@@ -202,6 +204,7 @@ export type {
   GenerateCustomCollectorCodeRequest, GenerateCustomCollectorCodeResponse,
 } from './integrations';
 export { collectorManifest, streamNeedsAttention } from './integrations';
+export type { BackparseJobSnapshot, ForgeBackparseSummary } from './parsers-forge';
 
 /**
  * Cache transparency (NAN-1595). Parsed from the `x-nano-cache` / `x-nano-cache-age`
@@ -318,6 +321,8 @@ class ApiClient {
   private _ruleRepositories: RuleRepositoriesApi;
   private _detectionCodeTargets: DetectionCodeTargetsApi;
   private _parserRepositories: ParserRepositoriesApi;
+  private _parsersForge: ParsersForgeApi;
+  private _logSourceBackparse: LogSourceBackparseApi;
   private _webhooks: WebhooksApi;
   private _marketplace: MarketplaceApi;
   private _integrations: IntegrationsApi;
@@ -325,6 +330,7 @@ class ApiClient {
   private _tier: TierApi;
   private _ipAllowlist: IpAllowlistApi;
   private _ingestTokens: IngestTokensApi;
+  private _vectorMtls: VectorMtlsApi;
   private _logSourceConnect: LogSourceConnectApi;
   private _addFeedSessions: AddFeedSessionsApi;
   private _onboarding: OnboardingApi;
@@ -343,7 +349,7 @@ class ApiClient {
     this._search = new SearchApi(
       this.request.bind(this),
       this.getAccessToken.bind(this),
-      this.baseUrl
+      baseUrl === API_BASE_URL ? getServiceUrl('/api/search/stream') : this.baseUrl
     );
     this._observability = new ObservabilityApi(
       this.request.bind(this),
@@ -356,7 +362,7 @@ class ApiClient {
       (req, cacheOpts) => this._search.queryMetricsV2(req, cacheOpts),
       (metricName, key, timeRange) => this._search.listMetricTags(metricName, key, timeRange)
     );
-    this._detections = new DetectionsApi(this.request.bind(this));
+    this._detections = new DetectionsApi(this.request.bind(this), this.requestRaw.bind(this));
     this._credentials = new CredentialsApi(this.request.bind(this));
     this._melod = new MelodApi(
       this.request.bind(this),
@@ -414,6 +420,8 @@ class ApiClient {
     this._ruleRepositories = new RuleRepositoriesApi(this.request.bind(this));
     this._detectionCodeTargets = new DetectionCodeTargetsApi(this.request.bind(this));
     this._parserRepositories = new ParserRepositoriesApi(this.request.bind(this));
+    this._parsersForge = new ParsersForgeApi(this.request.bind(this));
+    this._logSourceBackparse = new LogSourceBackparseApi(this.request.bind(this));
     this._webhooks = new WebhooksApi(this.request.bind(this));
     this._marketplace = new MarketplaceApi(this.request.bind(this));
     this._integrations = new IntegrationsApi(this.request.bind(this));
@@ -421,6 +429,7 @@ class ApiClient {
     this._tier = new TierApi(this.request.bind(this));
     this._ipAllowlist = new IpAllowlistApi(this.request.bind(this));
     this._ingestTokens = new IngestTokensApi(this.request.bind(this));
+    this._vectorMtls = new VectorMtlsApi(this.request.bind(this));
     this._logSourceConnect = new LogSourceConnectApi(this.request.bind(this));
     this._addFeedSessions = new AddFeedSessionsApi(this.request.bind(this));
     this._onboarding = new OnboardingApi(this.request.bind(this));
@@ -529,6 +538,16 @@ class ApiClient {
     return this._parserRepositories;
   }
 
+  /** Autonomous OCSF 1.10.0 Parser Forge control plane (NAN-6021 / NAN-6028). */
+  get parsersForge(): ParsersForgeApi {
+    return this._parsersForge;
+  }
+
+  /** Historical slow-lane back-parse jobs for a log source (NAN-6107). */
+  get logSourceBackparse(): LogSourceBackparseApi {
+    return this._logSourceBackparse;
+  }
+
   get webhooks(): WebhooksApi {
     return this._webhooks;
   }
@@ -549,6 +568,10 @@ class ApiClient {
 
   get ingestTokens(): IngestTokensApi {
     return this._ingestTokens;
+  }
+
+  get vectorMtls(): VectorMtlsApi {
+    return this._vectorMtls;
   }
 
   get logSourceConnect(): LogSourceConnectApi {
@@ -657,29 +680,59 @@ class ApiClient {
       });
 
       if (!response.ok) {
-        const errorBody = await response.json().catch(() => ({
-          error: {
-            code: 'UNKNOWN_ERROR',
-            message: response.statusText,
+        const rawText = await response.text().catch(() => '');
+        let errorBody: Record<string, unknown> | null = null;
+        if (rawText) {
+          try {
+            const parsed = JSON.parse(rawText);
+            if (parsed && typeof parsed === 'object') {
+              errorBody = parsed as Record<string, unknown>;
+            }
+          } catch {
+            // Non-JSON proxy/edge response (e.g. nginx HTTP/2 502/504)
           }
-        }));
-        // Handlers answer `{error: {code, message}}` or `{error: "<code>", message}`
-        // (e.g. credentials' 409 credential_in_use); keep the message either way.
-        const error = typeof errorBody.error === 'string'
-          ? { code: errorBody.error, message: errorBody.message, details: errorBody.details }
-          : errorBody.error || errorBody;
+        }
+        const fallbackMsg =
+          (rawText && !rawText.trimStart().startsWith('<') ? rawText.trim().slice(0, 300) : '') ||
+          response.statusText ||
+          `Request failed (HTTP ${response.status})`;
+        // Carbon-19 P1-1: preserve `{error: {code, message, details}}`, `{error: "<code>", message}`,
+        // bare `{error: "<human message>"}` (e.g. 502 fan-out), AND structured HTTP 422 Forge
+        // rejection payloads (`rejection_reason`, `diagnostics`, `regressions`) on `details`.
+        const rawErr = errorBody?.error;
+        const error: { code?: string; message?: string; details?: unknown } =
+          typeof rawErr === 'string'
+            ? {
+                code: errorBody?.code ? String(errorBody.code) : rawErr,
+                message:
+                  typeof errorBody?.message === 'string' && errorBody.message
+                    ? errorBody.message
+                    : rawErr,
+                details: errorBody?.details ?? errorBody,
+              }
+            : rawErr && typeof rawErr === 'object'
+              ? (rawErr as { code?: string; message?: string; details?: unknown })
+              : {
+                  code: typeof errorBody?.code === 'string' ? errorBody.code : 'UNKNOWN_ERROR',
+                  message:
+                    (typeof errorBody?.message === 'string' && errorBody.message) ||
+                    (typeof errorBody?.rejection_reason === 'string' && errorBody.rejection_reason) ||
+                    (typeof errorBody?.reason === 'string' && errorBody.reason) ||
+                    fallbackMsg,
+                  details: errorBody?.details ?? errorBody ?? undefined,
+                };
 
         // Handle IP_DENIED — redirect to deny page instead of login
         if (error.code === 'IP_DENIED' && typeof window !== 'undefined') {
           window.location.href = '/denied';
           // Throw to halt further execution
-          throw new ApiClientError(error.message, 'IP_DENIED');
+          throw new ApiClientError(error.message || fallbackMsg, 'IP_DENIED');
         }
 
         const retryHeader = response.headers?.get?.('Retry-After');
         const retryAfter = retryHeader ? Number(retryHeader) : NaN;
         throw new ApiClientError(
-          error.message || 'Request failed', error.code, error.details, response.status,
+          error.message || fallbackMsg, error.code || 'UNKNOWN_ERROR', error.details, response.status,
           Number.isFinite(retryAfter) ? retryAfter : undefined,
         );
       }
@@ -781,8 +834,8 @@ class ApiClient {
   // Fetch single log by ID (for table_view mode row expansion).
   // NAN-1032: sourceType lets ClickHouse use the (source_type, timestamp, ...) PK
   // for a tight range read — without it, S3-backed historical lookups take 12–60s.
-  async fetchLog(id: string, timeRange?: import('./types').TimeRange, sourceType?: string, signal?: AbortSignal): Promise<{ event: Record<string, unknown> | null }> {
-    return this._search.fetchLog(id, timeRange, sourceType, signal);
+  async fetchLog(id: string, timeRange?: import('./types').TimeRange, sourceType?: string, signal?: AbortSignal, dataset?: import('./types').SearchDataset): Promise<{ event: Record<string, unknown> | null }> {
+    return this._search.fetchLog(id, timeRange, sourceType, signal, dataset);
   }
 
   async getFieldStats(
@@ -1076,7 +1129,7 @@ class ApiClient {
     return this._detections.testDetection(id, options);
   }
 
-  async testQuery(query: string, options?: { days?: number; timeRange?: import('./types').TimeRange }): Promise<import('./types').TestDetectionResult> {
+  async testQuery(query: string, options?: Parameters<DetectionsApi['testQuery']>[1]): Promise<import('./types').TestDetectionResult> {
     return this._detections.testQuery(query, options);
   }
 
@@ -1110,7 +1163,16 @@ class ApiClient {
     return this._detections.listRuleVersions(id);
   }
 
-  async revertRuleVersion(id: string, versionId: number): Promise<{ success: boolean; message?: string }> {
+  async revertRuleVersion(
+    id: string,
+    versionId: number,
+  ): Promise<{
+    success: boolean;
+    message?: string;
+    new_version_id?: number;
+    changed?: boolean;
+    replayed?: boolean;
+  }> {
     return this._detections.revertRuleVersion(id, versionId);
   }
 
@@ -1152,6 +1214,27 @@ class ApiClient {
     return this._detections.getRuleDispositionStats(ruleId, days);
   }
 
+  /** NAN-494 — mark a detection match reviewed. */
+  async markMatchReviewed(
+    id: string,
+    options?: { reviewed?: boolean; note?: string },
+  ): Promise<import('./types').MatchReviewResponse> {
+    return this._detections.markMatchReviewed(id, options);
+  }
+
+  /** NAN-494 — clear a detection match's reviewed flag. */
+  async unmarkMatchReviewed(id: string): Promise<import('./types').MatchReviewResponse> {
+    return this._detections.unmarkMatchReviewed(id);
+  }
+
+  /** NAN-498 — classify a detection match. */
+  async setMatchDisposition(
+    id: string,
+    disposition: import('./types').MatchDisposition,
+  ): Promise<import('./types').MatchDispositionResponse> {
+    return this._detections.setMatchDisposition(id, disposition);
+  }
+
   /** NAN-501 — parsed nPL predicates for the Matches detail Rule conditions card. */
   async getRulePredicates(ruleId: string): Promise<import('./types').RulePredicatesResponse> {
     return this._detections.getRulePredicates(ruleId);
@@ -1179,6 +1262,10 @@ class ApiClient {
     return this._detections.listAlerts(params);
   }
 
+  async listAlertsPage(params?: Parameters<DetectionsApi['listAlertsPage']>[0]): Promise<AlertListPage> {
+    return this._detections.listAlertsPage(params);
+  }
+
   async getAlert(id: string): Promise<import('./types').Alert> {
     return this._detections.getAlert(id);
   }
@@ -1203,8 +1290,12 @@ class ApiClient {
     return this._detections.assignAlert(id, assignedTo);
   }
 
-  async bulkAlerts(request: import('./types').BulkAlertRequest): Promise<{ updated: number }> {
+  async bulkAlerts(request: import('./types').BulkAlertRequest): Promise<import('./types').BulkAlertResponse> {
     return this._detections.bulkAlerts(request);
+  }
+
+  async listAlertAssignees(): Promise<import('./types').AlertAssignee[]> {
+    return this._detections.listAlertAssignees();
   }
 
   async bulkUpdateRules(request: import('./types').BulkUpdateRulesRequest): Promise<import('./types').BulkUpdateRulesResponse> {
@@ -1461,8 +1552,10 @@ class ApiClient {
     return this._tuning.updateTuningSettings(ruleId, settings);
   }
 
-  async listTuningProposals(): Promise<import('@/enterprise/api/tuning').TuningProposal[]> {
-    return this._tuning.listProposals();
+  async listTuningProposals(
+    params?: import('@/enterprise/api/tuning').ListProposalsParams,
+  ): Promise<import('@/enterprise/api/tuning').TuningProposal[]> {
+    return this._tuning.listProposals(params);
   }
 
   async listTuningLogs(): Promise<import('@/enterprise/api/tuning').TuningLogEntry[]> {
@@ -2026,6 +2119,12 @@ class ApiClient {
     return this._sourceConfigs.listSourceConfigTypes();
   }
 
+  async testPullSource(
+    request: import('./types').TestPullSourceRequest,
+  ): Promise<import('./types').TestPullSourceResponse> {
+    return this._sourceConfigs.testPullSource(request);
+  }
+
   async listSourceConfigs(params?: {
     config_type?: string;
     enabled?: boolean;
@@ -2105,8 +2204,8 @@ class ApiClient {
   }
 
   // Access Control - Users
-  async listUsers(): Promise<import('./types').UserListResponse> {
-    return this._accessControl.listUsers();
+  async listUsers(params?: { limit?: number; offset?: number }): Promise<import('./types').UserListResponse> {
+    return this._accessControl.listUsers(params);
   }
 
   async getUser(id: string): Promise<import('./types').UserDetail> {
@@ -2229,8 +2328,8 @@ class ApiClient {
   }
 
   // Access Control - Sessions
-  async listAllSessions(): Promise<import('./types').SessionListResponse> {
-    return this._accessControl.listAllSessions();
+  async listAllSessions(params?: { limit?: number; offset?: number }): Promise<import('./types').SessionListResponse> {
+    return this._accessControl.listAllSessions(params);
   }
 
   async listMySessions(): Promise<import('./types').SessionListResponse> {
@@ -2683,8 +2782,8 @@ class ApiClient {
     return this._prevalence.getArtifactExplorer(params);
   }
 
-  async getArtifactDetail(artifact: string, window?: string): Promise<import('./types').ArtifactDetailResponse> {
-    return this._prevalence.getArtifactDetail(artifact, window);
+  async getArtifactDetail(artifact: string, window?: string, artifactType?: string): Promise<import('./types').ArtifactDetailResponse> {
+    return this._prevalence.getArtifactDetail(artifact, window, artifactType);
   }
 
   async getPrevalenceScatterData(request: import('./types').ScatterPlotRequest): Promise<import('./types').PrevalenceScatterDataResponse> {
@@ -2737,27 +2836,7 @@ class ApiClient {
     return this._search.adminCancelSearchJob(jobId);
   }
 
-  async getPrevalenceArtifactsForQuery(request: { query: string; time_range: string | { start: string; end: string } }): Promise<{
-    hash_points: Array<{
-      artifact: string;
-      host_count: number | null;
-      first_seen: string;
-      last_seen: string;
-      total_occurrences: number;
-      is_rare: boolean;
-      prevalence_score: number;
-    }>;
-    domain_points: Array<{
-      artifact: string;
-      host_count: number | null;
-      first_seen: string;
-      last_seen: string;
-      total_occurrences: number;
-      is_rare: boolean;
-      prevalence_score: number;
-    }>;
-    rarity_threshold: number;
-  }> {
+  async getPrevalenceArtifactsForQuery(request: { query: string; time_range: string | { start: string; end: string } }): Promise<import('./types').QueryArtifactsResponse> {
     return this._prevalence.getPrevalenceArtifactsForQuery(request);
   }
 

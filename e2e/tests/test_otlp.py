@@ -7,11 +7,14 @@ import time
 from typing import Any
 
 import httpx
+import pytest
 
 from nano_e2e.client import Nano, expect, row_text, time_range
 from nano_e2e.otlp import CollectorSender, dataset, post_json, post_protobuf_probe
 from nano_e2e.stack import Stack
 from nano_e2e.waits import INGEST_VISIBLE, VECTOR_RELOAD, eventually
+
+pytestmark = pytest.mark.clickhouse_only("queries ClickHouse OTLP tables and Vector protobuf-only ingest")
 
 
 def _ch(stack: Stack, query: str) -> list[dict[str, Any]]:

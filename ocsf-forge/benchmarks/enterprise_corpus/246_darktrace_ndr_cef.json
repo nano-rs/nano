@@ -1,0 +1,22 @@
+{
+  "id": "darktrace_ndr_cef",
+  "category": "ids_ips_ndr",
+  "vendor": "Darktrace NDR CEF",
+  "description": "Enterprise ids ips ndr telemetry (CEF) for Darktrace NDR CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 darktrace-01 CEF:0|Darktrace|Enterprise Immune System|6.2|modelbreach|Anomalous Connection / Beaconing to Rare External Endpoint|8|rt=1795875721000 src=10.20.8.41 spt=50100 dst=203.0.113.199 dpt=8080 proto=TCP shost=wks-eve.corp.example.com dhost=c2.example.net cs1Label=ModelName cs1=Compromise::Beaconing cfp1Label=Score cfp1=0.92 act=alert",
+    "<132>Nov 28 14:22:05 darktrace-01 CEF:0|Darktrace|Enterprise Immune System|6.2|modelbreach|Device / SMB Lateral Movement|9|rt=1795875725000 src=10.20.5.33 spt=49880 dst=10.20.9.5 dpt=445 proto=TCP shost=wks-diana.corp.example.com dhost=db-prod-01.corp.example.com cs1Label=ModelName cs1=Lateral Movement::SMB Admin Share cfp1Label=Score cfp1=0.96 act=antigena_block",
+    "<132>Nov 28 14:22:10 darktrace-01 CEF:0|Darktrace|Enterprise Immune System|6.2|modelbreach|Anomalous File / Unusual Data Exfiltration|8|rt=1795875730000 src=10.20.1.16 spt=51499 dst=203.0.113.88 dpt=443 proto=TCP shost=wks-bob.corp.example.com dhost=drop.example.net cs1Label=ModelName cs1=Exfiltration::Large Upload cfp1Label=Score cfp1=0.89 act=alert",
+    "<132>Nov 28 14:22:15 darktrace-01 CEF:0|Darktrace|Enterprise Immune System|6.2|modelbreach|Anomalous Server Activity / SSH Brute Force|7|rt=1795875735000 src=203.0.113.77 spt=44100 dst=198.51.100.10 dpt=22 proto=TCP shost=unknown dhost=bastion-01.corp.example.com cs1Label=ModelName cs1=Reconnaissance::SSH Scan cfp1Label=Score cfp1=0.81 act=alert",
+    "<132>Nov 28 14:22:20 darktrace-01 CEF:0|Darktrace|Enterprise Immune System|6.2|modelbreach|Compliance / DNS Tunneling Suspected|7|rt=1795875740000 src=10.20.1.15 spt=53011 dst=192.0.2.53 dpt=53 proto=UDP shost=wks-alice.corp.example.com dhost=ns1.example.com cs1Label=ModelName cs1=Command and Control::DNS Tunnel cfp1Label=Score cfp1=0.84 act=alert",
+    "<132>Nov 28 14:22:25 darktrace-01 CEF:0|Darktrace|Enterprise Immune System|6.2|modelbreach|User / Kerberoasting Activity|9|rt=1795875745000 src=10.20.5.33 spt=52110 dst=10.20.0.10 dpt=88 proto=TCP shost=wks-diana.corp.example.com dhost=dc-01.corp.example.com cs1Label=ModelName cs1=Privilege Escalation::Kerberoasting cfp1Label=Score cfp1=0.95 act=alert"
+  ]
+}

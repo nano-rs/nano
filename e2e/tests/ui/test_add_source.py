@@ -74,7 +74,7 @@ def created_sources(nano: Nano) -> Iterator[list[str]]:
 def _wizard_to_connect(page: uilib.UiPage, name: str, rk: str, transport: str) -> None:
     page.goto("/ingestion/log-sources/new")
     page.wait_for({"testid": "add-feed-linear"})
-    page.click({"text": "Custom source", "exact": True, "within": {"testid": "source-catalog"}})
+    page.click({"testid": "choose-custom-source"})
     page.fill(field({"css": "#add-source-name"}, name))
     page.click({"testid": "source-continue"})
     page.fill(field({"testid": "feed-identifier"}, rk))

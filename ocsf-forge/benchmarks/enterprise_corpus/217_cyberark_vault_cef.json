@@ -1,0 +1,22 @@
+{
+  "id": "cyberark_vault_cef",
+  "category": "identity_pam_vault",
+  "vendor": "Cyberark Vault CEF",
+  "description": "Enterprise identity pam vault telemetry (CEF) for Cyberark Vault CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.123Z cyberark-vault01.example.com CyberArk Vault 13.2 - - CEF:0|CyberArk|Vault|13.2.0000|308|Retrieve password|5|act=Retrieve password suser=alice duser=svc_db_prod fname=Root\\Operating System-WinDomain-svc_db_prod externalId=12345 app=WinDomain dvc=10.20.0.50 src=10.20.1.15 dst=10.20.2.10 dpt=445 cs1Label=Affected User Name cs1=CN=admin,OU=Sec,O=Corp cs2Label=Safe cs2=Prod-DB-Creds cs3Label=Reason cs3=Ticket#INC-9921 rt=Nov 28 2026 14:22:01",
+    "<134>1 2026-11-28T14:22:06.456Z cyberark-vault01.example.com CyberArk Vault 13.2 - - CEF:0|CyberArk|Vault|13.2.0000|7|Logon|3|act=Logon suser=bob duser=bob fname= externalId=12346 app=PVWA dvc=10.20.0.50 src=10.20.1.20 dst=10.20.0.50 dpt=443 cs1Label=Affected User Name cs1=CN=bob,OU=SRE,O=Corp cs2Label=Safe cs2= cs3Label=Reason cs3=SSO SAML Auth rt=Nov 28 2026 14:22:06",
+    "<132>1 2026-11-28T14:22:11.789Z cyberark-vault01.example.com CyberArk Vault 13.2 - - CEF:0|CyberArk|Vault|13.2.0000|9|Logon Failed|8|act=Logon Failed suser=eve duser=admin fname= externalId=12347 app=Vault dvc=10.20.0.50 src=203.0.113.77 dst=10.20.0.50 dpt=1858 cs1Label=Affected User Name cs1=CN=admin,OU=Sec,O=Corp cs2Label=Safe cs2=System cs3Label=Reason cs3=Invalid credentials rt=Nov 28 2026 14:22:11",
+    "<134>1 2026-11-28T14:22:16.100Z cyberark-vault02.example.com CyberArk Vault 13.2 - - CEF:0|CyberArk|Vault|13.2.0000|295|Use password|5|act=Use password suser=charlie duser=root fname=Root\\Unix-SSH-root externalId=12348 app=PSM dvc=10.20.0.51 src=10.20.1.33 dst=10.20.3.40 dpt=22 cs1Label=Affected User Name cs1=CN=root,OU=Infra,O=Corp cs2Label=Safe cs2=Linux-Root-Accounts cs3Label=Reason cs3=Change CHG-4410 rt=Nov 28 2026 14:22:16",
+    "<134>1 2026-11-28T14:22:21.200Z cyberark-vault02.example.com CyberArk Vault 13.2 - - CEF:0|CyberArk|Vault|13.2.0000|24|Add User|6|act=Add User suser=secadmin duser=dave fname= externalId=12349 app=PrivateArk dvc=10.20.0.51 src=10.20.1.5 dst=10.20.0.51 dpt=1858 cs1Label=Affected User Name cs1=CN=dave,OU=IAM,O=Corp cs2Label=Safe cs2=IAM-Onboarding cs3Label=Reason cs3=New hire provisioning rt=Nov 28 2026 14:22:21",
+    "<134>1 2026-11-28T14:22:26.300Z cyberark-vault01.example.com CyberArk Vault 13.2 - - CEF:0|CyberArk|Vault|13.2.0000|8|Logoff|2|act=Logoff suser=bob duser=bob fname= externalId=12350 app=PVWA dvc=10.20.0.50 src=10.20.1.20 dst=10.20.0.50 dpt=443 cs1Label=Affected User Name cs1=CN=bob,OU=SRE,O=Corp cs2Label=Safe cs2= cs3Label=Reason cs3=Session ended rt=Nov 28 2026 14:22:26"
+  ]
+}

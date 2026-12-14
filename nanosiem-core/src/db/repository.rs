@@ -34,7 +34,9 @@ pub mod search_history;
 pub mod shared_searches;
 pub mod source_scope;
 
-pub use alerts::{compute_event_hash, AlertInsert, AlertRepository, AlertRepositoryError};
+pub use alerts::{
+    compute_event_hash, AlertInsert, AlertListFilter, AlertRepository, AlertRepositoryError, AlertSort,
+};
 pub use artifacts::{ArtifactRepository, ArtifactRepositoryError};
 #[cfg(feature = "enterprise")]
 pub use cases::{CaseRepository, CaseRepositoryError, CaseWorkflowRepository, DeletedCase};

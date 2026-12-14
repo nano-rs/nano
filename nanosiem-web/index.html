@@ -37,7 +37,7 @@
       // bundle loads, so it cannot import it — but an unknown stored value must
       // not be pasted onto <html> as a class, so validate against the list.
       // theme-parity.test.ts fails if this list drifts from THEMES.
-      const themes = ['light', 'paper', 'dark', 'matte', 'mono', 'dark-pink', 'dark-violet', 'dark-emerald', 'dark-amber'];
+      const themes = ['light', 'paper', 'catppuccin-latte', 'dark', 'matte', 'mono', 'dark-pink', 'dark-violet', 'dark-emerald', 'dark-amber', 'catppuccin-mocha'];
       const storageKey = 'nanosiem-theme';
       const stored = localStorage.getItem(storageKey) || 'dark';
       const systemTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';

@@ -647,6 +647,59 @@ impl PlatformFeedConsumer {
         &self.config
     }
 
+    /// PostgreSQL state repository backing this consumer.
+    pub fn state_repo(&self) -> &StateRepository {
+        &self.state
+    }
+
+    /// Compiled-in (or test-injected) signature trust ring.
+    pub fn key_ring(&self) -> &KeyRing {
+        &self.ring
+    }
+
+    /// Fetch and verify the current signed release descriptor from the
+    /// configured channel (mirror, sovereign with signed license, or open).
+    pub async fn fetch_current_release(&self) -> Result<(CurrentRelease, Channel), ConsumerError> {
+        self.fetch_release().await
+    }
+
+    /// Download `release` into the private work dir (mode 0600, `O_NOFOLLOW`,
+    /// SSRF-pinned, size-capped). Returns `(staged_path, container_sha256)`.
+    /// The caller owns removing the staged file once extraction completes.
+    pub async fn download_release_bundle(
+        &self,
+        release: &CurrentRelease,
+    ) -> Result<(PathBuf, String), ConsumerError> {
+        let dir = ensure_private_dir(&self.config.work_dir)?;
+        let dest = dir.join(format!("download-{}.nanfeed", uuid::Uuid::now_v7().simple()));
+        match self
+            .http
+            .download(&release.bundle_url, &dest, MAX_CONTAINER_BYTES)
+            .await
+        {
+            Ok(sha) => Ok((dest, sha)),
+            Err(err) => {
+                let _ = std::fs::remove_file(&dest);
+                Err(ConsumerError::Fetch(err))
+            }
+        }
+    }
+
+    /// Record a failed or refused check in PostgreSQL (preserving any installed bundle).
+    pub async fn record_check_failure(&self, error: &ConsumerError) {
+        if matches!(error, ConsumerError::Disabled | ConsumerError::Busy) {
+            return;
+        }
+        tracing::warn!(%error, "platform feed bundle not installed; the installed bundle stays");
+        if let Err(db) = self
+            .state
+            .record_check(error.check_status(), Some(&error.to_string()), Utc::now())
+            .await
+        {
+            tracing::warn!(error = %db, "could not record the platform feed check");
+        }
+    }
+
     /// Current status (PostgreSQL cache; repaired from ClickHouse by every
     /// install, reconcile and the leader's periodic tick).
     pub async fn status(&self) -> Result<FeedsStatus, sqlx::Error> {
@@ -1220,6 +1273,15 @@ impl PlatformFeedConsumer {
                             next_check = tokio::time::Instant::now() + Duration::from_secs(RETRY_SECS);
                             continue;
                         }
+                        if !crate::settings::DeveloperSettingsRepository::new(self.state.pool().clone())
+                            .is_enrichment_sync_scheduler_enabled()
+                            .await
+                            .unwrap_or(true)
+                        {
+                            tracing::debug!("platform feed online check skipped: enrichment_sync_scheduler_enabled=false");
+                            next_check = tokio::time::Instant::now() + Duration::from_secs(RECONCILE_SECS);
+                            continue;
+                        }
                         let ok = match self.check_online().await {
                             Ok(outcome) => {
                                 tracing::info!(?outcome, "platform feed check");
@@ -1237,6 +1299,14 @@ impl PlatformFeedConsumer {
                     }
                     _ = reconcile.tick() => {
                         if !self.fence.still_leader(self.state.pool()).await {
+                            continue;
+                        }
+                        if !crate::settings::DeveloperSettingsRepository::new(self.state.pool().clone())
+                            .is_enrichment_sync_scheduler_enabled()
+                            .await
+                            .unwrap_or(true)
+                        {
+                            tracing::debug!("platform feed reconcile skipped: enrichment_sync_scheduler_enabled=false");
                             continue;
                         }
                         match self.reconcile().await {

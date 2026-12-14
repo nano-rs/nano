@@ -1,0 +1,25 @@
+{
+  "id": "ai_hunter",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Active Countermeasures",
+  "description": "Google SecOps [AI_HUNTER] (SYSLOG, SYSLOG + JSON) — Active Countermeasures AI-Hunter / AC-Hunter beacon alert syslog JSON",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 15 16:00:05 achunter01.corp.internal ac-hunter: {\"timestamp\":\"2026-11-15T16:00:05Z\",\"alert_type\":\"BEACON_DETECTED\",\"score\":0.94,\"src_ip\":\"10.12.4.28\",\"dst_ip\":\"192.0.2.118\",\"dst_port\":443,\"protocol\":\"tcp\",\"connections\":288,\"avg_bytes\":512,\"fqdn\":\"sync-cdn.bad.example\",\"severity\":\"high\"}",
+    "<132>Nov 16 16:12:18 achunter01.corp.internal ac-hunter: {\"timestamp\":\"2026-11-16T16:12:18Z\",\"alert_type\":\"LONG_CONNECTION\",\"score\":0.87,\"src_ip\":\"10.15.8.21\",\"dst_ip\":\"192.0.2.131\",\"dst_port\":8443,\"protocol\":\"tcp\",\"connections\":4,\"avg_bytes\":48120,\"fqdn\":\"stream-relay.bad.example\",\"severity\":\"high\"}",
+    "<132>Nov 17 16:24:31 achunter01.corp.internal ac-hunter: {\"timestamp\":\"2026-11-17T16:24:31Z\",\"alert_type\":\"DNS_TUNNEL_SUSPECTED\",\"score\":0.91,\"src_ip\":\"10.18.2.44\",\"dst_ip\":\"192.0.2.149\",\"dst_port\":53,\"protocol\":\"udp\",\"connections\":1420,\"avg_bytes\":184,\"fqdn\":\"t.exfil.bad.example\",\"severity\":\"critical\"}",
+    "<132>Nov 18 16:36:44 achunter01.corp.internal ac-hunter: {\"timestamp\":\"2026-11-18T16:36:44Z\",\"alert_type\":\"THREAT_INTEL_MATCH\",\"score\":0.98,\"src_ip\":\"10.22.5.14\",\"dst_ip\":\"192.0.2.162\",\"dst_port\":443,\"protocol\":\"tcp\",\"connections\":64,\"avg_bytes\":1024,\"fqdn\":\"c2-node.bad.example\",\"severity\":\"critical\"}",
+    "<132>Nov 19 16:48:57 achunter01.corp.internal ac-hunter: {\"timestamp\":\"2026-11-19T16:48:57Z\",\"alert_type\":\"BEACON_DETECTED\",\"score\":0.81,\"src_ip\":\"10.28.4.19\",\"dst_ip\":\"192.0.2.188\",\"dst_port\":8080,\"protocol\":\"tcp\",\"connections\":144,\"avg_bytes\":340,\"fqdn\":\"metrics-check.bad.example\",\"severity\":\"medium\"}",
+    "<132>Nov 15 16:01:11 achunter01.corp.internal ac-hunter: {\"timestamp\":\"2026-11-15T16:01:11Z\",\"alert_type\":\"USER_AGENT_ANOMALY\",\"score\":0.76,\"src_ip\":\"10.30.1.22\",\"dst_ip\":\"192.0.2.201\",\"dst_port\":80,\"protocol\":\"tcp\",\"connections\":32,\"avg_bytes\":620,\"fqdn\":\"updates-old.bad.example\",\"severity\":\"medium\"}",
+    "<132>Nov 16 16:13:24 achunter01.corp.internal ac-hunter: {\"timestamp\":\"2026-11-16T16:13:24Z\",\"alert_type\":\"STROBE_CONNECTION\",\"score\":0.89,\"src_ip\":\"10.34.2.55\",\"dst_ip\":\"192.0.2.219\",\"dst_port\":443,\"protocol\":\"tcp\",\"connections\":5120,\"avg_bytes\":128,\"fqdn\":\"flood-gate.bad.example\",\"severity\":\"high\"}"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "cisco_meraki_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Cisco Meraki Syslog",
+  "description": "Enterprise network switches nac vpn telemetry (KV) for Cisco Meraki Syslog [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 1795875721.123456 mx-hq-01 flows src=10.20.1.15 dst=198.51.100.44 mac=00:11:22:33:44:55 protocol=tcp sport=51422 dport=443 pattern: allow all",
+    "<134>1 1795875725.234567 mx-hq-01 flows src=203.0.113.77 dst=198.51.100.10 mac=aa:bb:cc:dd:ee:01 protocol=tcp sport=44100 dport=22 pattern: deny all",
+    "<134>1 1795875730.345678 mx-hq-01 urls src=10.20.1.16:51499 dst=198.51.100.12:443 mac=00:11:22:33:44:66 agent='Mozilla/5.0' request: GET https://portal.example.com/login",
+    "<134>1 1795875735.456789 mx-hq-01 urls src=10.20.2.25:49102 dst=192.0.2.66:80 mac=00:11:22:33:44:77 agent='curl/8.7.1' request: GET http://phish.example.org/signin",
+    "<132>1 1795875740.567890 mx-hq-01 security_event ids_alerted signature=1:2024364:4 priority=1 timestamp=1795875740.567890 dhost=00:11:22:33:44:88 direction=egress protocol=tcp/ip src=10.20.8.41:50100 dst=203.0.113.199:8080 message: ET MALWARE Possible Cobalt Strike Beacon",
+    "<132>1 1795875745.678901 mx-hq-01 security_event file_scanned url=https://malware.example.net/dropper.exe src=10.20.1.16:51499 dst=203.0.113.88:443 mac=00:11:22:33:44:66 name=dropper.exe sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa disposition=malicious action=blocked"
+  ]
+}

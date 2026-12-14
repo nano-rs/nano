@@ -1,0 +1,25 @@
+{
+  "id": "avaya_aura",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Avaya Aura Experience Portal",
+  "description": "Google SecOps [AVAYA_AURA] (SYSLOG) — Avaya Aura Experience Portal telephony administration syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 16:00:05 avaya-ep01.corp.internal avaya-aep: 2026-11-15T16:00:05Z module=EPM severity=INFO user=a.morgan src_ip=10.12.4.15 action=LOGIN_SUCCESS session_id=AEP-99210 msg=\"Administrator authenticated via LDAP\"",
+    "<134>Nov 16 16:09:18 avaya-ep01.corp.internal avaya-aep: 2026-11-16T16:09:18Z module=MPP severity=INFO user=b.patel src_ip=10.12.4.28 action=CALL_ROUTE_MODIFIED session_id=AEP-99211 msg=\"Updated SIP trunk failover target\"",
+    "<134>Nov 17 16:18:31 avaya-ep01.corp.internal avaya-aep: 2026-11-17T16:18:31Z module=EPM severity=WARN user=c.rivera src_ip=10.15.8.21 action=LOGIN_FAILED session_id=AEP-99212 msg=\"Invalid password entered on Experience Portal Manager\"",
+    "<134>Nov 18 16:27:44 avaya-ep01.corp.internal avaya-aep: 2026-11-18T16:27:44Z module=ADMIN severity=INFO user=d.kim src_ip=10.18.2.44 action=CERT_UPLOADED session_id=AEP-99213 msg=\"Installed renewed TLS server certificate\"",
+    "<134>Nov 19 16:36:57 avaya-ep01.corp.internal avaya-aep: 2026-11-19T16:36:57Z module=MPP severity=WARN user=e.vance src_ip=10.22.5.14 action=SIP_REG_FAILED session_id=AEP-99214 msg=\"SIP trunk peer returned 403 Forbidden\"",
+    "<134>Nov 15 16:45:11 avaya-ep01.corp.internal avaya-aep: 2026-11-15T16:45:11Z module=ADMIN severity=INFO user=f.okonkwo src_ip=10.28.4.19 action=USER_CREATED session_id=AEP-99215 msg=\"Created contact center supervisor account\"",
+    "<134>Nov 16 16:54:24 avaya-ep01.corp.internal avaya-aep: 2026-11-16T16:54:24Z module=EPM severity=INFO user=g.chen src_ip=10.30.1.22 action=AUDIT_EXPORT session_id=AEP-99216 msg=\"Exported voice platform audit archive\""
+  ]
+}

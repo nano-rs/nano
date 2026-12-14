@@ -6,6 +6,17 @@ log and show it to the operator.
 
 ## Single node
 
+> **`nano/spool` installs (v2.6+):** Run
+> `ssh $H 'python3 -I - --engine spool' < scripts/cluster-health.py` (auto-detects
+> `nano/spool`) and stream `smoke-test.py` with OTLP/HTTP flags (skipping raw
+> OTLP/gRPC `:4317`):
+> - Fresh `--engine spool`:
+>   `ssh $H 'python3 -I - --app-url http://localhost:8080 --ingest-url http://localhost:18080 --hec --otlp --otlp-traces --otlp-metrics --otlp-auth-check' < scripts/smoke-test.py`
+> - In-place cutover:
+>   `ssh $H 'python3 -I - --app-url http://localhost --hec --otlp --otlp-traces --otlp-metrics --otlp-auth-check' < scripts/smoke-test.py`
+>
+> See [nano-spool.md](nano-spool.md#verification-health-and-backups-on-nanospool).
+
 ```bash
 ssh $H 'cd ~/nano && docker compose -f docker-compose.opensource.yml ps --format "table {{.Name}}\t{{.Status}}"'
 ssh $H 'python3 -I - --app-url http://localhost' < scripts/smoke-test.py

@@ -161,6 +161,18 @@ fn scope_allows_source_telemetry(scope: &ScopeSet, source_type: &str) -> bool {
         .contains(&source_type.trim().to_lowercase())
 }
 
+/// [`scope_allows_source_telemetry`] for a whole log source. Its events are
+/// stored under its claimed route keys (match values, else its safe name),
+/// not its transport `source_type` (`routed`, `kafka`, ...), so every claimed
+/// key is checked, plus the `source_type` itself. Fails closed: one denied key
+/// withholds the source's collector telemetry.
+fn scope_allows_log_source_telemetry(scope: &ScopeSet, log_source: &LogSource) -> bool {
+    scope_allows_source_telemetry(scope, &log_source.source_type)
+        && crate::log_sources::connect::claimed_route_keys(std::slice::from_ref(log_source))
+            .iter()
+            .all(|key| scope_allows_source_telemetry(scope, key))
+}
+
 /// Turn `JSONEachRow` output into `(recent errors, 24h total)` (NAN-2196).
 ///
 /// Split out from the query so it is testable without a ClickHouse instance.
@@ -665,7 +677,7 @@ impl LogSourceRepository {
         // keyed by component_id, which that predicate does not reach, so the
         // gate is applied here instead.
         let (collector_errors, collector_errors_24h) =
-            if scope_allows_source_telemetry(scope, &log_source.source_type) {
+            if scope_allows_log_source_telemetry(scope, log_source) {
                 self.get_collector_errors_clickhouse(ch_client, log_source)
                     .await
                     .unwrap_or_else(|e| {
@@ -1790,6 +1802,36 @@ mod tests {
                 "{variant:?} must be denied — it normalizes to a denied source_type"
             );
         }
+    }
+
+    #[test]
+    fn routed_source_telemetry_is_gated_on_its_claimed_keys() {
+        let routed: LogSource = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4().to_string(),
+            "name": "Palo Alto FW",
+            "description": null,
+            "source_type": "routed",
+            "parser_vrl": "",
+            "output_fields": null,
+            "category": null, "vendor": null, "product": null, "icon": null, "color": null,
+            "match_field": null, "match_pattern": null, "match_values": ["pan_traffic", "PAN_Threat"],
+            "validated": true, "validation_error": null,
+            "deployed": true, "deployed_at": null, "enabled": true,
+            "lifecycle_status": "active",
+            "stale_alert_enabled": false, "stale_threshold_minutes": 60,
+            "sampling_ratio": null, "sampling_exclude_condition": null,
+            "source_parser_repository_id": null, "source_parser_path": null,
+            "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(),
+        }))
+        .expect("log source fixture");
+        assert!(!scope_allows_log_source_telemetry(&deny(&["pan_threat"]), &routed));
+        assert!(!scope_allows_log_source_telemetry(&deny(&["pan_traffic"]), &routed));
+        assert!(!scope_allows_log_source_telemetry(&deny(&["routed"]), &routed));
+        assert!(scope_allows_log_source_telemetry(&deny(&["aws_alb"]), &routed));
+
+        let mut by_name = routed.clone();
+        by_name.match_values = None;
+        assert!(!scope_allows_log_source_telemetry(&deny(&["palo_alto_fw"]), &by_name));
     }
 
     #[test]

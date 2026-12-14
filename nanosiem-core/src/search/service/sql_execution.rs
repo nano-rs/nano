@@ -72,16 +72,22 @@ impl SearchService {
             ));
         }
 
-        // NAN-2001: select the executor ONCE by audit access; the main query and
-        // the count companion both run on the chosen feature identity, so a
-        // noaudit caller can never read audit rows (nor their volume via count).
-        let executor = self.rawsql_executor(audit)?;
-
         // Validate time range
         request.time_range.validate()?;
 
         // Validate SQL is SELECT only
         self.validate_sql(&request.sql)?;
+
+        if let Some(ref external_executor) = self.external_executor {
+            return external_executor
+                .execute_raw_sql(request, scope, audit)
+                .await;
+        }
+
+        // NAN-2001: select the executor ONCE by audit access; the main query and
+        // the count companion both run on the chosen feature identity, so a
+        // noaudit caller can never read audit rows (nor their volume via count).
+        let executor = self.rawsql_executor(audit)?;
 
         // Apply limit and offset
         let limit = request
@@ -114,6 +120,9 @@ impl SearchService {
 
         let execution_time_ms = start_time.elapsed().as_millis() as u64;
 
+        let truncated = (offset == 0 && request.limit.is_none() && (results.len() as u64) < total_count)
+            || total_count > self.config.max_limit as u64;
+
         // Raw SQL queries don't get cost analysis or display type (we can't parse them)
         Ok(SearchResponse {
             results,
@@ -128,6 +137,7 @@ impl SearchService {
             cost_score: None,
             display_type: None, // Raw SQL - let frontend determine
             column_order: None, // Raw SQL - no parsed column order
+            truncated,
         })
     }
 
@@ -154,6 +164,13 @@ impl SearchService {
             crate::search::query_processing::resolve_dataset_selector(query, dataset)?;
         let query = query.as_str();
         let dataset = dataset_owned.as_deref();
+
+        if let Some(ref external_executor) = self.external_executor {
+            super::check_dataset_access(scope, dataset, query)?;
+            return external_executor
+                .explain(query, time_range, table_view, dataset, scope)
+                .await;
+        }
 
         // NAN-1569: resolve the per-query dataset profile so explain matches the
         // executed path — without this, "Inspect SQL" validates against and
@@ -318,7 +335,7 @@ impl SearchService {
             ..Default::default()
         };
         let mut sql = self
-            .dataset_generator(dataset, query, scope.deny_set())
+            .dataset_generator(dataset, query, scope)
             .await
             .generate_with_options(&query_for_sql, &tr, &options)
             .map_err(|e| SearchError::SqlGenError(e.to_string()))?;

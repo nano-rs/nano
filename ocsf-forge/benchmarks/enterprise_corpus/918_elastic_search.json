@@ -1,0 +1,26 @@
+{
+  "id": "elastic_search",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Elastic Search",
+  "description": "Google SecOps [ELASTIC_SEARCH] (JSON) — Elasticsearch Security Audit JSON REST authentication, authorization, and index access logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"type\":\"audit\",\"timestamp\":\"2026-11-17T07:05:22,412+0000\",\"node.name\":\"es-data-01\",\"node.id\":\"node-01\",\"host.name\":\"es-data-01.corp.internal\",\"host.ip\":\"10.33.1.11\",\"layer\":\"rest\",\"event.type\":\"rest\",\"event.action\":\"access_granted\",\"authentication.type\":\"REALM\",\"user.name\":\"sec_analyst\",\"user.realm\":\"oidc_corp\",\"user.roles\":[\"security_reader\"],\"origin.type\":\"rest\",\"origin.address\":\"10.22.4.19:51422\",\"request.id\":\"req-881201\",\"url.path\":\"/_security/user/svc_export\",\"request.method\":\"POST\",\"indices\":[\"siem-alerts-2026.11\"]}",
+    "{\"type\":\"audit\",\"timestamp\":\"2026-11-17T07:13:09,105+0000\",\"node.name\":\"es-master-01\",\"node.id\":\"node-02\",\"host.name\":\"es-master-01.corp.internal\",\"host.ip\":\"10.33.1.10\",\"layer\":\"rest\",\"event.type\":\"rest\",\"event.action\":\"authentication_failed\",\"authentication.type\":\"REALM\",\"user.name\":\"admin_test\",\"user.realm\":\"oidc_corp\",\"user.roles\":[],\"origin.type\":\"rest\",\"origin.address\":\"198.51.100.144:58912\",\"request.id\":\"req-881202\",\"url.path\":\"/_security/_authenticate\",\"request.method\":\"GET\",\"indices\":[]}",
+    "{\"type\":\"audit\",\"timestamp\":\"2026-11-17T07:21:44,812+0000\",\"node.name\":\"es-data-02\",\"node.id\":\"node-03\",\"host.name\":\"es-data-02.corp.internal\",\"host.ip\":\"10.33.1.12\",\"layer\":\"rest\",\"event.type\":\"rest\",\"event.action\":\"access_denied\",\"authentication.type\":\"REALM\",\"user.name\":\"readonly_bi\",\"user.realm\":\"oidc_corp\",\"user.roles\":[\"bi_viewer\"],\"origin.type\":\"rest\",\"origin.address\":\"10.24.2.44:53210\",\"request.id\":\"req-881203\",\"url.path\":\"/audit-logs-2026.11/_delete_by_query\",\"request.method\":\"POST\",\"indices\":[\"audit-logs-2026.11\"]}",
+    "{\"type\":\"audit\",\"timestamp\":\"2026-11-17T07:30:11,304+0000\",\"node.name\":\"es-coord-01\",\"node.id\":\"node-04\",\"host.name\":\"es-coord-01.corp.internal\",\"host.ip\":\"10.33.1.15\",\"layer\":\"rest\",\"event.type\":\"rest\",\"event.action\":\"access_granted\",\"authentication.type\":\"REALM\",\"user.name\":\"kibana_admin\",\"user.realm\":\"oidc_corp\",\"user.roles\":[\"superuser\"],\"origin.type\":\"rest\",\"origin.address\":\"10.10.2.18:49210\",\"request.id\":\"req-881204\",\"url.path\":\"/_security/role/soc_responder\",\"request.method\":\"PUT\",\"indices\":[]}",
+    "{\"type\":\"audit\",\"timestamp\":\"2026-11-17T07:38:50,619+0000\",\"node.name\":\"es-data-03\",\"node.id\":\"node-05\",\"host.name\":\"es-data-03.corp.internal\",\"host.ip\":\"10.33.1.13\",\"layer\":\"rest\",\"event.type\":\"rest\",\"event.action\":\"access_granted\",\"authentication.type\":\"REALM\",\"user.name\":\"svc_ingest\",\"user.realm\":\"oidc_corp\",\"user.roles\":[\"beats_writer\"],\"origin.type\":\"rest\",\"origin.address\":\"10.31.4.20:44812\",\"request.id\":\"req-881205\",\"url.path\":\"/_bulk\",\"request.method\":\"POST\",\"indices\":[\"logs-edr-2026.11.17\"]}",
+    "{\"type\":\"audit\",\"timestamp\":\"2026-11-17T07:47:28,902+0000\",\"node.name\":\"es-master-02\",\"node.id\":\"node-06\",\"host.name\":\"es-master-02.corp.internal\",\"host.ip\":\"10.33.1.16\",\"layer\":\"rest\",\"event.type\":\"rest\",\"event.action\":\"run_as_granted\",\"authentication.type\":\"REALM\",\"user.name\":\"svc_kibana\",\"user.realm\":\"oidc_corp\",\"user.roles\":[\"kibana_system\"],\"origin.type\":\"rest\",\"origin.address\":\"10.33.1.20:51204\",\"request.id\":\"req-881206\",\"url.path\":\"/_security/api_key\",\"request.method\":\"POST\",\"indices\":[]}",
+    "{\"type\":\"audit\",\"timestamp\":\"2026-11-17T07:56:04,331+0000\",\"node.name\":\"es-coord-01\",\"node.id\":\"node-07\",\"host.name\":\"es-coord-01.corp.internal\",\"host.ip\":\"10.33.1.15\",\"layer\":\"rest\",\"event.type\":\"rest\",\"event.action\":\"anonymous_access_denied\",\"authentication.type\":\"REALM\",\"user.name\":\"anonymous\",\"user.realm\":\"oidc_corp\",\"user.roles\":[],\"origin.type\":\"rest\",\"origin.address\":\"203.0.113.112:41920\",\"request.id\":\"req-881207\",\"url.path\":\"/_cat/indices\",\"request.method\":\"GET\",\"indices\":[]}"
+  ]
+}

@@ -43,6 +43,7 @@ import type { Dashboard, PanelConfig, LayoutItem, DashboardLayout, DashboardVari
 import { api } from '@/lib/api';
 import { isDashboardConflictError } from '@/lib/api/dashboards';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
+import { useAuth } from '@/contexts/AuthContext';
 import {
   hydrateDashboardTimeRange,
   serializeDashboardTimeRange,
@@ -166,12 +167,22 @@ function findNextPosition(items: LayoutItem[], columns: number = 12): { x: numbe
       }
     }
     if (hasSpace) {
-      return { x, y: maxY - 3 }; // Place at same row level
+      return { x, y: Math.max(0, maxY - 3) }; // Place at same row level (never above row 0)
     }
   }
 
   // No space in last row, add to new row
   return { x: 0, y: maxY };
+}
+
+interface EditorPanelDataState extends PanelDataState {
+  cached?: boolean;
+  cacheAgeSecs?: number;
+  truncated?: boolean;
+  totalCount?: number;
+  resolvedQuery?: string;
+  effectiveTimeRange?: { start: string; end: string };
+  columnOrder?: string[];
 }
 
 export function DashboardEditor({
@@ -185,6 +196,23 @@ export function DashboardEditor({
   const { mutate: updateDashboard, loading: updating } = useUpdateDashboard();
   const { mutate: createDashboard, loading: creating } = useCreateDashboard();
   const { mutate: executePanelQuery } = usePanelQuery();
+  const { hasPermission } = useAuth();
+  const isAdmin = hasPermission('settings:system');
+  // Who the server lets save: a new dashboard needs dashboards:create; an
+  // existing one dashboards:edit AND (owner or settings:system).
+  const canEdit = dashboard?.id
+    ? hasPermission('dashboards:edit') && (!!dashboard.is_owner || isAdmin)
+    : hasPermission('dashboards:create');
+  // The share dialog's result (visibility, groups, new updated_at), kept
+  // until the parent hands down a newer dashboard. Without it the header
+  // showed the old visibility and the next save sent a stale updated_at (409).
+  const [shared, setShared] = useState<Pick<Dashboard, 'visibility' | 'shared_groups' | 'updated_at'> | null>(null);
+  useEffect(() => {
+    setShared(null);
+  }, [dashboard?.id, dashboard?.updated_at]);
+  const visibility = shared?.visibility ?? dashboard?.visibility;
+  const sharedGroups = shared?.shared_groups ?? dashboard?.shared_groups;
+  const lastSeenUpdatedAt = shared?.updated_at ?? dashboard?.updated_at;
 
   // Editor state
   const [isEditing, setIsEditing] = useState(initialEditMode);
@@ -216,7 +244,7 @@ export function DashboardEditor({
   const [layoutKey, setLayoutKey] = useState(0);
 
   // Panel data state
-  const [panelData, setPanelData] = useState<Map<string, PanelDataState>>(new Map());
+  const [panelData, setPanelData] = useState<Map<string, EditorPanelDataState>>(new Map());
   const [timeRange, setTimeRange] = useState<TimeRangeValue>(() =>
     hydrateDashboardTimeRange(dashboard?.layout?.defaultTimeRange),
   );
@@ -286,7 +314,7 @@ export function DashboardEditor({
   }, [variables]);
 
   // Fetch panel data
-  const fetchPanelData = useCallback(async (panel: PanelConfig) => {
+  const fetchPanelData = useCallback(async (panel: PanelConfig, bypassCache = false) => {
     setPanelData(prev => {
       const newMap = new Map(prev);
       newMap.set(panel.id, { status: 'loading' });
@@ -321,6 +349,7 @@ export function DashboardEditor({
             status: hasPoints ? 'success' : 'empty',
             data: rows,
             lastRefresh: new Date(),
+            effectiveTimeRange,
           });
           return newMap;
         });
@@ -334,23 +363,46 @@ export function DashboardEditor({
         query: substitutedQuery,
         query_mode: panel.queryMode,
         time_range: effectiveTimeRange,
+        bypass_cache: bypassCache,
       });
+
+      const meta = response as typeof response & {
+        cached?: boolean;
+        cache_age_secs?: number;
+        truncated?: boolean;
+        column_order?: string[];
+      };
 
       setPanelData(prev => {
         const newMap = new Map(prev);
         newMap.set(panel.id, {
           status: response.results.length > 0 ? 'success' : 'empty',
           data: response.results,
-          lastRefresh: new Date(),
+          lastRefresh: meta.cached ? undefined : new Date(),
+          cached: meta.cached,
+          cacheAgeSecs: meta.cache_age_secs,
+          truncated: meta.truncated,
+          totalCount: response.total_count,
+          resolvedQuery: substitutedQuery,
+          effectiveTimeRange,
+          columnOrder: meta.column_order,
         });
         return newMap;
       });
     } catch (err) {
+      const errorCode =
+        err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+          ? err.code
+          : undefined;
+      const errorDetails =
+        err && typeof err === 'object' && 'details' in err ? err.details : undefined;
       setPanelData(prev => {
         const newMap = new Map(prev);
         newMap.set(panel.id, {
           status: 'error',
           error: err instanceof Error ? err.message : 'Failed to fetch data',
+          errorCode,
+          errorDetails,
           lastRefresh: new Date(),
         });
         return newMap;
@@ -555,7 +607,7 @@ export function DashboardEditor({
           description: description.trim() === '' ? null : description.trim(),
           layout, // variables are embedded in layout
           panels,
-          expected_updated_at: dashboard.updated_at,
+          expected_updated_at: lastSeenUpdatedAt,
         } as unknown as UpdateDashboardRequest;
         savedDashboard = await updateDashboard({ id: dashboard.id, data: updateBody });
         toast.success('Dashboard saved');
@@ -584,7 +636,7 @@ export function DashboardEditor({
         toast.error(err instanceof Error ? err.message : 'Failed to save dashboard');
       }
     }
-  }, [name, description, layout, panels, variables, dashboard, updateDashboard, createDashboard, onSave, navigate]);
+  }, [name, description, layout, panels, variables, dashboard, lastSeenUpdatedAt, updateDashboard, createDashboard, onSave, navigate]);
 
   // Cancel editing
   const handleCancel = useCallback(() => {
@@ -639,7 +691,13 @@ export function DashboardEditor({
         onEdit={() => handleEditPanel(panel)}
         onDuplicate={() => handleDuplicatePanel(panel)}
         onDelete={() => handleDeletePanel(panel.id)}
-        onRefresh={() => fetchPanelData(panel)}
+        onRefresh={(bypass) => fetchPanelData(panel, bypass)}
+        cached={data?.cached}
+        cacheAgeSecs={data?.cacheAgeSecs}
+        truncated={data?.truncated}
+        totalCount={data?.totalCount}
+        resolvedQuery={data?.resolvedQuery}
+        effectiveTimeRange={data?.effectiveTimeRange}
         hasRunOnce
       >
         {data?.status === 'success' && data.data && (
@@ -650,6 +708,7 @@ export function DashboardEditor({
               type={panel.visualizationType}
               config={panel.visualizationConfig}
               data={data.data}
+              columnOrder={data.columnOrder}
             />
           )
         )}
@@ -684,7 +743,7 @@ export function DashboardEditor({
             <span className="text-[13.5px] font-semibold text-foreground truncate max-w-[400px]">
               {name || 'Untitled Dashboard'}
             </span>
-            {dashboard && <VisibilityIcon visibility={dashboard.visibility} className="w-[12px] h-[12px]" />}
+            {dashboard && <VisibilityIcon visibility={visibility} className="w-[12px] h-[12px]" />}
             {description && (
               <>
                 <span className="text-[10.5px] font-mono text-muted-foreground/60">·</span>
@@ -696,7 +755,7 @@ export function DashboardEditor({
 
         <span className="flex-1" />
 
-        {dashboard?.id && !isEditing && dashboard.is_owner && (
+        {dashboard?.id && !isEditing && (dashboard.is_owner || isAdmin) && (
           <Button
             variant="outline"
             size="sm"
@@ -708,7 +767,7 @@ export function DashboardEditor({
           </Button>
         )}
 
-        {dashboard?.id && (
+        {dashboard?.id && (canEdit || isEditing) && (
           <Button
             variant="outline"
             size="sm"
@@ -892,11 +951,16 @@ export function DashboardEditor({
           onOpenChange={setShowShareDialog}
           dashboardId={dashboard.id}
           dashboardName={dashboard.name}
-          currentVisibility={dashboard.visibility || 'public'}
-          currentSharedGroups={dashboard.shared_groups || []}
+          currentVisibility={visibility || 'public'}
+          currentSharedGroups={sharedGroups || []}
           isOwner={dashboard.is_owner ?? true}
-          onShare={(_result: DashboardShareResult) => {
-            // Update the dashboard with new visibility
+          isAdmin={isAdmin}
+          onShare={(result: DashboardShareResult) => {
+            setShared({
+              visibility: result.dashboard.visibility,
+              shared_groups: result.dashboard.shared_groups,
+              updated_at: result.dashboard.updated_at,
+            });
             toast.success('Permissions updated');
           }}
         />

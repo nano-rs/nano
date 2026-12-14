@@ -19,6 +19,7 @@ import { fmtAgo } from './format';
 import type { MetricMonitorEvaluationSummary, MetricMonitor, MetricMonitorRequest } from '@/lib/api/types';
 import { MetricMonitorDialog } from './MetricMonitorDialog';
 import { Term } from '@/components/ui/term';
+import { useAuth } from '@/contexts/AuthContext';
 
 const COMPARATOR_SYMBOL: Record<string, string> = { gt: '>', gte: '≥', lt: '<', lte: '≤' };
 
@@ -35,6 +36,8 @@ export interface MetricMonitorsListProps {
 }
 
 export function MetricMonitorsList({ reloadKey = 0 }: MetricMonitorsListProps) {
+  const { hasPermission } = useAuth();
+  const canManage = hasPermission('settings:system');
   const [monitors, setMonitors] = useState<MetricMonitor[]>([]);
   const [summaries, setSummaries] = useState<MetricMonitorEvaluationSummary[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -67,6 +70,7 @@ export function MetricMonitorsList({ reloadKey = 0 }: MetricMonitorsListProps) {
       name: m.name,
       metric_name: m.metric_name,
       agg: m.agg,
+      service_name: m.service_name || undefined,
       group_by: m.group_by,
       filters: m.filters,
       comparator: m.comparator,
@@ -148,6 +152,7 @@ export function MetricMonitorsList({ reloadKey = 0 }: MetricMonitorsListProps) {
           const evaluatedAt = evalSummary?.evaluated_at;
           const summary = [
             `${m.agg}(${m.metric_name})`,
+            m.service_name ? `service=${m.service_name}` : null,
             m.group_by ? `by ${m.group_by}` : null,
             ...m.filters.map((f) => `${f.key}=${f.value}`),
           ]
@@ -175,44 +180,48 @@ export function MetricMonitorsList({ reloadKey = 0 }: MetricMonitorsListProps) {
                   {evaluatedAt && <span className="text-fg-4"> · {fmtAgo(evaluatedAt)}</span>}
                 </span>
               )}
-              {/* enable toggle */}
-              <button
-                type="button"
-                onClick={() => toggleEnabled(m)}
-                disabled={busyId === m.id}
-                className={
-                  'shrink-0 inline-flex items-center h-5 w-9 rounded-full transition-colors disabled:opacity-50 ' +
-                  (m.enabled ? 'bg-primary/70' : 'bg-foreground/15')
-                }
-                aria-label={m.enabled ? 'Disable monitor' : 'Enable monitor'}
-              >
-                <span
-                  className={
-                    'inline-block h-4 w-4 rounded-full bg-bg shadow transition-transform ' +
-                    (m.enabled ? 'translate-x-[18px]' : 'translate-x-[2px]')
-                  }
-                />
-              </button>
+              {canManage && (
+                <>
+                  {/* enable toggle */}
+                  <button
+                    type="button"
+                    onClick={() => toggleEnabled(m)}
+                    disabled={busyId === m.id}
+                    className={
+                      'shrink-0 inline-flex items-center h-5 w-9 rounded-full transition-colors disabled:opacity-50 ' +
+                      (m.enabled ? 'bg-primary/70' : 'bg-foreground/15')
+                    }
+                    aria-label={m.enabled ? 'Disable monitor' : 'Enable monitor'}
+                  >
+                    <span
+                      className={
+                        'inline-block h-4 w-4 rounded-full bg-bg shadow transition-transform ' +
+                        (m.enabled ? 'translate-x-[18px]' : 'translate-x-[2px]')
+                      }
+                    />
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => setEditMonitor(m)}
-                disabled={busyId === m.id}
-                className="shrink-0 text-fg-4 hover:text-foreground w-6 h-6 flex items-center justify-center rounded hover:bg-foreground/5 transition-colors disabled:opacity-50"
-                aria-label="Edit monitor"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditMonitor(m)}
+                    disabled={busyId === m.id}
+                    className="shrink-0 text-fg-4 hover:text-foreground w-6 h-6 flex items-center justify-center rounded hover:bg-foreground/5 transition-colors disabled:opacity-50"
+                    aria-label="Edit monitor"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(m)}
-                disabled={busyId === m.id}
-                className="shrink-0 text-fg-4 hover:text-destructive w-6 h-6 flex items-center justify-center rounded hover:bg-foreground/5 transition-colors disabled:opacity-50"
-                aria-label="Delete monitor"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(m)}
+                    disabled={busyId === m.id}
+                    className="shrink-0 text-fg-4 hover:text-destructive w-6 h-6 flex items-center justify-center rounded hover:bg-foreground/5 transition-colors disabled:opacity-50"
+                    aria-label="Delete monitor"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
             </div>
           );
         })}

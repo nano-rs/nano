@@ -1,0 +1,23 @@
+{
+  "id": "wallix_bastion_pam_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Wallix Bastion",
+  "description": "Google SecOps [WALLIX_BASTION] (SYSLOG + KV) — Wallix Bastion PAM wabaudit SSH/RDP session and auth syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 wallix-bastion-01.corp.example.com wabengine: [wabaudit] action=\"Authentify\" type=\"LOGIN\" user=\"adm_alice\" client_ip=\"10.20.0.40\" target_ip=\"10.20.9.10\" target_account=\"root\" target_device=\"db-prod-01\" protocol=\"SSH\" status=\"OK\" timestamp=\"2026-11-28T14:22:01Z\"",
+    "<132>Nov 28 14:22:07 wallix-bastion-01.corp.example.com wabengine: [wabaudit] action=\"Authentify\" type=\"LOGIN\" user=\"bob\" client_ip=\"203.0.113.77\" target_ip=\"10.20.0.25\" target_account=\"bob\" target_device=\"bastion-01\" protocol=\"HTTPS\" status=\"FAILED\" timestamp=\"2026-11-28T14:22:07Z\"",
+    "<134>Nov 28 14:22:13 wallix-bastion-01.corp.example.com wabengine: [wabaudit] action=\"SessionStart\" type=\"SESSION\" user=\"adm_carol\" client_ip=\"10.20.0.45\" target_ip=\"10.20.0.10\" target_account=\"Administrator\" target_device=\"dc01\" protocol=\"RDP\" status=\"OK\" timestamp=\"2026-11-28T14:22:13Z\"",
+    "<134>Nov 28 14:22:19 wallix-bastion-01.corp.example.com wabengine: [wabaudit] action=\"PasswordRetrieval\" type=\"CHECKOUT\" user=\"adm_dave\" client_ip=\"10.20.0.42\" target_ip=\"10.20.9.11\" target_account=\"oracle\" target_device=\"ora-prod-01\" protocol=\"HTTPS\" status=\"OK\" timestamp=\"2026-11-28T14:22:19Z\"",
+    "<132>Nov 28 14:22:25 wallix-bastion-01.corp.example.com wabengine: [wabaudit] action=\"SessionDenied\" type=\"AUTHORIZATION\" user=\"eve\" client_ip=\"10.20.8.41\" target_ip=\"10.20.9.10\" target_account=\"root\" target_device=\"db-prod-01\" protocol=\"SSH\" status=\"DENIED\" timestamp=\"2026-11-28T14:22:25Z\"",
+    "<134>Nov 28 14:22:31 wallix-bastion-01.corp.example.com wabengine: [wabaudit] action=\"SessionEnd\" type=\"SESSION\" user=\"adm_alice\" client_ip=\"10.20.0.40\" target_ip=\"10.20.9.10\" target_account=\"root\" target_device=\"db-prod-01\" protocol=\"SSH\" status=\"OK\" timestamp=\"2026-11-28T14:22:31Z\"",
+    "<134>Nov 28 14:22:38 wallix-bastion-01.corp.example.com wabengine: [wabaudit] action=\"PasswordRotation\" type=\"ROTATE\" user=\"wab_scheduler\" client_ip=\"10.20.0.25\" target_ip=\"10.20.9.10\" target_account=\"root\" target_device=\"db-prod-01\" protocol=\"SSH\" status=\"OK\" timestamp=\"2026-11-28T14:22:38Z\""
+  ]
+}

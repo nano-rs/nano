@@ -57,13 +57,33 @@ async function retryOn429<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Server maximum page size for `GET /api/dashboards` (`DASHBOARD_LIST_MAX_LIMIT`). */
+export const DASHBOARD_LIST_PAGE_SIZE = 1000;
+/** Upper bound on pages fetched by {@link DashboardsApi.listDashboards} (10k dashboards). */
+export const DASHBOARD_LIST_MAX_PAGES = 10;
+
 export class DashboardsApi {
   constructor(
     private request: <T>(endpoint: string, options?: RequestInit) => Promise<T>
   ) {}
 
+  /**
+   * Every dashboard visible under `filter`. The server pages the list
+   * (`limit` at most {@link DASHBOARD_LIST_PAGE_SIZE}), so this walks
+   * `offset` until a short page, bounded by {@link DASHBOARD_LIST_MAX_PAGES}:
+   * a tenant with more dashboards than one page never silently loses the oldest.
+   */
   async listDashboards(filter: 'my' | 'all' = 'my'): Promise<DashboardSummary[]> {
-    return this.request(`/api/dashboards?filter=${filter}`);
+    const all: DashboardSummary[] = [];
+    for (let page = 0; page < DASHBOARD_LIST_MAX_PAGES; page++) {
+      const offset = page * DASHBOARD_LIST_PAGE_SIZE;
+      const rows = await this.request<DashboardSummary[]>(
+        `/api/dashboards?filter=${filter}&limit=${DASHBOARD_LIST_PAGE_SIZE}&offset=${offset}`
+      );
+      all.push(...rows);
+      if (rows.length < DASHBOARD_LIST_PAGE_SIZE) break;
+    }
+    return all;
   }
 
   async getDashboard(id: string): Promise<Dashboard> {

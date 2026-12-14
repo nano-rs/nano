@@ -78,6 +78,17 @@ pub fn fallback_report(metrics: &CollectedMetrics) -> AnalysisResult {
         + alerting_score as f64 * 0.15) as i32;
 
     let alerting_summary_total: i64 = metrics.alerting.total_alerts_24h;
+    let alerting_noisy = noisy_alerting_count(&metrics.detection) as usize;
+    let live_noisy = metrics
+        .detection
+        .noisy_rules
+        .len()
+        .saturating_sub(alerting_noisy);
+    let noisy_summary = if live_noisy > 0 {
+        format!("{alerting_noisy} noisy alerting ({live_noisy} live)")
+    } else {
+        format!("{} noisy", metrics.detection.noisy_rules.len())
+    };
 
     AnalysisResult {
         overall_score,
@@ -97,7 +108,7 @@ pub fn fallback_report(metrics: &CollectedMetrics) -> AnalysisResult {
              - **Ingestion**: {} source types active, {} events in last 24h, {} silent sources\n\
              - **Parsing**: {} source types analyzed, {} with high ext usage\n\
              - **Enrichment**: GeoIP {:.0}% · ASN {:.0}% · IOC {:.0}% · identity {:.0}%\n\
-             - **Detection**: {} enabled rules, {} stale, {} noisy\n\
+             - **Detection**: {} enabled rules, {} stale, {}\n\
              - **Alerting**: {} alerts in 24h, {} active webhooks, {} routing rules",
             HEURISTIC_SUMMARY_HEADING,
             metrics.ingestion.source_volumes.len(),
@@ -111,7 +122,7 @@ pub fn fallback_report(metrics: &CollectedMetrics) -> AnalysisResult {
             metrics.enrichment.identity_fill_pct,
             metrics.detection.total_enabled_rules,
             metrics.detection.stale_rules.len(),
-            metrics.detection.noisy_rules.len(),
+            noisy_summary,
             alerting_summary_total,
             metrics.alerting.active_webhooks,
             metrics.alerting.active_routing_rules,
@@ -164,12 +175,13 @@ fn deployment_state(metrics: &CollectedMetrics) -> DeploymentState {
     if !no_events {
         return DeploymentState::Live;
     }
-    // "Configured" = the operator has done meaningful setup. Any of these
-    // signals indicates this is not a brand-new tenant: enabled detection
-    // rules, queue routing rules, or webhook destinations.
+    // "Configured" = the operator has done meaningful setup OR sources were
+    // recently active in the 14-day baseline and went silent >48h ago. Any of
+    // these signals indicates this is not a brand-new idle tenant.
     let configured = metrics.detection.total_enabled_rules > 0
         || metrics.alerting.active_routing_rules > 0
-        || metrics.alerting.active_webhooks > 0;
+        || metrics.alerting.active_webhooks > 0
+        || !metrics.ingestion.silent_sources.is_empty();
     if configured {
         DeploymentState::Stalled
     } else {
@@ -223,6 +235,12 @@ fn stalled_ingestion_report(metrics: &CollectedMetrics) -> AnalysisResult {
     if webhooks > 0 {
         configured_bits.push(format!("{webhooks} webhook(s) configured"));
     }
+    if !metrics.ingestion.silent_sources.is_empty() {
+        configured_bits.push(format!(
+            "{} previously active source(s) silent",
+            metrics.ingestion.silent_sources.len()
+        ));
+    }
     let configured_summary = configured_bits.join(", ");
 
     AnalysisResult {
@@ -255,11 +273,12 @@ fn stalled_ingestion_report(metrics: &CollectedMetrics) -> AnalysisResult {
             priority: "critical".to_string(),
         }],
         dimension_details: DimensionDetails {
-            ingestion: "**No events in the last 48h.** This tenant is \
-                        configured (rules / routing / webhooks present), so \
-                        empty ingestion is an outage, not a fresh-install \
-                        idle state."
-                .to_string(),
+            ingestion: format!(
+                "**No events in the last 48h.** This tenant is \
+                 configured ({configured_summary}), so \
+                 empty ingestion is an outage, not a fresh-install \
+                 idle state."
+            ),
             parsing: "No events flowing means nothing to parse.".to_string(),
             enrichment: "No events flowing means nothing to enrich.".to_string(),
             detection: format!(
@@ -303,19 +322,39 @@ pub(crate) fn score_ingestion(m: &IngestionMetrics) -> i32 {
         return 50;
     }
     let silent_penalty = (m.silent_sources.len() as i32) * 15;
-    let volume_change = if m.total_events_prior_24h > 0 {
-        let pct = (m.total_events_24h as f64 - m.total_events_prior_24h as f64)
-            / m.total_events_prior_24h as f64;
-        if pct < -0.5 {
+    // Penalize non-silent sources whose 14-day baseline flagged a severe anomalous drop
+    // (e.g., a steady high-volume source falling well below its operating floor).
+    let anomalous_drop_count = m
+        .source_volumes
+        .iter()
+        .filter(|sv| {
+            sv.baseline
+                .as_ref()
+                .is_some_and(|b| b.anomalous_drop && !b.unexpectedly_silent)
+        })
+        .count() as i32;
+    let anomalous_drop_penalty = (anomalous_drop_count * 10).min(30);
+    // Only penalize fleet-wide percentage drops when the prior 24h had meaningful volume;
+    // small/low-volume deployments naturally fluctuate >20-50% day to day, while a total
+    // fleet drop to 0 from >= LEARNING_SILENT_MIN_PRIOR_24H still penalizes.
+    let volume_change =
+        if m.total_events_prior_24h >= super::source_baseline::LOW_VOLUME_MEDIAN_THRESHOLD {
+            let pct = (m.total_events_24h as f64 - m.total_events_prior_24h as f64)
+                / m.total_events_prior_24h as f64;
+            if pct < -0.5 {
+                30
+            } else if pct < -0.2 {
+                15
+            } else {
+                0
+            }
+        } else if m.total_events_24h == 0
+            && m.total_events_prior_24h >= super::source_baseline::LEARNING_SILENT_MIN_PRIOR_24H
+        {
             30
-        } else if pct < -0.2 {
-            15
         } else {
             0
-        }
-    } else {
-        0
-    };
+        };
     // Secondary integrity tells: not proof of loss on their own, but the
     // NAN-1404 collateral signatures — worth dragging the score down.
     let mut integrity_penalty = 0;
@@ -353,7 +392,8 @@ pub(crate) fn score_ingestion(m: &IngestionMetrics) -> i32 {
     if dictionary_memory_share_pct(ii).is_some_and(|pct| pct >= DICT_MEMORY_HIGH_PCT) {
         integrity_penalty += 10;
     }
-    (100 - silent_penalty - volume_change - integrity_penalty).clamp(0, 100)
+    (100 - silent_penalty - anomalous_drop_penalty - volume_change - integrity_penalty)
+        .clamp(0, 100)
 }
 
 /// Dictionary share of the server memory limit at which SIEM Health warns
@@ -1189,7 +1229,12 @@ pub fn audit_durability_recommendations(
                 stats.max_attempts,
                 stats.last_error.as_deref().unwrap_or("none recorded"),
             ),
-            priority: if age_min >= 15 { "critical" } else { "high" }.to_string(),
+            priority: if stats.dead_lettered > 0 || age_min >= 15 {
+                "critical"
+            } else {
+                "high"
+            }
+            .to_string(),
         });
     } else if stats.deferred_24h > 0 {
         recs.push(Recommendation {
@@ -1250,37 +1295,102 @@ fn coverage_gap_recommendations(d: &DetectionMetrics) -> Vec<Recommendation> {
     }]
 }
 
+/// Maximum detection-score penalty from noisy alerting rules. High rule match
+/// volume (which naturally fluctuates with bursts, pentests, or incidents) is a
+/// tuning signal — never enough on its own to claim the detection engine is
+/// broken when zero rules are failing and zero windows were missed.
+pub(crate) const MAX_NOISE_PENALTY: i32 = 15;
+
+/// True when a `failing_rules` entry is strictly a `[partial]` per-tick safety
+/// cap notice (e.g. 50k post-pipeline scan cap or per-tick alert cap) rather
+/// than a real execution/storage failure or an incomplete-coverage/prevalence
+/// drop: the rule ran, evaluated matches, and is not failing now.
+pub(crate) fn is_partial_cap_only(r: &crate::detection::health::FailingRuleSummary) -> bool {
+    !r.failing_now
+        && r.consecutive_failures == 0
+        && r.failing_since.is_none()
+        && r.last_error.as_deref().is_some_and(|e| {
+            e.starts_with("[partial]")
+                && !e.contains("DETECTION COVERAGE INCOMPLETE")
+                && !e.contains("prevalence rescue")
+        })
+}
+
+/// True when every recorded `failing_rules` entry is accounted for in the list
+/// (not truncated by `LIMIT`) and every one is a `[partial]` safety-cap notice.
+fn all_failing_rules_are_partial_caps_only(d: &DetectionMetrics) -> bool {
+    d.currently_failing_rules_total == 0
+        && d.failing_rules_total > 0
+        && (d.failing_rules.len() as i64) >= d.failing_rules_total
+        && d.failing_rules.iter().all(is_partial_cap_only)
+}
+
 /// NAN-5424: a rule whose executions fail (for example because PostgreSQL
 /// refuses its matched events) silently stops alerting; surface it without
 /// an LLM.
 ///
 /// NAN-5629: critical only while a rule is failing NOW
 /// (`currently_failing_rules_total`). Rules that failed in the last 24 hours
-/// but whose last run succeeded are a high (warning) finding.
+/// but whose last run succeeded are a high (warning) finding. Rules that only
+/// hit `[partial]` per-tick scan or alert safety caps (ran & matched, never
+/// errored) surface as a `medium` tuning recommendation with accurate wording.
 fn failing_rule_recommendations(d: &DetectionMetrics) -> Vec<Recommendation> {
     if d.failing_rules_total <= 0 {
         return vec![];
     }
     let failing_now = d.currently_failing_rules_total > 0;
-    let examples = d
+    let partial_caps_only = all_failing_rules_are_partial_caps_only(d);
+    let format_example = |r: &crate::detection::health::FailingRuleSummary| {
+        let error: String = r
+            .last_error
+            .as_deref()
+            .unwrap_or("no error recorded")
+            .chars()
+            .take(160)
+            .collect();
+        if r.consecutive_failures > 0 {
+            format!("{} ({} failed runs in a row: {error})", r.rule_name, r.consecutive_failures)
+        } else {
+            format!("{} ({error})", r.rule_name)
+        }
+    };
+
+    if partial_caps_only {
+        let examples = d
+            .failing_rules
+            .iter()
+            .take(5)
+            .map(format_example)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return vec![Recommendation {
+            title: format!(
+                "{} detection rule(s) hit per-tick scan or alert safety caps in the last 24 hours",
+                d.failing_rules_total
+            ),
+            description: format!(
+                "These rules executed and produced matches, but reached per-tick safety caps during \
+                 high-volume ticks: {examples}. Narrow the rule query, add exclusions, or tighten \
+                 aggregation thresholds so ticks stay below the safety cap."
+            ),
+            priority: "medium".to_string(),
+        }];
+    }
+
+    // When listing recovered failures, prefer genuine non-partial execution errors
+    // ahead of `[partial]` cap notices so real failures are never buried by caps.
+    let mut selected: Vec<&crate::detection::health::FailingRuleSummary> = d
         .failing_rules
         .iter()
-        .filter(|r| !failing_now || r.failing_now)
+        .filter(|r| if failing_now { r.failing_now } else { !is_partial_cap_only(r) })
         .take(5)
-        .map(|r| {
-            let error: String = r
-                .last_error
-                .as_deref()
-                .unwrap_or("no error recorded")
-                .chars()
-                .take(160)
-                .collect();
-            if r.consecutive_failures > 0 {
-                format!("{} ({} failed runs in a row: {error})", r.rule_name, r.consecutive_failures)
-            } else {
-                format!("{} ({error})", r.rule_name)
-            }
-        })
+        .collect();
+    if selected.is_empty() {
+        selected = d.failing_rules.iter().take(5).collect();
+    }
+    let examples = selected
+        .into_iter()
+        .map(format_example)
         .collect::<Vec<_>>()
         .join("; ");
     let (title, priority) = if failing_now {
@@ -1347,6 +1457,37 @@ pub fn no_data_dimensions(metrics: &CollectedMetrics) -> Vec<&'static str> {
     names
 }
 
+/// OCSF-class-aware per-source parsing quality score (0..=100).
+///
+/// Many legitimate OCSF event classes do not carry both `src_endpoint.ip` and
+/// `user.name`/`actor.user.name` (for example HTTP access logs carry `src_endpoint.ip` without
+/// a user, IAM logs carry `actor.user.name` without always having an IP, and operational/process/
+/// Base-Event-0 logs carry structured `class_uid`/`metadata.event_code` + `message` with neither).
+/// Averaging all four slots equally capped healthy deployments at ~50/100; instead we weight
+/// OCSF classification (`event_type_filled_pct`) and `message` primarily, reward extracted
+/// identity/IP entities (`max(src_ip, user)`) when present, and still harshly penalize genuine
+/// unparsed passthrough sources (`high_ext_sources` or 0% classified).
+fn score_source_parsing(f: &FieldCoverageMetric, is_high_ext: bool) -> f64 {
+    let classified = f.event_type_filled_pct.clamp(0.0, 100.0);
+    let message = f.message_filled_pct.clamp(0.0, 100.0);
+    let entity = f
+        .src_ip_filled_pct
+        .max(f.user_filled_pct)
+        .clamp(0.0, 100.0);
+    if is_high_ext {
+        // Genuine unparsed / passthrough source: require both classification and entity extraction.
+        classified * 0.45 + entity * 0.35 + message * 0.20
+    } else if entity > 0.0 {
+        (classified * 0.50 + message * 0.25 + entity * 0.25)
+            .max(classified * 0.65 + message * 0.25)
+    } else {
+        // Operational/process/system source naturally lacking both src_ip and user.
+        // Scores 90 when 100% classified + 100% message, 25 when raw message-only with 0%
+        // classification, and 0 when empty (broken json_generic).
+        classified * 0.65 + message * 0.25
+    }
+}
+
 fn score_parsing(m: &ParsingMetrics) -> i32 {
     // NAN-1643: active ingest-lowercase invariant drift means raw-compare
     // queries are silently missing rows RIGHT NOW — a hard drag on the score
@@ -1361,20 +1502,22 @@ fn score_parsing(m: &ParsingMetrics) -> i32 {
         // `parsing_has_no_data` is this branch with no invariant penalty.
         return (50 - invariant_penalty).clamp(0, 100);
     }
+    let high_ext_names: std::collections::HashSet<String> = m
+        .high_ext_sources
+        .iter()
+        .map(|s| s.source_type.to_ascii_lowercase())
+        .collect();
     let avg_coverage: f64 = m
         .field_coverage
         .iter()
         .map(|f| {
-            (f.src_ip_filled_pct
-                + f.user_filled_pct
-                + f.event_type_filled_pct
-                + f.message_filled_pct)
-                / 4.0
+            let is_high_ext = high_ext_names.contains(&f.source_type.to_ascii_lowercase());
+            score_source_parsing(f, is_high_ext)
         })
         .sum::<f64>()
         / m.field_coverage.len() as f64;
     let ext_penalty = (m.high_ext_sources.len() as i32) * 10;
-    (avg_coverage as i32 - ext_penalty - invariant_penalty).clamp(0, 100)
+    (avg_coverage.round() as i32 - ext_penalty - invariant_penalty).clamp(0, 100)
 }
 
 fn score_enrichment(m: &EnrichmentMetrics) -> i32 {
@@ -1391,6 +1534,26 @@ fn score_enrichment(m: &EnrichmentMetrics) -> i32 {
     weighted.clamp(0.0, 100.0) as i32
 }
 
+/// Count noisy rules that actually page (`mode == "alerting"`).
+///
+/// `live`-mode rules count matches and emit signals by design without paging
+/// anyone, so high signal volume must not dock platform health. Legacy stored
+/// reports where `mode` is `None` are treated as alerting only when the
+/// deployment has alerting rules (or an empty `rules_by_mode`).
+fn noisy_alerting_count(m: &DetectionMetrics) -> i32 {
+    let has_alerting_rules = m
+        .rules_by_mode
+        .iter()
+        .any(|r| r.mode.eq_ignore_ascii_case("alerting") && r.count > 0);
+    m.noisy_rules
+        .iter()
+        .filter(|r| match r.mode.as_deref() {
+            Some(mode) => mode.eq_ignore_ascii_case("alerting"),
+            None => has_alerting_rules || m.rules_by_mode.is_empty(),
+        })
+        .count() as i32
+}
+
 fn score_detection(m: &DetectionMetrics) -> i32 {
     if m.total_enabled_rules == 0 {
         return 0;
@@ -1403,14 +1566,21 @@ fn score_detection(m: &DetectionMetrics) -> i32 {
     } else {
         (stale_pct * 40.0) as i32
     };
-    let noise_penalty = (m.noisy_rules.len() as i32) * 5;
+    // Cap alerting-rule noise drag at `MAX_NOISE_PENALTY` (15 pts) so volume
+    // bursts/incidents prompt tuning without falsely flagging a healthy,
+    // non-failing detection engine as broken.
+    let noise_penalty = (noisy_alerting_count(m) * 3).min(MAX_NOISE_PENALTY);
     // NAN-4910: windows a rule never evaluated are a coverage hole.
     let gap_penalty = if m.coverage_gaps_7d_total > 0 { 20 } else { 0 };
     // NAN-5424: rules that fail to run or to store matches. NAN-5629: the
     // full penalty only while a rule is failing now; a rule that failed in
-    // the last 24h and recovered is a light warning-level drag.
+    // the last 24h and recovered is a light warning-level drag; rules that
+    // only hit `[partial]` per-tick safety caps (ran and matched cleanly)
+    // take a minimal tuning drag.
     let failing_penalty = if m.currently_failing_rules_total > 0 {
         30
+    } else if all_failing_rules_are_partial_caps_only(m) {
+        5
     } else if m.failing_rules_total > 0 {
         10
     } else {
@@ -1671,6 +1841,7 @@ pub(crate) mod tests {
             count_24h: 1,
             count_prior_24h: 0,
             change_pct: 100.0,
+            baseline: None,
         });
         metrics
             .ingestion
@@ -1951,6 +2122,7 @@ pub(crate) mod tests {
                 count_24h: 1_000_000,
                 count_prior_24h: 1_000_000,
                 change_pct: 0.0,
+                baseline: None,
             }],
             total_events_24h: 1_000_000,
             total_events_prior_24h: 1_000_000,
@@ -2269,5 +2441,315 @@ pub(crate) mod tests {
             serde_json::from_str(old_json).expect("pre-NAN-1405 report deserializes");
         assert!(!m.insert_integrity.probes_available);
         assert!(m.insert_integrity.async_insert_failures_1h.is_none());
+    }
+
+    #[test]
+    fn ws2_score_parsing_is_ocsf_class_aware_and_penalizes_unparsed_passthrough() {
+        // 1. Healthy operational/Base-Event-0 source (e.g. nano-platform-api: 0% IP, 0% user,
+        //    100% classified, 100% message) must score >= 85 (not 50!).
+        let ops_only = ParsingMetrics {
+            field_coverage: vec![FieldCoverageMetric {
+                source_type: "nano-platform-api".to_string(),
+                total_events: 5_000,
+                src_ip_filled_pct: 0.0,
+                user_filled_pct: 0.0,
+                event_type_filled_pct: 100.0,
+                message_filled_pct: 100.0,
+            }],
+            high_ext_sources: vec![],
+            lowercase_invariant_violations: vec![],
+        };
+        assert_eq!(score_parsing(&ops_only), 90);
+
+        // 2. Healthy production mix (operational + HTTP access + CloudTrail) must score >= 90.
+        let healthy_mix = ParsingMetrics {
+            field_coverage: vec![
+                FieldCoverageMetric {
+                    source_type: "nano-platform-api".to_string(),
+                    total_events: 5_000,
+                    src_ip_filled_pct: 15.0,
+                    user_filled_pct: 0.0,
+                    event_type_filled_pct: 100.0,
+                    message_filled_pct: 100.0,
+                },
+                FieldCoverageMetric {
+                    source_type: "nginx".to_string(),
+                    total_events: 10_000,
+                    src_ip_filled_pct: 100.0,
+                    user_filled_pct: 0.0,
+                    event_type_filled_pct: 100.0,
+                    message_filled_pct: 100.0,
+                },
+                FieldCoverageMetric {
+                    source_type: "aws_cloudtrail".to_string(),
+                    total_events: 8_000,
+                    src_ip_filled_pct: 95.0,
+                    user_filled_pct: 90.0,
+                    event_type_filled_pct: 100.0,
+                    message_filled_pct: 100.0,
+                },
+            ],
+            high_ext_sources: vec![],
+            lowercase_invariant_violations: vec![],
+        };
+        assert!(
+            score_parsing(&healthy_mix) >= 95,
+            "healthy OCSF mix must score >= 95, got {}",
+            score_parsing(&healthy_mix)
+        );
+
+        // 3. Genuinely unparsed passthrough source flagged in high_ext_sources must still score low!
+        let unparsed = ParsingMetrics {
+            field_coverage: vec![FieldCoverageMetric {
+                source_type: "raw_broken_vendor".to_string(),
+                total_events: 2_000,
+                src_ip_filled_pct: 0.0,
+                user_filled_pct: 0.0,
+                event_type_filled_pct: 0.0,
+                message_filled_pct: 100.0,
+            }],
+            high_ext_sources: vec![ExtUsageMetric {
+                source_type: "raw_broken_vendor".to_string(),
+                total_events: 2_000,
+                ext_usage_pct: 100.0,
+            }],
+            lowercase_invariant_violations: vec![],
+        };
+        assert!(
+            score_parsing(&unparsed) <= 15,
+            "genuinely unparsed passthrough source must score <= 15, got {}",
+            score_parsing(&unparsed)
+        );
+    }
+
+    #[test]
+    fn baseline_aware_fallback_analyzer_catches_stalled_silent_anomalous_drop_and_total_outage() {
+        use super::super::source_baseline::compute_source_baseline;
+
+        // 1. Zero events in 48h + no rules/webhooks BUT a multi-day silent source -> Stalled (NOT Fresh).
+        let mut stalled_metrics = CollectedMetrics {
+            ingestion: IngestionMetrics {
+                source_volumes: vec![SourceVolumeMetric {
+                    source_type: "gcp_audit".to_string(),
+                    count_24h: 0,
+                    count_prior_24h: 0,
+                    change_pct: 0.0,
+                    baseline: Some(compute_source_baseline(
+                        0,
+                        &[50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 0, 0],
+                        14,
+                    )),
+                }],
+                total_events_24h: 0,
+                total_events_prior_24h: 0,
+                silent_sources: vec!["gcp_audit".to_string()],
+                removed_sources: vec![],
+                insert_integrity: InsertIntegrityMetrics::default(),
+            },
+            parsing: ParsingMetrics {
+                field_coverage: vec![],
+                high_ext_sources: vec![],
+                lowercase_invariant_violations: vec![],
+            },
+            enrichment: EnrichmentMetrics {
+                total_events_24h: 0,
+                geoip_fill_pct: 0.0,
+                asn_fill_pct: 0.0,
+                ioc_hit_pct: 0.0,
+                identity_fill_pct: 0.0,
+                identity_fill_prior_pct: 0.0,
+                per_source_coverage: vec![],
+                providers: vec![],
+            },
+            detection: DetectionMetrics::default(),
+            alerting: AlertingMetrics {
+                total_alerts_24h: 0,
+                total_alerts_prior_24h: 0,
+                by_status: vec![],
+                mean_mtta_minutes: None,
+                active_webhooks: 0,
+                webhook_deliveries_24h: 0,
+                webhook_success_pct: None,
+                active_routing_rules: 0,
+            },
+            audit_durability: None,
+            reserved_source_names: ReservedSourceNames::default(),
+            shard_skew: None,
+            disk: None,
+            collected_at: chrono::Utc::now(),
+        };
+        assert_eq!(deployment_state(&stalled_metrics), DeploymentState::Stalled);
+        let stalled = fallback_report(&stalled_metrics);
+        assert_eq!(stalled.ingestion_score, 0);
+        assert!(stalled.summary.contains("1 previously active source(s) silent"));
+
+        // 2. Non-silent steady source with `anomalous_drop: true` docks `score_ingestion`.
+        let drop_baseline = compute_source_baseline(10_000, &[80_000; 14], 14);
+        assert!(drop_baseline.anomalous_drop && !drop_baseline.unexpectedly_silent);
+        stalled_metrics.ingestion = IngestionMetrics {
+            source_volumes: vec![
+                SourceVolumeMetric {
+                    source_type: "steady_ok".to_string(),
+                    count_24h: 200_000,
+                    count_prior_24h: 200_000,
+                    change_pct: 0.0,
+                    baseline: Some(compute_source_baseline(200_000, &[200_000; 14], 14)),
+                },
+                SourceVolumeMetric {
+                    source_type: "steady_dropped".to_string(),
+                    count_24h: 10_000,
+                    count_prior_24h: 80_000,
+                    change_pct: -87.5,
+                    baseline: Some(drop_baseline),
+                },
+            ],
+            total_events_24h: 210_000,
+            total_events_prior_24h: 280_000,
+            silent_sources: vec![],
+            removed_sources: vec![],
+            insert_integrity: InsertIntegrityMetrics::default(),
+        };
+        // -10 anomalous_drop, -15 volume_change (-25%) -> 75
+        assert_eq!(score_ingestion(&stalled_metrics.ingestion), 75);
+
+        // 3. Low-volume fleet (1,500/day -> 0 total outage) still docks -30 (`volume_change`).
+        let low_vol_outage = IngestionMetrics {
+            source_volumes: vec![SourceVolumeMetric {
+                source_type: "small_a".to_string(),
+                count_24h: 0,
+                count_prior_24h: 1_500,
+                change_pct: -100.0,
+                baseline: Some(compute_source_baseline(0, &[1_500; 14], 14)),
+            }],
+            total_events_24h: 0,
+            total_events_prior_24h: 1_500,
+            silent_sources: vec![],
+            removed_sources: vec![],
+            insert_integrity: InsertIntegrityMetrics::default(),
+        };
+        assert_eq!(score_ingestion(&low_vol_outage), 70);
+    }
+
+    #[test]
+    fn detection_noise_ignores_live_rules_caps_alerting_penalty_and_distinguishes_partial_caps() {
+        let mk_noisy = |name: &str, matches: i64, mode: Option<&str>| NoisyRule {
+            rule_name: name.to_string(),
+            matches_24h: matches,
+            severity: "high".to_string(),
+            mode: mode.map(str::to_string),
+        };
+
+        // 1. Live (signal-only) noisy rules must NEVER penalize detection_score.
+        let mut live_only = detection_with(5, 200_000);
+        live_only.noisy_rules = (0..10)
+            .map(|i| mk_noisy(&format!("live_sig_{i}"), 50_000, Some("live")))
+            .collect();
+        assert_eq!(score_detection(&live_only), 100);
+
+        // 2. Alerting noisy rules scale gently (-3/rule) and cap at MAX_NOISE_PENALTY (-15).
+        let mut two_alerting = detection_with(10, 50_000);
+        two_alerting.noisy_rules = vec![
+            mk_noisy("alert_a", 5_000, Some("alerting")),
+            mk_noisy("alert_b", 2_000, Some("alerting")),
+        ];
+        assert_eq!(score_detection(&two_alerting), 94);
+
+        let mut ten_alerting = detection_with(20, 500_000);
+        ten_alerting.noisy_rules = (0..10)
+            .map(|i| mk_noisy(&format!("alert_{i}"), 20_000, Some("alerting")))
+            .collect();
+        assert_eq!(score_detection(&ten_alerting), 100 - MAX_NOISE_PENALTY);
+
+        // 3. Legacy stored reports with `mode: None` deserialize cleanly; ignored on
+        //    detections-only deployments (0 alerting rules) and scored when alerting exists.
+        let legacy_json = r#"{"rule_name":"old_rule","matches_24h":3000,"severity":"medium"}"#;
+        let legacy_rule: NoisyRule = serde_json::from_str(legacy_json).expect("legacy NoisyRule");
+        assert!(legacy_rule.mode.is_none());
+        let mut det_only_legacy = detection_with(0, 3_000);
+        det_only_legacy.total_enabled_rules = 5;
+        det_only_legacy.noisy_rules = vec![legacy_rule.clone()];
+        assert_eq!(score_detection(&det_only_legacy), 100);
+        let mut alerting_legacy = detection_with(5, 3_000);
+        alerting_legacy.noisy_rules = vec![legacy_rule];
+        assert_eq!(score_detection(&alerting_legacy), 97);
+
+        // 4. `[partial]` per-tick safety caps dock -5 and emit a `medium` tuning recommendation,
+        //    never a `high` "failed to run" alert — while truncated totals fail safe to -10/high.
+        let mut partial_only = detection_with(31, 797_000);
+        partial_only.total_enabled_rules = 146;
+        partial_only.stale_rules = (0..6)
+            .map(|i| StaleRule {
+                rule_name: format!("stale_{i}"),
+                last_matched: None,
+                days_since_match: 999,
+            })
+            .collect();
+        partial_only.noisy_rules = (0..6)
+            .map(|i| mk_noisy(&format!("live_{i}"), 30_000, Some("live")))
+            .chain((0..5).map(|i| mk_noisy(&format!("alert_{i}"), 20_000, Some("alerting"))))
+            .collect();
+        partial_only.failing_rules = (0..5)
+            .map(|i| {
+                failing_rule(
+                    &format!("cap_rule_{i}"),
+                    0,
+                    false,
+                    Some("[partial] rule hit post-pipeline scan cap (50,000 rows)"),
+                )
+            })
+            .collect();
+        partial_only.failing_rules_total = 5;
+        partial_only.currently_failing_rules_total = 0;
+
+        // Exact `path.nano.rs` profile: 100 - 1 (stale) - 15 (capped alerting noise) - 5 (partial caps) = 79
+        assert_eq!(score_detection(&partial_only), 79);
+        let recs = failing_rule_recommendations(&partial_only);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].priority, "medium");
+        assert!(recs[0].title.contains("safety caps"), "{}", recs[0].title);
+
+        // Truncated list (`failing_rules_total > failing_rules.len()`): fail safe to -10 / high.
+        let mut truncated = partial_only.clone();
+        truncated.failing_rules_total = 25;
+        assert_eq!(score_detection(&truncated), 74);
+        assert_eq!(failing_rule_recommendations(&truncated)[0].priority, "high");
+
+        // Mixed `[partial]` + real recovered error: stays -10 / high and surfaces real error first.
+        let mut mixed = partial_only;
+        mixed.failing_rules.push(failing_rule(
+            "real_pg_error",
+            0,
+            false,
+            Some("[data] SQLSTATE 22P05"),
+        ));
+        mixed.failing_rules_total = 6;
+        assert_eq!(score_detection(&mixed), 74);
+        let mixed_recs = failing_rule_recommendations(&mixed);
+        assert_eq!(mixed_recs[0].priority, "high");
+        assert!(mixed_recs[0].description.contains("real_pg_error"));
+        assert!(!mixed_recs[0].description.contains("cap_rule_0"));
+
+        // Incomplete-coverage notices, prevalence-rescue drops, and active `failing_since`
+        // must NOT downgrade to `is_partial_cap_only`.
+        assert!(!is_partial_cap_only(&failing_rule(
+            "cov_incomplete",
+            0,
+            false,
+            Some("[partial] DETECTION COVERAGE INCOMPLETE: 412,000 events exceeded budget"),
+        )));
+        assert!(!is_partial_cap_only(&failing_rule(
+            "prev_drop",
+            0,
+            false,
+            Some("[partial] prevalence rescue left out 3 dict-blind artifact(s)"),
+        )));
+        let mut with_failing_since = failing_rule(
+            "still_marked_failing",
+            0,
+            false,
+            Some("[partial] rule hit post-pipeline scan cap (50,000 rows)"),
+        );
+        with_failing_since.failing_since = Some(chrono::Utc::now());
+        assert!(!is_partial_cap_only(&with_failing_since));
     }
 }

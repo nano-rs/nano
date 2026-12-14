@@ -1,0 +1,24 @@
+{
+  "id": "f5_dns",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "F5 DNS",
+  "description": "Google SecOps [F5_DNS] (SYSLOG) — F5 BIG-IP DNS (GTM) High-Speed Logging query syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 08:35:01 bigip-dns01.corp.internal tmm1[14221]: 2026-11-15 08:35:01 bigip-dns01 qid 44120 from 10.50.1.31#51920: view external: query: app.corp.example IN A +E (198.51.100.53%0)",
+    "<134>Nov 15 08:35:18 bigip-dns01.corp.internal tmm1[14221]: 2026-11-15 08:35:18 bigip-dns01 qid 44121 from 198.51.100.14#54210: view external: query: api.corp.example IN AAAA +ED (203.0.113.53%0)",
+    "<134>Nov 15 08:36:04 bigip-dns01.corp.internal tmm1[14221]: 2026-11-15 08:36:04 bigip-dns01 qid 44122 from 198.51.100.22#61004: view external: query: www.corp.example IN A +E (203.0.113.53%0)",
+    "<134>Nov 15 08:36:39 bigip-dns01.corp.internal tmm1[14221]: 2026-11-15 08:36:39 bigip-dns01 qid 44123 from 10.50.2.15#49811: view external: query: mail.corp.example IN MX + (198.51.100.53%0)",
+    "<134>Nov 15 08:37:12 bigip-dns01.corp.internal tmm1[14221]: 2026-11-15 08:37:12 bigip-dns01 qid 44124 from 192.0.2.44#53112: view external: query: _spf.corp.example IN TXT +ET (203.0.113.53%0)",
+    "<134>Nov 15 08:38:25 bigip-dns01.corp.internal tmm1[14221]: 2026-11-15 08:38:25 bigip-dns01 qid 44125 from 10.50.3.28#55890: view external: query: vpn.corp.example IN A +E (198.51.100.53%0)",
+    "<134>Nov 15 08:39:10 bigip-dns01.corp.internal tmm1[14221]: 2026-11-15 08:39:10 bigip-dns01 qid 44126 from 198.51.100.77#57421: view external: query: status.corp.example IN CNAME +E (203.0.113.53%0)"
+  ]
+}

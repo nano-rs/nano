@@ -202,6 +202,10 @@ pub async fn batch_import_rules(
         }
     }
 
+    if state.nano_ocsf.is_some() && (imported > 0 || updated > 0) {
+        state.spawn_nano_tier0_rules_sync();
+    }
+
     // Invalidate caches
     tracing::info!(
         "Batch import for repo {}: imported={}, updated={}, skipped={}, failed={}",
@@ -275,14 +279,20 @@ pub async fn remove_all_imported(
 
     // Get materialized view generator for proper cleanup
     let mv_gen = state.materialized_view_generator.as_ref();
+    let nano_mode = state.nano_ocsf.is_some();
 
     for import in &imports {
-        // Delete the detection rule (with mode-based cleanup)
-        match state
-            .detection_service
-            .delete_rule_with_mode(import.detection_rule_id, mv_gen)
-            .await
-        {
+        // Delete the detection rule (in nanostore mode, quiesce & archive in PG
+        // directly without ClickHouse materialized-view DDL).
+        let delete_res = if nano_mode {
+            archive_rule_for_nano_batch(&state.pool, import.detection_rule_id).await
+        } else {
+            state
+                .detection_service
+                .delete_rule_with_mode(import.detection_rule_id, mv_gen)
+                .await
+        };
+        match delete_res {
             // The archive drops the rule's import record in the same
             // statement (NAN-5672), so there is nothing left to unlink here.
             Ok(_) => removed += 1,
@@ -307,6 +317,10 @@ pub async fn remove_all_imported(
         }
     }
 
+    if nano_mode && removed > 0 {
+        state.spawn_nano_tier0_rules_sync();
+    }
+
     tracing::info!(
         "Batch remove for repo {}: removed={}, failed={}",
         repo.name,
@@ -324,4 +338,25 @@ pub async fn remove_all_imported(
     );
 
     Ok(Json(BatchRemoveResponse { removed, failed }))
+}
+
+async fn archive_rule_for_nano_batch(
+    pool: &sqlx::PgPool,
+    id: uuid::Uuid,
+) -> Result<(), nanosiem_core::detection::DetectionError> {
+    use nanosiem_core::db::repository::DetectionRuleRepository;
+    use nanosiem_core::detection::DetectionError;
+
+    let repo = DetectionRuleRepository::new(pool.clone());
+    let rule = repo.find_by_id(id).await?;
+    if rule.archived {
+        return Err(DetectionError::RuleNotFound(id));
+    }
+    if !repo.quiesce_for_delete(id).await? {
+        return Err(DetectionError::RuleExecuting(id));
+    }
+    if !repo.archive_for_delete(id).await? {
+        return Err(DetectionError::RuleNotFound(id));
+    }
+    Ok(())
 }

@@ -1,0 +1,25 @@
+{
+  "id": "qualys_asset_context",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Qualys Asset Context",
+  "description": "Google SecOps [QUALYS_ASSET_CONTEXT] (JSON) — Qualys CSAM / VMDR host asset context and TruRisk inventory JSON records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "device.ip"
+  ],
+  "samples": [
+    "{\"id\":84912040,\"name\":\"srv-db-03.corp.internal\",\"dnsHostName\":\"srv-db-03.corp.internal\",\"fqdn\":\"srv-db-03.corp.internal\",\"ipAddress\":\"10.32.1.13\",\"macAddress\":\"00:50:56:88:12:0a\",\"os\":\"Red Hat Enterprise Linux 9.4\",\"osVersion\":\"9.4\",\"agentId\":\"0c15faad-b3aa-4e45-a6c3-e8f874ea1b20\",\"agentStatus\":\"STATUS_ACTIVE\",\"trackingMethod\":\"QAGENT\",\"created\":\"2026-01-12T10:00:00Z\",\"modified\":\"2026-11-16T12:10:00Z\",\"lastVulnScan\":\"2026-11-16T12:10:00Z\",\"criticalityScore\":5,\"truriskScore\":842,\"tags\":[\"Production\",\"Database\",\"PCI-DSS\"],\"openPorts\":[{\"port\":5432,\"protocol\":\"TCP\",\"service\":\"postgresql\"}]}",
+    "{\"id\":84912041,\"name\":\"srv-web-01.corp.internal\",\"dnsHostName\":\"srv-web-01.corp.internal\",\"fqdn\":\"srv-web-01.corp.internal\",\"ipAddress\":\"10.30.2.11\",\"macAddress\":\"00:50:56:88:12:0b\",\"os\":\"Ubuntu 24.04.1 LTS\",\"osVersion\":\"24.04\",\"agentId\":\"a56b6c17-3ff7-40d9-a938-b7c1f839b8d8\",\"agentStatus\":\"STATUS_ACTIVE\",\"trackingMethod\":\"QAGENT\",\"created\":\"2026-01-12T10:00:00Z\",\"modified\":\"2026-11-16T12:15:00Z\",\"lastVulnScan\":\"2026-11-16T12:15:00Z\",\"criticalityScore\":5,\"truriskScore\":765,\"tags\":[\"Production\",\"DMZ\",\"Internet-Facing\"],\"openPorts\":[{\"port\":443,\"protocol\":\"TCP\",\"service\":\"https\"}]}",
+    "{\"id\":84912042,\"name\":\"dc01.corp.internal\",\"dnsHostName\":\"dc01.corp.internal\",\"fqdn\":\"dc01.corp.internal\",\"ipAddress\":\"10.10.1.10\",\"macAddress\":\"00:50:56:88:12:0c\",\"os\":\"Windows Server 2022\",\"osVersion\":\"21H2\",\"agentId\":\"72347a85-c656-4904-a1e3-d15535beb759\",\"agentStatus\":\"STATUS_ACTIVE\",\"trackingMethod\":\"QAGENT\",\"created\":\"2026-01-12T10:00:00Z\",\"modified\":\"2026-11-16T12:20:00Z\",\"lastVulnScan\":\"2026-11-16T12:20:00Z\",\"criticalityScore\":5,\"truriskScore\":690,\"tags\":[\"Production\",\"ActiveDirectory\",\"Tier-0\"],\"openPorts\":[{\"port\":389,\"protocol\":\"TCP\",\"service\":\"ldap\"}]}",
+    "{\"id\":84912043,\"name\":\"wks-fin-042.corp.internal\",\"dnsHostName\":\"wks-fin-042.corp.internal\",\"fqdn\":\"wks-fin-042.corp.internal\",\"ipAddress\":\"10.24.4.42\",\"macAddress\":\"00:50:56:88:12:0d\",\"os\":\"Windows 11 Enterprise\",\"osVersion\":\"24H2\",\"agentId\":\"4b826c65-cfe6-470b-a71c-e34bc823e6fe\",\"agentStatus\":\"STATUS_ACTIVE\",\"trackingMethod\":\"QAGENT\",\"created\":\"2026-01-12T10:00:00Z\",\"modified\":\"2026-11-16T12:25:00Z\",\"lastVulnScan\":\"2026-11-16T12:25:00Z\",\"criticalityScore\":3,\"truriskScore\":520,\"tags\":[\"Corporate\",\"Finance\",\"Workstation\"],\"openPorts\":[{\"port\":445,\"protocol\":\"TCP\",\"service\":\"smb\"}]}",
+    "{\"id\":84912044,\"name\":\"k8s-ctrl-01.corp.internal\",\"dnsHostName\":\"k8s-ctrl-01.corp.internal\",\"fqdn\":\"k8s-ctrl-01.corp.internal\",\"ipAddress\":\"10.33.1.10\",\"macAddress\":\"00:50:56:88:12:0e\",\"os\":\"Ubuntu 24.04.1 LTS\",\"osVersion\":\"24.04\",\"agentId\":\"38148b65-84a7-458c-a3bd-d2271ce933a7\",\"agentStatus\":\"STATUS_ACTIVE\",\"trackingMethod\":\"QAGENT\",\"created\":\"2026-01-12T10:00:00Z\",\"modified\":\"2026-11-16T12:30:00Z\",\"lastVulnScan\":\"2026-11-16T12:30:00Z\",\"criticalityScore\":5,\"truriskScore\":810,\"tags\":[\"Production\",\"Kubernetes\"],\"openPorts\":[{\"port\":6443,\"protocol\":\"TCP\",\"service\":\"kube-apiserver\"}]}",
+    "{\"id\":84912045,\"name\":\"sap-s4p-01.corp.internal\",\"dnsHostName\":\"sap-s4p-01.corp.internal\",\"fqdn\":\"sap-s4p-01.corp.internal\",\"ipAddress\":\"10.35.1.11\",\"macAddress\":\"00:50:56:88:12:0f\",\"os\":\"SUSE Linux Enterprise 15 SP5\",\"osVersion\":\"15.5\",\"agentId\":\"65ce0049-dcfb-4014-a5db-78b8d7e580ea\",\"agentStatus\":\"STATUS_ACTIVE\",\"trackingMethod\":\"QAGENT\",\"created\":\"2026-01-12T10:00:00Z\",\"modified\":\"2026-11-16T12:35:00Z\",\"lastVulnScan\":\"2026-11-16T12:35:00Z\",\"criticalityScore\":5,\"truriskScore\":795,\"tags\":[\"Production\",\"SAP\",\"SOX\"],\"openPorts\":[{\"port\":3300,\"protocol\":\"TCP\",\"service\":\"sapgw\"}]}",
+    "{\"id\":84912046,\"name\":\"mac-eng-019.corp.internal\",\"dnsHostName\":\"mac-eng-019.corp.internal\",\"fqdn\":\"mac-eng-019.corp.internal\",\"ipAddress\":\"10.20.9.19\",\"macAddress\":\"00:50:56:88:12:10\",\"os\":\"macOS Sequoia 15.6\",\"osVersion\":\"15.6\",\"agentId\":\"f895d846-9c07-4ee8-aab0-c4906b1d36b4\",\"agentStatus\":\"STATUS_ACTIVE\",\"trackingMethod\":\"QAGENT\",\"created\":\"2026-01-12T10:00:00Z\",\"modified\":\"2026-11-16T12:40:00Z\",\"lastVulnScan\":\"2026-11-16T12:40:00Z\",\"criticalityScore\":3,\"truriskScore\":415,\"tags\":[\"Corporate\",\"Engineering\"],\"openPorts\":[{\"port\":22,\"protocol\":\"TCP\",\"service\":\"ssh\"}]}"
+  ]
+}

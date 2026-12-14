@@ -1,0 +1,24 @@
+{
+  "id": "fireeye_emps",
+  "category": "gsec_w7_email_sec",
+  "vendor": "FireEye eMPS",
+  "description": "Google SecOps [FIREEYE_EMPS] (JSON, CEF, SYSLOG+KV) — FireEye eMPS (Email Security Server) CEF syslog threat and mail logs",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:45:00 fe-emps01.corp.internal CEF:0|FireEye|MPS|9.1.2|EM|malware-object|8|rt=Nov 15 2026 08:45:00 UTC src=203.0.113.10 dst=10.10.5.12 suser=partner@vendor-co.example duser=alice@corp.example fname=statement.pdf act=quarantine cs1=MaliciousAttachment cs1Label=sname msg=Subject:Q4 Financial Review",
+    "<134>Nov 15 08:48:00 fe-emps01.corp.internal CEF:0|FireEye|MPS|9.1.2|EM|phish-url|7|rt=Nov 15 2026 08:48:00 UTC src=203.0.113.24 dst=10.10.5.12 suser=ceo-urgent@spoof-mail.example duser=bob@corp.example fname=none act=block cs1=CredentialPhishURL cs1Label=sname msg=Subject:Urgent Wire Transfer Request",
+    "<134>Nov 15 08:51:00 fe-emps01.corp.internal CEF:0|FireEye|MPS|9.1.2|EM|impersonation|6|rt=Nov 15 2026 08:51:00 UTC src=203.0.113.38 dst=10.10.5.12 suser=billing@invoice-portal.example duser=carol@corp.example fname=none act=tag cs1=ExecutiveSpoof cs1Label=sname msg=Subject:Invoice #44210 Overdue",
+    "<134>Nov 15 08:54:00 fe-emps01.corp.internal CEF:0|FireEye|MPS|9.1.2|EM|clean-mail|2|rt=Nov 15 2026 08:54:00 UTC src=203.0.113.52 dst=10.10.5.12 suser=hr-alerts@benefits-hub.example duser=dave@corp.example fname=report.docx act=deliver cs1=Clean cs1Label=sname msg=Subject:Updated Benefits Enrollment",
+    "<134>Nov 15 08:57:00 fe-emps01.corp.internal CEF:0|FireEye|MPS|9.1.2|EM|malware-object|9|rt=Nov 15 2026 08:57:00 UTC src=192.0.2.15 dst=10.10.5.12 suser=pm@client-org.example duser=eve@corp.example fname=invoice_scan.zip act=quarantine cs1=DropperArchive cs1Label=sname msg=Subject:Project Roadmap Sync",
+    "<134>Nov 15 09:00:00 fe-emps01.corp.internal CEF:0|FireEye|MPS|9.1.2|EM|spam-message|4|rt=Nov 15 2026 09:00:00 UTC src=192.0.2.44 dst=10.10.5.12 suser=updates@saas-notify.example duser=frank@corp.example fname=none act=reject cs1=BulkSpam cs1Label=sname msg=Subject:Security Patch Notice",
+    "<134>Nov 15 09:03:00 fe-emps01.corp.internal CEF:0|FireEye|MPS|9.1.2|EM|phish-url|7|rt=Nov 15 2026 09:03:00 UTC src=198.51.100.88 dst=10.10.5.12 suser=counsel@law-firm.example duser=grace@corp.example fname=none act=quarantine cs1=SuspiciousRedirect cs1Label=sname msg=Subject:Signed Vendor NDA"
+  ]
+}

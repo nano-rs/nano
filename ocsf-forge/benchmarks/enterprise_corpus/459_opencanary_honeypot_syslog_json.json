@@ -1,0 +1,23 @@
+{
+  "id": "opencanary_honeypot_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "OpenCanary",
+  "description": "Google SecOps [OPENCANARY] (SYSLOG + JSON) — Thinkst OpenCanary honeypot intrusion alert syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 canary-hp-01 opencanaryd: {\"dst_host\":\"10.20.99.20\",\"dst_port\":22,\"local_time\":\"2026-11-28 14:22:01.114200\",\"logdata\":{\"PASSWORD\":\"REDACTED\",\"USERNAME\":\"root\"},\"logtype\":4002,\"node_id\":\"opencanary-dmz-01\",\"src_host\":\"203.0.113.77\",\"src_port\":51422,\"utc_time\":\"2026-11-28T14:22:01.114Z\",\"title\":\"SSH Login Attempt\"}",
+    "<130>Nov 28 14:22:07 canary-hp-01 opencanaryd: {\"dst_host\":\"10.20.99.20\",\"dst_port\":21,\"local_time\":\"2026-11-28 14:22:07.410100\",\"logdata\":{\"PASSWORD\":\"REDACTED\",\"USERNAME\":\"ftpadmin\"},\"logtype\":2000,\"node_id\":\"opencanary-dmz-01\",\"src_host\":\"192.0.2.88\",\"src_port\":49102,\"utc_time\":\"2026-11-28T14:22:07.410Z\",\"title\":\"FTP Login Attempt\"}",
+    "<130>Nov 28 14:22:13 canary-hp-01 opencanaryd: {\"dst_host\":\"10.20.99.20\",\"dst_port\":80,\"local_time\":\"2026-11-28 14:22:13.805000\",\"logdata\":{\"PATH\":\"/admin/login.php\",\"USERAGENT\":\"curl/8.7.1\"},\"logtype\":3000,\"node_id\":\"opencanary-dmz-01\",\"src_host\":\"203.0.113.199\",\"src_port\":54112,\"utc_time\":\"2026-11-28T14:22:13.805Z\",\"title\":\"HTTP Admin Probe\"}",
+    "<130>Nov 28 14:22:19 canary-hp-01 opencanaryd: {\"dst_host\":\"10.20.99.21\",\"dst_port\":445,\"local_time\":\"2026-11-28 14:22:19.220500\",\"logdata\":{\"FILENAME\":\"passwords.xlsx\",\"USER\":\"eve\"},\"logtype\":5001,\"node_id\":\"opencanary-lan-02\",\"src_host\":\"10.20.8.41\",\"src_port\":54812,\"utc_time\":\"2026-11-28T14:22:19.220Z\",\"title\":\"SMB File Open\"}",
+    "<130>Nov 28 14:22:25 canary-hp-01 opencanaryd: {\"dst_host\":\"10.20.99.21\",\"dst_port\":3306,\"local_time\":\"2026-11-28 14:22:25.619200\",\"logdata\":{\"USERNAME\":\"mysql_root\"},\"logtype\":8001,\"node_id\":\"opencanary-lan-02\",\"src_host\":\"10.20.2.21\",\"src_port\":52104,\"utc_time\":\"2026-11-28T14:22:25.619Z\",\"title\":\"MySQL Login Attempt\"}",
+    "<130>Nov 28 14:22:31 canary-hp-01 opencanaryd: {\"dst_host\":\"10.20.99.20\",\"dst_port\":23,\"local_time\":\"2026-11-28 14:22:31.044900\",\"logdata\":{\"USERNAME\":\"admin\"},\"logtype\":6001,\"node_id\":\"opencanary-dmz-01\",\"src_host\":\"192.0.2.66\",\"src_port\":55812,\"utc_time\":\"2026-11-28T14:22:31.044Z\",\"title\":\"Telnet Login Attempt\"}",
+    "<130>Nov 28 14:22:38 canary-hp-01 opencanaryd: {\"dst_host\":\"10.20.99.21\",\"dst_port\":3389,\"local_time\":\"2026-11-28 14:22:38.912000\",\"logdata\":{\"USERNAME\":\"Administrator\"},\"logtype\":14001,\"node_id\":\"opencanary-lan-02\",\"src_host\":\"10.20.8.41\",\"src_port\":55102,\"utc_time\":\"2026-11-28T14:22:38.912Z\",\"title\":\"RDP Connection Attempt\"}"
+  ]
+}

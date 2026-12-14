@@ -1,0 +1,23 @@
+{
+  "id": "tripwire_enterprise_fim_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Tripwire",
+  "description": "Google SecOps [TRIPWIRE_FIM] (SYSLOG) — Tripwire Enterprise file integrity violation prose syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 tripwire-01.corp.example.com tripwire[4410]: Integrity Violation: Rule \"Linux Critical Binaries\" on node app-prod-01.corp.example.com (10.20.2.10) detected Modified file /etc/sudoers by user root (severity: High)",
+    "<130>Nov 28 14:22:07 tripwire-01.corp.example.com tripwire[4410]: Integrity Violation: Rule \"Webroot Protection\" on node web-prod-01.corp.example.com (10.20.2.11) detected Added file /var/www/html/upload.aspx by user www-data (severity: Critical)",
+    "<132>Nov 28 14:22:13 tripwire-01.corp.example.com tripwire[4410]: Integrity Violation: Rule \"Windows System32\" on node dc01.corp.example.com (10.20.0.10) detected Modified file C:\\Windows\\System32\\drivers\\etc\\hosts by user CORP\\adm_dave (severity: High)",
+    "<132>Nov 28 14:22:19 tripwire-01.corp.example.com tripwire[4410]: Integrity Violation: Rule \"Database Config\" on node db-prod-01.corp.example.com (10.20.9.10) detected Modified file /etc/postgresql/pg_hba.conf by user postgres (severity: Medium)",
+    "<130>Nov 28 14:22:25 tripwire-01.corp.example.com tripwire[4410]: Integrity Violation: Rule \"SSH Keys\" on node bastion-01.corp.example.com (10.20.2.12) detected Modified file /root/.ssh/authorized_keys by user root (severity: Critical)",
+    "<132>Nov 28 14:22:31 tripwire-01.corp.example.com tripwire[4410]: Integrity Violation: Rule \"Audit Logs\" on node app-prod-02.corp.example.com (10.20.3.12) detected Removed file /var/log/secure.1 by user eve (severity: High)",
+    "<134>Nov 28 14:22:38 tripwire-01.corp.example.com tripwire[4410]: Integrity Violation: Rule \"App Config\" on node app-prod-01.corp.example.com (10.20.2.10) detected Modified file /opt/app/config.yaml by user deploy (severity: Low)"
+  ]
+}

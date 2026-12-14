@@ -1,0 +1,22 @@
+{
+  "id": "imperva_securesphere_waf_cef",
+  "category": "proxies_swg_waf",
+  "vendor": "Imperva Securesphere WAF",
+  "description": "Enterprise proxies swg waf telemetry (CEF) for Imperva Securesphere WAF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 imperva-mx CEF:0|Imperva Inc.|SecureSphere|14.7|SQL Injection|SQL Injection in Parameter|9|act=Block dst=198.51.100.10 dpt=443 duser=alice src=203.0.113.88 spt=52110 proto=TCP rt=28 Nov 2026 14:22:01 cat=Alert cs1=Default Web Site cs1Label=Site cs2=AppServerGroup cs2Label=ServerGroup cs3=StrictSQLiPolicy cs3Label=Policy cs4=/api/v1/login?user=admin cs4Label=URL requestMethod=POST",
+    "<134>Nov 28 14:22:04 imperva-mx CEF:0|Imperva Inc.|SecureSphere|14.7|Cross Site Scripting|XSS in Query String|8|act=Block dst=198.51.100.10 dpt=443 duser=bob src=203.0.113.89 spt=52114 proto=TCP rt=28 Nov 2026 14:22:04 cat=Alert cs1=Default Web Site cs1Label=Site cs2=AppServerGroup cs2Label=ServerGroup cs3=XSSPolicy cs3Label=Policy cs4=/search?q=script cs4Label=URL requestMethod=GET",
+    "<134>Nov 28 14:22:09 imperva-mx CEF:0|Imperva Inc.|SecureSphere|14.7|Directory Traversal|Path Traversal Attempt|7|act=Alert dst=198.51.100.11 dpt=443 duser=charlie src=192.0.2.40 spt=44012 proto=TCP rt=28 Nov 2026 14:22:09 cat=Alert cs1=Portal Site cs1Label=Site cs2=WebTier cs2Label=ServerGroup cs3=PathTraversalPolicy cs3Label=Policy cs4=/static/../../etc/passwd cs4Label=URL requestMethod=GET",
+    "<134>Nov 28 14:22:14 imperva-mx CEF:0|Imperva Inc.|SecureSphere|14.7|Rate Limit Exceeded|API Burst Threshold|6|act=Block dst=198.51.100.12 dpt=443 duser=svc_partner src=203.0.113.120 spt=38901 proto=TCP rt=28 Nov 2026 14:22:14 cat=Alert cs1=API Gateway cs1Label=Site cs2=APITier cs2Label=ServerGroup cs3=APIRateLimit cs3Label=Policy cs4=/v2/orders cs4Label=URL requestMethod=POST",
+    "<134>Nov 28 14:22:19 imperva-mx CEF:0|Imperva Inc.|SecureSphere|14.7|Bot Mitigation|Automated Scanner Detected|5|act=Block dst=198.51.100.10 dpt=443 duser=unknown src=192.0.2.99 spt=61200 proto=TCP rt=28 Nov 2026 14:22:19 cat=Alert cs1=Default Web Site cs1Label=Site cs2=AppServerGroup cs2Label=ServerGroup cs3=BotPolicy cs3Label=Policy cs4=/robots.txt cs4Label=URL requestMethod=GET",
+    "<134>Nov 28 14:22:24 imperva-mx CEF:0|Imperva Inc.|SecureSphere|14.7|Command Injection|OS Command Injection|10|act=Block dst=198.51.100.10 dpt=443 duser=dave src=203.0.113.200 spt=49210 proto=TCP rt=28 Nov 2026 14:22:24 cat=Alert cs1=Default Web Site cs1Label=Site cs2=AppServerGroup cs2Label=ServerGroup cs3=RCEPolicy cs3Label=Policy cs4=/api/v1/ping cs4Label=URL requestMethod=POST"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "symantec_sep_csv",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Symantec Sep CSV",
+  "description": "Enterprise endpoint os hypervisor telemetry (TSV/CSV/Pipe/ELFF) for Symantec Sep CSV [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "EventTime,Severity,HostName,IPAddress,UserName,DomainName,RiskName,FilePath,ActualAction,RequestedAction,EventType,SHA256",
+    "2026-11-28 14:22:01,Critical,WKSTN-BOB,10.20.1.16,bob,CORP,Trojan.Gen.2,\"C:\\Users\\bob\\Downloads\\dropper.exe\",Quarantined,Clean,Virus Found,aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "2026-11-28 14:22:05,High,WKSTN-DIANA,10.20.5.33,diana,CORP,Heur.AdvML.C,\"C:\\Users\\diana\\AppData\\Local\\Temp\\loader.dll\",Deleted,Quarantine,SONAR Detection,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "2026-11-28 14:22:10,Critical,WKSTN-EVE,10.20.8.41,eve,CORP,Ransom.LockBit,\"C:\\Temp\\enc.exe\",Quarantined,Quarantine,Virus Found,cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "2026-11-28 14:22:15,Medium,WKSTN-ALICE,10.20.1.15,alice,CORP,PUA.Adware,\"C:\\Users\\alice\\Downloads\\toolbar_setup.exe\",Blocked,Block,Download Insight,dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "2026-11-28 14:22:20,High,SRV-FILE-01,10.20.9.5,SYSTEM,CORP,Backdoor.Cobalt,\"D:\\Shares\\Public\\beacon.exe\",Quarantined,Quarantine,Auto-Protect,eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "2026-11-28 14:22:25,Medium,WKSTN-CHARLIE,10.20.1.18,charlie,CORP,EICAR Test String,\"C:\\Temp\\eicar.com\",Cleaned by deletion,Clean,Manual Scan,275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+  ]
+}

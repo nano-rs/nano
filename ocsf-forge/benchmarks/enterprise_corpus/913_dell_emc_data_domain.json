@@ -1,0 +1,26 @@
+{
+  "id": "dell_emc_data_domain",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Dell EMC Data Domain",
+  "description": "Google SecOps [DELL_EMC_DATA_DOMAIN] (SYSLOG + KV) — Dell EMC Data Domain DDOS syslog key-value authentication and retention-lock audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6005,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 09:05:04 dd9900-01.corp.internal ddsh: timestamp=\"2026-11-18T09:05:04Z\" event_id=\"EVT-AUDIT-00001\" severity=\"NOTICE\" host=\"dd9900-01.corp.internal\" user=\"sysadmin\" role=\"admin\" src_ip=\"10.10.2.25\" client=\"ssh\" command=\"mtree retention-lock status /data/col1/prod_backups\" status=\"SUCCESS\" msg=\"Checked retention-lock governance status\"",
+    "<134>Nov 18 09:13:22 dd9900-01.corp.internal ddsh: timestamp=\"2026-11-18T09:13:22Z\" event_id=\"EVT-AUTH-00004\" severity=\"WARNING\" host=\"dd9900-01.corp.internal\" user=\"admin_bad\" role=\"none\" src_ip=\"10.22.5.88\" client=\"https\" command=\"gui login\" status=\"FAILURE\" msg=\"Failed login attempt to Data Domain System Manager\"",
+    "<134>Nov 18 09:21:49 dd9900-01.corp.internal ddsh: timestamp=\"2026-11-18T09:21:49Z\" event_id=\"EVT-AUDIT-00012\" severity=\"ALERT\" host=\"dd9900-01.corp.internal\" user=\"sec_officer\" role=\"security\" src_ip=\"10.10.2.18\" client=\"ssh\" command=\"mtree retention-lock revert /data/col1/prod_backups\" status=\"DENIED\" msg=\"Attempt to revert compliance retention lock denied by dual-auth policy\"",
+    "<134>Nov 18 09:30:11 dd9900-01.corp.internal ddsh: timestamp=\"2026-11-18T09:30:11Z\" event_id=\"EVT-AUDIT-00021\" severity=\"NOTICE\" host=\"dd9900-01.corp.internal\" user=\"svc_backup\" role=\"backup-operator\" src_ip=\"10.40.3.22\" client=\"ddboost\" command=\"snapshot create prod_daily_20261118\" status=\"SUCCESS\" msg=\"Created immutable DD Boost snapshot\"",
+    "<134>Nov 18 09:38:38 dd9900-01.corp.internal ddsh: timestamp=\"2026-11-18T09:38:38Z\" event_id=\"EVT-AUDIT-00033\" severity=\"NOTICE\" host=\"dd9900-01.corp.internal\" user=\"sysadmin\" role=\"admin\" src_ip=\"10.10.2.25\" client=\"ssh\" command=\"user add auditor_ro role audit\" status=\"SUCCESS\" msg=\"Created read-only audit user account auditor_ro\"",
+    "<134>Nov 18 09:47:02 dd9900-01.corp.internal ddsh: timestamp=\"2026-11-18T09:47:02Z\" event_id=\"EVT-AUDIT-00045\" severity=\"WARNING\" host=\"dd9900-01.corp.internal\" user=\"sysadmin\" role=\"admin\" src_ip=\"10.10.2.25\" client=\"ssh\" command=\"filesys encryption keys rotate\" status=\"SUCCESS\" msg=\"Rotated Data Domain encryption keys via KMIP\"",
+    "<134>Nov 18 09:55:29 dd9900-01.corp.internal ddsh: timestamp=\"2026-11-18T09:55:29Z\" event_id=\"EVT-AUTH-00002\" severity=\"NOTICE\" host=\"dd9900-01.corp.internal\" user=\"sysadmin\" role=\"admin\" src_ip=\"10.10.2.25\" client=\"ssh\" command=\"ssh login\" status=\"SUCCESS\" msg=\"SSH administrative session authenticated with MFA\""
+  ]
+}

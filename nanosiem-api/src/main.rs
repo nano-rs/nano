@@ -6,6 +6,27 @@
 //! processing, enrichment sync, tuning, cleanup) run in the separate
 //! nanosiem-jobs binary.
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Configure prompt jemalloc dirty/muzzy page decay and cap arena count (`narenas:8`) so embedded
+/// `nano/spool` scans and API bursts return freed Rust pages to the OS promptly instead of
+/// retaining idle per-vCPU arenas inside the cgroup.
+#[cfg(target_os = "linux")]
+#[used]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8; 73] =
+    b"dirty_decay_ms:2000,muzzy_decay_ms:2000,background_thread:true,narenas:8\0";
+
+#[cfg(target_os = "macos")]
+#[used]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8; 50] =
+    b"dirty_decay_ms:2000,muzzy_decay_ms:2000,narenas:8\0";
+
 use anyhow::Result;
 use nanosiem_api::{create_router, ApiConfig, AppMetrics, AppState};
 #[cfg(feature = "enterprise")]
@@ -59,15 +80,56 @@ fn main() -> Result<()> {
     if let Some(error) = enterprise_only_argument(std::env::args().nth(1).as_deref()) {
         return Err(error);
     }
-    // NAN-4917: query parsing/compilation/evaluation walk the nPL AST
-    // recursively on runtime threads. Size worker + blocking stacks for the
-    // depth the query complexity budget admits, so a hostile query can never
-    // abort the process with a (uncatchable) stack overflow.
+    // NAN-4917 + cgroup-bounded Tokio runtime: preserve the 8 MiB AST stack while
+    // bounding worker + blocking thread pools to container CPU/RAM instead of
+    // Tokio's default 512 blocking threads.
+    build_bounded_tokio_runtime()?.block_on(async_main())
+}
+
+fn resolve_tokio_runtime_limits<F>(
+    lookup: F,
+    cpus: usize,
+    mem_mib: u64,
+) -> (usize, usize)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let parse_pos = |key: &str| -> Option<usize> {
+        lookup(key)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    };
+    let default_workers = if mem_mib <= 5_120 {
+        cpus.clamp(2, 4)
+    } else {
+        cpus.clamp(2, 8)
+    };
+    let worker_threads = parse_pos("NANO_API_WORKER_THREADS")
+        .or_else(|| parse_pos("TOKIO_WORKER_THREADS"))
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(default_workers);
+
+    let default_blocking = if mem_mib <= 5_120 { 32 } else { 64 };
+    let max_blocking_threads = parse_pos("NANO_API_MAX_BLOCKING_THREADS")
+        .map(|n| n.clamp(4, 256))
+        .unwrap_or(default_blocking);
+
+    (worker_threads, max_blocking_threads)
+}
+
+fn build_bounded_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let cpus = nano_spool::sizing::effective_container_cpus();
+    let mem_mib = nano_spool::sizing::effective_container_memory_mib();
+    let (worker_threads, max_blocking_threads) =
+        resolve_tokio_runtime_limits(|key| std::env::var(key).ok(), cpus, mem_mib);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(max_blocking_threads)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
         .thread_stack_size(nanosiem_core::query::complexity::RUNTIME_THREAD_STACK_SIZE)
-        .build()?
-        .block_on(async_main())
+        .thread_name("nanosiem-api-worker")
+        .build()
 }
 
 /// The Agent Lane gate sidecar argument (`nanosiem-enterprise`'s
@@ -108,6 +170,8 @@ mod edition_argument_tests {
 
 async fn async_main() -> Result<()> {
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-api");
+    // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
+    let _sentry_guard = nanosiem_core::sentry_telemetry::init_from_env("nanosiem-api");
 
     tracing::info!("Starting NanoSIEM API server");
     // Security review 2026-11-08: surface insecure-but-accepted deployment
@@ -152,7 +216,15 @@ async fn async_main() -> Result<()> {
         );
     }
 
-    tracing::info!("Running in dual-mode (ClickHouse + PostgreSQL)");
+    let nano_ocsf_mode = std::env::var("NANO_OCSF_DATA_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    if nano_ocsf_mode {
+        tracing::info!("Running in nano-ocsf mode (PostgreSQL + stateless nano-ocsf, ZERO ClickHouse / ZERO Vector)");
+    } else {
+        tracing::info!("Running in dual-mode (ClickHouse + PostgreSQL)");
+    }
 
     // NAN-4933: record this process's credential key ring (refuses to start
     // if a key id was reused for different material) and keep its ring
@@ -168,8 +240,11 @@ async fn async_main() -> Result<()> {
     // data has no upstream re-sync). Multi-pod-safe via a transactional claim in
     // `lookup_backfill_state`; per-table done-markers make it resumable; re-runs
     // are dedup-safe. The default (postgres) path skips this entirely.
+    let lookup_backend = nanosiem_api::config::effective_lookup_storage_backend(
+        state.nano_ocsf.is_some() || nanosiem_api::config::is_nano_ocsf_env_set(),
+    );
     if matches!(
-        nanosiem_core::lookup::LookupStorageBackend::from_env(),
+        lookup_backend,
         nanosiem_core::lookup::LookupStorageBackend::ClickHouse
     ) {
         tracing::info!("LOOKUP_STORAGE_BACKEND=clickhouse — running lookup backfill check...");
@@ -260,140 +335,120 @@ async fn async_main() -> Result<()> {
     }
 
     // Deploy Vector pipeline configs (parsers, router, combiner, pipeline, sink).
-    // In Docker Compose these exist on disk from the repo. In k8s, the dirs are empty
-    // emptyDirs so we must generate them on startup before source configs can deploy.
-    tracing::info!("Deploying Vector pipeline configs...");
-    match state.parser_service.deploy_to_vector_at_boot().await {
-        Ok(left_out) if left_out.is_empty() => tracing::info!("Vector pipeline configs deployed"),
-        Ok(left_out) => tracing::error!(
-            ?left_out,
-            "Vector pipeline configs deployed WITHOUT parsers that cannot be rendered; fix or disable them"
-        ),
-        Err(e) => tracing::warn!(
-            "Vector pipeline boot render did not complete (the config, its reload, or the pipeline identity record): {}. Ingestion pipeline may be incomplete.",
-            e
-        ),
-    }
-    // NAN-5564 review: a gated Vector (single node) starts only once this
-    // render recorded the pipeline identity. A failed boot render must not keep
-    // ingest refused: retry it in the background until it records. NAN-5611:
-    // the fast retries are bounded (BOOT_RENDER_RETRY, about 12 minutes); then
-    // one loud ERROR with the file and errno, a SIEM Health finding, and a
-    // quiet retry every 5 minutes until it is recorded.
-    if state.parser_service.vector_config().pipeline_identity_pending().await {
-        let parser_service = state.parser_service.clone();
-        tokio::spawn(async move {
-            use nanosiem_core::siem_health::vector_pipeline_gate as gate;
-            let config = parser_service.vector_config();
-            let pending_service = parser_service.clone();
-            let render_service = parser_service.clone();
-            let marker_path = config.pipeline_identity_path();
-            let pending = move || {
-                let service = pending_service.clone();
-                async move { service.vector_config().pipeline_identity_pending().await }
-            };
-            let render = move || {
-                let service = render_service.clone();
-                async move { service.deploy_to_vector_at_boot().await.map(|_| ()) }
-            };
-            let outcome = gate::retry_until_recorded(
-                gate::BOOT_RENDER_RETRY,
-                marker_path.clone(),
-                config.pipeline_identity().unwrap_or_default(),
-                pending.clone(),
-                render.clone(),
-            )
-            .await;
-            if matches!(outcome, gate::RetryOutcome::GaveUp(_)) {
-                gate::retry_slowly_until_recorded(gate::BOOT_RENDER_RETRY, &marker_path, pending, render).await;
-            }
-        });
-    }
-
-    // Deploy all enabled source configurations to sync DB state with Vector config files.
-    // This ensures HTTP ingestion is live on first boot (migration seeds it as deployed=true
-    // but Vector config files need to be written).
-    tracing::info!("Syncing source configuration deployments...");
-    // Startup reconciliation is an explicit trusted system workflow. User
-    // requests receive a principal-derived grant in the source-config handler.
-    match state
-        .source_config_service
-        .reconcile_on_boot(nanosiem_core::auth::CredentialUseGrant::system())
-        .await
-    {
-        Ok(results) => {
-            let ok = results.iter().filter(|r| r.success).count();
-            let fail = results.iter().filter(|r| !r.success).count();
-            tracing::info!(
-                "Source config sync complete: {} deployed, {} failed",
-                ok,
-                fail
-            );
-        }
-        Err(e) => {
-            tracing::warn!("Failed to sync source config deployments: {}. Ingestion may not work until manually deployed.", e);
-        }
-    }
-
-    // NAN-5132: a deploy job a stopped API process left running never
-    // finishes; report it interrupted (the boot render above rewrote the
-    // Vector config from the database) and prune old jobs.
-    {
-        let deploy_jobs = state.log_source_deploy_jobs.clone();
-        let holds_pool = state.pool.clone();
-        tokio::spawn(async move {
-            // NAN-5132 (PR 5): a two-phase deploy that died between its phases
-            // left its source parked; release holds older than any deploy.
-            if let Err(error) =
-                nanosiem_core::log_sources::activation::release_stale(&holds_pool).await
-            {
-                tracing::warn!(%error, "Releasing stale log-source activation holds failed");
-            }
-            match deploy_jobs.recover().await {
-                Ok((interrupted, pruned)) => {
-                    tracing::info!(interrupted, pruned, "Deploy job recovery done")
-                }
-                Err(error) => tracing::warn!(%error, "Deploy job recovery failed"),
-            }
-        });
-    }
-
-    // Publish only a complete DB-derived generation. The same reconciler runs
-    // on every API replica so a new emptyDir can recover the committed
-    // generation; the PostgreSQL CAS prevents stale replicas from advancing it.
-    #[cfg(not(feature = "enterprise"))]
-    {
-        match state.reconcile_vector_config_publication().await {
-            Ok(outcome) => tracing::info!(?outcome, "Vector config publication reconciled"),
-            Err(error) => tracing::warn!(
-                %error,
-                "Initial Vector config publication failed; the background reconciler will retry"
+    // Skipped in nano-ocsf mode where Vector is replaced by nano-spool serve.
+    if nano_ocsf_mode {
+        tracing::info!("Skipping Vector pipeline config deploy/reconcile (NANO_OCSF_DATA_DIR mode)");
+    } else {
+        tracing::info!("Deploying Vector pipeline configs...");
+        match state.parser_service.deploy_to_vector_at_boot().await {
+            Ok(left_out) if left_out.is_empty() => tracing::info!("Vector pipeline configs deployed"),
+            Ok(left_out) => tracing::error!(
+                ?left_out,
+                "Vector pipeline configs deployed WITHOUT parsers that cannot be rendered; fix or disable them"
+            ),
+            Err(e) => tracing::warn!(
+                "Vector pipeline boot render did not complete (the config, its reload, or the pipeline identity record): {}. Ingestion pipeline may be incomplete.",
+                e
             ),
         }
-        state.install_generation_delivery();
-        let vector_config_handle = state.start_vector_config_publication_reconciler();
-        state.add_task_handle(vector_config_handle).await;
-        tracing::info!("Vector config publication reconciler started");
+        if state.parser_service.vector_config().pipeline_identity_pending().await {
+            let parser_service = state.parser_service.clone();
+            tokio::spawn(async move {
+                use nanosiem_core::siem_health::vector_pipeline_gate as gate;
+                let config = parser_service.vector_config();
+                let pending_service = parser_service.clone();
+                let render_service = parser_service.clone();
+                let marker_path = config.pipeline_identity_path();
+                let pending = move || {
+                    let service = pending_service.clone();
+                    async move { service.vector_config().pipeline_identity_pending().await }
+                };
+                let render = move || {
+                    let service = render_service.clone();
+                    async move { service.deploy_to_vector_at_boot().await.map(|_| ()) }
+                };
+                let outcome = gate::retry_until_recorded(
+                    gate::BOOT_RENDER_RETRY,
+                    marker_path.clone(),
+                    config.pipeline_identity().unwrap_or_default(),
+                    pending.clone(),
+                    render.clone(),
+                )
+                .await;
+                if matches!(outcome, gate::RetryOutcome::GaveUp(_)) {
+                    gate::retry_slowly_until_recorded(gate::BOOT_RENDER_RETRY, &marker_path, pending, render).await;
+                }
+            });
+        }
 
-        // NAN-4907: keep Vector's hashed ingest tokens file in step with the
-        // database and sample per-token "last used".
-        let ingest_tokens_handle = state.ingest_token_service.clone().spawn_reconcile();
-        state.add_task_handle(ingest_tokens_handle).await;
-        tracing::info!(
-            tokens_file = %state.ingest_token_service.tokens_file().display(),
-            "Ingest token reconcile started"
-        );
-    }
-    #[cfg(feature = "enterprise")]
-    {
-        // Ingest is part of the open/core continuity boundary and remains
-        // available after a commercial license hard stop.
-        state.install_generation_delivery();
-        let vector_config_handle = state.start_vector_config_publication_reconciler();
-        state.add_task_handle(vector_config_handle).await;
-        let ingest_tokens_handle = state.ingest_token_service.clone().spawn_reconcile();
-        state.add_task_handle(ingest_tokens_handle).await;
-        tracing::info!("Open/core ingest reconcilers started");
+        tracing::info!("Syncing source configuration deployments...");
+        match state
+            .source_config_service
+            .reconcile_on_boot(nanosiem_core::auth::CredentialUseGrant::system())
+            .await
+        {
+            Ok(results) => {
+                let ok = results.iter().filter(|r| r.success).count();
+                let fail = results.iter().filter(|r| !r.success).count();
+                tracing::info!(
+                    "Source config sync complete: {} deployed, {} failed",
+                    ok,
+                    fail
+                );
+            }
+            Err(e) => {
+                tracing::warn!("Failed to sync source config deployments: {}. Ingestion may not work until manually deployed.", e);
+            }
+        }
+
+        {
+            let deploy_jobs = state.log_source_deploy_jobs.clone();
+            let holds_pool = state.pool.clone();
+            tokio::spawn(async move {
+                if let Err(error) =
+                    nanosiem_core::log_sources::activation::release_stale(&holds_pool).await
+                {
+                    tracing::warn!(%error, "Releasing stale log-source activation holds failed");
+                }
+                match deploy_jobs.recover().await {
+                    Ok((interrupted, pruned)) => {
+                        tracing::info!(interrupted, pruned, "Deploy job recovery done")
+                    }
+                    Err(error) => tracing::warn!(%error, "Deploy job recovery failed"),
+                }
+            });
+        }
+
+        #[cfg(not(feature = "enterprise"))]
+        {
+            match state.reconcile_vector_config_publication().await {
+                Ok(outcome) => tracing::info!(?outcome, "Vector config publication reconciled"),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "Initial Vector config publication failed; the background reconciler will retry"
+                ),
+            }
+            state.install_generation_delivery();
+            let vector_config_handle = state.start_vector_config_publication_reconciler();
+            state.add_task_handle(vector_config_handle).await;
+            tracing::info!("Vector config publication reconciler started");
+
+            let ingest_tokens_handle = state.ingest_token_service.clone().spawn_reconcile();
+            state.add_task_handle(ingest_tokens_handle).await;
+            tracing::info!(
+                tokens_file = %state.ingest_token_service.tokens_file().display(),
+                "Ingest token reconcile started"
+            );
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            state.install_generation_delivery();
+            let vector_config_handle = state.start_vector_config_publication_reconciler();
+            state.add_task_handle(vector_config_handle).await;
+            let ingest_tokens_handle = state.ingest_token_service.clone().spawn_reconcile();
+            state.add_task_handle(ingest_tokens_handle).await;
+            tracing::info!("Open/core ingest reconcilers started");
+        }
     }
 
     // === License status poller (reads cached status from PG, written by nanosiem-jobs) ===

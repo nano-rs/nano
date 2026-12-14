@@ -1,0 +1,23 @@
+{
+  "id": "squid_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Squid Web Proxy",
+  "description": "Google SecOps [SQUID_WEBPROXY] (SYSLOG) — Squid native web proxy access syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:05:01 squid01.corp.internal squid[2811]: 1794769501.412     38 10.14.16.12 TCP_MISS/200 18940 GET https://packages.mirror.example/index.json alvarez HIER_DIRECT/198.51.100.42 application/json",
+    "<134>Nov 15 19:05:29 squid01.corp.internal squid[2811]: 1794769529.412     12 10.14.16.18 TCP_DENIED/403 512 GET http://phish-portal.bad.example/auth rjohnson HIER_DIRECT/198.51.100.91 text/html",
+    "<134>Nov 15 19:06:14 squid01.corp.internal squid[2811]: 1794769574.412    145 10.14.16.22 TCP_TUNNEL/200 48200 CONNECT api.cloud.example:443 mchen HIER_DIRECT/198.51.100.70 -",
+    "<134>Nov 15 19:06:48 squid01.corp.internal squid[2811]: 1794769608.412      8 10.14.16.29 TCP_HIT/200 9420 GET http://cdn.assets.example/style.css jdoe HIER_DIRECT/198.51.100.33 text/css",
+    "<134>Nov 15 19:07:22 squid01.corp.internal squid[2811]: 1794769642.412     15 10.14.16.35 TCP_DENIED/403 480 POST http://c2-drop.bad.example/beacon kpatel HIER_DIRECT/192.0.2.144 application/octet-stream",
+    "<134>Nov 15 19:08:08 squid01.corp.internal squid[2811]: 1794769688.412     64 10.14.16.41 TCP_MISS/302 820 GET https://sso.vendor.example/login ekim HIER_DIRECT/198.51.100.55 text/html",
+    "<134>Nov 15 19:08:45 squid01.corp.internal squid[2811]: 1794769725.412     29 10.14.16.48 TCP_MISS/200 128400 GET https://docs.partner.example/guide.pdf lpatel HIER_DIRECT/198.51.100.62 application/pdf"
+  ]
+}

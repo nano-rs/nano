@@ -47,6 +47,14 @@ pub trait CaseGroupingHook: Send + Sync {
         rule_name: Option<&str>,
         permissions: Option<AlertCasePermissions>,
     ) -> Result<Option<AlertGrouped>, ExtensionError>;
+
+    /// Returns `true` when this hook already enforces [`crate::detection::service::CaseStormBreaker`]
+    /// (e.g., [`crate::detection::service::StormBreakerCaseGroupingHook`]), so
+    /// [`crate::detection::DetectionService`] and [`crate::detection::SignalProcessor`]
+    /// do not double-wrap or double-count storm roll-ups.
+    fn enforces_case_storm_breaker(&self) -> bool {
+        false
+    }
 }
 
 /// No-op hook used by open-core builds.

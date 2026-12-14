@@ -1,0 +1,22 @@
+{
+  "id": "istio_envoy_mesh_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "Istio Envoy Mesh",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for Istio Envoy Mesh [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"start_time\":\"2026-11-28T14:22:01.112Z\",\"method\":\"POST\",\"path\":\"/payments.v1.ChargeService/Authorize\",\"protocol\":\"HTTP/2\",\"response_code\":200,\"response_flags\":\"-\",\"bytes_received\":412,\"bytes_sent\":1024,\"duration\":24,\"authority\":\"payments.prod.svc.cluster.local:8443\",\"x_forwarded_for\":\"203.0.113.15\",\"user_agent\":\"grpc-go/1.67.0\",\"request_id\":\"req-mesh-0001\",\"downstream_remote_address\":\"10.20.4.11:51422\",\"upstream_host\":\"10.20.4.25:8443\",\"upstream_cluster\":\"inbound|8443||\",\"requested_server_name\":\"outbound_.8443_._.payments.prod.svc.cluster.local\",\"peer_principal\":\"spiffe://cluster.local/ns/prod/sa/checkout-api\"}",
+    "{\"start_time\":\"2026-11-28T14:22:05.224Z\",\"method\":\"GET\",\"path\":\"/v1/secrets/db-creds\",\"protocol\":\"HTTP/1.1\",\"response_code\":403,\"response_flags\":\"-\",\"bytes_received\":0,\"bytes_sent\":19,\"duration\":2,\"authority\":\"vault-proxy.sec.svc.cluster.local:8200\",\"x_forwarded_for\":\"10.20.4.99\",\"user_agent\":\"curl/8.7.1\",\"request_id\":\"req-mesh-0002\",\"downstream_remote_address\":\"10.20.4.99:48210\",\"upstream_host\":\"-\",\"upstream_cluster\":\"inbound|8200||\",\"response_code_details\":\"rbac_access_denied_matched_policy[deny-untrusted-ns]\",\"peer_principal\":\"spiffe://cluster.local/ns/dev/sa/debug-pod\"}",
+    "{\"start_time\":\"2026-11-28T14:22:10.336Z\",\"method\":\"GET\",\"path\":\"/api/v2/customers\",\"protocol\":\"HTTP/2\",\"response_code\":200,\"response_flags\":\"-\",\"bytes_received\":0,\"bytes_sent\":16384,\"duration\":38,\"authority\":\"crm.prod.svc.cluster.local:8080\",\"x_forwarded_for\":\"198.51.100.44\",\"user_agent\":\"Mozilla/5.0\",\"request_id\":\"req-mesh-0003\",\"downstream_remote_address\":\"10.20.4.10:53110\",\"upstream_host\":\"10.20.4.30:8080\",\"upstream_cluster\":\"outbound|8080||crm.prod.svc.cluster.local\",\"peer_principal\":\"spiffe://cluster.local/ns/istio-system/sa/istio-ingressgateway\"}",
+    "{\"start_time\":\"2026-11-28T14:22:15.448Z\",\"method\":\"POST\",\"path\":\"/exfil/upload\",\"protocol\":\"HTTP/1.1\",\"response_code\":502,\"response_flags\":\"UF\",\"bytes_received\":81920,\"bytes_sent\":91,\"duration\":1002,\"authority\":\"c2.example.net:443\",\"x_forwarded_for\":\"10.20.4.99\",\"user_agent\":\"python-urllib/3.12\",\"request_id\":\"req-mesh-0004\",\"downstream_remote_address\":\"10.20.4.99:59102\",\"upstream_host\":\"203.0.113.199:443\",\"upstream_cluster\":\"PassthroughCluster\",\"peer_principal\":\"spiffe://cluster.local/ns/prod/sa/worker-compromised\"}",
+    "{\"start_time\":\"2026-11-28T14:22:20.560Z\",\"method\":\"DELETE\",\"path\":\"/v1/audit/logs\",\"protocol\":\"HTTP/2\",\"response_code\":403,\"response_flags\":\"-\",\"bytes_received\":0,\"bytes_sent\":45,\"duration\":3,\"authority\":\"audit.sec.svc.cluster.local:9000\",\"x_forwarded_for\":\"10.20.4.40\",\"user_agent\":\"kubectl/1.31\",\"request_id\":\"req-mesh-0005\",\"downstream_remote_address\":\"10.20.4.40:55210\",\"upstream_host\":\"-\",\"upstream_cluster\":\"inbound|9000||\",\"response_code_details\":\"rbac_access_denied\",\"peer_principal\":\"spiffe://cluster.local/ns/prod/sa/ci-runner\"}",
+    "{\"start_time\":\"2026-11-28T14:22:25.672Z\",\"method\":\"GET\",\"path\":\"/healthz\",\"protocol\":\"HTTP/1.1\",\"response_code\":200,\"response_flags\":\"-\",\"bytes_received\":0,\"bytes_sent\":14,\"duration\":1,\"authority\":\"payments.prod.svc.cluster.local:8443\",\"x_forwarded_for\":\"10.20.4.1\",\"user_agent\":\"kube-probe/1.31\",\"request_id\":\"req-mesh-0006\",\"downstream_remote_address\":\"10.20.4.1:41902\",\"upstream_host\":\"10.20.4.25:8443\",\"upstream_cluster\":\"inbound|8443||\",\"peer_principal\":\"-\"}"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "paloalto_prisma_access_json",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Palo Alto Prisma Access",
+  "description": "Enterprise network firewall sase routing telemetry (JSON) for Palo Alto Prisma Access [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"ReceiveTime\":\"2026-11-28T14:22:01Z\",\"LogType\":\"TRAFFIC\",\"SubType\":\"end\",\"Action\":\"allow\",\"SourceAddress\":\"10.20.1.15\",\"DestinationAddress\":\"198.51.100.44\",\"SourcePort\":51422,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"corp\\\\alice\",\"Application\":\"ssl\",\"Rule\":\"MU-Allow-SaaS\",\"FromZone\":\"trust\",\"ToZone\":\"untrust\",\"BytesSent\":2400,\"BytesReceived\":19200,\"PrismaAccessLocation\":\"US-East\",\"SessionID\":700101}",
+    "{\"ReceiveTime\":\"2026-11-28T14:22:05Z\",\"LogType\":\"TRAFFIC\",\"SubType\":\"drop\",\"Action\":\"deny\",\"SourceAddress\":\"10.20.5.33\",\"DestinationAddress\":\"203.0.113.199\",\"SourcePort\":49880,\"DestinationPort\":8080,\"Protocol\":\"tcp\",\"SourceUser\":\"corp\\\\eve\",\"Application\":\"unknown-tcp\",\"Rule\":\"MU-Deny-C2-EDL\",\"FromZone\":\"trust\",\"ToZone\":\"untrust\",\"BytesSent\":120,\"BytesReceived\":0,\"PrismaAccessLocation\":\"US-East\",\"SessionID\":700102}",
+    "{\"ReceiveTime\":\"2026-11-28T14:22:10Z\",\"LogType\":\"THREAT\",\"SubType\":\"spyware\",\"Action\":\"reset-both\",\"SourceAddress\":\"10.20.1.16\",\"DestinationAddress\":\"192.0.2.66\",\"SourcePort\":52104,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"corp\\\\bob\",\"Application\":\"web-browsing\",\"Rule\":\"MU-Threat-Inspect\",\"ThreatName\":\"Generic:c2.example.net\",\"Severity\":\"high\",\"PrismaAccessLocation\":\"US-West\",\"SessionID\":700103}",
+    "{\"ReceiveTime\":\"2026-11-28T14:22:15Z\",\"LogType\":\"TRAFFIC\",\"SubType\":\"end\",\"Action\":\"allow\",\"SourceAddress\":\"10.20.2.25\",\"DestinationAddress\":\"10.20.9.20\",\"SourcePort\":47210,\"DestinationPort\":5432,\"Protocol\":\"tcp\",\"SourceUser\":\"corp\\\\charlie\",\"Application\":\"postgresql\",\"Rule\":\"RN-Allow-Private-App\",\"FromZone\":\"remote-branch\",\"ToZone\":\"dc-internal\",\"BytesSent\":8192,\"BytesReceived\":65536,\"PrismaAccessLocation\":\"EU-Central\",\"SessionID\":700104}",
+    "{\"ReceiveTime\":\"2026-11-28T14:22:20Z\",\"LogType\":\"TRAFFIC\",\"SubType\":\"end\",\"Action\":\"allow\",\"SourceAddress\":\"10.20.1.18\",\"DestinationAddress\":\"192.0.2.53\",\"SourcePort\":53011,\"DestinationPort\":53,\"Protocol\":\"udp\",\"SourceUser\":\"corp\\\\dave\",\"Application\":\"dns\",\"Rule\":\"MU-Allow-DNS\",\"FromZone\":\"trust\",\"ToZone\":\"untrust\",\"BytesSent\":92,\"BytesReceived\":218,\"PrismaAccessLocation\":\"US-East\",\"SessionID\":700105}",
+    "{\"ReceiveTime\":\"2026-11-28T14:22:25Z\",\"LogType\":\"TRAFFIC\",\"SubType\":\"drop\",\"Action\":\"drop\",\"SourceAddress\":\"10.20.5.33\",\"DestinationAddress\":\"10.20.0.10\",\"SourcePort\":49912,\"DestinationPort\":445,\"Protocol\":\"tcp\",\"SourceUser\":\"corp\\\\eve\",\"Application\":\"ms-ds-smb\",\"Rule\":\"ZTNA-Block-Lateral-SMB\",\"FromZone\":\"mobile-users\",\"ToZone\":\"dc-internal\",\"BytesSent\":60,\"BytesReceived\":0,\"PrismaAccessLocation\":\"US-East\",\"SessionID\":700106}"
+  ]
+}

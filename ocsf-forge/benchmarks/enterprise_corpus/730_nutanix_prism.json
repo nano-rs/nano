@@ -1,0 +1,24 @@
+{
+  "id": "nutanix_prism",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Nutanix Prism",
+  "description": "Google SecOps [NUTANIX_PRISM] (JSON, SYSLOG) — Nutanix Prism Flow microsegmentation firewall JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T10:30:01Z\", \"cluster_name\": \"ntnx-prod-01\", \"source_ip\": \"10.25.1.15\", \"source_port\": 51204, \"dest_ip\": \"10.25.4.22\", \"dest_port\": 3306, \"protocol\": \"TCP\", \"action\": \"DENY\", \"policy_name\": \"App-Isolation-Policy\", \"category_src\": \"AppTier:Web\", \"category_dst\": \"AppTier:DB\", \"bytes\": 0, \"packets\": 3, \"user\": \"prism_flow\", \"event_type\": \"FLOW_SECURITY\"}",
+    "{\"timestamp\": \"2026-11-15T10:30:29Z\", \"cluster_name\": \"ntnx-prod-01\", \"source_ip\": \"10.25.2.18\", \"source_port\": 54120, \"dest_ip\": \"10.25.4.22\", \"dest_port\": 5432, \"protocol\": \"TCP\", \"action\": \"ALLOW\", \"policy_name\": \"App-To-Postgres\", \"category_src\": \"AppTier:API\", \"category_dst\": \"AppTier:DB\", \"bytes\": 14820, \"packets\": 24, \"user\": \"prism_flow\", \"event_type\": \"FLOW_SECURITY\"}",
+    "{\"timestamp\": \"2026-11-15T10:31:14Z\", \"cluster_name\": \"ntnx-prod-01\", \"source_ip\": \"10.25.1.19\", \"source_port\": 59012, \"dest_ip\": \"10.25.2.18\", \"dest_port\": 8443, \"protocol\": \"TCP\", \"action\": \"ALLOW\", \"policy_name\": \"Web-To-API\", \"category_src\": \"AppTier:Web\", \"category_dst\": \"AppTier:API\", \"bytes\": 8420, \"packets\": 16, \"user\": \"prism_flow\", \"event_type\": \"FLOW_SECURITY\"}",
+    "{\"timestamp\": \"2026-11-15T10:31:48Z\", \"cluster_name\": \"ntnx-prod-01\", \"source_ip\": \"10.25.9.10\", \"source_port\": 49811, \"dest_ip\": \"10.25.4.22\", \"dest_port\": 22, \"protocol\": \"TCP\", \"action\": \"DENY\", \"policy_name\": \"Quarantine-Policy\", \"category_src\": \"Env:Quarantine\", \"category_dst\": \"AppTier:DB\", \"bytes\": 0, \"packets\": 2, \"user\": \"prism_flow\", \"event_type\": \"FLOW_SECURITY\"}",
+    "{\"timestamp\": \"2026-11-15T10:32:22Z\", \"cluster_name\": \"ntnx-prod-01\", \"source_ip\": \"10.25.2.21\", \"source_port\": 52801, \"dest_ip\": \"198.51.100.44\", \"dest_port\": 443, \"protocol\": \"TCP\", \"action\": \"ALLOW\", \"policy_name\": \"Egress-Partner-API\", \"category_src\": \"AppTier:API\", \"category_dst\": \"External:Partner\", \"bytes\": 19400, \"packets\": 31, \"user\": \"prism_flow\", \"event_type\": \"FLOW_SECURITY\"}",
+    "{\"timestamp\": \"2026-11-15T10:33:08Z\", \"cluster_name\": \"ntnx-prod-01\", \"source_ip\": \"10.25.3.14\", \"source_port\": 60211, \"dest_ip\": \"10.25.0.10\", \"dest_port\": 445, \"protocol\": \"TCP\", \"action\": \"DENY\", \"policy_name\": \"Block-EastWest-SMB\", \"category_src\": \"AppTier:Batch\", \"category_dst\": \"Core:AD\", \"bytes\": 0, \"packets\": 4, \"user\": \"prism_flow\", \"event_type\": \"FLOW_SECURITY\"}",
+    "{\"timestamp\": \"2026-11-15T10:33:45Z\", \"cluster_name\": \"ntnx-prod-01\", \"source_ip\": \"10.25.1.25\", \"source_port\": 55410, \"dest_ip\": \"10.25.0.53\", \"dest_port\": 53, \"protocol\": \"UDP\", \"action\": \"ALLOW\", \"policy_name\": \"Core-DNS-Access\", \"category_src\": \"AppTier:Web\", \"category_dst\": \"Core:DNS\", \"bytes\": 320, \"packets\": 2, \"user\": \"prism_flow\", \"event_type\": \"FLOW_SECURITY\"}"
+  ]
+}

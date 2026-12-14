@@ -1,0 +1,26 @@
+{
+  "id": "vmware_vrealize",
+  "category": "gsec_w9_security_infra",
+  "vendor": "VMware vRealize Suite (VMware Aria)",
+  "description": "Google SecOps [VMWARE_VREALIZE] (SYSLOG) — VMware vRealize Suite (VMware Aria) RFC5424 audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    3002,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-15T20:00:05Z aria-ops01.corp.internal vrealize-audit 3820 - - user=a.morgan@corp.example src_ip=10.34.2.55 component=AriaAutomation action=DEPLOYMENT_CREATED project=ProdInfra resource=vm-app-204 status=SUCCESS",
+    "<134>1 2026-11-16T20:08:18Z aria-ops01.corp.internal vrealize-audit 3821 - - user=b.patel@corp.example src_ip=10.40.8.23 component=AriaOperations action=ALERT_ACKNOWLEDGED project=ProdInfra resource=cluster-us-east-01 status=SUCCESS",
+    "<134>1 2026-11-17T20:16:31Z aria-ops01.corp.internal vrealize-audit 3822 - - user=c.rivera@corp.example src_ip=10.44.2.18 component=AriaAutomation action=BLUEPRINT_MODIFIED project=ProdInfra resource=bp-k8s-worker-v3 status=SUCCESS",
+    "<134>1 2026-11-18T20:24:44Z aria-ops01.corp.internal vrealize-audit 3823 - - user=d.kim@corp.example src_ip=10.50.2.14 component=WorkspaceONE action=USER_LOGIN project=Identity resource=aria-ops01.corp.internal status=SUCCESS",
+    "<134>1 2026-11-19T20:32:57Z aria-ops01.corp.internal vrealize-audit 3824 - - user=e.vance@corp.example src_ip=10.60.4.12 component=AriaLogs action=FORWARDER_UPDATED project=SecOps resource=secops-syslog-target status=SUCCESS",
+    "<134>1 2026-11-15T20:40:11Z aria-ops01.corp.internal vrealize-audit 3825 - - user=f.okonkwo@corp.example src_ip=10.64.9.31 component=AriaAutomation action=DEPLOYMENT_DELETED project=StagingInfra resource=vm-qa-099 status=SUCCESS",
+    "<134>1 2026-11-16T20:48:24Z aria-ops01.corp.internal vrealize-audit 3826 - - user=g.chen@corp.example src_ip=10.70.4.19 component=WorkspaceONE action=USER_LOGIN_FAILED project=Identity resource=aria-ops01.corp.internal status=FAILURE"
+  ]
+}

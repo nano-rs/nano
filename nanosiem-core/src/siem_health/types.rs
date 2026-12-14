@@ -728,6 +728,8 @@ pub struct RemovedSourceMetric {
     pub count_prior_24h: u64,
 }
 
+pub use super::source_baseline::{SourceCadence, SourceVolumeBaseline};
+
 /// Volume metric for a single source type
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceVolumeMetric {
@@ -736,6 +738,9 @@ pub struct SourceVolumeMetric {
     pub count_prior_24h: u64,
     /// Percentage change: ((current - prior) / prior) * 100
     pub change_pct: f64,
+    /// Trailing 14-day behavioral baseline for this source (`None` on legacy reports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<SourceVolumeBaseline>,
 }
 
 /// Parsing health metrics
@@ -924,6 +929,10 @@ pub struct NoisyRule {
     pub rule_name: String,
     pub matches_24h: i64,
     pub severity: String,
+    /// Rule execution mode (`"alerting"` vs `"live"`). Optional for N-1
+    /// compatibility with reports persisted before mode tagging was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// Alert count by severity

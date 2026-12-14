@@ -35,14 +35,20 @@ import {
   YAxis,
 } from 'recharts';
 import { Button } from '@/components/ui/button';
-import { PrevalenceScatterPlot, type PrevalenceScatterData } from '@/components/prevalence/PrevalenceScatterPlot';
+import {
+  PrevalenceScatterPlot,
+  type PrevalenceScatterArtifactType,
+  type PrevalenceScatterData,
+} from '@/components/prevalence/PrevalenceScatterPlot';
+import { allScatterPoints } from '@/components/prevalence/scatter-helpers';
 import { usePrevalenceScatterData } from '@/hooks/use-api';
 import { useInternalDomains } from '@/hooks/use-internal-domains';
 import { shouldWarnRowShortfall } from '@/lib/timeline-row-shortfall';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { isInternalName } from '@/lib/internal-domains';
 import { api } from '@/lib/api';
-import type { ArtifactOccurrence as ApiArtifactOccurrence } from '@/lib/api/types';
+import type { ArtifactOccurrence as ApiArtifactOccurrence, SearchDataset } from '@/lib/api/types';
+import { resultRowSource } from '@/lib/result-row-source';
 import { CHART_AXIS_LINE, CHART_AXIS_TEXT } from '@/lib/chart-colors';
 
 // Chart props that never change, hoisted so they keep one identity. recharts
@@ -51,13 +57,18 @@ import { CHART_AXIS_LINE, CHART_AXIS_TEXT } from '@/lib/chart-colors';
 // `tick={{...}}` object made every render (every drag mousemove re-renders
 // this component) defeated that memo (NAN-5869).
 const AXIS_TICK = { fill: CHART_AXIS_TEXT };
-const BAR_TOOLTIP_CURSOR = { fill: 'rgba(255,255,255,0.05)' };
+const BAR_TOOLTIP_CURSOR = { fill: 'color-mix(in srgb, var(--foreground) 6%, transparent)' };
 const LINE_ACTIVE_DOT = { fill: 'var(--primary)', strokeWidth: 0, r: 5 };
 const CHART_STYLE_STATIC = { cursor: 'default' } as const;
 const CHART_STYLE_DRAG = { cursor: 'crosshair' } as const;
-import { artifactCandidates } from '@/lib/prevalence/artifactFields';
+import {
+  artifactCandidates,
+  extendedArtifactCandidates,
+  extractRegisteredDomain,
+} from '@/lib/prevalence/artifactFields';
 import { buildTimelinePlotData, timelinePlotDomain, timelineSeriesData, resolveBucketStart, type TimelinePlotPoint } from './timeline-fill';
 import { formatTimelineAxisLabel, formatTimelineTooltipTime, timelineAxisTicks } from './timeline-axis';
+import { allocateRarityArtifactBudget } from './rarity-budget';
 import {
   applyInWindowObservation,
   baselineFromScatterPoint,
@@ -286,9 +297,10 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 /**
- * Extract unique hashes and domains from search results WITH their event timestamps.
- * This ensures the chart shows artifacts at the time they appeared in the search results,
- * not at the global first/last seen times from prevalence aggregation.
+ * Extract unique prevalence artifacts across all 8 tracked kinds from search
+ * results WITH their event timestamps. This ensures the chart shows artifacts
+ * at the time they appeared in the search results, not at the global first/last
+ * seen times from prevalence aggregation.
  */
 function extractArtifactsWithTimestamps(
   results: SearchResult[],
@@ -296,17 +308,41 @@ function extractArtifactsWithTimestamps(
 ): {
   hashes: string[];
   domains: string[];
+  registeredDomains: string[];
+  ips: string[];
+  srcIps: string[];
+  webSrcIps: string[];
+  processes: string[];
+  parentChildProcesses: string[];
   hashOccurrences: ArtifactOccurrence[];
   domainOccurrences: ArtifactOccurrence[];
+  registeredDomainOccurrences: ArtifactOccurrence[];
+  ipOccurrences: ArtifactOccurrence[];
+  srcIpOccurrences: ArtifactOccurrence[];
+  webSrcIpOccurrences: ArtifactOccurrence[];
+  processOccurrences: ArtifactOccurrence[];
+  parentChildOccurrences: ArtifactOccurrence[];
   droppedCount: number;
 } {
   const hashes = new Set<string>();
   const domains = new Set<string>();
+  const registeredDomains = new Set<string>();
+  const ips = new Set<string>();
+  const srcIps = new Set<string>();
+  const webSrcIps = new Set<string>();
+  const processes = new Set<string>();
+  const parentChildProcesses = new Set<string>();
 
   // Per-event occurrences — one dot per event, no deduplication.
   // This lets users click individual dots to navigate to the underlying event.
   const hashOccurrences: ArtifactOccurrence[] = [];
   const domainOccurrences: ArtifactOccurrence[] = [];
+  const registeredDomainOccurrences: ArtifactOccurrence[] = [];
+  const ipOccurrences: ArtifactOccurrence[] = [];
+  const srcIpOccurrences: ArtifactOccurrence[] = [];
+  const webSrcIpOccurrences: ArtifactOccurrence[] = [];
+  const processOccurrences: ArtifactOccurrence[] = [];
+  const parentChildOccurrences: ArtifactOccurrence[] = [];
 
   // Handle asset view: events are nested in _asset_events
   let eventsToProcess: Array<{ timestamp: Date; fields: Record<string, unknown> }> = [];
@@ -336,21 +372,34 @@ function extractArtifactsWithTimestamps(
     // Dedup within the same event (same artifact extracted from multiple fields)
     const seenInEvent = new Set<string>();
 
+    const pushOcc = (
+      prefix: string,
+      value: string,
+      set: Set<string>,
+      occurrences: ArtifactOccurrence[],
+    ) => {
+      set.add(value);
+      const eventKey = `${prefix}_${value}`;
+      if (!seenInEvent.has(eventKey)) {
+        seenInEvent.add(eventKey);
+        occurrences.push({
+          artifact: value,
+          eventTimestamp,
+          occurrenceCount: 1,
+        });
+      }
+    };
+
     // Helper to add hash with timestamp
     const addHash = (hash: unknown) => {
       if (hash && typeof hash === 'string' && hash.length >= 32 && /^[a-fA-F0-9]{32,64}$/.test(hash)) {
-        const normalizedHash = hash.toLowerCase();
-        hashes.add(normalizedHash);
+        pushOcc('h', hash.toLowerCase(), hashes, hashOccurrences);
+      }
+    };
 
-        const eventKey = `h_${normalizedHash}`;
-        if (!seenInEvent.has(eventKey)) {
-          seenInEvent.add(eventKey);
-          hashOccurrences.push({
-            artifact: normalizedHash,
-            eventTimestamp,
-            occurrenceCount: 1,
-          });
-        }
+    const addRegisteredDomain = (reg: string | null) => {
+      if (reg && isTrackableDomain(reg, internalSuffixes)) {
+        pushOcc('rd', reg, registeredDomains, registeredDomainOccurrences);
       }
     };
 
@@ -358,17 +407,8 @@ function extractArtifactsWithTimestamps(
     const addDomain = (domain: unknown) => {
       if (domain && typeof domain === 'string' && isTrackableDomain(domain, internalSuffixes)) {
         const normalizedDomain = domain.toLowerCase();
-        domains.add(normalizedDomain);
-
-        const eventKey = `d_${normalizedDomain}`;
-        if (!seenInEvent.has(eventKey)) {
-          seenInEvent.add(eventKey);
-          domainOccurrences.push({
-            artifact: normalizedDomain,
-            eventTimestamp,
-            occurrenceCount: 1,
-          });
-        }
+        pushOcc('d', normalizedDomain, domains, domainOccurrences);
+        addRegisteredDomain(extractRegisteredDomain(normalizedDomain));
       }
     };
 
@@ -389,32 +429,85 @@ function extractArtifactsWithTimestamps(
     // NAN-5270: UDM + OCSF artifact fields (OCSF rows carry flat dotted keys
     // like `dst_endpoint.hostname`; reading UDM names only left OCSF searches
     // with zero artifacts → Rarity "0 unique").
-    const candidates = artifactCandidates(fields as Record<string, unknown>);
+    const rowFields = fields as Record<string, unknown>;
+    const candidates = artifactCandidates(rowFields);
     candidates.hashes.forEach(addHash);
     candidates.domains.forEach(addDomain);
     candidates.urls.forEach(extractDomainFromUrl);
+
+    // Extended OCSF kinds (public dst/src/web IPs, process basenames, parent->child, eTLD+1)
+    const ext = extendedArtifactCandidates(rowFields);
+    ext.dstIps.forEach((ip) => pushOcc('ip', ip, ips, ipOccurrences));
+    ext.srcIps.forEach((ip) => pushOcc('sip', ip, srcIps, srcIpOccurrences));
+    ext.webSrcIps.forEach((ip) => pushOcc('wip', ip, webSrcIps, webSrcIpOccurrences));
+    ext.processes.forEach((proc) => pushOcc('p', proc, processes, processOccurrences));
+    ext.parentChildProcesses.forEach((pair) => pushOcc('pc', pair, parentChildProcesses, parentChildOccurrences));
+    ext.registeredDomains.forEach(addRegisteredDomain);
   }
 
-  // NAN-1701: no arbitrary 50-cap — an analyst must see every artifact. The only
-  // bound is the RARITY_MAX_ARTIFACTS ceiling (a runaway-result-set backstop),
-  // applied HERE so lookup, plotting, and the SVG are all consistent — dropping
-  // it from the lookup but still plotting it would just resurrect fake host-0
-  // dots. Prioritize hashes, fill remaining budget with domains; keep only the
-  // occurrences of kept artifacts. droppedCount drives the "showing N of M" badge.
-  const allHashes = Array.from(hashes);
-  const allDomains = Array.from(domains);
-  const keptHashes = allHashes.slice(0, RARITY_MAX_ARTIFACTS);
-  const keptDomains = allDomains.slice(0, Math.max(0, RARITY_MAX_ARTIFACTS - keptHashes.length));
-  const droppedCount = allHashes.length + allDomains.length - keptHashes.length - keptDomains.length;
+  // NAN-1701: no arbitrary 50-cap — an analyst must see every artifact up to
+  // the RARITY_MAX_ARTIFACTS ceiling. Allocate budget with priority fair-share
+  // for universal/ClickHouse-tracked kinds (hashes, domains, ips) before
+  // filling remaining capacity fairly across the 5 extended spool kinds.
+  const budgeted = allocateRarityArtifactBudget(
+    {
+      hashes,
+      domains,
+      ips,
+      parentChildProcesses,
+      processes,
+      srcIps,
+      webSrcIps,
+      registeredDomains,
+    },
+    RARITY_MAX_ARTIFACTS,
+  );
+  const { droppedCount } = budgeted;
+
   if (droppedCount === 0) {
-    return { hashes: keptHashes, domains: keptDomains, hashOccurrences, domainOccurrences, droppedCount };
+    return {
+      hashes: budgeted.hashes,
+      domains: budgeted.domains,
+      registeredDomains: budgeted.registeredDomains,
+      ips: budgeted.ips,
+      srcIps: budgeted.srcIps,
+      webSrcIps: budgeted.webSrcIps,
+      processes: budgeted.processes,
+      parentChildProcesses: budgeted.parentChildProcesses,
+      hashOccurrences,
+      domainOccurrences,
+      registeredDomainOccurrences,
+      ipOccurrences,
+      srcIpOccurrences,
+      webSrcIpOccurrences,
+      processOccurrences,
+      parentChildOccurrences,
+      droppedCount,
+    };
   }
-  const kept = new Set<string>([...keptHashes, ...keptDomains]);
+
+  const filterOcc = (kept: string[], occs: ArtifactOccurrence[]) => {
+    const set = new Set(kept);
+    return occs.filter((o) => set.has(o.artifact));
+  };
+
   return {
-    hashes: keptHashes,
-    domains: keptDomains,
-    hashOccurrences: hashOccurrences.filter((o) => kept.has(o.artifact)),
-    domainOccurrences: domainOccurrences.filter((o) => kept.has(o.artifact)),
+    hashes: budgeted.hashes,
+    domains: budgeted.domains,
+    registeredDomains: budgeted.registeredDomains,
+    ips: budgeted.ips,
+    srcIps: budgeted.srcIps,
+    webSrcIps: budgeted.webSrcIps,
+    processes: budgeted.processes,
+    parentChildProcesses: budgeted.parentChildProcesses,
+    hashOccurrences: filterOcc(budgeted.hashes, hashOccurrences),
+    domainOccurrences: filterOcc(budgeted.domains, domainOccurrences),
+    registeredDomainOccurrences: filterOcc(budgeted.registeredDomains, registeredDomainOccurrences),
+    ipOccurrences: filterOcc(budgeted.ips, ipOccurrences),
+    srcIpOccurrences: filterOcc(budgeted.srcIps, srcIpOccurrences),
+    webSrcIpOccurrences: filterOcc(budgeted.webSrcIps, webSrcIpOccurrences),
+    processOccurrences: filterOcc(budgeted.processes, processOccurrences),
+    parentChildOccurrences: filterOcc(budgeted.parentChildProcesses, parentChildOccurrences),
     droppedCount,
   };
 }
@@ -447,10 +540,15 @@ interface TimelineVisualizationProps {
   onMouseUp: () => void;
   results: SearchResult[];
   hasSearched: boolean;
-  onArtifactFilter?: (artifact: string, artifactType: 'hash' | 'domain', timestamp?: Date) => void;
+  onArtifactFilter?: (artifact: string, artifactType: PrevalenceScatterArtifactType, timestamp?: Date) => void;
   onSelectionFilter?: (artifacts: string[]) => void;
   timeWindow?: string;
   query?: string;
+  /**
+   * NAN-6140: the dataset `query` ran on. The Rarity full-field fetch re-runs
+   * the query, so it must target the same dataset (signals / spans / ...).
+   */
+  dataset?: SearchDataset;
   timeRange?: { start: string; end: string };
   /**
    * NAN-3254: the window the chart plots, when it differs from `timeRange`
@@ -501,6 +599,7 @@ function TimelineVisualizationImpl({
   onSelectionFilter,
   timeWindow = '30d',
   query: _query,
+  dataset,
   timeRange,
   plotRange,
   resultCount,
@@ -582,7 +681,11 @@ function TimelineVisualizationImpl({
     () => extractArtifactsWithTimestamps(results, internalSuffixes),
     [results, internalSuffixes],
   );
-  const slimHasArtifacts = slimExtracted.hashes.length > 0 || slimExtracted.domains.length > 0;
+  // NAN-6140: the slim projection still carries `dst_endpoint.hostname`, so
+  // domains alone do not prove the rows are full: only a hash (never in the
+  // slim projection) does. Domain-only slim rows still trigger the full fetch;
+  // they are shown meanwhile and kept if that fetch fails or finds nothing.
+  const slimHasArtifacts = slimExtracted.hashes.length > 0;
 
   // Stable identity for the current query + window. The on-demand fetch below is
   // keyed on this so a previous query's rows are NEVER reused for a newer one
@@ -590,9 +693,9 @@ function TimelineVisualizationImpl({
   const artifactFetchKey = useMemo(
     () =>
       _query && timeRange?.start && timeRange?.end
-        ? `${_query}|${timeRange.start}|${timeRange.end}`
+        ? `${dataset ?? 'logs'}|${_query}|${timeRange.start}|${timeRange.end}`
         : null,
-    [_query, timeRange],
+    [_query, timeRange, dataset],
   );
 
   const [fetchedArtifacts, setFetchedArtifacts] = useState<{ key: string; rows: SearchResult[] } | null>(null);
@@ -616,6 +719,7 @@ function TimelineVisualizationImpl({
         table_view: false, // full projection so process_hash/file_hash/domains are present
         skip_field_stats: true,
         skip_histogram: true,
+        ...(dataset && dataset !== 'logs' ? { dataset } : {}),
       })
       .then((resp) => {
         if (cancelled) return;
@@ -624,7 +728,7 @@ function TimelineVisualizationImpl({
           .map((r, i) => ({
             id: `rarity-${i}`,
             timestamp: parseTimestampAsUTC(r.timestamp as string | undefined),
-            source: String(r.src_host ?? r.src_ip ?? 'unknown'),
+            source: resultRowSource(r),
             fields: r,
           }));
         setFetchedArtifacts({ key: artifactFetchKey, rows });
@@ -641,17 +745,29 @@ function TimelineVisualizationImpl({
     return () => {
       cancelled = true;
     };
-  }, [mode, isAssetMode, slimHasArtifacts, artifactFetchKey, _query, timeRange]);
+  }, [mode, isAssetMode, slimHasArtifacts, artifactFetchKey, _query, timeRange, dataset]);
 
   // Only trust fetched rows that belong to the CURRENT query + window; a stale
   // set from a prior query is ignored (→ empty until the new fetch resolves).
+  const hasAnyExtracted = (e: ReturnType<typeof extractArtifactsWithTimestamps>) =>
+    e.hashes.length > 0 ||
+    e.domains.length > 0 ||
+    e.registeredDomains.length > 0 ||
+    e.ips.length > 0 ||
+    e.srcIps.length > 0 ||
+    e.webSrcIps.length > 0 ||
+    e.processes.length > 0 ||
+    e.parentChildProcesses.length > 0;
+
   const extractedData = useMemo(() => {
     if (slimHasArtifacts) return slimExtracted;
     const fresh =
       fetchedArtifacts && fetchedArtifacts.key === artifactFetchKey ? fetchedArtifacts.rows : [];
-    return extractArtifactsWithTimestamps(fresh, internalSuffixes);
+    const full = extractArtifactsWithTimestamps(fresh, internalSuffixes);
+    // Domain-only slim rows: keep them until (or unless) the full fetch adds more.
+    return hasAnyExtracted(full) ? full : slimExtracted;
   }, [slimHasArtifacts, slimExtracted, fetchedArtifacts, artifactFetchKey, internalSuffixes]);
-  const hasArtifacts = extractedData.hashes.length > 0 || extractedData.domains.length > 0;
+  const hasArtifacts = hasAnyExtracted(extractedData);
 
   // NAN-1700 progressive render: pending scatter points derived purely from the
   // extracted occurrences (event time + count), with no prevalence yet. Shown
@@ -661,10 +777,21 @@ function TimelineVisualizationImpl({
   // mode gets its per-event points straight from the backend.
   const pendingScatterData = useMemo<PrevalenceScatterData | null>(() => {
     if (isAssetMode) return null;
-    if (!extractedData.hashOccurrences.length && !extractedData.domainOccurrences.length) return null;
+    if (
+      !extractedData.hashOccurrences.length &&
+      !extractedData.domainOccurrences.length &&
+      !extractedData.registeredDomainOccurrences.length &&
+      !extractedData.ipOccurrences.length &&
+      !extractedData.srcIpOccurrences.length &&
+      !extractedData.webSrcIpOccurrences.length &&
+      !extractedData.processOccurrences.length &&
+      !extractedData.parentChildOccurrences.length
+    ) {
+      return null;
+    }
     const toPending = (
-      occs: typeof extractedData.hashOccurrences,
-      artifactType: 'hash' | 'domain',
+      occs: ArtifactOccurrence[],
+      artifactType: PrevalenceScatterArtifactType,
     ): PrevalenceScatterData['hashPoints'] =>
       occs.map((occ) => ({
         artifact: occ.artifact,
@@ -681,6 +808,12 @@ function TimelineVisualizationImpl({
     return {
       hashPoints: toPending(extractedData.hashOccurrences, 'hash'),
       domainPoints: toPending(extractedData.domainOccurrences, 'domain'),
+      registeredDomainPoints: toPending(extractedData.registeredDomainOccurrences, 'registered_domain'),
+      ipPoints: toPending(extractedData.ipOccurrences, 'ip'),
+      srcIpPoints: toPending(extractedData.srcIpOccurrences, 'src_ip'),
+      webSrcIpPoints: toPending(extractedData.webSrcIpOccurrences, 'web_src_ip'),
+      processPoints: toPending(extractedData.processOccurrences, 'process_name'),
+      parentChildPoints: toPending(extractedData.parentChildOccurrences, 'parent_child_process'),
       rarityThreshold: 3,
     };
   }, [extractedData, isAssetMode]);
@@ -896,7 +1029,7 @@ function TimelineVisualizationImpl({
   const buildScatterPoints = useCallback((
     occurrences: ApiArtifactOccurrence[],
     prevalenceMap: Map<string, BaselinePrevalence>,
-    artifactType: 'hash' | 'domain',
+    artifactType: PrevalenceScatterArtifactType,
   ): PrevalenceScatterData['hashPoints'] => {
     return occurrences
       .map((occ) => {
@@ -954,9 +1087,9 @@ function TimelineVisualizationImpl({
         // Asset mode keeps the backend's verdict verbatim: it has no in-window
         // fallback, and its window is the asset's own (not the relative
         // scatter window), so the search-mode miss normalization does not apply.
-        const toAssetPrevalenceMap = (points: typeof response.hash_prevalence) => {
+        const toAssetPrevalenceMap = (points: typeof response.hash_prevalence | undefined) => {
           const map = new Map<string, BaselinePrevalence>();
-          for (const p of points) {
+          for (const p of points ?? []) {
             map.set(p.artifact.toLowerCase(), {
               hostCount: p.host_count, isRare: p.is_rare,
               prevalenceScore: p.prevalence_score, totalOccurrences: p.total_occurrences,
@@ -967,23 +1100,56 @@ function TimelineVisualizationImpl({
         };
         const hashPrevalenceMap = toAssetPrevalenceMap(response.hash_prevalence);
         const domainPrevalenceMap = toAssetPrevalenceMap(response.domain_prevalence);
+        const ipPrevalenceMap = toAssetPrevalenceMap(response.ip_prevalence);
+        const regDomainPrevalenceMap = toAssetPrevalenceMap(response.registered_domain_prevalence);
+        const srcIpPrevalenceMap = toAssetPrevalenceMap(response.src_ip_prevalence);
+        const webSrcIpPrevalenceMap = toAssetPrevalenceMap(response.web_src_ip_prevalence);
+        const processPrevalenceMap = toAssetPrevalenceMap(response.process_prevalence);
+        const parentChildPrevalenceMap = toAssetPrevalenceMap(response.parent_child_prevalence);
 
         // Build scatter points — one dot per event at its actual timestamp
         // (occurrences are filtered by max_host_count, may be empty)
         const hashPoints = buildScatterPoints(response.hashes, hashPrevalenceMap, 'hash');
         const domainPoints = buildScatterPoints(response.domains, domainPrevalenceMap, 'domain');
+        const ipPoints = buildScatterPoints(response.ips ?? [], ipPrevalenceMap, 'ip');
+        const registeredDomainPoints = buildScatterPoints(
+          response.registered_domains ?? [],
+          regDomainPrevalenceMap,
+          'registered_domain',
+        );
+        const srcIpPoints = buildScatterPoints(response.src_ips ?? [], srcIpPrevalenceMap, 'src_ip');
+        const webSrcIpPoints = buildScatterPoints(response.web_src_ips ?? [], webSrcIpPrevalenceMap, 'web_src_ip');
+        const processPoints = buildScatterPoints(response.processes ?? [], processPrevalenceMap, 'process_name');
+        const parentChildPoints = buildScatterPoints(
+          response.parent_child_processes ?? [],
+          parentChildPrevalenceMap,
+          'parent_child_process',
+        );
 
         // Compute max host count from ALL prevalence data (unfiltered) for slider range
-        const allHostCounts = [
-          ...response.hash_prevalence.map(p => p.host_count),
-          ...response.domain_prevalence.map(p => p.host_count),
+        const allPrevalence = [
+          ...response.hash_prevalence,
+          ...response.domain_prevalence,
+          ...(response.ip_prevalence ?? []),
+          ...(response.registered_domain_prevalence ?? []),
+          ...(response.src_ip_prevalence ?? []),
+          ...(response.web_src_ip_prevalence ?? []),
+          ...(response.process_prevalence ?? []),
+          ...(response.parent_child_prevalence ?? []),
         ];
+        const allHostCounts = allPrevalence.map(p => p.host_count);
         const maxArtifactHostCount = allHostCounts.length > 0 ? Math.max(...allHostCounts) : undefined;
-        const totalUnfilteredArtifacts = response.hash_prevalence.length + response.domain_prevalence.length;
+        const totalUnfilteredArtifacts = allPrevalence.length;
 
         setScatterData({
           hashPoints,
           domainPoints,
+          ipPoints,
+          registeredDomainPoints,
+          srcIpPoints,
+          webSrcIpPoints,
+          processPoints,
+          parentChildPoints,
           rarityThreshold: response.rarity_threshold,
           maxArtifactHostCount,
           totalUnfilteredArtifacts: totalUnfilteredArtifacts > 0 ? totalUnfilteredArtifacts : undefined,
@@ -1016,6 +1182,12 @@ function TimelineVisualizationImpl({
     const currentKey = JSON.stringify({
       hashes: extractedData.hashes,
       domains: extractedData.domains,
+      registeredDomains: extractedData.registeredDomains,
+      ips: extractedData.ips,
+      srcIps: extractedData.srcIps,
+      webSrcIps: extractedData.webSrcIps,
+      processes: extractedData.processes,
+      parentChildProcesses: extractedData.parentChildProcesses,
       window: timeWindow,
       ocsf: isOcsf,
     });
@@ -1034,13 +1206,19 @@ function TimelineVisualizationImpl({
       // NAN-1701: batch the prevalence lookup into MAX_BULK-sized chunks so the
       // full (already ceiling-capped, at extraction) artifact set gets complete
       // coverage — an analyst must see every artifact, not the first 50. Combine
-      // hashes + domains, chunk to the 100/request limit, fetch with a bounded
+      // all 8 buckets, chunk to the 100/request limit, fetch with a bounded
       // concurrency pool, and merge.
-      const tagged: Array<['hash' | 'domain', string]> = [
-        ...extractedData.hashes.map((h) => ['hash', h] as ['hash', string]),
-        ...extractedData.domains.map((d) => ['domain', d] as ['domain', string]),
+      const tagged: Array<[PrevalenceScatterArtifactType, string]> = [
+        ...extractedData.hashes.map((v): [PrevalenceScatterArtifactType, string] => ['hash', v]),
+        ...extractedData.domains.map((v): [PrevalenceScatterArtifactType, string] => ['domain', v]),
+        ...extractedData.registeredDomains.map((v): [PrevalenceScatterArtifactType, string] => ['registered_domain', v]),
+        ...extractedData.ips.map((v): [PrevalenceScatterArtifactType, string] => ['ip', v]),
+        ...extractedData.srcIps.map((v): [PrevalenceScatterArtifactType, string] => ['src_ip', v]),
+        ...extractedData.webSrcIps.map((v): [PrevalenceScatterArtifactType, string] => ['web_src_ip', v]),
+        ...extractedData.processes.map((v): [PrevalenceScatterArtifactType, string] => ['process_name', v]),
+        ...extractedData.parentChildProcesses.map((v): [PrevalenceScatterArtifactType, string] => ['parent_child_process', v]),
       ];
-      const chunks: Array<Array<['hash' | 'domain', string]>> = [];
+      const chunks: Array<Array<[PrevalenceScatterArtifactType, string]>> = [];
       for (let i = 0; i < tagged.length; i += RARITY_BATCH_SIZE) chunks.push(tagged.slice(i, i + RARITY_BATCH_SIZE));
 
       const chunkResponses = await mapLimit(chunks, RARITY_MAX_CONCURRENT, (chunk) =>
@@ -1048,14 +1226,25 @@ function TimelineVisualizationImpl({
           artifacts: {
             hashes: chunk.filter(([t]) => t === 'hash').map(([, v]) => v),
             domains: chunk.filter(([t]) => t === 'domain').map(([, v]) => v),
-            ips: [],
+            ips: chunk.filter(([t]) => t === 'ip').map(([, v]) => v),
+            registered_domains: chunk.filter(([t]) => t === 'registered_domain').map(([, v]) => v),
+            src_ips: chunk.filter(([t]) => t === 'src_ip').map(([, v]) => v),
+            web_src_ips: chunk.filter(([t]) => t === 'web_src_ip').map(([, v]) => v),
+            processes: chunk.filter(([t]) => t === 'process_name').map(([, v]) => v),
+            parent_child_processes: chunk.filter(([t]) => t === 'parent_child_process').map(([, v]) => v),
           },
           window: timeWindow,
         }),
       );
       const response = {
-        hash_points: chunkResponses.flatMap((r) => r.hash_points),
-        domain_points: chunkResponses.flatMap((r) => r.domain_points),
+        hash_points: chunkResponses.flatMap((r) => r.hash_points ?? []),
+        domain_points: chunkResponses.flatMap((r) => r.domain_points ?? []),
+        ip_points: chunkResponses.flatMap((r) => r.ip_points ?? []),
+        registered_domain_points: chunkResponses.flatMap((r) => r.registered_domain_points ?? []),
+        src_ip_points: chunkResponses.flatMap((r) => r.src_ip_points ?? []),
+        web_src_ip_points: chunkResponses.flatMap((r) => r.web_src_ip_points ?? []),
+        process_points: chunkResponses.flatMap((r) => r.process_points ?? []),
+        parent_child_points: chunkResponses.flatMap((r) => r.parent_child_points ?? []),
         rarity_threshold: chunkResponses[0]?.rarity_threshold ?? 3,
       };
 
@@ -1075,6 +1264,12 @@ function TimelineVisualizationImpl({
       };
       const hashPrevalenceMap = toPrevalenceMap(response.hash_points);
       const domainPrevalenceMap = toPrevalenceMap(response.domain_points);
+      const ipPrevalenceMap = toPrevalenceMap(response.ip_points);
+      const regDomainPrevalenceMap = toPrevalenceMap(response.registered_domain_points);
+      const srcIpPrevalenceMap = toPrevalenceMap(response.src_ip_points);
+      const webSrcIpPrevalenceMap = toPrevalenceMap(response.web_src_ip_points);
+      const processPrevalenceMap = toPrevalenceMap(response.process_points);
+      const parentChildPrevalenceMap = toPrevalenceMap(response.parent_child_points);
 
       // G22 / NAN-2361 layer 1: artifacts the baseline has nothing for get
       // their distinct-host count from the searched window instead.
@@ -1090,48 +1285,73 @@ function TimelineVisualizationImpl({
       const withObservation = <T extends { hostCount: number; isRare: boolean }>(artifact: string, point: T): T & { inWindow?: boolean } =>
         applyInWindowObservation(point, observed.get(artifact), rarityThreshold);
 
+      const mapKindPoints = (
+        occurrences: ArtifactOccurrence[],
+        prevalenceMap: Map<string, BaselinePrevalence>,
+        artifactType: PrevalenceScatterArtifactType,
+        applyObs = false,
+      ): PrevalenceScatterData['hashPoints'] =>
+        occurrences.map((occ) => {
+          const prevalence = prevalenceMap.get(occ.artifact);
+          const base = {
+            artifact: occ.artifact,
+            artifactType,
+            hostCount: prevalence?.hostCount ?? 0,
+            firstSeen: occ.eventTimestamp,
+            lastSeen: occ.eventTimestamp,
+            totalOccurrences: occ.occurrenceCount,
+            isRare: prevalence?.isRare ?? false,
+            prevalenceScore: prevalence?.prevalenceScore ?? 0,
+            // NAN-1699: no event-time fallback — "new to env" must key off a REAL
+            // env-first-seen, not the occurrence time, or every miss looks new.
+            envFirstSeen: prevalence?.envFirstSeen,
+          };
+          return applyObs ? withObservation(occ.artifact, base) : base;
+        });
+
       // Merge per-event timestamps (from extractedData) with environment-wide
       // prevalence stats (from API). X-axis uses event timestamps
       // so the scatter spreads across the search timeframe.
-      const hashPoints: PrevalenceScatterData['hashPoints'] = extractedData.hashOccurrences
-        .map((occ) => {
-          const prevalence = hashPrevalenceMap.get(occ.artifact);
-          return withObservation(occ.artifact, {
-            artifact: occ.artifact,
-            artifactType: 'hash' as const,
-            hostCount: prevalence?.hostCount ?? 0,
-            firstSeen: occ.eventTimestamp,
-            lastSeen: occ.eventTimestamp,
-            totalOccurrences: occ.occurrenceCount,
-            isRare: prevalence?.isRare ?? false,
-            prevalenceScore: prevalence?.prevalenceScore ?? 0,
-            // NAN-1699: no event-time fallback — "new to env" must key off a REAL
-            // env-first-seen, not the occurrence time, or every miss looks new.
-            envFirstSeen: prevalence?.envFirstSeen,
-          });
-        });
-
-      const domainPoints: PrevalenceScatterData['domainPoints'] = extractedData.domainOccurrences
-        .map((occ) => {
-          const prevalence = domainPrevalenceMap.get(occ.artifact);
-          return withObservation(occ.artifact, {
-            artifact: occ.artifact,
-            artifactType: 'domain' as const,
-            hostCount: prevalence?.hostCount ?? 0,
-            firstSeen: occ.eventTimestamp,
-            lastSeen: occ.eventTimestamp,
-            totalOccurrences: occ.occurrenceCount,
-            isRare: prevalence?.isRare ?? false,
-            prevalenceScore: prevalence?.prevalenceScore ?? 0,
-            // NAN-1699: no event-time fallback — "new to env" must key off a REAL
-            // env-first-seen, not the occurrence time, or every miss looks new.
-            envFirstSeen: prevalence?.envFirstSeen,
-          });
-        });
+      const hashPoints = mapKindPoints(extractedData.hashOccurrences, hashPrevalenceMap, 'hash', true);
+      const domainPoints = mapKindPoints(extractedData.domainOccurrences, domainPrevalenceMap, 'domain', true);
+      const ipPoints = mapKindPoints(extractedData.ipOccurrences, ipPrevalenceMap, 'ip');
+      // Only plot spool-tracked extended kinds when the backend returned points for
+      // that kind, avoiding false hostCount: 0 ghost dots and untracked filter chips
+      // on ClickHouse deployments that only track hashes, domains, and dest IPs.
+      const registeredDomainPoints =
+        response.registered_domain_points.length > 0
+          ? mapKindPoints(extractedData.registeredDomainOccurrences, regDomainPrevalenceMap, 'registered_domain')
+          : [];
+      const srcIpPoints =
+        response.src_ip_points.length > 0
+          ? mapKindPoints(extractedData.srcIpOccurrences, srcIpPrevalenceMap, 'src_ip')
+          : [];
+      const webSrcIpPoints =
+        response.web_src_ip_points.length > 0
+          ? mapKindPoints(extractedData.webSrcIpOccurrences, webSrcIpPrevalenceMap, 'web_src_ip')
+          : [];
+      const processPoints =
+        response.process_points.length > 0
+          ? mapKindPoints(extractedData.processOccurrences, processPrevalenceMap, 'process_name')
+          : [];
+      const parentChildPoints =
+        response.parent_child_points.length > 0
+          ? mapKindPoints(
+              extractedData.parentChildOccurrences,
+              parentChildPrevalenceMap,
+              'parent_child_process',
+            )
+          : [];
 
       setScatterData({
         hashPoints,
         domainPoints,
+        ipPoints,
+        registeredDomainPoints,
+        srcIpPoints,
+        webSrcIpPoints,
+        processPoints,
+        parentChildPoints,
         rarityThreshold,
       });
       lastFetchedKeyRef.current = currentKey;
@@ -1176,7 +1396,7 @@ function TimelineVisualizationImpl({
     setRarityManualLoad(false);
   }, [extractedData]);
 
-  const handleArtifactClick = useCallback((artifact: string, artifactType: 'hash' | 'domain', timestamp?: Date) => {
+  const handleArtifactClick = useCallback((artifact: string, artifactType: PrevalenceScatterArtifactType, timestamp?: Date) => {
     if (onArtifactFilter) onArtifactFilter(artifact, artifactType, timestamp);
     // In asset mode, stay on prevalence view (scrolling happens in AssetView)
     if (!isAssetMode) {
@@ -1197,10 +1417,15 @@ function TimelineVisualizationImpl({
     if (onSelectionFilter) onSelectionFilter(selectedArtifacts);
   }, [onSelectionFilter]);
 
-  const rareCount = useMemo(() => {
-    if (!scatterData) return 0;
-    return scatterData.hashPoints.filter((p) => p.isRare).length + scatterData.domainPoints.filter((p) => p.isRare).length;
-  }, [scatterData]);
+  const allScatterPts = useMemo(
+    () => (scatterData ? allScatterPoints(scatterData) : []),
+    [scatterData],
+  );
+  const totalScatterArtifacts = allScatterPts.length;
+  const rareCount = useMemo(
+    () => allScatterPts.filter((p) => p.isRare).length,
+    [allScatterPts],
+  );
 
   return (
     <Card className="search-workspace-section bg-card border border-border rounded-lg">
@@ -1217,17 +1442,17 @@ function TimelineVisualizationImpl({
               )}
               {!collapsed && mode === 'prevalence' && scatterData && (
                 <span className="text-muted-foreground/50 font-medium normal-case tracking-[0.02em] ml-1.5 hidden md:inline truncate">
-                  <Term id="prevalence">prevalence</Term> across {(scatterData.hashPoints.length + scatterData.domainPoints.length).toLocaleString()} artifacts
+                  <Term id="prevalence">prevalence</Term> across {totalScatterArtifacts.toLocaleString()} artifacts
                 </span>
               )}
             </div>
             {mode === 'prevalence' && scatterData && (
               <Badge variant="outline" className="border-border text-muted-foreground text-[9.5px] tracking-[0.08em] font-medium h-[18px] px-1.5 py-0 ml-2">
-                {scatterData.hashPoints.length + scatterData.domainPoints.length} artifacts
+                {totalScatterArtifacts} artifacts
               </Badge>
             )}
             {mode === 'prevalence' && rareCount > 0 && (
-              <Badge variant="outline" className="bg-red-500/15 text-red-400 border-red-500/30 text-[9.5px] tracking-[0.08em] font-medium h-[18px] px-1.5 py-0">
+              <Badge variant="outline" className="bg-red-500/15 text-red-700 dark:text-red-400 border-red-500/30 text-[9.5px] tracking-[0.08em] font-medium h-[18px] px-1.5 py-0">
                 <AlertTriangle className="w-2.5 h-2.5 mr-1" />{rareCount} rare
               </Badge>
             )}
@@ -1310,11 +1535,7 @@ function TimelineVisualizationImpl({
                     className="h-auto rounded-sm py-0.5 px-2.5 text-[10.5px] tracking-[0.06em] gap-1.5 font-medium normal-case data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=inactive]:text-muted-foreground hover:text-foreground data-[state=active]:hover:text-primary"
                   >
                     <Fingerprint className="w-[11px] h-[11px]" />
-                    <span className="hidden md:inline">
-                      <Term id="rarity" nested>
-                        Rarity
-                      </Term>
-                    </span>
+                    <span className="hidden md:inline">Rarity</span>
                   </TabsTrigger>
                 </TabsList>
               </Tabs>
@@ -1344,7 +1565,7 @@ function TimelineVisualizationImpl({
               <b className="text-foreground font-semibold tabular-nums">
                 {mode === 'timeline'
                   ? eventCount.toLocaleString()
-                  : scatterData ? scatterData.hashPoints.length + scatterData.domainPoints.length : 0}
+                  : totalScatterArtifacts}
               </b>{' '}
               {mode === 'timeline' ? 'events' : 'unique'}
             </span>
@@ -1366,7 +1587,7 @@ function TimelineVisualizationImpl({
                   {chartType === 'bar' ? (
                     <BarChart
                       data={plotData}
-                      barCategoryGap={0}
+                      barCategoryGap="5%"
                       onClick={staticMode ? undefined : handleChartClick}
                       onMouseDown={staticMode ? undefined : handleChartMouseDown}
                       onMouseMove={staticMode ? undefined : handleChartMouseMove}
@@ -1427,7 +1648,7 @@ function TimelineVisualizationImpl({
             ) : (
               <div>
                 {error ? (
-                  <div className="flex items-center justify-center py-8 text-red-400 text-sm">
+                  <div className="flex items-center justify-center py-8 text-red-700 dark:text-red-400 text-sm">
                     <AlertTriangle className="w-4 h-4 mr-2" />{error}
                     <Button variant="ghost" size="sm" onClick={() => loadScatterData()} className="ml-4 text-muted-foreground hover:text-primary"><RefreshCw className="w-3 h-3" />Retry query</Button>
                   </div>

@@ -1,0 +1,25 @@
+{
+  "id": "hpe_bladesystem_c7000",
+  "category": "gsec_w9_security_infra",
+  "vendor": "HPE BladeSystem C7000",
+  "description": "Google SecOps [HPE_BLADESYSTEM_C7000] (SYSLOG) — HPE BladeSystem c7000 Onboard Administrator management syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 oa-c7000-01.corp.internal OA: 2026-11-15T19:00:05Z Enclosure=DC1-Rack04-C7000 User=a.morgan SrcIP=10.28.4.19 Event=\"SSH login succeeded\" Bay=OA1 Severity=Informational",
+    "<134>Nov 16 19:12:18 oa-c7000-01.corp.internal OA: 2026-11-16T19:12:18Z Enclosure=DC1-Rack04-C7000 User=b.patel SrcIP=10.30.1.22 Event=\"HTTPS GUI login succeeded\" Bay=OA1 Severity=Informational",
+    "<134>Nov 17 19:24:31 oa-c7000-01.corp.internal OA: 2026-11-17T19:24:31Z Enclosure=DC1-Rack04-C7000 User=c.rivera SrcIP=10.34.2.55 Event=\"Failed SSH authentication attempt\" Bay=OA1 Severity=Warning",
+    "<134>Nov 18 19:36:44 oa-c7000-01.corp.internal OA: 2026-11-18T19:36:44Z Enclosure=DC1-Rack04-C7000 User=d.kim SrcIP=10.40.8.23 Event=\"Blade server bay 4 power cycled\" Bay=Bay4 Severity=Notice",
+    "<134>Nov 19 19:48:57 oa-c7000-01.corp.internal OA: 2026-11-19T19:48:57Z Enclosure=DC1-Rack04-C7000 User=e.vance SrcIP=10.44.2.18 Event=\"Virtual Connect profile updated\" Bay=OA1 Severity=Informational",
+    "<134>Nov 15 19:01:11 oa-c7000-01.corp.internal OA: 2026-11-15T19:01:11Z Enclosure=DC1-Rack04-C7000 User=f.okonkwo SrcIP=10.50.2.14 Event=\"Enclosure fan 3 speed warning\" Bay=Fan3 Severity=Warning",
+    "<134>Nov 16 19:13:24 oa-c7000-01.corp.internal OA: 2026-11-16T19:13:24Z Enclosure=DC1-Rack04-C7000 User=g.chen SrcIP=10.60.4.12 Event=\"OA user privileges modified\" Bay=OA1 Severity=Notice"
+  ]
+}

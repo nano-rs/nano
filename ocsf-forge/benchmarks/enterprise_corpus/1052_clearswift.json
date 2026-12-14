@@ -1,0 +1,24 @@
+{
+  "id": "clearswift",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Clearswift",
+  "description": "Google SecOps [CLEARSWIFT] (SYSLOG) — Fortra Clearswift SECURE Email Gateway DLP and threat syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009,
+    2006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:00:05 clearswift01.corp.internal clearswift-seg: 2026-11-15T18:00:05Z id=CS-882010 action=QUARANTINE rule=\"PII_Outbound_DLP\" src_ip=192.0.2.14 sender=a.morgan@corp.example recipient=ext0@partner.example subject=\"Q4 Pricing Sheet\" direction=outbound threat=NONE",
+    "<134>Nov 16 18:12:18 clearswift01.corp.internal clearswift-seg: 2026-11-16T18:12:18Z id=CS-882011 action=BLOCK rule=\"Malware_Attachment_AV\" src_ip=192.0.2.27 sender=b.patel@corp.example recipient=ext1@partner.example subject=\"Urgent Invoice Scan\" direction=inbound threat=Trojan.PDF.Agent",
+    "<134>Nov 17 18:24:31 clearswift01.corp.internal clearswift-seg: 2026-11-17T18:24:31Z id=CS-882012 action=REDACT rule=\"PCI_Card_Sanitize\" src_ip=192.0.2.48 sender=c.rivera@corp.example recipient=ext2@partner.example subject=\"Customer Support Case 4412\" direction=outbound threat=NONE",
+    "<134>Nov 18 18:36:44 clearswift01.corp.internal clearswift-seg: 2026-11-18T18:36:44Z id=CS-882013 action=ALLOW rule=\"Default_Clean_Mail\" src_ip=192.0.2.63 sender=d.kim@corp.example recipient=ext3@partner.example subject=\"Weekly Project Sync\" direction=inbound threat=NONE",
+    "<134>Nov 19 18:48:57 clearswift01.corp.internal clearswift-seg: 2026-11-19T18:48:57Z id=CS-882014 action=QUARANTINE rule=\"Phishing_URL_Filter\" src_ip=192.0.2.77 sender=e.vance@corp.example recipient=ext4@partner.example subject=\"Reset Your Corporate Password\" direction=inbound threat=Phish.Credential",
+    "<134>Nov 15 18:01:11 clearswift01.corp.internal clearswift-seg: 2026-11-15T18:01:11Z id=CS-882015 action=BLOCK rule=\"Executable_Macro_Drop\" src_ip=192.0.2.91 sender=f.okonkwo@corp.example recipient=ext5@partner.example subject=\"Updated Shipping Macro\" direction=inbound threat=Macro.Downloader",
+    "<134>Nov 16 18:13:24 clearswift01.corp.internal clearswift-seg: 2026-11-16T18:13:24Z id=CS-882016 action=ALLOW rule=\"Partner_TLS_Enforced\" src_ip=192.0.2.104 sender=g.chen@corp.example recipient=ext6@partner.example subject=\"Signed Contract Appendix\" direction=outbound threat=NONE"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "netscout_arbor_cef",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Netscout Arbor CEF",
+  "description": "Enterprise firewalls ngfw network telemetry (CEF) for Netscout Arbor CEF [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 arbor-sp-01 CEF:0|NETSCOUT|Arbor Sightline|9.8|DoS Alert|TCP SYN Flood|9|rt=Nov 28 2026 14:22:01 src=203.0.113.77 dst=198.51.100.10 dpt=443 proto=TCP act=Mitigated cs1Label=ManagedObject cs1=Prod-Edge-VIP cs2Label=AlertId cs2=99412 cn1Label=MaxBps cn1=4200000000 cn2Label=MaxPps cn2=610000 dvchost=arbor-sp-01.corp.example.com",
+    "<131>Nov 28 14:22:06 arbor-sp-01 CEF:0|NETSCOUT|Arbor Sightline|9.8|DoS Alert|DNS Amplification Flood|10|rt=Nov 28 2026 14:22:06 src=192.0.2.88 dst=198.51.100.53 dpt=53 proto=UDP act=Mitigated cs1Label=ManagedObject cs1=Auth-DNS-Edge cs2Label=AlertId cs2=99413 cn1Label=MaxBps cn1=8900000000 cn2Label=MaxPps cn2=1120000 dvchost=arbor-sp-01.corp.example.com",
+    "<132>Nov 28 14:22:11 arbor-sp-01 CEF:0|NETSCOUT|Arbor Sightline|9.8|DoS Alert|HTTPS Request Flood|8|rt=Nov 28 2026 14:22:11 src=203.0.113.91 dst=198.51.100.12 dpt=443 proto=TCP act=Mitigated cs1Label=ManagedObject cs1=Portal-VIP cs2Label=AlertId cs2=99414 cn1Label=MaxBps cn1=1400000000 cn2Label=MaxPps cn2=190000 dvchost=arbor-sp-01.corp.example.com",
+    "<132>Nov 28 14:22:16 arbor-sp-01 CEF:0|NETSCOUT|Arbor Sightline|9.8|DoS Alert|UDP Fragmentation Flood|8|rt=Nov 28 2026 14:22:16 src=192.0.2.99 dst=198.51.100.1 dpt=0 proto=UDP act=Mitigated cs1Label=ManagedObject cs1=HQ-Transit-Link cs2Label=AlertId cs2=99415 cn1Label=MaxBps cn1=3100000000 cn2Label=MaxPps cn2=420000 dvchost=arbor-sp-01.corp.example.com",
+    "<132>Nov 28 14:22:21 arbor-sp-01 CEF:0|NETSCOUT|Arbor Sightline|9.8|DoS Alert|TCP ACK Flood|8|rt=Nov 28 2026 14:22:21 src=203.0.113.120 dst=198.51.100.10 dpt=443 proto=TCP act=Mitigated cs1Label=ManagedObject cs1=Prod-Edge-VIP cs2Label=AlertId cs2=99416 cn1Label=MaxBps cn1=2600000000 cn2Label=MaxPps cn2=510000 dvchost=arbor-sp-01.corp.example.com",
+    "<132>Nov 28 14:22:26 arbor-sp-01 CEF:0|NETSCOUT|Arbor Sightline|9.8|DoS Alert|NTP Amplification|9|rt=Nov 28 2026 14:22:26 src=203.0.113.140 dst=198.51.100.1 dpt=123 proto=UDP act=Mitigated cs1Label=ManagedObject cs1=HQ-Transit-Link cs2Label=AlertId cs2=99417 cn1Label=MaxBps cn1=5400000000 cn2Label=MaxPps cn2=810000 dvchost=arbor-sp-01.corp.example.com",
+    "<134>Nov 28 14:22:31 arbor-sp-01 CEF:0|NETSCOUT|Arbor Sightline|9.8|DoS Alert Cleared|TCP SYN Flood Cleared|3|rt=Nov 28 2026 14:22:31 src=203.0.113.77 dst=198.51.100.10 dpt=443 proto=TCP act=Cleared cs1Label=ManagedObject cs1=Prod-Edge-VIP cs2Label=AlertId cs2=99412 cn1Label=MaxBps cn1=0 cn2Label=MaxPps cn2=0 dvchost=arbor-sp-01.corp.example.com"
+  ]
+}

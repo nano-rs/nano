@@ -1,0 +1,29 @@
+{
+  "id": "panther_aws_wafwebacl",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "AWS WAFWebACL (Panther Analysis)",
+  "description": "Sanitized authentic AWS.WAFWebACL JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/aws_waf_rules",
+  "samples": [
+    "{\"action\":\"ALLOW\",\"httpRequest\":{\"clientIp\":\"198.51.100.22\",\"country\":\"CN\",\"uri\":\"/admin/upload\"},\"httpSourceName\":\"ALB\",\"nonTerminatingMatchingRules\":[{\"action\":\"COUNT\",\"ruleId\":\"ReactJSRCE_BODY\"}],\"terminatingRuleId\":\"Default_Action\",\"timestamp\":\"2024-03-20T10:35:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}",
+    "{\"action\":\"ALLOW\",\"httpRequest\":{\"clientIp\":\"192.0.2.100\",\"country\":\"RU\",\"httpMethod\":\"GET\",\"uri\":\"/admin\"},\"httpSourceName\":\"CF\",\"ruleGroupList\":[{\"nonTerminatingMatchingRules\":[{\"action\":\"COUNT\",\"ruleId\":\"AdminProtection_URIPATH\"}],\"ruleGroupId\":\"AWS#AWSManagedRulesAdminProtectionRuleSet\"}],\"terminatingRuleId\":\"Default_Action\",\"timestamp\":\"2024-03-20T10:40:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}",
+    "{\"action\":\"ALLOW\",\"httpRequest\":{\"clientIp\":\"198.51.100.10\"},\"httpSourceName\":\"ALB\",\"terminatingRuleId\":\"Default_Action\",\"timestamp\":\"2024-03-20T10:55:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}",
+    "{\"action\":\"BLOCK\",\"httpRequest\":{\"clientIp\":\"198.51.100.22\",\"country\":\"CN\",\"httpMethod\":\"GET\",\"uri\":\"/admin/dashboard\"},\"httpSourceName\":\"ALB\",\"ruleGroupList\":[{\"ruleGroupId\":\"AWS#AWSManagedRulesAdminProtectionRuleSet\",\"terminatingRule\":{\"action\":\"BLOCK\",\"ruleId\":\"AdminProtection_URIPATH\"}}],\"terminatingRuleId\":\"AWS-AWSManagedRulesAdminProtectionRuleSet\",\"timestamp\":\"2024-03-20T10:35:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}",
+    "{\"action\":\"BLOCK\",\"httpRequest\":{\"clientIp\":\"203.0.113.45\",\"country\":\"US\",\"httpMethod\":\"GET\",\"uri\":\"/wp-admin/\"},\"httpSourceName\":\"ALB\",\"terminatingRuleId\":\"AWS-AWSManagedRulesAdminProtectionRuleSet\",\"terminatingRuleType\":\"MANAGED_RULE_GROUP\",\"timestamp\":\"2024-03-20T10:30:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}",
+    "{\"action\":\"BLOCK\",\"httpRequest\":{\"clientIp\":\"203.0.113.45\"},\"httpSourceName\":\"ALB\",\"terminatingRuleId\":\"AWS-AWSManagedRulesCommonRuleSet\",\"timestamp\":\"2024-03-20T10:50:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}",
+    "{\"action\":\"ALLOW\",\"httpRequest\":{\"clientIp\":\"192.0.2.100\",\"country\":\"RU\",\"httpMethod\":\"GET\",\"uri\":\"/\"},\"httpSourceName\":\"ALB\",\"ruleGroupList\":[{\"nonTerminatingMatchingRules\":[{\"action\":\"COUNT\",\"ruleId\":\"ChallengeDDoSRequests\"}],\"ruleGroupId\":\"AWS#AWSManagedRulesAntiDDoSRuleSet\"}],\"terminatingRuleId\":\"Default_Action\",\"timestamp\":\"2024-03-20T10:40:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}",
+    "{\"action\":\"BLOCK\",\"httpRequest\":{\"clientIp\":\"198.51.100.22\",\"country\":\"CN\",\"httpMethod\":\"GET\",\"uri\":\"/\"},\"httpSourceName\":\"CF\",\"ruleGroupList\":[{\"ruleGroupId\":\"AWS#AWSManagedRulesAntiDDoSRuleSet\",\"terminatingRule\":{\"action\":\"BLOCK\",\"ruleId\":\"DDoSRequests\"}}],\"terminatingRuleId\":\"AWS-AWSManagedRulesAntiDDoSRuleSet\",\"timestamp\":\"2024-03-20T10:35:00.000Z\",\"webaclId\":\"arn:aws:wafv2:us-east-1:000011112222:regional/webacl/test/a1b2c3d4\"}"
+  ]
+}

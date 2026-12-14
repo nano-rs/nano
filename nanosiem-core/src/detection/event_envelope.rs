@@ -36,7 +36,7 @@ pub fn normalize_match_event(event: &mut Value) {
         return;
     };
     let kind = pick_kind(obj);
-    if let Some(t) = pick_time(obj) {
+    if let Some(t) = pick_time(obj, kind) {
         obj.insert(MATCH_EVENT_TIME.into(), Value::String(t));
     }
     if let Some(label) = pick_label(obj, kind) {
@@ -62,17 +62,30 @@ pub fn normalize_match_event(event: &mut Value) {
 /// and use the last explicit entity (later risk pipes inherit it).
 /// Missing/null subjects retain the ordinary envelope fallback.
 pub fn normalize_match_events_for_query(events: &mut [Value], query: &str) {
-    let parsed = crate::query::parse_query(query).ok();
-    let entity_field = parsed.as_ref().and_then(|query| {
-        let mut node = query;
-        while let crate::query::Query::Piped { source, command } = node {
-            if let crate::query::Command::Risk { entity_field: Some(field), .. } = command {
-                return Some(field.as_str());
-            }
-            node = source;
+    let entity_field = risk_entity_field_for_query(query);
+    normalize_match_events_with_entity_field(events, entity_field.as_deref());
+}
+
+/// The `| risk` entity field a rule query declares, if any (`None` for an
+/// unparseable query or one without `| risk <field>`). Parse once and reuse
+/// with [`normalize_match_events_with_entity_field`] when many alerts share a
+/// rule (Fable rc15 P2-7).
+pub fn risk_entity_field_for_query(query: &str) -> Option<String> {
+    let parsed = crate::query::parse_query(query).ok()?;
+    let mut node = &parsed;
+    while let crate::query::Query::Piped { source, command } = node {
+        if let crate::query::Command::Risk { entity_field: Some(field), .. } = command {
+            return Some(field.clone());
         }
-        None
-    });
+        node = source;
+    }
+    None
+}
+
+/// [`normalize_match_events_for_query`] with the rule's `| risk` entity field
+/// already resolved ([`risk_entity_field_for_query`]); `None` normalizes each
+/// event on its own heuristics.
+pub fn normalize_match_events_with_entity_field(events: &mut [Value], entity_field: Option<&str>) {
     for event in events {
         normalize_match_event(event);
         let Some(obj) = event.as_object_mut() else { continue };
@@ -112,10 +125,12 @@ fn pick_kind(obj: &Map<String, Value>) -> Kind {
     {
         return Kind::Sequence;
     }
-    if str_field(obj, "_first_seen").is_some() || str_field(obj, "_last_seen").is_some() {
+    // `min(time) as first_seen` over OCSF `time` (epoch ms) yields integers,
+    // so the time markers count whether they arrive as strings or epochs.
+    if timestamp_field(obj, "_first_seen").is_some() || timestamp_field(obj, "_last_seen").is_some() {
         return Kind::Aggregate;
     }
-    if str_field(obj, "first_seen").is_some() && str_field(obj, "last_seen").is_some() {
+    if timestamp_field(obj, "first_seen").is_some() && timestamp_field(obj, "last_seen").is_some() {
         return Kind::Aggregate;
     }
     if str_field(obj, "actions_attempted").is_some() {
@@ -133,10 +148,17 @@ fn pick_kind(obj: &Map<String, Value>) -> Kind {
 /// Event-time picker, mirrors NAN-822 (added `_last_seen` / `_first_seen` to
 /// the canonical list) plus a loose-scan fallback for user-aliased columns.
 /// `_nano_detected_at` stays excluded so the detection-engine timestamp
-/// never masquerades as the event time.
-fn pick_time(obj: &Map<String, Value>) -> Option<String> {
+/// never masquerades as the event time. Canonical keys also accept numeric
+/// epoch ms / s (OCSF `time` aggregated by `min`/`max`). An aggregate row
+/// with no time column at all falls back to the end of its detection window
+/// (`_nano_window_end_ms`), which bounds when the grouped events happened.
+fn pick_time(obj: &Map<String, Value>, kind: Kind) -> Option<String> {
     for key in [
         "timestamp",
+        "time",
+        "time_dt",
+        "event_time_ms",
+        "event_time",
         "eventTime",
         "ingest_time",
         "_time",
@@ -145,8 +167,8 @@ fn pick_time(obj: &Map<String, Value>) -> Option<String> {
         "last_seen",
         "first_seen",
     ] {
-        if let Some(v) = str_field(obj, key) {
-            return Some(v.to_string());
+        if let Some(v) = timestamp_field(obj, key) {
+            return Some(v);
         }
     }
     // Loose scan — pick the latest-parsing timestamp-shaped string in any
@@ -167,12 +189,82 @@ fn pick_time(obj: &Map<String, Value>) -> Option<String> {
             _ => best = Some((0, s)),
         }
     }
-    best.map(|(_, s)| s.to_string())
+    if let Some((_, s)) = best {
+        return Some(s.to_string());
+    }
+    if kind == Kind::Aggregate {
+        return obj.get("_nano_window_end_ms").and_then(epoch_to_rfc3339);
+    }
+    None
 }
 
+/// Plausible epoch range, 2000-01-01 .. 2100-01-01, in ms and in s. Anything
+/// outside both (a count like `170`, a zeroed `0`) is not a timestamp.
+const EPOCH_MS_RANGE: std::ops::RangeInclusive<i64> = 946_684_800_000..=4_102_444_800_000;
+const EPOCH_S_RANGE: std::ops::RangeInclusive<i64> = 946_684_800..=4_102_444_800;
+
+/// A timestamp field as a string: a plausible numeric epoch (integer or
+/// digit-only string, ms or s) is formatted as RFC 3339 UTC; any other
+/// non-empty string is returned as-is (digit-only strings outside the
+/// plausible epoch bounds such as `"0"` or `"42"` are rejected so they
+/// never masquerade as timestamps).
+fn timestamp_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    if let Some(s) = str_field(obj, key) {
+        let trimmed = s.trim();
+        if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return trimmed.parse::<i64>().ok().and_then(epoch_i64_to_rfc3339);
+        }
+        return Some(s.to_string());
+    }
+    value_field(obj, key).and_then(epoch_to_rfc3339)
+}
+
+fn epoch_i64_to_rfc3339(n: i64) -> Option<String> {
+    let ms = if EPOCH_MS_RANGE.contains(&n) {
+        n
+    } else if EPOCH_S_RANGE.contains(&n) {
+        n * 1000
+    } else {
+        return None;
+    };
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn epoch_to_rfc3339(value: &Value) -> Option<String> {
+    let n = match value {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= i64::MAX as f64)
+                .map(|f| f as i64)
+        })?,
+        _ => return None,
+    };
+    epoch_i64_to_rfc3339(n)
+}
+
+/// Descriptive summary / sample columns an aggregate row may carry, in
+/// preference order. The first non-empty one describes WHAT the group did.
+const AGGREGATE_SUMMARY_KEYS: &[&str] = &[
+    "actions_attempted",
+    "action_summary",
+    "top_action",
+    "operations",
+    "sample_paths",
+    "paths",
+    "tools",
+    "domains",
+    "scanners",
+    "waf_rules",
+    "hosts",
+    "user_agents",
+];
+
 /// Label picker. Raw events prefer the canonical action fields; aggregates
-/// fall through to user-aliased summary strings, then count-based derivation,
-/// then a generic `"stats aggregate"` so the cell is never empty.
+/// combine the primary measure (`"170 denied ops"`) with the first
+/// descriptive summary column (`"Docker-GetManifest, …"`) as
+/// `"{measure} · {summary}"`, use either alone when only one exists, and
+/// fall back to a generic `"stats aggregate"` so the cell is never empty.
 fn pick_label(obj: &Map<String, Value>, kind: Kind) -> Option<String> {
     if kind == Kind::Sequence {
         return Some(sequence_label(obj));
@@ -192,22 +284,16 @@ fn pick_label(obj: &Map<String, Value>, kind: Kind) -> Option<String> {
     }
 
     if kind == Kind::Aggregate {
-        for key in [
-            "actions_attempted",
-            "action_summary",
-            "top_action",
-            "operations",
-            "tools",
-            "domains",
-        ] {
-            if let Some(v) = obj.get(key).and_then(compact_value) {
-                return Some(v);
-            }
-        }
-        if let Some(label) = aggregate_measure_label(obj) {
-            return Some(label);
-        }
-        return Some("stats aggregate".into());
+        let measure = aggregate_measure_label(obj);
+        let summary = AGGREGATE_SUMMARY_KEYS
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(compact_value));
+        return Some(match (measure, summary) {
+            (Some(m), Some(s)) => format!("{m} · {s}"),
+            (Some(m), None) => m,
+            (None, Some(s)) => s,
+            (None, None) => "stats aggregate".into(),
+        });
     }
 
     Some(semantic_raw_label(obj).unwrap_or_else(|| "Matched event".into()))
@@ -256,7 +342,18 @@ fn pick_entity(obj: &Map<String, Value>) -> Option<(String, String)> {
     }
 
     for (keys, ty) in [
-        (&["user", "actor.user.name", "user.name"][..], "user"),
+        (
+            &[
+                "user",
+                "actor.user.name",
+                "user.name",
+                "actor.user.email_addr",
+                "user.email_addr",
+                "actor.user.uid",
+                "user.uid",
+            ][..],
+            "user",
+        ),
         (
             &[
                 "src_host",
@@ -379,10 +476,20 @@ fn format_duration(seconds: f64) -> String {
     }
 }
 
-fn is_aggregate_measure_name(key: &str) -> bool {
+/// Primary volume measures: how MUCH the group did. These outrank
+/// cardinality measures (`unique_*`) when picking the label measure.
+fn is_primary_measure_name(key: &str) -> bool {
     key == "count"
-        || key.ends_with("_count")
-        || key.starts_with("unique_")
+        || [
+            "_count",
+            "_hits",
+            "_ops",
+            "_events",
+            "_requests",
+            "_attempts",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
         || matches!(
             key,
             "hits"
@@ -392,31 +499,73 @@ fn is_aggregate_measure_name(key: &str) -> bool {
                 | "queries"
                 | "beacons"
                 | "recon_commands"
+                | "requests"
+                | "attempts"
+                | "events"
+                | "ops"
         )
 }
 
+fn is_aggregate_measure_name(key: &str) -> bool {
+    is_primary_measure_name(key) || key.starts_with("unique_")
+}
+
+/// The row's headline measure, e.g. `"4 probe hits"`. Primary volume
+/// measures beat cardinality (`unique_*`) ones; within a tier the largest
+/// finite value wins, ties broken by key order so the label is stable.
 fn aggregate_measure_label(obj: &Map<String, Value>) -> Option<String> {
-    let mut best: Option<(f64, &str)> = None;
+    // (tier, value, key): tier 1 = primary volume, 0 = cardinality.
+    let mut best: Option<(u8, f64, &str)> = None;
     for (k, v) in obj {
-        if k.starts_with('_') {
-            continue;
-        }
-        if !is_aggregate_measure_name(k) {
+        if k.starts_with('_') || !is_aggregate_measure_name(k) {
             continue;
         }
         let Some(n) = v.as_f64() else { continue };
         if !n.is_finite() {
             continue;
         }
-        match best {
-            Some((prev, _)) if prev >= n => {}
-            _ => best = Some((n, k.as_str())),
+        let tier = u8::from(is_primary_measure_name(k));
+        let better = match best {
+            None => true,
+            Some((bt, bn, bk)) => {
+                (tier, n) > (bt, bn) || (tier == bt && n == bn && k.as_str() < bk)
+            }
+        };
+        if better {
+            best = Some((tier, n, k.as_str()));
         }
     }
-    if let Some((n, key)) = best {
-        return Some(format!("{} {}", format_count(n), key.replace('_', " ")));
+    let (_, n, key) = best?;
+    let mut noun = key.replace('_', " ");
+    if n == 1.0 {
+        noun = singularize_last_word(&noun);
     }
-    None
+    Some(format!("{} {}", format_count(n), noun))
+}
+
+/// `"unique paths"` -> `"unique path"` for a count of exactly one. Leaves
+/// words that only look plural (`status`, `access`, `analysis`) alone.
+fn singularize_last_word(phrase: &str) -> String {
+    let (head, word) = match phrase.rfind(' ') {
+        Some(i) => phrase.split_at(i + 1),
+        None => ("", phrase),
+    };
+    let singular = if word.len() <= 2
+        || word.ends_with("ss")
+        || word.ends_with("us")
+        || word.ends_with("is")
+    {
+        word.to_string()
+    } else if let Some(stem) = word.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if let Some(stem) = word.strip_suffix("sses") {
+        format!("{stem}ss")
+    } else if let Some(stem) = word.strip_suffix('s') {
+        stem.to_string()
+    } else {
+        word.to_string()
+    };
+    format!("{head}{singular}")
 }
 
 fn semantic_raw_label(obj: &Map<String, Value>) -> Option<String> {

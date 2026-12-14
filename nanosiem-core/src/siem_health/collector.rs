@@ -243,6 +243,31 @@ fn build_ingestion_sql(logs_table: &str, scope: &ScopeSet) -> String {
     )
 }
 
+/// 14-day prior daily bucket rollup for per-source baseline classification.
+///
+/// Bucket `day_offset = 1` is `[now() - 48h, now() - 24h)` (prior 24h) and
+/// `day_offset = 14` is `[now() - 15d, now() - 14d)` (oldest baseline day).
+/// Uses exact elapsed seconds (NOT hour-boundary `dateDiff('hour', ...)`) so
+/// events near day boundaries never double-count across adjacent buckets or
+/// drop day 14's tail. Uses the exact same canonical `source_rows_predicate`
+/// so source-scoped RBAC is strictly enforced.
+fn build_ingestion_baseline_sql(logs_table: &str, scope: &ScopeSet) -> String {
+    let source_rows = source_rows_predicate(scope);
+    format!(
+        r#"
+        SELECT
+            source_type,
+            toUInt8(intDiv(greatest(0, dateDiff('second', timestamp, now()) - 1), 86400)) AS day_offset,
+            count() AS cnt
+        FROM {logs_table}
+        WHERE timestamp >= now() - INTERVAL 15 DAY
+          AND timestamp < now() - INTERVAL 24 HOUR
+          AND {source_rows}
+        GROUP BY source_type, day_offset
+    "#
+    )
+}
+
 /// Collect ingestion health metrics from ClickHouse
 pub(crate) async fn collect_ingestion_metrics(
     ch: &ClickHouseClient,
@@ -250,45 +275,112 @@ pub(crate) async fn collect_ingestion_metrics(
     is_clustered: bool,
     scope: &ScopeSet,
 ) -> IngestionMetrics {
+    use std::collections::{BTreeMap, HashMap};
+    use super::source_baseline::{
+        assemble_source_volumes, compute_source_baseline, SourceVolumeBaseline,
+        BASELINE_WINDOW_DAYS,
+    };
+
     // Get per-source-type volumes for last 24h and prior 24h
     let logs_table = TableNames::new(is_clustered).read(crate::schema::active_logs_table());
     let sql = build_ingestion_sql(&logs_table, scope);
+    let baseline_sql = build_ingestion_baseline_sql(&logs_table, scope);
 
-    let mut source_volumes: Vec<SourceVolumeMetric> = Vec::new();
+    // Fetch 14-day prior daily buckets per source (gracefully falls back to legacy 48h
+    // logic if the 15-day query errors).
+    let mut prior_daily_by_source: BTreeMap<String, [u64; BASELINE_WINDOW_DAYS]> = BTreeMap::new();
+    let mut max_observed_offset: u8 = 0;
+    let baseline_available = match bind_source_scope(ch.query(&baseline_sql), scope.deny_set())
+        .fetch_all::<(String, u8, u64)>()
+        .await
+    {
+        Ok(rows) => {
+            for (source_type, day_offset, cnt) in rows {
+                if (1..=(BASELINE_WINDOW_DAYS as u8)).contains(&day_offset) {
+                    if day_offset > max_observed_offset {
+                        max_observed_offset = day_offset;
+                    }
+                    let idx = BASELINE_WINDOW_DAYS - (day_offset as usize);
+                    let buckets = prior_daily_by_source
+                        .entry(source_type)
+                        .or_insert([0u64; BASELINE_WINDOW_DAYS]);
+                    buckets[idx] = buckets[idx].saturating_add(cnt);
+                }
+            }
+            true
+        }
+        Err(e) => {
+            warn!("Failed to collect 14d ingestion baseline metrics (falling back to 48h): {}", e);
+            false
+        }
+    };
+
+    let mut recent_rows: Vec<(String, u64, u64)> = Vec::new();
     let mut total_24h: u64 = 0;
     let mut total_prior_24h: u64 = 0;
-    let mut silent_sources: Vec<String> = Vec::new();
+    let mut recent_by_source: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut recent_48h_ok = false;
 
-    match bind_source_scope(ch.query(&sql), scope.deny_set()).fetch_all::<(String, u64, u64)>().await {
+    match bind_source_scope(ch.query(&sql), scope.deny_set())
+        .fetch_all::<(String, u64, u64)>()
+        .await
+    {
         Ok(rows) => {
+            recent_48h_ok = true;
             for (source_type, count_24h, count_prior_24h) in rows {
-                total_24h += count_24h;
-                total_prior_24h += count_prior_24h;
-
-                let change_pct = if count_prior_24h > 0 {
-                    ((count_24h as f64 - count_prior_24h as f64) / count_prior_24h as f64) * 100.0
-                } else if count_24h > 0 {
-                    100.0 // New source
-                } else {
-                    0.0
-                };
-
-                if count_24h == 0 && count_prior_24h > 0 {
-                    silent_sources.push(source_type.clone());
-                }
-
-                source_volumes.push(SourceVolumeMetric {
-                    source_type,
-                    count_24h,
-                    count_prior_24h,
-                    change_pct,
-                });
+                total_24h = total_24h.saturating_add(count_24h);
+                total_prior_24h = total_prior_24h.saturating_add(count_prior_24h);
+                recent_by_source.insert(source_type.clone(), (count_24h, count_prior_24h));
+                recent_rows.push((source_type, count_24h, count_prior_24h));
             }
         }
         Err(e) => {
             warn!("Failed to collect ingestion metrics: {}", e);
         }
     }
+
+    let baselines: Option<BTreeMap<String, SourceVolumeBaseline>> = if baseline_available {
+        let mut map = BTreeMap::new();
+        for (source_type, &(count_24h, count_prior_24h)) in &recent_by_source {
+            let mut prior = prior_daily_by_source
+                .get(source_type)
+                .copied()
+                .unwrap_or([0u64; BASELINE_WINDOW_DAYS]);
+            // Keep index 13 aligned with the authoritative 48h query's prior-24h count.
+            prior[BASELINE_WINDOW_DAYS - 1] = count_prior_24h;
+            let hist_days = max_observed_offset.max(u8::from(count_prior_24h > 0));
+            map.insert(
+                source_type.clone(),
+                compute_source_baseline(count_24h, &prior, hist_days),
+            );
+        }
+        // Only compute multi-day silent baselines for sources absent from the 48h query
+        // when the 48h query actually succeeded (so a transient 48h query failure never
+        // marks the entire fleet silent).
+        if recent_48h_ok {
+            for (source_type, prior_raw) in &prior_daily_by_source {
+                if map.contains_key(source_type) {
+                    continue;
+                }
+                let mut prior = *prior_raw;
+                // Authoritative 48h query saw 0 events in prior 24h for this source.
+                prior[BASELINE_WINDOW_DAYS - 1] = 0;
+                map.insert(
+                    source_type.clone(),
+                    compute_source_baseline(0, &prior, max_observed_offset),
+                );
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    let (source_volumes, silent_sources) = assemble_source_volumes(
+        recent_rows,
+        baselines.as_ref(),
+        baseline_available && recent_48h_ok,
+    );
 
     let insert_integrity = collect_insert_integrity(system_probe_client, is_clustered).await;
 
@@ -1503,7 +1595,7 @@ fn native_provider_run_status(
 ///   (NAN-2002). Their sync state maps through [`native_provider_run_status`],
 ///   and IPinfo Lite is surfaced as `enrichment_type = "geo"` so the analyzer
 ///   can tie it to the GeoIP/ASN fill numbers.
-async fn collect_enrichment_providers(pool: &PgPool) -> Vec<EnrichmentProviderStatus> {
+pub async fn collect_enrichment_providers(pool: &PgPool) -> Vec<EnrichmentProviderStatus> {
     let mut providers = Vec::new();
 
     // Installed code data/agent enrichments (enterprise overlay).
@@ -1574,7 +1666,7 @@ async fn collect_enrichment_providers(pool: &PgPool) -> Vec<EnrichmentProviderSt
 }
 
 /// Collect detection health metrics from PostgreSQL
-async fn collect_detection_metrics(pool: &PgPool) -> DetectionMetrics {
+pub async fn collect_detection_metrics(pool: &PgPool) -> DetectionMetrics {
     match pool.acquire().await {
         Ok(mut conn) => collect_detection_metrics_on(&mut conn).await,
         Err(e) => {
@@ -1584,7 +1676,55 @@ async fn collect_detection_metrics(pool: &PgPool) -> DetectionMetrics {
     }
 }
 
-/// [`collect_detection_metrics`] on one connection, so a test can run it in a
+/// Continuous rolling-24h noisy-rules query over `detection_daily_stats`.
+///
+/// Blends UTC today with the remaining `(1 - elapsed_day_frac)` share of UTC
+/// yesterday so noisy-rule counts do not reset to 0 at UTC midnight and
+/// sawtooth upward throughout the day, regardless of the PostgreSQL session
+/// timezone. Orders `alerting`-mode rules before `live`-mode (signal-only)
+/// rules so signal volume cannot crowd alerting noise out of the `LIMIT 20` cap.
+pub(crate) const NOISY_RULES_ROLLING_24H_SQL: &str = r#"
+    WITH bounds AS (
+        SELECT
+            (NOW() AT TIME ZONE 'UTC')::date AS utc_today,
+            LEAST(
+                1.0::numeric,
+                GREATEST(
+                    0.0::numeric,
+                    EXTRACT(
+                        EPOCH FROM (NOW() - (((NOW() AT TIME ZONE 'UTC')::date)::timestamp AT TIME ZONE 'UTC'))
+                    )::numeric / 86400.0
+                )
+            ) AS frac
+    ),
+    rolled AS (
+        SELECT
+            dr.name,
+            ROUND(
+                COALESCE(SUM(CASE WHEN ds.date = b.utc_today THEN ds.match_count ELSE 0 END), 0)
+                + COALESCE(SUM(CASE WHEN ds.date = b.utc_today - 1 THEN ds.match_count ELSE 0 END), 0)
+                  * (1.0 - b.frac)
+            )::bigint AS matches_24h,
+            dr.severity,
+            dr.mode
+        FROM detection_daily_stats ds
+        JOIN detection_rules dr ON dr.id = ds.rule_id
+        CROSS JOIN bounds b
+        WHERE ds.date IN (b.utc_today, b.utc_today - 1)
+          AND dr.archived = FALSE
+          AND dr.mode IN ('live', 'alerting')
+        GROUP BY dr.id, dr.name, dr.severity, dr.mode, b.frac
+    )
+    SELECT name, matches_24h, severity, mode
+    FROM rolled
+    WHERE matches_24h > 1000
+    ORDER BY (mode = 'alerting') DESC, matches_24h DESC, name
+    LIMIT 20
+"#;
+
+/// Collect detection health metrics from PostgreSQL.
+///
+/// The work runs in [`collect_detection_metrics_on`] so tests can pass a
 /// transaction that sees only its own rules.
 async fn collect_detection_metrics_on(conn: &mut PgConnection) -> DetectionMetrics {
     // Total enabled rules. NAN-5772: every rule count / list below excludes
@@ -1662,31 +1802,26 @@ async fn collect_detection_metrics_on(conn: &mut PgConnection) -> DetectionMetri
             }
         };
 
-    // Noisy rules: running (live / alerting, not archived) rules with high
-    // match counts today. Staging rules do not execute, so a rule demoted to
-    // staging while it is tuned is no longer "firing heavily" (NAN-5772).
-    let noisy_rules: Vec<NoisyRule> = match sqlx::query_as::<_, (String, i64, String)>(
-        r#"
-        SELECT dr.name, ds.match_count AS matches, dr.severity
-        FROM detection_daily_stats ds
-        JOIN detection_rules dr ON dr.id = ds.rule_id
-        WHERE ds.date = CURRENT_DATE
-          AND ds.match_count > 1000
-          AND dr.archived = FALSE
-          AND dr.mode IN ('live', 'alerting')
-        ORDER BY matches DESC, dr.name
-        LIMIT 20
-        "#,
+    // Noisy rules: running (live / alerting, not archived) rules whose continuous
+    // rolling-24h match estimate exceeds 1,000. Uses a time-weighted blend of
+    // `CURRENT_DATE` and `CURRENT_DATE - 1` (`today + yesterday * (1 - elapsed_day_frac)`)
+    // so counts stay smooth across UTC midnight instead of sawtoothing from 0 at 00:00 UTC.
+    // Staging rules do not execute (NAN-5772). Alerting rules sort ahead of `live`
+    // signal-only rules so high-volume signal rules cannot push noisy alerting rules
+    // past the LIMIT 20 cap.
+    let noisy_rules: Vec<NoisyRule> = match sqlx::query_as::<_, (String, i64, String, String)>(
+        NOISY_RULES_ROLLING_24H_SQL,
     )
     .fetch_all(&mut *conn)
     .await
     {
         Ok(rows) => rows
             .into_iter()
-            .map(|(name, count, severity)| NoisyRule {
+            .map(|(name, count, severity, mode)| NoisyRule {
                 rule_name: name,
                 matches_24h: count,
                 severity,
+                mode: Some(mode),
             })
             .collect(),
         Err(e) => {
@@ -1991,7 +2126,7 @@ fn build_field_coverage_sql(logs_table: &str, ocsf: bool, scope: &ScopeSet) -> S
             source_type,
             count() AS total_events,
             countIf("src_endpoint.ip" != '') * 100.0 / count() AS src_ip_pct,
-            countIf("user.name" != '') * 100.0 / count() AS user_pct,
+            countIf("user.name" != '' OR "actor.user.name" != '') * 100.0 / count() AS user_pct,
             countIf(class_uid != 0) * 100.0 / count() AS event_type_pct,
             countIf(message != '') * 100.0 / count() AS message_pct
         FROM {logs_table}
@@ -2110,7 +2245,7 @@ fn build_ext_usage_sql(logs_table: &str, ocsf: bool, scope: &ScopeSet) -> String
         HAVING total_events >= 100
            AND ext_pct > 50
            AND countIf(class_uid != 0) * 100.0 / count() < 50
-           AND countIf("src_endpoint.ip" != '' OR "user.name" != '' OR "dst_endpoint.ip" != '') * 100.0 / count() < 50
+           AND countIf("src_endpoint.ip" != '' OR "user.name" != '' OR "actor.user.name" != '' OR "dst_endpoint.ip" != '') * 100.0 / count() < 50
         ORDER BY ext_pct DESC
     "#
         )
@@ -2258,6 +2393,7 @@ mod tests {
 
         for (name, sql) in [
             ("ingestion", build_ingestion_sql("logs", &restricted)),
+            ("ingestion baseline", build_ingestion_baseline_sql("logs", &restricted)),
             (
                 "field coverage UDM",
                 build_field_coverage_sql("logs", false, &restricted),
@@ -2476,8 +2612,8 @@ mod tests {
             "OCSF src_ip slot must read src_endpoint.ip, got:\n{sql}"
         );
         assert!(
-            sql.contains("countIf(\"user.name\" != '')"),
-            "OCSF user slot must read user.name, got:\n{sql}"
+            sql.contains("countIf(\"user.name\" != '' OR \"actor.user.name\" != '')"),
+            "OCSF user slot must read user.name or actor.user.name, got:\n{sql}"
         );
         assert!(
             sql.contains("countIf(class_uid != 0)"),
@@ -2691,5 +2827,37 @@ mod tests {
         // Data present but null status: fall back to never_synced rather than
         // inventing a success.
         assert_eq!(native_provider_run_status(true, 5000, None), "never_synced");
+    }
+
+    #[test]
+    fn ingestion_baseline_sql_uses_exact_second_bucketing_and_source_scope() {
+        let sql = build_ingestion_baseline_sql("nanosiem.ocsf_logs", &ScopeSet::unrestricted());
+        assert!(
+            sql.contains("dateDiff('second', timestamp, now()) - 1"),
+            "must use exact second-level bucketing instead of hour-truncated dateDiff: {sql}"
+        );
+        assert!(
+            !sql.contains("dateDiff('hour'"),
+            "must not use hour-boundary dateDiff: {sql}"
+        );
+        assert!(sql.contains("INTERVAL 15 DAY"), "{sql}");
+        assert!(sql.contains("INTERVAL 24 HOUR"), "{sql}");
+    }
+
+    #[test]
+    fn noisy_rules_sql_uses_rolling_24h_blend_and_prioritizes_alerting_mode() {
+        assert!(
+            NOISY_RULES_ROLLING_24H_SQL.contains("AT TIME ZONE 'UTC'"),
+            "must compute UTC day bounds explicitly instead of session-local CURRENT_DATE"
+        );
+        assert!(
+            NOISY_RULES_ROLLING_24H_SQL.contains("b.utc_today - 1"),
+            "must blend yesterday's daily stats to avoid UTC-midnight sawtooth"
+        );
+        assert!(
+            NOISY_RULES_ROLLING_24H_SQL.contains("ORDER BY (mode = 'alerting') DESC"),
+            "alerting rules must sort ahead of live signal rules before LIMIT 20"
+        );
+        assert!(NOISY_RULES_ROLLING_24H_SQL.contains("dr.archived = FALSE"));
     }
 }

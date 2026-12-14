@@ -29,6 +29,8 @@ from nano_e2e.client import Nano, time_range
 from nano_e2e.stack import Stack
 from nano_e2e.waits import eventually
 
+pytestmark = pytest.mark.clickhouse_only("seeds ClickHouse ocsf_logs_raw and tests ClickHouse prevalence CTEs")
+
 SRC_IPS = ["10.56.32.1", "10.56.32.2", "10.56.32.3"]
 EVENTS_PER_IP = 4
 

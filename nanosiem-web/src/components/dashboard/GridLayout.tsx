@@ -363,11 +363,11 @@ export function GridLayout({
         }
 
         .react-resizable-handle::after {
-          border-color: rgba(255, 255, 255, 0.3) !important; /* white/30 */
+          border-color: color-mix(in srgb, var(--foreground) 30%, transparent) !important;
         }
 
         .react-resizable-handle:hover::after {
-          border-color: rgba(59, 130, 246, 0.8) !important; /* blue-500 with opacity */
+          border-color: color-mix(in srgb, var(--primary) 80%, transparent) !important;
         }
 
         /* Drop zone indicator during drag - elevated with shadow */
@@ -383,11 +383,11 @@ export function GridLayout({
           transition: transform 0.2s cubic-bezier(0.25, 0.1, 0.25, 1);
         }
 
-        /* Grid lines for edit mode - subtle white/5 opacity */
+        /* Grid lines for edit mode - theme-aware subtle foreground opacity */
         .grid-layout-container.show-grid {
           background-image: 
-            linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
-            linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+            linear-gradient(to right, color-mix(in srgb, var(--foreground) 5%, transparent) 1px, transparent 1px),
+            linear-gradient(to bottom, color-mix(in srgb, var(--foreground) 5%, transparent) 1px, transparent 1px);
           background-size: calc(100% / 12) ${rowHeight}px;
         }
       `}</style>

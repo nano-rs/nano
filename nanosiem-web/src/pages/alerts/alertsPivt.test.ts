@@ -8,7 +8,7 @@ vi.mock('@/lib/api/pivt-api', () => ({
   pivtApi: { acknowledgeAlert: mock.ack, closeAlert: mock.close },
 }));
 
-import { alertActions, alertSummary, MAX_TARGETS, projectEvent } from './alertsPivt';
+import { alertActions, alertSummary, MAX_TARGETS, projectEvent, searchUrlFor } from './alertsPivt';
 
 const alert = (id: string, over: Partial<Alert> = {}): Alert =>
   ({ id, rule_name: `rule ${id}`, severity: 'high', status: 'new', matched_events: [], created_at: '2026-11-17T12:00:00Z', ...over }) as Alert;
@@ -118,5 +118,45 @@ describe('alert triage actions', () => {
     expect(e).toMatchObject({ time: '1', 'src_endpoint.ip': '10.0.0.1', 'actor.user.name': 'bob', 'src_endpoint.hostname': 'h1' });
     expect(e.message.length).toBeLessThanOrEqual(201);
     expect(JSON.stringify(e)).not.toContain('xxxx');
+  });
+});
+
+describe('OCSF projection + search pivot', () => {
+  it('projects OCSF identity / API / DNS fields', () => {
+    const e = projectEvent({
+      class_uid: 6003,
+      metadata: { log_source: 'aws_cloudtrail' },
+      api: { operation: 'AssumeRole' },
+      actor: { user: { uid: 'AIDA1', email_addr: 'a@example.com' } },
+      query: { hostname: 'evil.example' },
+      device: { ip: '10.0.0.9' },
+    });
+    expect(e).toMatchObject({
+      class_uid: '6003',
+      'metadata.log_source': 'aws_cloudtrail',
+      'api.operation': 'AssumeRole',
+      'actor.user.uid': 'AIDA1',
+      'actor.user.email_addr': 'a@example.com',
+      'query.hostname': 'evil.example',
+      'device.ip': '10.0.0.9',
+    });
+  });
+
+  it('keeps a custom stats row’s own columns instead of projecting to {}', () => {
+    const e = projectEvent({ failures: 42, target_acct: 'svc_backup', _first_seen: 'a', _last_seen: 'b', _nano_x: 1 });
+    expect(e).toMatchObject({ failures: '42', target_acct: 'svc_backup', _first_seen: 'a' });
+    expect(e._nano_x).toBeUndefined();
+  });
+
+  it('a raw event keeps vendor fields out', () => {
+    const e = projectEvent({ 'user.name': 'bob', unmapped: { extra: 'x' } });
+    expect(Object.keys(e)).toEqual(['user.name']);
+  });
+
+  it('search URLs keep a non-logs dataset', () => {
+    expect(searchUrlFor('class_uid=3002')).toBe('/search#q=class_uid%3D3002');
+    const url = new URLSearchParams(searchUrlFor('| stats count by entity', 'risk').split('#')[1]);
+    expect(url.get('dataset')).toBe('risk');
+    expect(url.get('q')).toBe('dataset=risk | stats count by entity');
   });
 });

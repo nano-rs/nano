@@ -1,0 +1,25 @@
+{
+  "id": "oracle_netsuite",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Oracle NetSuite",
+  "description": "Google SecOps [ORACLE_NETSUITE] (JSON) — Oracle NetSuite JSON login audit and ERP system notes events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T10:22:00Z\",\"account\":\"CORP_PROD\",\"eventType\":\"LOGIN\",\"user\":\"alice@corp.example\",\"role\":\"Financial Controller\",\"ipAddress\":\"198.51.100.11\",\"authMethod\":\"SAML_SSO\",\"status\":\"Success\",\"detail\":\"Web UI login completed\"}",
+    "{\"timestamp\":\"2026-11-15T10:26:00Z\",\"account\":\"CORP_PROD\",\"eventType\":\"LOGIN\",\"user\":\"bob@corp.example\",\"role\":\"AP Clerk\",\"ipAddress\":\"198.51.100.12\",\"authMethod\":\"PASSWORD\",\"status\":\"Failure\",\"detail\":\"Invalid credentials\"}",
+    "{\"timestamp\":\"2026-11-15T10:30:00Z\",\"account\":\"CORP_PROD\",\"eventType\":\"RECORD_UPDATE\",\"user\":\"carol@corp.example\",\"role\":\"Financial Controller\",\"ipAddress\":\"198.51.100.13\",\"authMethod\":\"SAML_SSO\",\"status\":\"Success\",\"detail\":\"Updated vendor bank routing record\"}",
+    "{\"timestamp\":\"2026-11-15T10:34:00Z\",\"account\":\"CORP_PROD\",\"eventType\":\"ROLE_CHANGE\",\"user\":\"dave@corp.example\",\"role\":\"Administrator\",\"ipAddress\":\"198.51.100.14\",\"authMethod\":\"SAML_SSO\",\"status\":\"Success\",\"detail\":\"Granted Billing Approver role\"}",
+    "{\"timestamp\":\"2026-11-15T10:38:00Z\",\"account\":\"CORP_PROD\",\"eventType\":\"SAVED_SEARCH_EXPORT\",\"user\":\"eve@corp.example\",\"role\":\"Financial Analyst\",\"ipAddress\":\"198.51.100.15\",\"authMethod\":\"SAML_SSO\",\"status\":\"Success\",\"detail\":\"Exported Q4 General Ledger CSV\"}",
+    "{\"timestamp\":\"2026-11-15T10:42:00Z\",\"account\":\"CORP_PROD\",\"eventType\":\"TOKEN_CREATED\",\"user\":\"frank@corp.example\",\"role\":\"Administrator\",\"ipAddress\":\"198.51.100.16\",\"authMethod\":\"SAML_SSO\",\"status\":\"Success\",\"detail\":\"Created OAuth TBA integration token\"}",
+    "{\"timestamp\":\"2026-11-15T10:46:00Z\",\"account\":\"CORP_PROD\",\"eventType\":\"LOGOUT\",\"user\":\"grace@corp.example\",\"role\":\"Legal Counsel\",\"ipAddress\":\"198.51.100.17\",\"authMethod\":\"SAML_SSO\",\"status\":\"Success\",\"detail\":\"Session terminated\"}"
+  ]
+}

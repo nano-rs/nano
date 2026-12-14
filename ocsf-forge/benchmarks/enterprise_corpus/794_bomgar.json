@@ -1,0 +1,25 @@
+{
+  "id": "bomgar",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "BeyondTrust",
+  "description": "Google SecOps [BOMGAR] (SYSLOG) — BeyondTrust Remote Support (Bomgar) BG syslog session and access logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:20:00 sra01.corp.internal BG[1040]: 1:1:1794730800:rep_login:who=alice@corp.example:who_ip=198.51.100.11:target=srv-jump-01.corp.internal:lsid=lsid-8010:status=success:detail=Representative authenticated",
+    "<134>Nov 15 08:24:00 sra01.corp.internal BG[1041]: 1:1:1794731040:session_start:who=bob@corp.example:who_ip=198.51.100.12:target=wkst-fin-04.corp.internal:lsid=lsid-8011:status=success:detail=Support session started",
+    "<134>Nov 15 08:28:00 sra01.corp.internal BG[1042]: 1:1:1794731280:command_shell_start:who=carol@corp.example:who_ip=198.51.100.13:target=app-prod-01.corp.internal:lsid=lsid-8012:status=success:detail=Remote shell opened",
+    "<134>Nov 15 08:32:00 sra01.corp.internal BG[1043]: 1:1:1794731520:file_transfer:who=dave@corp.example:who_ip=198.51.100.14:target=app-prod-01.corp.internal:lsid=lsid-8013:status=success:detail=Uploaded patch_notes.txt",
+    "<134>Nov 15 08:36:00 sra01.corp.internal BG[1044]: 1:1:1794731760:session_end:who=eve@corp.example:who_ip=198.51.100.15:target=wkst-fin-04.corp.internal:lsid=lsid-8014:status=success:detail=Support session closed",
+    "<134>Nov 15 08:40:00 sra01.corp.internal BG[1045]: 1:1:1794732000:rep_login_failed:who=frank@corp.example:who_ip=198.51.100.16:target=sra01.corp.internal:lsid=lsid-8015:status=failure:detail=Bad credentials",
+    "<134>Nov 15 08:44:00 sra01.corp.internal BG[1046]: 1:1:1794732240:privilege_elevation:who=grace@corp.example:who_ip=198.51.100.17:target=wkst-eng-09.corp.internal:lsid=lsid-8016:status=success:detail=Elevated helper service"
+  ]
+}

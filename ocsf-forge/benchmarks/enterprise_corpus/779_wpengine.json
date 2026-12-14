@@ -1,0 +1,24 @@
+{
+  "id": "wpengine",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "WPEngine",
+  "description": "Google SecOps [WPENGINE] (SYSLOG) — WP Engine Global Edge Security WAF and access syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 11:10:01 wpe-edge01 wpengine-waf: 2026-11-15T11:10:01Z site=corpblog action=BLOCK client_ip=198.51.100.99 method=POST uri=\"/wp-login.php\" status=403 rule=\"WPE-BRUTE-001\" country=US user_agent=\"python-requests/2.31\"",
+    "<134>Nov 15 11:10:29 wpe-edge01 wpengine-waf: 2026-11-15T11:10:29Z site=corpblog action=ALLOW client_ip=198.51.100.22 method=GET uri=\"/blog/security-update\" status=200 rule=\"WPE-ALLOW-STATIC\" country=GB user_agent=\"Mozilla/5.0\"",
+    "<134>Nov 15 11:11:14 wpe-edge01 wpengine-waf: 2026-11-15T11:11:14Z site=corpblog action=BLOCK client_ip=192.0.2.84 method=GET uri=\"/xmlrpc.php\" status=403 rule=\"WPE-XMLRPC-DENY\" country=DE user_agent=\"curl/8.4.0\"",
+    "<134>Nov 15 11:11:48 wpe-edge01 wpengine-waf: 2026-11-15T11:11:48Z site=corpblog action=BLOCK client_ip=203.0.113.61 method=GET uri=\"/wp-content/uploads/../../wp-config.php\" status=403 rule=\"WPE-LFI-004\" country=NL user_agent=\"Mozilla/5.0\"",
+    "<134>Nov 15 11:12:22 wpe-edge01 wpengine-waf: 2026-11-15T11:12:22Z site=corpblog action=CHALLENGE client_ip=198.51.100.105 method=POST uri=\"/wp-admin/admin-ajax.php\" status=429 rule=\"WPE-RATELIMIT-02\" country=CA user_agent=\"Go-http-client/2.0\"",
+    "<134>Nov 15 11:13:08 wpe-edge01 wpengine-waf: 2026-11-15T11:13:08Z site=corpblog action=ALLOW client_ip=198.51.100.31 method=GET uri=\"/sitemap_index.xml\" status=200 rule=\"WPE-ALLOW-BOT\" country=US user_agent=\"Mozilla/5.0\"",
+    "<134>Nov 15 11:13:45 wpe-edge01 wpengine-waf: 2026-11-15T11:13:45Z site=corpblog action=BLOCK client_ip=198.51.100.114 method=POST uri=\"/wp-json/wp/v2/users?id=1%20UNION%20SELECT\" status=403 rule=\"WPE-SQLI-012\" country=FR user_agent=\"sqlmap/1.8\""
+  ]
+}

@@ -12,6 +12,9 @@ import { definePivtAction, PivtRefusal, type PivtActionSpec, type PivtParamSchem
 import { pivtApi } from '@/lib/api/pivt-api';
 import type { Alert } from '@/lib/api/types';
 import { alertAssigneeLabel } from '@/lib/alert-assignee';
+import { searchUrlFor } from '@/lib/alert-search-url';
+
+export { searchUrlFor };
 
 export type Disposition = 'true_positive' | 'false_positive' | 'benign';
 const DISPOSITIONS: Disposition[] = ['true_positive', 'false_positive', 'benign'];
@@ -31,13 +34,36 @@ export function alertSummary(a: Alert) {
   };
 }
 
+// OCSF triage fields first (class-dependent placement: the account of an
+// Authentication event is `user.*`, the actor of a Process / API event is
+// `actor.user.*`), then the envelope / aggregate subject, then the legacy
+// names old stored alerts may still carry.
 const EVENT_FIELDS = [
-  'time', 'timestamp', '@timestamp', 'class_name', 'activity_name', 'source_type', 'metadata.product.name',
-  'src_endpoint.ip', 'dst_endpoint.ip', 'src_ip', 'dest_ip', 'dst_endpoint.port', 'dest_port',
-  'actor.user.name', 'user.name', 'user', 'device.hostname', 'src_endpoint.hostname', 'host', 'src_host',
-  'process.name', 'process.cmd_line', 'process_name', 'command_line', 'file.path', 'url.url_string',
+  'time', 'timestamp', '@timestamp', '_match_event_time', '_first_seen', '_last_seen',
+  'class_uid', 'class_name', 'activity_name', 'status_id', 'metadata.log_source', 'metadata.product.name',
+  'src_endpoint.ip', 'src_endpoint.hostname', 'dst_endpoint.ip', 'dst_endpoint.hostname', 'dst_endpoint.port',
+  'device.hostname', 'device.ip',
+  'actor.user.name', 'actor.user.uid', 'actor.user.email_addr',
+  'user.name', 'user.uid', 'user.email_addr',
+  'process.name', 'process.cmd_line', 'process.parent_process.name', 'file.path',
+  'api.operation', 'http_request.url.url_string', 'http_request.url.path', 'url.url_string', 'query.hostname',
+  'entity', 'entity_type', '_match_entity', '_match_entity_type', 'count',
+  'source_type', 'src_ip', 'dest_ip', 'dest_port', 'user', 'host', 'src_host', 'process_name', 'command_line',
   'status', 'message',
 ];
+
+/** Columns of an aggregate row beyond the known fields (custom `stats … as x
+    by y` names), so a custom stats alert never projects to `{}`. */
+const MAX_EXTRA_AGGREGATE_FIELDS = 12;
+
+function isAggregateRow(e: Record<string, unknown>): boolean {
+  return (
+    e._match_kind === 'aggregate' ||
+    '_first_seen' in e ||
+    '_last_seen' in e ||
+    ('first_seen' in e && 'last_seen' in e)
+  );
+}
 
 function flatten(v: unknown, prefix = '', out: Record<string, unknown> = {}, depth = 0): Record<string, unknown> {
   if (v && typeof v === 'object' && !Array.isArray(v) && depth < 4) {
@@ -53,11 +79,24 @@ function flatten(v: unknown, prefix = '', out: Record<string, unknown> = {}, dep
 export function projectEvent(e: Record<string, unknown>): Record<string, string> {
   const flat = flatten(e);
   const out: Record<string, string> = {};
-  for (const key of EVENT_FIELDS) {
-    const v = flat[key];
-    if (v === undefined || v === null || v === '') continue;
+  const put = (key: string, v: unknown) => {
+    if (v === undefined || v === null || v === '') return;
     const s = typeof v === 'string' ? v : JSON.stringify(v);
     out[key] = s.length > 200 ? `${s.slice(0, 200)}…` : s;
+  };
+  for (const key of EVENT_FIELDS) put(key, flat[key]);
+  // An aggregate row's own columns are the evidence; a row no known field
+  // matched would otherwise reach the model as `{}`. Internal (`_…`) and
+  // vendor (`unmapped.…`) columns stay out.
+  if (isAggregateRow(e) || Object.keys(out).length === 0) {
+    let extra = 0;
+    for (const [key, v] of Object.entries(flat)) {
+      if (extra >= MAX_EXTRA_AGGREGATE_FIELDS) break;
+      if (key in out || key.startsWith('_') || key.startsWith('unmapped.')) continue;
+      if (v !== null && typeof v === 'object') continue;
+      put(key, v);
+      if (key in out) extra += 1;
+    }
   }
   return out;
 }
@@ -200,16 +239,25 @@ export function alertActions(
 }
 
 /** Read-only: open Search with an nPL query (a pivot from what is on screen). */
-export function searchPivotAction(navigate: (to: string) => void): PivtActionSpec {
+export function searchPivotAction(
+  navigate: (to: string) => void,
+  opts: { dataset?: string | null } = {},
+): PivtActionSpec {
   return definePivtAction<{ query: string }>({
     name: 'search.pivot',
     description: 'Open Search with an nPL query (e.g. the entity from this alert).',
     params: { query: { type: 'string', description: 'nPL query', required: true, maxLength: 2000 } },
     permission: 'search:execute',
     mutates: false,
-    preview: (p) => ({ summary: 'Open this search', rows: [['nPL', p.query]] }),
+    preview: (p) => ({
+      summary: 'Open this search',
+      rows: [
+        ['nPL', p.query],
+        ...(opts.dataset && opts.dataset !== 'logs' ? [['dataset', opts.dataset] as [string, string]] : []),
+      ],
+    }),
     run: async (p) => {
-      navigate(`/search#q=${encodeURIComponent(p.query)}`);
+      navigate(searchUrlFor(p.query, opts.dataset));
       return { summary: 'Opened Search' };
     },
   });

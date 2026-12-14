@@ -1,0 +1,25 @@
+{
+  "id": "swimlane",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "Swimlane Platform",
+  "description": "Google SecOps [SWIMLANE] (JSON) — Swimlane Turbine SOAR playbook execution and audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2005,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T08:00:05.042Z\",\"event_id\":\"6815ce9c-348e-439e-a56f-f85a068dc718\",\"event_type\":\"PLAYBOOK_RUN\",\"user\":\"a.morgan@corp.example\",\"source_ip\":\"10.40.8.23\",\"application_name\":\"Phishing_Triage\",\"record_id\":\"REC-44012\",\"playbook_name\":\"PB_Phishing_Triage\",\"task_name\":\"Extract_URLs_And_Detonate\",\"action\":\"PLAYBOOK_RUN\",\"status\":\"SUCCESS\",\"severity\":\"INFO\",\"duration_ms\":1420}",
+    "{\"timestamp\":\"2026-11-16T08:04:18.179Z\",\"event_id\":\"76a701b9-f441-4ca8-aca0-c473e56c5217\",\"event_type\":\"RECORD_CREATED\",\"user\":\"b.patel@corp.example\",\"source_ip\":\"10.44.2.18\",\"application_name\":\"Incident_Tracking\",\"record_id\":\"REC-44013\",\"playbook_name\":\"PB_Incident_Tracking\",\"task_name\":\"Create_Case_Ticket\",\"action\":\"RECORD_CREATED\",\"status\":\"SUCCESS\",\"severity\":\"HIGH\",\"duration_ms\":215}",
+    "{\"timestamp\":\"2026-11-17T08:08:31.316Z\",\"event_id\":\"15cc4820-ffd4-49c8-acae-df2bfe8cc12b\",\"event_type\":\"ACTION_EXECUTED\",\"user\":\"c.rivera@corp.example\",\"source_ip\":\"10.50.2.14\",\"application_name\":\"EDR_Containment\",\"record_id\":\"REC-44014\",\"playbook_name\":\"PB_EDR_Containment\",\"task_name\":\"Isolate_Host_CrowdStrike\",\"action\":\"ACTION_EXECUTED\",\"status\":\"SUCCESS\",\"severity\":\"CRITICAL\",\"duration_ms\":840}",
+    "{\"timestamp\":\"2026-11-18T08:12:44.453Z\",\"event_id\":\"3f6dfc05-977a-44c7-ac5d-43de57a18823\",\"event_type\":\"USER_LOGIN\",\"user\":\"d.kim@corp.example\",\"source_ip\":\"10.60.4.12\",\"application_name\":\"Swimlane_Platform\",\"record_id\":\"NONE\",\"playbook_name\":\"PB_Swimlane_Platform\",\"task_name\":\"SSO_Authentication\",\"action\":\"USER_LOGIN\",\"status\":\"SUCCESS\",\"severity\":\"INFO\",\"duration_ms\":112}",
+    "{\"timestamp\":\"2026-11-19T08:16:57.590Z\",\"event_id\":\"0745e583-e333-4a84-a2ff-a733bda28f52\",\"event_type\":\"CONNECTOR_ERROR\",\"user\":\"e.vance@corp.example\",\"source_ip\":\"10.64.9.31\",\"application_name\":\"SIEM_Query\",\"record_id\":\"REC-44015\",\"playbook_name\":\"PB_SIEM_Query\",\"task_name\":\"Run_Threat_Hunt_Query\",\"action\":\"CONNECTOR_ERROR\",\"status\":\"FAILURE\",\"severity\":\"WARN\",\"duration_ms\":30012}",
+    "{\"timestamp\":\"2026-11-15T08:20:11.727Z\",\"event_id\":\"c7980825-d022-4f5a-a31b-021fdeea2f57\",\"event_type\":\"RECORD_UPDATED\",\"user\":\"f.okonkwo@corp.example\",\"source_ip\":\"10.70.4.19\",\"application_name\":\"Incident_Tracking\",\"record_id\":\"REC-44012\",\"playbook_name\":\"PB_Incident_Tracking\",\"task_name\":\"Update_Case_Disposition\",\"action\":\"RECORD_UPDATED\",\"status\":\"SUCCESS\",\"severity\":\"INFO\",\"duration_ms\":180}",
+    "{\"timestamp\":\"2026-11-16T08:24:24.864Z\",\"event_id\":\"a31b8e4f-e2e0-4b9b-a89e-5ffc86e3ce8c\",\"event_type\":\"ROLE_MODIFIED\",\"user\":\"g.chen@corp.example\",\"source_ip\":\"10.75.6.27\",\"application_name\":\"Admin_RBAC\",\"record_id\":\"NONE\",\"playbook_name\":\"PB_Admin_RBAC\",\"task_name\":\"Grant_Playbook_Editor\",\"action\":\"ROLE_MODIFIED\",\"status\":\"SUCCESS\",\"severity\":\"WARN\",\"duration_ms\":95}"
+  ]
+}

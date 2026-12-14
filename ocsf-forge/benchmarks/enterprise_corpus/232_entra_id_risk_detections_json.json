@@ -1,0 +1,22 @@
+{
+  "id": "entra_id_risk_detections_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Entra Id Risk",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Entra Id Risk [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01.112Z\",\"category\":\"UserRiskEvents\",\"operationName\":\"Risk detection\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"properties\":{\"id\":\"rd-0001\",\"riskEventType\":\"unlikelyTravel\",\"riskLevel\":\"high\",\"riskState\":\"atRisk\",\"riskDetail\":\"none\",\"userPrincipalName\":\"alice@corp.example.com\",\"ipAddress\":\"203.0.113.77\",\"location\":{\"city\":\"Frankfurt\",\"countryOrRegion\":\"DE\"},\"activityDateTime\":\"2026-11-28T14:22:01Z\",\"detectionTimingType\":\"realtime\"}}",
+    "{\"time\":\"2026-11-28T14:22:05.224Z\",\"category\":\"UserRiskEvents\",\"operationName\":\"Risk detection\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"properties\":{\"id\":\"rd-0002\",\"riskEventType\":\"anonymizedIPAddress\",\"riskLevel\":\"medium\",\"riskState\":\"atRisk\",\"riskDetail\":\"none\",\"userPrincipalName\":\"bob@corp.example.com\",\"ipAddress\":\"192.0.2.88\",\"location\":{\"city\":\"Amsterdam\",\"countryOrRegion\":\"NL\"},\"activityDateTime\":\"2026-11-28T14:22:05Z\",\"detectionTimingType\":\"realtime\"}}",
+    "{\"time\":\"2026-11-28T14:22:10.336Z\",\"category\":\"UserRiskEvents\",\"operationName\":\"Risk detection\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"properties\":{\"id\":\"rd-0003\",\"riskEventType\":\"leakedCredentials\",\"riskLevel\":\"high\",\"riskState\":\"confirmedCompromised\",\"riskDetail\":\"adminConfirmedUserCompromised\",\"userPrincipalName\":\"eve@corp.example.com\",\"ipAddress\":\"203.0.113.199\",\"location\":{\"city\":\"New York\",\"countryOrRegion\":\"US\"},\"activityDateTime\":\"2026-11-28T14:22:10Z\",\"detectionTimingType\":\"offline\"}}",
+    "{\"time\":\"2026-11-28T14:22:15.448Z\",\"category\":\"UserRiskEvents\",\"operationName\":\"Risk detection\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"properties\":{\"id\":\"rd-0004\",\"riskEventType\":\"tokenIssuerAnomaly\",\"riskLevel\":\"high\",\"riskState\":\"atRisk\",\"riskDetail\":\"none\",\"userPrincipalName\":\"charlie@corp.example.com\",\"ipAddress\":\"203.0.113.91\",\"location\":{\"city\":\"London\",\"countryOrRegion\":\"GB\"},\"activityDateTime\":\"2026-11-28T14:22:15Z\",\"detectionTimingType\":\"realtime\"}}",
+    "{\"time\":\"2026-11-28T14:22:20.560Z\",\"category\":\"UserRiskEvents\",\"operationName\":\"Risk detection\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"properties\":{\"id\":\"rd-0005\",\"riskEventType\":\"passwordSpray\",\"riskLevel\":\"high\",\"riskState\":\"remediated\",\"riskDetail\":\"userPassedMFADrivenByRiskBasedPolicy\",\"userPrincipalName\":\"dave@corp.example.com\",\"ipAddress\":\"192.0.2.66\",\"location\":{\"city\":\"Chicago\",\"countryOrRegion\":\"US\"},\"activityDateTime\":\"2026-11-28T14:22:20Z\",\"detectionTimingType\":\"realtime\"}}",
+    "{\"time\":\"2026-11-28T14:22:25.672Z\",\"category\":\"UserRiskEvents\",\"operationName\":\"Risk detection\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"properties\":{\"id\":\"rd-0006\",\"riskEventType\":\"suspiciousInboxForwarding\",\"riskLevel\":\"medium\",\"riskState\":\"atRisk\",\"riskDetail\":\"none\",\"userPrincipalName\":\"frank@corp.example.com\",\"ipAddress\":\"203.0.113.77\",\"location\":{\"city\":\"Dublin\",\"countryOrRegion\":\"IE\"},\"activityDateTime\":\"2026-11-28T14:22:25Z\",\"detectionTimingType\":\"offline\"}}"
+  ]
+}

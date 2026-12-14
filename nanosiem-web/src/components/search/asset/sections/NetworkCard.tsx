@@ -6,7 +6,7 @@ import { cn } from '@/lib/utils';
 import { SectionCard, EmptyCell, StatCell } from './_shared';
 import { formatBytes, formatCompact } from '../helpers';
 
-export type NetworkStatKey = 'UNIQ_DSTS' | 'NEW_DOMAINS' | 'RARE_COUNTRY' | 'LATERAL';
+export type NetworkStatKey = 'UNIQ_DSTS' | 'NEW_DOMAINS' | 'RARE_COUNTRY';
 
 interface NetworkCardProps {
   network: AssetDossierNetwork;
@@ -49,7 +49,7 @@ export function NetworkCard({ network, onOpenTopDestinations, onStatClick }: Net
           </span>
         </div>
 
-        <div className="grid grid-cols-4 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <StatCell
             value={unique_dsts}
             label="UNIQ DSTS"
@@ -73,12 +73,6 @@ export function NetworkCard({ network, onOpenTopDestinations, onStatClick }: Net
           ) : (
             <StatCell value={0} label="RARE CTRY" disabled />
           )}
-          <StatCell
-            value={0}
-            label="LATERAL"
-            disabled
-            title="Lateral movement count: coming soon"
-          />
         </div>
 
         {top_dsts.length > 0 && (

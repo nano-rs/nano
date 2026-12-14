@@ -1,0 +1,24 @@
+{
+  "id": "threatconnect_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "ThreatConnect",
+  "description": "Google SecOps [THREATCONNECT_IOC] (JSON) — ThreatConnect v2 API indicator intelligence JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":4401000,\"ownerName\":\"Corp_CTI_Source\",\"type\":\"Address\",\"summary\":\"192.0.2.48\",\"dateAdded\":\"2026-11-15T21:00:05Z\",\"lastModified\":\"2026-11-15T22:00:05Z\",\"rating\":4.5,\"confidence\":88,\"threatAssessRating\":4.5,\"threatAssessConfidence\":88,\"webLink\":\"https://tc.corp.example/auth/indicators/details/address.xhtml?id=4401000\",\"description\":\"Active C2 node linked to financial intrusion\",\"source\":\"ThreatConnect v2\"}",
+    "{\"id\":4401001,\"ownerName\":\"Corp_CTI_Source\",\"type\":\"Host\",\"summary\":\"cdn-sync-update.bad.example\",\"dateAdded\":\"2026-11-16T21:06:18Z\",\"lastModified\":\"2026-11-16T22:06:18Z\",\"rating\":4.0,\"confidence\":84,\"threatAssessRating\":4.0,\"threatAssessConfidence\":84,\"webLink\":\"https://tc.corp.example/auth/indicators/details/host.xhtml?id=4401001\",\"description\":\"Typosquatted employee VPN portal\",\"source\":\"ThreatConnect v2\"}",
+    "{\"id\":4401002,\"ownerName\":\"Corp_CTI_Source\",\"type\":\"File\",\"summary\":\"ef9a29553af0f83732d3459042660ed702b00b7c801ff6c9fb45261dc55e07f0\",\"dateAdded\":\"2026-11-17T21:12:31Z\",\"lastModified\":\"2026-11-17T22:12:31Z\",\"rating\":5.0,\"confidence\":95,\"threatAssessRating\":5.0,\"threatAssessConfidence\":95,\"webLink\":\"https://tc.corp.example/auth/indicators/details/file.xhtml?id=4401002\",\"description\":\"Confirmed ransomware payload hash\",\"source\":\"ThreatConnect v2\"}",
+    "{\"id\":4401003,\"ownerName\":\"Corp_CTI_Source\",\"type\":\"URL\",\"summary\":\"https://telemetry-beacon.bad.example/auth/login.php\",\"dateAdded\":\"2026-11-18T21:18:44Z\",\"lastModified\":\"2026-11-18T22:18:44Z\",\"rating\":4.2,\"confidence\":86,\"threatAssessRating\":4.2,\"threatAssessConfidence\":86,\"webLink\":\"https://tc.corp.example/auth/indicators/details/url.xhtml?id=4401003\",\"description\":\"Credential phishing form URL\",\"source\":\"ThreatConnect v2\"}",
+    "{\"id\":4401004,\"ownerName\":\"Corp_CTI_Source\",\"type\":\"Address\",\"summary\":\"192.0.2.63\",\"dateAdded\":\"2026-11-19T21:24:57Z\",\"lastModified\":\"2026-11-19T22:24:57Z\",\"rating\":3.5,\"confidence\":76,\"threatAssessRating\":3.5,\"threatAssessConfidence\":76,\"webLink\":\"https://tc.corp.example/auth/indicators/details/address.xhtml?id=4401004\",\"description\":\"Distributed brute-force scanner\",\"source\":\"ThreatConnect v2\"}",
+    "{\"id\":4401005,\"ownerName\":\"Corp_CTI_Source\",\"type\":\"Host\",\"summary\":\"api-dropper.bad.example\",\"dateAdded\":\"2026-11-15T21:30:11Z\",\"lastModified\":\"2026-11-15T22:30:11Z\",\"rating\":4.8,\"confidence\":91,\"threatAssessRating\":4.8,\"threatAssessConfidence\":91,\"webLink\":\"https://tc.corp.example/auth/indicators/details/host.xhtml?id=4401005\",\"description\":\"Malware staging and exfiltration host\",\"source\":\"ThreatConnect v2\"}",
+    "{\"id\":4401006,\"ownerName\":\"Corp_CTI_Source\",\"type\":\"EmailAddress\",\"summary\":\"billing-alert@spoofed.bad.example\",\"dateAdded\":\"2026-11-16T21:36:24Z\",\"lastModified\":\"2026-11-16T22:36:24Z\",\"rating\":4.0,\"confidence\":82,\"threatAssessRating\":4.0,\"threatAssessConfidence\":82,\"webLink\":\"https://tc.corp.example/auth/indicators/details/emailaddress.xhtml?id=4401006\",\"description\":\"BEC phishing sender address\",\"source\":\"ThreatConnect v2\"}"
+  ]
+}

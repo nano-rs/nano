@@ -1,0 +1,25 @@
+{
+  "id": "cb_app_control",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Carbon Black App Control",
+  "description": "Google SecOps [CB_APP_CONTROL] (CEF, JSON) — VMware Carbon Black App Control CEF over syslog execution and policy enforcement events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 14 08:12:04 cb-appctrl01.corp.internal CEF:0|Bit9|Carbon Black App Control|8.9.6|200|Execution Blocked (Unapproved File)|8|rt=2026-11-14T08:12:04Z dhost=WKS-FIN-014.corp.internal dst=10.24.1.14 suser=CORP\\j.miller fname=invoice_tool.exe filePath=C:\\Users\\j.miller\\Downloads\\invoice_tool.exe fileHash=df5771567c4008245f1c3dbb84c51ef942da5e2d1796287cafaeeffa9493a662 act=Blocked cs1=High-Enforcement-Workstations cs1Label=PolicyName msg=Unapproved binary attempted execution from Downloads",
+    "<134>Nov 14 08:19:41 cb-appctrl01.corp.internal CEF:0|Bit9|Carbon Black App Control|8.9.6|201|Script Execution Blocked|7|rt=2026-11-14T08:19:41Z dhost=WKS-HR-022.corp.internal dst=10.22.2.22 suser=CORP\\a.patel fname=update.ps1 filePath=C:\\Users\\a.patel\\AppData\\Local\\Temp\\update.ps1 fileHash=50db87dbb944fa6dc7e64d0c8926e2735f455358d53cd1553a70872a32b9a3cd act=Blocked cs1=High-Enforcement-Workstations cs1Label=PolicyName msg=Unsigned PowerShell script blocked by policy",
+    "<134>Nov 14 08:31:15 cb-appctrl01.corp.internal CEF:0|Bit9|Carbon Black App Control|8.9.6|204|File Write Blocked on Protected Path|8|rt=2026-11-14T08:31:15Z dhost=SRV-APP-04.corp.internal dst=10.30.4.14 suser=CORP\\svc_web fname=web_ext.dll filePath=C:\\Windows\\System32\\web_ext.dll fileHash=2baf7ad325ddfd30981d350b204537bac4a0b39aa02fb4e950970e77986f1c89 act=Blocked cs1=Server-Lockdown-Prod cs1Label=PolicyName msg=Unauthorized DLL write into System32 prevented",
+    "<134>Nov 14 08:47:50 cb-appctrl01.corp.internal CEF:0|Bit9|Carbon Black App Control|8.9.6|210|Memory Injection Prevented|9|rt=2026-11-14T08:47:50Z dhost=WKS-ENG-061.corp.internal dst=10.20.6.61 suser=CORP\\m.chen fname=loader.exe filePath=C:\\Temp\\loader.exe fileHash=11e5f9e4b141f47c499144c739640e2204209a1f0281862d1b9535aa9c3ac0ff act=Blocked cs1=High-Enforcement-Workstations cs1Label=PolicyName msg=Process attempted remote thread injection into lsass.exe",
+    "<134>Nov 14 09:04:18 cb-appctrl01.corp.internal CEF:0|Bit9|Carbon Black App Control|8.9.6|105|File Approved by Local Rule|3|rt=2026-11-14T09:04:18Z dhost=WKS-DEV-018.corp.internal dst=10.23.1.18 suser=CORP\\d.park fname=cargo-audit.exe filePath=C:\\Users\\d.park\\.cargo\\bin\\cargo-audit.exe fileHash=f87aae33fe3bd6d97965e27bbc8abaad3f6533fc0ec50c9d63635236b2ae716d act=Allowed cs1=Developer-Medium-Enforcement cs1Label=PolicyName msg=Binary permitted by signed publisher rule",
+    "<134>Nov 14 09:22:39 cb-appctrl01.corp.internal CEF:0|Bit9|Carbon Black App Control|8.9.6|206|Registry Run Key Modification Blocked|7|rt=2026-11-14T09:22:39Z dhost=WKS-OPS-009.corp.internal dst=10.21.1.9 suser=CORP\\r.diaz fname=reg.exe filePath=C:\\Windows\\System32\\reg.exe fileHash=891201a31b763684b53bce770c5cc48f99938d9da0391074c60ac2f77106fddd act=Blocked cs1=High-Enforcement-Workstations cs1Label=PolicyName msg=Persistence attempt via HKLM Run key denied",
+    "<134>Nov 14 09:44:02 cb-appctrl01.corp.internal CEF:0|Bit9|Carbon Black App Control|8.9.6|208|USB Removable Media Execution Blocked|6|rt=2026-11-14T09:44:02Z dhost=WKS-SALES-033.corp.internal dst=10.26.3.33 suser=CORP\\k.brooks fname=catalog_viewer.exe filePath=E:\\catalog_viewer.exe fileHash=05b0fc5fd7084337ce8667b29d94d1aab96ab8feed7703bc0a8e3ecc741f2fc6 act=Blocked cs1=Removable-Media-Block cs1Label=PolicyName msg=Executable launch from removable USB blocked"
+  ]
+}

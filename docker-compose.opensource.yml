@@ -1305,6 +1305,12 @@ services:
             || { echo "nano: config/nginx/$${NANO_NGINX_CONF} not found" >&2; exit 1; }
           ln -sf "/etc/nano/nginx/$${NANO_NGINX_CONF}" /etc/nginx/nginx.conf
         fi
+        mkdir -p /run/nano-ingest
+        if [ "$${NANO_OTLP_ACCEPT_JSON:-0}" = "1" ]; then
+          touch /run/nano-ingest/otlp-json-enabled
+        else
+          rm -f /run/nano-ingest/otlp-json-enabled
+        fi
         exec /docker-entrypoint.sh nginx -g 'daemon off;'
     volumes:
       - ./config/nginx:/etc/nano/nginx:ro

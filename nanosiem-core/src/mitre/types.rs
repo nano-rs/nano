@@ -237,6 +237,14 @@ pub struct CoveringRule {
     /// (e.g. `"aws_cloudtrail"`, `"windows_sysmon"`, `"okta"`).
     /// Empty string when the query does not constrain a source type.
     pub source: String,
+    /// Rule kind (`standard` or `retro_hunt`), so the UI can open a retro-hunt
+    /// rule on its own page instead of the standard rule editor.
+    #[serde(default = "default_covering_rule_kind")]
+    pub kind: String,
+}
+
+fn default_covering_rule_kind() -> String {
+    "standard".to_string()
 }
 
 /// Current ingestion readiness for a required ATT&CK data source.
@@ -323,6 +331,16 @@ impl TelemetryReadinessSnapshot {
             }
         }
         out
+    }
+
+    /// Evaluate `(configured, readiness, last_seen_at)` for a set of mapped
+    /// source types under this snapshot's deny set and staleness window.
+    pub fn readiness_for(
+        &self,
+        mapped_source_types: &[&str],
+    ) -> (bool, DataSourceReadiness, Option<DateTime<Utc>>) {
+        let ev = self.classify(mapped_source_types);
+        (ev.configured, ev.readiness, ev.last_seen_at)
     }
 
     pub(crate) fn classify(&self, mapped_source_types: &[&str]) -> ReadinessEvidence {

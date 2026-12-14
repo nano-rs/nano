@@ -1,0 +1,23 @@
+{
+  "id": "filebeat_wrapped_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "Filebeat Wrapped JSON",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for Filebeat Wrapped JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"@timestamp\":\"2026-11-28T14:22:01.005Z\",\"ecs\":{\"version\":\"8.11.0\"},\"agent\":{\"name\":\"fb-edge-01\",\"type\":\"filebeat\",\"version\":\"8.15.2\"},\"host\":{\"name\":\"fw-collector-01.corp.example.com\",\"ip\":[\"10.20.0.40\"]},\"input\":{\"type\":\"filestream\"},\"log\":{\"file\":{\"path\":\"/var/log/firewalls/netfilter.log\"},\"offset\":104820},\"message\":\"Nov 28 14:22:01 fw-01 kernel: [UFW BLOCK] IN=eth0 OUT= SRC=203.0.113.77 DST=198.51.100.10 LEN=60 PROTO=TCP SPT=54210 DPT=22 WINDOW=64240 SYN\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:05.112Z\",\"ecs\":{\"version\":\"8.11.0\"},\"agent\":{\"name\":\"fb-edge-01\",\"type\":\"filebeat\",\"version\":\"8.15.2\"},\"host\":{\"name\":\"fw-collector-01.corp.example.com\",\"ip\":[\"10.20.0.40\"]},\"input\":{\"type\":\"filestream\"},\"log\":{\"file\":{\"path\":\"/var/log/firewalls/netfilter.log\"},\"offset\":104960},\"message\":\"Nov 28 14:22:05 fw-01 kernel: [UFW ALLOW] IN=eth1 OUT=eth0 SRC=10.20.1.15 DST=198.51.100.44 LEN=52 PROTO=TCP SPT=51422 DPT=443 WINDOW=65535 ACK\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:10.219Z\",\"ecs\":{\"version\":\"8.11.0\"},\"agent\":{\"name\":\"fb-edge-01\",\"type\":\"filebeat\",\"version\":\"8.15.2\"},\"host\":{\"name\":\"fw-collector-01.corp.example.com\",\"ip\":[\"10.20.0.40\"]},\"input\":{\"type\":\"filestream\"},\"log\":{\"file\":{\"path\":\"/var/log/firewalls/netfilter.log\"},\"offset\":105104},\"message\":\"Nov 28 14:22:10 fw-01 kernel: [UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.88 DST=198.51.100.10 LEN=44 PROTO=TCP SPT=41902 DPT=3389 WINDOW=1024 SYN\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:15.328Z\",\"ecs\":{\"version\":\"8.11.0\"},\"agent\":{\"name\":\"fb-edge-01\",\"type\":\"filebeat\",\"version\":\"8.15.2\"},\"host\":{\"name\":\"fw-collector-01.corp.example.com\",\"ip\":[\"10.20.0.40\"]},\"input\":{\"type\":\"filestream\"},\"log\":{\"file\":{\"path\":\"/var/log/firewalls/netfilter.log\"},\"offset\":105248},\"message\":\"Nov 28 14:22:15 fw-01 kernel: [UFW ALLOW] IN=eth1 OUT=eth2 SRC=10.20.3.12 DST=10.20.9.20 LEN=60 PROTO=TCP SPT=47210 DPT=5432 WINDOW=64240 SYN\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:20.437Z\",\"ecs\":{\"version\":\"8.11.0\"},\"agent\":{\"name\":\"fb-edge-01\",\"type\":\"filebeat\",\"version\":\"8.15.2\"},\"host\":{\"name\":\"fw-collector-01.corp.example.com\",\"ip\":[\"10.20.0.40\"]},\"input\":{\"type\":\"filestream\"},\"log\":{\"file\":{\"path\":\"/var/log/firewalls/netfilter.log\"},\"offset\":105390},\"message\":\"Nov 28 14:22:20 fw-01 kernel: [UFW BLOCK] IN=eth1 OUT=eth0 SRC=10.20.5.33 DST=203.0.113.199 LEN=60 PROTO=TCP SPT=50100 DPT=8080 WINDOW=64240 SYN\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:25.544Z\",\"ecs\":{\"version\":\"8.11.0\"},\"agent\":{\"name\":\"fb-edge-01\",\"type\":\"filebeat\",\"version\":\"8.15.2\"},\"host\":{\"name\":\"fw-collector-01.corp.example.com\",\"ip\":[\"10.20.0.40\"]},\"input\":{\"type\":\"filestream\"},\"log\":{\"file\":{\"path\":\"/var/log/firewalls/netfilter.log\"},\"offset\":105531},\"message\":\"Nov 28 14:22:25 fw-01 kernel: [UFW ALLOW] IN=eth1 OUT=eth0 SRC=10.20.1.18 DST=192.0.2.53 LEN=76 PROTO=UDP SPT=53011 DPT=53\"}",
+    "{\"@timestamp\":\"2026-11-28T14:22:30.651Z\",\"ecs\":{\"version\":\"8.11.0\"},\"agent\":{\"name\":\"fb-edge-01\",\"type\":\"filebeat\",\"version\":\"8.15.2\"},\"host\":{\"name\":\"fw-collector-01.corp.example.com\",\"ip\":[\"10.20.0.40\"]},\"input\":{\"type\":\"filestream\"},\"log\":{\"file\":{\"path\":\"/var/log/firewalls/netfilter.log\"},\"offset\":105660},\"message\":\"Nov 28 14:22:30 fw-01 kernel: [UFW BLOCK] IN=eth0 OUT= SRC=2001:db8:dead::77 DST=2001:db8:10::10 LEN=80 PROTO=TCP SPT=49880 DPT=445 WINDOW=64240 SYN\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "gtb_technologies_dlp_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "GTB Technologies DLP",
+  "description": "Google SecOps [GTB_DLP] (SYSLOG + KV) — GTB Technologies Inspector DLP policy violation syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 gtb-dlp-01.corp.example.com GTB_DLP: time=\"2026-11-28T14:22:01Z\" incident_id=\"GTB-330101\" severity=\"High\" policy=\"HIPAA-PHI-Block\" action=\"Block\" channel=\"HTTPS\" src_ip=\"10.20.2.21\" dst_ip=\"198.51.100.88\" user=\"CORP\\bob\" file_name=\"patient_roster_test.xlsx\" match_count=\"18\" classification=\"Confidential\"",
+    "<130>Nov 28 14:22:07 gtb-dlp-01.corp.example.com GTB_DLP: time=\"2026-11-28T14:22:07Z\" incident_id=\"GTB-330102\" severity=\"Critical\" policy=\"PCI-PAN-Prevent\" action=\"Block\" channel=\"SMTP\" src_ip=\"10.20.8.41\" dst_ip=\"198.51.100.90\" user=\"CORP\\eve\" file_name=\"cards_q4.csv\" match_count=\"112\" classification=\"Restricted\"",
+    "<132>Nov 28 14:22:13 gtb-dlp-01.corp.example.com GTB_DLP: time=\"2026-11-28T14:22:13Z\" incident_id=\"GTB-330103\" severity=\"High\" policy=\"SourceCode-Fingerprint\" action=\"Block\" channel=\"USB\" src_ip=\"10.20.2.25\" dst_ip=\"10.20.2.25\" user=\"CORP\\dave\" file_name=\"core_crypto.zip\" match_count=\"7\" classification=\"Restricted\"",
+    "<134>Nov 28 14:22:19 gtb-dlp-01.corp.example.com GTB_DLP: time=\"2026-11-28T14:22:19Z\" incident_id=\"GTB-330104\" severity=\"Medium\" policy=\"Finance-Audit\" action=\"Alert\" channel=\"HTTPS\" src_ip=\"10.20.1.15\" dst_ip=\"198.51.100.55\" user=\"CORP\\alice\" file_name=\"ledger_2026.pdf\" match_count=\"4\" classification=\"Internal\"",
+    "<132>Nov 28 14:22:25 gtb-dlp-01.corp.example.com GTB_DLP: time=\"2026-11-28T14:22:25Z\" incident_id=\"GTB-330105\" severity=\"High\" policy=\"SSN-Exfil-Block\" action=\"Quarantine\" channel=\"Cloud\" src_ip=\"10.20.1.18\" dst_ip=\"198.51.100.70\" user=\"CORP\\carol\" file_name=\"hr_tax_forms.zip\" match_count=\"35\" classification=\"Confidential\"",
+    "<134>Nov 28 14:22:31 gtb-dlp-01.corp.example.com GTB_DLP: time=\"2026-11-28T14:22:31Z\" incident_id=\"GTB-330106\" severity=\"Low\" policy=\"Legal-Watermark\" action=\"Log\" channel=\"Print\" src_ip=\"10.20.4.12\" dst_ip=\"10.20.4.250\" user=\"CORP\\frank\" file_name=\"merger_memo.docx\" match_count=\"2\" classification=\"Internal\"",
+    "<130>Nov 28 14:22:38 gtb-dlp-01.corp.example.com GTB_DLP: time=\"2026-11-28T14:22:38Z\" incident_id=\"GTB-330107\" severity=\"Critical\" policy=\"Secrets-ExactMatch\" action=\"Block\" channel=\"HTTPS\" src_ip=\"10.20.1.32\" dst_ip=\"203.0.113.88\" user=\"CORP\\grace\" file_name=\"prod_secrets.json\" match_count=\"9\" classification=\"Restricted\""
+  ]
+}

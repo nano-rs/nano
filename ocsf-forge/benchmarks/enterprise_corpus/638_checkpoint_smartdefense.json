@@ -1,0 +1,25 @@
+{
+  "id": "checkpoint_smartdefense",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Checkpoint SmartDefense",
+  "description": "Google SecOps [CHECKPOINT_SMARTDEFENSE] (SYSLOG + CEF, SYSLOG + KV) — Check Point SmartDefense IPS CEF over syslog events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:45:01 cp-gw01.corp.internal CEF:0|Check Point|SmartDefense|R81.20|IPS|TCP Segment Limit Enforcement|7|src=198.51.100.44 dst=10.10.2.15 spt=51422 dpt=443 proto=TCP act=Drop rt=Nov 15 2026 09:45:01 cs1Label=ProtectionName cs1=HTTP Worm Catcher cs2Label=RuleName cs2=DMZ-Strict",
+    "<134>Nov 15 09:45:29 cp-gw01.corp.internal CEF:0|Check Point|SmartDefense|R81.20|IPS|SQL Injection Attempt|8|src=198.51.100.51 dst=10.10.2.20 spt=53810 dpt=443 proto=TCP act=Prevent rt=Nov 15 2026 09:45:29 cs1Label=ProtectionName cs1=Web Server SQL Injection cs2Label=RuleName cs2=DMZ-Web-IPS",
+    "<134>Nov 15 09:46:12 cp-gw01.corp.internal CEF:0|Check Point|SmartDefense|R81.20|IPS|DNS Tunneling Detection|6|src=10.14.3.22 dst=198.51.100.53 spt=54102 dpt=53 proto=UDP act=Detect rt=Nov 15 2026 09:46:12 cs1Label=ProtectionName cs1=DNS Protocol Enforcement cs2Label=RuleName cs2=Outbound-DNS",
+    "<134>Nov 15 09:46:44 cp-gw01.corp.internal CEF:0|Check Point|SmartDefense|R81.20|IPS|SMB Buffer Overflow|9|src=10.14.9.18 dst=10.10.0.10 spt=49811 dpt=445 proto=TCP act=Drop rt=Nov 15 2026 09:46:44 cs1Label=ProtectionName cs1=Microsoft SMB Protection cs2Label=RuleName cs2=Internal-Core",
+    "<134>Nov 15 09:47:19 cp-gw01.corp.internal CEF:0|Check Point|SmartDefense|R81.20|IPS|SSH Brute Force|5|src=203.0.113.84 dst=10.10.1.5 spt=60120 dpt=22 proto=TCP act=Drop rt=Nov 15 2026 09:47:19 cs1Label=ProtectionName cs1=SSH Protocol Anomaly cs2Label=RuleName cs2=Perimeter-Deny",
+    "<134>Nov 15 09:48:03 cp-gw01.corp.internal CEF:0|Check Point|SmartDefense|R81.20|IPS|TLS Heartbleed Probe|8|src=192.0.2.91 dst=10.10.2.15 spt=52910 dpt=443 proto=TCP act=Prevent rt=Nov 15 2026 09:48:03 cs1Label=ProtectionName cs1=OpenSSL Heartbleed cs2Label=RuleName cs2=DMZ-Strict",
+    "<134>Nov 15 09:48:41 cp-gw01.corp.internal CEF:0|Check Point|SmartDefense|R81.20|IPS|HTTP Directory Traversal|7|src=198.51.100.72 dst=10.10.2.22 spt=55410 dpt=80 proto=TCP act=Drop rt=Nov 15 2026 09:48:41 cs1Label=ProtectionName cs1=Directory Traversal cs2Label=RuleName cs2=DMZ-Web-IPS"
+  ]
+}

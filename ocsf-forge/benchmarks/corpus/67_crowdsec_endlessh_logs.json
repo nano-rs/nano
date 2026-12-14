@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_endlessh_logs",
+  "category": "cat1_syslog_network",
+  "vendor": "Endlessh (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/endlessh-logs): Parse Endlessh logs.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/crowdsecurity/endlessh-logs.yaml",
+  "samples": [
+    "2022-02-13T10:42:17.813Z ACCEPT host=::ffff:192.0.2.82 port=39590 fd=4 n=1/4096",
+    "2022-02-13T12:17:31.839Z ACCEPT host=2001:db8:85a3:8d3:1319:8a2e:370:7348 port=54185 fd=4 n=1/4096",
+    "2022-02-13T10:09:11.521Z BindFamily IPv4 Mapped IPv6",
+    "2022-02-13T10:42:37.830Z CLOSE host=::ffff:192.0.2.82 port=39590 fd=4 time=20.017 bytes=20",
+    "2022-02-13T12:17:59.307Z CLOSE host=2001:db8:85a3:8d3:1319:8a2e:370:7348 port=54185 fd=4 time=20.020 bytes=25",
+    "2022-02-13T10:09:11.521Z Delay 10000",
+    "2022-02-13T10:09:11.521Z MaxClients 4096",
+    "2022-02-13T10:09:11.521Z MaxLineLength 32"
+  ]
+}

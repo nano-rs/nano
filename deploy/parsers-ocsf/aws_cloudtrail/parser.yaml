@@ -1,0 +1,186 @@
+name: aws_cloudtrail_ocsf
+display_name: AWS CloudTrail (OCSF)
+version: "1.1.0"
+ocsf_version: "1.10.0"
+description: >
+  Parses AWS CloudTrail management events into complete OCSF 1.9
+  "API Activity" (class_uid 6003) records. The whole OCSF object is emitted on
+  the root so it lands in ocsf_logs.event and the promoted columns materialize
+  (api.service.name, api.operation, cloud.*, resources[], src_endpoint, actor).
+  Mirrors the UDM aws_cloudtrail parser but targets OCSF instead of `.udm.*`.
+match_values:
+  - aws_cloudtrail
+category: cloud
+vendor: "Amazon"
+product: "AWS CloudTrail"
+parser_vrl: |
+  # AWS CloudTrail JSON -> OCSF 1.10.0 API Activity (class_uid 6003).
+  raw_log = string!(.message)
+  parsed, err = parse_json(raw_log)
+
+  if err != null || !is_object(parsed) {
+      . = {
+          "class_uid": 6003,
+          "category_uid": 6,
+          "activity_id": 99,
+          "type_uid": 600399,
+          "severity_id": 1,
+          "status_id": 0,
+          "time": 0,
+          "raw_data": raw_log,
+          "metadata": {
+              "version": "1.10.0",
+              "profiles": ["cloud"],
+              "uid": uuid_v4(),
+              "log_level": "error",
+              "product": { "name": "AWS CloudTrail", "vendor_name": "Amazon" }
+          },
+          "api": { "operation": "Unknown", "service": { "name": "unknown" } },
+          "cloud": { "provider": "AWS" },
+          "actor": { "user": { "name": "unknown" } },
+          "src_endpoint": { "ip": "0.0.0.0" }
+      }
+  } else {
+      p = object!(parsed)
+      ui = object(p.userIdentity) ?? {}
+      nano = object(p._nanosiem) ?? {}
+
+      class_uid = 6003
+
+      # ---- activity_id: CRUD from changeType / readOnly ----
+      change = downcase(string(nano.changeType) ?? "")
+      read_only = if is_boolean(p.readOnly) { bool(p.readOnly) ?? false } else { false }
+      activity_id = 99
+      activity_name = "Other"
+      if change == "create" { activity_id = 1; activity_name = "Create" }
+      if change == "read"   { activity_id = 2; activity_name = "Read" }
+      if change == "update" { activity_id = 3; activity_name = "Update" }
+      if change == "delete" { activity_id = 4; activity_name = "Delete" }
+      if activity_id == 99 && read_only { activity_id = 2; activity_name = "Read" }
+
+      # ---- AWS service token out of eventSource ("ec2.amazonaws.com" -> "ec2") ----
+      event_source = string(p.eventSource) ?? ""
+      svc = ""
+      sm, smerr = parse_regex(event_source, r'^(?P<s>[^.]+)')
+      if smerr == null { svc = string(sm.s) ?? "" }
+      if svc == "" { svc = string(nano.cloudService) ?? "" }
+
+      # ---- outcome: errorCode present -> Failure ----
+      error_code = string(p.errorCode) ?? ""
+      status_id = 1
+      status_str = string(nano.status) ?? "Success"
+      severity_id = 1
+      severity = "Informational"
+      if error_code != "" {
+          status_id = 2
+          status_str = "Failure"
+          severity_id = 2
+          severity = "Low"
+      }
+
+      # ---- time: eventTime ISO8601 -> epoch ms ----
+      time_ms = 0
+      ts_str = string(p.eventTime) ?? ""
+      if ts_str != "" {
+          t, terr = parse_timestamp(ts_str, "%+")
+          if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+      }
+
+      # ---- resources[]: CloudTrail {type, ARN} -> OCSF {type, uid, name} ----
+      res_in = array(p.resources) ?? []
+      resources = map_values(res_in) -> |r| {
+          arn = string(r.ARN) ?? ""
+          rname = ""
+          rm, rmerr = parse_regex(arn, r'(?P<n>[^:/]+)$')
+          if rmerr == null { rname = string(rm.n) ?? "" }
+          { "type": string(r.type) ?? "", "uid": arn, "name": rname }
+      }
+
+      # ---- caller identity ----
+      caller = string(nano.callerName) ?? string(ui.userName) ?? ""
+      caller_uid = string(ui.arn) ?? string(ui.principalId) ?? ""
+
+      mfa = if is_boolean(nano.mfaAuthenticated) { bool(nano.mfaAuthenticated) ?? false } else { false }
+
+      ocsf = {
+          "class_uid": class_uid,
+          "class_name": "API Activity",
+          "category_uid": 6,
+          "category_name": "Application Activity",
+          "activity_id": activity_id,
+          "activity_name": activity_name,
+          "type_uid": class_uid * 100 + activity_id,
+          "severity_id": severity_id,
+          "severity": severity,
+          "status_id": status_id,
+          "status": status_str,
+          "time": time_ms,
+          "raw_data": raw_log,
+          "metadata": {
+              "version": "1.10.0",
+              "profiles": ["cloud"],
+              "uid": string(p.eventID) ?? uuid_v4(),
+              "log_name": "CloudTrail",
+              "log_provider": "AWS CloudTrail",
+              "correlation_uid": string(p.requestID) ?? "",
+              "product": { "name": "AWS CloudTrail", "vendor_name": "Amazon" }
+          },
+          "api": {
+              "operation": string(p.eventName) ?? "",
+              "service": { "name": svc }
+          },
+          "cloud": {
+              "provider": "AWS",
+              "region": string(p.awsRegion) ?? "",
+              "account": {
+                  "uid": string(p.recipientAccountId) ?? string(ui.accountId) ?? "",
+                  "name": string(nano.accountAlias) ?? ""
+              }
+          },
+          "actor": {
+              "user": {
+                  "name": caller,
+                  "uid": caller_uid,
+                  "type": string(ui.type) ?? ""
+              }
+          }
+      }
+
+      # src_endpoint is REQUIRED on API Activity 6003 — always emit it.
+      src_ip_raw = downcase(string(p.sourceIPAddress) ?? "")
+      if is_ipv4(src_ip_raw) || is_ipv6(src_ip_raw) {
+          ocsf.src_endpoint = { "ip": src_ip_raw }
+      } else if src_ip_raw != "" {
+          # CloudTrail also emits service principals here ("ec2.amazonaws.com").
+          ocsf.src_endpoint = { "ip": "0.0.0.0", "hostname": src_ip_raw }
+      } else {
+          ocsf.src_endpoint = { "ip": "0.0.0.0" }
+      }
+
+      ua = string(p.userAgent) ?? ""
+      if ua != "" { ocsf.http_request = { "user_agent": ua } }
+
+      if length(resources) > 0 { ocsf.resources = resources }
+
+      # is_mfa is NOT an API Activity attribute (it's auth-specific) -> unmapped.
+      unmapped = { "mfa_authenticated": mfa }
+      if error_code != "" {
+          unmapped.error_code = error_code
+          unmapped.error_message = string(p.errorMessage) ?? null
+      }
+      ocsf.unmapped = unmapped
+
+      . = ocsf
+  }
+
+samples:
+  # from samples/ct_enriched.json
+  - raw: '{"eventVersion": "1.08", "eventTime": "2026-08-18T20:10:00Z", "eventSource": "iam.amazonaws.com", "eventName": "AssumeRole", "awsRegion": "us-east-1", "sourceIPAddress": "198.51.100.4", "userAgent": "aws-cli/2.13", "recipientAccountId": "123456789012", "userIdentity": {"type": "AssumedRole", "arn": "arn:aws:sts::123456789012:assumed-role/dev/bob", "principalId": "AROA:bob"}, "requestID": "REQ-2", "eventID": "EVT-2", "readOnly": false, "resources": [{"type": "AWS::IAM::User", "ARN": "arn:aws:iam::123456789012:user/new"}], "_nanosiem": {"changeType": "create", "cloudService": "sts", "callerName": "bob", "accountAlias": "prod", "mfaAuthenticated": true, "status": "Success"}}'
+    expect:
+      class_uid: 6003
+      activity_id: 1
+  # from samples/ct_error.json
+  - raw: '{"eventVersion": "1.08", "eventTime": "2026-08-18T20:10:00Z", "eventSource": "iam.amazonaws.com", "eventName": "CreateUser", "awsRegion": "us-east-1", "sourceIPAddress": "198.51.100.4", "userAgent": "aws-cli/2.13", "errorCode": "AccessDenied", "errorMessage": "User is not authorized to perform: iam:CreateUser", "recipientAccountId": "123456789012", "userIdentity": {"type": "AssumedRole", "arn": "arn:aws:sts::123456789012:assumed-role/dev/bob", "principalId": "AROA:bob"}, "requestID": "REQ-2", "eventID": "EVT-2", "readOnly": false, "resources": [{"type": "AWS::IAM::User", "ARN": "arn:aws:iam::123456789012:user/new"}]}'
+    expect:
+      class_uid: 6003
+      activity_id: 99

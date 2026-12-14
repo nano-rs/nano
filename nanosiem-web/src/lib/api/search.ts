@@ -157,11 +157,24 @@ export class SearchApi {
   // NAN-1032: pass sourceType when known so ClickHouse can use the
   // (source_type, timestamp, ...) PK index for a tight range read — without it,
   // S3-backed historical lookups scan every source_type's marks in the time window.
-  async fetchLog(id: string, timeRange?: TimeRange, sourceType?: string, signal?: AbortSignal): Promise<{ event: Record<string, unknown> | null }> {
+  // NAN-6140: `dataset` routes the lookup to the table the row came from
+  // (signals / spans / ...); omitted for the default logs dataset.
+  async fetchLog(
+    id: string,
+    timeRange?: TimeRange,
+    sourceType?: string,
+    signal?: AbortSignal,
+    dataset?: import('./types').SearchDataset,
+  ): Promise<{ event: Record<string, unknown> | null }> {
     return this.request('/api/search/log', {
       signal,
       method: 'POST',
-      body: JSON.stringify({ id, time_range: timeRange, source_type: sourceType }),
+      body: JSON.stringify({
+        id,
+        time_range: timeRange,
+        source_type: sourceType,
+        ...(dataset && dataset !== 'logs' ? { dataset } : {}),
+      }),
     });
   }
 

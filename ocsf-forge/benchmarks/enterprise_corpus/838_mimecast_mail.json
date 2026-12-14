@@ -1,0 +1,24 @@
+{
+  "id": "mimecast_mail",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Mimecast",
+  "description": "Google SecOps [MIMECAST_MAIL] (KV,KV+JSON) — Mimecast SIEM API pipe-delimited KV email gateway receipt and delivery logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "datetime=2026-11-15T09:35:00Z|aCode=mc_001|acc=C100A1|Dir=Inbound|Act=Acc|IP=203.0.113.10|Rcpt=alice@corp.example|Sender=partner@vendor-co.example|Subject=Q4 Financial Review|MsgId=<mc-10@vendor-co.example>|SpamInfo=clean|TlsVer=TLSv1.3",
+    "datetime=2026-11-15T09:38:00Z|aCode=mc_002|acc=C100A1|Dir=Inbound|Act=Rej|IP=203.0.113.24|Rcpt=bob@corp.example|Sender=ceo-urgent@spoof-mail.example|Subject=Urgent Wire Transfer Request|MsgId=<mc-11@vendor-co.example>|SpamInfo=phish|TlsVer=TLSv1.2",
+    "datetime=2026-11-15T09:41:00Z|aCode=mc_003|acc=C100A1|Dir=Inbound|Act=Hld|IP=203.0.113.38|Rcpt=carol@corp.example|Sender=billing@invoice-portal.example|Subject=Invoice #44210 Overdue|MsgId=<mc-12@vendor-co.example>|SpamInfo=spam|TlsVer=TLSv1.3",
+    "datetime=2026-11-15T09:44:00Z|aCode=mc_004|acc=C100A1|Dir=Outbound|Act=Acc|IP=203.0.113.52|Rcpt=dave@corp.example|Sender=hr-alerts@benefits-hub.example|Subject=Updated Benefits Enrollment|MsgId=<mc-13@vendor-co.example>|SpamInfo=clean|TlsVer=TLSv1.3",
+    "datetime=2026-11-15T09:47:00Z|aCode=mc_005|acc=C100A1|Dir=Inbound|Act=Rej|IP=192.0.2.15|Rcpt=eve@corp.example|Sender=pm@client-org.example|Subject=Project Roadmap Sync|MsgId=<mc-14@vendor-co.example>|SpamInfo=malware|TlsVer=TLSv1.2",
+    "datetime=2026-11-15T09:50:00Z|aCode=mc_006|acc=C100A1|Dir=Internal|Act=Acc|IP=192.0.2.44|Rcpt=frank@corp.example|Sender=updates@saas-notify.example|Subject=Security Patch Notice|MsgId=<mc-15@vendor-co.example>|SpamInfo=clean|TlsVer=TLSv1.3",
+    "datetime=2026-11-15T09:53:00Z|aCode=mc_007|acc=C100A1|Dir=Inbound|Act=Hld|IP=198.51.100.88|Rcpt=grace@corp.example|Sender=counsel@law-firm.example|Subject=Signed Vendor NDA|MsgId=<mc-16@vendor-co.example>|SpamInfo=impersonation|TlsVer=TLSv1.3"
+  ]
+}

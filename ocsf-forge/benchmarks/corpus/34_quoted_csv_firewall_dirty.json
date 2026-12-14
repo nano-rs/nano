@@ -1,0 +1,25 @@
+{
+  "id": "quoted_csv_firewall_dirty",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "RFC 4180 CSV Firewall Export",
+  "description": "Headered RFC 4180 CSV firewall logs with embedded commas inside quoted strings, escaped double quotes (\"\"), empty trailing columns, IPv4 & IPv6 addresses, and allow/deny actions.",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp,device_host,src_ip,src_port,dst_ip,dst_port,protocol,action,rule_name,bytes_sent,bytes_recv,notes,extra_tag",
+    "2026-11-27T13:30:01Z,fw-csv-01,10.20.1.15,54120,198.51.100.42,443,TCP,allow,\"DMZ, Web Tier \"\"Primary\"\"\",1420,8920,\"HTTPS egress, verified\",prod",
+    "2026-11-27T13:30:05Z,fw-csv-01,203.0.113.88,49112,10.20.2.10,22,TCP,deny,\"Inbound \"\"Strict\"\", Block SSH\",64,0,\"Blocked, external scanner\",",
+    "2026-11-27T13:30:10Z,fw-csv-02,10.20.1.22,53100,192.0.2.53,53,UDP,allow,\"Corp DNS, Resolver\",96,210,,",
+    "2026-11-27T13:30:18Z,fw-csv-02,2001:db8:10::5,60111,2001:db8:20::80,443,TCP,allow,\"IPv6 \"\"Edge\"\", HTTPS\",512,4096,\"Dual-stack, OK\",ipv6",
+    "2026-11-27T13:30:25Z,fw-csv-01,203.0.113.55,44012,10.20.3.18,3389,TCP,drop,\"Block \"\"RDP\"\", Internet\",128,0,\"Policy drop, high risk\",alert",
+    "2026-11-27T13:30:32Z,fw-csv-01,10.20.4.12,55120,198.51.100.77,8443,TCP,allow,\"CI, Build Agents\",2048,16384,,ci",
+    "2026-11-27T13:30:40Z,fw-csv-02,10.20.9.33,50200,203.0.113.199,8080,TCP,block,\"Sinkhole, \"\"C2\"\" Feed\",192,0,\"Threat intel hit, auto-blocked\",ti"
+  ]
+}

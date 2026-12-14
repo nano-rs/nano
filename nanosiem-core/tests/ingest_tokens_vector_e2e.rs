@@ -16,7 +16,10 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const MIGRATION: &str = include_str!("../../migrations/postgres/290_ingest_tokens.sql");
+const MIGRATION: &str = concat!(
+    include_str!("../../migrations/postgres/290_ingest_tokens.sql"),
+    include_str!("../../migrations/postgres/416_ingest_token_direct_ocsf.sql"),
+);
 const APACHE: Uuid = Uuid::from_u128(0xa1);
 const FIREWALL: Uuid = Uuid::from_u128(0xf1);
 /// Vector re-reads the file every 2 s; allow a margin for the request path.

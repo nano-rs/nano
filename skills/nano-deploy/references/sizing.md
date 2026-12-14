@@ -1,6 +1,13 @@
 # Sizing
 
-Run the calculator and show its output to the operator:
+> **`nano/spool` (v2.6+):** For `nano/spool` + `nano/etch` deployments (single
+> node up to `100 GB/day` or Kubernetes `multivm` from `1 TB/day` to `20+ TB/day`
+> at `~4.2–6.1 vCPU` and `~5.3 GiB RAM` per TB/day with `84%–86%` native `.seg`
+> compression), use the verified `nano/spool` sizing tiers in
+> [nano-spool.md](nano-spool.md#verified-sizing-tiers-nanospool--nanoetch)
+> instead of the ClickHouse calculator below.
+
+Run the ClickHouse calculator and show its output to the operator:
 
 ```bash
 python3 scripts/size.py --eps <EPS> --retention-days <DAYS> --topology single|ha3|helm [--growth 1.5] [--avg-event-bytes 300|1000|2000] [--ingest-path raw|preshaped]

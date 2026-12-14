@@ -19,6 +19,45 @@ function filenameFromDisposition(response: Response, fallback: string): string {
   return disposition?.match(/filename="([^"]+)"/i)?.[1] ?? fallback;
 }
 
+const DATETIME_LOCAL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
+const HAS_TZ_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+/**
+ * Normalize an audit query timestamp (including HTML `datetime-local` values
+ * like `"2026-12-05T14:30"`, interpreted as UTC) into a strict UTC RFC3339
+ * string accepted by `chrono::DateTime<Utc>`.
+ */
+export function normalizeAuditTimestampUtc(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (HAS_TZ_RE.test(trimmed)) {
+    const parsed = new Date(trimmed);
+    return Number.isNaN(parsed.getTime()) ? undefined : trimmed;
+  }
+  if (DATETIME_LOCAL_RE.test(trimmed)) {
+    const parsed = new Date(`${trimmed}Z`);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+}
+
+/**
+ * Format an RFC3339 UTC timestamp (or partial `datetime-local` value) as
+ * `YYYY-MM-DDTHH:mm` in UTC for `<Input type="datetime-local">`.
+ */
+export function toDateTimeLocalUtc(value: string | undefined): string {
+  if (!value) return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)) return trimmed;
+  const iso = normalizeAuditTimestampUtc(trimmed);
+  if (!iso) return '';
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? '' : parsed.toISOString().slice(0, 16);
+}
+
 export class AuditApi {
   constructor(
     private request: <T>(endpoint: string, options?: RequestInit) => Promise<T>,
@@ -31,8 +70,10 @@ export class AuditApi {
     if (query.action) params.append('action', query.action);
     if (query.resource_type) params.append('resource_type', query.resource_type);
     if (query.source) params.append('source', query.source);
-    if (query.start_time) params.append('start_time', query.start_time);
-    if (query.end_time) params.append('end_time', query.end_time);
+    const startTime = normalizeAuditTimestampUtc(query.start_time);
+    const endTime = normalizeAuditTimestampUtc(query.end_time);
+    if (startTime) params.append('start_time', startTime);
+    if (endTime) params.append('end_time', endTime);
     if (query.success !== undefined) params.append('success', String(query.success));
     if (query.q) params.append('q', query.q);
     if (query.limit !== undefined) params.append('limit', String(query.limit));
@@ -54,8 +95,10 @@ export class AuditApi {
     if (query.action) params.append('action', query.action);
     if (query.resource_type) params.append('resource_type', query.resource_type);
     if (query.source) params.append('source', query.source);
-    if (query.start_time) params.append('start_time', query.start_time);
-    if (query.end_time) params.append('end_time', query.end_time);
+    const startTime = normalizeAuditTimestampUtc(query.start_time);
+    const endTime = normalizeAuditTimestampUtc(query.end_time);
+    if (startTime) params.append('start_time', startTime);
+    if (endTime) params.append('end_time', endTime);
     if (query.success !== undefined) params.append('success', String(query.success));
     if (query.q) params.append('q', query.q);
     params.append('format', query.format ?? 'csv');

@@ -254,22 +254,45 @@ impl ApiKeyService {
         let (Some(resolver), Some(owner_id)) = (&self.permission_resolver, key.created_by) else {
             return Ok(Vec::new());
         };
-        match self.repo.owner_status(owner_id).await? {
-            Some(status) if status == "active" => {}
+        let owner_gen = match self.repo.owner_status_and_generation(owner_id).await? {
+            Some((status, generation)) if status == "active" => Some(generation),
             _ => return Ok(Vec::new()),
-        }
+        };
         let owner = resolver
-            .resolve_checked(owner_id)
+            .resolve_checked_with_generation(owner_id, owner_gen)
             .await
             .map_err(|_| ApiKeyServiceError::OwnerPermissionsUnavailable)?;
         Ok(clamp_to_owner(&key.permissions, &owner, OwnerClampMode::Enforce).withheld)
     }
 
+    /// F-32 owner-status gate (pure, fail-closed): an owned key is allowed ONLY
+    /// when its owner exists with status `"active"` or `"system"`. Deleted
+    /// (`None`) or disabled/locked owners reject as [`ApiKeyServiceError::Disabled`].
+    /// Ownerless legacy keys (`created_by == None`) return `Ok(None)`.
+    fn verify_owner_status(
+        created_by: Option<Uuid>,
+        owner_status: Option<&str>,
+    ) -> Result<Option<&str>, ApiKeyServiceError> {
+        match created_by {
+            Some(_) => match owner_status {
+                Some(status) if status == "active" || status == "system" => Ok(Some(status)),
+                _ => Err(ApiKeyServiceError::Disabled),
+            },
+            None => Ok(None),
+        }
+    }
+
     /// NAN-5044: reconcile a validated key's stored permissions with its owner.
+    ///
+    /// `CP-10`: when `owner_authz_generation` was already fetched in the single
+    /// `LEFT JOIN users` candidate query, passes it directly into
+    /// `PermissionResolver::resolve_checked_with_generation` so a cache hit
+    /// requires zero extra DB round-trips while preserving NAN-3904 instant revocation.
     async fn effective_permissions(
         &self,
         api_key: &ApiKey,
         owner_status: Option<&str>,
+        owner_authz_generation: Option<i64>,
     ) -> Result<Vec<String>, ApiKeyServiceError> {
         let Some(resolver) = &self.permission_resolver else {
             return Ok(api_key.permissions.clone());
@@ -291,10 +314,13 @@ impl ApiKeyService {
             // Platform service account: no human to demote; stored set stands.
             return Ok(api_key.permissions.clone());
         }
-        let owner = resolver.resolve_checked(owner_id).await.map_err(|e| {
-            tracing::error!(api_key_id = %api_key.id, error = %e, "api-key owner permission resolution failed — failing closed");
-            ApiKeyServiceError::OwnerPermissionsUnavailable
-        })?;
+        let owner = resolver
+            .resolve_checked_with_generation(owner_id, owner_authz_generation)
+            .await
+            .map_err(|e| {
+                tracing::error!(api_key_id = %api_key.id, error = %e, "api-key owner permission resolution failed — failing closed");
+                ApiKeyServiceError::OwnerPermissionsUnavailable
+            })?;
         let mode = self.owner_clamp_mode().await;
         let outcome = clamp_to_owner(&api_key.permissions, &owner, mode);
         let changed = self
@@ -501,11 +527,16 @@ impl ApiKeyService {
             return Err(ApiKeyServiceError::InvalidFormat);
         }
 
-        // Candidate keys with a matching prefix (indexed lookup).
+        // Candidate keys with a matching prefix joined with owner status and
+        // `users.authz_generation` in a single Postgres round-trip (`CP-10`).
         let prefix = Self::extract_prefix(key);
-        let candidates = self.repo.list_candidates_by_prefix(&prefix).await?;
+        let candidates = self.repo.list_candidates_with_owner_by_prefix(&prefix).await?;
 
-        for (api_key, stored_digest) in candidates {
+        for candidate in candidates {
+            let api_key = candidate.key;
+            let stored_digest = candidate.key_digest;
+            let joined_owner_status = candidate.owner_status;
+            let joined_owner_gen = candidate.owner_authz_generation;
             // NAN-3798 port: a matching fast digest authenticates without
             // bcrypt. A missing or mismatched digest falls back to bcrypt, so a
             // stale digest can never authenticate anything.
@@ -549,32 +580,19 @@ impl ApiKeyService {
                     }
                 }
 
-                // F-32: reject the key when its OWNER is no longer active. The
-                // `enabled`/`expires_at` checks above never consulted the owning
-                // user, so a disabled user's API key worked forever. A `system`
-                // service account is exempt — those own non-interactive keys and
-                // legitimately have no `active` login status. FAIL CLOSED: a
-                // deleted owner (owner_status => None) or a PG error rejects the key.
-                //
-                // NULL created_by is only reachable now for genuine ownerless
-                // system/bootstrap keys: key-chaining propagates the human owner
-                // (api_keys handler) and delete_user removes a deleted user's keys
-                // (users repo), so the two paths that previously produced orphaned
-                // NULL-owner keys are closed. Pre-existing legacy NULL-owner keys
-                // should be audited separately (see the red-team handoff note).
-                let owner_status = match api_key.created_by {
-                    Some(owner_id) => match self.repo.owner_status(owner_id).await? {
-                        Some(status) if status == "active" || status == "system" => Some(status),
-                        _ => return Err(ApiKeyServiceError::Disabled),
-                    },
-                    None => None,
-                };
+                // F-32 + CP-10: reject the key when its OWNER is no longer active
+                // using the `owner_status` fetched by the single `LEFT JOIN users`
+                // query above. A `system` service account is exempt. FAIL CLOSED:
+                // a deleted owner (`owner_status == None`) rejects as disabled.
+                let owner_status =
+                    Self::verify_owner_status(api_key.created_by, joined_owner_status.as_deref())?;
 
-                // NAN-5044: the key runs with stored ∩ the owner's CURRENT
-                // permissions, so demoting the owner demotes the key on the
-                // next request (generation-checked cache, every replica).
+                // NAN-5044 + CP-10: the key runs with stored ∩ the owner's CURRENT
+                // permissions, reusing `joined_owner_gen` from the same query so a
+                // warm permission cache hit takes zero extra DB round-trips while
+                // honoring NAN-3904 instant revocation on generation bump.
                 let effective = self
-                    .effective_permissions(&api_key, owner_status.as_deref())
+                    .effective_permissions(&api_key, owner_status, joined_owner_gen)
                     .await?;
 
                 // Atomic increment — every authed call consumes a token
@@ -786,5 +804,90 @@ mod tests {
             &info,
             &["search:save", "search:share"]
         ));
+    }
+
+    #[test]
+    fn cp10_verify_owner_status_enforces_fail_closed_owner_gate() {
+        let owner = Some(Uuid::now_v7());
+        assert_eq!(
+            ApiKeyService::verify_owner_status(owner, Some("active")).unwrap(),
+            Some("active")
+        );
+        assert_eq!(
+            ApiKeyService::verify_owner_status(owner, Some("system")).unwrap(),
+            Some("system")
+        );
+        assert!(matches!(
+            ApiKeyService::verify_owner_status(owner, Some("disabled")),
+            Err(ApiKeyServiceError::Disabled)
+        ));
+        assert!(matches!(
+            ApiKeyService::verify_owner_status(owner, Some("locked")),
+            Err(ApiKeyServiceError::Disabled)
+        ));
+        // Deleted owner (LEFT JOIN yields NULL status): fail closed!
+        assert!(matches!(
+            ApiKeyService::verify_owner_status(owner, None),
+            Err(ApiKeyServiceError::Disabled)
+        ));
+        // Ownerless legacy key: no owner row to check.
+        assert_eq!(
+            ApiKeyService::verify_owner_status(None, None).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn cp10_effective_permissions_reuses_joined_authz_generation_and_clamps_on_bump() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nanosiem:nanosiem@127.0.0.1:9/nanosiem")
+            .expect("build lazy pool");
+        let perm_resolver = crate::auth::PermissionResolver::new(pool.clone());
+        let owner_id = Uuid::now_v7();
+        perm_resolver.insert_cached_for_test(
+            owner_id,
+            vec!["search:execute".to_string()],
+            Some(11),
+        );
+        let svc = ApiKeyService::new(
+            ApiKeyRepository::new(pool.clone()),
+            RateLimitRepository::new(pool),
+        )
+        .with_permission_resolver(perm_resolver);
+        // Pre-seed clamp mode cache to Enforce so no DB query is needed for system_settings either.
+        *svc.clamp_mode.lock().unwrap() = Some((std::time::Instant::now(), OwnerClampMode::Enforce));
+
+        let key = ApiKey {
+            id: Uuid::now_v7(),
+            name: "ci-key".to_string(),
+            description: None,
+            key_hash: "$2b$12$unused".to_string(),
+            key_prefix: "abcdefgh".to_string(),
+            permissions: vec!["search:execute".to_string(), "admin:manage".to_string()],
+            enabled: true,
+            expires_at: None,
+            rate_limit: None,
+            last_used_at: None,
+            last_used_ip: None,
+            created_by: Some(owner_id),
+            created_at: Utc::now(),
+        };
+
+        // Joined generation matches warm cache: zero PG round-trips, clamps `admin:manage` away.
+        let effective = svc
+            .effective_permissions(&key, Some("active"), Some(11))
+            .await
+            .expect("warm owner cache with matching joined generation must not touch Postgres");
+        assert_eq!(effective, vec!["search:execute".to_string()]);
+
+        // Bumped joined generation invalidates cache immediately and fails closed (503).
+        let bumped = svc
+            .effective_permissions(&key, Some("active"), Some(12))
+            .await;
+        assert!(
+            matches!(bumped, Err(ApiKeyServiceError::OwnerPermissionsUnavailable)),
+            "bumped generation must miss cache and fail closed on unreachable Postgres"
+        );
     }
 }

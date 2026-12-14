@@ -12,15 +12,16 @@ use axum::{
 use std::collections::BTreeSet;
 use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, MARKETPLACE_CONFIGURED, MARKETPLACE_INSTALLED,
-    MARKETPLACE_REPO_CREATED, MARKETPLACE_REPO_SYNCED, MARKETPLACE_REPO_UPDATED,
-    MARKETPLACE_SYNC_TRIGGERED, MARKETPLACE_UNINSTALLED, MARKETPLACE_UPDATED,
+    MARKETPLACE_REPO_CREATED, MARKETPLACE_REPO_DELETED, MARKETPLACE_REPO_SYNCED,
+    MARKETPLACE_REPO_UPDATED, MARKETPLACE_SYNC_TRIGGERED, MARKETPLACE_UNINSTALLED,
+    MARKETPLACE_UPDATED,
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::marketplace::{
-    ArtifactCoverage, CatalogFilter, CatalogStats, CollectorManifestFields, ConfigureRequest,
-    CoverageState, CreateMarketplaceRepo, CredentialFieldDef, EnrichmentMarketplaceRepo,
-    EnrichmentStatus,
-    InstallRequest, MarketplaceCatalogEntry, MarketplaceCoverage, MarketplaceCoverageService,
+    load_covered_provider_slugs, partition_recommended_providers, ArtifactCoverage, CatalogFilter,
+    CatalogStats, CollectorManifestFields, ConfigureRequest, CoverageState, CreateMarketplaceRepo,
+    CredentialFieldDef, EnrichmentMarketplaceRepo, EnrichmentStatus, InstallRequest,
+    MarketplaceCatalogEntry, MarketplaceCoverage, MarketplaceCoverageService,
     MarketplaceInstallService, MarketplaceManifest, MarketplaceRepository,
     MarketplaceSyncService, RepoBrowseEntry, UpdateMarketplaceRepo,
 };
@@ -392,6 +393,19 @@ pub async fn configure_enrichment(
                 .await
             {
                 tracing::warn!(enrichment_id = %ce_id, error = %e, "Failed to propagate enabled flag to custom_enrichments");
+            }
+            if !enabled {
+                let data_dir = state
+                    .nano_ocsf
+                    .as_ref()
+                    .map(|n| n.store().data_dir().to_path_buf());
+                nanosiem_core::enrichment::nano_feeds::cleanup_custom_enrichment_feed_nanostore(
+                    &state.pool,
+                    None,
+                    data_dir.as_deref(),
+                    *ce_id,
+                )
+                .await;
             }
         }
     }
@@ -841,12 +855,23 @@ pub async fn update_repo(
 pub async fn delete_repo(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<MessageResponse>, ApiError> {
     ensure_permission(&auth, permissions::ENRICHMENTS_CONFIGURE)?;
 
     let repo = MarketplaceRepository::new(state.pool.clone());
     repo.delete_repo(*id).await?;
+
+    state.emit_audit(
+        AuditEvent::builder(AuditSource::Marketplace, MARKETPLACE_REPO_DELETED)
+            .actor(Some(auth.user_id()), None)
+            .api_key(auth.api_key_id, auth.api_key_name.clone())
+            .resource("marketplace_repo", Some(*id), None)
+            .client_context(&client)
+            .build(),
+    );
+
     Ok(Json(MessageResponse {
         message: "Repository deleted".to_string(),
     }))
@@ -949,6 +974,35 @@ pub async fn get_coverage(
 ) -> Result<Json<MarketplaceCoverage>, ApiError> {
     let denied_sources = authorize_coverage(&auth)?;
 
+    if state.nano_ocsf.is_some() || nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode() {
+        // Mythos f027 review: scope coverage counts to the caller's tenant and
+        // bypass the tenant-unkeyed coverage cache for explicit-tenant callers.
+        let explicit_tenant = auth.explicit_tenant_id();
+        if explicit_tenant.is_none() {
+            if let Some(cached) = state.marketplace_coverage_cache.get(&denied_sources).await {
+                return Ok(Json(cached));
+            }
+        }
+        let scoped_nano = state
+            .nano_ocsf
+            .as_ref()
+            .map(|nano| nano.for_tenant(explicit_tenant.clone()));
+        let coverage = compute_nano_marketplace_coverage(
+            &state.pool,
+            scoped_nano.as_ref(),
+            &denied_sources,
+            chrono::Utc::now(),
+        )
+        .await?;
+        if explicit_tenant.is_none() {
+            state
+                .marketplace_coverage_cache
+                .set(&denied_sources, &coverage)
+                .await;
+        }
+        return Ok(Json(coverage));
+    }
+
     let svc = build_coverage_service(&state, denied_sources);
     let coverage = svc.compute().await?;
     Ok(Json(coverage))
@@ -974,9 +1028,137 @@ pub async fn refresh_coverage(
 ) -> Result<Json<MarketplaceCoverage>, ApiError> {
     let denied_sources = authorize_coverage(&auth)?;
 
+    if state.nano_ocsf.is_some() || nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode() {
+        // Mythos f027 review: scope refreshed coverage counts to caller tenant.
+        let explicit_tenant = auth.explicit_tenant_id();
+        if explicit_tenant.is_none() {
+            state
+                .marketplace_coverage_cache
+                .invalidate(&denied_sources)
+                .await;
+        }
+        let scoped_nano = state
+            .nano_ocsf
+            .as_ref()
+            .map(|nano| nano.for_tenant(explicit_tenant.clone()));
+        let coverage = compute_nano_marketplace_coverage(
+            &state.pool,
+            scoped_nano.as_ref(),
+            &denied_sources,
+            chrono::Utc::now(),
+        )
+        .await?;
+        if explicit_tenant.is_none() {
+            state
+                .marketplace_coverage_cache
+                .set(&denied_sources, &coverage)
+                .await;
+        }
+        return Ok(Json(coverage));
+    }
+
     let svc = build_coverage_service(&state, denied_sources);
     let coverage = svc.refresh().await?;
     Ok(Json(coverage))
+}
+
+/// Compute [`MarketplaceCoverage`] directly from nanostore + Postgres (zero ClickHouse).
+async fn compute_nano_marketplace_coverage(
+    pool: &sqlx::PgPool,
+    nano: Option<&std::sync::Arc<nanosiem_search::NanoOcsfBackend>>,
+    denied_sources: &BTreeSet<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<MarketplaceCoverage, ApiError> {
+    let installed = load_covered_provider_slugs(pool).await?;
+
+    let (counts, telemetry_available) = if let Some(nano) = nano {
+        let scope = nanosiem_core::auth::ScopeSet::from_denied(denied_sources.clone());
+        let counts = nano
+            .marketplace_coverage_counts(&scope, now)
+            .await
+            .map_err(|e| ApiError::InternalError(format!("nano-ocsf coverage failed: {e}")))?;
+        (counts, true)
+    } else {
+        (
+            nanosiem_search::nano_ocsf::stragglers::NanoMarketplaceCoverageCounts::default(),
+            false,
+        )
+    };
+
+    Ok(project_nano_marketplace_coverage_with_telemetry(
+        &counts,
+        &installed,
+        now,
+        telemetry_available,
+    ))
+}
+
+/// Pure projection from nanostore artifact counts + covered providers into [`MarketplaceCoverage`].
+pub(crate) fn project_nano_marketplace_coverage(
+    counts: &nanosiem_search::nano_ocsf::stragglers::NanoMarketplaceCoverageCounts,
+    installed: &[(String, String)],
+    now: chrono::DateTime<chrono::Utc>,
+) -> MarketplaceCoverage {
+    project_nano_marketplace_coverage_with_telemetry(counts, installed, now, true)
+}
+
+pub(crate) fn project_nano_marketplace_coverage_with_telemetry(
+    counts: &nanosiem_search::nano_ocsf::stragglers::NanoMarketplaceCoverageCounts,
+    installed: &[(String, String)],
+    now: chrono::DateTime<chrono::Utc>,
+    telemetry_available: bool,
+) -> MarketplaceCoverage {
+    const ARTIFACTS: &[(&str, &str, &[&str])] = &[
+        ("ip", "IP addresses", &["abuseipdb", "greynoise", "virustotal", "ipinfo_lite", "tor-exit-nodes"]),
+        ("domain", "Domains & URLs", &["virustotal", "urlhaus", "threatfox"]),
+        ("hash", "File hashes", &["virustotal", "malwarebazaar", "threatfox"]),
+        ("user", "Users & identity", &["okta", "entra-id", "google-workspace", "active-directory", "workday"]),
+        ("asset", "Assets & hosts", &["active-directory"]),
+        ("asn", "ASN & geolocation", &["ipinfo_lite", "shodan"]),
+    ];
+
+    let artifacts = ARTIFACTS
+        .iter()
+        .map(|(id, label, recommended)| {
+            let (total, enriched) = match *id {
+                "ip" => (counts.ip_total, counts.ip_enriched),
+                "domain" => (counts.domain_total, counts.domain_enriched),
+                "hash" => (counts.hash_total, counts.hash_enriched),
+                "user" => (counts.user_total, counts.user_enriched),
+                "asset" => (counts.asset_total, counts.asset_enriched),
+                "asn" => (counts.asn_total, counts.asn_enriched),
+                _ => (0, 0),
+            };
+            let pct = if total == 0 {
+                0
+            } else {
+                ((enriched as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8
+            };
+            let state = if pct >= 75 {
+                CoverageState::Good
+            } else if pct >= 30 {
+                CoverageState::Partial
+            } else {
+                CoverageState::Gap
+            };
+            let (have, missing) = partition_recommended_providers(recommended, installed);
+            ArtifactCoverage {
+                id: (*id).to_string(),
+                label: (*label).to_string(),
+                pct,
+                state,
+                have,
+                missing,
+                measured: telemetry_available && total > 0,
+            }
+        })
+        .collect();
+
+    MarketplaceCoverage {
+        artifacts,
+        computed_at: now,
+        telemetry_available,
+    }
 }
 
 /// Coverage reads live log data as well as marketplace metadata. Require both
@@ -1091,6 +1273,91 @@ mod coverage_authz_tests {
                 ["restricted"].into_iter().map(str::to_string).collect()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn nano_ocsf_marketplace_coverage_computes_real_percentages_with_rbac() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("nano_mkt_cov_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let ts = (now - Duration::minutes(10)).timestamp_millis();
+
+        let mk = |st: &str, payload: serde_json::Value, rand: u64| OcsfRecord {
+            id: mint_uuidv8(ts, 4001, 1, rand),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 3,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: deterministic_source_type_id(st),
+            source_type: st.to_string(),
+            wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("mk.seg"),
+            vec![
+                mk(
+                    "firewall",
+                    json!({
+                        "class_uid": 4001,
+                        "src_endpoint": { "ip": "8.8.8.8", "location": { "country": "US" }, "autonomous_system": { "number": 15169 } },
+                        "actor": { "user": { "name": "alice", "email_addr": "alice@corp.io" } }
+                    }),
+                    1,
+                ),
+                mk(
+                    "restricted_src",
+                    json!({
+                        "class_uid": 4001,
+                        "src_endpoint": { "ip": "1.2.3.4" }
+                    }),
+                    2,
+                ),
+            ],
+            WriterConfig {
+                segment_id: "mk".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "mk.seg".into(), "l0"), None)
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let restricted = ScopeSet::from_denied(["restricted_src".to_string()].into_iter().collect());
+        let counts = nano
+            .marketplace_coverage_counts(&restricted, now)
+            .await
+            .unwrap();
+        let installed = vec![("ipinfo_lite".to_string(), "IPinfo Lite".to_string())];
+        let cov = project_nano_marketplace_coverage(&counts, &installed, now);
+
+        assert!(cov.telemetry_available);
+        let ip = cov.artifacts.iter().find(|a| a.id == "ip").unwrap();
+        assert_eq!(ip.pct, 100);
+        assert_eq!(ip.state, CoverageState::Good);
+        assert!(ip.measured);
+        assert!(ip.have.contains(&"IPinfo Lite".to_string()));
+
+        let asn = cov.artifacts.iter().find(|a| a.id == "asn").unwrap();
+        assert_eq!(asn.pct, 100);
+        assert!(asn.measured);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

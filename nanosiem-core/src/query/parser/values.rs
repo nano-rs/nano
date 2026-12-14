@@ -228,6 +228,67 @@ pub(crate) fn escaped_segment_len(s: &str) -> usize {
     len
 }
 
+/// Like [`escaped_segment_len`], for a segment under `unmapped.`: vendor keys there keep their
+/// own spelling, and Kubernetes labels carry `/` and `-` (`unmapped.kubernetes.labels.
+/// app.kubernetes.io/managed-by`). A `/` or `-` belongs to the key only when a letter or `_`
+/// follows it, so `unmapped.a / 2` and `unmapped.a-1` still read as arithmetic (R3-a4-10).
+pub(crate) fn unmapped_segment_len(s: &str) -> usize {
+    let mut len = escaped_segment_len(s);
+    while len > 0 {
+        let rest = &s[len..];
+        let mut chars = rest.chars();
+        match (chars.next(), chars.next()) {
+            // `unmapped.a-unmapped.b` stays a subtraction of two fields.
+            (Some('/' | '-'), Some(c))
+                if (c.is_alphabetic() || c == '_') && !rest[1..].starts_with("unmapped.") =>
+            {
+                let more = escaped_segment_len(&rest[1..]);
+                if more == 0 {
+                    break;
+                }
+                len += 1 + more;
+            }
+            _ => break,
+        }
+    }
+    len
+}
+
+/// Parse a double-quoted path segment directly glued after a dot under `unmapped.`
+/// (e.g. `unmapped.kubernetes.labels."app.kubernetes.io/name"`), mirroring
+/// `nano-spool/src/query/npl.rs` (R3-a4-10).
+///
+/// The caller MUST ensure `input` starts directly with `"` (no whitespace between `.` and `"`)
+/// so string concatenation (`unmapped.host . " suffix"`) is never misparsed as a field segment.
+fn parse_glued_quoted_unmapped_segment(input: &str) -> Option<(String, &str)> {
+    let mut chars = input.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut seg = String::new();
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            '"' => {
+                if seg.is_empty() {
+                    return None;
+                }
+                return Some((seg, &input[idx + 1..]));
+            }
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    'n' => seg.push('\n'),
+                    't' => seg.push('\t'),
+                    'r' => seg.push('\r'),
+                    other => seg.push(other),
+                }
+            }
+            other => seg.push(other),
+        }
+    }
+    None
+}
+
 /// Parse field name (supports dot notation and metadata_ prefix)
 pub(crate) fn field_name(input: &str) -> ParseResult<'_, String> {
     // Parse initial field name (letters/underscore, then alphanumeric/underscore)
@@ -254,12 +315,40 @@ pub(crate) fn field_name(input: &str) -> ParseResult<'_, String> {
     }
 
     // Handle dots for nested fields (e.g., user.name)
-    // But stop if dot is followed by a quote (string concatenation)
+    // But stop if dot is followed by a quote (string concatenation), EXCEPT for a
+    // glued double-quoted key segment under `unmapped.` (`unmapped.labels."app.kubernetes.io/name"`).
     loop {
         // Check if we have a dot
         if remaining.starts_with('.') {
             // Peek at what comes after the dot
             let after_dot = &remaining[1..];
+            let is_unmapped = field == "unmapped" || field.starts_with("unmapped.");
+
+            if is_unmapped && after_dot.starts_with('"') {
+                if let Some((seg, rest_after)) = parse_glued_quoted_unmapped_segment(after_dot) {
+                    // Fable P2 #7: Do NOT fold a glued `."..."` into the field path when another
+                    // `.` concatenation operator follows it (e.g.
+                    // `eval key = unmapped.vendor.":".unmapped.product` or `unmapped.vendor."x"."y"`).
+                    // Keep `unmapped."a.b".sub` (direct unquoted child key under root `unmapped`)
+                    // and leaf quoted segments (`unmapped."foo.bar"`, `unmapped.vendor."foo/bar"`,
+                    // `unmapped."a:b"=1`) working cleanly.
+                    let rest_trimmed = rest_after.trim_start();
+                    let followed_by_concat = rest_trimmed.starts_with('.')
+                        && (field != "unmapped"
+                            || !rest_after.starts_with('.')
+                            || rest_after[1..].trim_start().starts_with('"')
+                            || rest_after[1..].trim_start().starts_with('\'')
+                            || rest_after[1..].starts_with("unmapped."));
+                    if !followed_by_concat {
+                        field.push('.');
+                        field.push_str(&seg);
+                        remaining = rest_after;
+                        continue;
+                    }
+                }
+                break;
+            }
+
             let trimmed = after_dot.trim_start();
 
             // Stop if dot is followed by a quote (concatenation operator)
@@ -268,7 +357,11 @@ pub(crate) fn field_name(input: &str) -> ParseResult<'_, String> {
             }
 
             // Try to parse the next field segment
-            let len = escaped_segment_len(after_dot);
+            let len = if is_unmapped {
+                unmapped_segment_len(after_dot)
+            } else {
+                escaped_segment_len(after_dot)
+            };
             if len > 0 {
                 field.push('.');
                 field.push_str(&after_dot[..len]);
@@ -311,10 +404,35 @@ pub(crate) fn field_name_with_wildcard(input: &str) -> ParseResult<'_, String> {
     )
     .parse(input)?;
     // NAN-5849: `~0` / `~1` escapes, see `escaped_segment_len`.
+    // Also supports glued quoted segments under `unmapped.` (`unmapped.labels."app.kubernetes.io/name"`).
     let mut field = head;
     let mut rest = rest;
     loop {
-        let len = escaped_segment_len(rest);
+        if field.starts_with("unmapped.") && field.ends_with('.') && rest.starts_with('"') {
+            if let Some((seg, rest_after)) = parse_glued_quoted_unmapped_segment(rest) {
+                field.push_str(&seg);
+                rest = rest_after;
+                continue;
+            }
+            break;
+        }
+        if (field == "unmapped" || field.starts_with("unmapped."))
+            && !field.ends_with('.')
+            && rest.starts_with(".\"")
+        {
+            if let Some((seg, rest_after)) = parse_glued_quoted_unmapped_segment(&rest[1..]) {
+                field.push('.');
+                field.push_str(&seg);
+                rest = rest_after;
+                continue;
+            }
+            break;
+        }
+        let len = if field == "unmapped" || field.starts_with("unmapped.") {
+            unmapped_segment_len(rest)
+        } else {
+            escaped_segment_len(rest)
+        };
         let tail = rest[len..]
             .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '*'))
             .unwrap_or(rest.len() - len);

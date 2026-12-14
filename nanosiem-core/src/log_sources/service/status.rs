@@ -50,4 +50,31 @@ impl LogSourceService {
             self.disable(id).await
         }
     }
+
+    /// Activate a log source directly in PostgreSQL after a live `ocsf-forge`
+    /// promotion (zero Vector): flips `lifecycle_status = 'active'`,
+    /// `deployed = true`, `enabled = true`, `deployed_at = NOW()`, marks it
+    /// validated, and stores the promoted VRL/parser code in `parser_vrl`.
+    ///
+    /// Refuses enrichment sources and enforces the data-source tier cap when
+    /// transitioning a `draft` source to `active` so forged drafts cannot
+    /// bypass tenant source limits.
+    pub async fn activate_forged(
+        &self,
+        id: Uuid,
+        parser_vrl: Option<&str>,
+    ) -> Result<LogSource, LogSourceServiceError> {
+        let current = self.repository().find_by_id(id).await?;
+        if current.kind == "enrichment" {
+            return Err(LogSourceServiceError::InvalidSourceType(
+                "enrichment log sources cannot be auto-activated by Parser Forge".to_string(),
+            ));
+        }
+        if current.lifecycle_status == "draft" {
+            if let Err(err) = self.enforce_data_source_limit().await {
+                return Err(LogSourceServiceError::DeploymentFailed(err.to_string()));
+            }
+        }
+        Ok(self.repository().activate_forged(id, parser_vrl).await?)
+    }
 }

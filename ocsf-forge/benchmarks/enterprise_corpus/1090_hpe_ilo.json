@@ -1,0 +1,25 @@
+{
+  "id": "hpe_ilo",
+  "category": "gsec_w9_security_infra",
+  "vendor": "HPE ILO",
+  "description": "Google SecOps [HPE_ILO] (SYSLOG) — HPE Integrated Lights-Out (iLO) server OOB management syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 20:00:05 ilo-srv01.corp.internal iLO: 2026-11-15T20:00:05Z Host=ilo-srv01.corp.internal User=a.morgan SrcIP=10.30.1.22 Action=\"Browser login\" Result=Success Message=\"Browser login via HTTPS\"",
+    "<134>Nov 16 20:07:18 ilo-srv02.corp.internal iLO: 2026-11-16T20:07:18Z Host=ilo-srv02.corp.internal User=b.patel SrcIP=10.34.2.55 Action=\"SSH login\" Result=Success Message=\"SSH session established\"",
+    "<134>Nov 17 20:14:31 ilo-srv03.corp.internal iLO: 2026-11-17T20:14:31Z Host=ilo-srv03.corp.internal User=c.rivera SrcIP=10.40.8.23 Action=\"Browser login\" Result=Failure Message=\"Unauthorized login attempt via HTTPS\"",
+    "<134>Nov 18 20:21:44 ilo-srv04.corp.internal iLO: 2026-11-18T20:21:44Z Host=ilo-srv04.corp.internal User=d.kim SrcIP=10.44.2.18 Action=\"Virtual Media\" Result=Success Message=\"Mounted ISO image via Remote Console\"",
+    "<134>Nov 19 20:28:57 ilo-srv05.corp.internal iLO: 2026-11-19T20:28:57Z Host=ilo-srv05.corp.internal User=e.vance SrcIP=10.50.2.14 Action=\"Server Power\" Result=Success Message=\"Host server cold boot initiated\"",
+    "<134>Nov 15 20:35:11 ilo-srv06.corp.internal iLO: 2026-11-15T20:35:11Z Host=ilo-srv06.corp.internal User=f.okonkwo SrcIP=10.60.4.12 Action=\"User Admin\" Result=Success Message=\"Modified iLO user account privileges\"",
+    "<134>Nov 16 20:42:24 ilo-srv07.corp.internal iLO: 2026-11-16T20:42:24Z Host=ilo-srv07.corp.internal User=g.chen SrcIP=10.64.9.31 Action=\"Firmware Update\" Result=Success Message=\"Updated iLO 6 firmware to v1.62\""
+  ]
+}

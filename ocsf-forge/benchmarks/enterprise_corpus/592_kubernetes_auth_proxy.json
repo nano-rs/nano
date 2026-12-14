@@ -1,0 +1,25 @@
+{
+  "id": "kubernetes_auth_proxy",
+  "category": "gsec_w5_k8s_container",
+  "vendor": "Kubernetes Auth Proxy",
+  "description": "Google SecOps [KUBERNETES_AUTH_PROXY] (JSON) — Kubernetes Auth Proxy / kube-rbac-proxy authorization decision JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3003,
+    4002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-12T08:14:22.142Z\",\"level\":\"info\",\"component\":\"kube-rbac-proxy\",\"msg\":\"RBAC subjectaccessreview allowed\",\"client_ip\":\"10.20.1.15\",\"user\":\"alice.chen@acme.example\",\"groups\":[\"system:authenticated\",\"sre-platform\"],\"method\":\"GET\",\"path\":\"/metrics\",\"status\":200,\"allowed\":true,\"latency_ms\":4,\"namespace\":\"monitoring\",\"service\":\"prometheus-k8s\",\"upstream\":\"127.0.0.1:9090\"}",
+    "{\"timestamp\":\"2026-11-14T11:37:05.819Z\",\"level\":\"warn\",\"component\":\"kube-rbac-proxy\",\"msg\":\"RBAC subjectaccessreview denied\",\"client_ip\":\"203.0.113.27\",\"user\":\"bob.patel@acme.example\",\"groups\":[\"system:authenticated\",\"sre-platform\"],\"method\":\"POST\",\"path\":\"/api/v1/namespaces/prod/pods\",\"status\":403,\"allowed\":false,\"latency_ms\":7,\"namespace\":\"monitoring\",\"service\":\"prometheus-k8s\",\"upstream\":\"127.0.0.1:9090\"}",
+    "{\"timestamp\":\"2026-11-15T14:22:41.304Z\",\"level\":\"info\",\"component\":\"kube-rbac-proxy\",\"msg\":\"RBAC subjectaccessreview allowed\",\"client_ip\":\"10.20.4.42\",\"user\":\"carol.kim@acme.example\",\"groups\":[\"system:authenticated\",\"sre-platform\"],\"method\":\"GET\",\"path\":\"/api/v1/nodes\",\"status\":200,\"allowed\":true,\"latency_ms\":10,\"namespace\":\"monitoring\",\"service\":\"prometheus-k8s\",\"upstream\":\"127.0.0.1:9090\"}",
+    "{\"timestamp\":\"2026-11-17T16:48:19.651Z\",\"level\":\"warn\",\"component\":\"kube-rbac-proxy\",\"msg\":\"Bearer token expired\",\"client_ip\":\"198.51.100.88\",\"user\":\"dave.okafor@acme.example\",\"groups\":[\"system:authenticated\",\"sre-platform\"],\"method\":\"GET\",\"path\":\"/debug/pprof/\",\"status\":401,\"allowed\":false,\"latency_ms\":13,\"namespace\":\"monitoring\",\"service\":\"prometheus-k8s\",\"upstream\":\"127.0.0.1:9090\"}",
+    "{\"timestamp\":\"2026-11-19T09:05:33.092Z\",\"level\":\"info\",\"component\":\"kube-rbac-proxy\",\"msg\":\"RBAC subjectaccessreview allowed\",\"client_ip\":\"172.16.12.19\",\"user\":\"elena.rossi@acme.example\",\"groups\":[\"system:authenticated\",\"sre-platform\"],\"method\":\"PUT\",\"path\":\"/apis/monitoring.coreos.com/v1/prometheusrules\",\"status\":200,\"allowed\":true,\"latency_ms\":16,\"namespace\":\"monitoring\",\"service\":\"prometheus-k8s\",\"upstream\":\"127.0.0.1:9090\"}",
+    "{\"timestamp\":\"2026-11-21T19:51:12.488Z\",\"level\":\"warn\",\"component\":\"kube-rbac-proxy\",\"msg\":\"Forbidden by kube-rbac-proxy\",\"client_ip\":\"192.0.2.163\",\"user\":\"frank.silva@acme.example\",\"groups\":[\"system:authenticated\",\"sre-platform\"],\"method\":\"DELETE\",\"path\":\"/api/v1/namespaces/prod/secrets/tls-cert\",\"status\":403,\"allowed\":false,\"latency_ms\":19,\"namespace\":\"monitoring\",\"service\":\"prometheus-k8s\",\"upstream\":\"127.0.0.1:9090\"}",
+    "{\"timestamp\":\"2026-11-24T22:18:47.915Z\",\"level\":\"info\",\"component\":\"kube-rbac-proxy\",\"msg\":\"Health check allowed\",\"client_ip\":\"10.24.6.103\",\"user\":\"grace.wu@acme.example\",\"groups\":[\"system:authenticated\",\"sre-platform\"],\"method\":\"GET\",\"path\":\"/healthz\",\"status\":200,\"allowed\":true,\"latency_ms\":22,\"namespace\":\"monitoring\",\"service\":\"prometheus-k8s\",\"upstream\":\"127.0.0.1:9090\"}"
+  ]
+}

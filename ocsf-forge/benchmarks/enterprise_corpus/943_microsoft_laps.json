@@ -1,0 +1,26 @@
+{
+  "id": "microsoft_laps",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Windows Local Administrator Password Solution",
+  "description": "Google SecOps [MICROSOFT_LAPS] (JSON) — Windows Local Administrator Password Solution (LAPS) Operational event log JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"EventTime\":\"2026-11-17T12:05:14.212Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Microsoft-Windows-LAPS/Operational\",\"EventID\":10018,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-LAPS\",\"ComputerName\":\"WKS-FIN-042.corp.internal\",\"TargetAccount\":\"LocalAdmin\",\"ActorUser\":\"CORP\\\\helpdesk_adm\",\"SourceIP\":\"10.10.2.31\",\"Action\":\"PasswordRead\",\"DirectoryType\":\"ActiveDirectory\",\"Encrypted\":true,\"Message\":\"LAPS encrypted password was read from Active Directory for WKS-FIN-042\"}",
+    "{\"EventTime\":\"2026-11-17T12:13:29.405Z\",\"Hostname\":\"WKS-ENG-074.corp.internal\",\"Channel\":\"Microsoft-Windows-LAPS/Operational\",\"EventID\":10004,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-LAPS\",\"ComputerName\":\"WKS-ENG-074.corp.internal\",\"TargetAccount\":\"LocalAdmin\",\"ActorUser\":\"NT AUTHORITY\\\\SYSTEM\",\"SourceIP\":\"10.20.7.74\",\"Action\":\"PasswordRotated\",\"DirectoryType\":\"ActiveDirectory\",\"Encrypted\":true,\"Message\":\"Windows LAPS successfully rotated and backed up LocalAdmin password to AD\"}",
+    "{\"EventTime\":\"2026-11-17T12:22:08.814Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Microsoft-Windows-LAPS/Operational\",\"EventID\":10023,\"Severity\":\"WARNING\",\"ProviderName\":\"Microsoft-Windows-LAPS\",\"ComputerName\":\"SRV-APP-04.corp.internal\",\"TargetAccount\":\"LocalAdmin\",\"ActorUser\":\"CORP\\\\d.brooks\",\"SourceIP\":\"10.10.4.41\",\"Action\":\"PasswordReadDenied\",\"DirectoryType\":\"ActiveDirectory\",\"Encrypted\":true,\"Message\":\"Unauthorized read attempt on msLAPS-EncryptedPassword attribute denied\"}",
+    "{\"EventTime\":\"2026-11-17T12:30:41.119Z\",\"Hostname\":\"DC02.corp.internal\",\"Channel\":\"Microsoft-Windows-LAPS/Operational\",\"EventID\":10025,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-LAPS\",\"ComputerName\":\"DC02.corp.internal\",\"TargetAccount\":\"DSRM_Admin\",\"ActorUser\":\"NT AUTHORITY\\\\SYSTEM\",\"SourceIP\":\"10.10.1.11\",\"Action\":\"DsrmPasswordBackup\",\"DirectoryType\":\"ActiveDirectory\",\"Encrypted\":true,\"Message\":\"Directory Services Restore Mode password rotated and stored encrypted\"}",
+    "{\"EventTime\":\"2026-11-17T12:39:19.602Z\",\"Hostname\":\"WKS-HR-018.corp.internal\",\"Channel\":\"Microsoft-Windows-LAPS/Operational\",\"EventID\":10031,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-LAPS\",\"ComputerName\":\"WKS-HR-018.corp.internal\",\"TargetAccount\":\"LocalAdmin\",\"ActorUser\":\"NT AUTHORITY\\\\SYSTEM\",\"SourceIP\":\"10.22.1.18\",\"Action\":\"PostAuthReset\",\"DirectoryType\":\"ActiveDirectory\",\"Encrypted\":true,\"Message\":\"Post-authentication reset triggered after LocalAdmin interactive logon\"}",
+    "{\"EventTime\":\"2026-11-17T12:47:55.908Z\",\"Hostname\":\"WKS-OPS-033.corp.internal\",\"Channel\":\"Microsoft-Windows-LAPS/Operational\",\"EventID\":10042,\"Severity\":\"ERROR\",\"ProviderName\":\"Microsoft-Windows-LAPS\",\"ComputerName\":\"WKS-OPS-033.corp.internal\",\"TargetAccount\":\"LocalAdmin\",\"ActorUser\":\"NT AUTHORITY\\\\SYSTEM\",\"SourceIP\":\"10.21.3.33\",\"Action\":\"BackupFailed\",\"DirectoryType\":\"ActiveDirectory\",\"Encrypted\":true,\"Message\":\"Windows LAPS failed to back up new password due to DC connectivity timeout\"}",
+    "{\"EventTime\":\"2026-11-17T12:56:32.331Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Microsoft-Windows-LAPS/Operational\",\"EventID\":10018,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-LAPS\",\"ComputerName\":\"SRV-FILE-02.corp.internal\",\"TargetAccount\":\"LocalAdmin\",\"ActorUser\":\"CORP\\\\sec_responder\",\"SourceIP\":\"10.10.2.18\",\"Action\":\"PasswordRead\",\"DirectoryType\":\"ActiveDirectory\",\"Encrypted\":true,\"Message\":\"Emergency break-glass LAPS password retrieval for incident response\"}"
+  ]
+}

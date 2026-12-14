@@ -67,7 +67,7 @@ vi.mock('@/enterprise/contexts/NotebookContext', () => ({
   useNotebookCapture: () => ({ captureSearch: vi.fn(), isActive: false, addEntityToNotebook: vi.fn(), addEntitiesToNotebook: vi.fn() }),
 }));
 vi.mock('@/enterprise/hooks/use-melod-job', () => ({ useMelodJob: () => ({}) }));
-vi.mock('@/hooks/use-capabilities', () => ({ useCapabilities: () => ({ capabilities: { melod: false, edition: 'enterprise' } }) }));
+vi.mock('@/hooks/use-capabilities', () => ({ useCapabilities: () => ({ capabilities: { melod: true, edition: 'enterprise' } }) }));
 vi.mock('@/hooks/useSearchHistory', () => ({
   useSearchHistory: () => ({
     searchHistory: [], historyEnabled: false, toggleHistoryEnabled: vi.fn(),

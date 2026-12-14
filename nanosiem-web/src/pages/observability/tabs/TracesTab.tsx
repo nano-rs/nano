@@ -18,15 +18,16 @@ import { TelemetrySetupHint } from '@/components/observability/TelemetrySetupHin
 //
 // Dense conventions: mono for ids/durations/counts, 11–13px text, 1px borders.
 
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { ScatterChart, AlertTriangle, ChevronRight, Search } from 'lucide-react';
+import { ScatterChart, AlertTriangle, ChevronRight, Search, RotateCw } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { api } from '@/lib/api';
 import type { CacheMeta } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { CachedNotice } from '@/components/search/CachedNotice';
 import { formatTimeUTC, parseUTCTimestamp } from '@/lib/date-utils';
+import { toApiTimeRange } from '@/lib/time-range';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -53,10 +54,40 @@ function fmtMs(ms: number): string {
   return `${ms.toFixed(ms < 10 ? 2 : 1)}ms`;
 }
 
-export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
+/**
+ * Normalize a keyset cursor timestamp to RFC3339 WITHOUT truncating sub-millisecond
+ * precision via `Date.toISOString()` (which drops microseconds/nanoseconds and can
+ * duplicate or skip traces sharing the same millisecond).
+ */
+export function normalizeCursorRFC3339(cursor: string): string {
+  const trimmed = cursor.trim();
+  // Already RFC3339 with explicit timezone (`Z` or `±HH:MM`) — preserve verbatim (incl. nanoseconds).
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) {
+    return trimmed;
+  }
+  // Bare ClickHouse / ISO-UTC timestamp (`YYYY-MM-DD HH:MM:SS(.fffffffff)`) — add `T` and `Z` losslessly.
+  const bare = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/.exec(trimmed);
+  if (bare) {
+    return `${bare[1]}T${bare[2]}Z`;
+  }
+  const d = parseUTCTimestamp(trimmed);
+  return Number.isNaN(d.getTime()) ? trimmed : d.toISOString();
+}
+
+function escapeNplString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+export function TracesTab({ timeRange, apiTimeRange }: ObservabilityTabProps) {
   const [svc, setSvc] = useState('');
   const [minDurMs, setMinDurMs] = useState('');
   const [errOnly, setErrOnly] = useState(false);
+
+  // Active resolved window — recomputed on Refresh so live presets track "now".
+  const [activeRange, setActiveRange] = useState(apiTimeRange);
+  useEffect(() => {
+    setActiveRange(apiTimeRange);
+  }, [apiTimeRange]);
 
   // Inline drill-in: when set, the tab body swaps to the trace waterfall.
   const [openTraceId, setOpenTraceId] = useState<string | null>(null);
@@ -76,8 +107,8 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
   const tracesQuery = useInfiniteQuery({
     queryKey: [
       'obs-traces',
-      apiTimeRange.start,
-      apiTimeRange.end,
+      activeRange.start,
+      activeRange.end,
       svc,
       errOnly,
       minDurMs,
@@ -93,7 +124,7 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
       const cacheOpts = isFirstPage ? { onMeta: setCacheMeta, bypass } : undefined;
       return api.observability.listTraces(
         {
-          time_range: apiTimeRange,
+          time_range: activeRange,
           service: svc || undefined,
           errors_only: errOnly || undefined,
           min_duration_ns: minDurMs ? Number(minDurMs) * NS_PER_MS : undefined,
@@ -105,15 +136,9 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
     },
     getNextPageParam: (lastPage) => {
       const rows = lastPage.traces ?? [];
-      // A full page implies there may be more; the next cursor is the oldest
-      // (last, since most-recent-first) row's start_time. The backend `before`
-      // param deserializes as chrono::DateTime<Utc> (RFC3339 only), but the row
-      // start_time is raw CH JSONEachRow ("YYYY-MM-DD HH:MM:SS", no T/Z) — pass
-      // it through and every next-page fetch 400s, silently killing pagination
-      // (NAN-1721 / O29). Normalize to RFC3339 first.
       const cursor = rows[rows.length - 1]?.start_time;
       if (rows.length < TRACE_PAGE_SIZE || !cursor) return undefined;
-      return parseUTCTimestamp(cursor).toISOString();
+      return normalizeCursorRFC3339(cursor);
     },
   });
 
@@ -122,22 +147,31 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
     [tracesQuery.data]
   );
 
-  // NAN-1595: force a live re-fetch, bypassing the server cache. Setting the
-  // bypass flag then refetching makes the page-0 queryFn re-request fresh; the
-  // refreshing flag drives the badge's spinner state until React Query settles.
+  // NAN-1595: force a live re-fetch, recomputing preset windows and bypassing the server cache.
   const refresh = () => {
     if (refreshing) return;
     bypassRef.current = true;
+    const nextRange = toApiTimeRange(timeRange);
+    const rangeChanged = nextRange.start !== activeRange.start || nextRange.end !== activeRange.end;
+    if (rangeChanged) {
+      setActiveRange(nextRange);
+      return;
+    }
     setRefreshing(true);
     void tracesQuery.refetch().finally(() => setRefreshing(false));
   };
 
-  // The service dropdown is populated from the root services actually present in
-  // the (unfiltered-by-service window's) returned traces — no extra endpoint.
+  // Preserve discovered services across service-filter selections for the active window
+  // so picking one service never erases all other services from the dropdown.
+  const knownServicesRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    knownServicesRef.current = new Set();
+  }, [apiTimeRange.start, apiTimeRange.end]);
+
   const serviceOptions = useMemo(() => {
-    const set = new Set<string>();
-    for (const t of traces) if (t.root_service) set.add(t.root_service);
-    if (svc) set.add(svc); // keep the active filter selectable even if filtered out
+    for (const t of traces) if (t.root_service) knownServicesRef.current.add(t.root_service);
+    const set = new Set(knownServicesRef.current);
+    if (svc) set.add(svc);
     return [...set].sort();
   }, [traces, svc]);
 
@@ -167,18 +201,22 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
 
   const erroredCount = useMemo(() => traces.filter((t) => t.error_count > 0).length, [traces]);
 
-  // "Explore in search" → the spans dataset, carrying the active filters as real
-  // nPL (the mock's literal `| trace` was a placeholder, not valid syntax).
+  // "Explore in search" → the spans dataset, carrying the active filters + time range as real nPL.
   const exploreTo = useMemo(() => {
     const q = [
-      svc ? `service_name="${svc}"` : '',
+      svc ? `service_name="${escapeNplString(svc)}"` : '',
       errOnly ? `status_code="ERROR"` : '',
       minDurMs ? `duration_ns>${Number(minDurMs) * NS_PER_MS}` : '',
     ]
       .filter(Boolean)
       .join(' ');
-    return `/search#dataset=spans${q ? `&q=${encodeURIComponent(q)}` : ''}`;
-  }, [svc, errOnly, minDurMs]);
+    const params = new URLSearchParams();
+    params.set('dataset', 'spans');
+    if (q) params.set('q', q);
+    if (activeRange.start) params.set('start', activeRange.start);
+    if (activeRange.end) params.set('end', activeRange.end);
+    return `/search#${params.toString()}`;
+  }, [svc, errOnly, minDurMs, activeRange.start, activeRange.end]);
 
   // NAN-1721 (O36): the trace fetch is Valkey-cached like every other obs
   // read, so the drill-in surfaces the same "cached · refresh" badge. Its cache
@@ -232,8 +270,9 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
     }
     return (
       <TraceWaterfall
-        traceId={openTraceId}
+        traceId={traceQuery.data.trace_id || openTraceId}
         spans={traceQuery.data.spans}
+        truncated={traceQuery.data.truncated}
         onBack={() => setOpenTraceId(null)}
         cacheNotice={
           <CachedNotice
@@ -308,7 +347,11 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
         <span className="font-mono text-[11px] text-fg-3 tabular-nums">
           {traces.length} traces · <span className="text-danger">{erroredCount} errored</span>
         </span>
-        <CachedNotice meta={cacheMeta} onRefresh={refresh} refreshing={refreshing} />
+        <CachedNotice
+          meta={cacheMeta}
+          onRefresh={refresh}
+          refreshing={refreshing || (tracesQuery.isFetching && !tracesQuery.isFetchingNextPage)}
+        />
         <Link
           to={exploreTo}
           className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border text-[11.5px] text-fg-2 hover:border-border-2 hover:text-foreground"
@@ -343,6 +386,24 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
             <div className="flex items-center justify-center h-[200px] text-[12px] text-fg-3">
               Loading traces…
             </div>
+          ) : tracesQuery.isError ? (
+            <div role="alert" className="flex flex-col items-center justify-center gap-2.5 h-[200px] text-[12px] text-danger">
+              <div className="flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  Failed to load traces:{' '}
+                  {tracesQuery.error instanceof Error ? tracesQuery.error.message : String(tracesQuery.error)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={refresh}
+                className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-danger/40 text-[11px] text-danger hover:bg-danger/10"
+              >
+                <RotateCw className="w-3 h-3" />
+                Retry
+              </button>
+            </div>
           ) : (
             <LatencyScatter traces={scatter} onPick={(t) => setOpenTraceId(t.id)} />
           )}
@@ -361,7 +422,21 @@ export function TracesTab({ apiTimeRange }: ObservabilityTabProps) {
           <span className="text-right">Start (UTC)</span>
           <span />
         </div>
-        {!tracesQuery.isLoading && traces.length === 0 ? (
+        {tracesQuery.isError ? (
+          <div className="flex items-center justify-center gap-2 py-10 text-[12px] text-danger">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {tracesQuery.error instanceof Error ? tracesQuery.error.message : 'Failed to load traces.'}
+            </span>
+            <button
+              type="button"
+              onClick={refresh}
+              className="underline hover:no-underline text-[11px]"
+            >
+              Retry
+            </button>
+          </div>
+        ) : !tracesQuery.isLoading && traces.length === 0 ? (
           <div className="text-center py-12 text-[12px] text-fg-3">No traces match. Traces need an <Term id="otlp">OTLP</Term> service.name.<TelemetrySetupHint /></div>
         ) : (
           traces.map((t) => {

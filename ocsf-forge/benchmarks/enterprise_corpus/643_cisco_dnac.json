@@ -1,0 +1,23 @@
+{
+  "id": "cisco_dnac",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco DNA Center Platform",
+  "description": "Google SecOps [CISCO_DNAC] (SYSLOG+JSON) — Cisco DNA Center Platform assurance event syslog+JSON logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2001,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 11:50:01 dnac01.corp.internal cisco-dnac: {\"eventId\": \"NETWORK-DEVICES-3-201\", \"instanceId\": \"dnac-inst-001\", \"name\": \"BGP Peer Down\", \"category\": \"ERROR\", \"domain\": \"Connectivity\", \"severity\": 2, \"timestamp\": 1794743401000, \"source\": \"dnac01.corp.internal\", \"details\": {\"deviceIp\": \"10.1.0.2\", \"neighborIp\": \"10.1.0.1\", \"interface\": \"TenGigabitEthernet1/0/1\", \"site\": \"HQ-Core\"}}",
+    "<134>Nov 15 11:50:29 dnac01.corp.internal cisco-dnac: {\"eventId\": \"NETWORK-DEVICES-3-210\", \"instanceId\": \"dnac-inst-002\", \"name\": \"Interface Link Down\", \"category\": \"WARN\", \"domain\": \"Connectivity\", \"severity\": 3, \"timestamp\": 1794743429000, \"source\": \"dnac01.corp.internal\", \"details\": {\"deviceIp\": \"10.1.2.15\", \"neighborIp\": \"10.1.2.1\", \"interface\": \"GigabitEthernet1/0/14\", \"site\": \"HQ-FL3\"}}",
+    "<134>Nov 15 11:51:14 dnac01.corp.internal cisco-dnac: {\"eventId\": \"SECURITY-2-104\", \"instanceId\": \"dnac-inst-003\", \"name\": \"Rogue Access Point Detected\", \"category\": \"ALERT\", \"domain\": \"Security\", \"severity\": 1, \"timestamp\": 1794743474000, \"source\": \"dnac01.corp.internal\", \"details\": {\"deviceIp\": \"10.30.0.22\", \"neighborIp\": \"10.30.0.1\", \"interface\": \"Dot11Radio1\", \"site\": \"HQ-FL2\"}}",
+    "<134>Nov 15 11:51:48 dnac01.corp.internal cisco-dnac: {\"eventId\": \"CLIENT-3-112\", \"instanceId\": \"dnac-inst-004\", \"name\": \"802.1X Authentication Timeout\", \"category\": \"WARN\", \"domain\": \"Onboarding\", \"severity\": 3, \"timestamp\": 1794743508000, \"source\": \"dnac01.corp.internal\", \"details\": {\"deviceIp\": \"10.30.10.45\", \"neighborIp\": \"10.10.0.12\", \"interface\": \"GigabitEthernet2/0/8\", \"site\": \"Branch-West\"}}",
+    "<134>Nov 15 11:52:22 dnac01.corp.internal cisco-dnac: {\"eventId\": \"SYSTEM-1-305\", \"instanceId\": \"dnac-inst-005\", \"name\": \"Device Configuration Drift\", \"category\": \"WARN\", \"domain\": \"Compliance\", \"severity\": 3, \"timestamp\": 1794743542000, \"source\": \"dnac01.corp.internal\", \"details\": {\"deviceIp\": \"10.1.0.5\", \"neighborIp\": \"10.1.0.1\", \"interface\": \"Vlan100\", \"site\": \"DC-East\"}}",
+    "<134>Nov 15 11:53:08 dnac01.corp.internal cisco-dnac: {\"eventId\": \"NETWORK-DEVICES-3-202\", \"instanceId\": \"dnac-inst-006\", \"name\": \"BGP Peer Restored\", \"category\": \"INFO\", \"domain\": \"Connectivity\", \"severity\": 5, \"timestamp\": 1794743588000, \"source\": \"dnac01.corp.internal\", \"details\": {\"deviceIp\": \"10.1.0.2\", \"neighborIp\": \"10.1.0.1\", \"interface\": \"TenGigabitEthernet1/0/1\", \"site\": \"HQ-Core\"}}",
+    "<134>Nov 15 11:53:45 dnac01.corp.internal cisco-dnac: {\"eventId\": \"ASSURANCE-2-401\", \"instanceId\": \"dnac-inst-007\", \"name\": \"High Wireless Channel Interference\", \"category\": \"WARN\", \"domain\": \"RF-Health\", \"severity\": 4, \"timestamp\": 1794743625000, \"source\": \"dnac01.corp.internal\", \"details\": {\"deviceIp\": \"10.30.0.18\", \"neighborIp\": \"10.30.0.1\", \"interface\": \"Dot11Radio0\", \"site\": \"HQ-FL1\"}}"
+  ]
+}

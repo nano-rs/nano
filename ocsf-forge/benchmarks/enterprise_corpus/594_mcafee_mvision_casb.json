@@ -1,0 +1,25 @@
+{
+  "id": "mcafee_mvision_casb",
+  "category": "gsec_w5_cloud_sec",
+  "vendor": "McAfee MVISION CASB",
+  "description": "Google SecOps [MCAFEE_MVISION_CASB] (KV) — McAfee / Skyhigh MVISION Cloud CASB SIEM key-value incidents",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2004,
+    2006,
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp=2026-11-12T08:14:22Z incidentId=INC-2026-99101 actorId=alice.chen@acme.example serviceName=\"Microsoft OneDrive\" activityName=Download objectName=Q4_Board_Deck.pdf objectType=File actionTaken=BLOCKED policyName=\"Confidential_External_Download_DLP\" severity=HIGH srcIp=198.51.100.14 location=\"New York, US\" deviceOs=\"macOS 15.1\" browser=\"Chrome 131\" riskScore=85 classification=\"Confidential\"",
+    "timestamp=2026-11-14T11:37:05Z incidentId=INC-2026-99102 actorId=bob.patel@acme.example serviceName=\"Salesforce\" activityName=ExportReport objectName=All_Enterprise_Customers.csv objectType=Report actionTaken=ALERTED policyName=\"Bulk_CRM_Export_Anomaly\" severity=HIGH srcIp=203.0.113.27 location=\"New York, US\" deviceOs=\"macOS 15.1\" browser=\"Chrome 131\" riskScore=82 classification=\"Restricted\"",
+    "timestamp=2026-11-15T14:22:41Z incidentId=INC-2026-99103 actorId=carol.kim@acme.example serviceName=\"Google Drive\" activityName=ShareExternal objectName=M_and_A_Valuation.xlsx objectType=File actionTaken=QUARANTINED policyName=\"Block_Public_Link_Sharing\" severity=CRITICAL srcIp=192.0.2.45 location=\"New York, US\" deviceOs=\"macOS 15.1\" browser=\"Chrome 131\" riskScore=94 classification=\"HighlyConfidential\"",
+    "timestamp=2026-11-17T16:48:19Z incidentId=INC-2026-99104 actorId=dave.okafor@acme.example serviceName=\"Slack\" activityName=UploadFile objectName=prod_db_dump.sql objectType=File actionTaken=BLOCKED policyName=\"Source_And_Schema_DLP\" severity=CRITICAL srcIp=198.51.100.88 location=\"New York, US\" deviceOs=\"macOS 15.1\" browser=\"Chrome 131\" riskScore=91 classification=\"Restricted\"",
+    "timestamp=2026-11-19T09:05:33Z incidentId=INC-2026-99105 actorId=elena.rossi@acme.example serviceName=\"Box\" activityName=Delete objectName=FY2025_Audit_Evidence.zip objectType=File actionTaken=ALERTED policyName=\"Mass_Deletion_Behavior\" severity=MEDIUM srcIp=203.0.113.104 location=\"New York, US\" deviceOs=\"macOS 15.1\" browser=\"Chrome 131\" riskScore=68 classification=\"Internal\"",
+    "timestamp=2026-11-21T19:51:12Z incidentId=INC-2026-99106 actorId=frank.silva@acme.example serviceName=\"Microsoft SharePoint\" activityName=Download objectName=Employee_Compensation.xlsx objectType=File actionTaken=BLOCKED policyName=\"Unmanaged_Device_Download_Block\" severity=HIGH srcIp=192.0.2.163 location=\"New York, US\" deviceOs=\"macOS 15.1\" browser=\"Chrome 131\" riskScore=88 classification=\"Confidential\"",
+    "timestamp=2026-11-24T22:18:47Z incidentId=INC-2026-99107 actorId=grace.wu@acme.example serviceName=\"ServiceNow\" activityName=Login objectName=servicenow-prod objectType=Session actionTaken=ALERTED policyName=\"Impossible_Travel_Login\" severity=HIGH srcIp=198.51.100.219 location=\"New York, US\" deviceOs=\"macOS 15.1\" browser=\"Chrome 131\" riskScore=79 classification=\"Internal\""
+  ]
+}

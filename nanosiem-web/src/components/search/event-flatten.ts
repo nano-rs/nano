@@ -56,15 +56,79 @@ function buildPromotedExclusions(promotedNames: Iterable<string>): Set<string> {
   return excl;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isObjectArray(v: unknown): v is Record<string, unknown>[] {
+  return Array.isArray(v) && v.length > 0 && v.every(isPlainObject);
+}
+
+/**
+ * Recursively unpack an array of plain objects (including multi-level nested
+ * arrays of objects such as `attacks[].tactics[]` and
+ * `evidences[].data.process.file.hashes[]`) into dotted leaf paths matching
+ * Dremel-lite nPL field names.
+ */
+function unpackObjectArrayLeaves(
+  arr: Record<string, unknown>[],
+  basePath: string,
+  depth: number,
+): [string, unknown][] {
+  const grouped = new Map<string, unknown[]>();
+  const pushVal = (leafPath: string, val: unknown) => {
+    const list = grouped.get(leafPath);
+    if (list) list.push(val);
+    else grouped.set(leafPath, [val]);
+  };
+
+  const collect = (node: unknown, path: string, d: number) => {
+    if (d < MAX_DEPTH && isPlainObject(node)) {
+      for (const [k, v] of Object.entries(node)) {
+        const child = path ? `${path}.${k}` : k;
+        collect(v, child, d + 1);
+      }
+      return;
+    }
+    if (d < MAX_DEPTH && isObjectArray(node)) {
+      for (const elem of node) {
+        collect(elem, path, d + 1);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item !== null && item !== undefined && item !== '') {
+          pushVal(path, item);
+        }
+      }
+      return;
+    }
+    if (node !== null && node !== undefined && node !== '') {
+      pushVal(path, node);
+    }
+  };
+
+  for (const elem of arr) {
+    collect(elem, basePath, depth + 1);
+  }
+
+  const out: [string, unknown][] = [];
+  for (const [leafPath, vals] of grouped.entries()) {
+    out.push([leafPath, vals.length === 1 ? vals[0] : vals]);
+  }
+  return out;
+}
+
 /**
  * Flatten an OCSF `event` object into dotted leaf-path entries.
  *
  * - Nested objects recurse with a `.`-joined path.
- * - Arrays are emitted as a single JSON-stringified value at their path (matches
- *   the way the existing ext-derived array fields render: `formatValue` JSON-
- *   stringifies objects/arrays anyway, and keeping the array intact lets the
- *   FieldValueMenu treat it as one value).
- * - Scalars (string/number/boolean/null) are emitted directly.
+ * - Arrays of plain objects (including nested arrays of objects like
+ *   `attacks[].tactics[]` and `evidences[].data.process.file.hashes[]`) unpack
+ *   into dotted leaf paths matching Dremel-lite nPL syntax so each leaf renders
+ *   as an individually clickable, searchable field.
+ * - Scalar/empty arrays and scalars (string/number/boolean/null) are emitted directly.
  *
  * @param event   the parsed OCSF `event` object
  * @param existing top-level row keys already present (promoted columns); leaf
@@ -85,26 +149,31 @@ export function expandEventLeaves(
     existing.has(path) || (promotedExcl !== null && promotedExcl.has(path));
 
   const walk = (node: unknown, path: string, depth: number) => {
-    if (
-      depth < MAX_DEPTH &&
-      node !== null &&
-      typeof node === 'object' &&
-      !Array.isArray(node)
-    ) {
-      const obj = node as Record<string, unknown>;
-      const keys = Object.keys(obj);
+    if (depth < MAX_DEPTH && isPlainObject(node)) {
+      const keys = Object.keys(node);
       if (keys.length === 0) {
         // Empty object — emit as a leaf so it isn't silently dropped.
-        if (path && !skip(path)) out.push([path, obj]);
+        if (path && !skip(path)) out.push([path, node]);
         return;
       }
       for (const key of keys) {
         const childPath = path ? `${path}.${key}` : key;
-        walk(obj[key], childPath, depth + 1);
+        walk(node[key], childPath, depth + 1);
       }
       return;
     }
-    // Leaf (scalar, array, or object at max depth).
+    if (depth < MAX_DEPTH && isObjectArray(node)) {
+      const unpacked = unpackObjectArrayLeaves(node, path, depth);
+      if (unpacked.length > 0) {
+        for (const [leafPath, val] of unpacked) {
+          if (!skip(leafPath)) {
+            out.push([leafPath, val]);
+          }
+        }
+        return;
+      }
+    }
+    // Leaf (scalar, scalar/empty array, or object at max depth).
     if (path && !skip(path)) out.push([path, node]);
   };
 
@@ -161,6 +230,24 @@ export function flattenUnmapped(
     const key = `${prefix}.${k}`;
     if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
       out.push(...flattenUnmapped(v as Record<string, unknown>, key));
+    } else if (
+      Array.isArray(v) &&
+      v.length > 0 &&
+      v.every((el) => el !== null && typeof el === 'object' && !Array.isArray(el))
+    ) {
+      const grouped = new Map<string, unknown[]>();
+      for (const elem of v as Record<string, unknown>[]) {
+        for (const [ek, ev] of flattenUnmapped(elem, key)) {
+          if (ev !== null && ev !== undefined && ev !== '') {
+            const list = grouped.get(ek);
+            if (list) list.push(ev);
+            else grouped.set(ek, [ev]);
+          }
+        }
+      }
+      for (const [gk, gvals] of grouped.entries()) {
+        out.push([gk, gvals.length === 1 ? gvals[0] : gvals]);
+      }
     } else {
       out.push([key, v]);
     }
@@ -257,6 +344,17 @@ export function flattenEventFields(
     } else if (prefix === '') {
       const displayKey = ocsfDisplayKey(key, isOcsf);
       if (displayKey !== key && topLevelKeys.has(displayKey)) continue;
+      if (isOcsf && isObjectArray(value)) {
+        const unpacked = unpackObjectArrayLeaves(value, displayKey, 0);
+        if (unpacked.length > 0) {
+          for (const [leafPath, leafVal] of unpacked) {
+            if (!topLevelKeys.has(leafPath)) {
+              result.push([leafPath, leafVal]);
+            }
+          }
+          continue;
+        }
+      }
       result.push([displayKey, value]);
     } else {
       result.push([fullKey, value]);
@@ -312,9 +410,9 @@ export function isPrevalenceField(fieldName: string): boolean {
          fieldName === 'prevalence_artifact' || fieldName === 'total_occurrences' ||
          fieldName === 'first_seen' || fieldName === 'last_seen' ||
          fieldName === '_prevalence' || fieldName.startsWith('_prevalence.') ||
-         fieldName === 'prevalence_file_hash' || fieldName === 'prevalence_process_hash' ||
-         fieldName === 'prevalence_dest_domain' || fieldName === 'prevalence_dest_ip' ||
-         fieldName === 'prevalence_min';
+         fieldName.startsWith('prevalence_') ||
+         fieldName.endsWith('_prevalence') ||
+         /^(?:hash|domain|registered_domain|ip|src_ip|web_src_ip|process|parent_child)_first_seen$/.test(fieldName);
 }
 export function isLookupField(fieldName: string): boolean {
   return fieldName.startsWith('lookup_');
@@ -375,7 +473,14 @@ export function buildFieldCategories(
   isOcsf: boolean,
 ): FieldCategory[] {
   const categories: FieldCategory[] = [
-    { label: FIELD_BUCKET_LABELS.core, color: CATEGORY_NEUTRAL, tooltip: FIELD_BUCKET_TOOLTIPS.core, fields: [] },
+    {
+      label: isOcsf ? 'OCSF' : FIELD_BUCKET_LABELS.core,
+      color: CATEGORY_NEUTRAL,
+      tooltip: isOcsf
+        ? 'Native OCSF 1.9+ attributes — every field is first-class columnar.'
+        : FIELD_BUCKET_TOOLTIPS.core,
+      fields: [],
+    },
     { label: 'Risk', color: CATEGORY_ACCENT, tooltip: 'Risk scores and factors from detection rules', fields: [] },
     { label: 'IOC', color: CATEGORY_ACCENT, tooltip: 'Indicators of compromise from threat intelligence feeds', fields: [] },
     { label: 'Identity', color: CATEGORY_ACCENT, tooltip: 'Resolved identity from the user registry (department, title, groups, account status)', fields: [] },
@@ -383,14 +488,10 @@ export function buildFieldCategories(
     { label: 'Lookup', color: CATEGORY_ACCENT, tooltip: 'Enrichments from lookup tables', fields: [] },
     { label: 'Enrichment', color: CATEGORY_ACCENT, tooltip: 'Auto-enriched fields (geo, ASN, reputation)', fields: [] },
     { label: 'Metadata', color: CATEGORY_ACCENT, tooltip: 'Parser metadata and processing info', fields: [] },
-    // Non-promoted fields: UDM `ext` spill, or OCSF schema fields without a
-    // promoted column (class_name, *.file.name, …). Still MAPPED — distinct from
-    // `unmapped` below.
-    // Labels + tooltips shared with the search sidebar (NAN-5265).
+    // UDM-only non-promoted `ext` spill bucket; under OCSF 1.9+ (`nano-ocsf`) all mapped
+    // OCSF attributes are first-class columnar and live together under `OCSF` above.
     { label: FIELD_BUCKET_LABELS.extended, color: CATEGORY_ACCENT, tooltip: extendedTooltip(isOcsf), fields: [] },
-    // NAN-1278: OCSF's `unmapped` object is the TRUE source spill (no OCSF
-    // attribute). Own bucket so it isn't conflated with non-promoted-but-mapped
-    // OCSF fields. OCSF only; empty under UDM.
+    // OCSF `unmapped.*`: vendor-specific extras outside the OCSF schema.
     { label: FIELD_BUCKET_LABELS.unmapped, color: CATEGORY_ACCENT, tooltip: FIELD_BUCKET_TOOLTIPS.unmapped, fields: [] },
   ];
 
@@ -402,12 +503,13 @@ export function buildFieldCategories(
     else if (isIdentityField(k)) categories[3].fields.push(field);
     else if (isPrevalenceField(k)) categories[4].fields.push(field);
     else if (isLookupField(k)) categories[5].fields.push(field);
-    else if (isGeoEnrichmentField(k)) categories[6].fields.push(field);
-    else if (k.startsWith('metadata_')) categories[7].fields.push(field);
-    // Core = known to the ACTIVE schema profile (OCSF promoted fields) OR a base
-    // UDM column (shared operational fields not in the OCSF universe). NAN-1241.
-    else if (knownSchemaFields.has(k) || UDM_COLUMNS.has(k)) categories[0].fields.push(field);
+    // Under pure OCSF 1.9+, geo/ASN (`*.location.*`, `*.autonomous_system.*`),
+    // `enrichments.*`, and `metadata.*` are all standard OCSF schema attributes
+    // and live together under `OCSF` (only `unmapped.*` stays separate).
+    else if (!isOcsf && isGeoEnrichmentField(k)) categories[6].fields.push(field);
+    else if (!isOcsf && k.startsWith('metadata_')) categories[7].fields.push(field);
     else if (isOcsf && (k === 'unmapped' || k.startsWith('unmapped.'))) categories[9].fields.push(field);
+    else if (isOcsf || knownSchemaFields.has(k) || UDM_COLUMNS.has(k)) categories[0].fields.push(field);
     else categories[8].fields.push(field);
   }
 

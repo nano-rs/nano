@@ -34,7 +34,7 @@ export interface BandMeta {
 
 export const BANDS: BandMeta[] = [
   { id: 'firing', label: 'Firing now', hint: 'Matched in the last hour', accent: 'oklch(72% 0.18 28)', defaultOpen: true },
-  { id: 'active', label: 'Active', hint: 'Matched in the last 7 days', accent: 'oklch(70% 0.14 160)', defaultOpen: true },
+  { id: 'active', label: 'Active', hint: 'Matched in the last 30 days', accent: 'oklch(70% 0.14 160)', defaultOpen: true },
   { id: 'silent', label: 'Silent', hint: 'No matches in over 30 days, or never: the threat is absent, or the rule or its data is broken', accent: 'oklch(80% 0.15 78)', defaultOpen: true },
   { id: 'staging', label: 'Staging', hint: 'Being written; does not run yet', accent: 'var(--primary)', defaultOpen: false },
   { id: 'disabled', label: 'Disabled', hint: 'Paused; does not run', accent: 'var(--muted-foreground)', defaultOpen: false },
@@ -71,19 +71,21 @@ function normalizeSeverity(raw: DetectionRule['severity']): SeverityKey {
   return raw as SeverityKey;
 }
 
+/** A running rule with no match for longer than this is silent (glossary `silent-rule`). */
+export const SILENT_AFTER_DAYS = 30;
+
 // Classify into visual band. Uses last_match_at against real time — firing = <1h,
-// active = <7d, silent = never or >30d. Paused/staging rules get their own bands
-// regardless of last match.
+// active = matched within SILENT_AFTER_DAYS, silent = never or longer ago.
+// Paused/staging rules get their own bands regardless of last match.
 export function bandOf(rule: DetectionRule, now: Date = new Date()): BandId {
   if (rule.mode === 'staging') return 'staging';
   if (rule.mode === 'paused') return 'disabled';
   const last = parseUTC(rule.last_match_at);
-  if (!last) return 'silent';
+  if (!last || Number.isNaN(last.getTime())) return 'silent';
   const ageH = (now.getTime() - last.getTime()) / 36e5;
   if (ageH < 1) return 'firing';
-  if (ageH < 24 * 7) return 'active';
-  if (ageH > 24 * 30) return 'silent';
-  return 'active';
+  if (ageH <= 24 * SILENT_AFTER_DAYS) return 'active';
+  return 'silent';
 }
 
 export function formatLastMatch(d: Date | undefined, now: Date = new Date()): string {
@@ -98,19 +100,77 @@ export function formatLastMatch(d: Date | undefined, now: Date = new Date()): st
   return d.toISOString().slice(0, 10);
 }
 
-// Pull the primary MITRE tactic string if present. Rule data stores tactics as
-// slugs ("initial-access") or human labels; we accept either and render as label.
-export function primaryTactic(rule: DetectionRule): string | undefined {
-  const raw = rule.mitre_tactics?.[0];
-  if (!raw) return undefined;
-  // convert "initial-access" -> "Initial Access"
-  if (raw.includes('-') || raw === raw.toLowerCase()) {
-    return raw
-      .split(/[-_\s]+/)
-      .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w))
-      .join(' ');
+// ATT&CK Enterprise tactic ids → the display names the tactic chips use.
+// ATT&CK v19 renamed TA0005 to "Stealth" and split out TA0112; the chip keeps
+// the long-standing "Defense Evasion" label and both names resolve to it.
+export const TACTIC_ID_TO_NAME: Record<string, string> = {
+  TA0043: 'Reconnaissance',
+  TA0042: 'Resource Development',
+  TA0001: 'Initial Access',
+  TA0002: 'Execution',
+  TA0003: 'Persistence',
+  TA0004: 'Privilege Escalation',
+  TA0005: 'Defense Evasion',
+  TA0112: 'Defense Impairment',
+  TA0006: 'Credential Access',
+  TA0007: 'Discovery',
+  TA0008: 'Lateral Movement',
+  TA0009: 'Collection',
+  TA0011: 'Command and Control',
+  TA0010: 'Exfiltration',
+  TA0040: 'Impact',
+};
+
+const TACTIC_NAME_TO_ID: Record<string, string> = (() => {
+  const m: Record<string, string> = {};
+  for (const [id, name] of Object.entries(TACTIC_ID_TO_NAME)) m[name.toLowerCase()] = id;
+  m['stealth'] = 'TA0005';
+  return m;
+})();
+
+/** `TA0001`, `initial-access`, `initial_access` or `Initial Access` → `Initial Access`. */
+export function tacticLabel(raw: string): string {
+  const t = raw.trim();
+  if (!t) return t;
+  const id = t.toUpperCase();
+  if (/^TA\d{4}$/.test(id)) return TACTIC_ID_TO_NAME[id] ?? id;
+  const words = t.split(/[-_\s]+/).filter(Boolean);
+  const key = words.join(' ').toLowerCase();
+  const known = TACTIC_NAME_TO_ID[key];
+  if (known) return TACTIC_ID_TO_NAME[known];
+  return words
+    .map((w, i) => (i > 0 && w.toLowerCase() === 'and' ? 'and' : w[0].toUpperCase() + w.slice(1)))
+    .join(' ');
+}
+
+/** The ATT&CK id for a tactic in any of the forms `tacticLabel` accepts. */
+export function tacticId(raw: string): string | undefined {
+  const t = raw.trim().toUpperCase();
+  if (/^TA\d{4}$/.test(t)) return t;
+  return TACTIC_NAME_TO_ID[tacticLabel(raw).toLowerCase()];
+}
+
+/** Every tactic on the rule as a display label (deduplicated, in order). */
+export function ruleTactics(rule: Pick<DetectionRule, 'mitre_tactics'>): string[] {
+  const out: string[] = [];
+  for (const raw of rule.mitre_tactics ?? []) {
+    const label = tacticLabel(raw);
+    if (label && !out.includes(label)) out.push(label);
   }
-  return raw;
+  return out;
+}
+
+/** Whether a rule carries `chip` among ANY of its tactics (id or name tagged). */
+export function ruleHasTactic(rule: Pick<DetectionRule, 'mitre_tactics'>, chip: string): boolean {
+  if (chip === 'All tactics') return true;
+  const want = tacticLabel(chip).toLowerCase();
+  return ruleTactics(rule).some((t) => t.toLowerCase() === want);
+}
+
+// The primary MITRE tactic as a display label. Rule data stores tactics as ids
+// (`TA0001`), slugs (`initial-access`) or labels; all render as the label.
+export function primaryTactic(rule: DetectionRule): string | undefined {
+  return ruleTactics(rule)[0];
 }
 
 export function primaryTechnique(rule: DetectionRule): string | undefined {
@@ -147,29 +207,58 @@ export function buildRuleView(rule: DetectionRule, todayCount: number, activity:
 // tokenizer.
 type HLPart = { type: 'text' | 'str' | 'kw' | 'cmd' | 'num' | 'op'; v: string };
 
+// Keywords and the OCSF routing / enum fields highlighted in the preview.
+// Dotted OCSF paths (`metadata.log_source`) are one token.
 const KEYWORDS = new Set([
-  'where', 'by', 'as', 'and', 'or', 'not', 'stats', 'dc', 'count', 'values', 'range',
-  'iplocation', 'mvcount', 'source_type', 'status', 'event_id', 'eventType',
-  'sort', 'head', 'table', 'timechart', 'eval', 'top', 'rare', 'transaction',
-  'tree', 'sequence', 'funnel', 'asset', 'cloud', 'lateral',
+  'where', 'by', 'as', 'and', 'or', 'not', 'in', 'stats', 'dc', 'count', 'values', 'range',
+  'iplocation', 'mvcount', 'sort', 'head', 'table', 'timechart', 'eval', 'top', 'rare',
+  'transaction', 'tree', 'sequence', 'funnel', 'asset', 'cloud', 'lateral',
+  'metadata.log_source', 'class_uid', 'category_uid', 'activity_id', 'type_uid',
+  'status_id', 'severity_id', 'disposition_id', 'action_id', 'logon_type_id',
 ]);
+
+const HL_TOKEN = /("[^"]*"|'[^']*'|\|\s*\w+|[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*|[=><!]+|\b\d+\b)/g;
 
 export function highlightLogic(t: string): HLPart[] {
   const parts: HLPart[] = [];
-  const regex = /("[^"]*"|\|\s*\w+|[a-zA-Z_][a-zA-Z0-9_]*|[=><!]+|\b\d+\b)/g;
+  const regex = new RegExp(HL_TOKEN.source, 'g');
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = regex.exec(t)) !== null) {
     if (m.index > last) parts.push({ type: 'text', v: t.slice(last, m.index) });
     const tok = m[0];
-    if (/^"/.test(tok)) parts.push({ type: 'str', v: tok });
+    if (/^["']/.test(tok)) parts.push({ type: 'str', v: tok });
     else if (/^\|/.test(tok)) parts.push({ type: 'cmd', v: tok });
     else if (/^\d+$/.test(tok)) parts.push({ type: 'num', v: tok });
     else if (/^[=><!]+$/.test(tok)) parts.push({ type: 'op', v: tok });
-    else if (KEYWORDS.has(tok)) parts.push({ type: 'kw', v: tok });
+    else if (KEYWORDS.has(tok) || KEYWORDS.has(tok.toLowerCase())) parts.push({ type: 'kw', v: tok });
     else parts.push({ type: 'text', v: tok });
     last = m.index + tok.length;
   }
   if (last < t.length) parts.push({ type: 'text', v: t.slice(last) });
   return parts;
+}
+
+/** `2026-12-05 16:45 UTC` from an RFC 3339 / ClickHouse timestamp. */
+export function formatUtcMinute(ts: string | undefined): string {
+  const d = parseUTC(ts);
+  if (!d || Number.isNaN(d.getTime())) return '—';
+  return `${d.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+}
+
+/** What a stored match is about: its event label and entity from the
+ *  detection envelope (`_match_event_label`, `_match_entity`) when present. */
+export function matchSummary(events: Record<string, unknown>[] | undefined): {
+  label?: string;
+  entity?: string;
+} {
+  const first = events?.[0];
+  if (!first) return {};
+  const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  return { label: str(first._match_event_label), entity: str(first._match_entity) };
+}
+
+/** Where a rule is edited: retro-hunt rules have their own surface (NAN-1791). */
+export function ruleEditPath(rule: { id: string; kind?: string | null }): string {
+  return rule.kind === 'retro_hunt' ? `/rules/retro-hunt/${rule.id}` : `/rules/editor/${rule.id}`;
 }

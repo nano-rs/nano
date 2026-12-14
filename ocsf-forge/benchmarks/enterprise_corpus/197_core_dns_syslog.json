@@ -1,0 +1,23 @@
+{
+  "id": "core_dns_syslog",
+  "category": "identity_pam_email_devops",
+  "vendor": "Core DNS Syslog",
+  "description": "Enterprise identity pam email devops telemetry (Syslog prose) for Core DNS Syslog [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<30>Nov 28 14:22:01 coredns-prod-01 coredns[101]: [INFO] 10.20.1.15:53011 - 41021 \"A IN api.example.com. udp 41 false 512\" NOERROR qr,rd,ra 57 0.00241012s",
+    "<30>Nov 28 14:22:05 coredns-prod-01 coredns[101]: [INFO] 10.20.1.16:53012 - 41022 \"A IN nonexistent.example.net. udp 49 false 512\" NXDOMAIN qr,rd,ra 112 0.00412050s",
+    "<30>Nov 28 14:22:10 coredns-prod-01 coredns[101]: [INFO] 10.20.1.18:53013 - 41023 \"AAAA IN cdn.example.org. udp 41 false 512\" NOERROR qr,rd,ra 69 0.00189033s",
+    "<30>Nov 28 14:22:15 coredns-prod-01 coredns[101]: [INFO] 10.20.8.41:53099 - 41024 \"TXT IN 4a6b7c8d.c2.example.net. udp 55 false 512\" REFUSED qr,rd 55 0.00021010s",
+    "<30>Nov 28 14:22:20 coredns-prod-02 coredns[102]: [INFO] 10.20.3.12:54110 - 41025 \"A IN pg-prod.corp.example.com. udp 50 false 512\" NOERROR qr,aa,rd 66 0.00054020s",
+    "<30>Nov 28 14:22:25 coredns-prod-02 coredns[102]: [INFO] 10.20.1.25:55210 - 41026 \"SRV IN _ldap._tcp.corp.example.com. tcp 55 false 65535\" NOERROR qr,aa,rd 128 0.00091000s",
+    "<30>Nov 28 14:22:30 coredns-prod-01 coredns[101]: [INFO] 10.20.1.40:55321 - 41027 \"MX IN mail.example.com. udp 42 false 512\" NOERROR qr,rd,ra 84 0.00315040s"
+  ]
+}

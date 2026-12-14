@@ -1,0 +1,25 @@
+{
+  "id": "commvault_commcell",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "CommVault Commcell",
+  "description": "Google SecOps [COMMVAULT_COMMCELL] (KV , SYSLOG) — Commvault CommCell syslog KV backup, restore, and anomaly alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:32:00 commcell01.corp.internal Commvault: Timestamp=\"2026-11-15T08:32:00Z\" EventId=4001 Severity=\"Medium\" Operation=\"RestoreJobStarted\" UserName=\"CORP\\alice\" ClientName=\"db-prod-01.corp.internal\" SrcIP=\"10.14.2.11\" JobId=91040 Status=\"Running\" Description=\"Database restore initiated\"",
+    "<134>Nov 15 08:36:00 commcell01.corp.internal Commvault: Timestamp=\"2026-11-15T08:36:00Z\" EventId=4002 Severity=\"Info\" Operation=\"BackupJobCompleted\" UserName=\"CORP\\bob\" ClientName=\"filesrv-01.corp.internal\" SrcIP=\"10.14.2.12\" JobId=91041 Status=\"Completed\" Description=\"Incremental backup finished\"",
+    "<134>Nov 15 08:40:00 commcell01.corp.internal Commvault: Timestamp=\"2026-11-15T08:40:00Z\" EventId=4003 Severity=\"High\" Operation=\"RetentionModified\" UserName=\"CORP\\carol\" ClientName=\"storage-pool-01.corp.internal\" SrcIP=\"10.14.2.13\" JobId=91042 Status=\"Completed\" Description=\"Backup retention reduced\"",
+    "<134>Nov 15 08:44:00 commcell01.corp.internal Commvault: Timestamp=\"2026-11-15T08:44:00Z\" EventId=4004 Severity=\"Critical\" Operation=\"AnomalousFileActivity\" UserName=\"CORP\\dave\" ClientName=\"filesrv-02.corp.internal\" SrcIP=\"10.14.2.14\" JobId=91043 Status=\"Alert\" Description=\"Unusual file modification rate\"",
+    "<134>Nov 15 08:48:00 commcell01.corp.internal Commvault: Timestamp=\"2026-11-15T08:48:00Z\" EventId=4005 Severity=\"High\" Operation=\"AuxCopyDeleted\" UserName=\"CORP\\eve\" ClientName=\"commcell01.corp.internal\" SrcIP=\"10.14.2.15\" JobId=91044 Status=\"Completed\" Description=\"Secondary copy deleted by admin\"",
+    "<134>Nov 15 08:52:00 commcell01.corp.internal Commvault: Timestamp=\"2026-11-15T08:52:00Z\" EventId=4006 Severity=\"Medium\" Operation=\"LoginFailed\" UserName=\"CORP\\frank\" ClientName=\"commcell01.corp.internal\" SrcIP=\"10.14.2.16\" JobId=91045 Status=\"Failed\" Description=\"Invalid admin credentials\"",
+    "<134>Nov 15 08:56:00 commcell01.corp.internal Commvault: Timestamp=\"2026-11-15T08:56:00Z\" EventId=4007 Severity=\"Info\" Operation=\"SchedulePolicyUpdated\" UserName=\"CORP\\grace\" ClientName=\"commcell01.corp.internal\" SrcIP=\"10.14.2.17\" JobId=91046 Status=\"Completed\" Description=\"Updated nightly backup schedule\""
+  ]
+}

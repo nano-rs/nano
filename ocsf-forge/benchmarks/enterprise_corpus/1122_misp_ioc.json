@@ -1,0 +1,24 @@
+{
+  "id": "misp_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "MISP Threat Intelligence",
+  "description": "Google SecOps [MISP_IOC] (JSON, CSV) — MISP Threat Intelligence platform attribute and event JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"uuid\":\"3992b041-408e-4eb6-afca-7b3aade36b9f\",\"event_id\":\"4120\",\"category\":\"Network activity\",\"type\":\"ip-dst\",\"value\":\"192.0.2.131\",\"to_ids\":true,\"timestamp\":\"1794765605\",\"event_time\":\"2026-11-15T18:00:05Z\",\"distribution\":\"1\",\"comment\":\"Beacon C2 server observed in IR\",\"Event\":{\"uuid\":\"92811fe6-45eb-4a06-ab50-524bd0f34e58\",\"info\":\"OSINT C2 Feed Nov 2026\",\"threat_level_id\":\"1\"},\"Tag\":[{\"name\":\"tlp:amber\"},{\"name\":\"type:OSINT\"}]}",
+    "{\"uuid\":\"e0fd9fd4-d9fb-4093-ae9a-cda6ee8a167a\",\"event_id\":\"4121\",\"category\":\"Network activity\",\"type\":\"domain\",\"value\":\"login-verify-sso.bad.example\",\"to_ids\":true,\"timestamp\":\"1794852738\",\"event_time\":\"2026-11-16T18:12:18Z\",\"distribution\":\"1\",\"comment\":\"Phishing landing page domain\",\"Event\":{\"uuid\":\"5a03385a-b9f0-42a4-ad49-58b9d070198b\",\"info\":\"Financial Sector Phishing Campaign\",\"threat_level_id\":\"1\"},\"Tag\":[{\"name\":\"tlp:amber\"},{\"name\":\"type:OSINT\"}]}",
+    "{\"uuid\":\"bf75ba99-b7cb-4abc-a5d9-0811269f5501\",\"event_id\":\"4122\",\"category\":\"Payload delivery\",\"type\":\"sha256\",\"value\":\"fd1b1c0e4ca3f651fd8cc2b7c3e244151ab65e768e32e4c7ac967672ba9fcf9f\",\"to_ids\":true,\"timestamp\":\"1794939871\",\"event_time\":\"2026-11-17T18:24:31Z\",\"distribution\":\"1\",\"comment\":\"Stage-1 macro dropper payload\",\"Event\":{\"uuid\":\"af40e48c-b905-4ffb-a409-5568f3a012b0\",\"info\":\"Malware Dropper Analysis\",\"threat_level_id\":\"1\"},\"Tag\":[{\"name\":\"tlp:amber\"},{\"name\":\"type:OSINT\"}]}",
+    "{\"uuid\":\"4c8479bb-2678-450e-adf3-d9be4795b8b5\",\"event_id\":\"4123\",\"category\":\"Network activity\",\"type\":\"url\",\"value\":\"https://invoice-download.bad.example/c2/checkin\",\"to_ids\":true,\"timestamp\":\"1795027004\",\"event_time\":\"2026-11-18T18:36:44Z\",\"distribution\":\"1\",\"comment\":\"HTTPS C2 polling endpoint\",\"Event\":{\"uuid\":\"02898a9c-4cc5-444d-a0af-3329ab371065\",\"info\":\"Beacon Infrastructure Cluster\",\"threat_level_id\":\"2\"},\"Tag\":[{\"name\":\"tlp:amber\"},{\"name\":\"type:OSINT\"}]}",
+    "{\"uuid\":\"0bc167bb-c949-42d4-a288-73574eb5c439\",\"event_id\":\"4124\",\"category\":\"Payload delivery\",\"type\":\"md5\",\"value\":\"445921ebadfc06e5b2904935bcbb568f\",\"to_ids\":true,\"timestamp\":\"1795114137\",\"event_time\":\"2026-11-19T18:48:57Z\",\"distribution\":\"1\",\"comment\":\"DLL sideloading implant\",\"Event\":{\"uuid\":\"2799b8ed-1a36-44e8-a42d-2d78ef26692e\",\"info\":\"Endpoint Intrusion Artifacts\",\"threat_level_id\":\"1\"},\"Tag\":[{\"name\":\"tlp:amber\"},{\"name\":\"type:OSINT\"}]}",
+    "{\"uuid\":\"c19c9c7d-ba8e-48fb-ab3f-9c43716de5d7\",\"event_id\":\"4125\",\"category\":\"External analysis\",\"type\":\"ip-src\",\"value\":\"192.0.2.149\",\"to_ids\":true,\"timestamp\":\"1794765671\",\"event_time\":\"2026-11-15T18:01:11Z\",\"distribution\":\"1\",\"comment\":\"Brute-force VPN login source\",\"Event\":{\"uuid\":\"5fda7752-59e5-4f56-a5f3-f3c1525d4439\",\"info\":\"Perimeter Auth Abuse\",\"threat_level_id\":\"2\"},\"Tag\":[{\"name\":\"tlp:amber\"},{\"name\":\"type:OSINT\"}]}",
+    "{\"uuid\":\"1034fe8c-2cad-4284-a6d6-b032c7b5417d\",\"event_id\":\"4126\",\"category\":\"Network activity\",\"type\":\"hostname\",\"value\":\"mail-relay-node.bad.example\",\"to_ids\":true,\"timestamp\":\"1794852804\",\"event_time\":\"2026-11-16T18:13:24Z\",\"distribution\":\"1\",\"comment\":\"DNS exfiltration staging host\",\"Event\":{\"uuid\":\"59543247-bf94-48cb-a9c8-483d5859765a\",\"info\":\"DNS Tunneling Investigation\",\"threat_level_id\":\"1\"},\"Tag\":[{\"name\":\"tlp:amber\"},{\"name\":\"type:OSINT\"}]}"
+  ]
+}

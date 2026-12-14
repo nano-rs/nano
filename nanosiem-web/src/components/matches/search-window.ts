@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import type { Alert } from '@/lib/api/types';
-import type { MatchView } from './helpers';
+import { epochToDate, type MatchView } from './helpers';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
+import { applyRuleDataset } from './search-query';
 
 const MINUTE = 60_000;
 const TIME_FIELDS = new Set([
@@ -9,8 +10,14 @@ const TIME_FIELDS = new Set([
   'time', 'timestamp', 'eventTime', '_time',
 ]);
 
+// Aggregate detection window bounds (epoch ms) — the fallback span for an
+// aggregate row that carries no time column of its own.
+const WINDOW_FIELDS = ['_nano_window_start_ms', '_nano_window_end_ms'] as const;
+
 function eventMillis(value: unknown): number {
   if (typeof value === 'string') return parseTimestampAsUTC(value).getTime();
+  const epoch = epochToDate(value);
+  if (epoch) return epoch.getTime();
   if (typeof value !== 'number' || !Number.isFinite(value)) return NaN;
   const magnitude = Math.abs(value);
   const millis = magnitude >= 1e17 ? value / 1e6
@@ -28,12 +35,21 @@ export function matchSearchWindow(
   let earliest = Infinity;
   let latest = -Infinity;
   for (const event of view.events) {
+    let found = false;
     for (const [key, value] of Object.entries(event)) {
       if (!TIME_FIELDS.has(key) && !/^step\d+_(?:time|timestamp)$/.test(key)) continue;
       const millis = eventMillis(value);
       if (!Number.isFinite(millis)) continue;
+      found = true;
       earliest = Math.min(earliest, millis);
       latest = Math.max(latest, millis);
+    }
+    if (found) continue;
+    for (const key of WINDOW_FIELDS) {
+      const d = epochToDate(event[key]);
+      if (!d) continue;
+      earliest = Math.min(earliest, d.getTime());
+      latest = Math.max(latest, d.getTime());
     }
   }
   const hasEventTime = Number.isFinite(earliest);
@@ -46,9 +62,18 @@ export function matchSearchWindow(
   return { start: new Date(start).toISOString(), end: new Date(end).toISOString() };
 }
 
-/** Both match actions use the same absolute bounds; no selected match keeps Search's default. */
-export function matchSearchUrl(query: string, view?: Pick<MatchView, 'events' | 'detectedAt'> | null, lookbackMinutes?: number): string {
-  const params = new URLSearchParams({ q: query });
+/**
+ * Both match actions use the same absolute bounds; no selected match keeps
+ * Search's default. A non-logs rule `dataset` (risk / spans / metrics) is
+ * carried as the query's leading `dataset=` token.
+ */
+export function matchSearchUrl(
+  query: string,
+  view?: Pick<MatchView, 'events' | 'detectedAt'> | null,
+  lookbackMinutes?: number,
+  dataset?: string | null,
+): string {
+  const params = new URLSearchParams({ q: applyRuleDataset(query, dataset) });
   const range = view ? matchSearchWindow(view, lookbackMinutes) : undefined;
   if (range) {
     params.set('start', range.start);

@@ -504,6 +504,11 @@ impl SearchService {
         // Extract column order from table command if present
         let column_order = get_column_order(query);
 
+        let truncated = crate::search::compute_truncated_from_warnings(warnings.as_deref())
+            || (request.offset.unwrap_or(0) == 0
+                && request.limit.is_none()
+                && (results.len() as u64) < total_count);
+
         Ok(SearchResponse {
             results,
             total_count,
@@ -522,6 +527,7 @@ impl SearchService {
             cost_score,
             display_type: Some(display_type),
             column_order,
+            truncated,
         })
     }
 

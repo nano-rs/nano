@@ -9,6 +9,7 @@
 //! Two-step flow: submit (preview affected rows) → execute (run mutations).
 //! The original identifier is never persisted — only its HMAC hash.
 
+pub mod nanostore_jobs;
 mod service;
 
 pub use service::AnonymizationService;

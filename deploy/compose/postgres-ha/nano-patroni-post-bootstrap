@@ -1,0 +1,12 @@
+#!/bin/sh
+# NAN-5214: Patroni post_bootstrap (fresh cluster only). Patroni ran initdb
+# with the superuser and created the replication user; create the application
+# database the standalone image would have created from POSTGRES_DB.
+# $1 is a libpq connection string for the new primary, as the superuser.
+set -eu
+db="${POSTGRES_DB:-nanosiem}"
+[ "$db" = "postgres" ] && exit 0
+exists=$(psql "$1" -Atqc "SELECT 1 FROM pg_database WHERE datname = '$(printf %s "$db" | sed "s/'/''/g")'")
+if [ "$exists" != "1" ]; then
+    psql "$1" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE \"$(printf %s "$db" | sed 's/"/""/g')\""
+fi

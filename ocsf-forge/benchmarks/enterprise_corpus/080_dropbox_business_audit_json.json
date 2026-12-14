@@ -1,0 +1,22 @@
+{
+  "id": "dropbox_business_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Dropbox Business Audit",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Dropbox Business Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01Z\",\"event_category\":{\".tag\":\"file_operations\"},\"event_type\":{\".tag\":\"file_download\",\"description\":\"Downloaded files and/or folders\"},\"actor\":{\".tag\":\"user\",\"user\":{\"account_id\":\"dbid:0001\",\"email\":\"alice@corp.example.com\"}},\"origin\":{\"geo_location\":{\"city\":\"New York\",\"country\":\"US\",\"ip_address\":\"203.0.113.15\"},\"access_method\":{\".tag\":\"end_user\"}},\"assets\":[{\".tag\":\"file\",\"path\":{\"contextual\":\"/Finance/Q4_Forecast.xlsx\"},\"display_name\":\"Q4_Forecast.xlsx\"}],\"involve_non_team_member\":false}",
+    "{\"timestamp\":\"2026-11-28T14:22:05Z\",\"event_category\":{\".tag\":\"sharing\"},\"event_type\":{\".tag\":\"shared_link_create\",\"description\":\"Created a link to a file or folder\"},\"actor\":{\".tag\":\"user\",\"user\":{\"account_id\":\"dbid:0005\",\"email\":\"eve@corp.example.com\"}},\"origin\":{\"geo_location\":{\"city\":\"Frankfurt\",\"country\":\"DE\",\"ip_address\":\"203.0.113.77\"},\"access_method\":{\".tag\":\"end_user\"}},\"assets\":[{\".tag\":\"folder\",\"path\":{\"contextual\":\"/HR/Payroll\"},\"display_name\":\"Payroll\"}],\"details\":{\"visibility\":\"public\"},\"involve_non_team_member\":true}",
+    "{\"timestamp\":\"2026-11-28T14:22:10Z\",\"event_category\":{\".tag\":\"logins\"},\"event_type\":{\".tag\":\"login_fail\",\"description\":\"Failed to sign in\"},\"actor\":{\".tag\":\"user\",\"user\":{\"account_id\":\"dbid:0002\",\"email\":\"bob@corp.example.com\"}},\"origin\":{\"geo_location\":{\"city\":\"Amsterdam\",\"country\":\"NL\",\"ip_address\":\"192.0.2.88\"}},\"details\":{\"error_details\":{\".tag\":\"invalid_password\"}},\"involve_non_team_member\":false}",
+    "{\"timestamp\":\"2026-11-28T14:22:15Z\",\"event_category\":{\".tag\":\"file_operations\"},\"event_type\":{\".tag\":\"file_permanently_delete\",\"description\":\"Permanently deleted files\"},\"actor\":{\".tag\":\"user\",\"user\":{\"account_id\":\"dbid:0005\",\"email\":\"eve@corp.example.com\"}},\"origin\":{\"geo_location\":{\"city\":\"Frankfurt\",\"country\":\"DE\",\"ip_address\":\"203.0.113.77\"}},\"assets\":[{\".tag\":\"file\",\"path\":{\"contextual\":\"/Legal/Audit_2026.pdf\"},\"display_name\":\"Audit_2026.pdf\"}],\"involve_non_team_member\":false}",
+    "{\"timestamp\":\"2026-11-28T14:22:20Z\",\"event_category\":{\".tag\":\"apps\"},\"event_type\":{\".tag\":\"app_link_user\",\"description\":\"Linked an app\"},\"actor\":{\".tag\":\"user\",\"user\":{\"account_id\":\"dbid:0003\",\"email\":\"charlie@corp.example.com\"}},\"origin\":{\"geo_location\":{\"city\":\"San Francisco\",\"country\":\"US\",\"ip_address\":\"198.51.100.44\"}},\"details\":{\"app_info\":{\"display_name\":\"Rclone Sync\"}},\"involve_non_team_member\":false}",
+    "{\"timestamp\":\"2026-11-28T14:22:25Z\",\"event_category\":{\".tag\":\"members\"},\"event_type\":{\".tag\":\"member_change_admin_role\",\"description\":\"Changed team member admin role\"},\"actor\":{\".tag\":\"user\",\"user\":{\"account_id\":\"dbid:0001\",\"email\":\"alice@corp.example.com\"}},\"origin\":{\"geo_location\":{\"city\":\"New York\",\"country\":\"US\",\"ip_address\":\"203.0.113.10\"}},\"details\":{\"new_value\":\"team_admin\"},\"involve_non_team_member\":false}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "aruba_clearpass_cef",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Aruba Clearpass CEF",
+  "description": "Enterprise firewalls ngfw network telemetry (CEF) for Aruba Clearpass CEF [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cppm-01 CEF:0|Aruba Networks|ClearPass|6.11.8|1000|RADIUS Authentication Succeeded|2|rt=Nov 28 2026 14:22:01 dvc=10.20.0.40 src=10.20.6.14 smac=00:11:22:33:44:55 suser=alice@corp.example.com dst=10.20.0.40 dpt=1812 proto=UDP act=ACCEPT cs1Label=EnforcementProfiles cs1=Corp-VLAN20-Access cs2Label=Service cs2=Corp-8021X-Wireless cs3Label=ErrorCode cs3=0",
+    "<132>Nov 28 14:22:05 cppm-01 CEF:0|Aruba Networks|ClearPass|6.11.8|1001|RADIUS Authentication Failed|7|rt=Nov 28 2026 14:22:05 dvc=10.20.0.40 src=10.20.6.15 smac=00:11:22:33:44:66 suser=bob@corp.example.com dst=10.20.0.40 dpt=1812 proto=UDP act=REJECT cs1Label=EnforcementProfiles cs1=Deny-Access cs2Label=Service cs2=Corp-8021X-Wireless cs3Label=ErrorCode cs3=216",
+    "<134>Nov 28 14:22:10 cppm-01 CEF:0|Aruba Networks|ClearPass|6.11.8|1002|TACACS+ Authentication Succeeded|3|rt=Nov 28 2026 14:22:10 dvc=10.20.0.40 src=10.20.0.5 smac=00:11:22:33:44:77 suser=netops dst=10.20.0.40 dpt=49 proto=TCP act=ACCEPT cs1Label=EnforcementProfiles cs1=NetAdmin-Priv15 cs2Label=Service cs2=Switch-TACACS-Admin cs3Label=ErrorCode cs3=0",
+    "<132>Nov 28 14:22:15 cppm-01 CEF:0|Aruba Networks|ClearPass|6.11.8|1003|TACACS+ Authentication Failed|8|rt=Nov 28 2026 14:22:15 dvc=10.20.0.40 src=203.0.113.77 smac=aa:bb:cc:dd:ee:01 suser=admin dst=10.20.0.40 dpt=49 proto=TCP act=REJECT cs1Label=EnforcementProfiles cs1=Deny-TACACS cs2Label=Service cs2=Switch-TACACS-Admin cs3Label=ErrorCode cs3=202",
+    "<134>Nov 28 14:22:20 cppm-02 CEF:0|Aruba Networks|ClearPass|6.11.8|1000|RADIUS Authentication Succeeded|2|rt=Nov 28 2026 14:22:20 dvc=10.20.0.41 src=10.20.5.42 smac=00:11:22:33:44:88 suser=charlie@corp.example.com dst=10.20.0.41 dpt=1812 proto=UDP act=ACCEPT cs1Label=EnforcementProfiles cs1=Corp-Wired-Access cs2Label=Service cs2=Corp-8021X-Wired cs3Label=ErrorCode cs3=0",
+    "<132>Nov 28 14:22:25 cppm-02 CEF:0|Aruba Networks|ClearPass|6.11.8|1004|MAB Unknown Endpoint Quarantined|6|rt=Nov 28 2026 14:22:25 dvc=10.20.0.41 src=10.20.5.99 smac=aa:bb:cc:dd:ee:99 suser=aabbccddeeff dst=10.20.0.41 dpt=1812 proto=UDP act=QUARANTINE cs1Label=EnforcementProfiles cs1=Quarantine-VLAN99 cs2Label=Service cs2=Wired-MAB cs3Label=ErrorCode cs3=0",
+    "<134>Nov 28 14:22:30 cppm-01 CEF:0|Aruba Networks|ClearPass|6.11.8|1000|RADIUS Authentication Succeeded|2|rt=Nov 28 2026 14:22:30 dvc=10.20.0.40 src=10.20.99.14 smac=00:11:22:33:44:AA suser=dave@corp.example.com dst=10.20.0.40 dpt=1812 proto=UDP act=ACCEPT cs1Label=EnforcementProfiles cs1=VPN-FullTunnel cs2Label=Service cs2=Corp-VPN-RADIUS cs3Label=ErrorCode cs3=0"
+  ]
+}

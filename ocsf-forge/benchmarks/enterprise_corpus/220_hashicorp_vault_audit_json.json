@@ -1,0 +1,22 @@
+{
+  "id": "hashicorp_vault_audit_json",
+  "category": "identity_pam_vault",
+  "vendor": "Hashicorp Vault Audit",
+  "description": "Enterprise identity pam vault telemetry (JSON) for Hashicorp Vault Audit [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"time\": \"2026-11-28T14:22:01.123456Z\", \"type\": \"response\", \"auth\": {\"client_token\": \"hmac-sha256:0001\", \"accessor\": \"hmac-sha256:acc1\", \"display_name\": \"ldap-alice\", \"policies\": [\"default\", \"prod-read\"], \"token_type\": \"service\", \"entity_id\": \"ent-001\"}, \"request\": {\"id\": \"req-v-001\", \"operation\": \"read\", \"mount_type\": \"kv\", \"namespace\": {\"id\": \"root\"}, \"path\": \"secret/data/prod/db-creds\", \"remote_address\": \"10.20.1.15\", \"remote_port\": 51422}, \"response\": {\"mount_type\": \"kv\", \"data\": {\"keys\": [\"username\", \"password\"]}}, \"error\": \"\"}",
+    "{\"time\": \"2026-11-28T14:22:05.234567Z\", \"type\": \"response\", \"auth\": {\"client_token\": \"hmac-sha256:0002\", \"accessor\": \"hmac-sha256:acc2\", \"display_name\": \"approle-ci\", \"policies\": [\"default\", \"ci-deploy\"], \"token_type\": \"service\", \"entity_id\": \"ent-002\"}, \"request\": {\"id\": \"req-v-002\", \"operation\": \"update\", \"mount_type\": \"approle\", \"namespace\": {\"id\": \"root\"}, \"path\": \"auth/approle/login\", \"remote_address\": \"10.20.3.20\", \"remote_port\": 44210}, \"response\": {\"mount_type\": \"approle\"}, \"error\": \"\"}",
+    "{\"time\": \"2026-11-28T14:22:10.345678Z\", \"type\": \"response\", \"auth\": {\"client_token\": \"hmac-sha256:0003\", \"accessor\": \"hmac-sha256:acc3\", \"display_name\": \"ldap-eve\", \"policies\": [\"default\"], \"token_type\": \"service\", \"entity_id\": \"ent-003\"}, \"request\": {\"id\": \"req-v-003\", \"operation\": \"read\", \"mount_type\": \"kv\", \"namespace\": {\"id\": \"root\"}, \"path\": \"secret/data/prod/root-key\", \"remote_address\": \"10.20.8.41\", \"remote_port\": 50100}, \"response\": {\"mount_type\": \"kv\"}, \"error\": \"permission denied\"}",
+    "{\"time\": \"2026-11-28T14:22:15.456789Z\", \"type\": \"response\", \"auth\": {\"client_token\": \"hmac-sha256:0004\", \"accessor\": \"hmac-sha256:acc4\", \"display_name\": \"ldap-secadmin\", \"policies\": [\"default\", \"vault-admin\"], \"token_type\": \"service\", \"entity_id\": \"ent-004\"}, \"request\": {\"id\": \"req-v-004\", \"operation\": \"update\", \"mount_type\": \"system\", \"namespace\": {\"id\": \"root\"}, \"path\": \"sys/policies/acl/prod-read\", \"remote_address\": \"10.20.1.5\", \"remote_port\": 52100}, \"response\": {\"mount_type\": \"system\"}, \"error\": \"\"}",
+    "{\"time\": \"2026-11-28T14:22:20.567890Z\", \"type\": \"response\", \"auth\": {\"client_token\": \"hmac-sha256:0005\", \"accessor\": \"hmac-sha256:acc5\", \"display_name\": \"ldap-bob\", \"policies\": [\"default\", \"pki-issuer\"], \"token_type\": \"service\", \"entity_id\": \"ent-005\"}, \"request\": {\"id\": \"req-v-005\", \"operation\": \"update\", \"mount_type\": \"pki\", \"namespace\": {\"id\": \"root\"}, \"path\": \"pki_int/issue/corp-tls\", \"remote_address\": \"10.20.1.25\", \"remote_port\": 55210}, \"response\": {\"mount_type\": \"pki\"}, \"error\": \"\"}",
+    "{\"time\": \"2026-11-28T14:22:25.678901Z\", \"type\": \"response\", \"auth\": {\"client_token\": \"hmac-sha256:0006\", \"accessor\": \"hmac-sha256:acc6\", \"display_name\": \"ldap-charlie\", \"policies\": [\"default\", \"db-dynamic\"], \"token_type\": \"service\", \"entity_id\": \"ent-006\"}, \"request\": {\"id\": \"req-v-006\", \"operation\": \"read\", \"mount_type\": \"database\", \"namespace\": {\"id\": \"root\"}, \"path\": \"database/creds/readonly\", \"remote_address\": \"10.20.1.18\", \"remote_port\": 53011}, \"response\": {\"mount_type\": \"database\"}, \"error\": \"\"}"
+  ]
+}

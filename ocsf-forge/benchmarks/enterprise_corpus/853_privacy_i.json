@@ -1,0 +1,25 @@
+{
+  "id": "privacy_i",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Privacy-I",
+  "description": "Google SecOps [PRIVACY_I] (CSV + KV) — Privacy-I headered CSV with KV detail field DLP discovery and alert logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2004,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp,event_id,user,hostname,src_ip,policy,action,details",
+    "2026-11-15T10:32:00Z,PI-1001,alice@corp.example,WKST-041,10.14.2.11,PII_SSN_Detect,Alert,\"file=audit_report_2026.pdf match_count=14 channel=local_scan\"",
+    "2026-11-15T10:36:00Z,PI-1002,bob@corp.example,WKST-042,10.14.2.12,PCI_PAN_Detect,Block,\"file=q4_forecast.xlsx match_count=6 channel=usb_copy\"",
+    "2026-11-15T10:40:00Z,PI-1003,carol@corp.example,WKST-043,10.14.2.13,HIPAA_PHI_Detect,Quarantine,\"file=roadmap_2027.pptx match_count=22 channel=email_out\"",
+    "2026-11-15T10:44:00Z,PI-1004,dave@corp.example,WKST-044,10.14.2.14,PII_Email_Bulk,Alert,\"file=customer_export.csv match_count=310 channel=cloud_sync\"",
+    "2026-11-15T10:48:00Z,PI-1005,eve@corp.example,WKST-045,10.14.2.15,Legal_Confidential,Encrypt,\"file=merger_terms.docx match_count=5 channel=share_ext\"",
+    "2026-11-15T10:52:00Z,PI-1006,frank@corp.example,WKST-046,10.14.2.16,HR_Salary_Data,Block,\"file=hr_compensation.xlsx match_count=19 channel=web_upload\""
+  ]
+}

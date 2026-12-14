@@ -1,0 +1,23 @@
+{
+  "id": "mikrotik_routeros_wireless_syslog",
+  "category": "mikrotik_routeros",
+  "vendor": "Mikrotik Routeros Wireless",
+  "description": "Enterprise mikrotik routeros telemetry (Syslog prose) for Mikrotik Routeros Wireless [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cap-ax-01 wireless,info 00:11:22:33:44:55@wlan1: connected, signal strength -54",
+    "<134>Nov 28 14:22:05 cap-ax-01 wireless,info 00:11:22:33:44:66@wlan2: connected, signal strength -61, ch 5180/20-Ceee/ac",
+    "<134>Nov 28 14:22:10 cap-ax-01 wireless,info 00:11:22:33:44:77@wlan1: disconnected, received deauth: sending station leaving (3)",
+    "<132>Nov 28 14:22:15 cap-ax-02 wireless,info 00:11:22:33:44:88@wlan1: disconnected, unicast key exchange timeout",
+    "<134>Nov 28 14:22:20 cap-ax-02 wireless,info 00:11:22:33:44:55@wlan2: reassociating",
+    "<132>Nov 28 14:22:25 cap-ax-01 wireless,info 00:11:22:33:44:99@wlan1: disconnected, extensive data loss",
+    "<134>Nov 28 14:22:30 cap-ax-02 wireless,info 00:11:22:33:44:AA@wlan2: connected, signal strength -48"
+  ]
+}

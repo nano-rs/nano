@@ -1,0 +1,24 @@
+{
+  "id": "bindplane_agent",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "Bindplane Agent",
+  "description": "Google SecOps [BINDPLANE_AGENT] (JSON) — observIQ Bindplane Agent OpenTelemetry collector operational JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1008,
+    6002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T16:00:05.042Z\",\"severity\":\"INFO\",\"agent_id\":\"a9a774f5-8015-4992-a833-64269c74a512\",\"hostname\":\"collector-01.corp.internal\",\"ip_address\":\"10.12.4.15\",\"os\":\"linux\",\"version\":\"1.64.0\",\"component\":\"collector\",\"pipeline\":\"prod-secops-pipeline\",\"action\":\"PIPELINE_STARTED\",\"status\":\"OK\",\"events_processed\":14200,\"message\":\"Started telemetry forwarding to Google SecOps\"}",
+    "{\"timestamp\":\"2026-11-16T16:09:18.179Z\",\"severity\":\"INFO\",\"agent_id\":\"0cf75765-01cd-46ed-a887-baf8602eeabf\",\"hostname\":\"collector-02.corp.internal\",\"ip_address\":\"10.12.4.28\",\"os\":\"linux\",\"version\":\"1.64.0\",\"component\":\"agent_mgr\",\"pipeline\":\"prod-secops-pipeline\",\"action\":\"CONFIG_APPLIED\",\"status\":\"OK\",\"events_processed\":0,\"message\":\"Applied configuration revision v42\"}",
+    "{\"timestamp\":\"2026-11-17T16:18:31.316Z\",\"severity\":\"WARN\",\"agent_id\":\"4c956642-0a43-4373-ae92-a8f59c278b3a\",\"hostname\":\"collector-03.corp.internal\",\"ip_address\":\"10.15.8.21\",\"os\":\"linux\",\"version\":\"1.64.0\",\"component\":\"exporter/chronicle\",\"pipeline\":\"prod-secops-pipeline\",\"action\":\"EXPORT_RETRY\",\"status\":\"RETRYING\",\"events_processed\":840,\"message\":\"Transient gRPC deadline exceeded, retrying batch\"}",
+    "{\"timestamp\":\"2026-11-18T16:27:44.453Z\",\"severity\":\"INFO\",\"agent_id\":\"32b155da-bc39-4bda-ae06-3668c837dce3\",\"hostname\":\"collector-04.corp.internal\",\"ip_address\":\"10.18.2.44\",\"os\":\"linux\",\"version\":\"1.64.0\",\"component\":\"receiver/windowseventlog\",\"pipeline\":\"win-dc-pipeline\",\"action\":\"HEARTBEAT\",\"status\":\"OK\",\"events_processed\":9810,\"message\":\"Collector healthy; queue utilization 12%\"}",
+    "{\"timestamp\":\"2026-11-19T16:36:57.590Z\",\"severity\":\"ERROR\",\"agent_id\":\"2ff52a14-8637-467b-a3b9-d0bf2a8b11ba\",\"hostname\":\"collector-05.corp.internal\",\"ip_address\":\"10.22.5.14\",\"os\":\"linux\",\"version\":\"1.64.0\",\"component\":\"receiver/syslog\",\"pipeline\":\"net-syslog-pipeline\",\"action\":\"PARSE_WARNING\",\"status\":\"DEGRADED\",\"events_processed\":14,\"message\":\"Truncated oversized UDP syslog frame dropped\"}",
+    "{\"timestamp\":\"2026-11-15T16:45:11.727Z\",\"severity\":\"INFO\",\"agent_id\":\"ecab1ae3-df40-4c07-aedb-747fc85448bb\",\"hostname\":\"collector-06.corp.internal\",\"ip_address\":\"10.28.4.19\",\"os\":\"linux\",\"version\":\"1.64.0\",\"component\":\"processor/batch\",\"pipeline\":\"prod-secops-pipeline\",\"action\":\"BATCH_FLUSHED\",\"status\":\"OK\",\"events_processed\":25000,\"message\":\"Flushed compressed telemetry batch\"}",
+    "{\"timestamp\":\"2026-11-16T16:54:24.864Z\",\"severity\":\"INFO\",\"agent_id\":\"fc5b57ab-0386-4c44-a3aa-c701d288e647\",\"hostname\":\"collector-07.corp.internal\",\"ip_address\":\"10.30.1.22\",\"os\":\"linux\",\"version\":\"1.64.0\",\"component\":\"agent_mgr\",\"pipeline\":\"prod-secops-pipeline\",\"action\":\"AGENT_UPGRADED\",\"status\":\"OK\",\"events_processed\":0,\"message\":\"Upgraded observIQ Bindplane Agent to 1.64.0\"}"
+  ]
+}

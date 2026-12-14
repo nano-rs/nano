@@ -137,7 +137,7 @@ function HostTile({
       {hot && (
         <span
           className="absolute inset-0 rounded-[3px] animate-pulse"
-          style={{ boxShadow: 'inset 0 0 0 1.5px rgba(255,255,255,0.25)' }}
+          style={{ boxShadow: 'inset 0 0 0 1.5px color-mix(in srgb, var(--background) 35%, transparent)' }}
         />
       )}
     </button>

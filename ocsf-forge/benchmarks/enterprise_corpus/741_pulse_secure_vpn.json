@@ -1,0 +1,23 @@
+{
+  "id": "pulse_secure_vpn",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Pulse Secure",
+  "description": "Google SecOps [PULSE_SECURE_VPN] (SYSLOG) — Pulse Secure / Ivanti Connect Secure SSL-VPN authentication and tunnel syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4014,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 15:40:01 pulse-vpn01.corp.internal PulseSecure: 2026-11-15 15:40:01 - ive - [198.51.100.62] CORP\\mchen(Corp-Users)[VPN-Full] - Primary authentication successful for mchen/Corp-AD from 198.51.100.62",
+    "<134>Nov 15 15:40:05 pulse-vpn01.corp.internal PulseSecure: 2026-11-15 15:40:05 - ive - [198.51.100.62] CORP\\mchen(Corp-Users)[VPN-Full] - Tunneling session started with IP 10.251.2.19",
+    "<132>Nov 15 15:41:14 pulse-vpn01.corp.internal PulseSecure: 2026-11-15 15:41:14 - ive - [198.51.100.91] unknown(Corp-Users)[] - Primary authentication failed for baduser/Corp-AD from 198.51.100.91 Reason: Failed",
+    "<134>Nov 15 15:41:48 pulse-vpn01.corp.internal PulseSecure: 2026-11-15 15:41:48 - ive - [203.0.113.55] CORP\\alvarez(Corp-Users)[VPN-Split] - Login succeeded for alvarez/Corp-AD (session:sid90124)",
+    "<134>Nov 15 15:42:22 pulse-vpn01.corp.internal PulseSecure: 2026-11-15 15:42:22 - ive - [203.0.113.55] CORP\\alvarez(Corp-Users)[VPN-Split] - Tunneling session started with IP 10.251.2.24",
+    "<132>Nov 15 15:43:08 pulse-vpn01.corp.internal PulseSecure: 2026-11-15 15:43:08 - ive - [192.0.2.74] CORP\\rjohnson(Corp-Users)[] - Host Checker policy Corp-Endpoint-Compliance failed",
+    "<134>Nov 15 15:43:45 pulse-vpn01.corp.internal PulseSecure: 2026-11-15 15:43:45 - ive - [198.51.100.62] CORP\\mchen(Corp-Users)[VPN-Full] - Closed tunnel session for IP 10.251.2.19 after 220 seconds"
+  ]
+}

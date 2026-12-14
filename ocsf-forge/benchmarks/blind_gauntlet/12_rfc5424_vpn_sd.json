@@ -1,0 +1,24 @@
+{
+  "id": "12_rfc5424_vpn_sd",
+  "vendor": "AcmeVPN",
+  "source_hint": "acme_vpn_blind",
+  "description": "RFC5424 syslog with structured data elements ([auth@48577 ...]) for VPN login, MFA failure, and session disconnect.",
+  "semantic_assertions": {
+    "expected_classes": [3002],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.55,
+    "min_coverage_live": 0.65,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "<134>1 2026-11-30T21:15:01.123Z vpn-gw-us1 acmevpn 4120 VPN_AUTH [auth@48577 user=\"alice@acme.example\" src_ip=\"203.0.113.18\" src_port=\"52410\" action=\"login\" outcome=\"success\" protocol=\"IKEv2\" mfa=\"true\"] VPN session established",
+    "<132>1 2026-11-30T21:15:05.456Z vpn-gw-us1 acmevpn 4120 VPN_AUTH [auth@48577 user=\"bob@acme.example\" src_ip=\"198.51.100.44\" src_port=\"48102\" action=\"login\" outcome=\"failure\" protocol=\"IKEv2\" mfa=\"false\"] VPN authentication rejected invalid token",
+    "<134>1 2026-11-30T21:15:10.789Z vpn-gw-eu1 acmevpn 4122 VPN_AUTH [auth@48577 user=\"alice@acme.example\" src_ip=\"203.0.113.18\" src_port=\"52410\" action=\"logout\" outcome=\"success\" protocol=\"IKEv2\" mfa=\"true\"] VPN session closed by peer",
+    "<134>1 2026-11-30T21:15:14.012Z vpn-gw-eu1 acmevpn 4122 VPN_AUTH [auth@48577 user=\"carol@acme.example\" src_ip=\"192.0.2.77\" src_port=\"61004\" action=\"login\" outcome=\"success\" protocol=\"WireGuard\" mfa=\"true\"] VPN session established",
+    "<132>1 2026-11-30T21:15:18.345Z vpn-gw-us1 acmevpn 4120 VPN_AUTH [auth@48577 user=\"dave@acme.example\" src_ip=\"198.51.100.99\" src_port=\"55301\" action=\"login\" outcome=\"failure\" protocol=\"IKEv2\" mfa=\"false\"] VPN authentication failed certificate revoked",
+    "<134>1 2026-11-30T21:15:22.678Z vpn-gw-eu1 acmevpn 4122 VPN_AUTH [auth@48577 user=\"carol@acme.example\" src_ip=\"192.0.2.77\" src_port=\"61004\" action=\"logout\" outcome=\"success\" protocol=\"WireGuard\" mfa=\"true\"] VPN session idle timeout"
+  ]
+}

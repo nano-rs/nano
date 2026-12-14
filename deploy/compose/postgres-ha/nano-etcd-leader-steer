@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Keep etcd leadership off the PostgreSQL primary's host (NAN-5241).
+
+Only runs where a postgres host also carries an etcd member (three postgres
+hosts and no three dedicated Keeper hosts). If one host is both the Patroni
+leader and the etcd leader, losing it costs an etcd leader election too: the
+new etcd leader re-extends every lease by a full TTL, so the dead primary's
+leader key expires about 3-4 s later than it would otherwise (measured 23.7 s
+vs about 20 s write gap).
+
+While the local Patroni member is the primary and the local etcd member leads
+the etcd cluster, this hands etcd leadership to a healthy peer
+(MoveLeader/transfer-leadership: a graceful raft transfer, no election
+timeout, no data movement). It never touches Patroni or PostgreSQL. Best
+effort: every error is logged and retried on the next pass.
+
+Started by nano-patroni-entrypoint as `postgres` when NANO_ETCD_LOCAL_ENDPOINT
+is set.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+TLS = "/run/nano-tls"
+PATRONI_PRIMARY_URL = "https://127.0.0.1:8008/primary"
+INTERVAL_SECONDS = 5
+# After a transfer (or a refused one) wait before acting again, so two
+# processes can never bounce leadership back and forth.
+COOLDOWN_SECONDS = 60
+STARTUP_DELAY_SECONDS = 30
+# A peer whose raft index trails ours by more than this is not a target.
+MAX_INDEX_LAG = 1000
+
+
+def log(message: str) -> None:
+    print(f"nano-etcd-leader-steer: {message}", file=sys.stderr, flush=True)
+
+
+def _context(client_cert: bool) -> ssl.SSLContext:
+    context = ssl.create_default_context(cafile=f"{TLS}/ca.crt")
+    # Chain-verified; members address each other by inventory address.
+    context.check_hostname = False
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    if client_cert:
+        context.load_cert_chain(f"{TLS}/server.crt", f"{TLS}/server.key")
+    return context
+
+
+def local_is_primary(context: ssl.SSLContext) -> bool:
+    try:
+        with urllib.request.urlopen(PATRONI_PRIMARY_URL, timeout=2, context=context) as response:
+            return response.status == 200
+    except urllib.error.HTTPError:
+        return False
+    except OSError:
+        return False
+
+
+def etcd_call(endpoint: str, path: str, body: dict[str, Any], context: ssl.SSLContext) -> dict[str, Any]:
+    url = endpoint if endpoint.startswith("https://") else f"https://{endpoint}"
+    request = urllib.request.Request(
+        f"{url}{path}", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=2, context=context) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def choose_target(
+    local_status: dict[str, Any],
+    members: list[dict[str, Any]],
+    peer_status: Callable[[str], dict[str, Any] | None],
+) -> str | None:
+    """The member id to hand leadership to, or None (not leader / no healthy peer).
+
+    `local_status` is the local member's /v3/maintenance/status answer;
+    `members` is /v3/cluster/member/list's `members`; `peer_status(url)` is a
+    peer's status answer or None when it does not answer.
+    """
+    me = str(local_status.get("header", {}).get("member_id", ""))
+    leader = str(local_status.get("leader", ""))
+    if not me or leader != me:
+        return None
+    local_index = int(local_status.get("raftIndex", 0) or 0)
+    for member in sorted(members, key=lambda item: str(item.get("name", ""))):
+        member_id = str(member.get("ID", ""))
+        if not member_id or member_id == me or member.get("isLearner"):
+            continue
+        for url in member.get("clientURLs", []):
+            status = peer_status(url)
+            if not status:
+                continue
+            if status.get("errors"):
+                break
+            if str(status.get("leader", "")) != me:
+                break  # that peer sees a different leader: do not act on a split view
+            if local_index - int(status.get("raftIndex", 0) or 0) > MAX_INDEX_LAG:
+                break
+            return member_id
+    return None
+
+
+def steer_once(local_endpoint: str, client: ssl.SSLContext, server: ssl.SSLContext) -> bool:
+    """One pass. True when a transfer was requested."""
+    if not local_is_primary(server):
+        return False
+    status = etcd_call(local_endpoint, "/v3/maintenance/status", {}, client)
+    if str(status.get("leader", "")) != str(status.get("header", {}).get("member_id", "")):
+        return False
+    members = etcd_call(local_endpoint, "/v3/cluster/member/list", {}, client).get("members", [])
+
+    def peer_status(url: str) -> dict[str, Any] | None:
+        try:
+            return etcd_call(url, "/v3/maintenance/status", {}, client)
+        except (OSError, ValueError):
+            return None
+
+    target = choose_target(status, members, peer_status)
+    if target is None:
+        log("this host leads both PostgreSQL and etcd, but no healthy etcd peer to hand leadership to")
+        return True  # cool down anyway: do not hammer a degraded cluster
+    etcd_call(local_endpoint, "/v3/maintenance/transfer-leadership", {"targetID": target}, client)
+    log(f"this host leads PostgreSQL: moved etcd leadership to member {target}")
+    return True
+
+
+def main() -> int:
+    local_endpoint = os.environ.get("NANO_ETCD_LOCAL_ENDPOINT", "")
+    if not local_endpoint:
+        return 0
+    time.sleep(STARTUP_DELAY_SECONDS)
+    client = server = None
+    while True:
+        acted = False
+        try:
+            if client is None:
+                client, server = _context(True), _context(False)
+            acted = steer_once(local_endpoint, client, server)
+        except Exception as error:  # noqa: BLE001 - best effort, never exit
+            log(f"check failed (retrying): {error}")
+            client = server = None
+        time.sleep(COOLDOWN_SECONDS if acted else INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

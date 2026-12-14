@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_email_dlp",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Zscaler Email DLP",
+  "description": "Google SecOps [ZSCALER_EMAIL_DLP] (JSON) — Zscaler Email DLP outbound inspection JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T20:05:01Z\", \"incident_id\": \"zd-email-49100\", \"sender\": \"rjohnson@corp.example\", \"recipients\": [\"external.vendor@partner.example\"], \"subject\": \"Customer Export Batch\", \"action\": \"BLOCK\", \"dlp_rule\": \"Outbound-PII-Email\", \"dlp_dictionaries\": [\"Customer_PII\", \"TaxID\"], \"attachment_names\": [\"export_nov.csv\"], \"direction\": \"OUTBOUND\", \"severity\": \"HIGH\", \"src_ip\": \"10.14.21.25\"}",
+    "{\"timestamp\": \"2026-11-15T20:05:29Z\", \"incident_id\": \"zd-email-49101\", \"sender\": \"alvarez@corp.example\", \"recipients\": [\"auditor@partner.example\"], \"subject\": \"Q4 Trial Balance\", \"action\": \"ENCRYPT\", \"dlp_rule\": \"Finance-Force-TLS\", \"dlp_dictionaries\": [\"Financial_Data\"], \"attachment_names\": [\"q4_balance.xlsx\"], \"direction\": \"OUTBOUND\", \"severity\": \"MEDIUM\", \"src_ip\": \"10.14.21.18\"}",
+    "{\"timestamp\": \"2026-11-15T20:06:14Z\", \"incident_id\": \"zd-email-49102\", \"sender\": \"mchen@corp.example\", \"recipients\": [\"personal@webmail.example\"], \"subject\": \"Design Repo Archive\", \"action\": \"BLOCK\", \"dlp_rule\": \"Outbound-SourceCode\", \"dlp_dictionaries\": [\"Source_Code\"], \"attachment_names\": [\"core_src.tar.gz\"], \"direction\": \"OUTBOUND\", \"severity\": \"CRITICAL\", \"src_ip\": \"10.14.21.20\"}",
+    "{\"timestamp\": \"2026-11-15T20:06:48Z\", \"incident_id\": \"zd-email-49103\", \"sender\": \"mgarcia@corp.example\", \"recipients\": [\"benefits@vendor.example\"], \"subject\": \"Enrollment Roster\", \"action\": \"QUARANTINE\", \"dlp_rule\": \"HR-PII-Approval\", \"dlp_dictionaries\": [\"HR_Records\"], \"attachment_names\": [\"roster_2026.csv\"], \"direction\": \"OUTBOUND\", \"severity\": \"HIGH\", \"src_ip\": \"10.14.21.30\"}",
+    "{\"timestamp\": \"2026-11-15T20:07:22Z\", \"incident_id\": \"zd-email-49104\", \"sender\": \"ekim@corp.example\", \"recipients\": [\"support@vendor.example\"], \"subject\": \"Diagnostic Bundle\", \"action\": \"ALLOW\", \"dlp_rule\": \"Audit-Tech-Support\", \"dlp_dictionaries\": [\"Internal_Logs\"], \"attachment_names\": [\"diag.txt\"], \"direction\": \"OUTBOUND\", \"severity\": \"LOW\", \"src_ip\": \"10.14.21.34\"}",
+    "{\"timestamp\": \"2026-11-15T20:08:08Z\", \"incident_id\": \"zd-email-49105\", \"sender\": \"lpatel@corp.example\", \"recipients\": [\"press@agency.example\"], \"subject\": \"Unreleased Press Draft\", \"action\": \"BLOCK\", \"dlp_rule\": \"Embargo-Content-DLP\", \"dlp_dictionaries\": [\"Confidential_PR\"], \"attachment_names\": [\"launch_draft.docx\"], \"direction\": \"OUTBOUND\", \"severity\": \"HIGH\", \"src_ip\": \"10.14.21.44\"}",
+    "{\"timestamp\": \"2026-11-15T20:08:45Z\", \"incident_id\": \"zd-email-49106\", \"sender\": \"kpatel@corp.example\", \"recipients\": [\"cert@partner.example\"], \"subject\": \"Incident IOC Summary\", \"action\": \"ALLOW\", \"dlp_rule\": \"SecOps-Allow-Share\", \"dlp_dictionaries\": [\"Security_Advisory\"], \"attachment_names\": [\"iocs_nov.json\"], \"direction\": \"OUTBOUND\", \"severity\": \"LOW\", \"src_ip\": \"10.14.21.40\"}"
+  ]
+}

@@ -10,6 +10,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ThemeProvider } from '@/components/theme-provider';
 import { sourceOnboardingPermission } from '@/lib/add-data-sources';
 import { reloadRouteChunk } from '@/lib/reload-route-chunk';
+import { inboxPathForLegacyCases } from '@/lib/inbox-links';
 import { QueryPreservingRedirect } from '@/components/routing/QueryPreservingRedirect';
 
 // Helper to handle chunk load failures after deployments
@@ -275,6 +276,7 @@ const QueueSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settin
 const UserSettings = lazyWithRetryNamed(() => import('@/pages/Settings/UserSettings'), 'UserSettings');
 const NotificationSettings = lazyWithRetryNamed(() => import('@/pages/Settings/NotificationSettings'), 'NotificationSettings');
 const SearchSettings = lazyWithRetryNamed(() => import('@/pages/Settings/SearchSettings'), 'SearchSettings');
+const EtchSettings = lazyWithRetryNamed(() => import('@/pages/Settings/EtchSettings'), 'EtchSettings');
 const SourceScopes = lazyWithRetryNamed(() => import('@/pages/Settings/SourceScopes'), 'SourceScopes');
 const LookupUrls = lazyWithRetryNamed(() => import('@/pages/Settings/LookupUrls'), 'LookupUrls');
 const GdprAnonymization = lazyWithRetryNamed(() => import('@/pages/Settings/GdprAnonymization'), 'GdprAnonymizationPage');
@@ -399,10 +401,21 @@ function NotFoundPage() {
   );
 }
 
-// Redirect /rules/:id to /rules/editor/:id
+// Redirect /rules/:id to /rules/editor/:id — or, for a read-only analyst
+// without detections:edit (the editor would show Access Denied), to the
+// rule's matches page.
 function RuleRedirect() {
   const { id } = useParams();
-  return <Navigate to={`/rules/editor/${id}`} replace />;
+  const { hasPermission } = useAuth();
+  const target = hasPermission('detections:edit') ? `/rules/editor/${id}` : `/rules/${id}/matches`;
+  return <Navigate to={target} replace />;
+}
+
+// NAN-1070: /cases → /inbox, keeping the intent of old deep links:
+// `?filter=my` opens the Mine tab, `?status=…` the Active tab.
+function CasesRedirect() {
+  const location = useLocation();
+  return <Navigate to={inboxPathForLegacyCases(location.search)} replace />;
 }
 
 // Legacy form route → right-side flyout on the SSO list (NAN-557).
@@ -413,7 +426,14 @@ function ApiKeyEditRedirect() {
 
 function SsoEditRedirect() {
   const { id } = useParams();
-  return <Navigate to={`/settings/access-control?tab=sso&provider=${encodeURIComponent(id ?? '')}`} replace />;
+  return <Navigate to={`/settings/oidc?provider=${encodeURIComponent(id ?? '')}`} replace />;
+}
+
+// Webhook deep links to /reports/:id → open /reports with that report expanded.
+function ReportDetailRedirect() {
+  const { id } = useParams();
+  const target = id ? `/reports?report=${encodeURIComponent(id)}` : '/reports';
+  return <Navigate to={target} replace />;
 }
 
 // NAN-1111: the legacy /enrichments/:id deep-link used to render
@@ -572,6 +592,7 @@ function ProtectedAppRoutes() {
               </Suspense>
             } />
           } />
+          <Route path="/reports/:id" element={<ReportDetailRedirect />} />
 
           {/* Search */}
           <Route path="/search" element={
@@ -584,7 +605,7 @@ function ProtectedAppRoutes() {
 
           {/* OpenTelemetry distributed trace (NAN-1528) */}
           <Route path="/trace/:traceId" element={
-            <PermissionRoute permission="search:view" element={
+            <PermissionRoute permission="search:execute" element={
               <Suspense fallback={<PageLoadingFallback />}>
                 <TracePage key={resetKey} />
               </Suspense>
@@ -596,14 +617,14 @@ function ProtectedAppRoutes() {
               segment (services|traces|metrics|alerts|slos) drives tab + drill-in
               state; bare /observability lands on Services. */}
           <Route path="/observability" element={
-            <PermissionRoute permission="search:view" element={
+            <PermissionRoute permission="search:execute" element={
               <Suspense fallback={<ListPageLoadingFallback />}>
                 <ObservabilityConsole key={resetKey} />
               </Suspense>
             } />
           } />
           <Route path="/observability/:tab" element={
-            <PermissionRoute permission="search:view" element={
+            <PermissionRoute permission="search:execute" element={
               <Suspense fallback={<ListPageLoadingFallback />}>
                 <ObservabilityConsole key={resetKey} />
               </Suspense>
@@ -877,9 +898,11 @@ function ProtectedAppRoutes() {
             } />
           } />
           <Route path="/alerts/:id" element={
-            <Suspense fallback={<DetailPageLoadingFallback />}>
-              <AlertDetail key={resetKey} />
-            </Suspense>
+            <PermissionRoute permission="alerts:view" element={
+              <Suspense fallback={<DetailPageLoadingFallback />}>
+                <AlertDetail key={resetKey} />
+              </Suspense>
+            } />
           } />
 
           {/* Cases */}
@@ -907,7 +930,7 @@ function ProtectedAppRoutes() {
               than route to <Cases /> so deep-linked references migrate
               automatically. Cases.tsx stays in the tree for the moment so
               we can revive if something turns out to need it. */}
-          <Route path="/cases" element={<Navigate to="/inbox" replace />} />
+          <Route path="/cases" element={<CasesRedirect />} />
           {/* NAN-443: Playbooks library (Phase 2 — read-only) */}
           <Route path="/playbooks" element={
             <PermissionRoute permission="playbooks:view" capability="playbooks" element={
@@ -926,7 +949,7 @@ function ProtectedAppRoutes() {
           } />
           {/* NAN-470: Playbook Repositories admin page. */}
           <Route path="/playbooks/repositories" element={
-            <PermissionRoute permission="playbooks:view" capability="playbooks" element={
+            <PermissionRoute permission="playbook_repositories:view" capability="playbooks" element={
               <Suspense fallback={<ListPageLoadingFallback />}>
                 <PlaybookRepositories />
               </Suspense>
@@ -1063,7 +1086,7 @@ function ProtectedAppRoutes() {
           } />
           <Route path="/ingestion/log-sources/wizard" element={<LegacyAddDataRedirect />} />
           <Route path="/ingestion/log-sources/credentials" element={
-            <PermissionRoute anyPermission={['log_sources:view', 'source_configs:view']} element={
+            <PermissionRoute anyPermission={['log_sources:view', 'credentials:view']} element={
               <Suspense fallback={<ListPageLoadingFallback />}>
                 <IngestCredentials key={resetKey} />
               </Suspense>
@@ -1108,7 +1131,7 @@ function ProtectedAppRoutes() {
 
           {/* Upload & Lookup */}
           <Route path="/upload" element={
-            <PermissionRoute anyPermission={['search:execute', 'lookup:create']} element={
+            <PermissionRoute permission="lookup:view" element={
               <Suspense fallback={<PageLoadingFallback />}>
                 <Upload key={resetKey} />
               </Suspense>
@@ -1171,6 +1194,13 @@ function ProtectedAppRoutes() {
               </Suspense>
             } />
           } />
+          <Route path="/settings/etch" element={
+            <PermissionRoute anyPermission={['settings:view', 'settings:system', 'parsers:view']} element={
+              <Suspense fallback={<SettingsLoadingFallback />}>
+                <EtchSettings key={resetKey} />
+              </Suspense>
+            } />
+          } />
           {/* Per-source RBAC scoping — source-visibility registry + grants (NAN-1802). */}
           <Route path="/settings/source-scopes" element={
             <PermissionRoute permission="source_scopes:view" element={
@@ -1215,7 +1245,7 @@ function ProtectedAppRoutes() {
             } />
           } />
           <Route path="/settings/airgap-import" element={
-            <PermissionRoute permission="settings:system" capability="customEnrichment" element={
+            <PermissionRoute permission="settings:system" element={
               <Suspense fallback={<SettingsLoadingFallback />}>
                 <AirgapImportPage key={resetKey} />
               </Suspense>
@@ -1240,7 +1270,7 @@ function ProtectedAppRoutes() {
 
           {/* Access Control - requires user management permissions */}
           <Route path="/settings/access-control" element={
-            <PermissionRoute anyPermission={['users:view', 'groups:view', 'roles:view', 'apikeys:view']} element={
+            <PermissionRoute anyPermission={['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'sessions:admin']} element={
               <Suspense fallback={<ListPageLoadingFallback />}>
                 <AccessControlPage key={resetKey} />
               </Suspense>
@@ -1261,7 +1291,7 @@ function ProtectedAppRoutes() {
             <Navigate to="/settings/access-control?tab=api-keys" replace />
           } />
           <Route path="/settings/access-control/sso" element={
-            <Navigate to="/settings/access-control?tab=sso" replace />
+            <Navigate to="/settings/oidc" replace />
           } />
           <Route path="/settings/access-control/sessions" element={
             <Navigate to="/settings/access-control?tab=sessions" replace />
@@ -1284,7 +1314,7 @@ function ProtectedAppRoutes() {
           } />
           {/* Legacy form routes redirect into the right-side flyout (NAN-557). */}
           <Route path="/settings/access-control/sso/new" element={
-            <Navigate to="/settings/access-control?tab=sso&provider=new" replace />
+            <Navigate to="/settings/oidc?provider=new" replace />
           } />
           <Route path="/settings/access-control/sso/:id" element={
             <SsoEditRedirect />

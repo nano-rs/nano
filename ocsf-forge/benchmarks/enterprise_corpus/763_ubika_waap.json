@@ -1,0 +1,24 @@
+{
+  "id": "ubika_waap",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Ubika WAAP",
+  "description": "Google SecOps [UBIKA_WAAP] (SYSLOG) — UBIKA Cloud Protector WAAP security syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:25:01 ubika-waap01.corp.internal waap: 2026-11-15T19:25:01Z tenant=\"corp\" client_ip=\"198.51.100.96\" server_host=\"shop.corp.example\" method=\"POST\" uri=\"/api/cart\" status=\"403\" action=\"BLOCK\" threat=\"XSS\" rule_id=\"ICX-4012\" severity=\"HIGH\" country=\"NL\"",
+    "<134>Nov 15 19:25:29 ubika-waap01.corp.internal waap: 2026-11-15T19:25:29Z tenant=\"corp\" client_ip=\"198.51.100.97\" server_host=\"api.corp.example\" method=\"GET\" uri=\"/v1/orders?id=1%20OR%201=1\" status=\"403\" action=\"BLOCK\" threat=\"SQLI\" rule_id=\"ICX-4001\" severity=\"CRITICAL\" country=\"DE\"",
+    "<134>Nov 15 19:26:14 ubika-waap01.corp.internal waap: 2026-11-15T19:26:14Z tenant=\"corp\" client_ip=\"198.51.100.31\" server_host=\"shop.corp.example\" method=\"GET\" uri=\"/products\" status=\"200\" action=\"ALLOW\" threat=\"NONE\" rule_id=\"ICX-0000\" severity=\"INFO\" country=\"US\"",
+    "<134>Nov 15 19:26:48 ubika-waap01.corp.internal waap: 2026-11-15T19:26:48Z tenant=\"corp\" client_ip=\"192.0.2.84\" server_host=\"auth.corp.example\" method=\"POST\" uri=\"/oauth/token\" status=\"429\" action=\"BLOCK\" threat=\"BOT_ABUSE\" rule_id=\"ICX-5100\" severity=\"MEDIUM\" country=\"FR\"",
+    "<134>Nov 15 19:27:22 ubika-waap01.corp.internal waap: 2026-11-15T19:27:22Z tenant=\"corp\" client_ip=\"203.0.113.66\" server_host=\"api.corp.example\" method=\"GET\" uri=\"/../../etc/passwd\" status=\"403\" action=\"BLOCK\" threat=\"PATH_TRAVERSAL\" rule_id=\"ICX-4088\" severity=\"HIGH\" country=\"RO\"",
+    "<134>Nov 15 19:28:08 ubika-waap01.corp.internal waap: 2026-11-15T19:28:08Z tenant=\"corp\" client_ip=\"198.51.100.44\" server_host=\"shop.corp.example\" method=\"POST\" uri=\"/checkout\" status=\"200\" action=\"ALLOW\" threat=\"NONE\" rule_id=\"ICX-0000\" severity=\"INFO\" country=\"GB\"",
+    "<134>Nov 15 19:28:45 ubika-waap01.corp.internal waap: 2026-11-15T19:28:45Z tenant=\"corp\" client_ip=\"198.51.100.112\" server_host=\"api.corp.example\" method=\"PUT\" uri=\"/v1/upload\" status=\"403\" action=\"BLOCK\" threat=\"COMMAND_INJECTION\" rule_id=\"ICX-4099\" severity=\"CRITICAL\" country=\"BR\""
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "cassandra",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Apache Cassandra",
+  "description": "Google SecOps [CASSANDRA] (JSON,SYSLOG+JSON) — Apache Cassandra database query, DDL/DCL, and auth audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T16:35:01Z\", \"host\": \"cass-node01.corp.internal\", \"source_ip\": \"10.25.2.14\", \"source_port\": 49102, \"user\": \"svc_analytics\", \"category\": \"QUERY\", \"type\": \"SELECT\", \"keyspace\": \"telemetry\", \"scope\": \"events_daily\", \"operation\": \"SELECT * FROM telemetry.events_daily LIMIT 100\", \"status\": \"SUCCESS\"}",
+    "{\"timestamp\": \"2026-11-15T16:35:29Z\", \"host\": \"cass-node01.corp.internal\", \"source_ip\": \"10.25.2.15\", \"source_port\": 51400, \"user\": \"svc_ingest\", \"category\": \"DML\", \"type\": \"INSERT\", \"keyspace\": \"telemetry\", \"scope\": \"events_daily\", \"operation\": \"INSERT INTO telemetry.events_daily (id, ts) VALUES (101, 1794744929)\", \"status\": \"SUCCESS\"}",
+    "{\"timestamp\": \"2026-11-15T16:36:14Z\", \"host\": \"cass-node01.corp.internal\", \"source_ip\": \"10.10.2.40\", \"source_port\": 52811, \"user\": \"dba_admin\", \"category\": \"AUTH\", \"type\": \"LOGIN_SUCCESS\", \"keyspace\": \"\", \"scope\": \"\", \"operation\": \"LOGIN SUCCESSFUL for role dba_admin\", \"status\": \"SUCCESS\"}",
+    "{\"timestamp\": \"2026-11-15T16:36:48Z\", \"host\": \"cass-node01.corp.internal\", \"source_ip\": \"10.25.9.88\", \"source_port\": 54920, \"user\": \"unknown_role\", \"category\": \"AUTH\", \"type\": \"LOGIN_ERROR\", \"keyspace\": \"\", \"scope\": \"\", \"operation\": \"Username and/or password are incorrect\", \"status\": \"FAILURE\"}",
+    "{\"timestamp\": \"2026-11-15T16:37:22Z\", \"host\": \"cass-node01.corp.internal\", \"source_ip\": \"10.10.2.40\", \"source_port\": 52811, \"user\": \"dba_admin\", \"category\": \"DDL\", \"type\": \"ALTER_TABLE\", \"keyspace\": \"telemetry\", \"scope\": \"events_daily\", \"operation\": \"ALTER TABLE telemetry.events_daily WITH default_time_to_live = 2592000\", \"status\": \"SUCCESS\"}",
+    "{\"timestamp\": \"2026-11-15T16:38:08Z\", \"host\": \"cass-node01.corp.internal\", \"source_ip\": \"10.25.2.18\", \"source_port\": 60211, \"user\": \"svc_report\", \"category\": \"DML\", \"type\": \"UPDATE\", \"keyspace\": \"billing\", \"scope\": \"invoices\", \"operation\": \"UPDATE billing.invoices SET status='paid' WHERE id=49102\", \"status\": \"UNAUTHORIZED\"}",
+    "{\"timestamp\": \"2026-11-15T16:38:45Z\", \"host\": \"cass-node01.corp.internal\", \"source_ip\": \"10.10.2.40\", \"source_port\": 52811, \"user\": \"dba_admin\", \"category\": \"DCL\", \"type\": \"GRANT\", \"keyspace\": \"telemetry\", \"scope\": \"events_daily\", \"operation\": \"GRANT SELECT ON telemetry.events_daily TO svc_readonly\", \"status\": \"SUCCESS\"}"
+  ]
+}

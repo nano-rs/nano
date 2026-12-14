@@ -245,3 +245,10 @@ fn display_referenced_fields_skips_timechart_params_and_quoted_by() {
     let fields = display_referenced_fields(q, &HashSet::new());
     assert_eq!(fields, vec!["process.name".to_string()]);
 }
+
+#[test]
+fn ocsf_logs_accepts_nanostore_envelope_fields() {
+    let q = r#"class_uid = 1007 AND ocsf_version = "1.10.0" AND event_time_ms > 1700000000000 AND ingest_time_ms > 0 AND tenant_id = "acme""#;
+    let errors = check(q, Dataset::Logs, SchemaId::Ocsf);
+    assert!(errors.is_empty(), "{errors:?}");
+}

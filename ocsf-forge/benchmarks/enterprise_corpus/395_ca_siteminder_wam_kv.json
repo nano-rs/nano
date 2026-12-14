@@ -1,0 +1,23 @@
+{
+  "id": "ca_siteminder_wam_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "SiteMinder Web Access Management",
+  "description": "Google SecOps [CA_SSO_WEB] (SYSLOG + KV) — Broadcom CA SiteMinder Web Access Management policy server syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 sm-ps-01.corp.example.com SiteMinder: timestamp=\"2026-11-28T14:22:01Z\" category=\"Authentication\" event=\"AuthAccept\" user=\"alice\" agent=\"webagent-portal-01\" client_ip=\"198.51.100.44\" resource=\"/portal/dashboard\" action=\"GET\" domain=\"Corp-Portal\" realm=\"Employees\" status=\"Success\" session_id=\"sm-sess-0011\"",
+    "<132>Nov 28 14:22:07 sm-ps-01.corp.example.com SiteMinder: timestamp=\"2026-11-28T14:22:07Z\" category=\"Authentication\" event=\"AuthReject\" user=\"bob\" agent=\"webagent-portal-01\" client_ip=\"203.0.113.77\" resource=\"/portal/login\" action=\"POST\" domain=\"Corp-Portal\" realm=\"Employees\" status=\"Failure\" session_id=\"sm-sess-0012\"",
+    "<134>Nov 28 14:22:13 sm-ps-01.corp.example.com SiteMinder: timestamp=\"2026-11-28T14:22:13Z\" category=\"Authorization\" event=\"AzAccept\" user=\"carol\" agent=\"webagent-hr-01\" client_ip=\"10.20.1.18\" resource=\"/hr/benefits\" action=\"GET\" domain=\"Corp-HR\" realm=\"HR-App\" status=\"Success\" session_id=\"sm-sess-0013\"",
+    "<132>Nov 28 14:22:19 sm-ps-02.corp.example.com SiteMinder: timestamp=\"2026-11-28T14:22:19Z\" category=\"Authorization\" event=\"AzReject\" user=\"eve\" agent=\"webagent-fin-01\" client_ip=\"10.20.8.41\" resource=\"/finance/admin\" action=\"GET\" domain=\"Corp-Finance\" realm=\"Finance-Admin\" status=\"Denied\" session_id=\"sm-sess-0014\"",
+    "<132>Nov 28 14:22:25 sm-ps-02.corp.example.com SiteMinder: timestamp=\"2026-11-28T14:22:25Z\" category=\"Authentication\" event=\"AuthAttempt\" user=\"unknown_usr\" agent=\"webagent-vpn-01\" client_ip=\"192.0.2.88\" resource=\"/vpn/auth\" action=\"POST\" domain=\"Corp-VPN\" realm=\"Remote\" status=\"Failure\" session_id=\"sm-sess-0015\"",
+    "<134>Nov 28 14:22:31 sm-ps-01.corp.example.com SiteMinder: timestamp=\"2026-11-28T14:22:31Z\" category=\"Federation\" event=\"SamlAssertionIssued\" user=\"dave\" agent=\"fed-idp-01\" client_ip=\"10.20.2.25\" resource=\"/affwebservices/public/saml2sso\" action=\"POST\" domain=\"Corp-Fed\" realm=\"SSO\" status=\"Success\" session_id=\"sm-sess-0016\"",
+    "<134>Nov 28 14:22:38 sm-ps-01.corp.example.com SiteMinder: timestamp=\"2026-11-28T14:22:38Z\" category=\"Authentication\" event=\"AuthLogout\" user=\"alice\" agent=\"webagent-portal-01\" client_ip=\"198.51.100.44\" resource=\"/portal/logout\" action=\"GET\" domain=\"Corp-Portal\" realm=\"Employees\" status=\"Success\" session_id=\"sm-sess-0011\""
+  ]
+}

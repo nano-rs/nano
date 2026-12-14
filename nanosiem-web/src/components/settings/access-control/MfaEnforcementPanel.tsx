@@ -35,21 +35,35 @@ export function MfaEnforcementPanel() {
 
   const [required, setRequired] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const fetchPolicy = () => {
+    if (!canManage) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setLoadError(null);
+    api.auth
+      .getMfaStatus()
+      .then((s) => {
+        setRequired(s.mfa_required_globally);
+        setLoadError(null);
+      })
+      .catch((err) => {
+        setRequired(null);
+        setLoadError(err instanceof Error ? err.message : 'Could not load MFA policy');
+      })
+      .finally(() => setLoading(false));
+  };
 
   // Fetch current state on mount. Uses the existing MFA status endpoint
   // (already returns `mfa_required_globally` for any authenticated user)
   // so we don't add a new round trip for the admin-only flag.
   useEffect(() => {
-    if (!canManage) {
-      setLoading(false);
-      return;
-    }
-    api.auth
-      .getMfaStatus()
-      .then((s) => setRequired(s.mfa_required_globally))
-      .catch(() => setRequired(null))
-      .finally(() => setLoading(false));
+    fetchPolicy();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canManage]);
 
   if (!canManage) return null;
@@ -123,8 +137,21 @@ export function MfaEnforcementPanel() {
             )}
           </div>
         </div>
-        {loading || required === null ? (
+        {loading ? (
           <LoadingIcon className="w-4 h-4 text-muted-foreground" />
+        ) : loadError || required === null ? (
+          <div className="flex items-center gap-2 shrink-0">
+            <span role="alert" className="text-[11px] text-destructive">
+              {loadError || 'Unable to load MFA policy'}
+            </span>
+            <button
+              type="button"
+              onClick={fetchPolicy}
+              className="h-6 px-2 rounded border border-border text-[11px] text-foreground hover:bg-foreground/5"
+            >
+              Retry
+            </button>
+          </div>
         ) : (
           <Switch
             checked={enabled}

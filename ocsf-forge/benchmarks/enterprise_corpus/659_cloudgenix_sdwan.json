@@ -1,0 +1,24 @@
+{
+  "id": "cloudgenix_sdwan",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "CloudGenix SD-WAN",
+  "description": "Google SecOps [CLOUDGENIX_SDWAN] (SYSLOG + KV) — CloudGenix (Prisma SD-WAN) ION flow policy syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:30:01 ion-branch01.corp.internal cgx_flow: timestamp=\"2026-11-15T12:30:01Z\" site=\"Dallas-Branch\" ion=\"ion-3000-01\" app=\"office365\" src_ip=\"10.55.1.22\" src_port=\"52104\" dst_ip=\"198.51.100.70\" dst_port=\"443\" proto=\"TCP\" action=\"allow\" path=\"Direct-Internet\" bytes_c2s=\"2150\" bytes_s2c=\"18420\"",
+    "<134>Nov 15 12:30:29 ion-branch01.corp.internal cgx_flow: timestamp=\"2026-11-15T12:30:29Z\" site=\"Dallas-Branch\" ion=\"ion-3000-01\" app=\"salesforce\" src_ip=\"10.55.1.35\" src_port=\"54811\" dst_ip=\"198.51.100.61\" dst_port=\"443\" proto=\"TCP\" action=\"allow\" path=\"Direct-Internet\" bytes_c2s=\"1840\" bytes_s2c=\"14920\"",
+    "<134>Nov 15 12:31:14 ion-branch01.corp.internal cgx_flow: timestamp=\"2026-11-15T12:31:14Z\" site=\"Chicago-Branch\" ion=\"ion-3000-01\" app=\"ssh\" src_ip=\"10.56.2.18\" src_port=\"49102\" dst_ip=\"198.51.100.90\" dst_port=\"22\" proto=\"TCP\" action=\"deny\" path=\"Blocked\" bytes_c2s=\"60\" bytes_s2c=\"0\"",
+    "<134>Nov 15 12:31:48 ion-branch01.corp.internal cgx_flow: timestamp=\"2026-11-15T12:31:48Z\" site=\"Chicago-Branch\" ion=\"ion-3000-01\" app=\"sap-erp\" src_ip=\"10.56.2.25\" src_port=\"51920\" dst_ip=\"10.20.8.10\" dst_port=\"3300\" proto=\"TCP\" action=\"allow\" path=\"MPLS-VPN\" bytes_c2s=\"4120\" bytes_s2c=\"32100\"",
+    "<134>Nov 15 12:32:22 ion-branch01.corp.internal cgx_flow: timestamp=\"2026-11-15T12:32:22Z\" site=\"Austin-Branch\" ion=\"ion-3000-01\" app=\"dns\" src_ip=\"10.57.1.14\" src_port=\"59011\" dst_ip=\"10.10.0.53\" dst_port=\"53\" proto=\"UDP\" action=\"allow\" path=\"IPSec-DC\" bytes_c2s=\"128\" bytes_s2c=\"340\"",
+    "<134>Nov 15 12:33:08 ion-branch01.corp.internal cgx_flow: timestamp=\"2026-11-15T12:33:08Z\" site=\"Dallas-Branch\" ion=\"ion-3000-01\" app=\"bittorrent\" src_ip=\"10.55.3.44\" src_port=\"60211\" dst_ip=\"192.0.2.150\" dst_port=\"6881\" proto=\"TCP\" action=\"deny\" path=\"Blocked\" bytes_c2s=\"180\" bytes_s2c=\"0\"",
+    "<134>Nov 15 12:33:45 ion-branch01.corp.internal cgx_flow: timestamp=\"2026-11-15T12:33:45Z\" site=\"Austin-Branch\" ion=\"ion-3000-01\" app=\"zoom-media\" src_ip=\"10.57.2.19\" src_port=\"55410\" dst_ip=\"198.51.100.82\" dst_port=\"8801\" proto=\"UDP\" action=\"allow\" path=\"Direct-Internet\" bytes_c2s=\"84200\" bytes_s2c=\"128400\""
+  ]
+}

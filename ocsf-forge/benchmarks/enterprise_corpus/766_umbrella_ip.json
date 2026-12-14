@@ -1,0 +1,25 @@
+{
+  "id": "umbrella_ip",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Cisco Umbrella IP",
+  "description": "Google SecOps [UMBRELLA_IP] (SYSLOG) — Cisco Umbrella IP-layer CDFW enforcement syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:35:01 umbrella-log01 umbrella_ip: 2026-11-15T19:35:01Z identity=\"HQ-Branch-Router\" src_ip=\"10.14.19.25\" src_port=52401 dst_ip=\"198.51.100.111\" dst_port=443 protocol=\"TCP\" verdict=\"BLOCKED\" category=\"Command and Control\" rule=\"Block-Malicious-IPs\"",
+    "<134>Nov 15 19:35:29 umbrella-log01 umbrella_ip: 2026-11-15T19:35:29Z identity=\"HQ-Branch-Router\" src_ip=\"10.14.19.31\" src_port=54120 dst_ip=\"198.51.100.40\" dst_port=443 protocol=\"TCP\" verdict=\"ALLOWED\" category=\"Business\" rule=\"Allow-Corp-Egress\"",
+    "<134>Nov 15 19:36:14 umbrella-log01 umbrella_ip: 2026-11-15T19:36:14Z identity=\"West-Office-FW\" src_ip=\"10.30.4.18\" src_port=59011 dst_ip=\"192.0.2.144\" dst_port=4444 protocol=\"TCP\" verdict=\"BLOCKED\" category=\"Malware\" rule=\"Block-C2-Ports\"",
+    "<134>Nov 15 19:36:48 umbrella-log01 umbrella_ip: 2026-11-15T19:36:48Z identity=\"HQ-Branch-Router\" src_ip=\"10.14.19.44\" src_port=51400 dst_ip=\"198.51.100.53\" dst_port=53 protocol=\"UDP\" verdict=\"ALLOWED\" category=\"DNS\" rule=\"Allow-Umbrella-DNS\"",
+    "<134>Nov 15 19:37:22 umbrella-log01 umbrella_ip: 2026-11-15T19:37:22Z identity=\"East-Office-FW\" src_ip=\"10.32.2.15\" src_port=60211 dst_ip=\"198.51.100.190\" dst_port=9001 protocol=\"TCP\" verdict=\"BLOCKED\" category=\"Tor Exit Node\" rule=\"Block-Anonymizers\"",
+    "<134>Nov 15 19:38:08 umbrella-log01 umbrella_ip: 2026-11-15T19:38:08Z identity=\"West-Office-FW\" src_ip=\"10.30.5.22\" src_port=53810 dst_ip=\"203.0.113.88\" dst_port=8080 protocol=\"TCP\" verdict=\"BLOCKED\" category=\"Cryptomining\" rule=\"Block-Crypto-Pools\"",
+    "<134>Nov 15 19:38:45 umbrella-log01 umbrella_ip: 2026-11-15T19:38:45Z identity=\"HQ-Branch-Router\" src_ip=\"10.14.19.12\" src_port=55410 dst_ip=\"198.51.100.70\" dst_port=443 protocol=\"TCP\" verdict=\"ALLOWED\" category=\"SaaS\" rule=\"Allow-Corp-Egress\""
+  ]
+}

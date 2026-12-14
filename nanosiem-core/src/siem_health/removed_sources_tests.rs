@@ -127,9 +127,10 @@ fn only_keys_the_source_produced_and_that_stopped_are_set_aside() {
 #[test]
 fn evidence_sql_is_bounded_and_scoped_to_the_candidates() {
     let sql = evidence_sql("nanosiem.ocsf_logs", ["a_b", "c'd"].into_iter());
-    assert!(sql.contains("timestamp >= now() - INTERVAL 48 HOUR"), "{sql}");
+    assert!(sql.contains("timestamp >= now() - INTERVAL 15 DAY"), "{sql}");
     assert!(sql.contains("source_type IN ('a_b', 'c\\'d')"), "{sql}");
     assert!(!sql.contains("PREWHERE"));
+    assert_eq!(TOMBSTONE_WINDOW_HOURS, 362);
 }
 
 #[test]
@@ -321,4 +322,18 @@ fn deleting_every_source_reads_as_no_events_not_as_a_live_fleet() {
     // One enabled rule: a configured tenant with no events is Stalled (critical).
     let report = fallback_report(&m);
     assert!(report.ingestion_score < 50, "stalled, got {}", report.ingestion_score);
+}
+
+#[test]
+fn nanostore_millis_evidence_merges_case_insensitively_and_skips_timeless_sources() {
+    let evidence = RemovedSourceKeys::evidence_from_millis([
+        ("AWS_CloudTrail", Some(5_000), Some(9_999)),
+        ("aws_cloudtrail", Some(2_000), Some(7_000)),
+        ("empty_source", None, None),
+    ]);
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(
+        evidence["aws_cloudtrail"],
+        KeyEvidence { first_event: 2, last_event: 9 }
+    );
 }

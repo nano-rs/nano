@@ -1,0 +1,26 @@
+{
+  "id": "snyk_sdlc",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Snyk Group level audit Logs",
+  "description": "Google SecOps [SNYK_SDLC] (JSON) — Snyk Group-level SDLC audit log API JSON governance and policy change events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.email_addr",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event\":\"org.policy.edit\",\"created\":\"2026-11-16T17:55:41.102Z\",\"groupId\":\"grp-corp-01\",\"orgId\":\"org-corp-eng\",\"projectId\":\"proj-payments-svc\",\"userId\":\"usr-4410\",\"actorEmail\":\"e.chen@corp.example\",\"sourceIp\":\"198.51.100.34\",\"content\":{\"policyId\":\"pol-ignore-crit\",\"action\":\"ignore_rule_added\",\"issueId\":\"SNYK-JS-LODASH-2429795\",\"reason\":\"Mitigated by WAF\"}}",
+    "{\"event\":\"group.user.role.edit\",\"created\":\"2026-11-16T18:02:19.440Z\",\"groupId\":\"grp-corp-01\",\"orgId\":\"org-corp-eng\",\"projectId\":\"\",\"userId\":\"usr-4411\",\"actorEmail\":\"sec.admin@corp.example\",\"sourceIp\":\"10.10.2.18\",\"content\":{\"targetUser\":\"d.park@corp.example\",\"oldRole\":\"Org Collaborator\",\"newRole\":\"Group Admin\"}}",
+    "{\"event\":\"org.integration.create\",\"created\":\"2026-11-16T18:10:05.811Z\",\"groupId\":\"grp-corp-01\",\"orgId\":\"org-corp-eng\",\"projectId\":\"\",\"userId\":\"usr-4412\",\"actorEmail\":\"ci.admin@corp.example\",\"sourceIp\":\"10.31.4.22\",\"content\":{\"integrationType\":\"github-enterprise\",\"url\":\"https://git.corp.internal\"}}",
+    "{\"event\":\"org.project.ignore.create\",\"created\":\"2026-11-16T18:18:33.204Z\",\"groupId\":\"grp-corp-01\",\"orgId\":\"org-corp-eng\",\"projectId\":\"proj-checkout-api\",\"userId\":\"usr-4413\",\"actorEmail\":\"m.turner@corp.example\",\"sourceIp\":\"198.51.100.41\",\"content\":{\"issueId\":\"CVE-2026-22410\",\"reasonType\":\"temporary-ignore\",\"expires\":\"2026-12-16T00:00:00Z\"}}",
+    "{\"event\":\"org.service_account.create\",\"created\":\"2026-11-16T18:26:50.619Z\",\"groupId\":\"grp-corp-01\",\"orgId\":\"org-corp-eng\",\"projectId\":\"\",\"userId\":\"usr-4414\",\"actorEmail\":\"sec.admin@corp.example\",\"sourceIp\":\"10.10.2.18\",\"content\":{\"serviceAccountName\":\"github-actions-scanner\",\"role\":\"Org Admin\"}}",
+    "{\"event\":\"org.project.delete\",\"created\":\"2026-11-16T18:34:12.905Z\",\"groupId\":\"grp-corp-01\",\"orgId\":\"org-corp-eng\",\"projectId\":\"proj-legacy-portal\",\"userId\":\"usr-4415\",\"actorEmail\":\"j.wilson@corp.example\",\"sourceIp\":\"198.51.100.55\",\"content\":{\"projectName\":\"corp/legacy-portal:package.json\"}}",
+    "{\"event\":\"group.sso.edit\",\"created\":\"2026-11-16T18:42:44.331Z\",\"groupId\":\"grp-corp-01\",\"orgId\":\"org-corp-eng\",\"projectId\":\"\",\"userId\":\"usr-4416\",\"actorEmail\":\"sec.admin@corp.example\",\"sourceIp\":\"10.10.2.18\",\"content\":{\"provider\":\"Okta\",\"enforced\":true,\"defaultRole\":\"Org Read Only\"}}"
+  ]
+}

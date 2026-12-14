@@ -1,0 +1,23 @@
+{
+  "id": "forcepoint_mail_relay",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Forcepoint Mail Relay",
+  "description": "Google SecOps [FORCEPOINT_MAIL_RELAY] (JSON) — Forcepoint Mail Relay SMTP transaction JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T17:35:01Z\", \"queue_id\": \"Q9A8B7C601\", \"src_ip\": \"10.20.3.15\", \"dst_ip\": \"198.51.100.25\", \"mail_from\": \"noreply@corp.example\", \"rcpt_to\": \"alerts@partner.example\", \"smtp_code\": 250, \"status\": \"DELIVERED\", \"bytes\": 8420, \"tls_cipher\": \"TLS_AES_256_GCM_SHA384\", \"direction\": \"outbound\", \"relay_host\": \"mail-relay01.corp.internal\"}",
+    "{\"timestamp\": \"2026-11-15T17:35:29Z\", \"queue_id\": \"Q9A8B7C602\", \"src_ip\": \"198.51.100.40\", \"dst_ip\": \"10.20.3.15\", \"mail_from\": \"billing@vendor.example\", \"rcpt_to\": \"ap@corp.example\", \"smtp_code\": 250, \"status\": \"ACCEPTED\", \"bytes\": 14280, \"tls_cipher\": \"TLS_AES_256_GCM_SHA384\", \"direction\": \"inbound\", \"relay_host\": \"mail-relay01.corp.internal\"}",
+    "{\"timestamp\": \"2026-11-15T17:36:14Z\", \"queue_id\": \"Q9A8B7C603\", \"src_ip\": \"192.0.2.88\", \"dst_ip\": \"10.20.3.15\", \"mail_from\": \"spammer@bad.example\", \"rcpt_to\": \"ceo@corp.example\", \"smtp_code\": 550, \"status\": \"REJECTED\", \"bytes\": 512, \"tls_cipher\": \"TLS_AES_256_GCM_SHA384\", \"direction\": \"inbound\", \"relay_host\": \"mail-relay01.corp.internal\"}",
+    "{\"timestamp\": \"2026-11-15T17:36:48Z\", \"queue_id\": \"Q9A8B7C604\", \"src_ip\": \"10.20.3.18\", \"dst_ip\": \"198.51.100.62\", \"mail_from\": \"reports@corp.example\", \"rcpt_to\": \"audit@partner.example\", \"smtp_code\": 421, \"status\": \"DEFERRED\", \"bytes\": 48120, \"tls_cipher\": \"TLS_AES_256_GCM_SHA384\", \"direction\": \"outbound\", \"relay_host\": \"mail-relay01.corp.internal\"}",
+    "{\"timestamp\": \"2026-11-15T17:37:22Z\", \"queue_id\": \"Q9A8B7C605\", \"src_ip\": \"10.20.3.15\", \"dst_ip\": \"203.0.113.25\", \"mail_from\": \"hr-bot@corp.example\", \"rcpt_to\": \"candidate@vendor.example\", \"smtp_code\": 250, \"status\": \"DELIVERED\", \"bytes\": 12400, \"tls_cipher\": \"TLS_AES_256_GCM_SHA384\", \"direction\": \"outbound\", \"relay_host\": \"mail-relay01.corp.internal\"}",
+    "{\"timestamp\": \"2026-11-15T17:38:08Z\", \"queue_id\": \"Q9A8B7C606\", \"src_ip\": \"198.51.100.95\", \"dst_ip\": \"10.20.3.15\", \"mail_from\": \"bad@spoof.example\", \"rcpt_to\": \"finance@corp.example\", \"smtp_code\": 554, \"status\": \"DROPPED\", \"bytes\": 1024, \"tls_cipher\": \"TLS_AES_256_GCM_SHA384\", \"direction\": \"inbound\", \"relay_host\": \"mail-relay01.corp.internal\"}",
+    "{\"timestamp\": \"2026-11-15T17:38:45Z\", \"queue_id\": \"Q9A8B7C607\", \"src_ip\": \"10.20.3.15\", \"dst_ip\": \"198.51.100.70\", \"mail_from\": \"secops@corp.example\", \"rcpt_to\": \"cert@partner.example\", \"smtp_code\": 250, \"status\": \"DELIVERED\", \"bytes\": 6240, \"tls_cipher\": \"TLS_AES_256_GCM_SHA384\", \"direction\": \"outbound\", \"relay_host\": \"mail-relay01.corp.internal\"}"
+  ]
+}

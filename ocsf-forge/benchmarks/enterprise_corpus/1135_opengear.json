@@ -1,0 +1,25 @@
+{
+  "id": "opengear",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Opengear Remote Management",
+  "description": "Google SecOps [OPENGEAR] (SYSLOG) — Opengear Console Server / Lighthouse OOB management syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:00:05 og-cm8100-01.corp.internal sshd[4410]: Accepted publickey for a.morgan from 10.18.2.44 port 54120 ssh2 - port03 (core-sw01) console session opened",
+    "<134>Nov 16 23:10:18 og-cm8100-01.corp.internal sshd[4411]: Accepted keyboard-interactive/pam for b.patel from 10.22.5.14 port 54121 ssh2 - Web UI login succeeded via TACACS+",
+    "<134>Nov 17 23:20:31 og-cm8100-01.corp.internal sshd[4412]: Failed password for c.rivera from 10.28.4.19 port 54122 ssh2 - Invalid SSH credentials from remote host",
+    "<134>Nov 18 23:30:44 og-cm8100-01.corp.internal sshd[4413]: Accepted publickey for d.kim from 10.30.1.22 port 54123 ssh2 - port07 (edge-fw01) serial console connected",
+    "<134>Nov 19 23:40:57 og-cm8100-01.corp.internal sshd[4414]: Disconnected for e.vance from 10.34.2.55 port 54124 ssh2 - port03 (core-sw01) console session closed",
+    "<134>Nov 15 23:50:11 og-cm8100-01.corp.internal sshd[4415]: Configuration saved for f.okonkwo from 10.40.8.23 port 54125 ssh2 - Updated SNMPv3 trap destination",
+    "<134>Nov 16 23:01:24 og-cm8100-01.corp.internal sshd[4416]: Accepted publickey for g.chen from 10.44.2.18 port 54126 ssh2 - Lighthouse enrollment heartbeat verified"
+  ]
+}

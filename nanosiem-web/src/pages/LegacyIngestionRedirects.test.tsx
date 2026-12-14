@@ -65,12 +65,12 @@ describe('legacy ingestion links', () => {
   it.each([
     ['/ingestion/source-configurations', '/ingestion/log-sources/cloud-pull'],
     ['/ingestion/source-configurations/sc_123', '/ingestion/log-sources/inputs/sc_123'],
-    ['/ingestion/credentials', '/ingestion/log-sources/cloud-pull'],
-    ['/ingestion/credentials?add=gcp_pubsub', '/ingestion/log-sources/cloud-pull?add=gcp_pubsub'],
-    ['/ingestion/credentials/new', '/ingestion/log-sources/cloud-pull?add=aws_s3'],
-    ['/ingestion/credentials/cred_aws', '/ingestion/log-sources/cloud-pull?cred=cred_aws'],
-    ['/ingestion/credentials/cred_okta', '/ingestion/log-sources/pull-feeds?cred=cred_okta'],
-    ['/ingestion/credentials?cred=cred_okta', '/ingestion/log-sources/pull-feeds?cred=cred_okta'],
+    ['/ingestion/credentials', '/ingestion/log-sources/credentials'],
+    ['/ingestion/credentials?add=gcp_pubsub', '/ingestion/log-sources/credentials?add=gcp_pubsub'],
+    ['/ingestion/credentials/new', '/ingestion/log-sources/credentials?add=aws_s3'],
+    ['/ingestion/credentials/cred_aws', '/ingestion/log-sources/credentials?cred=cred_aws'],
+    ['/ingestion/credentials/cred_okta', '/ingestion/log-sources/credentials?cred=cred_okta'],
+    ['/ingestion/credentials?cred=cred_okta', '/ingestion/log-sources/credentials?cred=cred_okta'],
     ['/ingestion/pull-feeds', '/ingestion/log-sources/pull-feeds'],
     ['/ingestion/connector-feeds', '/ingestion/log-sources/pull-feeds'],
   ])('%s → %s', async (from, to) => {
@@ -81,8 +81,8 @@ describe('legacy ingestion links', () => {
 
 describe('credentialTarget', () => {
   it('drops ?add= for a connector provider, which is entered with its feed', () => {
-    expect(credentialTarget('okta', { add: 'okta' })).toBe('/ingestion/log-sources/pull-feeds');
-    expect(credentialTarget('azure_event_hubs', { add: 'azure_event_hubs' })).toBe('/ingestion/log-sources/cloud-pull?add=azure_event_hubs');
+    expect(credentialTarget('okta', { add: 'okta' })).toBe('/ingestion/log-sources/credentials');
+    expect(credentialTarget('azure_event_hubs', { add: 'azure_event_hubs' })).toBe('/ingestion/log-sources/credentials?add=azure_event_hubs');
   });
 });
 
@@ -101,6 +101,6 @@ describe('legacy credential lookup failures (NAN-4941 review P2)', () => {
     expect(box.textContent).toContain('cred_flaky_okta');
     expect(screen.queryByTestId('where')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect((await screen.findByTestId('where')).textContent).toBe('/ingestion/log-sources/pull-feeds?cred=cred_flaky_okta');
+    expect((await screen.findByTestId('where')).textContent).toBe('/ingestion/log-sources/credentials?cred=cred_flaky_okta');
   });
 });

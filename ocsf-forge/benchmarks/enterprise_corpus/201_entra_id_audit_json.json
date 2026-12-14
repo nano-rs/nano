@@ -1,0 +1,23 @@
+{
+  "id": "entra_id_audit_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Entra Id Audit",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Entra Id Audit [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01.120Z\",\"operationName\":\"Add member to role\",\"category\":\"AuditLogs\",\"result\":\"success\",\"properties\":{\"activityDisplayName\":\"Add member to role\",\"category\":\"RoleManagement\",\"result\":\"success\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"secadmin@corp.example.com\",\"ipAddress\":\"10.20.0.5\"}},\"targetResources\":[{\"displayName\":\"Global Administrator\",\"type\":\"Role\"},{\"userPrincipalName\":\"alice@corp.example.com\",\"type\":\"User\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:06.230Z\",\"operationName\":\"Add user\",\"category\":\"AuditLogs\",\"result\":\"success\",\"properties\":{\"activityDisplayName\":\"Add user\",\"category\":\"UserManagement\",\"result\":\"success\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"iam_sync@corp.example.com\",\"ipAddress\":\"10.20.0.12\"}},\"targetResources\":[{\"userPrincipalName\":\"grace@corp.example.com\",\"type\":\"User\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:11.340Z\",\"operationName\":\"Reset user password\",\"category\":\"AuditLogs\",\"result\":\"success\",\"properties\":{\"activityDisplayName\":\"Reset user password\",\"category\":\"UserManagement\",\"result\":\"success\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"helpdesk@corp.example.com\",\"ipAddress\":\"10.20.1.30\"}},\"targetResources\":[{\"userPrincipalName\":\"bob@corp.example.com\",\"type\":\"User\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:16.450Z\",\"operationName\":\"Add member to group\",\"category\":\"AuditLogs\",\"result\":\"success\",\"properties\":{\"activityDisplayName\":\"Add member to group\",\"category\":\"GroupManagement\",\"result\":\"success\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"secadmin@corp.example.com\",\"ipAddress\":\"10.20.0.5\"}},\"targetResources\":[{\"displayName\":\"Prod-K8s-Admins\",\"type\":\"Group\"},{\"userPrincipalName\":\"charlie@corp.example.com\",\"type\":\"User\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:21.560Z\",\"operationName\":\"Update application - Certificates and secrets management\",\"category\":\"AuditLogs\",\"result\":\"success\",\"properties\":{\"activityDisplayName\":\"Update application - Certificates and secrets management\",\"category\":\"ApplicationManagement\",\"result\":\"success\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"eve@corp.example.com\",\"ipAddress\":\"203.0.113.77\"}},\"targetResources\":[{\"displayName\":\"Corp-CI-ServicePrincipal\",\"type\":\"Application\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:26.670Z\",\"operationName\":\"Disable account\",\"category\":\"AuditLogs\",\"result\":\"success\",\"properties\":{\"activityDisplayName\":\"Disable account\",\"category\":\"UserManagement\",\"result\":\"success\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"secadmin@corp.example.com\",\"ipAddress\":\"10.20.0.5\"}},\"targetResources\":[{\"userPrincipalName\":\"eve@corp.example.com\",\"type\":\"User\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:31.780Z\",\"operationName\":\"Update conditional access policy\",\"category\":\"AuditLogs\",\"result\":\"failure\",\"properties\":{\"activityDisplayName\":\"Update conditional access policy\",\"category\":\"Policy\",\"result\":\"failure\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"bob@corp.example.com\",\"ipAddress\":\"10.20.1.16\"}},\"targetResources\":[{\"displayName\":\"Require-MFA-All-Users\",\"type\":\"Policy\"}]}}"
+  ]
+}

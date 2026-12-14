@@ -27,8 +27,8 @@ export function CloudPullCard({ sources }: { sources: Pick<SourceConfiguration, 
       id="cloud-pull"
       name={CLOUD_PULL_NAME}
       meta={<><MetaBadge>pull</MetaBadge> · {health(sources)}</>}
-      body="Vector pulls from your queues and topics with a credential you grant."
-      footerLabel="sqs · pub/sub · event hubs · kafka → vector"
+      body="nano pulls from your cloud queues and topics with a credential you grant."
+      footerLabel="sqs · pub/sub · event hubs · kafka → nanostore"
       footerAction={<span className="text-primary">{sources.length > 0 ? `${sources.length} source${sources.length === 1 ? '' : 's'} · Manage` : 'Set up'}</span>}
       onOpen={() => navigate(CLOUD_PULL_PATH)}
     />

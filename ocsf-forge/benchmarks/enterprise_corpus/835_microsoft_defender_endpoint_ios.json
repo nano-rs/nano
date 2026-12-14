@@ -1,0 +1,25 @@
+{
+  "id": "microsoft_defender_endpoint_ios",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Microsoft Defender Endpoint for iOS Logs",
+  "description": "Google SecOps [MICROSOFT_DEFENDER_ENDPOINT_IOS] (JSON) — Microsoft Defender for Endpoint on iOS JSON mobile threat and web protection logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T09:40:00Z\",\"alertId\":\"mde-ios-3001\",\"deviceName\":\"iPhone-alice-Corp\",\"deviceId\":\"ios-dev-1001\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"userPrincipalName\":\"alice@corp.example\",\"sourceIp\":\"198.51.100.11\",\"category\":\"WebProtection\",\"title\":\"Blocked access to phishing URL\",\"url\":\"https://secure-auth-check.example\",\"severity\":\"High\",\"action\":\"Blocked\"}",
+    "{\"timestamp\":\"2026-11-15T09:44:00Z\",\"alertId\":\"mde-ios-3002\",\"deviceName\":\"iPhone-bob-Corp\",\"deviceId\":\"ios-dev-1002\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"userPrincipalName\":\"bob@corp.example\",\"sourceIp\":\"198.51.100.12\",\"category\":\"NetworkProtection\",\"title\":\"Connection to malicious IP blocked\",\"url\":\"https://relay-drop.example/api\",\"severity\":\"High\",\"action\":\"Blocked\"}",
+    "{\"timestamp\":\"2026-11-15T09:48:00Z\",\"alertId\":\"mde-ios-3003\",\"deviceName\":\"iPhone-carol-Corp\",\"deviceId\":\"ios-dev-1003\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"userPrincipalName\":\"carol@corp.example\",\"sourceIp\":\"198.51.100.13\",\"category\":\"DeviceCompliance\",\"title\":\"Jailbreak indicator check failed\",\"url\":\"device://compliance\",\"severity\":\"Critical\",\"action\":\"MarkedNonCompliant\"}",
+    "{\"timestamp\":\"2026-11-15T09:52:00Z\",\"alertId\":\"mde-ios-3004\",\"deviceName\":\"iPhone-dave-Corp\",\"deviceId\":\"ios-dev-1004\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"userPrincipalName\":\"dave@corp.example\",\"sourceIp\":\"198.51.100.14\",\"category\":\"WebProtection\",\"title\":\"Blocked suspicious SMS link\",\"url\":\"https://parcel-track.example/click\",\"severity\":\"Medium\",\"action\":\"Blocked\"}",
+    "{\"timestamp\":\"2026-11-15T09:56:00Z\",\"alertId\":\"mde-ios-3005\",\"deviceName\":\"iPhone-eve-Corp\",\"deviceId\":\"ios-dev-1005\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"userPrincipalName\":\"eve@corp.example\",\"sourceIp\":\"198.51.100.15\",\"category\":\"NetworkProtection\",\"title\":\"Untrusted Wi-Fi certificate detected\",\"url\":\"wifi://airport-free\",\"severity\":\"High\",\"action\":\"Alerted\"}",
+    "{\"timestamp\":\"2026-11-15T10:00:00Z\",\"alertId\":\"mde-ios-3006\",\"deviceName\":\"iPhone-frank-Corp\",\"deviceId\":\"ios-dev-1006\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"userPrincipalName\":\"frank@corp.example\",\"sourceIp\":\"198.51.100.16\",\"category\":\"AppProtection\",\"title\":\"Side-loaded enterprise app detected\",\"url\":\"app://com.unknown.tool\",\"severity\":\"Medium\",\"action\":\"Alerted\"}",
+    "{\"timestamp\":\"2026-11-15T10:04:00Z\",\"alertId\":\"mde-ios-3007\",\"deviceName\":\"iPhone-grace-Corp\",\"deviceId\":\"ios-dev-1007\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"userPrincipalName\":\"grace@corp.example\",\"sourceIp\":\"198.51.100.17\",\"category\":\"WebProtection\",\"title\":\"Allowed after smart-screen verification\",\"url\":\"https://docs.corp.example\",\"severity\":\"Informational\",\"action\":\"Allowed\"}"
+  ]
+}

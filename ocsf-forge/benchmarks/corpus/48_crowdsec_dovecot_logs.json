@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_dovecot_logs",
+  "category": "cat1_syslog_network",
+  "vendor": "Dovecot (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/dovecot-logs): Parse dovecot logs.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/crowdsecurity/dovecot-logs.yaml",
+  "samples": [
+    "2024-12-31T06:56:17.784598+01:00 mail dovecot: auth-worker(10377): conn unix:auth-worker (pid=919,uid=112): auth-worker<1>: sql(user-cf80cd@example.com,192.168.1.1): unknown user (given password: Password123$)",
+    "2025-01-01T17:05:06.533969+01:00 mail2 dovecot: auth: passwd-file(user-a5b412@corp-ad4f.example.com,192.168.1.1): unknown user (SHA1 of given password: 21bd12)",
+    "Apr 18 08:31:30 mail dovecot: auth-worker(63712): Info: conn unix:auth-worker (pid=58074,uid=109): auth-worker<4>: sql(contact,203.0.113.9): unknown user",
+    "Apr 29 15:54:21 mail dovecot: auth-worker(14877): conn unix:auth-worker (pid=14830,uid=109): auth-worker<5>: pam(needle,203.0.113.96): pam_authenticate() failed: Authentication failure (Password mismatch?)",
+    "Apr 29 15:54:19 mail dovecot: auth-worker(14864): conn unix:auth-worker (pid=14830,uid=109): auth-worker<6>: pam(user-e0724e@corp-a155.example.com,203.0.113.124): pam_authenticate() failed: Authentication failure (Password mismatch?)",
+    "Apr 18 08:31:30 mail dovecot: auth-worker(63712): conn unix:auth-worker (pid=58074,uid=109): auth-worker<4>: sql(contact,203.0.113.9): unknown user",
+    "Oct 12 15:46:28 canyon dovecot: imap-login: Info: Disconnected: Aborted login by logging out (auth failed, 1 attempts in 15 secs): user=<user-e780f1@corp-b4ef.example.com>, method=PLAIN, rip=172.17.0.1, lip=172.17.0.2, TLS, session=<6wzJvinOOLisEQAB>",
+    "Oct 12 15:53:32 canyon dovecot: imap-login: Info: Disconnected: Too many invalid commands (auth failed, 1 attempts in 0 secs): user=<user-a1972b@corp-53bc.example.com>, rip=172.17.0.1, lip=172.17.0.2, session=<5Tfu2CnO3pKsEQAB>"
+  ]
+}

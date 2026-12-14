@@ -1,0 +1,22 @@
+{
+  "id": "hcnet_account_adapter",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "HCNET Account Adapter Plus",
+  "description": "Google SecOps [HCNET_ACCOUNT_ADAPTER] (SYSLOG) — HCNET Account Adapter Plus DHCP lease and user-binding syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 08:40:02 aap01.corp.internal dhcpd[4102]: DHCPACK on 10.60.12.101 to 00:1a:2b:3c:4d:01 (pc-finance-01) via eth0 user=tanaka.k vlan=120",
+    "<134>Nov 15 08:40:19 aap01.corp.internal dhcpd[4102]: DHCPREQUEST for 10.60.12.102 (10.60.0.10) from 00:1a:2b:3c:4d:02 (pc-eng-02) via eth0 user=sato.m vlan=120",
+    "<134>Nov 15 08:41:08 aap01.corp.internal dhcpd[4102]: DHCPOFFER on 10.60.14.55 to 00:1a:2b:3c:4d:03 (laptop-hr-03) via eth0 user=suzuki.a vlan=140",
+    "<134>Nov 15 08:41:45 aap01.corp.internal dhcpd[4102]: DHCPDISCOVER from 00:1a:2b:3c:4d:04 via eth0 vlan=140",
+    "<134>Nov 15 08:42:12 aap01.corp.internal dhcpd[4102]: DHCPRELEASE of 10.60.12.101 from 00:1a:2b:3c:4d:01 (pc-finance-01) via eth0 user=tanaka.k vlan=120",
+    "<134>Nov 15 08:43:03 aap01.corp.internal dhcpd[4102]: DHCPNAK on 10.60.19.200 to 00:1a:2b:3c:4d:05 via eth0 reason=unauthorized_mac",
+    "<134>Nov 15 08:43:41 aap01.corp.internal dhcpd[4102]: DHCPACK on 10.60.15.88 to 00:1a:2b:3c:4d:06 (pc-sales-06) via eth0 user=watanabe.r vlan=150"
+  ]
+}

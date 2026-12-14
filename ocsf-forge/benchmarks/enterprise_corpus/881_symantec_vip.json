@@ -1,0 +1,24 @@
+{
+  "id": "symantec_vip",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Symantec VIP Gateway",
+  "description": "Google SecOps [SYMANTEC_VIP] (SYSLOG) — Symantec VIP Enterprise Gateway syslog MFA validation events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 14:10:00 vipgw01.corp.internal VIPAuth[3100]: INFO \"2026-11-15 14:10:00 UTC\" txnId=\"TXN-7701\" user=\"alice\" srcIp=\"198.51.100.11\" validationServer=\"Radius_VPN\" authMethod=\"VIP_PUSH\" reason=\"Access granted\" status=\"SUCCESS\"",
+    "<134>Nov 15 14:13:00 vipgw01.corp.internal VIPAuth[3101]: WARN \"2026-11-15 14:13:00 UTC\" txnId=\"TXN-7702\" user=\"bob\" srcIp=\"198.51.100.12\" validationServer=\"Radius_VPN\" authMethod=\"VIP_OTP\" reason=\"Invalid security code\" status=\"FAILURE\"",
+    "<134>Nov 15 14:16:00 vipgw01.corp.internal VIPAuth[3102]: INFO \"2026-11-15 14:16:00 UTC\" txnId=\"TXN-7703\" user=\"carol\" srcIp=\"198.51.100.13\" validationServer=\"SAML_SSO\" authMethod=\"VIP_FIDO2\" reason=\"Access granted\" status=\"SUCCESS\"",
+    "<134>Nov 15 14:19:00 vipgw01.corp.internal VIPAuth[3103]: INFO \"2026-11-15 14:19:00 UTC\" txnId=\"TXN-7704\" user=\"dave\" srcIp=\"198.51.100.14\" validationServer=\"Citrix_GW\" authMethod=\"VIP_SMS\" reason=\"OTP sent and validated\" status=\"SUCCESS\"",
+    "<134>Nov 15 14:22:00 vipgw01.corp.internal VIPAuth[3104]: WARN \"2026-11-15 14:22:00 UTC\" txnId=\"TXN-7705\" user=\"eve\" srcIp=\"198.51.100.15\" validationServer=\"Radius_VPN\" authMethod=\"VIP_PUSH\" reason=\"User denied push request\" status=\"DENIED\"",
+    "<134>Nov 15 14:25:00 vipgw01.corp.internal VIPAuth[3105]: INFO \"2026-11-15 14:25:00 UTC\" txnId=\"TXN-7706\" user=\"frank\" srcIp=\"198.51.100.16\" validationServer=\"Admin_Portal\" authMethod=\"VIP_OTP\" reason=\"Access granted\" status=\"SUCCESS\"",
+    "<134>Nov 15 14:28:00 vipgw01.corp.internal VIPAuth[3106]: WARN \"2026-11-15 14:28:00 UTC\" txnId=\"TXN-7707\" user=\"grace\" srcIp=\"198.51.100.17\" validationServer=\"SAML_SSO\" authMethod=\"VIP_OTP\" reason=\"Credential locked\" status=\"LOCKED\""
+  ]
+}

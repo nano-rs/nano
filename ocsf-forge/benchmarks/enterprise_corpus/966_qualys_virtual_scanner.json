@@ -1,0 +1,25 @@
+{
+  "id": "qualys_virtual_scanner",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Qualys Virtual Scanner",
+  "description": "Google SecOps [QUALYS_VIRTUAL_SCANNER] (JSON) — Qualys Virtual Scanner Appliance job lifecycle, health, and scan summary JSON telemetry",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6007,
+    5001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "status"
+  ],
+  "samples": [
+    "{\"scannerId\":\"qvs-01\",\"scannerName\":\"qvs-prod-east-01.corp.internal\",\"scannerIp\":\"10.10.9.21\",\"timestamp\":\"2026-11-16T14:15:00Z\",\"eventType\":\"SCAN_COMPLETED\",\"scanRef\":\"scan/1794838500.99100\",\"scanTitle\":\"Weekly Prod Subnet VM Scan\",\"targetRange\":\"10.30.0.0/24\",\"status\":\"Finished\",\"hostsScanned\":128,\"vulnsFound\":42,\"criticalCount\":3,\"highCount\":11,\"applianceVersion\":\"2.9.44-1\",\"signaturesVersion\":\"2.6.112-4\",\"durationSeconds\":1842}",
+    "{\"scannerId\":\"qvs-02\",\"scannerName\":\"qvs-prod-west-01.corp.internal\",\"scannerIp\":\"10.10.9.22\",\"timestamp\":\"2026-11-16T14:25:00Z\",\"eventType\":\"SCAN_STARTED\",\"scanRef\":\"scan/1794838500.99101\",\"scanTitle\":\"PCI-DSS Quarterly Auth Scan\",\"targetRange\":\"10.32.0.0/24\",\"status\":\"Running\",\"hostsScanned\":64,\"vulnsFound\":0,\"criticalCount\":0,\"highCount\":0,\"applianceVersion\":\"2.9.44-1\",\"signaturesVersion\":\"2.6.112-4\",\"durationSeconds\":12}",
+    "{\"scannerId\":\"qvs-03\",\"scannerName\":\"qvs-dmz-01.corp.internal\",\"scannerIp\":\"10.11.9.10\",\"timestamp\":\"2026-11-16T14:35:00Z\",\"eventType\":\"SCAN_COMPLETED\",\"scanRef\":\"scan/1794838500.99102\",\"scanTitle\":\"DMZ External Facing Scan\",\"targetRange\":\"198.51.100.0/26\",\"status\":\"Finished\",\"hostsScanned\":38,\"vulnsFound\":19,\"criticalCount\":2,\"highCount\":6,\"applianceVersion\":\"2.9.44-1\",\"signaturesVersion\":\"2.6.112-4\",\"durationSeconds\":940}",
+    "{\"scannerId\":\"qvs-04\",\"scannerName\":\"qvs-corp-02.corp.internal\",\"scannerIp\":\"10.20.9.15\",\"timestamp\":\"2026-11-16T14:45:00Z\",\"eventType\":\"APPLIANCE_UPDATE\",\"scanRef\":\"scan/1794838500.99103\",\"scanTitle\":\"Signature & Engine Auto-Update\",\"targetRange\":\"10.20.0.0/16\",\"status\":\"Success\",\"hostsScanned\":0,\"vulnsFound\":0,\"criticalCount\":0,\"highCount\":0,\"applianceVersion\":\"2.9.44-1\",\"signaturesVersion\":\"2.6.112-4\",\"durationSeconds\":85}",
+    "{\"scannerId\":\"qvs-05\",\"scannerName\":\"qvs-ot-01.corp.internal\",\"scannerIp\":\"10.60.9.11\",\"timestamp\":\"2026-11-16T14:55:00Z\",\"eventType\":\"SCAN_COMPLETED\",\"scanRef\":\"scan/1794838500.99104\",\"scanTitle\":\"Passive-Safe OT Segment Discovery\",\"targetRange\":\"10.60.0.0/24\",\"status\":\"Finished\",\"hostsScanned\":92,\"vulnsFound\":27,\"criticalCount\":4,\"highCount\":9,\"applianceVersion\":\"2.9.44-1\",\"signaturesVersion\":\"2.6.112-4\",\"durationSeconds\":1320}",
+    "{\"scannerId\":\"qvs-06\",\"scannerName\":\"qvs-prod-east-01.corp.internal\",\"scannerIp\":\"10.10.9.21\",\"timestamp\":\"2026-11-16T15:05:00Z\",\"eventType\":\"SCAN_PAUSED\",\"scanRef\":\"scan/1794838500.99105\",\"scanTitle\":\"Emergency Zero-Day Targeted Scan\",\"targetRange\":\"10.10.1.0/24\",\"status\":\"Paused\",\"hostsScanned\":18,\"vulnsFound\":5,\"criticalCount\":1,\"highCount\":2,\"applianceVersion\":\"2.9.44-1\",\"signaturesVersion\":\"2.6.112-4\",\"durationSeconds\":412}",
+    "{\"scannerId\":\"qvs-07\",\"scannerName\":\"qvs-cloud-aws01.corp.internal\",\"scannerIp\":\"10.33.9.25\",\"timestamp\":\"2026-11-16T15:15:00Z\",\"eventType\":\"SCAN_COMPLETED\",\"scanRef\":\"scan/1794838500.99106\",\"scanTitle\":\"Kubernetes Worker Node Compliance Scan\",\"targetRange\":\"10.33.0.0/24\",\"status\":\"Finished\",\"hostsScanned\":54,\"vulnsFound\":31,\"criticalCount\":2,\"highCount\":8,\"applianceVersion\":\"2.9.44-1\",\"signaturesVersion\":\"2.6.112-4\",\"durationSeconds\":1105}"
+  ]
+}

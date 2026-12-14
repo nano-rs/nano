@@ -1,0 +1,1547 @@
+# nano enterprise sovereign role-split compose (NAN-4986).
+#
+# This file extends the single-node definition so image pins, resource limits
+# and application environment stay in one place. It is selected only by
+# `install.sh --role ... --inventory ...`; the no-inventory single-node path
+# continues to use docker-compose.opensource.yml exactly as before.
+#
+# Docker Compose 2.24.4+ is required for !reset / !override.
+
+# The Agent Lane env, ONE definition for every service that runs Agent Lane
+# code: nano-api (Settings, token create) and nano-jobs (the leader's
+# reconciler, which keeps each token's ClickHouse user). NAN-5402: nano-jobs
+# once lacked the allow-list and dropped every live token's user.
+x-agentlane-env: &agentlane-env
+  # NAN-5880: IMPORT-ONLY. Agent Lane is managed in Settings > Agent Lane;
+  # these three carry an older inventory `agentlane:` block into that page
+  # once (render-only, from .nano-role.env, never from .env). NODE_URLS and
+  # the cap override come from the base file's x-agentlane-base-env.
+  NANO_AGENTLANE_LISTENER: ${NANO_AGENTLANE_RENDERED_LISTENER:-off}
+  NANO_AGENTLANE_PUBLIC_URL: ${NANO_AGENTLANE_RENDERED_PUBLIC_URL:-}
+  NANO_AGENTLANE_ALLOW_CIDRS: ${NANO_AGENTLANE_RENDERED_ALLOW_CIDRS:-}
+  NANO_AGENTLANE_IMPORT_CERT: ${NANO_AGENTLANE_IMPORT_CERT:-}
+  # The bearer secret of /api/internal/agentlane/gate-* (shared .env), the
+  # networks agents never come from, the gates' port (read-only in Settings)
+  # and whether the old nftables host firewall is still around.
+  NANO_AGENTLANE_GATE_TOKEN: ${NANO_AGENTLANE_GATE_TOKEN:-}
+  NANO_AGENTLANE_INTERNAL_CIDRS: ${NANO_AGENTLANE_INTERNAL_CIDRS:-}
+  NANO_AGENTLANE_PORT: ${NANO_AGENTLANE_PORT:-8444}
+  NANO_AGENTLANE_HOST_FIREWALL: ${NANO_AGENTLANE_HOST_FIREWALL:-}
+
+services:
+  postgres:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: postgres
+    container_name: !reset null
+    profiles: ["postgres"]
+    ports: !override
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_POSTGRES_PUBLISH_PORT:-5432}:5432"
+    # NAN-5214: with two or more postgres hosts the Patroni member
+    # (`postgres-ha`) owns this host's data volume and this service never runs.
+    deploy:
+      replicas: ${NANO_POSTGRES_STANDALONE_REPLICAS:-1}
+
+  clickhouse-preflight:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: clickhouse-preflight
+    container_name: !reset null
+    profiles: ["clickhouse", "keeper"]
+    environment:
+      NANO_PREFLIGHT_ROLE: ${NANO_ROLE_PROFILES:-clickhouse}
+      # render-inventory.py renders the role-split trees (no assembler stamp).
+      NANO_PREFLIGHT_REQUIRE_ASSEMBLED: "0"
+    # The upstream server image declares /var/lib/clickhouse as a VOLUME.
+    # Preflight never uses it; overriding it with tmpfs prevents every forced
+    # role recreation from orphaning an anonymous Docker volume.
+    tmpfs:
+      - /var/lib/clickhouse:rw,noexec,nosuid,nodev
+    volumes: !override
+      - type: bind
+        source: ${NANO_PREFLIGHT_CONFIG_DIR:?inventory renderer must set NANO_PREFLIGHT_CONFIG_DIR}
+        target: /config.d
+        bind:
+          create_host_path: false
+      # NAN-6000: the preflight looks for the allow_simdjson=0 drop-in in the
+      # users.d the server mounts before it refuses a CPU without pclmulqdq.
+      # render-inventory.py keeps a users.d beside every preflight config.d
+      # (clickhouse/users.d, or an empty preflight/users.d on other roles).
+      - type: bind
+        source: ${NANO_PREFLIGHT_CONFIG_DIR:?inventory renderer must set NANO_PREFLIGHT_CONFIG_DIR}/../users.d
+        target: /users.d
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${NANO_SOURCE_DIR:-../..}/clickhouse/preflight:/preflight:ro
+
+  clickhouse:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: clickhouse
+    container_name: !reset null
+    profiles: ["clickhouse"]
+    # ON CLUSTER identifies each worker by an address/port local to that VM.
+    # Bridge-mode NAT hides the inventory address behind a container address,
+    # so DDL workers never claim their queue entries. Stateful cluster roles
+    # use the VM network directly; restrict these ports with the host firewall.
+    network_mode: host
+    # The image entrypoint must retain its normal root initialization and
+    # privilege drop. A tiny wrapper copies the root-readable host key into a
+    # service-private tmpfs before delegating to that unmodified entrypoint.
+    # Run through /bin/sh so a lost exec bit can never stop ClickHouse on any
+    # host. (NAN-5880: ClickHouse serves no Agent Lane TLS listener any more;
+    # the gate does, so there is no second key to stage here.)
+    # The base file's network_mode (clickhouse-netns) is replaced by host
+    # networking below, so this service never joins that anchor.
+    depends_on: !override
+      clickhouse-preflight:
+        condition: service_completed_successfully
+    entrypoint: !override ["/bin/sh", "/usr/local/bin/nano-tls-runtime-entrypoint", "/entrypoint.sh"]
+    tmpfs:
+      - /run/nano-tls:rw,noexec,nosuid,nodev,mode=0700,uid=101,gid=101
+    ports: !override []
+    volumes: !override
+      - nano-clickhouse-data:/var/lib/clickhouse
+      - nano-clickhouse-logs:/var/log/clickhouse-server
+      # NAN-5494: two rendered directories and nothing mounted inside them;
+      # render-inventory.py writes the host sizing into both as plain files.
+      - type: bind
+        source: ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/clickhouse/config.d
+        target: /etc/clickhouse-server/config.d
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/clickhouse/users.d
+        target: /etc/clickhouse-server/users.d
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls-source/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+      - ${NANO_SOURCE_DIR:-../..}/scripts/nano-tls-runtime-entrypoint:/usr/local/bin/nano-tls-runtime-entrypoint:ro
+    environment:
+      NANO_KEEPER_IDENTITY: nano:${NANO_KEEPER_PASSWORD}
+      NANO_PRIVATE_TLS: ${NANO_PRIVATE_TLS:-false}
+      NANO_CLICKHOUSE_HEALTH_HOST: ${NANO_CLICKHOUSE_REMOTE_ADDRESS:?inventory missing ClickHouse address}
+      NANO_CLICKHOUSE_HEALTH_PORT: ${NANO_CLICKHOUSE_PUBLISH_NATIVE_PORT:-9000}
+      NANO_TLS_SERVER_NAME: ${NANO_TLS_SERVER_NAME:-}
+      # NAN-5472: remote_servers <secret from_env> in secret mode
+      # (render-inventory.py CLUSTER_AUTH_*); staged in every other mode.
+      NANO_CLICKHOUSE_CLUSTER_SECRET: ${NANO_CLICKHOUSE_CLUSTER_SECRET:-}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          set -eu
+          password=$$CLICKHOUSE_NANOSIEM_PASSWORD
+          [ -n "$$password" ]
+          escaped=$$(printf '%s' "$$password" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+          umask 077
+          config=$$(mktemp /tmp/nano-clickhouse-healthcheck.XXXXXX.xml)
+          cleanup_config() { rm -f -- "$$config"; }
+          trap cleanup_config EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          if [ "$$NANO_PRIVATE_TLS" = true ]; then
+            [ -s /etc/nano/tls/ca.crt ]
+            [ -n "$$NANO_TLS_SERVER_NAME" ]
+            cat > "$$config" <<EOF
+          <clickhouse>
+            <password>$$escaped</password>
+            <openSSL>
+              <client>
+                <caConfig>/etc/nano/tls/ca.crt</caConfig>
+                <verificationMode>strict</verificationMode>
+                <loadDefaultCAFile>false</loadDefaultCAFile>
+                <invalidCertificateHandler><name>RejectCertificateHandler</name></invalidCertificateHandler>
+              </client>
+            </openSSL>
+          </clickhouse>
+          EOF
+          else
+            printf '<clickhouse><password>%s</password></clickhouse>\n' "$$escaped" > "$$config"
+          fi
+          chmod 600 "$$config"
+          unset password escaped CLICKHOUSE_PASSWORD CLICKHOUSE_ADMIN_PASSWORD
+          unset CLICKHOUSE_NANOSIEM_PASSWORD CLICKHOUSE_INGEST_PASSWORD CLICKHOUSE_VECTOR_PASSWORD
+          unset CLICKHOUSE_RAWSQL_PASSWORD CLICKHOUSE_RAWSQL_NOAUDIT_PASSWORD CLICKHOUSE_SELF_PASSWORD
+          unset CLICKHOUSE_SEARCH_PASSWORD CLICKHOUSE_DICT_PASSWORD NANO_CLICKHOUSE_CLUSTER_SECRET
+          if [ "$$NANO_PRIVATE_TLS" = true ]; then
+            clickhouse-client --config-file "$$config" --secure --tls-sni-override "$$NANO_TLS_SERVER_NAME" --host "$$NANO_CLICKHOUSE_HEALTH_HOST" --port "$$NANO_CLICKHOUSE_HEALTH_PORT" --user nanosiem --query 'SELECT 1'
+          else
+            clickhouse-client --config-file "$$config" --host "$$NANO_CLICKHOUSE_HEALTH_HOST" --port "$$NANO_CLICKHOUSE_HEALTH_PORT" --user nanosiem --query 'SELECT 1'
+          fi
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+  # NAN-5880: the Agent Lane gate, on every ClickHouse host the inventory does
+  # not opt out (`agentlane: false`; the renderer sets the replicas). Host
+  # networking like ClickHouse, so it sees each agent's real address and
+  # reaches ClickHouse's loopback-only listener (127.0.0.1:18444,
+  # config.d/zz-agentlane-gate.xml). It listens on the Agent Lane port only
+  # while Agent Lane is on in Settings; otherwise a client gets a reset. All
+  # it enforces comes from nano-api (every app host's private API, in order).
+  agentlane-gate:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-api:${NANO_VERSION:?NANO_VERSION is required}
+    profiles: ["clickhouse"]
+    command: ["nanosiem-api", "--agentlane-gate"]
+    network_mode: host
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      NANO_AGENTLANE_GATE_TOKEN: ${NANO_AGENTLANE_GATE_TOKEN:-}
+      NANO_AGENTLANE_GATE_API_URL: ${NANO_AGENTLANE_GATE_API_URL:-}
+      # The cluster CA (mounted below) and the name on the app hosts' private
+      # certificate. Both come from the renderer and are EMPTY on a plaintext
+      # private network: the gate refuses TLS settings on an http URL.
+      NANO_AGENTLANE_GATE_API_CA_FILE: ${NANO_AGENTLANE_GATE_API_CA_FILE:-}
+      NANO_AGENTLANE_GATE_API_SERVER_NAME: ${NANO_AGENTLANE_GATE_API_SERVER_NAME:-}
+      NANO_AGENTLANE_GATE_LISTEN: ${NANO_AGENTLANE_GATE_LISTEN:-0.0.0.0:8444}
+      NANO_AGENTLANE_GATE_UPSTREAM: 127.0.0.1:18444
+      NANO_AGENTLANE_INTERNAL_CIDRS: ${NANO_AGENTLANE_INTERNAL_CIDRS:-}
+      NANO_AGENTLANE_GATE_NODE: ${NANO_AGENTLANE_GATE_NODE:-}
+      # Role-split hosts have no web certificate: an empty directory.
+      NANO_AGENTLANE_GATE_WEB_CERT_DIR: /etc/nano/agentlane-gate/web
+      NANO_AGENTLANE_GATE_IMPORTED_CERT_DIR: /run/nano-agentlane-gate-imported
+      RUST_LOG: ${NANO_AGENTLANE_GATE_LOG:-info}
+    volumes:
+      - ${NANO_SOURCE_DIR:-../..}/deploy/compose/agentlane/tls-disabled:/etc/nano/agentlane-gate/web:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+      - nano-agentlane-gate-imported:/run/nano-agentlane-gate-imported:ro
+    deploy:
+      replicas: ${NANO_AGENTLANE_GATE_REPLICAS:-0}
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.5"
+
+  # NAN-5880: the certificate of the OLD (v2.0.23-v2.0.35) host setup, while
+  # /etc/nano/agentlane/applied.json says one is staged on this host. Copies
+  # the root-only pair into a memory-only volume the gate's user reads (see
+  # deploy/compose/agentlane/docker-compose.agentlane-imported-tls.yml).
+  agentlane-gate-tls:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    profiles: ["clickhouse"]
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/usr/local/bin/nano-agentlane-tls-entrypoint"]
+    command: ["/bin/sh", "-ec", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $$!; done"]
+    network_mode: none
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      NANO_AGENTLANE_TLS_RUNTIME_USER: "65534:65534"
+      NANO_AGENTLANE_TLS_RUNTIME_DIR: /run/nano-agentlane-gate-imported
+      NANO_AGENTLANE_TLS_LAYOUT: pem
+    volumes:
+      - /var/lib/nano/agentlane/tls:/etc/nano/agentlane-tls-source:ro
+      - ${NANO_SOURCE_DIR:-../..}/deploy/compose/agentlane/nano-agentlane-tls-entrypoint:/usr/local/bin/nano-agentlane-tls-entrypoint:ro
+      - nano-agentlane-gate-imported:/run/nano-agentlane-gate-imported
+    deploy:
+      replicas: ${NANO_AGENTLANE_IMPORTED_TLS_REPLICAS:-0}
+      resources:
+        limits:
+          memory: 16M
+          cpus: "0.05"
+
+  keeper:
+    image: clickhouse/clickhouse-keeper:26.10.4.207@sha256:6754ad96b95e26fc3e0508e37d9bed70dcbf336fec95dfa778b1c3fe09fe61cc
+    profiles: ["keeper"]
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/nano-tls-runtime-entrypoint", "/entrypoint.sh"]
+    logging:
+      driver: json-file
+      options: {max-size: "50m", max-file: "3"}
+    security_opt: ["no-new-privileges:true"]
+    network_mode: host
+    tmpfs:
+      - /run/nano-tls:rw,noexec,nosuid,nodev,mode=0700,uid=101,gid=101
+    environment:
+      NANO_KEEPER_SUPER_DIGEST: ${NANO_KEEPER_SUPER_DIGEST}
+      NANO_PRIVATE_TLS: ${NANO_PRIVATE_TLS:-false}
+      KEEPER_CONFIG: /etc/clickhouse-keeper/keeper_config.xml
+      CLICKHOUSE_DATA_DIR: /var/lib/clickhouse-keeper
+    volumes:
+      - nano-keeper-data:/var/lib/clickhouse-keeper
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/keeper/keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls-source/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+      - ${NANO_SOURCE_DIR:-../..}/scripts/nano-tls-runtime-entrypoint:/usr/local/bin/nano-tls-runtime-entrypoint:ro
+    depends_on:
+      clickhouse-preflight:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: ${KEEPER_MEM_LIMIT:-1G}
+          cpus: ${KEEPER_CPU_LIMIT:-1}
+
+  dragonfly:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: dragonfly
+    container_name: !reset null
+    profiles: ["app"]
+    # NAN-5213: with several app hosts the cluster shares ONE Valkey beside
+    # PostgreSQL (`valkey`, below) and this host-local store is scaled to zero;
+    # api/search/jobs then reach the shared one through `valkey-proxy`.
+    deploy:
+      replicas: ${NANO_LOCAL_VALKEY_REPLICAS:-1}
+
+  # NAN-5213: the shared Valkey of a multi-app-host cluster, on the PostgreSQL
+  # host (already the cluster's single stateful store). Not published: only
+  # valkey-edge, which requires a cluster client certificate, reaches it.
+  valkey:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: dragonfly
+    container_name: !reset null
+    profiles: ["valkey-shared"]
+
+  valkey-edge:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    profiles: ["valkey-shared"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/nginx/valkey-edge.conf:/etc/nginx/nginx.conf:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_VALKEY_PUBLISH_PORT:-6379}:6379"
+    depends_on:
+      valkey:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_NGINX_MEM_LIMIT:-64M}
+          cpus: ${NANO_NGINX_CPU_LIMIT:-0.25}
+
+  # NAN-5213: an app host's local endpoint for the shared Valkey. Mutual TLS
+  # to valkey-edge with the cluster certificate; plaintext only on this
+  # host's own Compose network.
+  #
+  # Stable-endpoint contract: api, search and jobs always use
+  # redis://dragonfly:6379. With one app host that name is the local Valkey;
+  # with several, the local Valkey is scaled to zero and this host-local
+  # proxy answers to the `dragonfly` alias. Its backends are rendered from
+  # the postgres-role host list (nginx/valkey-proxy.conf), so a stateful-tier
+  # HA lane can swap the proxy's backends without touching the services.
+  valkey-proxy:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    profiles: ["valkey-proxy"]
+    networks:
+      default:
+        aliases: [dragonfly]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/nginx/valkey-proxy.conf:/etc/nginx/nginx.conf:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    healthcheck:
+      # Keep stdin open briefly: busybox nc closes the connection at stdin
+      # EOF, before the reply crosses the TLS hop.
+      test: ["CMD-SHELL", "(printf 'PING\\r\\n'; sleep 2) | nc -w 4 127.0.0.1 6379 | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_NGINX_MEM_LIMIT:-64M}
+          cpus: ${NANO_NGINX_CPU_LIMIT:-0.25}
+
+  # NAN-5213: an ingest host's gateway to every app host's private API port
+  # (Vector config delivery and the ingest edge's OTLP auth subrequest).
+  app-api-proxy:
+    image: haproxy:3.2.26-alpine@sha256:5b03e6dc52fdb765c1c3d1ccf763a386c91e974b96c3d410d45c8a164bd45ef6
+    profiles: ["app-api-proxy"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/haproxy/app-api-proxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    # NAN-5250: HAProxy's Prometheus exporter. Published on the private
+    # address only with a monitoring host; otherwise a random loopback port.
+    ports:
+      - "${NANO_METRICS_BIND_ADDRESS:-127.0.0.1}:${NANO_APP_API_PROXY_METRICS_PORT:-0}:8405"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/_nano_proxy_health 2>/dev/null | grep -q ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_APP_API_PROXY_MEM_LIMIT:-128M}
+          cpus: ${NANO_APP_API_PROXY_CPU_LIMIT:-0.25}
+
+  # ---------------------------------------------------------------------------
+  # NAN-5214: stateful-tier failover. Rendered only when the inventory has two
+  # or more postgres hosts; one postgres host renders exactly as before.
+  # ---------------------------------------------------------------------------
+
+  # Patroni-managed PostgreSQL member. Same postgres:17 digest as `postgres`
+  # (glibc/ICU identical on every member) and the same named data volume, so
+  # converting a single-postgres install adopts its data directory in place.
+  postgres-ha:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-postgres-ha:${NANO_VERSION:?NANO_VERSION is required (install.sh sets it from the images lock)}
+    profiles: ["postgres-ha"]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: {max-size: "50m", max-file: "5"}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nanosiem}
+      PATRONI_SUPERUSER_USERNAME: ${POSTGRES_USER:-nanosiem}
+      PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      PATRONI_REWIND_USERNAME: ${POSTGRES_USER:-nanosiem}
+      PATRONI_REWIND_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      PATRONI_REPLICATION_USERNAME: nano_replicator
+      PATRONI_REPLICATION_PASSWORD: ${NANO_PG_REPLICATION_PASSWORD:-}
+      PATRONI_RESTAPI_USERNAME: nano_patroni
+      PATRONI_RESTAPI_PASSWORD: ${NANO_PATRONI_API_PASSWORD:-}
+      # Patroni strips PATRONI_* from its environment once read; the
+      # on_start/on_role_change callback gets its own copies.
+      NANO_PG_REPLICATION_USER: nano_replicator
+      NANO_PG_REPLICATION_PASSWORD: ${NANO_PG_REPLICATION_PASSWORD:-}
+      NANO_PG_SUPERUSER: ${POSTGRES_USER:-nanosiem}
+      NANO_PATRONI_API_USER: nano_patroni
+      NANO_PATRONI_API_PASSWORD: ${NANO_PATRONI_API_PASSWORD:-}
+      NANO_PATRONI_BOOTSTRAP: ${NANO_PATRONI_BOOTSTRAP:-false}
+      # Refuse initdb on an install that was ever initialised (marker volume,
+      # the shared .env's recorded system id, or a live peer); the two
+      # overrides are recovery-runbook switches only.
+      NANO_HOST_ID: ${NANO_HOST_ID:?inventory missing host id}
+      NANO_POSTGRES_HA_MEMBERS: ${NANO_POSTGRES_HA_MEMBERS:-}
+      NANO_PG_HA_SYSTEM_ID: ${NANO_PG_HA_SYSTEM_ID:-}
+      NANO_PATRONI_ALLOW_REINIT: ${NANO_PATRONI_ALLOW_REINIT:-false}
+      NANO_PATRONI_ADOPT_EXISTING: ${NANO_PATRONI_ADOPT_EXISTING:-false}
+      NANO_POSTGRES_HA_SCOPE: ${NANO_POSTGRES_HA_SCOPE:-}
+      NANO_POSTGRES_HA_SYNC_MODE: ${NANO_POSTGRES_HA_SYNC_MODE:-on}
+      # Failover timing, reconciled into the cluster by the primary's callback.
+      NANO_PATRONI_TTL: ${NANO_PATRONI_TTL:-20}
+      NANO_PATRONI_LOOP_WAIT: ${NANO_PATRONI_LOOP_WAIT:-2}
+      NANO_PATRONI_RETRY_TIMEOUT: ${NANO_PATRONI_RETRY_TIMEOUT:-4}
+      NANO_ETCD_ENDPOINTS: ${NANO_ETCD_ENDPOINTS:-}
+      NANO_ETCD_LOCAL_ENDPOINT: ${NANO_ETCD_LOCAL_ENDPOINT:-}
+      POSTGRES_MAX_CONNECTIONS: ${POSTGRES_MAX_CONNECTIONS:-55}
+      POSTGRES_SHARED_BUFFERS: ${POSTGRES_SHARED_BUFFERS:-256MB}
+      POSTGRES_EFFECTIVE_CACHE_SIZE: ${POSTGRES_EFFECTIVE_CACHE_SIZE:-768MB}
+      POSTGRES_WORK_MEM: ${POSTGRES_WORK_MEM:-3MB}
+    tmpfs:
+      - /run/nano-tls:rw,noexec,nosuid,nodev,mode=0700
+      - /run/patroni:rw,noexec,nosuid,nodev,mode=0700
+    volumes:
+      - nano-postgres-data:/var/lib/postgresql/data
+      # Separate from the data volume: records that this install was ever
+      # initialised, so an emptied data volume can never initdb a new cluster.
+      - nano-postgres-ha-state:/var/lib/nano-ha-state
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/ha/patroni.yml:/etc/nano/patroni/patroni.yml:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_POSTGRES_PUBLISH_PORT:-5432}:5432"
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_PATRONI_API_PUBLISH_PORT:-8008}:8008"
+    healthcheck:
+      # Running and accepting connections, as leader or replica.
+      test: ["CMD-SHELL", "pg_isready -h /var/run/postgresql -U \"$${PATRONI_SUPERUSER_USERNAME}\" -q"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: ${POSTGRES_MEM_LIMIT:-1G}
+          cpus: ${POSTGRES_CPU_LIMIT:-1}
+
+  # Patroni's DCS: three etcd members (the postgres hosts, or the three Keeper
+  # hosts as witnesses when there are two postgres hosts). Mutual TLS on the
+  # client and peer listeners; the cluster certificate must be valid for each
+  # member's inventory address.
+  etcd:
+    image: quay.io/coreos/etcd:v3.6.16@sha256:a9c7cc12156f4b26ca41f0b57ba5b76c45037ff6c1e47ea3d68cb7908d48a965
+    profiles: ["pg-dcs"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    command: ["/usr/local/bin/etcd", "--config-file=/etc/nano/etcd/etcd.yml"]
+    volumes:
+      - nano-etcd-data:/var/lib/etcd
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/ha/etcd.yml:/etc/nano/etcd/etcd.yml:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_ETCD_CLIENT_PUBLISH_PORT:-2379}:2379"
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_ETCD_PEER_PUBLISH_PORT:-2380}:2380"
+    healthcheck:
+      # Local liveness only (the member answers with its own certificate).
+      test: ["CMD", "/usr/local/bin/etcdctl", "--endpoints=https://127.0.0.1:2379", "--cacert=/etc/nano/tls/ca.crt", "--cert=/etc/nano/tls/server.crt", "--key=/etc/nano/tls/server.key", "--insecure-skip-tls-verify", "--command-timeout=3s", "endpoint", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_ETCD_MEM_LIMIT:-256M}
+          cpus: ${NANO_ETCD_CPU_LIMIT:-0.5}
+
+  # Valkey member of the Sentinel-managed shared store (two or more app
+  # hosts). Native TLS, client certificates required; replaces NAN-5213's
+  # single `valkey` + `valkey-edge`. The entrypoint joins the current master
+  # as a replica, so a restarted (empty, persistence-off) member never
+  # resyncs the others empty.
+  valkey-ha:
+    image: valkey/valkey:9.1.3@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+    profiles: ["valkey-ha"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    user: "999:999"
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    entrypoint: ["/bin/sh", "/opt/nano/valkey-ha-entrypoint.sh"]
+    environment:
+      NANO_VALKEY_HA_ANNOUNCE: ${NANO_VALKEY_HA_ANNOUNCE:-}
+      NANO_VALKEY_HA_BOOTSTRAP_MASTER: ${NANO_VALKEY_HA_BOOTSTRAP_MASTER:-}
+      NANO_VALKEY_SENTINELS: ${NANO_VALKEY_SENTINELS:-}
+      NANO_VALKEY_MASTER_NAME: ${NANO_VALKEY_MASTER_NAME:-nano}
+      NANO_VALKEY_TARGETS: ${NANO_VALKEY_TARGETS:-}
+      VALKEY_MAXMEMORY: ${VALKEY_MAXMEMORY:-512mb}
+      VALKEY_IO_THREADS: ${VALKEY_IO_THREADS:-2}
+    volumes:
+      - ${NANO_SOURCE_DIR:-../..}/deploy/compose/ha/valkey-ha-entrypoint.sh:/opt/nano/valkey-ha-entrypoint.sh:ro
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/ha/valkey.conf:/etc/nano/valkey/valkey.conf:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_VALKEY_PUBLISH_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli --tls --insecure --cert /etc/nano/tls/server.crt --key /etc/nano/tls/server.key -p 6379 ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: ${VALKEY_MEM_LIMIT:-512M}
+          cpus: ${VALKEY_CPU_LIMIT:-1}
+
+  valkey-sentinel:
+    image: valkey/valkey:9.1.3@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+    profiles: ["valkey-sentinel"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    user: "999:999"
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    # Sentinel rewrites its config with the current master; seed it once.
+    entrypoint: ["/bin/sh", "-ec", "[ -s /data/sentinel.conf ] || cp /etc/nano/valkey/sentinel.conf /data/sentinel.conf; exec valkey-sentinel /data/sentinel.conf"]
+    volumes:
+      - nano-sentinel-data:/data
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/ha/sentinel.conf:/etc/nano/valkey/sentinel.conf:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_SENTINEL_PUBLISH_PORT:-26379}:26379"
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli --tls --insecure --cert /etc/nano/tls/server.crt --key /etc/nano/tls/server.key -p 26379 ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_SENTINEL_MEM_LIMIT:-64M}
+          cpus: ${NANO_SENTINEL_CPU_LIMIT:-0.25}
+
+  # An app host's `postgres`: forwards to whichever member Patroni's REST API
+  # reports as /primary. Same HAProxy image as the NAN-5215 proxies.
+  postgres-router:
+    image: haproxy:3.2.26-alpine@sha256:5b03e6dc52fdb765c1c3d1ccf763a386c91e974b96c3d410d45c8a164bd45ef6
+    profiles: ["postgres-router"]
+    networks:
+      default:
+        # `postgres` for humans and tools; the certificate name for the
+        # services' verify-full connection string (NANO_POSTGRES_ADDRESS).
+        aliases: [postgres, "${NANO_TLS_SERVER_NAME:-postgres}"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/ha/postgres-router.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    # NAN-5250: HAProxy metrics (see app-api-proxy).
+    ports:
+      - "${NANO_METRICS_BIND_ADDRESS:-127.0.0.1}:${NANO_POSTGRES_ROUTER_METRICS_PORT:-0}:8405"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8404/stats >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 3s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_ROUTER_MEM_LIMIT:-64M}
+          cpus: ${NANO_ROUTER_CPU_LIMIT:-0.25}
+
+  # An app host's `dragonfly` with Sentinel-managed Valkey: forwards, with the
+  # cluster client certificate, to the member a Sentinel majority names as
+  # master and that reports role:master (NAN-5243).
+  valkey-router:
+    image: haproxy:3.2.26-alpine@sha256:5b03e6dc52fdb765c1c3d1ccf763a386c91e974b96c3d410d45c8a164bd45ef6
+    profiles: ["valkey-router"]
+    networks:
+      default:
+        aliases: [dragonfly]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/ha/valkey-router.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/client.pem:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/client.pem.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    # NAN-5250: HAProxy metrics (see app-api-proxy).
+    ports:
+      - "${NANO_METRICS_BIND_ADDRESS:-127.0.0.1}:${NANO_VALKEY_ROUTER_METRICS_PORT:-0}:8405"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8404/stats >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 3s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_ROUTER_MEM_LIMIT:-64M}
+          cpus: ${NANO_ROUTER_CPU_LIMIT:-0.25}
+
+  clickhouse-migrate:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: clickhouse-migrate
+    container_name: !reset null
+    profiles: ["app"]
+    restart: on-failure:10
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD}@${NANO_POSTGRES_ADDRESS:?inventory missing postgres host}:${NANO_POSTGRES_PORT:-5432}/${POSTGRES_DB:-nanosiem}${NANO_POSTGRES_URL_QUERY:-}
+      CLICKHOUSE_URL: http://clickhouse-proxy:8123
+      CLICKHOUSE_CLUSTER: default
+      # ON CLUSTER creates each dictionary on every server. Its source must be
+      # that server's local staging tables, not the first inventory peer.
+      CLICKHOUSE_SELF_HOST: localhost
+      CLICKHOUSE_SELF_PORT: ${NANO_CLICKHOUSE_NATIVE_PORT:-9000}
+      CLICKHOUSE_SELF_SECURE: ${NANO_PRIVATE_TLS:-false}
+      POSTGRES_DICT_HOST: ${NANO_POSTGRES_ADDRESS}
+      POSTGRES_DICT_PORT: ${NANO_POSTGRES_PORT:-5432}
+    # NAN-5214: the cluster CA verifies the PostgreSQL leader (HA renders).
+    volumes:
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    depends_on: !override
+      clickhouse-proxy:
+        condition: service_healthy
+      postgres-router:
+        condition: service_healthy
+        required: false
+
+  # NAN-5204: on a role-split cluster the app host runs the scheduled backup:
+  # PostgreSQL over the inventory address as `nano_backup`, lookup rows via
+  # clickhouse-proxy. No SSH and no Docker socket on any host.
+  nano-backup:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: nano-backup
+    container_name: !reset null
+    profiles: ["backup"]
+    environment:
+      NANO_BACKUP_PG_HOST: ${NANO_POSTGRES_ADDRESS:?inventory missing postgres host}
+      NANO_BACKUP_PG_PORT: ${NANO_POSTGRES_PORT:-5432}
+      # NAN-5214: verified TLS to the Patroni leader through `postgres`.
+      NANO_BACKUP_PG_SSLMODE: ${NANO_POSTGRES_SSLMODE:-prefer}
+      NANO_BACKUP_PG_SSLROOTCERT: /etc/nano/tls/ca.crt
+      NANO_BACKUP_CLICKHOUSE_URL: http://clickhouse-proxy:8123
+      NANO_BACKUP_CLICKHOUSE_CLUSTER: ${CLICKHOUSE_CLUSTER:-default}
+    volumes:
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    depends_on: !override {}
+
+  connector-runner:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: connector-runner
+    container_name: !reset null
+    profiles: ["pull-feeds"]
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD}@${NANO_POSTGRES_ADDRESS:?inventory missing postgres host}:${NANO_POSTGRES_PORT:-5432}/${POSTGRES_DB:-nanosiem}${NANO_POSTGRES_URL_QUERY:-}
+      CONNECTOR_HEC_URL: http://ingest-proxy:8080/services/collector
+      CLICKHOUSE_URL: http://clickhouse-proxy:8123
+    volumes:
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    depends_on: !override {}
+
+  vector-netns:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: vector-netns
+    container_name: !reset null
+    profiles: ["ingest"]
+    ports: !override
+      # Public HTTP/HEC ingest is owned by ingest-edge. From the stable
+      # namespace: the authenticated tap relay readiness port, and (NAN-5515)
+      # Vector native :6000, mutual TLS only: the listener certificate is the
+      # cluster's private TLS certificate, the client anchors come from the
+      # shared .env (see install.sh). It binds the cluster (private) address
+      # like the other inventory listeners; NANO_VECTOR_NATIVE_BIND_ADDRESS
+      # (e.g. 0.0.0.0) widens it for senders outside the private network.
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_VECTOR_TAP_PORT:-8687}:8687"
+      - "${NANO_VECTOR_NATIVE_BIND_ADDRESS:-${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}}:6000:6000"
+      # NAN-5250: Vector's Prometheus exporter, for the monitoring host only
+      # (a random loopback port without one).
+      - "${NANO_METRICS_BIND_ADDRESS:-127.0.0.1}:${NANO_VECTOR_METRICS_PUBLISH_PORT:-0}:9598"
+    networks:
+      default:
+        aliases:
+          - nano-vector-${NANO_HOST_ID:?inventory missing host id}
+
+  vector:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: vector
+    container_name: !reset null
+    profiles: ["ingest"]
+    # NAN-5488: Vector's SIGTERM drain before Docker's SIGKILL (default 10s).
+    # NAN-5566: longer than Vector's own 60 s graceful-shutdown limit, so
+    # Vector finishes (or gives up on) its drain before Docker's SIGKILL.
+    stop_grace_period: 120s
+    entrypoint: !override ["/bin/sh", "-ec"]
+    command: !override
+      - |
+        mkdir -p /etc/vector/runtime/generations/00000000000000000000/parsers \
+                 /etc/vector/runtime/generations/00000000000000000000/configs \
+                 /etc/vector/dynamic/ingest-tokens
+        if [ ! -L /etc/vector/runtime/current ]; then
+          ln -s generations/00000000000000000000 /etc/vector/runtime/current
+        fi
+        if [ ! -f /etc/vector/runtime/reload.toml ]; then
+          echo '# nano Vector config reload sentinel' > /etc/vector/runtime/reload.toml
+        fi
+        if [ ! -f /etc/vector/runtime/.nano-generation ]; then
+          echo 00000000000000000000 > /etc/vector/runtime/.nano-generation
+        fi
+        # NAN-5810: Vector 0.62 parses the config before it interpolates, so a
+        # bare numeric placeholder (`max_size = $${VAR:-n}`) in a generation an
+        # older release installed is a TOML error and Vector would not start.
+        # Its consumer then reports no Vector release and is never granted the
+        # new generation. Quote such lines (outside ''' / """ blocks) before
+        # Vector starts; the same rewrite as vector-entrypoint.sh. Idempotent.
+        qawk='
+        function count(s, d,    n, i) { n = 0; while ((i = index(s, d)) > 0) { n++; s = substr(s, i + length(d)) }; return n }
+        { line = $$0; cr = "" }
+        sub(/\r$$/, "", line) { cr = "\r" }
+        open != "" { if (count(line, open) % 2 == 1) open = ""; print; next }
+        line ~ /^[ \t]*#/ { print; next }
+        count(line, q3) % 2 == 1 { open = q3; print; next }
+        count(line, dq3) % 2 == 1 { open = dq3; print; next }
+        line ~ /^[ \t]*[A-Za-z0-9_."-]+[ \t]*=[ \t]*[$$][{][A-Za-z0-9_.]+((:?-|:?[?])[^}"\\]*)?[}][ \t]*(#.*)?$$/ {
+            at = index(line, "$${"); rest = substr(line, at); cl = index(rest, "}")
+            printf "%s\"%s\"%s%s\n", substr(line, 1, at - 1), substr(rest, 1, cl), substr(rest, cl + 1), cr; next
+        }
+        { print }'
+        # Every retained generation, not only current/: the consumer can point
+        # current at an older one (rollback, or repairing a dangling link).
+        for f in /etc/vector/runtime/generations/*/parsers/*.toml /etc/vector/runtime/generations/*/configs/*.toml; do
+          { [ -f "$$f" ] && [ ! -L "$$f" ]; } || continue
+          q="$$(dirname "$$f")/.$$(basename "$$f").quote"
+          rm -f "$$q"
+          if ! ( umask 077; set -C; awk -v q3="'''" -v dq3='"""' "$$qawk" "$$f" > "$$q" ); then
+            echo "nano-vector: WARNING: could not check $$f for bare env placeholders; Vector 0.62 cannot parse it if it has any (NAN-5810)" >&2
+          elif ! cmp -s "$$f" "$$q"; then
+            chmod --reference="$$f" "$$q" 2>/dev/null || true
+            if mv -f "$$q" "$$f"; then
+              echo "nano-vector: quoted bare env placeholders in $$f (rendered for Vector 0.61 or older, NAN-5810)" >&2
+            else
+              echo "nano-vector: WARNING: could not quote bare env placeholders in $$f; Vector 0.62 cannot parse it (NAN-5810)" >&2
+            fi
+          fi
+          rm -f "$$q"
+        done
+        # Match the chart consumer's numeric identity. Named Docker volumes are
+        # root-owned on first use, unlike a Kubernetes emptyDir with fsGroup.
+        # These volumes belong to the ingest role alone: the app role's API and
+        # jobs use nano-api-vector-config (NAN-5125), so this chown cannot take
+        # a colocated API's config dir away from it.
+        chown -R 100:101 /etc/vector/runtime /etc/vector/dynamic
+        # NAN-5515: the Vector-native source is mutual TLS only. A missing or
+        # unreadable listener file (no cluster TLS in a plaintext lab,
+        # userns-remap) would make Vector refuse its whole config, so use
+        # LOCKED material instead (an anchor whose key is deleted at once):
+        # :6000 then refuses every sender, never runs plaintext.
+        bad=""
+        for f in "$$NANO_VECTOR_NATIVE_CRT_FILE" "$$NANO_VECTOR_NATIVE_KEY_FILE" "$$NANO_VECTOR_NATIVE_CA_FILE"; do
+          { [ -s "$$f" ] && [ -r "$$f" ]; } || bad="$$bad $$f"
+        done
+        if [ -n "$$bad" ]; then
+          nv=/tmp/nano-vector-native-locked
+          rm -rf "$$nv" && mkdir -m 700 "$$nv"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj "/O=nano/CN=nano vector-native LOCKED" -keyout "$$nv/ca.key" -out "$$nv/client-ca.crt" >/dev/null 2>&1
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj "/O=nano/CN=nano vector-native listener" -keyout "$$nv/server.key" -out "$$nv/server.crt" >/dev/null 2>&1
+          rm -f "$$nv/ca.key"
+          export NANO_VECTOR_NATIVE_CRT_FILE="$$nv/server.crt" NANO_VECTOR_NATIVE_KEY_FILE="$$nv/server.key" NANO_VECTOR_NATIVE_CA_FILE="$$nv/client-ca.crt"
+          echo "nano-vector: WARNING: Vector-native TLS files missing or unreadable:$$bad; :6000 refuses every sender (re-run install.sh; with userns-remap, container root cannot read the key)" >&2
+        fi
+        exec /usr/bin/vector \
+          --dangerously-allow-env-var-interpolation \
+          --config-dir /etc/vector/config \
+          --config-dir /etc/vector/runtime/current/parsers \
+          --config-dir /etc/vector/runtime/current/configs \
+          --config /etc/vector/runtime/reload.toml \
+          --watch-config --watch-config-method poll \
+          --watch-config-poll-interval-seconds 5
+    environment:
+      # NAN-5566: the single-node ingest gate needs the single-node entrypoint;
+      # here the ingest-edge closes ingest instead.
+      NANO_VECTOR_INGEST_GATE: "off"
+      NANO_INGEST_STATIC_FALLBACK: "false"
+      NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE: "false"
+      NANO_VECTOR_NATIVE_CRT_FILE: /etc/nano/vector-native-listener/server.crt
+      NANO_VECTOR_NATIVE_KEY_FILE: /etc/nano/vector-native-listener/server.key
+      NANO_VECTOR_NATIVE_CA_FILE: /etc/nano/vector-native/client-ca.crt
+      # Vector is internal-only in the role profile; ingest-edge owns HTTP/HEC
+      # and stamps the authenticated client address into private assertions.
+      NANO_HEC_TRUST_EDGE_IDENTITY: "true"
+      CLICKHOUSE_URL: http://clickhouse-proxy:8123
+      VECTOR_CLICKHOUSE_SHARD_ENDPOINTS: ${VECTOR_CLICKHOUSE_SHARD_ENDPOINTS}
+      # NAN-5203: rendered per shard count (Distributed write wrappers on >1).
+      CLICKHOUSE_OTEL_SPANS_TABLE: ${CLICKHOUSE_OTEL_SPANS_TABLE:-otel_spans_raw}
+      CLICKHOUSE_OTEL_METRICS_TABLE: ${CLICKHOUSE_OTEL_METRICS_TABLE:-otel_metrics_raw}
+    network_mode: "service:vector-netns"
+    volumes: !override
+      - ${NANO_SOURCE_DIR:-../..}/deploy/helm/nano/files/vector:/etc/vector/config:ro
+      # NAN-5515: the listener is the cluster's private TLS certificate (the
+      # cluster CA verifies it for senders); the sender anchor bundle is
+      # rendered by install.sh from the shared .env. No CA key on this host.
+      - ${NANO_SOURCE_DIR:-../..}/config/vector-native:/etc/nano/vector-native:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/vector-native-listener/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/vector-native-listener/server.key:ro
+      - nano-vector-runtime:/etc/vector/runtime
+      - nano-vector-dynamic:/etc/vector/dynamic
+      - nano-vector-data:/var/lib/vector
+    depends_on: !override
+      vector-netns:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8686 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  vector-config-consumer:
+    image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+    profiles: ["ingest"]
+    user: "100:101"
+    network_mode: "service:vector-netns"
+    restart: unless-stopped
+    command: ["/bin/sh", "/scripts/vector-config-consumer.sh"]
+    environment:
+      # NAN-5213: with several app hosts the renderer points this at the
+      # host-local app-api-proxy (http), which owns the TLS hop to every app host.
+      API_URL: ${NANO_APP_API_SCHEME:-${NANO_PRIVATE_SCHEME:-https}}://${NANO_APP_API_ADDRESS:?inventory missing app host}:${NANO_APP_API_PORT:-3000}
+      CURL_CA_BUNDLE: /etc/nano/tls/ca.crt
+      VECTOR_AUTH_TOKEN: ${VECTOR_AUTH_TOKEN}
+      # Dedicated config-delivery credential (security review 2026-11-08). A
+      # host whose shared .env predates it falls back to VECTOR_AUTH_TOKEN
+      # (accepted with a warning unless NANO_VECTOR_CONFIG_DELIVERY_STRICT=true;
+      # refused from v2.1).
+      NANO_VECTOR_CONFIG_DELIVERY_TOKEN: ${NANO_VECTOR_CONFIG_DELIVERY_TOKEN:-}
+      RUNTIME_DIR: /etc/vector/runtime
+      TOKENS_FILE: /etc/vector/dynamic/ingest-tokens/tokens.json
+      TOKENS_DELIVERY: http
+      VECTOR_METRICS_URL: http://127.0.0.1:9598/metrics
+      SYNC_INTERVAL: ${VECTOR_CONFIG_SYNC_INTERVAL:-5}
+      TOKENS_INTERVAL: ${VECTOR_TOKENS_SYNC_INTERVAL:-2}
+      # NAN-5133: under the API's 90 s deploy wait, so a host that rolls back
+      # (sync + download + this + one poll) is reported, not mistaken for slow.
+      ACK_TIMEOUT_SECS: ${VECTOR_CONFIG_ACK_TIMEOUT:-45}
+      # NAN-5298: a large generation's install waits up to this to compile.
+      ACK_MAX_SECS: ${VECTOR_CONFIG_ACK_MAX:-180}
+      READY_FILE: /etc/vector/runtime/.nano-ready
+      # NAN-5285: one ingest host installs a new generation at a time, drained
+      # from the load balancer while Vector reloads (when another ingest host
+      # is ready). The drain/rejoin waits cover the documented HAProxy check
+      # (inter 2s, fall 2, rise 2); raise them for a slower load balancer.
+      NANO_INGEST_HOST_ID: ${NANO_HOST_ID:?inventory missing host id}
+      INSTALL_DRAIN_SECS: ${VECTOR_CONFIG_INSTALL_DRAIN_SECS:-6}
+      INSTALL_REJOIN_SECS: ${VECTOR_CONFIG_INSTALL_REJOIN_SECS:-6}
+    volumes:
+      - nano-vector-runtime:/etc/vector/runtime
+      - nano-vector-dynamic:/etc/vector/dynamic
+      - ${NANO_SOURCE_DIR:-../..}/deploy/helm/nano/files/bin/vector-config-consumer.sh:/scripts/vector-config-consumer.sh:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    depends_on: !override
+      vector:
+        condition: service_healthy
+      # NAN-5125: on a host that also carries the app role, the API this
+      # consumer pulls from is still running first-boot migrations when the
+      # ingest services start, which outlasts the readiness budget below and
+      # aborts the install before ingest-edge. Start only after the local
+      # app-internal-edge (which itself waits for a healthy API). On an
+      # ingest-only host the app profile is inactive and this is skipped.
+      app-internal-edge:
+        condition: service_started
+        required: false
+      app-api-proxy:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8687/healthz >/dev/null"]
+      interval: 5s
+      timeout: 4s
+      retries: 40
+      start_period: 10s
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_VECTOR_CONSUMER_MEM_LIMIT:-128M}
+          cpus: ${NANO_VECTOR_CONSUMER_CPU_LIMIT:-0.25}
+
+  vector-tap:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: vector-tap
+    container_name: !reset null
+    profiles: ["ingest"]
+    # The consumer creates readiness and hashed-token files at 0600. Run the
+    # read-only relay as the same non-root identity so readiness never requires
+    # weakening those file permissions.
+    user: "100:101"
+    # The extended service shares the stable namespace anchor, so replacing
+    # Vector cannot strand the relay in a retired namespace.
+    depends_on: !override
+      vector:
+        condition: service_healthy
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      NANO_VECTOR_TAP_TOKEN: ${NANO_VECTOR_TAP_TOKEN:-}
+      NANO_VECTOR_TAP_LISTEN: 0.0.0.0:8687
+      NANO_VECTOR_API_URL: http://127.0.0.1:8686
+      NANO_VECTOR_RUNTIME_DIR: /etc/vector/runtime
+      NANO_VECTOR_TOKENS_FILE: /etc/vector/dynamic/ingest-tokens/tokens.json
+      NANO_VECTOR_READY_FILE: /etc/vector/runtime/.nano-ready
+    volumes:
+      - nano-vector-runtime:/etc/vector/runtime:ro
+      - nano-vector-dynamic:/etc/vector/dynamic:ro
+
+  nano-api:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: nano-api
+    container_name: !reset null
+    profiles: ["app"]
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD}@${NANO_POSTGRES_ADDRESS:?inventory missing postgres host}:${NANO_POSTGRES_PORT:-5432}/${POSTGRES_DB:-nanosiem}${NANO_POSTGRES_URL_QUERY:-}
+      CLICKHOUSE_URL: http://clickhouse-proxy:8123
+      CLICKHOUSE_CLUSTER: default
+      POSTGRES_DICT_HOST: ${NANO_POSTGRES_ADDRESS}
+      POSTGRES_DICT_PORT: ${NANO_POSTGRES_PORT:-5432}
+      VECTOR_INGEST_URL: http://ingest-proxy:8080/ingest
+      VECTOR_ENRICH_URL: http://ingest-proxy:8080/enrichment
+      VECTOR_AUTH_TOKEN: ${VECTOR_AUTH_TOKEN}
+      # NAN-5387: /health/detailed probes ingest end to end through the
+      # ingest proxy (an ingest host's /healthz); Vector is not on this host.
+      INGEST_SERVICE_URL: http://ingest-proxy:8080/healthz
+      # NAN-5450: PostgreSQL and Vector run on their own hosts here; their
+      # disks are covered by the monitoring role's node-exporter alerts, not
+      # the in-app disk check.
+      NANO_POSTGRES_SHARES_CLICKHOUSE_DISK: "false"
+      NANO_VECTOR_ON_INGEST_HOSTS: "true"
+      # NAN-5611: blank = generations stay in the API's own config volume, as
+      # before. No Vector watches nano-api-vector-config here (ingest hosts
+      # pull generations over HTTP), so the single-node move does not apply.
+      VECTOR_CONFIG_PUBLICATION_DIR: ""
+      # NAN-5120: online license check-in identity (see nano-jobs).
+      NANO_DEPLOYMENT_ID: ${NANO_LICENSE_DEPLOYMENT_ID:-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}}
+      # Gates /api/internal/vector-config/* (see vector-config-consumer).
+      NANO_VECTOR_CONFIG_DELIVERY_TOKEN: ${NANO_VECTOR_CONFIG_DELIVERY_TOKEN:-}
+      # true = refuse the install token on delivery (v2.1 behaviour). Fresh
+      # installs write true; install.sh and nano upgrade pin an upgraded .env
+      # to false (NAN-5042) until every ingest host has the delivery token.
+      # Never inferred: a refused consumer drops its ingest host out of the
+      # load balancer.
+      NANO_VECTOR_CONFIG_DELIVERY_STRICT: ${NANO_VECTOR_CONFIG_DELIVERY_STRICT:-false}
+      NANO_INGEST_TOKENS_DELIVERY: http
+      # Agent Lane (shared with nano-jobs, see x-agentlane-env).
+      <<: *agentlane-env
+      # NAN-5214: 1 with Sentinel-managed Valkey (a logout waits, bounded, for
+      # one replica to hold the revocation); 0 with a single Valkey.
+      NANO_VALKEY_WAIT_REPLICAS: ${NANO_VALKEY_WAIT_REPLICAS:-0}
+      # NAN-5214: true only with Sentinel-managed Valkey (HA render).
+      NANO_AUTH_REVOCATION_FAIL_CLOSED: ${NANO_AUTH_REVOCATION_FAIL_CLOSED:-false}
+      NANO_VECTOR_TAP_URLS: ${NANO_VECTOR_TAP_URLS:?inventory missing ingest tap relay URLs}
+      # NAN-5133: no Vector reads this API's tree. A deploy publishes a config
+      # generation and is graded by each ingest host's consumer acknowledgement
+      # (tap relay GET /v1/generation), never by a local reload signal.
+      NANO_VECTOR_CONFIG_DELIVERY: generation
+      # NAN-5279: empty = derive the wait from the consumers' poll interval
+      # and install timeout (two install cycles: an import's generation and
+      # the deploy's). An explicit value still wins.
+      NANO_VECTOR_CONFIG_DELIVERY_ACK_TIMEOUT_SECS: ${NANO_VECTOR_CONFIG_DELIVERY_ACK_TIMEOUT_SECS:-}
+      NANO_VECTOR_CONFIG_SYNC_INTERVAL_SECS: ${VECTOR_CONFIG_SYNC_INTERVAL:-5}
+      NANO_VECTOR_CONFIG_CONSUMER_ACK_TIMEOUT_SECS: ${VECTOR_CONFIG_ACK_TIMEOUT:-45}
+      NANO_VECTOR_CONFIG_CONSUMER_ACK_MAX_SECS: ${VECTOR_CONFIG_ACK_MAX:-180}
+      VECTOR_CLICKHOUSE_SHARD_ENDPOINTS: ${VECTOR_CLICKHOUSE_SHARD_ENDPOINTS}
+      VECTOR_CLICKHOUSE_REPLICA_ENDPOINTS: ${VECTOR_CLICKHOUSE_REPLICA_ENDPOINTS:-}
+      # The API is reachable only through the Compose nginx service. Trust its
+      # bridge address so the edge's sanitized X-Forwarded-For is authoritative.
+      TRUSTED_PROXY_CIDRS: 172.16.0.0/12
+      TRUSTED_CLIENT_IP_HEADERS: ${TRUSTED_CLIENT_IP_HEADERS:-x-forwarded-for}
+    # NAN-5125: the API's Vector render/publication root is its own per-host
+    # volume, never the ingest role's nano-vector-dynamic. Role-split delivery
+    # is HTTP (the consumer pulls published generations from the API), so the
+    # API needs no shared volume with Vector, and on a host with both the app
+    # and ingest roles the ingest entrypoint's `chown 100:101` of
+    # nano-vector-dynamic would otherwise take the API's (uid 999) config dir
+    # away from it. Mirrors the Helm chart's per-pod emptyDir. Compose merges
+    # `volumes` by target, so only these two mounts are replaced.
+    volumes:
+      - nano-api-vector-config:/etc/vector/dynamic
+      - nano-api-vector-config:/app/config/vector
+      # NAN-5214: verifies the PostgreSQL leader on an HA render.
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    ports: !override []
+    depends_on: !override
+      # NAN-5213: exactly one of these is active (local Valkey on a single app
+      # host, the shared-Valkey proxy with several).
+      dragonfly:
+        condition: service_healthy
+        required: false
+      valkey-proxy:
+        condition: service_healthy
+        required: false
+      # NAN-5214: the Sentinel-routed `dragonfly` and the Patroni-routed
+      # `postgres` (only with two or more postgres hosts).
+      valkey-router:
+        condition: service_healthy
+        required: false
+      postgres-router:
+        condition: service_healthy
+        required: false
+      clickhouse-migrate:
+        condition: service_completed_successfully
+
+  nano-jobs:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: nano-jobs
+    container_name: !reset null
+    profiles: ["app"]
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      # NAN-5402: the leader's Agent Lane reconciler needs exactly the api's
+      # Agent Lane env (see x-agentlane-env).
+      <<: *agentlane-env
+      # NAN-5120: the app.nano.rs-issued id the renderer carries through from
+      # .env; volumes and the project keep the inventory NANO_DEPLOYMENT_ID.
+      NANO_DEPLOYMENT_ID: ${NANO_LICENSE_DEPLOYMENT_ID:-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}}
+      NANO_HEALTH_EXPORT_OTLP_ENDPOINT: ${NANO_HEALTH_EXPORT_OTLP_ENDPOINT:-}
+      NANO_HEALTH_EXPORT_TOKEN: ${NANO_HEALTH_EXPORT_TOKEN:-}
+      NANO_HEALTH_EXPORT_CA_FILE: ${NANO_HEALTH_EXPORT_CA_FILE:+/run/nano/health-export-ca.pem}
+      NANO_HEALTH_EXPORT_INTERVAL_SECS: ${NANO_HEALTH_EXPORT_INTERVAL_SECS:-60}
+      NANO_HEALTH_API_URL: http://nano-api:3000/health
+      NANO_HEALTH_SEARCH_URL: http://nano-search:3002/health
+      # NAN-5450: see nano-api.
+      NANO_POSTGRES_SHARES_CLICKHOUSE_DISK: "false"
+      NANO_VECTOR_ON_INGEST_HOSTS: "true"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD}@${NANO_POSTGRES_ADDRESS:?inventory missing postgres host}:${NANO_POSTGRES_PORT:-5432}/${POSTGRES_DB:-nanosiem}${NANO_POSTGRES_URL_QUERY:-}
+      CLICKHOUSE_URL: http://clickhouse-proxy:8123
+      CLICKHOUSE_CLUSTER: default
+      # SYSTEM REFRESH VIEW has no ON CLUSTER grammar. Jobs uses these
+      # per-shard proxy listeners to trigger refreshes with the admin identity.
+      VECTOR_CLICKHOUSE_SHARD_ENDPOINTS: ${VECTOR_CLICKHOUSE_SHARD_ENDPOINTS}
+      # NAN-5215: node-local refreshes must reach every replica, not one per shard.
+      VECTOR_CLICKHOUSE_REPLICA_ENDPOINTS: ${VECTOR_CLICKHOUSE_REPLICA_ENDPOINTS:-}
+      POSTGRES_DICT_HOST: ${NANO_POSTGRES_ADDRESS}
+      POSTGRES_DICT_PORT: ${NANO_POSTGRES_PORT:-5432}
+      VECTOR_INGEST_URL: http://ingest-proxy:8080/ingest
+      VECTOR_ENRICH_URL: http://ingest-proxy:8080/enrichment
+      VECTOR_AUTH_TOKEN: ${VECTOR_AUTH_TOKEN}
+      # Read by the deployment-posture findings in the SIEM health report.
+      NANO_VECTOR_CONFIG_DELIVERY_TOKEN: ${NANO_VECTOR_CONFIG_DELIVERY_TOKEN:-}
+      NANO_VECTOR_CONFIG_DELIVERY_STRICT: ${NANO_VECTOR_CONFIG_DELIVERY_STRICT:-false}
+    volumes:
+      # NAN-5125: same app-owned Vector config volume as nano-api, never the
+      # ingest role's nano-vector-dynamic.
+      - nano-api-vector-config:/etc/vector/dynamic
+      - nano-api-vector-config:/app/config/vector
+      - type: bind
+        source: ${NANO_HEALTH_EXPORT_CA_FILE:-/dev/null}
+        target: /run/nano/health-export-ca.pem
+        read_only: true
+      # NAN-5214: verifies the PostgreSQL leader on an HA render.
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    depends_on: !override
+      # NAN-5213: exactly one of these is active (local Valkey on a single app
+      # host, the shared-Valkey proxy with several).
+      dragonfly:
+        condition: service_healthy
+        required: false
+      valkey-proxy:
+        condition: service_healthy
+        required: false
+      # NAN-5214: the Sentinel-routed `dragonfly` and the Patroni-routed
+      # `postgres` (only with two or more postgres hosts).
+      valkey-router:
+        condition: service_healthy
+        required: false
+      postgres-router:
+        condition: service_healthy
+        required: false
+      clickhouse-migrate:
+        condition: service_completed_successfully
+
+  nano-search:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: nano-search
+    container_name: !reset null
+    profiles: ["app"]
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD}@${NANO_POSTGRES_ADDRESS:?inventory missing postgres host}:${NANO_POSTGRES_PORT:-5432}/${POSTGRES_DB:-nanosiem}${NANO_POSTGRES_URL_QUERY:-}
+      CLICKHOUSE_URL: http://clickhouse-proxy:8123
+      CLICKHOUSE_CLUSTER: default
+      CLICKHOUSE_ADMIN_USER: nanosiem_admin
+      CLICKHOUSE_ADMIN_PASSWORD: ${CLICKHOUSE_ADMIN_PASSWORD}
+      NANO_AUTH_REVOCATION_FAIL_CLOSED: ${NANO_AUTH_REVOCATION_FAIL_CLOSED:-false}
+      NANO_DEPLOYMENT_ID: ${NANO_LICENSE_DEPLOYMENT_ID:-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}}
+      # NAN-5015: same trusted-proxy gate as nano-api (only the Compose nginx).
+      TRUSTED_PROXY_CIDRS: 172.16.0.0/12
+      TRUSTED_CLIENT_IP_HEADERS: ${TRUSTED_CLIENT_IP_HEADERS:-x-forwarded-for}
+    # NAN-5214: verifies the PostgreSQL leader on an HA render.
+    volumes:
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    depends_on: !override
+      # NAN-5213: exactly one of these is active (local Valkey on a single app
+      # host, the shared-Valkey proxy with several).
+      dragonfly:
+        condition: service_healthy
+        required: false
+      valkey-proxy:
+        condition: service_healthy
+        required: false
+      # NAN-5214: the Sentinel-routed `dragonfly` and the Patroni-routed
+      # `postgres` (only with two or more postgres hosts).
+      valkey-router:
+        condition: service_healthy
+        required: false
+      postgres-router:
+        condition: service_healthy
+        required: false
+      clickhouse-migrate:
+        condition: service_completed_successfully
+
+  nano-web:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: nano-web
+    container_name: !reset null
+    profiles: ["app"]
+
+  nginx:
+    extends:
+      file: ../../docker-compose.opensource.yml
+      service: nginx
+    container_name: !reset null
+    profiles: ["app"]
+    # The renderer publishes app.conf by swapping the whole .nano-generated
+    # tree, and install.sh / nano upgrade recreate the edge after a publish,
+    # so the open-core directory-mount entrypoint (NAN-5397) is not inherited.
+    environment: !reset {}
+    entrypoint: !reset null
+    command: !reset null
+    volumes: !override
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/nginx/app.conf:/etc/nginx/nginx.conf:ro
+    ports: !override
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_APP_PORT:-80}:80"
+    depends_on: !override
+      nano-api:
+        condition: service_healthy
+      nano-web:
+        condition: service_started
+
+  ingest-edge:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    profiles: ["ingest"]
+    # The renderer targets Vector's host-unique network alias. Keep nginx in its
+    # own namespace so it remains reachable and reports failed readiness while
+    # Vector's namespace is being restarted.
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "100m", max-file: "3"}
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/nginx/ingest.conf:/etc/nginx/nginx.conf:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    # NAN-5488: `nano upgrade` closes this edge with /run/nano-ingest/closed.
+    # On a tmpfs, any restart of the container (or a host reboot) clears it,
+    # so an interrupted upgrade cannot leave ingest closed.
+    tmpfs:
+      - /run/nano-ingest:size=64k,mode=0755
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_INGEST_PORT:-80}:80"
+    depends_on:
+      vector:
+        condition: service_healthy
+      vector-config-consumer:
+        condition: service_healthy
+      vector-tap:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/healthz 2>/dev/null | grep -q ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_INGEST_EDGE_MEM_LIMIT:-128M}
+          cpus: ${NANO_INGEST_EDGE_CPU_LIMIT:-0.25}
+
+  app-internal-edge:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    profiles: ["app"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/nginx/internal.conf:/etc/nginx/nginx.conf:ro
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_API_INTERNAL_PORT:-3000}:3000"
+    depends_on:
+      nano-api:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_NGINX_MEM_LIMIT:-64M}
+          cpus: ${NANO_NGINX_CPU_LIMIT:-0.25}
+
+  # NAN-5215: HAProxy with active /healthz checks of every ingest host (see
+  # render-inventory.py _render_ingest_proxy). One proxy technology for every
+  # cluster-internal multi-peer hop.
+  ingest-proxy:
+    image: haproxy:3.2.26-alpine@sha256:5b03e6dc52fdb765c1c3d1ccf763a386c91e974b96c3d410d45c8a164bd45ef6
+    profiles: ["app", "pull-feeds"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/haproxy/ingest-proxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    # NAN-5250: HAProxy metrics (see app-api-proxy).
+    ports:
+      - "${NANO_METRICS_BIND_ADDRESS:-127.0.0.1}:${NANO_INGEST_PROXY_METRICS_PORT:-0}:8405"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz 2>/dev/null | grep -q ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_INGEST_PROXY_MEM_LIMIT:-128M}
+          cpus: ${NANO_INGEST_PROXY_CPU_LIMIT:-0.5}
+
+  # NAN-5215: HAProxy with active /ping checks of every ClickHouse replica:
+  # :8123 spans the cluster, 18100+N spans shard N. A dead replica leaves the
+  # pool within ~2 s and failed connections are re-dispatched to a survivor.
+  clickhouse-proxy:
+    image: haproxy:3.2.26-alpine@sha256:5b03e6dc52fdb765c1c3d1ccf763a386c91e974b96c3d410d45c8a164bd45ef6
+    profiles: ["app", "ingest", "pull-feeds"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/haproxy/clickhouse-proxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    # NAN-5250: HAProxy metrics (see app-api-proxy).
+    ports:
+      - "${NANO_METRICS_BIND_ADDRESS:-127.0.0.1}:${NANO_CLICKHOUSE_PROXY_METRICS_PORT:-0}:8405"
+    # NAN-5470: /ping through the proxy reaches a live replica with no login.
+    # The authenticated `SELECT 1` it replaced logged in as nanosiem every 5 s
+    # (720 queries an hour per proxy on the app user) and was the only reason
+    # this container held the nanosiem password; ClickHouse's own healthcheck
+    # still proves the native login on each server.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- 'http://127.0.0.1:8123/ping' 2>/dev/null | grep -q Ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_CLICKHOUSE_PROXY_MEM_LIMIT:-128M}
+          cpus: ${NANO_CLICKHOUSE_PROXY_CPU_LIMIT:-0.5}
+
+  # ---------------------------------------------------------------------------
+  # NAN-5250: optional monitoring. Rendered only when the inventory has a
+  # host with the `monitoring` role: Prometheus and Grafana run on that one
+  # host (dedicated, or beside an app or Keeper host) and scrape every host
+  # over the private network. Every host then runs node-exporter and
+  # publishes its exporters to the monitoring host (the host firewall opens
+  # them to that address only). Metrics only: losing the monitoring host
+  # loses dashboards, never ingest or search.
+  # ---------------------------------------------------------------------------
+  node-exporter:
+    image: prom/node-exporter:v1.12.1@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0
+    profiles: ["metrics-exporters"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    network_mode: host
+    pid: host
+    command:
+      - --path.rootfs=/host
+      - --web.listen-address=${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_NODE_EXPORTER_PORT:-9100}
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($$|/)
+    volumes:
+      - /:/host:ro
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_NODE_EXPORTER_MEM_LIMIT:-64M}
+          cpus: ${NANO_NODE_EXPORTER_CPU_LIMIT:-0.25}
+
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    # The cluster key (PostgreSQL HA only) is group nano-tls.
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        # Compose interpolates every profile, so the token is checked here
+        # rather than with :? (a missing value must not break the other services).
+        [ -n "$$NANO_SERVICE_TOKEN" ] || { echo "NANO_SERVICE_TOKEN is empty: rerun install.sh to generate it" >&2; exit 1; }
+        umask 077
+        printf '%s' "$$NANO_SERVICE_TOKEN" > /run/nano-monitoring/service-token
+        unset NANO_SERVICE_TOKEN
+        exec /bin/prometheus \
+          --config.file=/etc/nano/monitoring/prometheus.yml \
+          --storage.tsdb.path=/prometheus \
+          --storage.tsdb.retention.time=$${NANO_PROMETHEUS_RETENTION:-15d} \
+          --storage.tsdb.retention.size=$${NANO_PROMETHEUS_RETENTION_SIZE:-4GB} \
+          --web.listen-address=0.0.0.0:9090
+    environment:
+      NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
+      NANO_PROMETHEUS_RETENTION: ${NANO_PROMETHEUS_RETENTION:-15d}
+      NANO_PROMETHEUS_RETENTION_SIZE: ${NANO_PROMETHEUS_RETENTION_SIZE:-4GB}
+    tmpfs:
+      - /run/nano-monitoring:rw,noexec,nosuid,nodev,mode=0700,uid=65534,gid=65534
+    volumes:
+      - ${NANO_GENERATED_DIR:?inventory renderer must set NANO_GENERATED_DIR}/monitoring/prometheus.yml:/etc/nano/monitoring/prometheus.yml:ro
+      - ${NANO_SOURCE_DIR:-../..}/config/prometheus/rules:/etc/prometheus/rules:ro
+      - nano-prometheus-data:/prometheus
+      # The cluster key only where etcd (PostgreSQL HA) needs a client
+      # certificate; otherwise /dev/null. The CA verifies every TLS target.
+      - ${NANO_MONITORING_CLIENT_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_MONITORING_CLIENT_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    ports:
+      # No login: loopback only (SSH-tunnel to it).
+      - "127.0.0.1:${NANO_PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_PROMETHEUS_MEM_LIMIT:-512M}
+          cpus: ${NANO_PROMETHEUS_CPU_LIMIT:-0.5}
+
+  grafana:
+    image: grafana/grafana:13.2.6@sha256:b21409d7951ddcfd63a4b49083e4ef2cc35bc1437d071813bf82bfb238b00bca
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    # No default password: refuse to start without the generated one. (Checked
+    # here, not with :?, because Compose interpolates every profile.)
+    entrypoint: ["/bin/sh", "-ec", "[ -n \"$$GF_SECURITY_ADMIN_PASSWORD\" ] || { echo 'NANO_GRAFANA_ADMIN_PASSWORD is empty: rerun install.sh to generate it' >&2; exit 1; }; exec /run.sh"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # Generated into the shared .env by install.sh; never a default.
+      GF_SECURITY_ADMIN_PASSWORD: ${NANO_GRAFANA_ADMIN_PASSWORD:-}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_SERVER_ROOT_URL: ${NANO_GRAFANA_ROOT_URL:-}
+    volumes:
+      - ${NANO_SOURCE_DIR:-../..}/config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ${NANO_SOURCE_DIR:-../..}/config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - nano-grafana-data:/var/lib/grafana
+    ports:
+      - "${NANO_CLUSTER_BIND_ADDRESS:-0.0.0.0}:${NANO_GRAFANA_PORT:-3030}:3000"
+    depends_on:
+      prometheus:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_GRAFANA_MEM_LIMIT:-256M}
+          cpus: ${NANO_GRAFANA_CPU_LIMIT:-0.5}
+
+  # Valkey and Sentinel metrics (Sentinel-managed Valkey only). One exporter
+  # beside Prometheus scrapes every member through its /scrape?target=
+  # endpoint with the cluster client certificate.
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.97.0@sha256:f5f903fbe77571d455ede0453b084d6840bc62fc105efac001034421cab83b99
+    profiles: ["monitoring-valkey"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    group_add:
+      - "${NANO_TLS_KEY_GID:-0}"
+    environment:
+      REDIS_EXPORTER_TLS_CLIENT_CERT_FILE: /etc/nano/tls/server.crt
+      REDIS_EXPORTER_TLS_CLIENT_KEY_FILE: /etc/nano/tls/server.key
+      # NAN-5411: only with a cluster CA. redis_exporter >= 1.97 refuses a CA
+      # file with no PEM certificate, and the mount below falls back to
+      # /dev/null when NANO_TLS_CA is unset (a publicly issued cluster
+      # certificate); empty means the system trust store.
+      REDIS_EXPORTER_TLS_CA_CERT_FILE: ${NANO_TLS_CA:+/etc/nano/tls/ca.crt}
+      # Members are addressed by inventory address; the cluster certificate
+      # must be valid for each (the same rule as replication and Sentinel).
+      REDIS_EXPORTER_INCL_SYSTEM_METRICS: "false"
+    volumes:
+      - ${NANO_TLS_CERT:-/dev/null}:/etc/nano/tls/server.crt:ro
+      - ${NANO_TLS_KEY:-/dev/null}:/etc/nano/tls/server.key:ro
+      - ${NANO_TLS_CA:-/dev/null}:/etc/nano/tls/ca.crt:ro
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_REDIS_EXPORTER_MEM_LIMIT:-64M}
+          cpus: ${NANO_REDIS_EXPORTER_CPU_LIMIT:-0.1}
+
+  # Alertmanager: receives the monitoring alerts. With NANO_SELF_INGEST_TOKEN
+  # in the shared .env it posts them to nano's HTTP ingest (self-ingest, off
+  # by default); see config/monitoring/alertmanager-entrypoint.sh.
+  alertmanager:
+    image: prom/alertmanager:v0.35.0@sha256:e638797febd034838eca8b98cdbd46f951e9bf7f178777aa8669167406a9946c
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/bin/sh", "/etc/nano/monitoring/alertmanager-entrypoint.sh"]
+    environment:
+      NANO_SELF_INGEST_TOKEN: ${NANO_SELF_INGEST_TOKEN:-}
+      # The first ingest host's edge (rendered); NANO_SELF_INGEST_URL in .env wins.
+      NANO_SELF_INGEST_URL: ${NANO_SELF_INGEST_URL:-${NANO_SELF_INGEST_DEFAULT_URL:-}}
+    tmpfs:
+      - /run/nano-alertmanager:rw,noexec,nosuid,nodev,mode=0700,uid=65534,gid=65534
+      - /alertmanager:rw,noexec,nosuid,nodev,uid=65534,gid=65534
+    volumes:
+      - ${NANO_SOURCE_DIR:-../..}/config/monitoring/alertmanager-entrypoint.sh:/etc/nano/monitoring/alertmanager-entrypoint.sh:ro
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_ALERTMANAGER_MEM_LIMIT:-64M}
+          cpus: ${NANO_ALERTMANAGER_CPU_LIMIT:-0.1}
+
+volumes:
+  # NAN-5250: monitoring host only.
+  nano-prometheus-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-prometheus-data
+  nano-grafana-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-grafana-data
+  # NAN-5214: PostgreSQL HA only.
+  nano-etcd-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-etcd-data
+  nano-sentinel-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-sentinel-data
+  nano-postgres-ha-state:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-postgres-ha-state
+  nano-postgres-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-postgres-data
+  nano-clickhouse-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-clickhouse-data
+  nano-clickhouse-logs:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-clickhouse-logs
+  nano-keeper-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-keeper-data
+  # NAN-5880: memory only; the imported Agent Lane key never lands on a disk.
+  nano-agentlane-gate-imported:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0700,nodev,nosuid,noexec"
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-agentlane-gate-imported
+  nano-vector-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-vector-data
+  nano-vector-runtime:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-vector-runtime
+  nano-vector-dynamic:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-vector-dynamic
+  nano-vector-validation:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-vector-validation
+  nano-api-vector-config:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-api-vector-config
+  nano-api-data:
+    name: nano-${NANO_DEPLOYMENT_ID:?inventory missing deployment id}-${NANO_HOST_ID:?inventory missing host id}-api-data

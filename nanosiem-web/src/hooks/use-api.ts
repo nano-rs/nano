@@ -292,14 +292,36 @@ export function useTestDetection() {
   );
 }
 
-/** NAN-498 — rule-level disposition rollup for the Matches hero FP tile. */
+/**
+ * NAN-498 — rule-level disposition rollup for the Matches hero FP tile.
+ * `refreshKey` refetches after a match disposition changes.
+ */
 export function useRuleDispositionStats(
   ruleId: string | undefined,
   days: number = 28,
+  refreshKey: number = 0,
 ) {
   return useQuery(
     () => (ruleId ? api.getRuleDispositionStats(ruleId, days) : Promise.resolve(null)),
-    [ruleId, days],
+    [ruleId, days, refreshKey],
+  );
+}
+
+/** NAN-494 — mark a detection match reviewed. */
+export function useMarkMatchReviewed() {
+  return useMutation((id: string) => api.markMatchReviewed(id));
+}
+
+/** NAN-494 — clear a detection match's reviewed flag. */
+export function useUnmarkMatchReviewed() {
+  return useMutation((id: string) => api.unmarkMatchReviewed(id));
+}
+
+/** NAN-498 — classify a detection match (TP / FP / benign / unclassified). */
+export function useSetMatchDisposition() {
+  return useMutation(
+    ({ id, disposition }: { id: string; disposition: import('@/lib/api/types').MatchDisposition }) =>
+      api.setMatchDisposition(id, disposition),
   );
 }
 
@@ -313,8 +335,27 @@ export function useRulePredicates(ruleId: string | undefined) {
 
 export function useTestQuery() {
   return useMutation(
-    ({ query, days, timeRange }: { query: string; days?: number; timeRange?: { start: string; end: string } }) => 
-      api.testQuery(query, timeRange ? { timeRange } : { days })
+    ({
+      query,
+      days,
+      timeRange,
+      dataset,
+      scheduleCron,
+      lookbackMinutes,
+    }: {
+      query: string;
+      days?: number;
+      timeRange?: { start: string; end: string };
+      dataset?: string;
+      scheduleCron?: string;
+      lookbackMinutes?: number;
+    }) =>
+      api.testQuery(query, {
+        ...(timeRange ? { timeRange } : { days }),
+        dataset,
+        scheduleCron,
+        lookbackMinutes,
+      })
   );
 }
 
@@ -325,18 +366,21 @@ export function useFormatQuery() {
 }
 
 // Alert hooks
-export function useAlerts(params?: {
-  status?: string;
-  severity?: string;
-  rule_id?: string;
-  /** NAN-1541: alert-kind filter ('detection' vs observability monitors). */
-  kinds?: string[];
-  limit?: number;
-  offset?: number;
-}, options?: UseQueryOptions) {
+export function useAlerts(params?: import('@/lib/api/types').ListAlertsParams, options?: UseQueryOptions) {
   return useQuery(
     () => api.listAlerts(params),
-    [params?.status, params?.severity, params?.rule_id, params?.kinds?.join(','), params?.limit, params?.offset],
+    [
+      params?.status,
+      params?.severity,
+      params?.rule_id,
+      params?.kinds?.join(','),
+      params?.created_after,
+      params?.created_before,
+      params?.q,
+      params?.sort,
+      params?.limit,
+      params?.offset,
+    ],
     options
   );
 }
@@ -548,12 +592,15 @@ export function fromApiDetection(rule: DetectionRule) {
 // Convert API alert to frontend format
 export function fromApiAlert(alert: Alert) {
   const ruleName = alert.rule_name || 'Unknown Rule';
-  const eventCount = alert.matched_event_count || alert.matched_events?.length || 0;
+  // `??`: a stored count of 0 is a real count, not "unknown".
+  const eventCount = alert.matched_event_count ?? alert.matched_events?.length ?? 0;
 
   return {
     id: alert.id,
     ruleId: alert.rule_id,
     ruleName: ruleName,
+    /** The source rule's nPL query (absent for a deleted rule). */
+    ruleQuery: alert.rule_query,
     severity: alert.severity === 'informational' ? 'info' : alert.severity,
     status: alert.status === 'new' ? 'open' : alert.status,
     disposition: alert.disposition,
@@ -1145,10 +1192,10 @@ export function useArtifactExplorer(params?: { window?: string; type?: string; r
   );
 }
 
-export function useArtifactDetail(artifact: string | undefined, window?: string) {
+export function useArtifactDetail(artifact: string | undefined, window?: string, artifactType?: string) {
   return useQuery(
-    () => artifact ? api.getArtifactDetail(artifact, window) : Promise.resolve(null),
-    [artifact, window]
+    () => artifact ? api.getArtifactDetail(artifact, window, artifactType) : Promise.resolve(null),
+    [artifact, window, artifactType]
   );
 }
 
@@ -1338,8 +1385,8 @@ export function useAvailableModels() {
   return useQuery(() => api.listAvailableModels(), []);
 }
 
-export function useAllAvailableModels() {
-  return useQuery(() => api.listAllAvailableModels(), []);
+export function useAllAvailableModels(options?: UseQueryOptions) {
+  return useQuery(() => api.listAllAvailableModels(), [], options);
 }
 
 export function useCreateAvailableModel() {
@@ -1430,8 +1477,9 @@ export function useUpdateOnboardingProgress() {
 }
 
 // Tuning
-export function useTuningProposals() {
-  return useQuery(() => api.listTuningProposals(), []);
+export function useTuningProposals(params?: { limit?: number; offset?: number; status?: string }) {
+  const { limit, offset, status } = params ?? {};
+  return useQuery(() => api.listTuningProposals({ limit, offset, status }), [limit, offset, status]);
 }
 
 export function useTuningLogs() {
@@ -1461,14 +1509,16 @@ export function useRejectTuningProposal() {
 // Home page hooks (NAN-370)
 // ============================================================================
 
-/** 4-card Home pulse strip → "Detection health" count aggregates. */
-export function useDetectionHealthSummary() {
-  return useQuery(() => api.getDetectionHealthSummary(), []);
+/** 4-card Home pulse strip → "Detection health" count aggregates.
+ *  Needs detections:view server-side — pass `skip` for roles without it. */
+export function useDetectionHealthSummary(options?: UseQueryOptions) {
+  return useQuery(() => api.getDetectionHealthSummary(), [], options);
 }
 
-/** Top-N noisiest rules for the Home "Noisiest rules" strip. */
-export function useNoisyRules(limit: number = 5) {
-  return useQuery(() => api.getNoisyRules(limit), [limit]);
+/** Top-N noisiest rules for the Home "Noisiest rules" strip.
+ *  Needs detections:view server-side — pass `skip` for roles without it. */
+export function useNoisyRules(limit: number = 5, options?: UseQueryOptions) {
+  return useQuery(() => api.getNoisyRules(limit), [limit], options);
 }
 
 /** Current user's open cases for the Home "My work" column. */
@@ -1493,8 +1543,9 @@ export function useUnassignedCases(limit: number = 10, options?: UseQueryOptions
   );
 }
 
-/** Current user's recent notebooks, sorted by most-recently-updated. */
-export function useRecentNotebooks(limit: number = 5) {
+/** Current user's recent notebooks, sorted by most-recently-updated.
+ *  Needs notebooks:view (and the notebooks capability) — pass `skip` otherwise. */
+export function useRecentNotebooks(limit: number = 5, options?: UseQueryOptions) {
   return useQuery(
     async () => {
       const all = await api.listNotebooks('my', 'all');
@@ -1502,7 +1553,8 @@ export function useRecentNotebooks(limit: number = 5) {
         .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''))
         .slice(0, limit);
     },
-    [limit]
+    [limit],
+    options
   );
 }
 

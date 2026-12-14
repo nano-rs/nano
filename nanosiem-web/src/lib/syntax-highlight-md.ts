@@ -16,87 +16,85 @@ function escapeHtml(text: string): string {
 
 /** Highlight code for a given language, returning an HTML string */
 export function highlightCode(code: string, lang: string): string {
-  const escaped = escapeHtml(code);
   const l = lang.toLowerCase();
-
   if (l === 'vrl' || l === 'sql' || l === 'npl' || l === 'search') {
-    return highlightStructured(escaped, l);
+    return highlightSinglePass(code, l);
   }
-  return highlightGeneric(escaped);
+  return highlightSinglePass(code, 'generic');
 }
 
-function highlightStructured(code: string, lang: string): string {
-  return code.split('\n').map(line => {
-    if (/^\s*(#|\/\/)/.test(line)) {
-      return `<span class="text-muted-foreground italic">${line}</span>`;
-    }
+const VRL_KEYWORDS = new Set(['if', 'else', 'for', 'abort', 'null', 'true', 'false', 'err', 'ok']);
+const SQL_KEYWORDS = new Set([
+  'select', 'from', 'where', 'and', 'or', 'not', 'in', 'like', 'join',
+  'left', 'right', 'inner', 'outer', 'on', 'as', 'group', 'by', 'order',
+  'having', 'limit', 'offset', 'insert', 'update', 'delete', 'create',
+  'table', 'index', 'into', 'values', 'set', 'null', 'is', 'between',
+  'union', 'all', 'distinct', 'count', 'sum', 'avg', 'min', 'max',
+  'case', 'when', 'then', 'else', 'end', 'with', 'prewhere',
+]);
+const NPL_KEYWORDS = new Set([
+  'stats', 'where', 'sort', 'head', 'tail', 'table', 'timechart',
+  'eval', 'rename', 'dedup', 'top', 'rare', 'count', 'by', 'as',
+  'span', 'and', 'or', 'not',
+]);
 
-    let result = line;
+// Carbon-19 P2-5: single-pass tokenizer over RAW code that escapes every emitted token
+// individually — prevents prior regex passes from corrupting `&#039;`/`&quot;`, URLs (`//`),
+// or inserted `<span class="text-green-600">` tags.
+function highlightSinglePass(rawCode: string, lang: string): string {
+  const tokenRe =
+    lang === 'vrl'
+      ? /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$|\b[a-z_]+!(?=\()|\.[A-Za-z_][A-Za-z0-9_.]*|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+      : lang === 'npl' || lang === 'search'
+        ? /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$|\||\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+        : /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
 
-    // Strings
-    result = result.replace(/"([^"]*?)"/g, '<span class="text-green-600 dark:text-green-400">"$1"</span>');
-    result = result.replace(/'([^']*?)'/g, '<span class="text-green-600 dark:text-green-400">\'$1\'</span>');
-
-    // Numbers
-    result = result.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="text-amber-600 dark:text-amber-400">$1</span>');
-
-    // Keywords per language
-    if (lang === 'vrl') {
-      result = highlightKeywords(result, [
-        'if', 'else', 'for', 'abort', 'null', 'true', 'false', 'err', 'ok',
-      ]);
-      result = result.replace(/\b([a-z_]+!)\(/g, '<span class="text-blue-600 dark:text-blue-400">$1</span>(');
-      result = result.replace(/(\.[A-Za-z_][A-Za-z0-9_.]*)/g, '<span class="text-cyan-600 dark:text-cyan-400">$1</span>');
-      result = result.replace(/^(\s*)([a-z_][a-z0-9_.]*)\s*=/m, '$1<span class="text-purple-600 dark:text-purple-300">$2</span> =');
-    } else if (lang === 'sql') {
-      result = highlightKeywords(result, [
-        'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'LIKE', 'JOIN',
-        'LEFT', 'RIGHT', 'INNER', 'OUTER', 'ON', 'AS', 'GROUP', 'BY', 'ORDER',
-        'HAVING', 'LIMIT', 'OFFSET', 'INSERT', 'UPDATE', 'DELETE', 'CREATE',
-        'TABLE', 'INDEX', 'INTO', 'VALUES', 'SET', 'NULL', 'IS', 'BETWEEN',
-        'UNION', 'ALL', 'DISTINCT', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX',
-        'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'WITH', 'PREWHERE',
-        'select', 'from', 'where', 'and', 'or', 'not', 'in', 'like', 'join',
-        'left', 'right', 'inner', 'outer', 'on', 'as', 'group', 'by', 'order',
-        'having', 'limit', 'offset', 'null', 'is', 'between',
-        'count', 'sum', 'avg', 'min', 'max',
-        'case', 'when', 'then', 'else', 'end', 'with', 'prewhere',
-      ]);
-    } else if (lang === 'npl' || lang === 'search') {
-      result = highlightKeywords(result, [
-        'stats', 'where', 'sort', 'head', 'tail', 'table', 'timechart',
-        'eval', 'rename', 'dedup', 'top', 'rare', 'count', 'by', 'as',
-        'span', 'AND', 'OR', 'NOT',
-      ]);
-      result = result.replace(/\|/g, '<span class="text-purple-500 dark:text-purple-400 font-bold">|</span>');
-    }
-
-    // Inline comments at end of line
-    result = result.replace(/(\/\/.*)$/, '<span class="text-muted-foreground italic">$1</span>');
-
-    return result;
-  }).join('\n');
-}
-
-function highlightKeywords(code: string, keywords: string[]): string {
-  const kw = keywords.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-  // Match HTML tags first (skip them), then keywords outside tags.
-  // This prevents keywords like "span" from matching inside <span> tags
-  // inserted by earlier highlighting passes (numbers, strings).
-  const pattern = new RegExp(`<[^>]+>|\\b(${kw})\\b`, 'g');
-  return code.replace(pattern, (match, captured) => {
-    if (!captured) return match;
-    return `<span class="text-blue-600 dark:text-blue-400 font-semibold">${captured}</span>`;
-  });
-}
-
-function highlightGeneric(code: string): string {
-  let result = code;
-  result = result.replace(/(\/\/.*$)/gm, '<span class="text-muted-foreground italic">$1</span>');
-  result = result.replace(/^(\s*#.*$)/gm, '<span class="text-muted-foreground italic">$1</span>');
-  result = result.replace(/"([^"]*?)"/g, '<span class="text-green-600 dark:text-green-400">"$1"</span>');
-  result = result.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="text-amber-600 dark:text-amber-400">$1</span>');
-  return result;
+  return rawCode
+    .split('\n')
+    .map(line => {
+      if (/^\s*(#|\/\/)/.test(line)) {
+        return `<span class="text-muted-foreground italic">${escapeHtml(line)}</span>`;
+      }
+      let out = '';
+      let lastIndex = 0;
+      tokenRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = tokenRe.exec(line)) !== null) {
+        if (m.index > lastIndex) {
+          out += escapeHtml(line.slice(lastIndex, m.index));
+        }
+        const tok = m[0];
+        const esc = escapeHtml(tok);
+        if (tok.startsWith('//')) {
+          out += `<span class="text-muted-foreground italic">${esc}</span>`;
+        } else if (tok.startsWith('"') || tok.startsWith("'")) {
+          out += `<span class="text-green-600 dark:text-green-400">${esc}</span>`;
+        } else if (tok === '|') {
+          out += `<span class="text-purple-500 dark:text-purple-400 font-bold">|</span>`;
+        } else if (lang === 'vrl' && tok.endsWith('!')) {
+          out += `<span class="text-blue-600 dark:text-blue-400">${esc}</span>`;
+        } else if (lang === 'vrl' && tok.startsWith('.')) {
+          out += `<span class="text-cyan-600 dark:text-cyan-400">${esc}</span>`;
+        } else if (/^\d/.test(tok)) {
+          out += `<span class="text-amber-600 dark:text-amber-400">${esc}</span>`;
+        } else if (
+          (lang === 'vrl' && VRL_KEYWORDS.has(tok)) ||
+          (lang === 'sql' && SQL_KEYWORDS.has(tok.toLowerCase())) ||
+          ((lang === 'npl' || lang === 'search') &&
+            (NPL_KEYWORDS.has(tok) || NPL_KEYWORDS.has(tok.toLowerCase())))
+        ) {
+          out += `<span class="text-blue-600 dark:text-blue-400 font-semibold">${esc}</span>`;
+        } else {
+          out += esc;
+        }
+        lastIndex = tokenRe.lastIndex;
+      }
+      if (lastIndex < line.length) {
+        out += escapeHtml(line.slice(lastIndex));
+      }
+      return out;
+    })
+    .join('\n');
 }
 
 /** Check if a language tag represents a runnable query (nPL/search) */

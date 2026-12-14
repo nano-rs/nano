@@ -53,6 +53,46 @@ pub(crate) const MAX_CLIENT_CONCURRENCY: u32 = 1_024;
 /// can name the field rather than surfacing as a Vector runtime failure.
 pub(crate) const MAX_SQS_VISIBILITY_SECS: u32 = 43_200;
 
+/// Audit note recorded on successful deployments in zero-Vector `nanostore` mode.
+const NANOSTORE_DEPLOY_NOTE: &str = "Active in native nanostore cloud pull runner";
+
+/// Audit note recorded on successful undeployments in zero-Vector `nanostore` mode.
+const NANOSTORE_UNDEPLOY_NOTE: &str = "Deactivated in native nanostore cloud pull runner";
+
+/// Pure detector for zero-Vector `nanostore` native cloud-pull mode (NAN-6104).
+///
+/// Returns `true` when at least one `nanostore` runtime anchor
+/// (`NANO_OCSF_INGEST_URLS`, `NANO_OCSF_INGEST_URL`, `NANO_OCSF_URL`, or
+/// `NANO_OCSF_DATA_DIR`) is non-empty AND `NANO_VECTOR_CONFIG_REQUIRED` is not
+/// `"1"`.
+pub(crate) fn is_nanostore_native_pull_mode_from(
+    ingest_urls: Option<&str>,
+    ingest_url: Option<&str>,
+    ocsf_url: Option<&str>,
+    data_dir: Option<&str>,
+    vector_config_required: Option<&str>,
+) -> bool {
+    if vector_config_required.map(str::trim) == Some("1") {
+        return false;
+    }
+    [ingest_urls, ingest_url, ocsf_url, data_dir]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.trim().is_empty())
+}
+
+/// True when running in zero-Vector `nanostore` native cloud-pull mode.
+pub(crate) fn is_nanostore_native_pull_mode() -> bool {
+    let env_opt = |k: &str| std::env::var(k).ok();
+    is_nanostore_native_pull_mode_from(
+        env_opt("NANO_OCSF_INGEST_URLS").as_deref(),
+        env_opt("NANO_OCSF_INGEST_URL").as_deref(),
+        env_opt("NANO_OCSF_URL").as_deref(),
+        env_opt("NANO_OCSF_DATA_DIR").as_deref(),
+        env_opt("NANO_VECTOR_CONFIG_REQUIRED").as_deref(),
+    )
+}
+
 
 /// Build an `sts:AssumeRole` session name from a nano source name (NAN-2194).
 ///
@@ -746,49 +786,51 @@ impl SourceConfigService {
             Err(error) => return Err(error.into()),
         };
 
-        if let Some((old_type, old_name, old_path, was_deployed)) = pre_update_snapshot {
-            let stem_changed = Self::rename_changes_on_disk_stem(
-                &old_type,
-                &old_name,
-                &updated.config_type,
-                &updated.name,
-            );
-            if stem_changed && old_path.exists() {
-                let new_path = self.get_config_file_path(&updated.config_type, &updated.name);
-                if let Err(err) = tokio::fs::remove_file(&old_path).await {
-                    // Don't fail the update on cleanup error; just warn —
-                    // the DB rename has committed and the old file is at
-                    // worst a benign orphan (NAN-947 trade-off: best-effort
-                    // cleanup over rollback). Operators see the warn line
-                    // and can rm by hand.
-                    tracing::warn!(
-                        old_path = %old_path.display(),
-                        new_path = %new_path.display(),
-                        error = %err,
-                        "failed to remove orphan TOML after source-config rename",
-                    );
-                } else {
-                    tracing::info!(
-                        old_path = %old_path.display(),
-                        new_path = %new_path.display(),
-                        "removed orphan TOML after source-config rename",
-                    );
-                }
-                // Only refresh the router when the rename touched a config
-                // that was actually deployed — otherwise nothing in the
-                // router references either path, and refreshing would be
-                // wasted I/O.
-                if was_deployed {
-                    // NAN-5789: the new file is written by the next render,
-                    // so the route is briefly missing; notes only, no page.
-                    if let Err(err) = self
-                        .update_dynamic_router_with(crate::parsers::unrouted::ReportMode::BINDINGS_NOTES)
-                        .await
-                    {
+        if !is_nanostore_native_pull_mode() {
+            if let Some((old_type, old_name, old_path, was_deployed)) = pre_update_snapshot {
+                let stem_changed = Self::rename_changes_on_disk_stem(
+                    &old_type,
+                    &old_name,
+                    &updated.config_type,
+                    &updated.name,
+                );
+                if stem_changed && old_path.exists() {
+                    let new_path = self.get_config_file_path(&updated.config_type, &updated.name);
+                    if let Err(err) = tokio::fs::remove_file(&old_path).await {
+                        // Don't fail the update on cleanup error; just warn —
+                        // the DB rename has committed and the old file is at
+                        // worst a benign orphan (NAN-947 trade-off: best-effort
+                        // cleanup over rollback). Operators see the warn line
+                        // and can rm by hand.
                         tracing::warn!(
+                            old_path = %old_path.display(),
+                            new_path = %new_path.display(),
                             error = %err,
-                            "failed to refresh dynamic router after source-config rename",
+                            "failed to remove orphan TOML after source-config rename",
                         );
+                    } else {
+                        tracing::info!(
+                            old_path = %old_path.display(),
+                            new_path = %new_path.display(),
+                            "removed orphan TOML after source-config rename",
+                        );
+                    }
+                    // Only refresh the router when the rename touched a config
+                    // that was actually deployed — otherwise nothing in the
+                    // router references either path, and refreshing would be
+                    // wasted I/O.
+                    if was_deployed {
+                        // NAN-5789: the new file is written by the next render,
+                        // so the route is briefly missing; notes only, no page.
+                        if let Err(err) = self
+                            .update_dynamic_router_with(crate::parsers::unrouted::ReportMode::BINDINGS_NOTES)
+                            .await
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to refresh dynamic router after source-config rename",
+                            );
+                        }
                     }
                 }
             }
@@ -883,6 +925,18 @@ impl SourceConfigService {
         config_type: &str,
         conn: &serde_json::Value,
     ) -> Result<(), SourceConfigServiceError> {
+        Self::validate_connection_config_for_mode(
+            config_type,
+            conn,
+            is_nanostore_native_pull_mode(),
+        )
+    }
+
+    fn validate_connection_config_for_mode(
+        config_type: &str,
+        conn: &serde_json::Value,
+        nanostore_mode: bool,
+    ) -> Result<(), SourceConfigServiceError> {
         // Top-level must be an object (or null/missing — generators tolerate
         // missing fields). Reject arrays/strings/etc. at the root.
         if !conn.is_object() && !conn.is_null() {
@@ -900,7 +954,13 @@ impl SourceConfigService {
             "aws_sqs" => Self::validate_aws_sqs_conn(conn)?,
             "crowdstrike_fdr" => crowdstrike_fdr::validate_conn(conn)?,
             "gcp_pubsub" => Self::validate_gcp_pubsub_conn(conn)?,
-            "azure_event_hubs" => azure_event_hubs::validate_conn(conn)?,
+            "azure_event_hubs" => {
+                if nanostore_mode {
+                    azure_event_hubs::validate_conn_nanostore_config(conn)?;
+                } else {
+                    azure_event_hubs::validate_conn(conn)?;
+                }
+            }
             "splunk_hec" => Self::validate_splunk_hec_conn(conn)?,
             _ => {}
         }
@@ -999,6 +1059,7 @@ impl SourceConfigService {
     fn validate_gcp_pubsub_conn(conn: &serde_json::Value) -> Result<(), SourceConfigServiceError> {
         Self::expect_string_if_present(conn, "project")?;
         Self::expect_string_if_present(conn, "subscription")?;
+        Self::expect_string_if_present(conn, "endpoint")?;
         if let Some(d) = conn.get("ack_deadline_secs") {
             if !d.is_u64() && !d.is_null() {
                 return Err(SourceConfigServiceError::InvalidConfig(
@@ -1100,10 +1161,12 @@ impl SourceConfigService {
             self.undeploy_with(id, crate::parsers::unrouted::ReportMode::BINDINGS_NOTES).await?;
         }
 
-        // Remove config file
-        let config_file = self.get_config_file_path(&config.config_type, &config.name);
-        if config_file.exists() {
-            tokio::fs::remove_file(&config_file).await?;
+        // Remove config file (Vector mode only)
+        if !is_nanostore_native_pull_mode() {
+            let config_file = self.get_config_file_path(&config.config_type, &config.name);
+            if config_file.exists() {
+                tokio::fs::remove_file(&config_file).await?;
+            }
         }
 
         self.repository.delete(id).await?;
@@ -1111,8 +1174,10 @@ impl SourceConfigService {
         // unbound, ON DELETE SET NULL) is left out of the render. Re-render
         // and report now, with the real reason, instead of waiting for the
         // publication reconciler.
-        if let Err(e) = self.update_dynamic_router().await {
-            tracing::warn!(source_config_id = %id, error = %e, "source configuration deleted, but the parser tree could not be re-rendered; the publication reconciler retries");
+        if !is_nanostore_native_pull_mode() {
+            if let Err(e) = self.update_dynamic_router().await {
+                tracing::warn!(source_config_id = %id, error = %e, "source configuration deleted, but the parser tree could not be re-rendered; the publication reconciler retries");
+            }
         }
         Ok(())
     }
@@ -1219,16 +1284,34 @@ impl SourceConfigService {
         )
     }
 
-    /// Update a routing rule
+    /// Verify that a loaded routing rule belongs to `expected_config_id`.
+    /// Returns `RuleNotFound` (HTTP 404) on mismatch so cross-config IDOR probes
+    /// cannot mutate or confirm existence of rules owned by another config.
+    pub(crate) fn ensure_rule_belongs_to_config(
+        expected_config_id: Uuid,
+        rule: &RoutingRule,
+    ) -> Result<(), SourceConfigServiceError> {
+        if rule.source_configuration_id != expected_config_id {
+            return Err(SourceConfigServiceError::RepositoryError(
+                SourceConfigRepositoryError::RuleNotFound(rule.id.to_string()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Update a routing rule owned by `source_configuration_id`
     pub async fn update_rule(
         &self,
+        source_configuration_id: Uuid,
         rule_id: Uuid,
         mut request: UpdateRoutingRule,
         deploy_authorized: bool,
     ) -> Result<RoutingRule, SourceConfigServiceError> {
+        let existing = self.repository.get_rule(rule_id).await?;
+        Self::ensure_rule_belongs_to_config(source_configuration_id, &existing)?;
+
         if !deploy_authorized {
-            let rule = self.repository.get_rule(rule_id).await?;
-            self.ensure_rule_change_allowed(rule.source_configuration_id, false)
+            self.ensure_rule_change_allowed(existing.source_configuration_id, false)
                 .await?;
         }
         // Validate match type if provided
@@ -1246,7 +1329,6 @@ impl SourceConfigService {
         // existing rule's value. We only run this when the patch touches one
         // of those fields (otherwise the existing rule is already valid).
         if request.match_type.is_some() || request.match_field.is_some() {
-            let existing = self.repository.get_rule(rule_id).await?;
             let parent = self.repository.get(existing.source_configuration_id).await?;
             let effective_field = request
                 .match_field
@@ -1280,7 +1362,6 @@ impl SourceConfigService {
         let patched_target = request.target_source_type.is_some();
         let patched_match_type = request.match_type.is_some();
         if patched_match_value || patched_target || patched_match_type {
-            let existing = self.repository.get_rule(rule_id).await?;
             let effective_match_type = request
                 .match_type
                 .as_deref()
@@ -1300,7 +1381,10 @@ impl SourceConfigService {
             )?;
         }
 
-        Ok(self.repository.update_rule(rule_id, request).await?)
+        Ok(self
+            .repository
+            .update_rule(source_configuration_id, rule_id, request)
+            .await?)
     }
 
     /// Reject `match_value` / `target_source_type` shapes that the routing
@@ -1529,18 +1613,24 @@ impl SourceConfigService {
         }
     }
 
-    /// Delete a routing rule
+    /// Delete a routing rule owned by `source_configuration_id`
     pub async fn delete_rule(
         &self,
+        source_configuration_id: Uuid,
         rule_id: Uuid,
         deploy_authorized: bool,
     ) -> Result<(), SourceConfigServiceError> {
+        let existing = self.repository.get_rule(rule_id).await?;
+        Self::ensure_rule_belongs_to_config(source_configuration_id, &existing)?;
+
         if !deploy_authorized {
-            let rule = self.repository.get_rule(rule_id).await?;
-            self.ensure_rule_change_allowed(rule.source_configuration_id, false)
+            self.ensure_rule_change_allowed(existing.source_configuration_id, false)
                 .await?;
         }
-        Ok(self.repository.delete_rule(rule_id).await?)
+        Ok(self
+            .repository
+            .delete_rule(source_configuration_id, rule_id)
+            .await?)
     }
 
     /// Reorder routing rules
@@ -1656,6 +1746,365 @@ impl SourceConfigService {
         self.deploy_with(id, credential_use, true, crate::parsers::unrouted::ReportMode::FULL).await
     }
 
+    /// Validate a cloud-pull endpoint or queue URL against [`crate::inputlookup::SsrfValidator`]
+    /// at deploy time in zero-Vector `nanostore` mode (blocks cloud metadata
+    /// `169.254.169.254`, loopback, private RFC1918/ULA, link-local, and plain HTTP).
+    fn validate_nanostore_endpoint_url(
+        driver: &str,
+        field: &str,
+        raw_url: &str,
+    ) -> Result<(), SourceConfigServiceError> {
+        crate::inputlookup::SsrfValidator::default_secure()
+            .validate_url(raw_url.trim())
+            .map(|_| ())
+            .map_err(|e| {
+                SourceConfigServiceError::InvalidConfig(format!(
+                    "{driver} connection_config.{field} failed SSRF safety validation: {e}"
+                ))
+            })
+    }
+
+    fn required_trimmed_str<'a>(
+        conn: &'a serde_json::Value,
+        driver: &str,
+        field: &str,
+    ) -> Result<&'a str, SourceConfigServiceError> {
+        conn.get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SourceConfigServiceError::InvalidConfig(format!(
+                    "{driver} connection_config.{field} is required"
+                ))
+            })
+    }
+
+    fn optional_trimmed_str<'a>(conn: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+        conn.get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Run every validation and security gate required before activating a
+    /// source configuration in zero-Vector `nanostore` native cloud-pull mode
+    /// (NAN-6104 / NAN-6105).
+    ///
+    /// Pure (no disk I/O, no Vector process, no network calls):
+    /// - `Err(SourceConfigServiceError)` rejects malformed configs, missing
+    ///   required fields, SSRF/Azure endpoint violations, unsupported GCP
+    ///   credential kinds, unsafe routing rules, or invalid credentials.
+    /// - `Ok(Err(quarantine_reason))` reports an in-process `isolation::preflight`
+    ///   failure (invalid GCP service account shape, non-PEM Kafka CA).
+    /// - `Ok(Ok(()))` means every security and structural gate passed.
+    pub(crate) fn validate_nanostore_deploy_payload(
+        config_with_rules: &SourceConfigurationWithRules,
+        creds: Option<&serde_json::Value>,
+    ) -> Result<Result<(), String>, SourceConfigServiceError> {
+        let config = &config_with_rules.config;
+
+        if SourceConfigType::from_str(&config.config_type).is_none() {
+            return Err(SourceConfigServiceError::InvalidConfig(format!(
+                "Invalid config type: {}",
+                config.config_type
+            )));
+        }
+
+        Self::validate_name(&config.name)?;
+        Self::validate_connection_config_for_mode(
+            &config.config_type,
+            &config.connection_config,
+            true,
+        )?;
+        Self::validate_default_source_type(config.default_source_type.as_deref())?;
+
+        // Re-validate every routing rule (match_type, match_field VRL path,
+        // control chars, env interpolation, regex syntax + size cap, target_source_type).
+        for rule in &config_with_rules.routing_rules {
+            Self::validate_match_type(&rule.match_type)?;
+            let mut match_type = rule.match_type.clone();
+            Self::coerce_and_validate_match(
+                &config.config_type,
+                &rule.match_field,
+                &mut match_type,
+            )?;
+            Self::validate_routing_rule_values(
+                &match_type,
+                rule.match_value.as_deref(),
+                &rule.target_source_type,
+            )?;
+            if match_type == "regex" {
+                let pattern = rule
+                    .match_value
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or(".*");
+                regex::RegexBuilder::new(pattern)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|e| {
+                        SourceConfigServiceError::InvalidConfig(format!(
+                            "routing rule regex pattern is invalid: {e}"
+                        ))
+                    })?;
+            }
+        }
+
+        // System-level listeners (http, vector, splunk_hec, otlp) have no
+        // pull-driver credential or endpoint checks beyond connection_config
+        // and routing rules above.
+        if Self::system_intermediary_source(&config.config_type).is_some() {
+            return Ok(Ok(()));
+        }
+
+        let safe_name = Self::safe_name(&config.name);
+        let source_name = format!("{safe_name}_source");
+
+        // In-process credential & build preflight (GCP shape, Kafka PEM CA).
+        if let Err(reason) = super::isolation::preflight(&config.config_type, creds) {
+            return Ok(Err(reason));
+        }
+
+        // Driver-specific required-field, credential & SSRF / host allowlist
+        // gates (in-memory, zero credential file writes).
+        match config.config_type.as_str() {
+            "aws_s3" => {
+                let sqs_queue_url = Self::required_trimmed_str(
+                    &config.connection_config,
+                    "aws_s3",
+                    "sqs_queue_url",
+                )?;
+                Self::validate_nanostore_endpoint_url("aws_s3", "sqs_queue_url", sqs_queue_url)?;
+                if let Some(endpoint) =
+                    Self::optional_trimmed_str(&config.connection_config, "endpoint")
+                {
+                    Self::validate_nanostore_endpoint_url("aws_s3", "endpoint", endpoint)?;
+                }
+            }
+            "aws_sqs" => {
+                let queue_url = Self::required_trimmed_str(
+                    &config.connection_config,
+                    "aws_sqs",
+                    "queue_url",
+                )?;
+                Self::validate_nanostore_endpoint_url("aws_sqs", "queue_url", queue_url)?;
+                if let Some(endpoint) =
+                    Self::optional_trimmed_str(&config.connection_config, "endpoint")
+                {
+                    Self::validate_nanostore_endpoint_url("aws_sqs", "endpoint", endpoint)?;
+                }
+            }
+            "gcp_pubsub" => {
+                Self::required_trimmed_str(&config.connection_config, "gcp_pubsub", "project")?;
+                let sub = Self::required_trimmed_str(
+                    &config.connection_config,
+                    "gcp_pubsub",
+                    "subscription",
+                )?;
+                if normalize_pubsub_subscription(sub).is_empty() {
+                    return Err(SourceConfigServiceError::InvalidConfig(
+                        "gcp_pubsub connection_config.subscription is required".to_string(),
+                    ));
+                }
+                if let Some(endpoint) =
+                    Self::optional_trimmed_str(&config.connection_config, "endpoint")
+                {
+                    Self::validate_nanostore_endpoint_url("gcp_pubsub", "endpoint", endpoint)?;
+                }
+                if let Some(c) = creds {
+                    let kind = crate::parsers::gcp_credentials::validate_gcp_pubsub_payload(c)
+                        .map_err(|reason| {
+                            SourceConfigServiceError::CredentialError(format!(
+                                "the credential attached to GCP Pub/Sub source '{}' cannot \
+                                 produce a credentials file: {reason}",
+                                config.name
+                            ))
+                        })?;
+                    match kind {
+                        crate::parsers::gcp_credentials::GcpCredentialKind::ServiceAccount
+                        | crate::parsers::gcp_credentials::GcpCredentialKind::AuthorizedUser => {}
+                        crate::parsers::gcp_credentials::GcpCredentialKind::ExternalAccount
+                        | crate::parsers::gcp_credentials::GcpCredentialKind::ImpersonatedServiceAccount => {
+                            return Err(SourceConfigServiceError::CredentialError(format!(
+                                "GCP Pub/Sub source '{}' uses unsupported '{}' credentials in \
+                                 native nanostore cloud-pull mode (supported: service_account, \
+                                 authorized_user, or omit credential for GCE/GKE metadata)",
+                                config.name,
+                                kind.as_str()
+                            )));
+                        }
+                    }
+                }
+            }
+            "azure_event_hubs" => {
+                // Native nanostore mode stores checkpoints in Postgres
+                // (`cloud_pull_checkpoints`), so Azure Blob checkpoint fields
+                // are NOT required while Event Hubs entity names, namespace /
+                // connection_string, SSRF host allowlist, start_position, and
+                // Entra credential completeness remain strictly enforced.
+                azure_event_hubs::validate_conn_nanostore(&config.connection_config, creds)?;
+            }
+            "crowdstrike_fdr" => {
+                // Re-enforces queue_url presence, bounded tuning params, and SSRF URL safety.
+                crowdstrike_fdr::source_table(&source_name, &config.connection_config, creds)?;
+                if let Some(queue_url) =
+                    Self::optional_trimmed_str(&config.connection_config, "queue_url")
+                {
+                    Self::validate_nanostore_endpoint_url(
+                        "crowdstrike_fdr",
+                        "queue_url",
+                        queue_url,
+                    )?;
+                }
+                if let Some(endpoint) =
+                    Self::optional_trimmed_str(&config.connection_config, "endpoint")
+                {
+                    Self::validate_nanostore_endpoint_url(
+                        "crowdstrike_fdr",
+                        "endpoint",
+                        endpoint,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+
+        Ok(Ok(()))
+    }
+
+    /// Zero-Vector activation path for `nanostore` native cloud-pull mode
+    /// (NAN-6104). Runs EVERY authorization, credential-decryption, SSRF,
+    /// preflight, and routing-rule check, skips Vector TOML writes and
+    /// `ReloadWatch`, and immediately marks the source active in PostgreSQL so
+    /// `nano-connector-runner` picks it up.
+    async fn deploy_nanostore_native(
+        &self,
+        id: Uuid,
+        credential_use: CredentialUseGrant,
+    ) -> Result<DeploymentResult, SourceConfigServiceError> {
+        let _inproc_guard = match &self.deploy_lock {
+            Some(lock) => Some(Arc::clone(lock).lock_owned().await),
+            None => None,
+        };
+
+        let rendered_at = self.repository.db_now().await?;
+        let config_with_rules = self.repository.get_with_rules(id).await?;
+        let config = &config_with_rules.config;
+
+        // Re-evaluate against the current saved reference immediately before
+        // any credential decryption, validation, or deployment audit.
+        Self::ensure_credential_use(config.credential_id, credential_use)?;
+
+        let creds = if let Some(cred_id) = config.credential_id {
+            Some(
+                self.credential_repo
+                    .get_decrypted(cred_id)
+                    .await
+                    .map_err(|error| {
+                        SourceConfigServiceError::CredentialError(format!(
+                            "failed to load credential {cred_id} for source config: {error}"
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        match Self::validate_nanostore_deploy_payload(&config_with_rules, creds.as_ref()) {
+            Err(e) => {
+                let scrubbed =
+                    super::isolation::scrub_secrets(&e.to_string(), creds.as_ref());
+                if let Err(audit_err) = self
+                    .repository
+                    .add_deployment(id, "deploy", "failure", Some(&scrubbed), None)
+                    .await
+                {
+                    tracing::error!(
+                        error = %audit_err,
+                        "failed to record deploy-failure deployment row in nanostore mode"
+                    );
+                }
+                tracing::warn!(
+                    config = %config.name,
+                    error = %scrubbed,
+                    "rejecting nanostore deploy: source configuration failed validation"
+                );
+                return Err(e);
+            }
+            Ok(Err(preflight_reason)) => {
+                let scrubbed =
+                    super::isolation::scrub_secrets(&preflight_reason, creds.as_ref());
+                if config.deployed {
+                    self.repository.mark_undeployed(id).await?;
+                }
+                let deployment = self
+                    .repository
+                    .add_deployment(id, "deploy", QUARANTINED_STATUS, Some(&scrubbed), None)
+                    .await?;
+                tracing::warn!(
+                    source_config = %config.name,
+                    config_type = %config.config_type,
+                    reason = %scrubbed,
+                    "quarantining pull source in nanostore mode: failed preflight"
+                );
+                return Ok(DeploymentResult {
+                    success: false,
+                    source_configuration_id: id,
+                    action: "deploy".to_string(),
+                    message: format!("Quarantined '{}': {scrubbed}", config.name),
+                    deployment_id: Some(deployment.id),
+                });
+            }
+            Ok(Ok(())) => {}
+        }
+
+        let rendered = self.flag_deployed(config).await?;
+        self.stamp_activated(id, rendered, rendered_at).await?;
+
+        let deployment = self
+            .repository
+            .add_deployment(id, "deploy", "success", Some(NANOSTORE_DEPLOY_NOTE), None)
+            .await?;
+
+        tracing::info!(
+            source_config = %config.name,
+            config_type = %config.config_type,
+            "Deployed source configuration in native nanostore cloud pull mode"
+        );
+
+        let is_pull = SourceConfigType::from_str(&config.config_type)
+            .map(|t| t.is_pull_source())
+            .unwrap_or(false);
+        let mut message = format!(
+            "Deployed '{}' successfully ({NANOSTORE_DEPLOY_NOTE})",
+            config.name
+        );
+        if is_pull && Self::pull_routing_emits_unknown(&config_with_rules) {
+            let warning = format!(
+                "Warning: pull source '{}' has no routing rule or default source type — \
+                 unmatched events will be stamped source_type=\"unknown\". Add a routing rule \
+                 (or onboard a feed) to set a real default.",
+                config.name
+            );
+            tracing::warn!(
+                config = %config.name,
+                config_type = %config.config_type,
+                "deploy will emit source_type=\"unknown\" for unmatched events"
+            );
+            message.push_str(" — ");
+            message.push_str(&warning);
+        }
+
+        Ok(DeploymentResult {
+            success: true,
+            source_configuration_id: id,
+            action: "deploy".to_string(),
+            message,
+            deployment_id: Some(deployment.id),
+        })
+    }
+
     /// `confirm_activation = false` skips the per-source wait on Vector's
     /// reload acknowledgement. Only the boot-time `deploy_all` passes it: it
     /// renders every source back-to-back (often before Vector is up), and a
@@ -1672,6 +2121,10 @@ impl SourceConfigService {
         confirm_activation: bool,
         report: crate::parsers::unrouted::ReportMode,
     ) -> Result<DeploymentResult, SourceConfigServiceError> {
+        if is_nanostore_native_pull_mode() {
+            return self.deploy_nanostore_native(id, credential_use).await;
+        }
+
         // NAN-4936 (codex P1): one critical section from the isolation check to
         // Vector's acknowledgement, shared with parser deploys. Without it a
         // concurrent deploy's reload could acknowledge this one, or interleave
@@ -1971,6 +2424,40 @@ impl SourceConfigService {
         id: Uuid,
         report: crate::parsers::unrouted::ReportMode,
     ) -> Result<DeploymentResult, SourceConfigServiceError> {
+        if is_nanostore_native_pull_mode() {
+            let _inproc_guard = match &self.deploy_lock {
+                Some(lock) => Some(Arc::clone(lock).lock_owned().await),
+                None => None,
+            };
+            let config = self.repository.get(id).await?;
+            self.repository.mark_undeployed(id).await?;
+            let deployment = self
+                .repository
+                .add_deployment(
+                    id,
+                    "undeploy",
+                    "success",
+                    Some(NANOSTORE_UNDEPLOY_NOTE),
+                    None,
+                )
+                .await?;
+            tracing::info!(
+                source_config = %config.name,
+                config_type = %config.config_type,
+                "Undeployed source configuration in native nanostore cloud pull mode"
+            );
+            return Ok(DeploymentResult {
+                success: true,
+                source_configuration_id: id,
+                action: "undeploy".to_string(),
+                message: format!(
+                    "Undeployed '{}' successfully ({NANOSTORE_UNDEPLOY_NOTE})",
+                    config.name
+                ),
+                deployment_id: Some(deployment.id),
+            });
+        }
+
         // NAN-4936: one critical section from the first removal to Vector's
         // acknowledgement (see `deploy_with`).
         let _deploy_guard = self.lock_deploys().await;
@@ -2095,7 +2582,11 @@ impl SourceConfigService {
         // are really left out. Run whatever the batch did, including when
         // nothing was enabled or the batch stopped early: a live source bound
         // to a configuration that is not on disk is left out either way.
-        self.report_unrouted_full().await;
+        // NAN-6104: skipped in zero-Vector nanostore mode where no Vector TOML
+        // files exist on disk.
+        if !is_nanostore_native_pull_mode() {
+            self.report_unrouted_full().await;
+        }
         results
     }
 
@@ -2179,16 +2670,33 @@ impl SourceConfigService {
             .map_err(|e| SourceConfigServiceError::CredentialError(e.to_string()))?;
 
         let mut out = Vec::with_capacity(bound.len());
+        let nanostore_mode = is_nanostore_native_pull_mode();
         for config in bound {
-            let outcome = match self.secret_only_change(&config, previous_payload, &new_payload).await {
-                Ok(SecretOnly::Yes) => match self.deploy(config.id, CredentialUseGrant::system()).await {
-                    Ok(r) if r.success => CredentialRefreshOutcome::Redeployed,
-                    Ok(r) => CredentialRefreshOutcome::Failed(r.message),
+            let outcome = if nanostore_mode {
+                let has_pending_edits = config
+                    .deployed_at
+                    .map(|deployed_at| config.updated_at > deployed_at)
+                    .unwrap_or(false);
+                if has_pending_edits {
+                    CredentialRefreshOutcome::PendingEdits
+                } else {
+                    match self.deploy(config.id, CredentialUseGrant::system()).await {
+                        Ok(r) if r.success => CredentialRefreshOutcome::Redeployed,
+                        Ok(r) => CredentialRefreshOutcome::Failed(r.message),
+                        Err(e) => CredentialRefreshOutcome::Failed(e.to_string()),
+                    }
+                }
+            } else {
+                match self.secret_only_change(&config, previous_payload, &new_payload).await {
+                    Ok(SecretOnly::Yes) => match self.deploy(config.id, CredentialUseGrant::system()).await {
+                        Ok(r) if r.success => CredentialRefreshOutcome::Redeployed,
+                        Ok(r) => CredentialRefreshOutcome::Failed(r.message),
+                        Err(e) => CredentialRefreshOutcome::Failed(e.to_string()),
+                    },
+                    Ok(SecretOnly::PendingEdits) => CredentialRefreshOutcome::PendingEdits,
+                    Ok(SecretOnly::NoSnapshot) => CredentialRefreshOutcome::NoDeployedSnapshot,
                     Err(e) => CredentialRefreshOutcome::Failed(e.to_string()),
-                },
-                Ok(SecretOnly::PendingEdits) => CredentialRefreshOutcome::PendingEdits,
-                Ok(SecretOnly::NoSnapshot) => CredentialRefreshOutcome::NoDeployedSnapshot,
-                Err(e) => CredentialRefreshOutcome::Failed(e.to_string()),
+                }
             };
             if let CredentialRefreshOutcome::Failed(error) = &outcome {
                 tracing::error!(source_config = %config.name, %credential_id, %error, "secret refresh after credential rotation failed");
@@ -3624,6 +4132,583 @@ mod credential_retarget_tests;
 #[cfg(test)]
 #[path = "service/crowdstrike_fdr_render_tests.rs"]
 mod crowdstrike_fdr_render_tests;
+
+#[cfg(test)]
+mod nanostore_deploy_tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn sample_cfg(
+        config_type: &str,
+        connection_config: serde_json::Value,
+        routing_rules: Vec<RoutingRule>,
+    ) -> SourceConfigurationWithRules {
+        let now = Utc::now();
+        SourceConfigurationWithRules {
+            config: SourceConfiguration {
+                id: Uuid::new_v4(),
+                name: "prod_pull_source".into(),
+                description: None,
+                config_type: config_type.into(),
+                connection_config,
+                credential_id: None,
+                enabled: true,
+                deployed: false,
+                deployed_at: None,
+                created_at: now,
+                updated_at: now,
+                default_source_type: Some("aws_cloudtrail".into()),
+                events_24h: None,
+                bytes_per_day_24h: None,
+                last_event_at: None,
+                last_deployment: None,
+            },
+            routing_rules,
+        }
+    }
+
+    fn rule(
+        match_field: &str,
+        match_type: &str,
+        match_value: Option<&str>,
+        target: &str,
+    ) -> RoutingRule {
+        RoutingRule {
+            id: Uuid::new_v4(),
+            source_configuration_id: Uuid::nil(),
+            priority: 10,
+            match_field: match_field.into(),
+            match_type: match_type.into(),
+            match_value: match_value.map(str::to_string),
+            target_source_type: target.into(),
+            created_at: Utc::now(),
+            fires_24h: None,
+            last_fired_at: None,
+        }
+    }
+
+    #[test]
+    fn nanostore_native_pull_mode_detection_matrix() {
+        assert!(!is_nanostore_native_pull_mode_from(None, None, None, None, None));
+        assert!(!is_nanostore_native_pull_mode_from(Some("  "), Some(""), None, None, None));
+        assert!(is_nanostore_native_pull_mode_from(
+            Some("http://nanostore:18080"),
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(is_nanostore_native_pull_mode_from(
+            None,
+            Some("http://nanostore:18080"),
+            None,
+            None,
+            None
+        ));
+        assert!(is_nanostore_native_pull_mode_from(
+            None,
+            None,
+            Some("http://nanostore:18080"),
+            None,
+            None
+        ));
+        assert!(is_nanostore_native_pull_mode_from(
+            None,
+            None,
+            None,
+            Some("/var/lib/nanostore"),
+            None
+        ));
+        // Explicit override forces legacy Vector config delivery even with NANO_OCSF_* set.
+        assert!(!is_nanostore_native_pull_mode_from(
+            Some("http://nanostore:18080"),
+            None,
+            None,
+            Some("/var/lib/nanostore"),
+            Some("1")
+        ));
+        assert!(is_nanostore_native_pull_mode_from(
+            Some("http://nanostore:18080"),
+            None,
+            None,
+            None,
+            Some("0")
+        ));
+    }
+
+    #[test]
+    fn nanostore_deploy_accepts_valid_pull_and_system_configs_without_disk_writes() {
+        let s3 = sample_cfg(
+            "aws_s3",
+            serde_json::json!({
+                "sqs_queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/logs",
+                "region": "us-east-1",
+                "poll_secs": 15
+            }),
+            vec![rule("bucket", "exact", Some("corp-cloudtrail"), "aws_cloudtrail")],
+        );
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&s3, None).unwrap(),
+            Ok(())
+        );
+
+        let kafka = sample_cfg(
+            "kafka",
+            serde_json::json!({
+                "bootstrap_servers": "broker-1.internal:9092",
+                "topics": ["security-events"]
+            }),
+            vec![rule("topic", "prefix", Some("sec"), "linux_audit")],
+        );
+        let valid_kafka_creds = serde_json::json!({
+            "tls_enabled": true,
+            "tls_ca_cert": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        });
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&kafka, Some(&valid_kafka_creds))
+                .unwrap(),
+            Ok(())
+        );
+
+        let fdr = sample_cfg(
+            "crowdstrike_fdr",
+            serde_json::json!({
+                "queue_url": "https://sqs.us-west-2.amazonaws.com/123456789012/fdr-queue",
+                "region": "us-west-2"
+            }),
+            vec![],
+        );
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&fdr, None).unwrap(),
+            Ok(())
+        );
+
+        let azure = sample_cfg(
+            "azure_event_hubs",
+            serde_json::json!({
+                "namespace": "acme-logs.servicebus.windows.net",
+                "event_hub_name": "insights-logs",
+                "checkpoint_account": "acmecheckpoints",
+                "checkpoint_container": "eventhubs-state",
+                "start_position": "latest"
+            }),
+            vec![rule("properties.category", "exact", Some("SignInLogs"), "entra_id")],
+        );
+        let azure_creds = serde_json::json!({
+            "connection_string": "Endpoint=sb://acme-logs.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=secret",
+            "checkpoint_connection_string": "DefaultEndpointsProtocol=https;AccountName=acmecheckpoints;AccountKey=secret;EndpointSuffix=core.windows.net"
+        });
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&azure, Some(&azure_creds))
+                .unwrap(),
+            Ok(())
+        );
+
+        let hec = sample_cfg("splunk_hec", serde_json::json!({}), vec![]);
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&hec, None).unwrap(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn nanostore_deploy_preserves_all_security_gates_ssrf_preflight_and_routing() {
+        // 1. Credential-use authorization gate remains fail-closed.
+        let cred_id = Some(Uuid::new_v4());
+        assert!(matches!(
+            SourceConfigService::ensure_credential_use(cred_id, CredentialUseGrant::none()),
+            Err(SourceConfigServiceError::CredentialUseRequired)
+        ));
+
+        // 2. Azure Event Hubs SSRF host in credential connection_string is rejected.
+        let azure = sample_cfg(
+            "azure_event_hubs",
+            serde_json::json!({
+                "event_hub_name": "insights-logs",
+                "checkpoint_account": "acmecheckpoints",
+                "checkpoint_container": "eventhubs-state"
+            }),
+            vec![],
+        );
+        let ssrf_creds = serde_json::json!({
+            "connection_string": "Endpoint=sb://169.254.169.254/;SharedAccessKeyName=Root;SharedAccessKey=secret"
+        });
+        let err = SourceConfigService::validate_nanostore_deploy_payload(&azure, Some(&ssrf_creds))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not an Azure endpoint"),
+            "expected SSRF rejection, got: {err}"
+        );
+
+        // 3. Env-interpolation injection in connection_config is rejected.
+        let injected = sample_cfg(
+            "kafka",
+            serde_json::json!({
+                "bootstrap_servers": "${VECTOR_AUTH_TOKEN}.attacker.example:9092",
+                "topics": ["logs"]
+            }),
+            vec![],
+        );
+        assert!(SourceConfigService::validate_nanostore_deploy_payload(&injected, None).is_err());
+
+        // 4. Malicious routing rule path / unsafe target_source_type / invalid regex is rejected.
+        let bad_rule = sample_cfg(
+            "aws_sqs",
+            serde_json::json!({"queue_url": "https://sqs.us-east-1.amazonaws.com/1/q"}),
+            vec![rule("message; drop", "exact", Some("x"), "aws_cloudtrail")],
+        );
+        assert!(SourceConfigService::validate_nanostore_deploy_payload(&bad_rule, None).is_err());
+
+        let bad_regex = sample_cfg(
+            "kafka",
+            serde_json::json!({"bootstrap_servers": "b:9092", "topics": ["logs"]}),
+            vec![rule("topic", "regex", Some("[unclosed"), "aws_cloudtrail")],
+        );
+        assert!(SourceConfigService::validate_nanostore_deploy_payload(&bad_regex, None).is_err());
+
+        // 5. Isolation preflight catches non-PEM Kafka CA (returns quarantine reason).
+        let kafka = sample_cfg(
+            "kafka",
+            serde_json::json!({"bootstrap_servers": "b:9092", "topics": ["logs"]}),
+            vec![],
+        );
+        let bad_ca = serde_json::json!({"tls_ca_cert": "not-a-pem-cert"});
+        let outcome =
+            SourceConfigService::validate_nanostore_deploy_payload(&kafka, Some(&bad_ca)).unwrap();
+        assert!(
+            matches!(outcome, Err(ref r) if r.contains("BEGIN CERTIFICATE")),
+            "expected PEM preflight quarantine, got: {outcome:?}"
+        );
+
+        // 6. Isolation preflight catches invalid GCP Pub/Sub credential shape.
+        let gcp = sample_cfg(
+            "gcp_pubsub",
+            serde_json::json!({"project": "demo", "subscription": "sub-1"}),
+            vec![],
+        );
+        let bad_gcp = serde_json::json!({"service_account_json": "{not valid json"});
+        let gcp_outcome =
+            SourceConfigService::validate_nanostore_deploy_payload(&gcp, Some(&bad_gcp)).unwrap();
+        assert!(
+            matches!(gcp_outcome, Err(ref r) if r.contains("Invalid GCP credentials")),
+            "expected GCP preflight quarantine, got: {gcp_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn nanostore_event_hubs_deploy_succeeds_without_azure_blob_checkpoint_fields() {
+        // 1. Managed Identity with namespace only — zero Blob checkpoint fields.
+        let eh_mi = sample_cfg(
+            "azure_event_hubs",
+            serde_json::json!({
+                "namespace": "acme-logs",
+                "event_hub_name": "insights-logs",
+                "consumer_group": "$Default",
+                "start_position": "latest"
+            }),
+            vec![rule("properties.category", "exact", Some("SignInLogs"), "entra_id")],
+        );
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&eh_mi, None).unwrap(),
+            Ok(())
+        );
+        // Write-time validation in nanostore mode also accepts missing checkpoint_container,
+        // while legacy Vector mode still requires it.
+        assert!(SourceConfigService::validate_connection_config_for_mode(
+            "azure_event_hubs",
+            &eh_mi.config.connection_config,
+            true
+        )
+        .is_ok());
+        assert!(SourceConfigService::validate_connection_config_for_mode(
+            "azure_event_hubs",
+            &eh_mi.config.connection_config,
+            false
+        )
+        .is_err());
+
+        // 2. Complete Entra service principal without Blob checkpoint fields.
+        let entra_creds = serde_json::json!({
+            "azure_tenant_id": "11111111-2222-3333-4444-555555555555",
+            "azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "azure_client_secret": "top-secret-value"
+        });
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&eh_mi, Some(&entra_creds))
+                .unwrap(),
+            Ok(())
+        );
+
+        // 3. SAS connection_string without namespace or checkpoint fields.
+        let eh_sas = sample_cfg(
+            "azure_event_hubs",
+            serde_json::json!({ "event_hub_name": "insights-logs" }),
+            vec![],
+        );
+        let sas_creds = serde_json::json!({
+            "connection_string": "Endpoint=sb://acme-logs.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=secret"
+        });
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&eh_sas, Some(&sas_creds))
+                .unwrap(),
+            Ok(())
+        );
+
+        // 4. Rejects missing namespace when no connection_string is provided.
+        let err = SourceConfigService::validate_nanostore_deploy_payload(&eh_sas, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("namespace is required"), "got: {err}");
+
+        // 5. Rejects partial Entra credentials.
+        let partial_entra = serde_json::json!({
+            "azure_tenant_id": "11111111-2222-3333-4444-555555555555",
+            "azure_client_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        });
+        let err = SourceConfigService::validate_nanostore_deploy_payload(
+            &eh_mi,
+            Some(&partial_entra),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("partial Azure Entra"), "got: {err}");
+
+        // 6. Rejects non-Azure namespace (SSRF) and non-latest start_position.
+        let eh_ssrf = sample_cfg(
+            "azure_event_hubs",
+            serde_json::json!({
+                "namespace": "169.254.169.254",
+                "event_hub_name": "insights-logs"
+            }),
+            vec![],
+        );
+        assert!(SourceConfigService::validate_nanostore_deploy_payload(&eh_ssrf, None).is_err());
+
+        let eh_earliest = sample_cfg(
+            "azure_event_hubs",
+            serde_json::json!({
+                "namespace": "acme-logs",
+                "event_hub_name": "insights-logs",
+                "start_position": "earliest"
+            }),
+            vec![],
+        );
+        assert!(
+            SourceConfigService::validate_nanostore_deploy_payload(&eh_earliest, None).is_err()
+        );
+    }
+
+    #[test]
+    fn nanostore_deploy_rejects_missing_required_fields_for_aws_and_gcp() {
+        // aws_s3 requires non-empty sqs_queue_url.
+        for conn in [
+            serde_json::json!({}),
+            serde_json::json!({"sqs_queue_url": "   ", "region": "us-east-1"}),
+        ] {
+            let cfg = sample_cfg("aws_s3", conn, vec![]);
+            let err = SourceConfigService::validate_nanostore_deploy_payload(&cfg, None)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("sqs_queue_url is required"),
+                "expected sqs_queue_url error, got: {err}"
+            );
+        }
+
+        // aws_sqs requires non-empty queue_url.
+        for conn in [
+            serde_json::json!({}),
+            serde_json::json!({"queue_url": "", "region": "us-east-1"}),
+        ] {
+            let cfg = sample_cfg("aws_sqs", conn, vec![]);
+            let err = SourceConfigService::validate_nanostore_deploy_payload(&cfg, None)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("queue_url is required"),
+                "expected queue_url error, got: {err}"
+            );
+        }
+
+        // gcp_pubsub requires non-empty project and subscription.
+        let missing_project = sample_cfg(
+            "gcp_pubsub",
+            serde_json::json!({"subscription": "audit-sub"}),
+            vec![],
+        );
+        let err = SourceConfigService::validate_nanostore_deploy_payload(&missing_project, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("project is required"),
+            "expected project error, got: {err}"
+        );
+
+        let missing_sub = sample_cfg(
+            "gcp_pubsub",
+            serde_json::json!({"project": "my-gcp-project"}),
+            vec![],
+        );
+        let err = SourceConfigService::validate_nanostore_deploy_payload(&missing_sub, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("subscription is required"),
+            "expected subscription error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn nanostore_deploy_blocks_ssrf_metadata_loopback_and_private_urls() {
+        let bad_urls = [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1:4566/000000000000/q",
+            "https://10.0.0.5/bucket",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ];
+        for bad in bad_urls {
+            let s3_q = sample_cfg("aws_s3", serde_json::json!({"sqs_queue_url": bad}), vec![]);
+            assert!(
+                SourceConfigService::validate_nanostore_deploy_payload(&s3_q, None).is_err(),
+                "aws_s3 sqs_queue_url must reject {bad}"
+            );
+
+            let s3_ep = sample_cfg(
+                "aws_s3",
+                serde_json::json!({
+                    "sqs_queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/logs",
+                    "endpoint": bad
+                }),
+                vec![],
+            );
+            assert!(
+                SourceConfigService::validate_nanostore_deploy_payload(&s3_ep, None).is_err(),
+                "aws_s3 endpoint must reject {bad}"
+            );
+
+            let sqs_q = sample_cfg("aws_sqs", serde_json::json!({"queue_url": bad}), vec![]);
+            assert!(
+                SourceConfigService::validate_nanostore_deploy_payload(&sqs_q, None).is_err(),
+                "aws_sqs queue_url must reject {bad}"
+            );
+
+            let sqs_ep = sample_cfg(
+                "aws_sqs",
+                serde_json::json!({
+                    "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/logs",
+                    "endpoint": bad
+                }),
+                vec![],
+            );
+            assert!(
+                SourceConfigService::validate_nanostore_deploy_payload(&sqs_ep, None).is_err(),
+                "aws_sqs endpoint must reject {bad}"
+            );
+
+            let gcp_ep = sample_cfg(
+                "gcp_pubsub",
+                serde_json::json!({
+                    "project": "demo-proj",
+                    "subscription": "audit-sub",
+                    "endpoint": bad
+                }),
+                vec![],
+            );
+            assert!(
+                SourceConfigService::validate_nanostore_deploy_payload(&gcp_ep, None).is_err(),
+                "gcp_pubsub endpoint must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn nanostore_gcp_pubsub_accepts_supported_creds_and_rejects_wif_impersonation() {
+        let gcp = sample_cfg(
+            "gcp_pubsub",
+            serde_json::json!({
+                "project": "demo-proj",
+                "subscription": "audit-sub",
+                "endpoint": "https://pubsub.googleapis.com"
+            }),
+            vec![],
+        );
+
+        // 1. No credentials -> GCE/GKE metadata server: accepted.
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&gcp, None).unwrap(),
+            Ok(())
+        );
+
+        // 2. service_account: accepted.
+        let sa_inner = serde_json::json!({
+            "type": "service_account",
+            "project_id": "demo-proj",
+            "private_key_id": "key-1",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n",
+            "client_email": "nano@demo-proj.iam.gserviceaccount.com",
+            "client_id": "123456789",
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+            "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/nano"
+        })
+        .to_string();
+        let sa_creds = serde_json::json!({"credentials_json": sa_inner});
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&gcp, Some(&sa_creds)).unwrap(),
+            Ok(())
+        );
+
+        // 3. authorized_user: accepted.
+        let au_inner = serde_json::json!({
+            "type": "authorized_user",
+            "client_id": "123.apps.googleusercontent.com",
+            "client_secret": "secret-val",
+            "refresh_token": "1//refresh-token"
+        })
+        .to_string();
+        let au_creds = serde_json::json!({"credentials_json": au_inner});
+        assert_eq!(
+            SourceConfigService::validate_nanostore_deploy_payload(&gcp, Some(&au_creds)).unwrap(),
+            Ok(())
+        );
+
+        // 4. external_account (WIF): rejected at deploy time with clear error.
+        let wif_inner = serde_json::json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": "https://sts.googleapis.com/v1/token",
+            "credential_source": {
+                "file": "/var/run/secrets/nano-gcp-wif/token"
+            }
+        })
+        .to_string();
+        let wif_creds = serde_json::json!({"credentials_json": wif_inner});
+        let err = SourceConfigService::validate_nanostore_deploy_payload(&gcp, Some(&wif_creds))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("external_account") && err.to_string().contains("unsupported"),
+            "expected explicit external_account rejection, got: {err}"
+        );
+
+        // 5. impersonated_service_account: rejected at deploy time with clear error.
+        let imp_inner = serde_json::json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@demo-proj.iam.gserviceaccount.com:generateAccessToken",
+            "source_credentials": {
+                "type": "authorized_user",
+                "client_id": "123.apps.googleusercontent.com",
+                "client_secret": "secret-val",
+                "refresh_token": "1//refresh-token"
+            }
+        })
+        .to_string();
+        let imp_creds = serde_json::json!({"credentials_json": imp_inner});
+        let err = SourceConfigService::validate_nanostore_deploy_payload(&gcp, Some(&imp_creds))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("impersonated_service_account")
+                && err.to_string().contains("unsupported"),
+            "expected explicit impersonated_service_account rejection, got: {err}"
+        );
+    }
+}
 
 /// NAN-5147: the hosts a stored credential is presented to, per driver, as
 /// `(field, normalized value)`. Kafka: the broker list (order-, case- and

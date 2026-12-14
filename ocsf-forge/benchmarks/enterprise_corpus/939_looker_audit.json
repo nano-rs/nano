@@ -1,0 +1,26 @@
+{
+  "id": "looker_audit",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Looker Audit",
+  "description": "Google SecOps [LOOKER_AUDIT] (JSON) — Google Cloud Looker system activity and security audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.email_addr",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"lkr-evt-881201\",\"timestamp\":\"2026-11-17T10:05:10.112Z\",\"instance\":\"analytics.corp.example\",\"category\":\"query\",\"name\":\"sql_query_run\",\"user_id\":410,\"user_email\":\"d.patel@corp.example\",\"source_ip\":\"198.51.100.45\",\"model\":\"finance_reporting\",\"explore\":\"quarterly_revenue\",\"dashboard_id\":\"84\",\"query_id\":\"qry-99200\",\"status\":\"success\",\"rows_returned\":14820,\"download_format\":\"csv\",\"message\":\"User exported 14820 rows from quarterly_revenue explore\"}",
+    "{\"event_id\":\"lkr-evt-881202\",\"timestamp\":\"2026-11-17T10:13:28.405Z\",\"instance\":\"analytics.corp.example\",\"category\":\"auth\",\"name\":\"login_success\",\"user_id\":411,\"user_email\":\"m.chen@corp.example\",\"source_ip\":\"198.51.100.52\",\"model\":\"\",\"explore\":\"\",\"dashboard_id\":\"\",\"query_id\":\"qry-99201\",\"status\":\"success\",\"rows_returned\":0,\"download_format\":\"\",\"message\":\"SAML SSO login succeeded for m.chen@corp.example\"}",
+    "{\"event_id\":\"lkr-evt-881203\",\"timestamp\":\"2026-11-17T10:21:55.819Z\",\"instance\":\"analytics.corp.example\",\"category\":\"admin\",\"name\":\"role_assignment_changed\",\"user_id\":412,\"user_email\":\"bi.admin@corp.example\",\"source_ip\":\"10.10.2.18\",\"model\":\"\",\"explore\":\"\",\"dashboard_id\":\"\",\"query_id\":\"qry-99202\",\"status\":\"success\",\"rows_returned\":0,\"download_format\":\"\",\"message\":\"Granted Admin role to temp.analyst@corp.example\"}",
+    "{\"event_id\":\"lkr-evt-881204\",\"timestamp\":\"2026-11-17T10:30:19.221Z\",\"instance\":\"analytics.corp.example\",\"category\":\"query\",\"name\":\"dashboard_download\",\"user_id\":413,\"user_email\":\"k.brooks@corp.example\",\"source_ip\":\"198.51.100.68\",\"model\":\"sales_crm\",\"explore\":\"enterprise_accounts\",\"dashboard_id\":\"112\",\"query_id\":\"qry-99203\",\"status\":\"success\",\"rows_returned\":52000,\"download_format\":\"xlsx\",\"message\":\"Bulk Excel download of enterprise customer account list\"}",
+    "{\"event_id\":\"lkr-evt-881205\",\"timestamp\":\"2026-11-17T10:38:44.604Z\",\"instance\":\"analytics.corp.example\",\"category\":\"auth\",\"name\":\"api_login_failed\",\"user_id\":414,\"user_email\":\"svc_etl@corp.example\",\"source_ip\":\"203.0.113.144\",\"model\":\"\",\"explore\":\"\",\"dashboard_id\":\"\",\"query_id\":\"qry-99204\",\"status\":\"failure\",\"rows_returned\":0,\"download_format\":\"\",\"message\":\"Invalid API client secret supplied from untrusted external IP\"}",
+    "{\"event_id\":\"lkr-evt-881206\",\"timestamp\":\"2026-11-17T10:47:12.908Z\",\"instance\":\"analytics.corp.example\",\"category\":\"schedule\",\"name\":\"scheduled_plan_create\",\"user_id\":415,\"user_email\":\"s.davis@corp.example\",\"source_ip\":\"198.51.100.74\",\"model\":\"hr_analytics\",\"explore\":\"compensation_bands\",\"dashboard_id\":\"204\",\"query_id\":\"qry-99205\",\"status\":\"success\",\"rows_returned\":0,\"download_format\":\"csv\",\"message\":\"Created recurring email schedule to external recipient\"}",
+    "{\"event_id\":\"lkr-evt-881207\",\"timestamp\":\"2026-11-17T10:55:39.331Z\",\"instance\":\"analytics.corp.example\",\"category\":\"admin\",\"name\":\"ip_allowlist_modified\",\"user_id\":416,\"user_email\":\"bi.admin@corp.example\",\"source_ip\":\"10.10.2.18\",\"model\":\"\",\"explore\":\"\",\"dashboard_id\":\"\",\"query_id\":\"qry-99206\",\"status\":\"success\",\"rows_returned\":0,\"download_format\":\"\",\"message\":\"Added CIDR 198.51.100.0/24 to Looker IP allowlist\"}"
+  ]
+}

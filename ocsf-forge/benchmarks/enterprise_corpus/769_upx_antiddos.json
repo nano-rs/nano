@@ -1,0 +1,25 @@
+{
+  "id": "upx_antiddos",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "UPX AntiDDoS",
+  "description": "Google SecOps [UPX_ANTIDDOS] (JSON) — UPX AntiDDoS mitigation incident telemetry JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T10:55:01Z\", \"incident_id\": \"ddos-20261115-001\", \"mitigation_action\": \"scrubbing_active\", \"attack_vector\": \"UDP Amplification\", \"src_ip\": \"198.51.100.150\", \"dst_ip\": \"203.0.113.80\", \"dst_port\": 53, \"protocol\": \"UDP\", \"bps\": 4820000000, \"pps\": 620000, \"severity\": \"critical\", \"status\": \"mitigated\", \"customer_zone\": \"edge-prod\"}",
+    "{\"timestamp\": \"2026-11-15T10:55:29Z\", \"incident_id\": \"ddos-20261115-002\", \"mitigation_action\": \"rate_limited\", \"attack_vector\": \"TCP SYN Flood\", \"src_ip\": \"198.51.100.151\", \"dst_ip\": \"203.0.113.81\", \"dst_port\": 443, \"protocol\": \"TCP\", \"bps\": 1920000000, \"pps\": 310000, \"severity\": \"high\", \"status\": \"mitigated\", \"customer_zone\": \"edge-prod\"}",
+    "{\"timestamp\": \"2026-11-15T10:56:14Z\", \"incident_id\": \"ddos-20261115-003\", \"mitigation_action\": \"blackholed\", \"attack_vector\": \"NTP Reflection\", \"src_ip\": \"192.0.2.152\", \"dst_ip\": \"203.0.113.82\", \"dst_port\": 123, \"protocol\": \"UDP\", \"bps\": 6400000000, \"pps\": 810000, \"severity\": \"critical\", \"status\": \"active\", \"customer_zone\": \"edge-prod\"}",
+    "{\"timestamp\": \"2026-11-15T10:56:48Z\", \"incident_id\": \"ddos-20261115-004\", \"mitigation_action\": \"scrubbing_active\", \"attack_vector\": \"HTTP GET Flood\", \"src_ip\": \"198.51.100.153\", \"dst_ip\": \"203.0.113.80\", \"dst_port\": 80, \"protocol\": \"TCP\", \"bps\": 840000000, \"pps\": 145000, \"severity\": \"high\", \"status\": \"mitigated\", \"customer_zone\": \"edge-prod\"}",
+    "{\"timestamp\": \"2026-11-15T10:57:22Z\", \"incident_id\": \"ddos-20261115-005\", \"mitigation_action\": \"dropped\", \"attack_vector\": \"ICMP Flood\", \"src_ip\": \"198.51.100.154\", \"dst_ip\": \"203.0.113.83\", \"dst_port\": 0, \"protocol\": \"ICMP\", \"bps\": 520000000, \"pps\": 98000, \"severity\": \"medium\", \"status\": \"mitigated\", \"customer_zone\": \"edge-prod\"}",
+    "{\"timestamp\": \"2026-11-15T10:58:08Z\", \"incident_id\": \"ddos-20261115-006\", \"mitigation_action\": \"scrubbing_active\", \"attack_vector\": \"CLDAP Reflection\", \"src_ip\": \"192.0.2.155\", \"dst_ip\": \"203.0.113.81\", \"dst_port\": 389, \"protocol\": \"UDP\", \"bps\": 3200000000, \"pps\": 440000, \"severity\": \"critical\", \"status\": \"mitigated\", \"customer_zone\": \"edge-prod\"}",
+    "{\"timestamp\": \"2026-11-15T10:58:45Z\", \"incident_id\": \"ddos-20261115-007\", \"mitigation_action\": \"cleared\", \"attack_vector\": \"TCP ACK Flood\", \"src_ip\": \"198.51.100.156\", \"dst_ip\": \"203.0.113.80\", \"dst_port\": 443, \"protocol\": \"TCP\", \"bps\": 120000000, \"pps\": 22000, \"severity\": \"low\", \"status\": \"resolved\", \"customer_zone\": \"edge-prod\"}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "tcpwave_ddi",
+  "category": "gsec_w9_security_infra",
+  "vendor": "TCPWave DDI",
+  "description": "Google SecOps [TCPWAVE_DDI] (SYSLOG + JSON, SYSLOG) — TCPWave IPAM/DNS/DHCP DDI syslog-wrapped JSON query and audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003,
+    4004,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:00:05 ddi01.corp.internal tcpwave-ddi: {\"timestamp\":\"2026-11-15T08:00:05Z\",\"service\":\"DNS\",\"client_ip\":\"10.22.5.14\",\"query_name\":\"api.corp.example\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"response_ip\":\"10.12.4.15\",\"view\":\"internal\",\"action\":\"ALLOW\"}",
+    "<134>Nov 16 08:04:18 ddi01.corp.internal tcpwave-ddi: {\"timestamp\":\"2026-11-16T08:04:18Z\",\"service\":\"DNS\",\"client_ip\":\"10.28.4.19\",\"query_name\":\"c2-beacon.bad.example\",\"query_type\":\"A\",\"rcode\":\"NXDOMAIN\",\"response_ip\":\"0.0.0.0\",\"view\":\"internal\",\"action\":\"RPZ_BLOCK\"}",
+    "<134>Nov 17 08:08:31 ddi01.corp.internal tcpwave-ddi: {\"timestamp\":\"2026-11-17T08:08:31Z\",\"service\":\"DNS\",\"client_ip\":\"10.30.1.22\",\"query_name\":\"mail.corp.example\",\"query_type\":\"MX\",\"rcode\":\"NOERROR\",\"response_ip\":\"192.0.2.14\",\"view\":\"external\",\"action\":\"ALLOW\"}",
+    "<134>Nov 18 08:12:44 ddi01.corp.internal tcpwave-ddi: {\"timestamp\":\"2026-11-18T08:12:44Z\",\"service\":\"DHCP\",\"client_ip\":\"10.34.2.55\",\"query_name\":\"wkstn-fin-09.corp.internal\",\"query_type\":\"DHCPACK\",\"rcode\":\"LEASE_GRANTED\",\"response_ip\":\"10.22.5.14\",\"view\":\"corp-lan\",\"action\":\"ALLOW\"}",
+    "<134>Nov 19 08:16:57 ddi01.corp.internal tcpwave-ddi: {\"timestamp\":\"2026-11-19T08:16:57Z\",\"service\":\"DNS\",\"client_ip\":\"10.40.8.23\",\"query_name\":\"exfil-chunk.bad.example\",\"query_type\":\"TXT\",\"rcode\":\"REFUSED\",\"response_ip\":\"0.0.0.0\",\"view\":\"internal\",\"action\":\"RPZ_BLOCK\"}",
+    "<134>Nov 15 08:20:11 ddi01.corp.internal tcpwave-ddi: {\"timestamp\":\"2026-11-15T08:20:11Z\",\"service\":\"IPAM\",\"client_ip\":\"10.44.2.18\",\"query_name\":\"subnet-10.40.0.0/24\",\"query_type\":\"UPDATE\",\"rcode\":\"SUCCESS\",\"response_ip\":\"10.40.8.23\",\"view\":\"admin\",\"action\":\"AUDIT\"}",
+    "<134>Nov 16 08:24:24 ddi01.corp.internal tcpwave-ddi: {\"timestamp\":\"2026-11-16T08:24:24Z\",\"service\":\"DNS\",\"client_ip\":\"10.50.2.14\",\"query_name\":\"sso.corp.example\",\"query_type\":\"AAAA\",\"rcode\":\"NOERROR\",\"response_ip\":\"2001:db8::10\",\"view\":\"internal\",\"action\":\"ALLOW\"}"
+  ]
+}

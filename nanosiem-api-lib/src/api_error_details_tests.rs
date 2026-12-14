@@ -92,3 +92,35 @@ async fn a_missing_source_configuration_is_a_400_with_a_field_error() {
     assert_eq!(body["error"]["details"]["field_errors"][0]["field"], "dispatch_source_config_id");
     assert!(body["error"]["details"]["field_errors"][0]["message"].as_str().unwrap().contains("Kafka"));
 }
+
+/// NANO-SERVER-V / NANO-SERVER-K: transient capacity backpressure is a retryable 503 marked
+/// expected (no Sentry ERROR, no "response failed"), with `Retry-After`; a genuine 500 and a
+/// plain `ServiceUnavailable` (real outage, low disk) stay unmarked.
+#[tokio::test]
+async fn backpressure_503_is_expected_with_retry_after_but_500_is_not() {
+    let response = ApiError::backpressure("scratch quota busy").into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.extensions().get::<ExpectedServerError>().is_some());
+    assert_eq!(
+        response.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+        &DEFAULT_BACKPRESSURE_RETRY_AFTER_SECS.to_string()
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 16_384).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "SERVICE_UNAVAILABLE", "client contract unchanged");
+
+    let internal = ApiError::InternalError("boom".into()).into_response();
+    assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(internal.extensions().get::<ExpectedServerError>().is_none());
+    let outage = ApiError::ServiceUnavailable("disk low".into()).into_response();
+    assert!(outage.extensions().get::<ExpectedServerError>().is_none());
+    assert!(outage.headers().get(axum::http::header::RETRY_AFTER).is_none());
+
+    // View memory busy (core search) is backpressure too.
+    let busy: ApiError = nanosiem_core::SearchError::ViewMemoryBusy {
+        view: "v".into(),
+        waited_ms: 10,
+    }
+    .into();
+    assert!(matches!(busy, ApiError::Backpressure { .. }));
+}

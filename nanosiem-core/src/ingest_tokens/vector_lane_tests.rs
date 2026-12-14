@@ -93,6 +93,7 @@ pub(super) fn stamped_route(route: &str) -> String {
         sha256: "0".repeat(64),
         id: Uuid::parse_str(TOKEN).unwrap(),
         route: route.into(),
+        policy: Default::default(),
     };
     let rendered: Value =
         serde_json::from_str(&super::render_tokens_file(&[entry], false)).unwrap();

@@ -1,0 +1,25 @@
+{
+  "id": "semperis_dsp",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Semperis DSP",
+  "description": "Google SecOps [SEMPERIS_DSP] (SYSLOG) — Semperis Directory Services Protector syslog Active Directory change alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3006,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 13:20:00 dsp01.corp.internal SemperisDSP: Timestamp=\"2026-11-15T13:20:00Z\" EventType=\"ADChange\" Severity=\"High\" Forest=\"corp.internal\" Domain=\"corp.internal\" DC=\"dc01.corp.internal\" Actor=\"CORP\\alice\" ObjectDN=\"CN=Domain Admins,CN=Users,DC=corp,DC=internal\" Attribute=\"member\" Action=\"Add\" SrcIP=\"10.14.2.11\" Status=\"Detected\"",
+    "<134>Nov 15 13:23:00 dsp01.corp.internal SemperisDSP: Timestamp=\"2026-11-15T13:23:00Z\" EventType=\"ADChange\" Severity=\"Medium\" Forest=\"corp.internal\" Domain=\"corp.internal\" DC=\"dc01.corp.internal\" Actor=\"CORP\\bob\" ObjectDN=\"CN=IT_Support,OU=Groups,DC=corp,DC=internal\" Attribute=\"member\" Action=\"Remove\" SrcIP=\"10.14.2.12\" Status=\"Detected\"",
+    "<134>Nov 15 13:26:00 dsp01.corp.internal SemperisDSP: Timestamp=\"2026-11-15T13:26:00Z\" EventType=\"ADChange\" Severity=\"High\" Forest=\"corp.internal\" Domain=\"corp.internal\" DC=\"dc01.corp.internal\" Actor=\"CORP\\carol\" ObjectDN=\"CN=Default Domain Policy,CN=Policies,DC=corp,DC=internal\" Attribute=\"gPCMachineExtensionNames\" Action=\"Modify\" SrcIP=\"10.14.2.13\" Status=\"Detected\"",
+    "<134>Nov 15 13:29:00 dsp01.corp.internal SemperisDSP: Timestamp=\"2026-11-15T13:29:00Z\" EventType=\"ADChange\" Severity=\"Critical\" Forest=\"corp.internal\" Domain=\"corp.internal\" DC=\"dc01.corp.internal\" Actor=\"CORP\\dave\" ObjectDN=\"DC=corp,DC=internal\" Attribute=\"nTSecurityDescriptor\" Action=\"Modify\" SrcIP=\"10.14.2.14\" Status=\"AutoReverted\"",
+    "<134>Nov 15 13:32:00 dsp01.corp.internal SemperisDSP: Timestamp=\"2026-11-15T13:32:00Z\" EventType=\"ADChange\" Severity=\"Low\" Forest=\"corp.internal\" Domain=\"corp.internal\" DC=\"dc01.corp.internal\" Actor=\"CORP\\eve\" ObjectDN=\"CN=alice,OU=Users,DC=corp,DC=internal\" Attribute=\"department\" Action=\"Modify\" SrcIP=\"10.14.2.15\" Status=\"Detected\"",
+    "<134>Nov 15 13:35:00 dsp01.corp.internal SemperisDSP: Timestamp=\"2026-11-15T13:35:00Z\" EventType=\"ADChange\" Severity=\"High\" Forest=\"corp.internal\" Domain=\"corp.internal\" DC=\"dc01.corp.internal\" Actor=\"CORP\\frank\" ObjectDN=\"CN=svc_sql,OU=ServiceAccounts,DC=corp,DC=internal\" Attribute=\"userAccountControl\" Action=\"Modify\" SrcIP=\"10.14.2.16\" Status=\"Detected\"",
+    "<134>Nov 15 13:38:00 dsp01.corp.internal SemperisDSP: Timestamp=\"2026-11-15T13:38:00Z\" EventType=\"ADChange\" Severity=\"Medium\" Forest=\"corp.internal\" Domain=\"corp.internal\" DC=\"dc01.corp.internal\" Actor=\"CORP\\grace\" ObjectDN=\"CN=VPN_Users,OU=Groups,DC=corp,DC=internal\" Attribute=\"member\" Action=\"Add\" SrcIP=\"10.14.2.17\" Status=\"Detected\""
+  ]
+}

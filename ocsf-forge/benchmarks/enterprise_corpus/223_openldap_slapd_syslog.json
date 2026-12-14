@@ -1,0 +1,23 @@
+{
+  "id": "openldap_slapd_syslog",
+  "category": "identity_pam_vault",
+  "vendor": "Openldap Slapd Syslog",
+  "description": "Enterprise identity pam vault telemetry (Syslog prose) for Openldap Slapd Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<166>Nov 28 14:22:01 ldap-01 slapd[1920]: conn=5001 fd=14 ACCEPT from IP=10.20.1.15:51422 (IP=10.20.0.30:636)",
+    "<166>Nov 28 14:22:02 ldap-01 slapd[1920]: conn=5001 op=0 BIND dn=\"uid=alice,ou=people,dc=corp,dc=example,dc=com\" method=128",
+    "<166>Nov 28 14:22:02 ldap-01 slapd[1920]: conn=5001 op=0 RESULT tag=97 err=0 qtime=0.000042 etime=0.001200 text=",
+    "<166>Nov 28 14:22:05 ldap-01 slapd[1920]: conn=5002 fd=15 ACCEPT from IP=192.0.2.88:48811 (IP=10.20.0.30:389)",
+    "<166>Nov 28 14:22:06 ldap-01 slapd[1920]: conn=5002 op=0 BIND dn=\"uid=admin,ou=people,dc=corp,dc=example,dc=com\" method=128",
+    "<164>Nov 28 14:22:06 ldap-01 slapd[1920]: conn=5002 op=0 RESULT tag=97 err=49 qtime=0.000031 etime=0.000950 text=Invalid credentials",
+    "<166>Nov 28 14:22:10 ldap-01 slapd[1920]: conn=5001 op=1 SRCH base=\"ou=groups,dc=corp,dc=example,dc=com\" scope=2 deref=0 filter=\"(memberUid=alice)\""
+  ]
+}

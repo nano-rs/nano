@@ -1,0 +1,24 @@
+{
+  "id": "ibm_tivoli",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "IBM Tivoli",
+  "description": "Google SecOps [IBM_TIVOLI] (JSON, SYSLOG) — IBM Tivoli Monitoring / Netcool situation alert syslog messages",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2001,
+    6002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "<132>Nov 15 20:00:05 tivoli01.corp.internal tivoli-itm: 2026-11-15T20:00:05Z severity=CRITICAL node=db-prod02.corp.internal ip=10.22.5.14 situation=NT_Service_Stopped alert_group=OS_Monitor summary=\"Service MSSQLSERVER entered stopped state\"",
+    "<132>Nov 16 20:10:18 tivoli01.corp.internal tivoli-itm: 2026-11-16T20:10:18Z severity=WARNING node=app-web04.corp.internal ip=10.28.4.19 situation=Linux_CPU_High alert_group=Performance summary=\"Sustained CPU utilization above 95% for 10m\"",
+    "<132>Nov 17 20:20:31 tivoli01.corp.internal tivoli-itm: 2026-11-17T20:20:31Z severity=CRITICAL node=mq-broker01.corp.internal ip=10.30.1.22 situation=MQ_Queue_Depth_Max alert_group=Middleware summary=\"Dead letter queue exceeded 50000 messages\"",
+    "<132>Nov 18 20:30:44 tivoli01.corp.internal tivoli-itm: 2026-11-18T20:30:44Z severity=INFO node=tivoli01.corp.internal ip=10.34.2.55 situation=ITM_Agent_Online alert_group=Agent_Health summary=\"Monitoring agent reconnected after patch reboot\"",
+    "<132>Nov 19 20:40:57 tivoli01.corp.internal tivoli-itm: 2026-11-19T20:40:57Z severity=WARNING node=stor-san02.corp.internal ip=10.40.8.23 situation=Disk_Space_Critical alert_group=Storage summary=\"Mount /var/log reached 92% capacity\"",
+    "<132>Nov 15 20:50:11 tivoli01.corp.internal tivoli-itm: 2026-11-15T20:50:11Z severity=CRITICAL node=ldap-prod01.corp.internal ip=10.44.2.18 situation=Process_Missing alert_group=Identity summary=\"Process slapd not running on directory server\"",
+    "<132>Nov 16 20:01:24 tivoli01.corp.internal tivoli-itm: 2026-11-16T20:01:24Z severity=INFO node=db-prod02.corp.internal ip=10.50.2.14 situation=NT_Service_Started alert_group=OS_Monitor summary=\"Service MSSQLSERVER recovered and running\""
+  ]
+}

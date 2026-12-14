@@ -31,9 +31,13 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
+use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use super::repository::{user_registry_read_source, IdentityRepository, IdentityRepositoryError};
+use super::repository::{
+    clamp_pg_opt_str, clamp_pg_str, pg_select_user_registry, sanitize_pg_groups,
+    user_registry_read_source, IdentityRepository, IdentityRepositoryError, PgUserRegistryRow,
+};
 use super::types::{UserRecordUpsert, UserRegistryRow};
 
 /// Free-text `user_registry` columns a connector row may carry.
@@ -57,8 +61,11 @@ pub const DIRECTORY_TEXT_FIELDS: &[&str] = &[
     "employee_type",
 ];
 
-/// Rows per ClickHouse INSERT.
+/// Rows per ClickHouse INSERT / ID read chunk.
 const CHUNK: usize = 1000;
+
+/// Rows per PostgreSQL multi-row UPDATE chunk (keeps bind params well below 65,535).
+const PG_UPDATE_CHUNK: usize = 500;
 
 /// One canonical directory row from a connector program. `None` / absent
 /// means "not sent": a full row replaces the user's attributes (absent =
@@ -221,6 +228,13 @@ impl FeedDirectory {
         if ids.is_empty() {
             return Ok(out);
         }
+        if !self.repo.has_clickhouse() {
+            let pg_rows = self.repo.pg_fetch_rows_by_id(&self.provider_id, ids).await?;
+            for (k, r) in pg_rows {
+                out.insert(k, UserRegistryRow::from(r));
+            }
+            return Ok(out);
+        }
         let ch = self.repo.ch()?;
         let src = user_registry_read_source();
         for chunk in ids.chunks(CHUNK) {
@@ -243,6 +257,15 @@ impl FeedDirectory {
     }
 
     async fn write(&self, rows: &[UserRecordUpsert]) -> Result<(), DirectoryFeedError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if !self.repo.has_clickhouse() {
+            let mut tx = self.repo.pool().begin().await?;
+            IdentityRepository::pg_upsert_user_rows_in_tx(&mut tx, &self.provider_id, Utc::now(), rows).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         let ch = self.repo.ch()?;
         for chunk in rows.chunks(CHUNK) {
             IdentityRepository::insert_user_rows(ch, &self.provider_id, self.next_version(), chunk).await?;
@@ -268,6 +291,9 @@ impl FeedDirectory {
                 }
             }
         }
+        if !self.repo.has_clickhouse() {
+            return self.pg_upsert(&latest, patch).await;
+        }
         let ids: Vec<String> = latest.iter().map(|r| r.external_id.clone()).collect();
         let existing = self.rows_by_id(&ids).await?;
         let merged: Vec<UserRecordUpsert> =
@@ -276,9 +302,60 @@ impl FeedDirectory {
         Ok(merged.len() as u64)
     }
 
+    /// PostgreSQL-native atomic upsert for a deduplicated page.
+    async fn pg_upsert(&self, latest: &[&DirectoryRow], patch: bool) -> Result<u64, DirectoryFeedError> {
+        let mut ids: Vec<String> = latest.iter().map(|r| r.external_id.clone()).collect();
+        ids.sort();
+        let mut tx = self.repo.pool().begin().await?;
+        let existing = IdentityRepository::pg_fetch_rows_by_id_in_tx(
+            &mut tx,
+            &self.provider_id,
+            &ids,
+            true,
+        )
+        .await?;
+        let merged: Vec<UserRecordUpsert> = latest
+            .iter()
+            .map(|r| merge_over_pg(r, existing.get(&r.external_id), patch))
+            .collect();
+        IdentityRepository::pg_upsert_user_rows_in_tx(&mut tx, &self.provider_id, Utc::now(), &merged).await?;
+        tx.commit().await?;
+        Ok(merged.len() as u64)
+    }
+
     /// Manager references (upn, else email, else username) of stored users,
     /// for rows that name their manager by id.
     pub async fn references(&self, ids: &[String]) -> Result<HashMap<String, String>, DirectoryFeedError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if !self.repo.has_clickhouse() {
+            let mut out = HashMap::with_capacity(ids.len());
+            for chunk in ids.chunks(CHUNK) {
+                let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
+                    sqlx::query_as(
+                        "SELECT external_id, upn, email, username
+                         FROM public.user_registry
+                         WHERE provider_id = $1
+                           AND external_id = ANY($2)
+                           AND account_status IS DISTINCT FROM 'deleted'",
+                    )
+                    .bind(&self.provider_id)
+                    .bind(chunk)
+                    .fetch_all(self.repo.pool())
+                    .await?;
+                for (external_id, upn, email, username) in rows {
+                    if let Some(reference) = [upn, email, username]
+                        .into_iter()
+                        .flatten()
+                        .find(|s| !s.is_empty())
+                    {
+                        out.insert(external_id, reference);
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let rows = self.rows_by_id(ids).await?;
         Ok(rows
             .into_values()
@@ -290,8 +367,15 @@ impl FeedDirectory {
             .collect())
     }
 
-    /// Set `manager_upn` on `(user external_id, manager reference)` pairs.
+    /// Set `manager_upn` (and `manager_display_name` when resolvable in PG mode)
+    /// on `(user external_id, manager reference)` pairs.
     pub async fn set_managers(&self, pairs: &[(String, String)]) -> Result<u64, DirectoryFeedError> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        if !self.repo.has_clickhouse() {
+            return self.pg_set_managers(pairs).await;
+        }
         let ids: Vec<String> = pairs.iter().map(|(u, _)| u.clone()).collect();
         let existing = self.rows_by_id(&ids).await?;
         let rows: Vec<UserRecordUpsert> = pairs
@@ -310,9 +394,160 @@ impl FeedDirectory {
         Ok(rows.len() as u64)
     }
 
+    /// Build a batched PostgreSQL UPDATE for `set_managers` (pure; testable).
+    pub(crate) fn build_pg_set_managers_query(
+        provider_id: &str,
+        updates: &[(String, String, Option<String>, String)],
+    ) -> QueryBuilder<Postgres> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "UPDATE public.user_registry AS u \
+             SET manager_upn = v.manager_upn, \
+                 manager_display_name = v.manager_display_name, \
+                 sync_hash = v.sync_hash, \
+                 last_synced_at = NOW(), \
+                 updated_at = NOW() \
+             FROM (VALUES ",
+        );
+        for (i, (ext_id, mgr_upn, mgr_dn, sync_hash)) in updates.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push("(")
+                .push_bind(clamp_pg_str(ext_id, 256))
+                .push("::text, ")
+                .push_bind(clamp_pg_opt_str(Some(mgr_upn.as_str()), 256))
+                .push("::text, ")
+                .push_bind(clamp_pg_opt_str(mgr_dn.as_deref(), 256))
+                .push("::text, ")
+                .push_bind(clamp_pg_opt_str(Some(sync_hash.as_str()), 64))
+                .push("::text)");
+        }
+        qb.push(
+            ") AS v(external_id, manager_upn, manager_display_name, sync_hash) \
+             WHERE u.provider_id = ",
+        )
+        .push_bind(provider_id)
+        .push(" AND u.external_id = v.external_id");
+        qb
+    }
+
+    async fn pg_set_managers(&self, pairs: &[(String, String)]) -> Result<u64, DirectoryFeedError> {
+        // Later pair wins if a user appears twice in the same batch.
+        let mut deduped: BTreeMap<&str, &str> = BTreeMap::new();
+        for (user, manager) in pairs {
+            deduped.insert(user.as_str(), manager.as_str());
+        }
+        let ids: Vec<String> = deduped.keys().map(|u| (*u).to_string()).collect();
+        let mut mgr_refs_lower: Vec<String> = deduped.values().map(|m| m.to_lowercase()).collect();
+        mgr_refs_lower.sort();
+        mgr_refs_lower.dedup();
+
+        let mut tx = self.repo.pool().begin().await?;
+        let existing = IdentityRepository::pg_fetch_rows_by_id_in_tx(
+            &mut tx,
+            &self.provider_id,
+            &ids,
+            true,
+        )
+        .await?;
+
+        // Best-effort resolve manager display names within the same provider.
+        let mut mgr_display_names: HashMap<String, String> = HashMap::new();
+        for chunk in mgr_refs_lower.chunks(CHUNK) {
+            let mgr_rows: Vec<(Option<String>, Option<String>, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT upn, email, username, display_name
+                     FROM public.user_registry
+                     WHERE provider_id = $1
+                       AND account_status IS DISTINCT FROM 'deleted'
+                       AND (lower(upn) = ANY($2) OR lower(email) = ANY($2) OR lower(username) = ANY($2))",
+                )
+                .bind(&self.provider_id)
+                .bind(chunk)
+                .fetch_all(&mut *tx)
+                .await?;
+            for (upn, email, username, display_name) in mgr_rows {
+                let Some(dn) = display_name.filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                for key in [upn, email, username].into_iter().flatten() {
+                    if !key.is_empty() {
+                        mgr_display_names.entry(key.to_lowercase()).or_insert_with(|| dn.clone());
+                    }
+                }
+            }
+        }
+
+        let mut updates: Vec<(String, String, Option<String>, String)> = Vec::new();
+        for (user, manager) in deduped {
+            let Some(pg_row) = existing.get(user) else {
+                continue;
+            };
+            let existing_mgr_upn = pg_row.manager_upn.as_deref().unwrap_or("");
+            let existing_mgr_dn = pg_row.manager_display_name.as_deref().filter(|s| !s.is_empty());
+            let resolved_mgr_dn = mgr_display_names.get(&manager.to_lowercase()).map(String::as_str);
+            let desired_mgr_dn = resolve_manager_display_name(
+                existing_mgr_upn,
+                existing_mgr_dn,
+                manager,
+                resolved_mgr_dn,
+            );
+            if existing_mgr_upn == manager && existing_mgr_dn == desired_mgr_dn.as_deref() {
+                continue;
+            }
+            let mut up = upsert_from_pg_row(pg_row);
+            up.manager_upn = Some(manager.to_string());
+            up.manager_display_name = desired_mgr_dn.clone();
+            up.sync_hash = hash_of(&up);
+            updates.push((user.to_string(), manager.to_string(), desired_mgr_dn, up.sync_hash));
+        }
+
+        for chunk in updates.chunks(PG_UPDATE_CHUNK) {
+            let mut qb = Self::build_pg_set_managers_query(&self.provider_id, chunk);
+            qb.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(updates.len() as u64)
+    }
+
     /// After a committed full run: tombstone every live user the run did
     /// not return. Returns how many were retired.
     pub async fn retire_absent(&self, seen: &HashSet<String>) -> Result<u64, DirectoryFeedError> {
+        if !self.repo.has_clickhouse() {
+            let affected = if seen.is_empty() {
+                sqlx::query(
+                    "UPDATE public.user_registry
+                     SET account_status = 'deleted',
+                         account_enabled = false,
+                         last_synced_at = NOW(),
+                         updated_at = NOW()
+                     WHERE provider_id = $1
+                       AND account_status IS DISTINCT FROM 'deleted'",
+                )
+                .bind(&self.provider_id)
+                .execute(self.repo.pool())
+                .await?
+                .rows_affected()
+            } else {
+                let seen_vec: Vec<String> = seen.iter().cloned().collect();
+                sqlx::query(
+                    "UPDATE public.user_registry
+                     SET account_status = 'deleted',
+                         account_enabled = false,
+                         last_synced_at = NOW(),
+                         updated_at = NOW()
+                     WHERE provider_id = $1
+                       AND account_status IS DISTINCT FROM 'deleted'
+                       AND NOT (external_id = ANY($2))",
+                )
+                .bind(&self.provider_id)
+                .bind(&seen_vec)
+                .execute(self.repo.pool())
+                .await?
+                .rows_affected()
+            };
+            return Ok(affected);
+        }
         let gone: Vec<UserRecordUpsert> = self
             .live_rows()
             .await?
@@ -335,10 +570,47 @@ impl FeedDirectory {
         self.retire_absent(&HashSet::new()).await
     }
 
+    /// Build a batched PostgreSQL UPDATE for `replace_groups` (pure; testable).
+    pub(crate) fn build_pg_replace_groups_query(
+        provider_id: &str,
+        updates: &[(String, Vec<String>, String)],
+    ) -> QueryBuilder<Postgres> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "UPDATE public.user_registry AS u \
+             SET groups = v.groups, \
+                 sync_hash = v.sync_hash, \
+                 last_synced_at = NOW(), \
+                 updated_at = NOW() \
+             FROM (VALUES ",
+        );
+        for (i, (ext_id, groups, sync_hash)) in updates.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push("(")
+                .push_bind(clamp_pg_str(ext_id, 256))
+                .push("::text, ")
+                .push_bind(sanitize_pg_groups(groups))
+                .push("::text[], ")
+                .push_bind(clamp_pg_opt_str(Some(sync_hash.as_str()), 64))
+                .push("::text)");
+        }
+        qb.push(
+            ") AS v(external_id, groups, sync_hash) \
+             WHERE u.provider_id = ",
+        )
+        .push_bind(provider_id)
+        .push(" AND u.external_id = v.external_id");
+        qb
+    }
+
     /// A complete membership walk: each live user's `groups` becomes what
     /// the walk found for them (sorted, deduped), users it did not name get
     /// none. Returns `(users changed, members not in the directory)`.
     pub async fn replace_groups(&self, groups: &HashMap<String, Vec<String>>) -> Result<(u64, u64), DirectoryFeedError> {
+        if !self.repo.has_clickhouse() {
+            return self.pg_replace_groups(groups).await;
+        }
         let live = self.live_rows().await?;
         let known: HashSet<&str> = live.iter().map(|r| r.external_id.as_str()).collect();
         let unmatched = groups.keys().filter(|m| !known.contains(m.as_str())).count() as u64;
@@ -360,6 +632,42 @@ impl FeedDirectory {
             .collect();
         self.write(&changed).await?;
         Ok((changed.len() as u64, unmatched))
+    }
+
+    async fn pg_replace_groups(&self, groups: &HashMap<String, Vec<String>>) -> Result<(u64, u64), DirectoryFeedError> {
+        let mut tx = self.repo.pool().begin().await?;
+        let live: Vec<PgUserRegistryRow> = sqlx::query_as(pg_select_user_registry!(
+            "WHERE provider_id = $1 AND account_status IS DISTINCT FROM 'deleted' ORDER BY external_id FOR UPDATE"
+        ))
+        .bind(&self.provider_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let known: HashSet<&str> = live.iter().map(|r| r.external_id.as_str()).collect();
+        let unmatched = groups.keys().filter(|m| !known.contains(m.as_str())).count() as u64;
+        let updates: Vec<(String, Vec<String>, String)> = live
+            .iter()
+            .filter_map(|pg_row| {
+                let mut want = groups.get(&pg_row.external_id).cloned().unwrap_or_default();
+                want.sort();
+                want.dedup();
+                let mut have = pg_row.groups.clone().unwrap_or_default();
+                have.sort();
+                (want != have).then(|| {
+                    let mut up = upsert_from_pg_row(pg_row);
+                    up.groups = want.clone();
+                    up.sync_hash = hash_of(&up);
+                    (pg_row.external_id.clone(), want, up.sync_hash)
+                })
+            })
+            .collect();
+
+        for chunk in updates.chunks(PG_UPDATE_CHUNK) {
+            let mut qb = Self::build_pg_replace_groups_query(&self.provider_id, chunk);
+            qb.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok((updates.len() as u64, unmatched))
     }
 }
 
@@ -548,6 +856,186 @@ fn hash_of(up: &UserRecordUpsert) -> String {
     hex::encode(h.finalize())
 }
 
+/// A PostgreSQL `public.user_registry` row as an upsert preserving nullable
+/// `mfa_enabled` fidelity.
+fn upsert_from_pg_row(r: &PgUserRegistryRow) -> UserRecordUpsert {
+    let mut up = upsert_from_row(&UserRegistryRow::from(r));
+    up.mfa_enabled = r.mfa_enabled;
+    up
+}
+
+/// Compute the desired `manager_display_name` when setting `manager_upn` in PG mode:
+/// - If we resolved a display name for `new_upn` in the directory, use it.
+/// - Otherwise preserve `existing_dn` only when `new_upn` matches `existing_upn`
+///   (never carry a previous manager's display name onto a new manager).
+pub(crate) fn resolve_manager_display_name(
+    existing_upn: &str,
+    existing_dn: Option<&str>,
+    new_upn: &str,
+    resolved_dn: Option<&str>,
+) -> Option<String> {
+    if let Some(dn) = resolved_dn.filter(|s| !s.is_empty()) {
+        Some(dn.to_string())
+    } else if existing_upn == new_upn {
+        existing_dn.filter(|s| !s.is_empty()).map(str::to_string)
+    } else {
+        None
+    }
+}
+
+/// Merge a connector [`DirectoryRow`] over an optional PostgreSQL stored row.
+///
+/// Mirrors [`merge`] exactly (patch vs full replace, `deleted` tombstoning,
+/// `keep_manager`, and preserving `groups` when `row.groups.is_none()`) while
+/// additionally preserving PostgreSQL's nullable `mfa_enabled = None` on patch
+/// or tombstone rows that omit `mfa_enabled`.
+pub(crate) fn merge_over_pg(
+    row: &DirectoryRow,
+    existing: Option<&PgUserRegistryRow>,
+    patch: bool,
+) -> UserRecordUpsert {
+    let as_ch = existing.map(UserRegistryRow::from);
+    let mut up = merge(row, as_ch.as_ref(), patch);
+    if let Some(pg) = existing {
+        if pg.mfa_enabled.is_none() && (row.deleted || (patch && row.mfa_enabled.is_none())) {
+            up.mfa_enabled = None;
+            up.sync_hash = hash_of(&up);
+        }
+    }
+    up
+}
+
 #[cfg(test)]
 #[path = "directory_feed_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+
+    fn pg_stored() -> PgUserRegistryRow {
+        PgUserRegistryRow {
+            provider_id: "cfeed_pg".into(),
+            external_id: "u1".into(),
+            username: Some("alice".into()),
+            upn: Some("alice@example.com".into()),
+            email: Some("alice@example.com".into()),
+            display_name: Some("Alice".into()),
+            first_name: Some("Alice".into()),
+            last_name: Some("A".into()),
+            department: Some("Eng".into()),
+            title: Some("SRE".into()),
+            manager_upn: Some("boss@example.com".into()),
+            manager_display_name: Some("Boss".into()),
+            company: None,
+            office_location: None,
+            city: Some("Paris".into()),
+            country: Some("FR".into()),
+            groups: Some(vec!["admins".into()]),
+            account_enabled: Some(true),
+            account_status: Some("active".into()),
+            mfa_enabled: None,
+            last_sign_in_at: DateTime::from_timestamp_millis(1_700_000_000_000),
+            created_in_directory_at: DateTime::from_timestamp_millis(1_600_000_000_000),
+            phone: None,
+            employee_id: Some("42".into()),
+            employee_type: Some("employee".into()),
+            last_synced_at: DateTime::from_timestamp_millis(1_700_000_100_000),
+            sync_hash: Some(String::new()),
+            updated_at: DateTime::from_timestamp_millis(1_700_000_100_000),
+        }
+    }
+
+    #[test]
+    fn merge_over_pg_preserves_null_mfa_and_groups_on_patch() {
+        let mut r = DirectoryRow {
+            external_id: "u1".into(),
+            ..Default::default()
+        };
+        r.text.insert("title".into(), "Principal SRE".into());
+        let up = merge_over_pg(&r, Some(&pg_stored()), true);
+        assert_eq!(up.title.as_deref(), Some("Principal SRE"));
+        assert_eq!(up.department.as_deref(), Some("Eng"));
+        assert_eq!(up.groups, vec!["admins".to_string()]);
+        assert_eq!(up.mfa_enabled, None, "PG NULL mfa_enabled preserved on patch");
+        assert_eq!(up.account_status, "active");
+        assert!(up.account_enabled);
+    }
+
+    #[test]
+    fn merge_over_pg_respects_keep_manager_and_tombstone() {
+        let mut full = DirectoryRow {
+            external_id: "u1".into(),
+            keep_manager: true,
+            account_status: Some("active".into()),
+            ..Default::default()
+        };
+        full.text.insert("upn".into(), "alice@example.com".into());
+        let up = merge_over_pg(&full, Some(&pg_stored()), false);
+        assert_eq!(up.manager_upn.as_deref(), Some("boss@example.com"));
+        assert_eq!(up.department, None, "full replace clears omitted fields");
+        assert_eq!(up.groups, vec!["admins".to_string()], "groups kept when row.groups is None");
+
+        let del = DirectoryRow {
+            external_id: "u1".into(),
+            deleted: true,
+            ..Default::default()
+        };
+        let tomb = merge_over_pg(&del, Some(&pg_stored()), true);
+        assert_eq!(tomb.account_status, "deleted");
+        assert!(!tomb.account_enabled);
+        assert_eq!(tomb.upn.as_deref(), Some("alice@example.com"));
+        assert_eq!(tomb.mfa_enabled, None);
+    }
+
+    #[test]
+    fn build_pg_set_managers_query_updates_manager_columns_for_provider() {
+        let updates = vec![
+            (
+                "u1".into(),
+                "boss@example.com".into(),
+                Some("Boss Name".into()),
+                "a".repeat(64),
+            ),
+            ("u2".into(), "lead@example.com".into(), None, "b".repeat(64)),
+        ];
+        let qb = FeedDirectory::build_pg_set_managers_query("cfeed_pg", &updates);
+        let sql_str = qb.sql();
+        let sql = sql_str.as_str();
+        assert!(sql.starts_with("UPDATE public.user_registry AS u SET manager_upn = v.manager_upn, manager_display_name = v.manager_display_name, sync_hash = v.sync_hash"));
+        assert!(sql.contains("FROM (VALUES ($1::text, $2::text, $3::text, $4::text), ($5::text, $6::text, $7::text, $8::text))"));
+        assert!(sql.contains("WHERE u.provider_id = $9 AND u.external_id = v.external_id"));
+    }
+
+    #[test]
+    fn resolve_manager_display_name_never_carries_stale_name_across_manager_change() {
+        assert_eq!(
+            resolve_manager_display_name("old@co", Some("Old Boss"), "new@co", None),
+            None,
+            "changing manager without resolving new display name must clear stale name"
+        );
+        assert_eq!(
+            resolve_manager_display_name("old@co", Some("Old Boss"), "new@co", Some("New Boss")).as_deref(),
+            Some("New Boss")
+        );
+        assert_eq!(
+            resolve_manager_display_name("same@co", Some("Same Boss"), "same@co", None).as_deref(),
+            Some("Same Boss"),
+            "unchanged manager preserves existing display name when unresolved"
+        );
+    }
+
+    #[test]
+    fn build_pg_replace_groups_query_updates_groups_array_for_provider() {
+        let updates = vec![
+            ("u1".into(), vec!["admins".into(), "secops".into()], "a".repeat(64)),
+            ("u2".into(), vec![], "b".repeat(64)),
+        ];
+        let qb = FeedDirectory::build_pg_replace_groups_query("cfeed_pg", &updates);
+        let sql_str = qb.sql();
+        let sql = sql_str.as_str();
+        assert!(sql.starts_with("UPDATE public.user_registry AS u SET groups = v.groups, sync_hash = v.sync_hash"));
+        assert!(sql.contains("FROM (VALUES ($1::text, $2::text[], $3::text), ($4::text, $5::text[], $6::text))"));
+        assert!(sql.contains("WHERE u.provider_id = $7 AND u.external_id = v.external_id"));
+    }
+}

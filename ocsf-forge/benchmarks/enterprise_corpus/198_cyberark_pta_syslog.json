@@ -1,0 +1,22 @@
+{
+  "id": "cyberark_pta_syslog",
+  "category": "identity_pam_email_devops",
+  "vendor": "Cyberark Pta Syslog",
+  "description": "Enterprise identity pam email devops telemetry (CEF) for Cyberark Pta Syslog [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<131>Nov 28 14:22:01 cyberark-pta-01 CEF:0|CyberArk|PTA|13.2|1|Suspected Credentials Theft|9|rt=1795875721000 suser=CORP\\eve duser=CORP\\svc_ad_admin src=10.20.8.41 dst=10.20.0.10 shost=wkstn-eve.corp.example.com dhost=srv-dc-01.corp.example.com cs1Label=Category cs1=Credentials Theft cs2Label=RiskScore cs2=95 msg=Overpass-the-Hash detected from unmanaged workstation",
+    "<131>Nov 28 14:22:06 cyberark-pta-01 CEF:0|CyberArk|PTA|13.2|2|Golden Ticket Usage Detected|10|rt=1795875726000 suser=CORP\\administrator duser=CORP\\administrator src=10.20.5.33 dst=10.20.0.10 shost=wkstn-diana.corp.example.com dhost=srv-dc-01.corp.example.com cs1Label=Category cs1=Kerberos Attack cs2Label=RiskScore cs2=100 msg=Forged TGT lifetime anomaly observed on Domain Controller",
+    "<132>Nov 28 14:22:11 cyberark-pta-01 CEF:0|CyberArk|PTA|13.2|3|Unmanaged Privileged Access|8|rt=1795875731000 suser=CORP\\charlie duser=root src=10.20.1.18 dst=10.20.3.12 shost=wkstn-charlie.corp.example.com dhost=srv-app-02.corp.example.com cs1Label=Category cs1=Vault Bypass cs2Label=RiskScore cs2=85 msg=Direct SSH login to managed Linux root account bypassing PSM",
+    "<131>Nov 28 14:22:16 cyberark-pta-01 CEF:0|CyberArk|PTA|13.2|4|Kerberoasting Activity Detected|9|rt=1795875736000 suser=CORP\\eve duser=CORP\\svc_mssql src=10.20.8.41 dst=10.20.0.10 shost=wkstn-eve.corp.example.com dhost=srv-dc-01.corp.example.com cs1Label=Category cs1=Kerberos Attack cs2Label=RiskScore cs2=92 msg=High volume of RC4 TGS requests for service accounts",
+    "<132>Nov 28 14:22:21 cyberark-pta-01 CEF:0|CyberArk|PTA|13.2|5|Suspected DCSync Attack|10|rt=1795875741000 suser=CORP\\svc_backup duser=CORP\\krbtgt src=10.20.5.33 dst=10.20.0.10 shost=wkstn-diana.corp.example.com dhost=srv-dc-01.corp.example.com cs1Label=Category cs1=Credentials Theft cs2Label=RiskScore cs2=99 msg=Directory Replication DRSGetNCChanges called from non-DC host",
+    "<132>Nov 28 14:22:26 cyberark-pta-01 CEF:0|CyberArk|PTA|13.2|6|Irregular Access Time for Privileged Account|7|rt=1795875746000 suser=CORP\\bob duser=CORP\\svc_db_prod src=203.0.113.77 dst=10.20.9.20 shost=remote-ext dhost=pg-prod-01.corp.example.com cs1Label=Category cs1=Anomalous Behavior cs2Label=RiskScore cs2=78 msg=Privileged database access outside baseline window"
+  ]
+}

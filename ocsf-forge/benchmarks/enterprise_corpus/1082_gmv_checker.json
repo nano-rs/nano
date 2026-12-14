@@ -1,0 +1,25 @@
+{
+  "id": "gmv_checker",
+  "category": "gsec_w9_security_infra",
+  "vendor": "GMV Checker ATM Security",
+  "description": "Google SecOps [GMV_CHECKER] (SYSLOG, SYSLOG + KV) — GMV Checker ATM security hardening and endpoint key-value syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2004,
+    1007,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 15 23:00:05 atm-checker01.corp.internal gmv-checker: timestamp=2026-11-15T23:00:05Z atm_id=ATM-NYC-0412 src_ip=10.18.2.44 event=USB_DEVICE_BLOCKED severity=HIGH device_class=MassStorage process=explorer.exe action=BLOCKED",
+    "<132>Nov 16 23:06:18 atm-checker01.corp.internal gmv-checker: timestamp=2026-11-16T23:06:18Z atm_id=ATM-BOS-0118 src_ip=10.22.5.14 event=UNSIGNED_EXEC_BLOCKED severity=CRITICAL device_class=Process process=c:\\temp\\dispense.exe action=BLOCKED",
+    "<132>Nov 17 23:12:31 atm-checker01.corp.internal gmv-checker: timestamp=2026-11-17T23:12:31Z atm_id=ATM-CHI-0209 src_ip=10.28.4.19 event=HARD_DISK_INTEGRITY_OK severity=INFO device_class=FIM process=checker_agent.exe action=VERIFIED",
+    "<132>Nov 18 23:18:44 atm-checker01.corp.internal gmv-checker: timestamp=2026-11-18T23:18:44Z atm_id=ATM-NYC-0412 src_ip=10.30.1.22 event=SAFE_DOOR_OPENED severity=MEDIUM device_class=PhysicalSensor process=xfs_mgr.exe action=ALERTED",
+    "<132>Nov 19 23:24:57 atm-checker01.corp.internal gmv-checker: timestamp=2026-11-19T23:24:57Z atm_id=ATM-MIA-0311 src_ip=10.34.2.55 event=NETWORK_PORT_BLOCKED severity=HIGH device_class=Firewall process=cmd.exe action=BLOCKED",
+    "<132>Nov 15 23:30:11 atm-checker01.corp.internal gmv-checker: timestamp=2026-11-15T23:30:11Z atm_id=ATM-DAL-0504 src_ip=10.40.8.23 event=MAINTENANCE_MODE_START severity=INFO device_class=AdminAuth process=technician_ui.exe action=ALLOWED",
+    "<132>Nov 16 23:36:24 atm-checker01.corp.internal gmv-checker: timestamp=2026-11-16T23:36:24Z atm_id=ATM-BOS-0118 src_ip=10.44.2.18 event=REGISTRY_WRITE_DENIED severity=HIGH device_class=RegGuard process=powershell.exe action=BLOCKED"
+  ]
+}

@@ -54,6 +54,9 @@ pub struct RunnerConfig {
     /// G22: the user directory `kind: identity` feeds write into. `None`:
     /// identity feeds fail with [`IDENTITY_UNCONFIGURED`].
     pub identity: Option<Arc<dyn IdentityDirectories>>,
+    /// Optional PostgreSQL pool for durable cross-process auth circuit breaker
+    /// health event publishing/resolution.
+    pub health_pool: Option<sqlx::PgPool>,
 }
 
 impl RunnerConfig {
@@ -72,6 +75,7 @@ impl RunnerConfig {
             ingest,
             health_file: None,
             identity: None,
+            health_pool: None,
         }
     }
 
@@ -93,6 +97,7 @@ pub struct Runner {
     cfg: RunnerConfig,
     budget: Arc<Semaphore>,
     tasks: Mutex<JoinSet<RunRecord>>,
+    auth_circuits: nanosiem_core::system_health::AuthCircuitRegistry,
 }
 
 impl Runner {
@@ -102,7 +107,29 @@ impl Runner {
             store,
             cfg,
             tasks: Mutex::new(JoinSet::new()),
+            auth_circuits: nanosiem_core::system_health::AuthCircuitRegistry::default(),
         })
+    }
+
+    fn feed_credential_fingerprint(feed: &super::feed::FeedDefinition) -> String {
+        let mut pairs: Vec<(&str, &str)> = feed
+            .vendor_credentials
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.expose()))
+            .collect();
+        pairs.sort_unstable_by_key(|(k, _)| *k);
+        let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        if let Some(cid) = feed.credential_id {
+            ctx.update(cid.as_bytes());
+        }
+        ctx.update(b"\0");
+        for (k, v) in pairs {
+            ctx.update(k.as_bytes());
+            ctx.update(b"=");
+            ctx.update(v.as_bytes());
+            ctx.update(b"\0");
+        }
+        hex::encode(&ctx.finish().as_ref()[..16])
     }
 
     /// One scheduling pass: claim what the budget allows and start it. Runs
@@ -212,6 +239,26 @@ impl Runner {
     pub async fn run_claimed(&self, claim: &ClaimedFeed) -> RunRecord {
         let mut rec = RunRecord::started(Utc::now());
         let feed = &claim.feed;
+        let circuit_key = format!("connector:{}", feed.feed_id);
+        let cred_fp = Self::feed_credential_fingerprint(feed);
+        if let nanosiem_core::system_health::AuthCircuitDecision::Blocked {
+            retry_after_secs,
+            consecutive_failures,
+            last_status_code,
+            ..
+        } = self.auth_circuits.allow_request(&circuit_key, Utc::now(), Some(cred_fp.as_str()))
+        {
+            let msg = format!(
+                "connector auth circuit open after {consecutive_failures} consecutive HTTP {} failures (retry in {retry_after_secs}s); rotate credential to resume immediately",
+                last_status_code.unwrap_or(401)
+            );
+            let mut out = self.close(claim, rec, None, Some(msg));
+            let cooldown_next = Utc::now() + ChronoDuration::seconds(retry_after_secs as i64);
+            if cooldown_next > out.next_run_at {
+                out.next_run_at = cooldown_next;
+            }
+            return out;
+        }
         let spec = match prepare(claim) {
             Ok(s) => s,
             Err(e) => return self.close(claim, rec, None, Some(e)),
@@ -244,8 +291,25 @@ impl Runner {
         rec.rejected_events = sink.stats.rejected_events.load(Ordering::SeqCst);
         rec.last_receipt = sink.stats.last_receipt.lock().expect("receipt").clone();
         let lease_lost = fenced.lost.load(Ordering::SeqCst) > 0;
+        let now = Utc::now();
+        let circuit_key = format!("connector:{}", feed.feed_id);
+        let cred_fp = Self::feed_credential_fingerprint(feed);
+        let health_pool = self
+            .cfg
+            .health_pool
+            .clone()
+            .or_else(nanosiem_core::system_health::global_health_pool);
         match result {
             Ok(Ok(out)) => {
+                let closed = self.auth_circuits.record_success(&circuit_key, now, Some(cred_fp.as_str()));
+                if let Some(ref pool) = health_pool {
+                    nanosiem_core::system_health::resolve_auth_circuit_if_closed(
+                        pool,
+                        &circuit_key,
+                        closed,
+                    )
+                    .await;
+                }
                 rec.pages = out.pages;
                 rec.requests = out.requests;
                 rec.dropped_duplicates = out.dropped_duplicates;
@@ -253,10 +317,59 @@ impl Runner {
                 self.close(claim, rec, Some(&spec), None)
             }
             Ok(Err(e)) => {
+                let err_str = e.to_string();
+                let auth_status = match &e {
+                    EngineError::Upstream { status, .. }
+                        if nanosiem_core::system_health::is_auth_status_code(*status) =>
+                    {
+                        Some(*status)
+                    }
+                    EngineError::Auth(_) => Some(401),
+                    _ => super::hec::credential_refusal_in(&err_str)
+                        .map(|_| 401)
+                        .or_else(|| {
+                            nanosiem_core::system_health::extract_auth_status_from_error(&err_str)
+                        }),
+                };
                 rec.status = failure_status(&mut rec, &e, lease_lost);
-                self.close(claim, rec, Some(&spec), Some(e.to_string()))
+                let mut closed = self.close(claim, rec, Some(&spec), Some(err_str.clone()));
+                if let Some(status_code) = auth_status {
+                    let outcome = self.auth_circuits.record_auth_failure(
+                        &circuit_key,
+                        &format!("Connector {} ({})", feed.name, feed.connector),
+                        status_code,
+                        &err_str,
+                        now,
+                        Some(cred_fp.as_str()),
+                    );
+                    if let Some(ref pool) = health_pool {
+                        nanosiem_core::system_health::publish_auth_circuit_if_opened(
+                            pool,
+                            &self.auth_circuits,
+                            &circuit_key,
+                            &outcome,
+                            "connector_runner",
+                        )
+                        .await;
+                    }
+                    if matches!(
+                        outcome,
+                        nanosiem_core::system_health::AuthFailureOutcome::CircuitOpened { .. }
+                    ) {
+                        let cooldown_next = now
+                            + ChronoDuration::from_std(self.auth_circuits.config().cooldown)
+                                .unwrap_or(ChronoDuration::minutes(15));
+                        if cooldown_next > closed.next_run_at {
+                            closed.next_run_at = cooldown_next;
+                        }
+                    }
+                } else {
+                    self.auth_circuits.record_non_auth_error(&circuit_key, now);
+                }
+                closed
             }
             Err(_) => {
+                self.auth_circuits.record_non_auth_error(&circuit_key, now);
                 rec.status = RunStatus::Timeout;
                 self.close(claim, rec, Some(&spec), Some(format!("run exceeded its {} s backstop", backstop.as_secs())))
             }
@@ -313,8 +426,25 @@ impl Runner {
             members_unmatched = s.members_unmatched.load(Ordering::SeqCst),
             "identity feed run delivered"
         );
+        let now = Utc::now();
+        let circuit_key = format!("connector:{}", feed.feed_id);
+        let cred_fp = Self::feed_credential_fingerprint(feed);
+        let health_pool = self
+            .cfg
+            .health_pool
+            .clone()
+            .or_else(nanosiem_core::system_health::global_health_pool);
         match result {
             Ok(Ok(out)) => {
+                let closed = self.auth_circuits.record_success(&circuit_key, now, Some(cred_fp.as_str()));
+                if let Some(ref pool) = health_pool {
+                    nanosiem_core::system_health::resolve_auth_circuit_if_closed(
+                        pool,
+                        &circuit_key,
+                        closed,
+                    )
+                    .await;
+                }
                 directory.finished(true, None, duration_ms, rows).await;
                 rec.pages = out.pages;
                 rec.requests = out.requests;
@@ -323,11 +453,55 @@ impl Runner {
             }
             Ok(Err(e)) => {
                 let message = e.to_string();
+                let auth_status = match &e {
+                    EngineError::Upstream { status, .. }
+                        if nanosiem_core::system_health::is_auth_status_code(*status) =>
+                    {
+                        Some(*status)
+                    }
+                    EngineError::Auth(_) => Some(401),
+                    _ => nanosiem_core::system_health::extract_auth_status_from_error(&message),
+                };
                 directory.finished(false, Some(&truncate(&message, 1000)), duration_ms, rows).await;
                 rec.status = failure_status(&mut rec, &e, lease_lost);
-                self.close(claim, rec, Some(&spec), Some(message))
+                let mut closed = self.close(claim, rec, Some(&spec), Some(message.clone()));
+                if let Some(status_code) = auth_status {
+                    let outcome = self.auth_circuits.record_auth_failure(
+                        &circuit_key,
+                        &format!("Identity connector {} ({})", feed.name, feed.connector),
+                        status_code,
+                        &message,
+                        now,
+                        Some(cred_fp.as_str()),
+                    );
+                    if let Some(ref pool) = health_pool {
+                        nanosiem_core::system_health::publish_auth_circuit_if_opened(
+                            pool,
+                            &self.auth_circuits,
+                            &circuit_key,
+                            &outcome,
+                            "connector_runner",
+                        )
+                        .await;
+                    }
+                    if matches!(
+                        outcome,
+                        nanosiem_core::system_health::AuthFailureOutcome::CircuitOpened { .. }
+                    ) {
+                        let cooldown_next = now
+                            + ChronoDuration::from_std(self.auth_circuits.config().cooldown)
+                                .unwrap_or(ChronoDuration::minutes(15));
+                        if cooldown_next > closed.next_run_at {
+                            closed.next_run_at = cooldown_next;
+                        }
+                    }
+                } else {
+                    self.auth_circuits.record_non_auth_error(&circuit_key, now);
+                }
+                closed
             }
             Err(_) => {
+                self.auth_circuits.record_non_auth_error(&circuit_key, now);
                 let message = format!("run exceeded its {} s backstop", backstop.as_secs());
                 directory.finished(false, Some(&message), duration_ms, rows).await;
                 rec.status = RunStatus::Timeout;

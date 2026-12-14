@@ -1,0 +1,23 @@
+{
+  "id": "arraynetworks_sslvpn_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Array Networks SSL VPN",
+  "description": "Google SecOps [ARRAYNETWORKS_VPN] (SYSLOG + KV) — Array Networks AG SSL VPN authentication and tunnel syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ag-vpn-01.corp.example.com ArrayAG: time=\"2026-11-28T14:22:01Z\" module=\"AAA\" event=\"VPN_LOGIN\" user=\"alice\" realm=\"CORP-LDAP\" src_ip=\"198.51.100.44\" assigned_ip=\"10.20.90.15\" action=\"ALLOW\" status=\"Success\" session_id=\"ag-990111\"",
+    "<132>Nov 28 14:22:07 ag-vpn-01.corp.example.com ArrayAG: time=\"2026-11-28T14:22:07Z\" module=\"AAA\" event=\"VPN_LOGIN_FAIL\" user=\"bob\" realm=\"CORP-LDAP\" src_ip=\"203.0.113.77\" assigned_ip=\"0.0.0.0\" action=\"DENY\" status=\"Failure\" session_id=\"ag-990112\"",
+    "<134>Nov 28 14:22:13 ag-vpn-01.corp.example.com ArrayAG: time=\"2026-11-28T14:22:13Z\" module=\"L3VPN\" event=\"TUNNEL_UP\" user=\"carol\" realm=\"CORP-SAML\" src_ip=\"198.51.100.18\" assigned_ip=\"10.20.90.18\" action=\"ALLOW\" status=\"Success\" session_id=\"ag-990113\"",
+    "<132>Nov 28 14:22:19 ag-vpn-02.corp.example.com ArrayAG: time=\"2026-11-28T14:22:19Z\" module=\"AAA\" event=\"MFA_FAIL\" user=\"eve\" realm=\"CORP-RADIUS\" src_ip=\"192.0.2.88\" assigned_ip=\"0.0.0.0\" action=\"DENY\" status=\"Failure\" session_id=\"ag-990114\"",
+    "<134>Nov 28 14:22:25 ag-vpn-02.corp.example.com ArrayAG: time=\"2026-11-28T14:22:25Z\" module=\"AAA\" event=\"VPN_LOGOUT\" user=\"dave\" realm=\"CORP-LDAP\" src_ip=\"198.51.100.25\" assigned_ip=\"10.20.90.25\" action=\"LOGOUT\" status=\"Success\" session_id=\"ag-990115\"",
+    "<134>Nov 28 14:22:31 ag-vpn-01.corp.example.com ArrayAG: time=\"2026-11-28T14:22:31Z\" module=\"AAA\" event=\"VPN_LOGIN\" user=\"frank\" realm=\"CORP-SAML\" src_ip=\"198.51.100.61\" assigned_ip=\"10.20.90.31\" action=\"ALLOW\" status=\"Success\" session_id=\"ag-990116\"",
+    "<132>Nov 28 14:22:38 ag-vpn-02.corp.example.com ArrayAG: time=\"2026-11-28T14:22:38Z\" module=\"AAA\" event=\"ACCOUNT_LOCKED\" user=\"guest01\" realm=\"CORP-LDAP\" src_ip=\"203.0.113.199\" assigned_ip=\"0.0.0.0\" action=\"DENY\" status=\"Locked\" session_id=\"ag-990117\""
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "zero_networks",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Zero Networks",
+  "description": "Google SecOps [ZERO_NETWORKS] (JSON) — Zero Networks Segment microsegmentation and JIT MFA JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T11:15:01Z\", \"activityId\": \"zn-8849100\", \"activityType\": \"NetworkBlocked\", \"sourceAsset\": \"wkstn-eng-14.corp.internal\", \"sourceIp\": \"10.18.2.14\", \"sourcePort\": 53901, \"destinationAsset\": \"dc01.corp.internal\", \"destinationIp\": \"10.18.0.10\", \"destinationPort\": 3389, \"protocol\": \"TCP\", \"action\": \"BLOCK\", \"ruleName\": \"JIT-RDP-Required\", \"user\": \"corp\\\\mchen\", \"mfaRequired\": true}",
+    "{\"timestamp\": \"2026-11-15T11:15:29Z\", \"activityId\": \"zn-8849101\", \"activityType\": \"NetworkAllowed\", \"sourceAsset\": \"wkstn-eng-14.corp.internal\", \"sourceIp\": \"10.18.2.14\", \"sourcePort\": 54120, \"destinationAsset\": \"git01.corp.internal\", \"destinationIp\": \"10.18.1.20\", \"destinationPort\": 443, \"protocol\": \"TCP\", \"action\": \"ALLOW\", \"ruleName\": \"Allow-Internal-Git\", \"user\": \"corp\\\\mchen\", \"mfaRequired\": false}",
+    "{\"timestamp\": \"2026-11-15T11:16:14Z\", \"activityId\": \"zn-8849102\", \"activityType\": \"NetworkBlocked\", \"sourceAsset\": \"wkstn-fin-09.corp.internal\", \"sourceIp\": \"10.18.3.19\", \"sourcePort\": 51804, \"destinationAsset\": \"srv-erp01.corp.internal\", \"destinationIp\": \"10.18.4.15\", \"destinationPort\": 445, \"protocol\": \"TCP\", \"action\": \"BLOCK\", \"ruleName\": \"Block-Lateral-SMB\", \"user\": \"corp\\\\alvarez\", \"mfaRequired\": true}",
+    "{\"timestamp\": \"2026-11-15T11:16:48Z\", \"activityId\": \"zn-8849103\", \"activityType\": \"MfaApproved\", \"sourceAsset\": \"wkstn-ops-02.corp.internal\", \"sourceIp\": \"10.18.2.50\", \"sourcePort\": 59011, \"destinationAsset\": \"srv-prod01.corp.internal\", \"destinationIp\": \"10.18.5.10\", \"destinationPort\": 22, \"protocol\": \"TCP\", \"action\": \"ALLOW\", \"ruleName\": \"JIT-SSH-Approved\", \"user\": \"corp\\\\netadmin\", \"mfaRequired\": true}",
+    "{\"timestamp\": \"2026-11-15T11:17:22Z\", \"activityId\": \"zn-8849104\", \"activityType\": \"NetworkBlocked\", \"sourceAsset\": \"wkstn-hr-04.corp.internal\", \"sourceIp\": \"10.18.6.12\", \"sourcePort\": 49120, \"destinationAsset\": \"dc02.corp.internal\", \"destinationIp\": \"10.18.0.11\", \"destinationPort\": 5985, \"protocol\": \"TCP\", \"action\": \"BLOCK\", \"ruleName\": \"Block-WinRM-Unauth\", \"user\": \"corp\\\\mgarcia\", \"mfaRequired\": true}",
+    "{\"timestamp\": \"2026-11-15T11:18:08Z\", \"activityId\": \"zn-8849105\", \"activityType\": \"NetworkAllowed\", \"sourceAsset\": \"srv-web01.corp.internal\", \"sourceIp\": \"10.18.1.10\", \"sourcePort\": 52811, \"destinationAsset\": \"srv-db01.corp.internal\", \"destinationIp\": \"10.18.4.10\", \"destinationPort\": 5432, \"protocol\": \"TCP\", \"action\": \"ALLOW\", \"ruleName\": \"Web-To-DB-Segment\", \"user\": \"corp\\\\svc_web\", \"mfaRequired\": false}",
+    "{\"timestamp\": \"2026-11-15T11:18:45Z\", \"activityId\": \"zn-8849106\", \"activityType\": \"NetworkBlocked\", \"sourceAsset\": \"wkstn-sales-07.corp.internal\", \"sourceIp\": \"10.18.7.22\", \"sourcePort\": 55410, \"destinationAsset\": \"backup01.corp.internal\", \"destinationIp\": \"10.18.8.10\", \"destinationPort\": 3389, \"protocol\": \"TCP\", \"action\": \"BLOCK\", \"ruleName\": \"Protect-Backup-Tier\", \"user\": \"corp\\\\rjohnson\", \"mfaRequired\": true}"
+  ]
+}

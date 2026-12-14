@@ -1,0 +1,23 @@
+{
+  "id": "silverpeak_sdwan_cef",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Silverpeak Sdwan CEF",
+  "description": "Enterprise firewalls ngfw network telemetry (CEF) for Silverpeak Sdwan CEF [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ec-hq-01 CEF:0|SilverPeak|EdgeConnect|9.3.2|FLOW_ALLOW|Zone Firewall Allow|3|rt=1795875721000 src=10.20.1.15 spt=51422 dst=198.51.100.44 dpt=443 proto=TCP act=Allow in=1220 out=4800 suser=alice cs1Label=Overlay cs1=CorpWAN cs2Label=SrcZone cs2=LAN cs3Label=DstZone cs3=Internet dvchost=ec-hq-01.corp.example.com",
+    "<132>Nov 28 14:22:05 ec-hq-01 CEF:0|SilverPeak|EdgeConnect|9.3.2|FLOW_DENY|Zone Firewall Deny|7|rt=1795875725000 src=203.0.113.77 spt=44100 dst=198.51.100.10 dpt=22 proto=TCP act=Deny in=60 out=0 suser=unknown cs1Label=Overlay cs1=Default cs2Label=SrcZone cs2=Internet cs3Label=DstZone cs3=DMZ dvchost=ec-hq-01.corp.example.com",
+    "<134>Nov 28 14:22:10 ec-branch-02 CEF:0|SilverPeak|EdgeConnect|9.3.2|FLOW_ALLOW|Zone Firewall Allow|3|rt=1795875730000 src=10.20.2.25 spt=53011 dst=10.20.0.53 dpt=53 proto=UDP act=Allow in=96 out=192 suser=dave cs1Label=Overlay cs1=CorpWAN cs2Label=SrcZone cs2=BranchLAN cs3Label=DstZone cs3=HQ-Core dvchost=ec-branch-02.corp.example.com",
+    "<132>Nov 28 14:22:15 ec-branch-02 CEF:0|SilverPeak|EdgeConnect|9.3.2|FLOW_DENY|Zone Firewall Deny|7|rt=1795875735000 src=10.20.5.33 spt=49880 dst=10.20.9.5 dpt=445 proto=TCP act=Deny in=120 out=0 suser=diana cs1Label=Overlay cs1=CorpWAN cs2Label=SrcZone cs2=BranchLAN cs3Label=DstZone cs3=DB-Zone dvchost=ec-branch-02.corp.example.com",
+    "<134>Nov 28 14:22:20 ec-hq-01 CEF:0|SilverPeak|EdgeConnect|9.3.2|FLOW_ALLOW|Zone Firewall Allow|3|rt=1795875740000 src=10.20.1.25 spt=55210 dst=198.51.100.88 dpt=8443 proto=TCP act=Allow in=2048 out=8192 suser=bob cs1Label=Overlay cs1=SaaS-Breakout cs2Label=SrcZone cs2=LAN cs3Label=DstZone cs3=Internet dvchost=ec-hq-01.corp.example.com",
+    "<132>Nov 28 14:22:25 ec-hq-01 CEF:0|SilverPeak|EdgeConnect|9.3.2|IDS_DROP|SD-WAN IPS Block|9|rt=1795875745000 src=10.20.8.41 spt=50100 dst=203.0.113.199 dpt=8080 proto=TCP act=Drop in=420 out=0 suser=eve cs1Label=Overlay cs1=Internet-Breakout cs2Label=SrcZone cs2=LAN cs3Label=DstZone cs3=Internet dvchost=ec-hq-01.corp.example.com",
+    "<134>Nov 28 14:22:30 ec-hq-01 CEF:0|SilverPeak|EdgeConnect|9.3.2|FLOW_ALLOW|Zone Firewall Allow|3|rt=1795875750000 src=10.20.3.12 spt=47210 dst=10.20.9.20 dpt=5432 proto=TCP act=Allow in=4096 out=16384 suser=svc_app cs1Label=Overlay cs1=CorpWAN cs2Label=SrcZone cs2=AppZone cs3Label=DstZone cs3=DB-Zone dvchost=ec-hq-01.corp.example.com"
+  ]
+}

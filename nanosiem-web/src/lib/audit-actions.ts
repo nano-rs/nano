@@ -4,6 +4,51 @@
 // page), so "all" is a sentinel that maps to an absent filter.
 export const ALL_FILTER = '__all__';
 
+// Audit source subsystems for filtering (matches every AuditSource variant in nanosiem-core)
+export const AUDIT_SOURCES = [
+  { value: ALL_FILTER, label: 'All Sources' },
+  { value: 'search', label: 'Search' },
+  { value: 'auth', label: 'Authentication' },
+  { value: 'detection', label: 'Detection' },
+  { value: 'user', label: 'User Management' },
+  { value: 'case', label: 'Cases' },
+  { value: 'dashboard', label: 'Dashboards' },
+  { value: 'notebook', label: 'Notebooks' },
+  { value: 'alert', label: 'Alerts' },
+  { value: 'apikey', label: 'API Keys' },
+  { value: 'role', label: 'Roles' },
+  { value: 'group', label: 'Groups' },
+  { value: 'log_source', label: 'Log Sources' },
+  { value: 'source_config', label: 'Source Configs' },
+  { value: 'source_scope', label: 'Source Scopes' },
+  { value: 'enrichment', label: 'Enrichment' },
+  { value: 'custom_enrichment', label: 'Custom Enrichment' },
+  { value: 'agent_enrichment', label: 'Agent Enrichment' },
+  { value: 'oidc', label: 'OIDC' },
+  { value: 'identity', label: 'Identity Providers' },
+  { value: 'parser_repo', label: 'Parser Repos' },
+  { value: 'rule_repo', label: 'Rule Repos' },
+  { value: 'playbook', label: 'Playbooks' },
+  { value: 'playbook_repo', label: 'Playbook Repos' },
+  { value: 'marketplace', label: 'Marketplace' },
+  { value: 'session', label: 'Sessions' },
+  { value: 'settings', label: 'System Settings' },
+  { value: 'tuning', label: 'Auto-Tuning' },
+  { value: 'credentials', label: 'Credentials' },
+  { value: 'query_library', label: 'Query Library' },
+  { value: 'hunt', label: 'Hunts' },
+  { value: 'risk', label: 'Risk' },
+  { value: 'lookup', label: 'Lookup Tables' },
+  { value: 'gdpr', label: 'GDPR' },
+  { value: 'audit', label: 'Audit' },
+  { value: 'report', label: 'Reports' },
+  { value: 'artifact', label: 'Artifacts' },
+  { value: 'webhook', label: 'Webhooks' },
+  { value: 'storage', label: 'Storage' },
+  { value: 'ingest', label: 'Ingestion' },
+  { value: 'mitre', label: 'MITRE ATT&CK' },
+];
+
 // Friendly labels for common actions. The Action filter lists every action
 // the server has recorded (GET /api/audit/actions, NAN-5324); these only
 // supply nicer labels and a baseline when that list is unavailable.

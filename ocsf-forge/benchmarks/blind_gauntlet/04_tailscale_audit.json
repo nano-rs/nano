@@ -1,0 +1,31 @@
+{
+  "id": "04_tailscale_audit",
+  "vendor": "Tailscale",
+  "source_hint": "tailscale_blind",
+  "description": "Tailscale Configuration Audit Logs — CRUD API operations (CREATE/UPDATE/DELETE) across ACL, auth keys, and nodes with actor/target objects.",
+  "semantic_assertions": {
+    "expected_classes": [6003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["USER", "TAGGED_NODE"],
+      "metadata.original_event_uid": ["node_101", "key_991"]
+    },
+    "expected_activities": [
+      {"raw_contains": "\"action\":\"CREATE\"", "activity_id": 1},
+      {"raw_contains": "\"action\":\"UPDATE\"", "activity_id": 3},
+      {"raw_contains": "\"action\":\"DELETE\"", "activity_id": 4}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.60,
+    "min_coverage_live": 0.70,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"id\":\"ts_evt_01\",\"timestamp\":\"2026-11-30T20:20:01Z\",\"origin\":\"ADMIN_CONSOLE\",\"action\":\"CREATE\",\"actor\":{\"id\":\"u_1001\",\"type\":\"USER\",\"loginName\":\"dan@nano.example\",\"displayName\":\"Dan Lussier\"},\"target\":{\"id\":\"key_991\",\"name\":\"prod-ci-authkey\",\"type\":\"API_KEY\",\"property\":\"auth_key\"},\"tailnet\":\"nano.example\",\"src_ip\":\"203.0.113.18\",\"user_agent\":\"Mozilla/5.0\",\"eventDetails\":\"Created reusable ephemeral auth key\"}",
+    "{\"id\":\"ts_evt_02\",\"timestamp\":\"2026-11-30T20:20:02Z\",\"origin\":\"ADMIN_CONSOLE\",\"action\":\"UPDATE\",\"actor\":{\"id\":\"u_1001\",\"type\":\"USER\",\"loginName\":\"dan@nano.example\",\"displayName\":\"Dan Lussier\"},\"target\":{\"id\":\"acl_policy\",\"name\":\"policy.hujson\",\"type\":\"ACL\",\"property\":\"ssh\"},\"tailnet\":\"nano.example\",\"src_ip\":\"203.0.113.18\",\"user_agent\":\"Mozilla/5.0\",\"eventDetails\":\"Updated Tailscale SSH access rules\"}",
+    "{\"id\":\"ts_evt_03\",\"timestamp\":\"2026-11-30T20:20:03Z\",\"origin\":\"API\",\"action\":\"DELETE\",\"actor\":{\"id\":\"u_1002\",\"type\":\"USER\",\"loginName\":\"elena@nano.example\",\"displayName\":\"Elena Rostova\"},\"target\":{\"id\":\"node_101\",\"name\":\"staging-worker-09\",\"type\":\"NODE\",\"property\":\"device\"},\"tailnet\":\"nano.example\",\"src_ip\":\"198.51.100.112\",\"user_agent\":\"tailscale-api-client/1.76\",\"eventDetails\":\"Deleted inactive staging node\"}",
+    "{\"id\":\"ts_evt_04\",\"timestamp\":\"2026-11-30T20:20:04Z\",\"origin\":\"API\",\"action\":\"CREATE\",\"actor\":{\"id\":\"u_1002\",\"type\":\"USER\",\"loginName\":\"elena@nano.example\",\"displayName\":\"Elena Rostova\"},\"target\":{\"id\":\"node_102\",\"name\":\"prod-exit-01\",\"type\":\"NODE\",\"property\":\"routes\"},\"tailnet\":\"nano.example\",\"src_ip\":\"198.51.100.112\",\"user_agent\":\"tailscale-cli/1.76\",\"eventDetails\":\"Approved subnet routes 10.20.0.0/16\"}",
+    "{\"id\":\"ts_evt_05\",\"timestamp\":\"2026-11-30T20:20:05Z\",\"origin\":\"ADMIN_CONSOLE\",\"action\":\"UPDATE\",\"actor\":{\"id\":\"u_1003\",\"type\":\"USER\",\"loginName\":\"marcus@nano.example\",\"displayName\":\"Marcus Vance\"},\"target\":{\"id\":\"dns_cfg\",\"name\":\"magicdns\",\"type\":\"DNS\",\"property\":\"nameservers\"},\"tailnet\":\"nano.example\",\"src_ip\":\"192.0.2.211\",\"user_agent\":\"Mozilla/5.0\",\"eventDetails\":\"Updated split DNS nameservers\"}",
+    "{\"id\":\"ts_evt_06\",\"timestamp\":\"2026-11-30T20:20:06Z\",\"origin\":\"ADMIN_CONSOLE\",\"action\":\"DELETE\",\"actor\":{\"id\":\"u_1001\",\"type\":\"USER\",\"loginName\":\"dan@nano.example\",\"displayName\":\"Dan Lussier\"},\"target\":{\"id\":\"key_991\",\"name\":\"prod-ci-authkey\",\"type\":\"API_KEY\",\"property\":\"auth_key\"},\"tailnet\":\"nano.example\",\"src_ip\":\"203.0.113.18\",\"user_agent\":\"Mozilla/5.0\",\"eventDetails\":\"Revoked auth key key_991\"}"
+  ]
+}

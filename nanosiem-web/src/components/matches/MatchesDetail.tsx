@@ -1,54 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // NAN-483 — detail pane for the Matches tab.
-// Ports design-ref/shadcn/matches-detail.jsx. Sections that the mockup ties to
-// synthetic data (predicate breakdown, entity MFA/dept metadata, "recent
-// activity for this entity") render "STUB" chips so they surface in review.
+// Ports design-ref/shadcn/matches-detail.jsx. Evidence (events + entity
+// context) leads; the parsed rule conditions follow, collapsed when long.
 
 import { Term } from '@/components/ui/term';
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Check, ListFilter, Search, FileText } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import {
+  ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronRight, History, ListFilter, Search, FileText,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { absTime, extractAction, extractEventTime, eventEntityLabel, entityNoun, relTime, topActions, meanTimeToDetect, type MatchView } from './helpers';
+import {
+  absTime, extractAction, extractEventTime, eventEntityLabel, entityNoun, eventWindowLabel, relTime, topActions,
+  meanTimeToDetect, DISPOSITION_LABELS, type MatchDispositionValue, type MatchView,
+} from './helpers';
 import { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider } from '@/components/ui/tooltip';
 import { LatencyPill } from './LatencyPill';
 import { EventViewer } from './EventViewer';
-import { useIdentityUserLookup, useRulePredicates } from '@/hooks/use-api';
+import {
+  useIdentityUserLookup, useMarkMatchReviewed, useRulePredicates, useSetMatchDisposition, useUnmarkMatchReviewed,
+} from '@/hooks/use-api';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
-import { buildMultiFieldFilter, type SchemaProfileId, type SemanticField } from '@/lib/schema-fields';
+import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
+import type { DetectionMatch, Predicate, RulePredicatesResponse } from '@/lib/api/types';
 import type { MatchEntity } from './helpers';
-import { nplQuotedBody } from '@/lib/npl-quote';
-
-// Build an nPL query that filters on a specific entity, on the indexed entity
-// columns rather than the message body.
-//
-// NAN-1656: emit ONLY the ACTIVE schema profile's real columns — OR-ing the
-// inactive profile's names resolves them to unindexed `ext` JSON lookups and
-// defeats the bloom index (a 7-day full scan on Saturn). NAN-4903: the columns
-// come from the profile-aware field map.
-const ENTITY_QUERY_CONCEPTS: Partial<Record<MatchEntity['type'], readonly SemanticField[]>> = {
-  user: ['user'],
-  role: ['user'],
-  service: ['user'],
-  host: ['host', 'destHost'],
-  ip: ['srcIp', 'destIp'],
-};
-
-function entitySearchQuery(entity: MatchEntity, profile: SchemaProfileId): string | null {
-  const raw = (entity.raw || entity.label || '').trim();
-  if (!raw) return null;
-  // NAN-2184: double backslashes and strip `"` — nPL has no `\"` escape.
-  const escaped = nplQuotedBody(raw);
-  // ARN-style identifiers (CloudTrail) round-trip through user_identity.arn.
-  if ((entity.type === 'user' || entity.type === 'role' || entity.type === 'service') && raw.startsWith('arn:')) {
-    return `user_identity.arn="${escaped}"`;
-  }
-  const concepts = ENTITY_QUERY_CONCEPTS[entity.type];
-  // Fall back to a free-text search on the raw value.
-  if (!concepts) return `"${escaped}"`;
-  return buildMultiFieldFilter(profile, concepts, raw);
-}
+import { isUnresolvedEntity } from './search-query';
+import { entitySearchQuery, isIdentityType } from './entity-query';
 
 // Lightweight hook — fires one /api/search call per entity for the entity
 // activity card. Returns `null` while loading so the cell can show a `—`
@@ -109,6 +88,7 @@ function useEntityActivity7d(entity: MatchEntity | null): {
 function useEntityRecentActivity(entity: MatchEntity | null): {
   events: Array<Record<string, unknown>>;
   loading: boolean;
+  query: string | null;
 } {
   const [events, setEvents] = useState<Array<Record<string, unknown>>>([]);
   const [loading, setLoading] = useState(false);
@@ -138,7 +118,8 @@ function useEntityRecentActivity(entity: MatchEntity | null): {
         // Top-10 list only — no histogram rendered, so skip the histogram
         // companion (its GROUP BY forces a full 7-day scan).
         skip_histogram: true,
-        table_view: true,
+        // No `table_view`: the row label reads OCSF `api.operation`,
+        // `activity_name`, `metadata.log_source`, … which it prunes away.
       })
       .then((res) => {
         if (cancelled) return;
@@ -154,7 +135,7 @@ function useEntityRecentActivity(entity: MatchEntity | null): {
       cancelled = true;
     };
   }, [queryStr]);
-  return { events, loading };
+  return { events, loading, query: queryStr };
 }
 
 // Severity dot — colors mirror SEV_META in helpers but compact (no label).
@@ -171,9 +152,30 @@ function SeverityDot({ severity }: { severity?: string }) {
 
 // Recent activity card — top 10 most-recent /api/search hits matching the
 // entity over the last 7 days. Each row is timestamp + action + severity dot,
-// 24px tall to match the density cookbook.
+// 24px tall to match the density cookbook; a row opens Search on the entity
+// around that event.
+const RECENT_PIVOT_PAD_MS = 5 * 60_000;
+
+function recentRowLabel(e: Record<string, unknown>): string {
+  const action = extractAction(e);
+  if (action) return action;
+  const src = e['metadata.log_source'] ?? (e.metadata as Record<string, unknown> | undefined)?.log_source ?? e.source_type;
+  return typeof src === 'string' && src.trim() ? src : 'event';
+}
+
 function RecentActivityCard({ view }: { view: MatchView }) {
-  const { events, loading } = useEntityRecentActivity(view.entity);
+  const navigate = useNavigate();
+  const unresolved = isUnresolvedEntity(view.entity);
+  const { events, loading, query } = useEntityRecentActivity(unresolved ? null : view.entity);
+  const openAt = (t: Date | undefined) => {
+    if (!query) return;
+    const params = new URLSearchParams({ q: query });
+    if (t) {
+      params.set('start', new Date(t.getTime() - RECENT_PIVOT_PAD_MS).toISOString());
+      params.set('end', new Date(t.getTime() + RECENT_PIVOT_PAD_MS).toISOString());
+    }
+    navigate(`/search#${params.toString()}`);
+  };
   return (
     <div className="rounded-md border border-border/70 overflow-hidden bg-card">
       <div className="px-2.5 py-1.5 border-b border-border/60 flex items-center gap-2">
@@ -186,32 +188,39 @@ function RecentActivityCard({ view }: { view: MatchView }) {
           </span>
         )}
       </div>
-      {loading && events.length === 0 ? (
+      {unresolved ? (
+        <div className="p-2 text-[10.5px] text-muted-foreground leading-[1.5]">
+          No entity to query recent activity for.
+        </div>
+      ) : loading && events.length === 0 ? (
         <div className="p-2 text-[10.5px] text-muted-foreground/70 leading-[1.5]">
           Loading recent activity…
         </div>
       ) : events.length === 0 ? (
         <div className="p-2 text-[10.5px] text-muted-foreground leading-[1.5]">
-          No other matches for this entity in the last 7 days.
+          No recent events for this entity in the last 7 days.
         </div>
       ) : (
         <ul className="p-1 flex flex-col">
           {events.map((e, i) => {
             const t = extractEventTime(e);
-            const action = extractAction(e) || (typeof e['source_type'] === 'string' ? (e['source_type'] as string) : 'event');
+            const action = recentRowLabel(e);
             const sev = typeof e['severity'] === 'string' ? (e['severity'] as string) : undefined;
             const id = typeof e['id'] === 'string' ? (e['id'] as string) : `re_${i}`;
             return (
-              <li
-                key={id}
-                className="h-6 flex items-center gap-2 px-1.5 rounded hover:bg-foreground/5"
-                title={t ? `${t.toISOString().replace('T', ' ').slice(0, 19)} UTC` : undefined}
-              >
-                <SeverityDot severity={sev} />
-                <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0 w-[56px]">
-                  {t ? relTime(t) : '—'}
-                </span>
-                <span className="font-mono text-[11px] text-foreground truncate">{action}</span>
+              <li key={id}>
+                <button
+                  type="button"
+                  onClick={() => openAt(t)}
+                  className="w-full h-6 flex items-center gap-2 px-1.5 rounded text-left hover:bg-foreground/5"
+                  title={t ? `${t.toISOString().replace('T', ' ').slice(0, 19)} UTC · open in search` : 'Open in search'}
+                >
+                  <SeverityDot severity={sev} />
+                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0 w-[56px]">
+                    {t ? relTime(t) : '—'}
+                  </span>
+                  <span className="font-mono text-[11px] text-foreground truncate">{action}</span>
+                </button>
               </li>
             );
           })}
@@ -254,14 +263,18 @@ function Chip({
 // match produced a ~12,000px scrolling wall of dots.
 const SWIMLANE_MAX_IPS = 12;
 
+type ResolveEntityType = (fieldName: string) => string | undefined;
+
 function EventTimeline({
   view,
   onEventHover,
   hoveredEventId,
+  resolveEntityType,
 }: {
   view: MatchView;
   onEventHover: (id: string | null) => void;
   hoveredEventId: string | null;
+  resolveEntityType?: ResolveEntityType;
 }) {
   const first = view.firstSeen.getTime();
   const last = view.lastSeen.getTime();
@@ -274,14 +287,31 @@ function EventTimeline({
   const entityCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const e of view.events) {
-      const label = eventEntityLabel(e) || '—';
+      const label = eventEntityLabel(e, resolveEntityType) || '—';
       counts.set(label, (counts.get(label) || 0) + 1);
     }
     return counts;
-  }, [view.events]);
+  }, [view.events, resolveEntityType]);
+  const timedCount = useMemo(
+    () => view.events.filter((e) => extractEventTime(e) !== undefined).length,
+    [view.events],
+  );
 
   const noun = entityNoun(view.entity.type);
   const useSwimLanes = entityCounts.size <= SWIMLANE_MAX_IPS;
+
+  if (timedCount === 0) {
+    return (
+      <div className="rounded-md border border-border/70 px-2.5 py-1.5 flex items-center gap-2 bg-card">
+        <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+          Event timeline
+        </span>
+        <span className="font-mono text-[10.5px] text-muted-foreground">
+          No event timestamps available for timeline
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -307,6 +337,7 @@ function EventTimeline({
           entities={Array.from(entityCounts.keys())}
           onEventHover={onEventHover}
           hoveredEventId={hoveredEventId}
+          resolveEntityType={resolveEntityType}
         />
       ) : (
         <EventTimelineDensity view={view} entityCounts={entityCounts} noun={noun} />
@@ -320,11 +351,13 @@ function EventTimelineSwimLanes({
   entities,
   onEventHover,
   hoveredEventId,
+  resolveEntityType,
 }: {
   view: MatchView;
   entities: string[];
   onEventHover: (id: string | null) => void;
   hoveredEventId: string | null;
+  resolveEntityType?: ResolveEntityType;
 }) {
   const first = view.firstSeen.getTime();
   const last = view.lastSeen.getTime();
@@ -366,7 +399,7 @@ function EventTimelineSwimLanes({
             const t = extractEventTime(e);
             if (!t) return null;
             const x = ((t.getTime() - first) / range) * 100;
-            const label = eventEntityLabel(e);
+            const label = eventEntityLabel(e, resolveEntityType);
             const y = entityRow(label) * rowH + rowH / 2 - 3;
             const raw = e as Record<string, unknown>;
             const eventId = typeof raw.id === 'string' ? raw.id : `ev_${i}`;
@@ -402,7 +435,7 @@ function EventTimelineSwimLanes({
   );
 }
 
-function EventTimelineDensity({
+export function EventTimelineDensity({
   view,
   entityCounts,
   noun,
@@ -500,7 +533,7 @@ function EventTimelineDensity({
         </div>
         {tailCount > 0 && (
           <div className="mt-1.5 font-mono text-[10px] text-muted-foreground">
-            + {tailCount.toLocaleString()} more IP{tailCount !== 1 ? 's' : ''}
+            + {tailCount.toLocaleString()} more {noun}{tailCount !== 1 ? 's' : ''}
           </div>
         )}
       </div>
@@ -550,17 +583,42 @@ interface EntityContextProps {
   view: MatchView;
 }
 
+const dim = (text: string) => <span className="text-muted-foreground/60">{text}</span>;
+
 function EntityContext({ view }: EntityContextProps) {
-  const { count, loading } = useEntityActivity7d(view.entity);
-  // Identity lookup — only fires for user-type entities. Returns null when no
-  // identity provider is linked or the username doesn't match a directory record.
-  const isUser = view.entity.type === 'user';
-  const identityQuery = isUser ? view.entity.raw || view.entity.label : null;
+  const unresolved = isUnresolvedEntity(view.entity);
+  const { count, loading } = useEntityActivity7d(unresolved ? null : view.entity);
+  // Identity lookup — user / role / service subjects only. Returns null when no
+  // identity provider is linked or the value doesn't match a directory record.
+  const isIdentity = isIdentityType(view.entity.type);
+  const identityQuery = isIdentity && !unresolved ? view.entity.raw || view.entity.label : null;
   const { data: identity, loading: identityLoading } = useIdentityUserLookup(identityQuery);
 
-  const otherMatches = (() => {
-    if (loading) return <span className="text-muted-foreground/50">—</span>;
-    if (count === null) return <span className="text-muted-foreground/50">unavailable</span>;
+  const header = (
+    <div className="px-2.5 py-1.5 border-b border-border/60 flex items-center gap-2">
+      <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+        Entity
+      </span>
+    </div>
+  );
+
+  if (unresolved) {
+    return (
+      <div className="rounded-md border border-border/70 overflow-hidden bg-card">
+        {header}
+        <div className="p-2.5 flex flex-col gap-1">
+          <span className="text-[11.5px] text-foreground font-medium">Unresolved entity</span>
+          <span className="text-[10.5px] text-muted-foreground leading-[1.5]">
+            No entity value was returned for this match&apos;s group key.
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const events7d = (() => {
+    if (loading) return dim('—');
+    if (count === null) return dim('unavailable');
     if (count === 0) return <span className="text-muted-foreground/70">none</span>;
     return (
       <span className="font-mono tabular-nums">
@@ -574,47 +632,55 @@ function EntityContext({ view }: EntityContextProps) {
     value: string | boolean | undefined,
     kind: 'text' | 'bool',
   ): React.ReactNode => {
-    if (!isUser) return <span className="text-muted-foreground/50">n/a</span>;
-    if (identityLoading) return <span className="text-muted-foreground/50">—</span>;
-    if (!identity) return <span className="text-muted-foreground/60">no directory record</span>;
+    if (identityLoading) return dim('—');
+    if (!identity) return dim('no directory record');
     if (kind === 'bool') {
-      if (typeof value !== 'boolean') return <span className="text-muted-foreground/60">unknown</span>;
+      if (typeof value !== 'boolean') return dim('unknown');
       return (
         <span className={cn('font-mono', value ? 'text-[var(--success)]' : 'text-[var(--warning)]')}>
           {value ? 'yes' : 'no'}
         </span>
       );
     }
-    if (typeof value !== 'string' || !value.trim()) {
-      return <span className="text-muted-foreground/60">—</span>;
-    }
+    if (typeof value !== 'string' || !value.trim()) return dim('—');
     return <span>{value}</span>;
   };
 
-  const items: Array<{ label: string; value: React.ReactNode; mono?: boolean }> = [
-    { label: 'Identifier', value: view.entity.raw || view.entity.label, mono: true },
+  const items: Array<{ label: string; value: React.ReactNode; mono?: boolean; title?: string }> = [
+    { label: 'Identifier', value: view.entity.raw || view.entity.label, mono: true, title: view.entity.raw || view.entity.label },
     { label: 'Type', value: view.entity.type },
-    { label: 'Department', value: renderIdentityField(identity?.department, 'text') },
-    { label: 'Other matches (7d)', value: otherMatches },
-    { label: 'MFA enabled', value: renderIdentityField(identity?.mfa_enabled, 'bool') },
-    { label: 'Last activity', value: view.detectedAt.toISOString().slice(11, 19), mono: true },
   ];
+  if (isIdentity) {
+    items.push(
+      { label: 'Department', value: renderIdentityField(identity?.department, 'text') },
+      { label: 'MFA enabled', value: renderIdentityField(identity?.mfa_enabled, 'bool') },
+    );
+  }
+  if (view.countries.length > 0) {
+    items.push({ label: 'Country', value: view.countries.join(', '), mono: true, title: view.countries.join(', ') });
+  }
+  if (view.asns.length > 0) {
+    items.push({ label: 'ASN', value: view.asns.join(', '), mono: true, title: view.asns.join(', ') });
+  }
+  const windowLabel = eventWindowLabel(view.firstSeen, view.lastSeen);
+  items.push(
+    { label: 'Event window', value: windowLabel, mono: true, title: windowLabel },
+    { label: 'Events (7d)', value: events7d },
+  );
+
   return (
     <div className="rounded-md border border-border/70 overflow-hidden bg-card">
-      <div className="px-2.5 py-1.5 border-b border-border/60 flex items-center gap-2">
-        <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-          Entity
-        </span>
-      </div>
+      {header}
       <div className="p-2 flex flex-col gap-[3px]">
         {items.map((it) => (
           <div key={it.label} className="flex items-baseline gap-2 px-1 py-[2px]">
-            <span className="font-mono text-[10px] text-muted-foreground w-[130px] shrink-0">{it.label}</span>
+            <span className="font-mono text-[10px] text-muted-foreground w-[96px] shrink-0">{it.label}</span>
             <span
               className={cn(
                 'text-[11px] flex-1 truncate',
                 it.mono ? 'font-mono text-foreground' : 'text-foreground',
               )}
+              title={it.title}
             >
               {it.value}
             </span>
@@ -625,31 +691,93 @@ function EntityContext({ view }: EntityContextProps) {
   );
 }
 
-// NAN-501 — Rule conditions card backed by GET /api/rules/{id}/predicates.
-function RuleConditionsCard({ data }: { data: import('@/lib/api/types').RulePredicatesResponse | null }) {
-  // Loading: show skeletal header with the spinner-equivalent dim text.
-  if (!data) {
-    return (
-      <div className="rounded-lg border border-border overflow-hidden bg-card">
-        <div className="px-3 py-2 flex items-center gap-2 border-b border-border">
-          <Check className="w-3.5 h-3.5 text-success" strokeWidth={2} />
-          <span className="font-mono text-[11px] text-foreground font-semibold">Rule conditions</span>
-          <span className="ml-auto font-mono text-[10.5px] text-muted-foreground">parsing…</span>
-        </div>
-        <div className="p-3 text-[11px] text-muted-foreground/70">Loading conditions…</div>
+// Above this many conditions the card starts collapsed: the evidence above it
+// is what an analyst triages first.
+const CONDITIONS_COLLAPSE_AT = 4;
+
+function ConditionsShell({
+  status,
+  children,
+}: {
+  status: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-lg border border-border overflow-hidden bg-card">
+      <div className="px-3 py-2 flex items-center gap-2 border-b border-border">
+        <span className="font-mono text-[11px] text-foreground font-semibold">
+          <Term id="rule-condition">Rule conditions</Term>
+        </span>
+        <span className="ml-auto font-mono text-[10.5px] text-muted-foreground">{status}</span>
       </div>
+      {children}
+    </div>
+  );
+}
+
+function PipelineChips({ stages }: { stages: RulePredicatesResponse['pipe_stages'] }) {
+  if (stages.length === 0) return null;
+  return (
+    <div className="px-3 py-2 border-t border-border flex items-start gap-1.5 flex-wrap">
+      <span className="h-[18px] inline-flex items-center font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+        Pipeline
+      </span>
+      {stages.map((stage, i) => (
+        <span
+          key={`stage-${i}-${stage.command}`}
+          className="inline-flex min-w-0 max-w-full items-start gap-1 min-h-[18px] px-1.5 py-[2px] rounded-sm font-mono text-[10px] leading-[14px] font-medium"
+          style={{
+            background: 'color-mix(in srgb, var(--primary) 12%, transparent)',
+            color: 'var(--primary)',
+          }}
+          title={stage.args || stage.command}
+        >
+          <span className="shrink-0">{stage.command}</span>
+          {stage.args && (
+            <span className="min-w-0 whitespace-normal break-words text-foreground/70">
+              {stage.args}
+            </span>
+          )}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+// NAN-501 — Rule conditions card backed by GET /api/rules/{id}/predicates.
+export function RuleConditionsCard({
+  data,
+  loading = false,
+  error = null,
+}: {
+  data: RulePredicatesResponse | null;
+  loading?: boolean;
+  error?: { message?: string } | null;
+}) {
+  const [openOverride, setOpenOverride] = useState<boolean | null>(null);
+
+  if (!data) {
+    if (error || !loading) {
+      return (
+        <ConditionsShell status="unavailable">
+          <div className="p-3 text-[11px] text-muted-foreground">
+            Rule conditions could not be loaded{error?.message ? `: ${error.message}` : '.'} The rule logic
+            tab still shows the full query.
+          </div>
+        </ConditionsShell>
+      );
+    }
+    return (
+      <ConditionsShell status="parsing…">
+        <div className="p-3 text-[11px] text-muted-foreground/70">Loading conditions…</div>
+      </ConditionsShell>
     );
   }
 
   // Parser failed — fall back to the raw query.
   if (!data.parsed) {
     return (
-      <div className="rounded-lg border border-border overflow-hidden bg-card">
-        <div className="px-3 py-2 flex items-center gap-2 border-b border-border">
-          <Check className="w-3.5 h-3.5 text-success" strokeWidth={2} />
-          <span className="font-mono text-[11px] text-foreground font-semibold">Rule conditions</span>
-          <span className="ml-auto font-mono text-[10.5px] text-muted-foreground">parser unavailable</span>
-        </div>
+      <ConditionsShell status="parser unavailable">
         <div className="p-3">
           <pre className="font-mono text-[11px] text-foreground whitespace-pre-wrap break-all">
             {data.raw_query}
@@ -660,23 +788,45 @@ function RuleConditionsCard({ data }: { data: import('@/lib/api/types').RulePred
             </div>
           )}
         </div>
-      </div>
+      </ConditionsShell>
     );
   }
 
+  const n = data.predicates.length;
+  const stages = data.pipe_stages.length;
+  const collapsible = n > CONDITIONS_COLLAPSE_AT;
+  const open = !collapsible || (openOverride ?? false);
+  const summary = (
+    <>
+      {n} condition{n !== 1 ? 's' : ''}
+      {stages > 0 && <> · {stages} stage{stages !== 1 ? 's' : ''}</>}
+    </>
+  );
+
   return (
     <div className="rounded-lg border border-border overflow-hidden bg-card">
-      <div className="px-3 py-2 flex items-center gap-2 border-b border-border">
-        <Check className="w-3.5 h-3.5 text-success" strokeWidth={2} />
-        <span className="font-mono text-[11px] text-foreground font-semibold"><Term id="rule-condition">Rule conditions</Term></span>
-        <span className="ml-auto font-mono text-[10.5px] text-muted-foreground">
-          {data.predicates.length} condition{data.predicates.length !== 1 ? 's' : ''}
-          {data.pipe_stages.length > 0 && (
-            <> · {data.pipe_stages.length} stage{data.pipe_stages.length !== 1 ? 's' : ''}</>
-          )}
-        </span>
-      </div>
-      {data.predicates.length === 0 ? (
+      {collapsible ? (
+        <button
+          type="button"
+          onClick={() => setOpenOverride(!open)}
+          aria-expanded={open}
+          className="w-full px-3 py-2 flex items-center gap-2 text-left hover:bg-foreground/[0.03] border-b border-border"
+        >
+          {open
+            ? <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
+            : <ChevronRight className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />}
+          <span className="font-mono text-[11px] text-foreground font-semibold">Rule conditions</span>
+          <span className="font-mono text-[10.5px] text-muted-foreground">· {summary}</span>
+          <span className="ml-auto font-mono text-[10px] text-muted-foreground">{open ? 'hide' : 'show'}</span>
+        </button>
+      ) : (
+        <div className="px-3 py-2 flex items-center gap-2 border-b border-border">
+          <Check className="w-3.5 h-3.5 text-success" strokeWidth={1.5} />
+          <span className="font-mono text-[11px] text-foreground font-semibold"><Term id="rule-condition">Rule conditions</Term></span>
+          <span className="ml-auto font-mono text-[10.5px] text-muted-foreground">{summary}</span>
+        </div>
+      )}
+      {open && (n === 0 ? (
         <div className="p-3 text-[11px] text-muted-foreground">
           No conditions found before the first pipe, so the rule may match every event it reads.
         </div>
@@ -690,32 +840,8 @@ function RuleConditionsCard({ data }: { data: import('@/lib/api/types').RulePred
             />
           ))}
         </div>
-      )}
-      {data.pipe_stages.length > 0 && (
-        <div className="px-3 py-2 border-t border-border flex items-start gap-1.5 flex-wrap">
-          <span className="h-[18px] inline-flex items-center font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-            Pipeline
-          </span>
-          {data.pipe_stages.map((stage, i) => (
-            <span
-              key={`stage-${i}-${stage.command}`}
-              className="inline-flex min-w-0 max-w-full items-start gap-1 min-h-[18px] px-1.5 py-[2px] rounded-sm font-mono text-[10px] leading-[14px] font-medium"
-              style={{
-                background: 'color-mix(in srgb, var(--primary) 12%, transparent)',
-                color: 'var(--primary)',
-              }}
-              title={stage.args || stage.command}
-            >
-              <span className="shrink-0">{stage.command}</span>
-              {stage.args && (
-                <span className="min-w-0 whitespace-normal break-words text-foreground/70">
-                  {stage.args}
-                </span>
-              )}
-            </span>
-          ))}
-        </div>
-      )}
+      ))}
+      <PipelineChips stages={data.pipe_stages} />
     </div>
   );
 }
@@ -724,12 +850,17 @@ function PredicateRow({
   predicate,
   first,
 }: {
-  predicate: import('@/lib/api/types').Predicate;
+  predicate: Predicate;
   first: boolean;
 }) {
   const { kind, field, operator, value, values, negated, connector } = predicate;
+  const depth = Math.max(0, Math.min(predicate.group_depth ?? 0, 6));
   return (
-    <div className="flex items-center gap-2 text-[11px] py-[2px]">
+    <div
+      className={cn('flex items-center gap-2 text-[11px] py-[2px]', depth > 0 && 'border-l border-border pl-2')}
+      style={depth > 0 ? { marginLeft: depth * 12 } : undefined}
+      data-group-depth={depth}
+    >
       <span className="font-mono text-[9.5px] uppercase tracking-[0.1em] text-muted-foreground w-[36px] shrink-0 text-right">
         {first ? '' : connector || ''}
       </span>
@@ -770,6 +901,86 @@ function PredicateRow({
   );
 }
 
+const DISPOSITION_TONE: Record<MatchDispositionValue, 'neutral' | 'warn' | 'bad' | 'good'> = {
+  unclassified: 'neutral',
+  true_positive: 'bad',
+  false_positive: 'warn',
+  benign: 'good',
+};
+
+const DISPOSITION_ORDER: MatchDispositionValue[] = ['unclassified', 'true_positive', 'false_positive', 'benign'];
+
+/** Review toggle + disposition selector for one match (needs `detections:edit`). */
+function TriageControls({
+  view,
+  reviewed,
+  disposition,
+  onChange,
+}: {
+  view: MatchView;
+  reviewed: boolean;
+  disposition: MatchDispositionValue;
+  onChange: (patch: Partial<DetectionMatch>) => void;
+}) {
+  const { toast } = useToast();
+  const { mutate: markReviewed, loading: marking } = useMarkMatchReviewed();
+  const { mutate: unmarkReviewed, loading: unmarking } = useUnmarkMatchReviewed();
+  const { mutate: setDisposition, loading: classifying } = useSetMatchDisposition();
+  const busy = marking || unmarking || classifying;
+
+  const toggleReviewed = async () => {
+    try {
+      const res = reviewed ? await unmarkReviewed(view.id) : await markReviewed(view.id);
+      onChange({ reviewed: res.reviewed, reviewed_at: res.reviewed_at ?? undefined });
+      toast({ title: res.reviewed ? 'Match marked reviewed' : 'Review cleared' });
+    } catch {
+      toast({ title: 'Could not update review', description: 'The match was not changed.', variant: 'destructive' });
+    }
+  };
+
+  const classify = async (next: MatchDispositionValue) => {
+    if (next === disposition) return;
+    try {
+      await setDisposition({ id: view.id, disposition: next });
+      onChange({ disposition: next });
+      toast({ title: `Disposition: ${DISPOSITION_LABELS[next]}` });
+    } catch {
+      toast({ title: 'Could not set disposition', description: 'The match was not changed.', variant: 'destructive' });
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={toggleReviewed}
+        disabled={busy}
+        aria-pressed={reviewed}
+        className={cn(
+          'h-7 px-2 rounded-md border text-[11px] font-medium flex items-center gap-1.5 disabled:opacity-50',
+          reviewed
+            ? 'border-[color-mix(in_srgb,var(--success)_40%,transparent)] text-[var(--success)] hover:bg-foreground/5'
+            : 'border-border text-foreground hover:bg-foreground/5',
+        )}
+      >
+        <Check className="w-3 h-3" strokeWidth={1.5} />
+        {reviewed ? 'Reviewed' : 'Mark reviewed'}
+      </button>
+      <select
+        aria-label="Disposition"
+        value={disposition}
+        disabled={busy}
+        onChange={(e) => classify(e.target.value as MatchDispositionValue)}
+        className="h-7 px-1.5 rounded-md border border-border bg-background text-[11px] font-mono text-foreground disabled:opacity-50"
+      >
+        {DISPOSITION_ORDER.map((d) => (
+          <option key={d} value={d}>{DISPOSITION_LABELS[d]}</option>
+        ))}
+      </select>
+    </>
+  );
+}
+
 export interface MatchesDetailProps {
   view: MatchView | null;
   alertGenerated: boolean;
@@ -780,6 +991,12 @@ export interface MatchesDetailProps {
   /** Detection rule id, used for parsed-predicate fetch (NAN-501). */
   ruleId?: string;
   ruleName?: string;
+  /** `detections:edit` — shows the review / disposition controls. */
+  canEdit?: boolean;
+  /** A review or disposition change landed; the page refreshes its lists. */
+  onMatchMutated?: (id: string, patch: Partial<DetectionMatch>) => void;
+  /** Profile-aware entity classifier for the timeline lanes (NAN-1296). */
+  resolveEntityType?: ResolveEntityType;
 }
 
 export function MatchesDetail({
@@ -791,12 +1008,22 @@ export function MatchesDetail({
   onRunRuleQuery,
   ruleId,
   ruleName,
+  canEdit = false,
+  onMatchMutated,
+  resolveEntityType,
 }: MatchesDetailProps) {
   const [hoveredEventId, setHoveredEventId] = useState<string | null>(null);
   const matchMttd = useMemo(() => (view ? meanTimeToDetect([view]) : null), [view]);
   // NAN-501 — parsed predicates for the Rule conditions card.
-  const { data: predicatesData } = useRulePredicates(ruleId);
-  const isReviewed = !!view?.raw.reviewed;
+  const { data: predicatesData, loading: predicatesLoading, error: predicatesError } = useRulePredicates(ruleId);
+
+  // Local triage state follows the selected match and any page refresh.
+  const [reviewed, setReviewed] = useState(!!view?.raw.reviewed);
+  const [disposition, setDisposition] = useState<MatchDispositionValue>(view?.disposition ?? 'unclassified');
+  useEffect(() => {
+    setReviewed(!!view?.raw.reviewed);
+    setDisposition(view?.disposition ?? 'unclassified');
+  }, [view?.id, view?.raw.reviewed, view?.disposition]);
 
   if (!view) {
     return (
@@ -808,6 +1035,16 @@ export function MatchesDetail({
   }
 
   const hasMultipleEvents = view.events.length > 1;
+  const unresolved = isUnresolvedEntity(view.entity);
+  const noun = entityNoun(view.entity.type);
+  const alertId = linkedAlertId ?? view.alertId;
+  const durationLabel = `${(view.durationMs / 60000).toFixed(1)}-minute`;
+
+  const applyPatch = (patch: Partial<DetectionMatch>) => {
+    if (patch.reviewed !== undefined) setReviewed(patch.reviewed);
+    if (patch.disposition !== undefined) setDisposition(patch.disposition);
+    onMatchMutated?.(view.id, patch);
+  };
 
   return (
     <div className="bg-background">
@@ -817,14 +1054,16 @@ export function MatchesDetail({
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               {alertGenerated && <Chip tone="bad">Alert generated</Chip>}
-              {isReviewed && (
-                <Chip tone="good" icon={<Check className="w-3 h-3" strokeWidth={2} />}>
+              <Chip tone={DISPOSITION_TONE[disposition]}>{DISPOSITION_LABELS[disposition]}</Chip>
+              {reviewed && (
+                <Chip tone="good" icon={<Check className="w-3 h-3" strokeWidth={1.5} />}>
                   Reviewed
                 </Chip>
               )}
-              <Chip tone="warn">{view.status || 'open'}</Chip>
               {view.region && <Chip tone="neutral">{view.region}</Chip>}
-              {matchMttd && (
+              {view.isBackcheck ? (
+                <Chip tone="neutral" icon={<History className="w-3 h-3" strokeWidth={1.5} />}>Backcheck</Chip>
+              ) : matchMttd && (
                 <LatencyPill latency={matchMttd} label />
               )}
               <span className="font-mono text-[10.5px] text-muted-foreground">
@@ -850,29 +1089,45 @@ export function MatchesDetail({
                 <>
                   A <span className="text-foreground font-medium">stats</span> aggregate
                   matched all rule filters
-                  {view.topActionName && (
-                    <> — <span className="font-mono text-foreground">{view.topActionName}</span></>
+                  {(view.aggregateHighlight || view.topActionName) && (
+                    <> — <span className="font-mono text-foreground">{view.aggregateHighlight || view.topActionName}</span></>
+                  )}
+                  {view.durationMs > 0 && (
+                    <> over a <span className="text-foreground font-medium">{durationLabel}</span> window</>
                   )}
                   .
                 </>
               ) : hasMultipleEvents ? (
                 <>
-                  This entity generated{' '}
-                  <span className="text-foreground font-medium">{view.events.length}</span>{' '}
-                  <Term id="contributing-events">contributing events</Term> across{' '}
-                  <span className="text-foreground font-medium">{view.uniqueIps}</span> source IP
-                  {view.uniqueIps !== 1 ? 's' : ''} over a{' '}
-                  <span className="text-foreground font-medium">
-                    {(view.durationMs / 60000).toFixed(1)}-minute
-                  </span>{' '}
-                  window.
+                  {unresolved ? 'This match has ' : `This ${noun} generated `}
+                  <span className="text-foreground font-medium">{view.eventCount.toLocaleString()}</span>{' '}
+                  <Term id="contributing-events">contributing events</Term>
+                  {view.uniqueIps > 0 && (
+                    <>
+                      {' '}across <span className="text-foreground font-medium">{view.uniqueIps}</span> IP
+                      {view.uniqueIps !== 1 ? 's' : ''}
+                    </>
+                  )}
+                  {' '}over a <span className="text-foreground font-medium">{durationLabel}</span> window
+                  {view.eventsTruncated && view.eventCount > view.events.length && (
+                    <> ({view.events.length.toLocaleString()} stored, truncated)</>
+                  )}
+                  .
                 </>
               ) : (
                 <>Single event matched all rule filters.</>
               )}
             </p>
           </div>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+            {canEdit && (
+              <TriageControls
+                view={view}
+                reviewed={reviewed}
+                disposition={disposition}
+                onChange={applyPatch}
+              />
+            )}
             {onRunRuleQuery && (
               <button
                 type="button"
@@ -887,15 +1142,12 @@ export function MatchesDetail({
               onClick={() => onOpenInSearch(view)}
               className="h-7 px-2 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11px] font-medium flex items-center gap-1.5"
             >
-              <Search className="w-3 h-3" strokeWidth={2} />
+              <Search className="w-3 h-3" strokeWidth={1.5} />
               Open in search
-              <ArrowRight className="w-3 h-3" strokeWidth={2} />
+              <ArrowRight className="w-3 h-3" strokeWidth={1.5} />
             </button>
           </div>
         </div>
-
-        {/* Rule conditions — parsed nPL predicates (NAN-501). */}
-        <RuleConditionsCard data={predicatesData as import('@/lib/api/types').RulePredicatesResponse | null} />
 
         {/* Timeline */}
         {hasMultipleEvents && (
@@ -903,9 +1155,11 @@ export function MatchesDetail({
             view={view}
             onEventHover={setHoveredEventId}
             hoveredEventId={hoveredEventId}
+            resolveEntityType={resolveEntityType}
           />
         )}
 
+        {/* Evidence first: what fired, against whom, how often. */}
         <div className="grid grid-cols-[1fr_320px] @max-[1100px]:grid-cols-1 gap-3">
           <div className="flex flex-col gap-3 min-w-0">
             {hasMultipleEvents && <ActionFrequency events={view.events} />}
@@ -915,6 +1169,9 @@ export function MatchesDetail({
               matchDetectedAt={view.detectedAt}
               hoveredId={hoveredEventId}
               onHover={setHoveredEventId}
+              isAggregate={view.isAggregate}
+              totalEventCount={view.eventCount}
+              eventsTruncated={view.eventsTruncated}
             />
           </div>
           <div className="flex flex-col gap-3">
@@ -928,16 +1185,21 @@ export function MatchesDetail({
                 </span>
               </div>
               <div className="p-2 flex flex-col gap-1.5">
-                {alertGenerated && linkedAlertId ? (
-                  <div className="px-2 py-1.5 rounded border border-destructive/30 bg-destructive/[0.05]">
+                {alertGenerated && alertId ? (
+                  <Link
+                    to={`/alerts/${alertId}`}
+                    className="group block px-2 py-1.5 rounded border border-destructive/30 bg-destructive/[0.05] hover:bg-destructive/[0.1] transition-colors"
+                    title="Open alert"
+                  >
                     <div className="flex items-center gap-1.5 font-mono text-[10px] text-destructive font-medium">
-                      <FileText className="w-3 h-3" strokeWidth={2} />
-                      {linkedAlertId}
+                      <FileText className="w-3 h-3" strokeWidth={1.5} />
+                      <span className="truncate">{alertId}</span>
+                      <ArrowUpRight className="w-3 h-3 ml-auto opacity-60 group-hover:opacity-100" strokeWidth={1.5} />
                     </div>
                     {linkedAlertTitle && (
                       <div className="text-[10.5px] text-foreground mt-0.5 truncate">{linkedAlertTitle}</div>
                     )}
-                  </div>
+                  </Link>
                 ) : (
                   <div className="px-2 py-2 text-[10.5px] text-muted-foreground leading-[1.5]">
                     No linked alerts or cases.
@@ -950,6 +1212,13 @@ export function MatchesDetail({
             <RecentActivityCard view={view} />
           </div>
         </div>
+
+        {/* Rule conditions — parsed nPL predicates (NAN-501). */}
+        <RuleConditionsCard
+          data={predicatesData as RulePredicatesResponse | null}
+          loading={predicatesLoading}
+          error={predicatesError}
+        />
       </div>
     </div>
   );

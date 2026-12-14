@@ -1,0 +1,22 @@
+{
+  "id": "azure_nsg_flow_wrapped_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "Azure Nsg Flow",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for Azure Nsg Flow [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01.0000000Z\",\"systemId\":\"nsg-sys-0001\",\"macAddress\":\"001122334455\",\"category\":\"NetworkSecurityGroupFlowEvent\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/PROD-RG/PROVIDERS/MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/PROD-WEB-NSG\",\"operationName\":\"NetworkSecurityGroupFlowEvents\",\"properties\":{\"Version\":2,\"flows\":[{\"rule\":\"UserRule_AllowHTTPS\",\"flows\":[{\"mac\":\"001122334455\",\"flowTuples\":[\"1795875721,203.0.113.15,10.20.4.15,54321,443,T,I,A,B,,,,\",\"1795875722,203.0.113.15,10.20.4.15,54321,443,T,I,A,E,14,2048,18,16384\"]}]}]}}",
+    "{\"time\":\"2026-11-28T14:22:05.0000000Z\",\"systemId\":\"nsg-sys-0001\",\"macAddress\":\"001122334455\",\"category\":\"NetworkSecurityGroupFlowEvent\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/PROD-RG/PROVIDERS/MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/PROD-WEB-NSG\",\"operationName\":\"NetworkSecurityGroupFlowEvents\",\"properties\":{\"Version\":2,\"flows\":[{\"rule\":\"DefaultRule_DenyAllInBound\",\"flows\":[{\"mac\":\"001122334455\",\"flowTuples\":[\"1795875725,203.0.113.77,10.20.4.15,48210,22,T,I,D,B,,,,\"]}]}]}}",
+    "{\"time\":\"2026-11-28T14:22:10.0000000Z\",\"systemId\":\"nsg-sys-0002\",\"macAddress\":\"001122334466\",\"category\":\"NetworkSecurityGroupFlowEvent\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/PROD-RG/PROVIDERS/MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/PROD-DB-NSG\",\"operationName\":\"NetworkSecurityGroupFlowEvents\",\"properties\":{\"Version\":2,\"flows\":[{\"rule\":\"UserRule_AllowAppToSQL\",\"flows\":[{\"mac\":\"001122334466\",\"flowTuples\":[\"1795875730,10.20.4.18,10.20.9.20,47210,1433,T,I,A,E,32,4820,40,38912\"]}]}]}}",
+    "{\"time\":\"2026-11-28T14:22:15.0000000Z\",\"systemId\":\"nsg-sys-0002\",\"macAddress\":\"001122334466\",\"category\":\"NetworkSecurityGroupFlowEvent\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/PROD-RG/PROVIDERS/MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/PROD-WEB-NSG\",\"operationName\":\"NetworkSecurityGroupFlowEvents\",\"properties\":{\"Version\":2,\"flows\":[{\"rule\":\"UserRule_BlockC2Egress\",\"flows\":[{\"mac\":\"001122334466\",\"flowTuples\":[\"1795875735,10.20.5.33,203.0.113.199,50100,8080,T,O,D,B,,,,\"]}]}]}}",
+    "{\"time\":\"2026-11-28T14:22:20.0000000Z\",\"systemId\":\"nsg-sys-0003\",\"macAddress\":\"001122334477\",\"category\":\"NetworkSecurityGroupFlowEvent\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/PROD-RG/PROVIDERS/MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/PROD-WEB-NSG\",\"operationName\":\"NetworkSecurityGroupFlowEvents\",\"properties\":{\"Version\":2,\"flows\":[{\"rule\":\"UserRule_AllowDNS\",\"flows\":[{\"mac\":\"001122334477\",\"flowTuples\":[\"1795875740,10.20.4.15,192.0.2.53,53011,53,U,O,A,E,1,76,1,192\"]}]}]}}",
+    "{\"time\":\"2026-11-28T14:22:25.0000000Z\",\"systemId\":\"nsg-sys-0003\",\"macAddress\":\"001122334477\",\"category\":\"NetworkSecurityGroupFlowEvent\",\"resourceId\":\"/SUBSCRIPTIONS/00000000-0000-0000-0000-000000000001/RESOURCEGROUPS/PROD-RG/PROVIDERS/MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/PROD-WEB-NSG\",\"operationName\":\"NetworkSecurityGroupFlowEvents\",\"properties\":{\"Version\":2,\"flows\":[{\"rule\":\"DefaultRule_DenyAllInBound\",\"flows\":[{\"mac\":\"001122334477\",\"flowTuples\":[\"1795875745,192.0.2.88,10.20.4.15,59102,3389,T,I,D,B,,,,\"]}]}]}}"
+  ]
+}

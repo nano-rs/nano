@@ -1,0 +1,25 @@
+{
+  "id": "neo4j",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Neo4j",
+  "description": "Google SecOps [NEO4J] (JSON) — Neo4j Enterprise JSON security and Cypher query audit logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-19T10:05:09.112+0000\",\"level\":\"INFO\",\"category\":\"query\",\"type\":\"query\",\"event\":\"cypher_query\",\"source\":\"bolt-session/bolt/10.30.8.19:54100\",\"database\":\"graph_fraud\",\"username\":\"fraud_analyst\",\"executingUser\":\"fraud_analyst\",\"clientAddress\":\"10.30.8.19\",\"query\":\"MATCH (u:Account)-[:TRANSFERRED_TO]->(t:Account) RETURN u, t LIMIT 25\",\"elapsedTimeMs\":42,\"status\":\"SUCCESS\",\"message\":\"Query executed successfully\"}",
+    "{\"time\":\"2026-11-19T10:13:28.405+0000\",\"level\":\"WARN\",\"category\":\"security\",\"type\":\"security\",\"event\":\"security_audit\",\"source\":\"bolt-session/bolt/198.51.100.188:54101\",\"database\":\"system\",\"username\":\"unknown_user\",\"executingUser\":\"unknown_user\",\"clientAddress\":\"198.51.100.188\",\"query\":\"\",\"elapsedTimeMs\":4,\"status\":\"FAILURE\",\"message\":\"Failed authentication attempt over Bolt TLS\"}",
+    "{\"time\":\"2026-11-19T10:21:55.814+0000\",\"level\":\"INFO\",\"category\":\"security\",\"type\":\"security\",\"event\":\"security_audit\",\"source\":\"bolt-session/bolt/10.10.2.15:54102\",\"database\":\"system\",\"username\":\"neo4j_admin\",\"executingUser\":\"neo4j_admin\",\"clientAddress\":\"10.10.2.15\",\"query\":\"CREATE USER svc_graph_ro SET PASSWORD '***' CHANGE NOT REQUIRED\",\"elapsedTimeMs\":18,\"status\":\"SUCCESS\",\"message\":\"Created database user svc_graph_ro\"}",
+    "{\"time\":\"2026-11-19T10:30:19.229+0000\",\"level\":\"INFO\",\"category\":\"security\",\"type\":\"security\",\"event\":\"security_audit\",\"source\":\"bolt-session/bolt/10.10.2.15:54103\",\"database\":\"system\",\"username\":\"neo4j_admin\",\"executingUser\":\"neo4j_admin\",\"clientAddress\":\"10.10.2.15\",\"query\":\"GRANT ROLE reader TO svc_graph_ro\",\"elapsedTimeMs\":11,\"status\":\"SUCCESS\",\"message\":\"Granted reader role to svc_graph_ro\"}",
+    "{\"time\":\"2026-11-19T10:38:44.614+0000\",\"level\":\"INFO\",\"category\":\"query\",\"type\":\"query\",\"event\":\"cypher_query\",\"source\":\"bolt-session/bolt/10.31.2.14:54104\",\"database\":\"graph_identity\",\"username\":\"svc_iam_sync\",\"executingUser\":\"svc_iam_sync\",\"clientAddress\":\"10.31.2.14\",\"query\":\"MERGE (p:Principal {uid: 'u4412'}) SET p.risk = 'HIGH'\",\"elapsedTimeMs\":27,\"status\":\"SUCCESS\",\"message\":\"Updated principal risk node\"}",
+    "{\"time\":\"2026-11-19T10:47:12.908+0000\",\"level\":\"WARN\",\"category\":\"security\",\"type\":\"security\",\"event\":\"security_audit\",\"source\":\"bolt-session/bolt/10.24.2.41:54105\",\"database\":\"graph_fraud\",\"username\":\"bi_reader\",\"executingUser\":\"bi_reader\",\"clientAddress\":\"10.24.2.41\",\"query\":\"MATCH (n) DETACH DELETE n\",\"elapsedTimeMs\":2,\"status\":\"DENIED\",\"message\":\"Write query blocked for read-only role\"}",
+    "{\"time\":\"2026-11-19T10:55:39.331+0000\",\"level\":\"INFO\",\"category\":\"security\",\"type\":\"security\",\"event\":\"security_audit\",\"source\":\"bolt-session/bolt/10.30.8.19:54106\",\"database\":\"system\",\"username\":\"fraud_analyst\",\"executingUser\":\"fraud_analyst\",\"clientAddress\":\"10.30.8.19\",\"query\":\"\",\"elapsedTimeMs\":8,\"status\":\"SUCCESS\",\"message\":\"OIDC SSO authentication succeeded for fraud_analyst\"}"
+  ]
+}

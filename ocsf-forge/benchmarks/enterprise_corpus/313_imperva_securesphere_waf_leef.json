@@ -1,0 +1,22 @@
+{
+  "id": "imperva_securesphere_waf_leef",
+  "category": "proxies_swg_waf",
+  "vendor": "Imperva Securesphere WAF",
+  "description": "Enterprise proxies swg waf telemetry (LEEF) for Imperva Securesphere WAF [wave1]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 imperva-mx LEEF:1.0|Imperva|SecureSphere|14.7|SQL Injection|cat=Alert\tsev=9\tdevTime=Nov 28 2026 14:22:01\tsrc=203.0.113.88\tsrcPort=52110\tdst=198.51.100.10\tdstPort=443\tproto=TCP\taction=Block\tusrName=alice\turl=/api/v1/login\tmethod=POST\tpolicy=StrictSQLiPolicy",
+    "<134>Nov 28 14:22:05 imperva-mx LEEF:1.0|Imperva|SecureSphere|14.7|Cross Site Scripting|cat=Alert\tsev=8\tdevTime=Nov 28 2026 14:22:05\tsrc=203.0.113.89\tsrcPort=52114\tdst=198.51.100.10\tdstPort=443\tproto=TCP\taction=Block\tusrName=bob\turl=/search?q=script\tmethod=GET\tpolicy=XSSPolicy",
+    "<134>Nov 28 14:22:10 imperva-mx LEEF:1.0|Imperva|SecureSphere|14.7|Directory Traversal|cat=Alert\tsev=7\tdevTime=Nov 28 2026 14:22:10\tsrc=192.0.2.40\tsrcPort=44012\tdst=198.51.100.11\tdstPort=443\tproto=TCP\taction=Alert\tusrName=charlie\turl=/static/../../etc/passwd\tmethod=GET\tpolicy=PathTraversalPolicy",
+    "<134>Nov 28 14:22:15 imperva-mx LEEF:1.0|Imperva|SecureSphere|14.7|Rate Limit Exceeded|cat=Alert\tsev=6\tdevTime=Nov 28 2026 14:22:15\tsrc=203.0.113.120\tsrcPort=38901\tdst=198.51.100.12\tdstPort=443\tproto=TCP\taction=Block\tusrName=svc_partner\turl=/v2/orders\tmethod=POST\tpolicy=APIRateLimit",
+    "<134>Nov 28 14:22:20 imperva-mx LEEF:1.0|Imperva|SecureSphere|14.7|Bot Mitigation|cat=Alert\tsev=5\tdevTime=Nov 28 2026 14:22:20\tsrc=192.0.2.99\tsrcPort=61200\tdst=198.51.100.10\tdstPort=443\tproto=TCP\taction=Block\tusrName=unknown\turl=/robots.txt\tmethod=GET\tpolicy=BotPolicy",
+    "<134>Nov 28 14:22:25 imperva-mx LEEF:1.0|Imperva|SecureSphere|14.7|Command Injection|cat=Alert\tsev=10\tdevTime=Nov 28 2026 14:22:25\tsrc=203.0.113.200\tsrcPort=49210\tdst=198.51.100.10\tdstPort=443\tproto=TCP\taction=Block\tusrName=dave\turl=/api/v1/ping\tmethod=POST\tpolicy=RCEPolicy"
+  ]
+}

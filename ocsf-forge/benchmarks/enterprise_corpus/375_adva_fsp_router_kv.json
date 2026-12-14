@@ -1,0 +1,23 @@
+{
+  "id": "adva_fsp_router_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "ADVA Fiber Service Platform",
+  "description": "Google SecOps [ADVA_FSP] (SYSLOG + KV) — ADVA FSP optical transport router firewall syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 adva-fsp3000-01 FSP-FW: time=\"2026-11-28T14:22:01Z\" action=\"ALLOW\" proto=\"TCP\" src_ip=\"10.20.0.40\" src_port=\"51422\" dst_ip=\"10.10.5.10\" dst_port=\"443\" iface=\"mgmt-1\" bytes=\"4820\" rule=\"Permit-Mgmt-TLS\"",
+    "<132>Nov 28 14:22:07 adva-fsp3000-01 FSP-FW: time=\"2026-11-28T14:22:07Z\" action=\"DROP\" proto=\"TCP\" src_ip=\"203.0.113.77\" src_port=\"49102\" dst_ip=\"10.10.5.10\" dst_port=\"22\" iface=\"eth-1/1/1\" bytes=\"60\" rule=\"Deny-External-SSH\"",
+    "<134>Nov 28 14:22:13 adva-fsp3000-02 FSP-FW: time=\"2026-11-28T14:22:13Z\" action=\"ALLOW\" proto=\"UDP\" src_ip=\"10.20.0.50\" src_port=\"53011\" dst_ip=\"10.10.5.11\" dst_port=\"161\" iface=\"mgmt-1\" bytes=\"192\" rule=\"Permit-SNMP-NMS\"",
+    "<132>Nov 28 14:22:19 adva-fsp3000-02 FSP-FW: time=\"2026-11-28T14:22:19Z\" action=\"DROP\" proto=\"TCP\" src_ip=\"192.0.2.88\" src_port=\"55812\" dst_ip=\"10.10.5.11\" dst_port=\"830\" iface=\"eth-1/1/2\" bytes=\"52\" rule=\"Deny-NETCONF\"",
+    "<134>Nov 28 14:22:25 adva-fsp3000-01 FSP-FW: time=\"2026-11-28T14:22:25Z\" action=\"ALLOW\" proto=\"TCP\" src_ip=\"10.20.0.42\" src_port=\"47210\" dst_ip=\"10.10.5.10\" dst_port=\"22\" iface=\"mgmt-1\" bytes=\"8420\" rule=\"Permit-Mgmt-SSH\"",
+    "<132>Nov 28 14:22:31 adva-fsp3000-01 FSP-FW: time=\"2026-11-28T14:22:31Z\" action=\"DENY\" proto=\"UDP\" src_ip=\"10.20.8.41\" src_port=\"54112\" dst_ip=\"10.10.5.10\" dst_port=\"123\" iface=\"eth-1/1/1\" bytes=\"48\" rule=\"Restrict-NTP\"",
+    "<134>Nov 28 14:22:38 adva-fsp3000-02 FSP-FW: time=\"2026-11-28T14:22:38Z\" action=\"ALLOW\" proto=\"TCP\" src_ip=\"10.20.0.45\" src_port=\"50214\" dst_ip=\"10.10.5.11\" dst_port=\"830\" iface=\"mgmt-1\" bytes=\"14200\" rule=\"Permit-NETCONF-Admin\""
+  ]
+}

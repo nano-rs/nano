@@ -273,9 +273,27 @@ impl MarketplaceSyncService {
         if !enrichments_dir.exists() {
             return Ok(Vec::new());
         }
+        // Carbon-35 P1-2: ensure resolved `enrichments_path` stays strictly inside the
+        // cached clone directory (blocks `..`, `/etc`, and symlink escapes).
+        let canonical_repo = std::fs::canonicalize(&repo_dir).map_err(|_| {
+            MarketplaceError::InvalidUrl("Failed to resolve repository directory".to_string())
+        })?;
+        let canonical_enrichments = std::fs::canonicalize(&enrichments_dir).map_err(|_| {
+            MarketplaceError::InvalidUrl("Failed to resolve enrichments path".to_string())
+        })?;
+        if !canonical_enrichments.starts_with(&canonical_repo) {
+            return Err(MarketplaceError::InvalidUrl(
+                "enrichments_path escapes repository root".to_string(),
+            ));
+        }
 
         let mut entries = Vec::new();
-        browse_directory(&enrichments_dir, &enrichments_dir, &mut entries, 0);
+        browse_directory(
+            &canonical_enrichments,
+            &canonical_enrichments,
+            &mut entries,
+            0,
+        );
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(entries)
     }

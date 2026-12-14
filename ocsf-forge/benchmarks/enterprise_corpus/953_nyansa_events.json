@@ -1,0 +1,26 @@
+{
+  "id": "nyansa_events",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Nyansa Events",
+  "description": "Google SecOps [NYANSA_EVENTS] (SYSLOG + KV) — VMware Edge Network Intelligence / Nyansa Voyance IoT security syslog key-value alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 20 14:05:14 nyansa-crawler01.corp.internal Nyansa: timestamp=\"2026-11-20T14:05:14Z\" event_id=\"ny-881201\" category=\"IoT Security\" severity=\"High\" alert_name=\"IoT Camera Communicating with Malicious Domain\" device_mac=\"a4:14:37:88:12:04\" device_ip=\"10.63.1.44\" device_type=\"IP Camera\" vendor=\"Axis Communications\" dst_ip=\"203.0.113.177\" dst_port=\"443\" domain=\"c2-check.maltest.example\" site=\"Campus-West\" action=\"Alert\"",
+    "<134>Nov 20 14:13:29 nyansa-crawler01.corp.internal Nyansa: timestamp=\"2026-11-20T14:13:29Z\" event_id=\"ny-881202\" category=\"IoT Security\" severity=\"Critical\" alert_name=\"Smart Printer Attempting Lateral SMB Access\" device_mac=\"00:17:a4:22:08:11\" device_ip=\"10.50.8.22\" device_type=\"Printer\" vendor=\"HP\" dst_ip=\"10.24.2.10\" dst_port=\"445\" domain=\"internal-smb\" site=\"HQ-Campus\" action=\"Quarantine\"",
+    "<134>Nov 20 14:22:05 nyansa-crawler01.corp.internal Nyansa: timestamp=\"2026-11-20T14:22:05Z\" event_id=\"ny-881203\" category=\"Device Anomaly\" severity=\"Medium\" alert_name=\"Badge Reader Unexpected Outbound SSH\" device_mac=\"00:06:8e:10:01:12\" device_ip=\"10.50.1.12\" device_type=\"Access Controller\" vendor=\"HID Global\" dst_ip=\"198.51.100.144\" dst_port=\"22\" domain=\"ssh-drop.maltest.example\" site=\"DataCenter-East\" action=\"Alert\"",
+    "<134>Nov 20 14:30:41 nyansa-crawler01.corp.internal Nyansa: timestamp=\"2026-11-20T14:30:41Z\" event_id=\"ny-881204\" category=\"IoT Security\" severity=\"High\" alert_name=\"Conference Room VoIP Phone DNS Tunneling\" device_mac=\"00:04:f2:44:19:02\" device_ip=\"10.55.2.41\" device_type=\"VoIP Phone\" vendor=\"Polycom\" dst_ip=\"10.10.1.53\" dst_port=\"53\" domain=\"a9f8c2.tun.badhost.example\" site=\"HQ-Campus\" action=\"Alert\"",
+    "<134>Nov 20 14:39:18 nyansa-crawler01.corp.internal Nyansa: timestamp=\"2026-11-20T14:39:18Z\" event_id=\"ny-881205\" category=\"IoT Security\" severity=\"Critical\" alert_name=\"Medical Infusion Pump Cleartext Telnet Session\" device_mac=\"00:1a:2b:62:04:31\" device_ip=\"10.62.4.31\" device_type=\"Infusion Pump\" vendor=\"Baxter\" dst_ip=\"10.62.4.88\" dst_port=\"23\" domain=\"internal-telnet\" site=\"Hospital-North\" action=\"Alert\"",
+    "<134>Nov 20 14:47:55 nyansa-crawler01.corp.internal Nyansa: timestamp=\"2026-11-20T14:47:55Z\" event_id=\"ny-881206\" category=\"Network Health\" severity=\"Medium\" alert_name=\"HVAC Controller Unusual Bandwidth Exfiltration\" device_mac=\"00:1c:23:64:01:18\" device_ip=\"10.64.1.18\" device_type=\"BMS Controller\" vendor=\"Honeywell\" dst_ip=\"203.0.113.219\" dst_port=\"443\" domain=\"upload-sync.untrusted.example\" site=\"Campus-West\" action=\"Alert\"",
+    "<134>Nov 20 14:56:32 nyansa-crawler01.corp.internal Nyansa: timestamp=\"2026-11-20T14:56:32Z\" event_id=\"ny-881207\" category=\"IoT Security\" severity=\"High\" alert_name=\"Digital Signage Player Cryptocurrency Mining Pool\" device_mac=\"b8:27:eb:50:09:14\" device_ip=\"10.50.9.14\" device_type=\"Digital Signage\" vendor=\"BrightSign\" dst_ip=\"198.51.100.204\" dst_port=\"3333\" domain=\"pool.miner-test.example\" site=\"HQ-Campus\" action=\"Blocked\""
+  ]
+}

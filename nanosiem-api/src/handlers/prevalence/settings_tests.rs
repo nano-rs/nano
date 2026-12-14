@@ -52,3 +52,21 @@ fn update_request_ignores_retention_days() {
     // There is no `retention_days` field to read on the request type; the value
     // above is dropped by serde. This test compiles only while that holds.
 }
+
+#[test]
+fn nanostore_mode_reports_spool_rolling_window_retention_days() {
+    let config = PrevalenceConfig {
+        rarity_threshold: 7,
+        retention_days: 90,
+        ..PrevalenceConfig::default()
+    };
+    let ch_resp = super::response_for_mode(config.clone(), false);
+    assert_eq!(ch_resp.retention_days, 90);
+
+    let nano_resp = super::response_for_mode(config, true);
+    assert_eq!(
+        nano_resp.retention_days,
+        super::NANOSTORE_PREVALENCE_RETENTION_DAYS
+    );
+    assert_eq!(nano_resp.rarity_threshold, 7);
+}

@@ -1,0 +1,29 @@
+{
+  "id": "splunk_cisco_asa",
+  "category": "cat1_syslog_network",
+  "vendor": "Cisco ASA (Splunk Attack Data)",
+  "description": "Sanitized real enterprise attack telemetry imported from splunk/attack_data (sourcetype=cisco:asa, Apache-2.0).",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "source_repo": "splunk/attack_data",
+  "source_license": "Apache-2.0",
+  "source_commit": "dee658ae32f156770a85f1b50395158a961738de",
+  "source_path": "datasets/cisco_asa/generic/cisco_asa_generic_logs.log",
+  "samples": [
+    "Nov 18 00:39:26 198.51.100.157 2025-11-15T00:08:33Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show access-list",
+    "Nov 18 00:39:26 198.51.100.157 2025-11-15T00:08:33Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show conn",
+    "Nov 18 00:39:26 198.51.100.157 2025-11-15T00:08:33Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show cpu",
+    "Nov 18 00:39:26 198.51.100.157 2025-11-15T00:08:33Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show interface",
+    "Nov 18 00:39:28 198.51.100.157 2025-11-15T00:08:35Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show ip",
+    "Nov 18 00:39:28 198.51.100.157 2025-11-15T00:08:35Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show memory",
+    "Nov 18 00:37:33 198.51.100.157 2025-11-15T00:06:59Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show nat",
+    "Nov 18 00:39:39 198.51.100.157 2025-11-15T00:08:44Z ciscoasa : %ASA-7-111009: User 'enable_15' executed cmd: show processes"
+  ]
+}

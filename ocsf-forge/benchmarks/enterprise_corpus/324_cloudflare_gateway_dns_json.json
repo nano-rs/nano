@@ -1,0 +1,23 @@
+{
+  "id": "cloudflare_gateway_dns_json",
+  "category": "proxies_waf_sase",
+  "vendor": "Cloudflare Gateway DNS",
+  "description": "Enterprise proxies waf sase telemetry (JSON) for Cloudflare Gateway DNS [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "{\"Datetime\":\"2026-11-28T14:22:01Z\",\"QueryName\":\"api.example.com.\",\"QueryType\":1,\"QueryTypeName\":\"A\",\"RCode\":0,\"ResolverDecision\":1,\"Action\":\"allow\",\"SrcIP\":\"10.20.1.15\",\"DstIP\":\"192.0.2.53\",\"Protocol\":\"doh\",\"Email\":\"alice@corp.example.com\",\"UserID\":\"cf-u-001\",\"DeviceID\":\"cf-d-001\",\"DeviceName\":\"laptop-alice\",\"Location\":\"HQ-East\",\"PolicyName\":\"Default-Allow\",\"Categories\":[128]}",
+    "{\"Datetime\":\"2026-11-28T14:22:05Z\",\"QueryName\":\"c2.example.net.\",\"QueryType\":1,\"QueryTypeName\":\"A\",\"RCode\":0,\"ResolverDecision\":9,\"Action\":\"block\",\"SrcIP\":\"10.20.8.41\",\"DstIP\":\"192.0.2.53\",\"Protocol\":\"doh\",\"Email\":\"eve@corp.example.com\",\"UserID\":\"cf-u-005\",\"DeviceID\":\"cf-d-005\",\"DeviceName\":\"wkstn-eve\",\"Location\":\"HQ-East\",\"PolicyName\":\"Block-Security-Threats\",\"Categories\":[80]}",
+    "{\"Datetime\":\"2026-11-28T14:22:10Z\",\"QueryName\":\"phish.example.org.\",\"QueryType\":1,\"QueryTypeName\":\"A\",\"RCode\":0,\"ResolverDecision\":9,\"Action\":\"block\",\"SrcIP\":\"10.20.2.25\",\"DstIP\":\"192.0.2.53\",\"Protocol\":\"udp\",\"Email\":\"dave@corp.example.com\",\"UserID\":\"cf-u-004\",\"DeviceID\":\"cf-d-004\",\"DeviceName\":\"wkstn-dave\",\"Location\":\"Branch-West\",\"PolicyName\":\"Block-Phishing\",\"Categories\":[131]}",
+    "{\"Datetime\":\"2026-11-28T14:22:15Z\",\"QueryName\":\"cdn.example.org.\",\"QueryType\":28,\"QueryTypeName\":\"AAAA\",\"RCode\":0,\"ResolverDecision\":1,\"Action\":\"allow\",\"SrcIP\":\"10.20.1.18\",\"DstIP\":\"192.0.2.53\",\"Protocol\":\"doh\",\"Email\":\"charlie@corp.example.com\",\"UserID\":\"cf-u-003\",\"DeviceID\":\"cf-d-003\",\"DeviceName\":\"macbook-charlie\",\"Location\":\"HQ-East\",\"PolicyName\":\"Default-Allow\",\"Categories\":[74]}",
+    "{\"Datetime\":\"2026-11-28T14:22:20Z\",\"QueryName\":\"nonexistent.example.net.\",\"QueryType\":1,\"QueryTypeName\":\"A\",\"RCode\":3,\"ResolverDecision\":1,\"Action\":\"allow\",\"SrcIP\":\"10.20.1.16\",\"DstIP\":\"192.0.2.53\",\"Protocol\":\"udp\",\"Email\":\"bob@corp.example.com\",\"UserID\":\"cf-u-002\",\"DeviceID\":\"cf-d-002\",\"DeviceName\":\"wkstn-bob\",\"Location\":\"HQ-East\",\"PolicyName\":\"Default-Allow\",\"Categories\":[]}",
+    "{\"Datetime\":\"2026-11-28T14:22:25Z\",\"QueryName\":\"_dmarc.example.com.\",\"QueryType\":16,\"QueryTypeName\":\"TXT\",\"RCode\":0,\"ResolverDecision\":1,\"Action\":\"allow\",\"SrcIP\":\"10.20.1.40\",\"DstIP\":\"192.0.2.53\",\"Protocol\":\"dot\",\"Email\":\"frank@corp.example.com\",\"UserID\":\"cf-u-006\",\"DeviceID\":\"cf-d-006\",\"DeviceName\":\"laptop-frank\",\"Location\":\"HQ-East\",\"PolicyName\":\"Default-Allow\",\"Categories\":[68]}",
+    "{\"Datetime\":\"2026-11-28T14:22:30Z\",\"QueryName\":\"malware.example.net.\",\"QueryType\":1,\"QueryTypeName\":\"A\",\"RCode\":0,\"ResolverDecision\":9,\"Action\":\"block\",\"SrcIP\":\"10.20.1.16\",\"DstIP\":\"192.0.2.53\",\"Protocol\":\"doh\",\"Email\":\"bob@corp.example.com\",\"UserID\":\"cf-u-002\",\"DeviceID\":\"cf-d-002\",\"DeviceName\":\"wkstn-bob\",\"Location\":\"HQ-East\",\"PolicyName\":\"Block-Security-Threats\",\"Categories\":[83]}"
+  ]
+}

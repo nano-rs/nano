@@ -1,0 +1,23 @@
+{
+  "id": "anomali_threatstream_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Anomali",
+  "description": "Google SecOps [ANOMALI_IOC] (CEF) — Anomali ThreatStream IOC match and threat intelligence bare CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "CEF:0|Anomali|ThreatStream|5.0|IOC-44101|Malicious C2 IP Indicator|8|rt=Nov 28 2026 14:22:01 src=203.0.113.199 dst=10.20.5.33 dpt=443 cat=c2_ip cs1=CobaltStrike_C2 cs1Label=ThreatType cn1=92 cn1Label=Confidence act=Alert msg=Observed outbound beacon matching ThreatStream indicator",
+    "CEF:0|Anomali|ThreatStream|5.0|IOC-44102|Phishing Domain Indicator|7|rt=Nov 28 2026 14:22:07 src=10.20.2.21 dst=192.0.2.66 dhost=login-sso.example.net cat=phish_domain cs1=CredentialHarvester cs1Label=ThreatType cn1=88 cn1Label=Confidence act=Alert msg=DNS query matched active phishing IOC",
+    "CEF:0|Anomali|ThreatStream|5.0|IOC-44103|Ransomware Hash Indicator|10|rt=Nov 28 2026 14:22:13 src=10.20.8.41 fileHash=5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee55550003 cat=mal_sha256 cs1=BlackCat_Ransomware cs1Label=ThreatType cn1=98 cn1Label=Confidence act=Alert msg=Endpoint file hash matched ransomware feed",
+    "CEF:0|Anomali|ThreatStream|5.0|IOC-44104|Botnet Scanner IP Indicator|6|rt=Nov 28 2026 14:22:19 src=203.0.113.77 dst=10.20.2.10 dpt=22 cat=brute_ip cs1=Mirai_Scanner cs1Label=ThreatType cn1=81 cn1Label=Confidence act=Block msg=Inbound SSH brute force from known botnet IP",
+    "CEF:0|Anomali|ThreatStream|5.0|IOC-44105|Malware Distribution URL|8|rt=Nov 28 2026 14:22:25 src=10.20.1.18 dst=198.51.100.88 request=https://dl.example.net/update.zip cat=mal_url cs1=QakBot_Dropper cs1Label=ThreatType cn1=90 cn1Label=Confidence act=Alert msg=HTTP download matched malware staging URL",
+    "CEF:0|Anomali|ThreatStream|5.0|IOC-44106|Compromised Email Sender|7|rt=Nov 28 2026 14:22:31 src=192.0.2.90 suser=billing-spoof@example.net duser=alice@example.com cat=mal_email cs1=BEC_Campaign cs1Label=ThreatType cn1=85 cn1Label=Confidence act=Alert msg=Inbound email matched known BEC actor",
+    "CEF:0|Anomali|ThreatStream|5.0|IOC-44107|Tor Exit Node Activity|5|rt=Nov 28 2026 14:22:38 src=198.51.100.199 dst=10.20.0.15 dpt=443 cat=anon_ip cs1=Tor_Exit_Node cs1Label=ThreatType cn1=95 cn1Label=Confidence act=Alert msg=Admin portal accessed via anonymization exit node"
+  ]
+}

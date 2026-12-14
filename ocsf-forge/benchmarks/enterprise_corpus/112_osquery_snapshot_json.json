@@ -1,0 +1,22 @@
+{
+  "id": "osquery_snapshot_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Osquery Snapshot JSON",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Osquery Snapshot JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "samples": [
+    "{\"name\":\"snapshot_running_processes\",\"hostIdentifier\":\"wkstn-alice.corp.example.com\",\"calendarTime\":\"Sat Nov 28 14:22:01 2026 UTC\",\"unixTime\":1795875721,\"decorations\":{\"host_uuid\":\"uuid-wk-01\",\"os\":\"macOS\"},\"snapshot\":[{\"pid\":\"412\",\"name\":\"sshd\",\"path\":\"/usr/sbin/sshd\",\"cmdline\":\"/usr/sbin/sshd -i\",\"uid\":\"0\"},{\"pid\":\"891\",\"name\":\"osascript\",\"path\":\"/usr/bin/osascript\",\"cmdline\":\"osascript -e do shell script \\\"whoami\\\"\",\"uid\":\"501\"}],\"action\":\"snapshot\"}",
+    "{\"name\":\"snapshot_listening_ports\",\"hostIdentifier\":\"srv-app-02.corp.example.com\",\"calendarTime\":\"Sat Nov 28 14:22:05 2026 UTC\",\"unixTime\":1795875725,\"decorations\":{\"host_uuid\":\"uuid-srv-02\",\"os\":\"Ubuntu\"},\"snapshot\":[{\"pid\":\"1040\",\"port\":\"443\",\"protocol\":\"6\",\"address\":\"0.0.0.0\"},{\"pid\":\"1208\",\"port\":\"5432\",\"protocol\":\"6\",\"address\":\"10.20.9.20\"}],\"action\":\"snapshot\"}",
+    "{\"name\":\"snapshot_logged_in_users\",\"hostIdentifier\":\"bastion-01.corp.example.com\",\"calendarTime\":\"Sat Nov 28 14:22:10 2026 UTC\",\"unixTime\":1795875730,\"decorations\":{\"host_uuid\":\"uuid-bas-01\",\"os\":\"Ubuntu\"},\"snapshot\":[{\"user\":\"alice\",\"tty\":\"pts/0\",\"host\":\"10.20.1.15\",\"time\":\"1795875700\"},{\"user\":\"bob\",\"tty\":\"pts/1\",\"host\":\"10.20.1.16\",\"time\":\"1795875715\"}],\"action\":\"snapshot\"}",
+    "{\"name\":\"snapshot_kernel_modules\",\"hostIdentifier\":\"srv-db-01.corp.example.com\",\"calendarTime\":\"Sat Nov 28 14:22:15 2026 UTC\",\"unixTime\":1795875735,\"decorations\":{\"host_uuid\":\"uuid-db-01\",\"os\":\"RHEL\"},\"snapshot\":[{\"name\":\"nf_tables\",\"size\":\"286720\",\"status\":\"Live\"},{\"name\":\"overlay\",\"size\":\"159744\",\"status\":\"Live\"}],\"action\":\"snapshot\"}",
+    "{\"name\":\"snapshot_startup_items\",\"hostIdentifier\":\"wkstn-bob.corp.example.com\",\"calendarTime\":\"Sat Nov 28 14:22:20 2026 UTC\",\"unixTime\":1795875740,\"decorations\":{\"host_uuid\":\"uuid-wk-02\",\"os\":\"Windows\"},\"snapshot\":[{\"name\":\"Updater\",\"path\":\"C:\\\\Users\\\\bob\\\\AppData\\\\Local\\\\Temp\\\\upd.exe\",\"source\":\"HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run\",\"username\":\"bob\"}],\"action\":\"snapshot\"}",
+    "{\"name\":\"snapshot_browser_extensions\",\"hostIdentifier\":\"wkstn-charlie.corp.example.com\",\"calendarTime\":\"Sat Nov 28 14:22:25 2026 UTC\",\"unixTime\":1795875745,\"decorations\":{\"host_uuid\":\"uuid-wk-03\",\"os\":\"macOS\"},\"snapshot\":[{\"name\":\"Password Helper\",\"identifier\":\"abcdefg12345678\",\"version\":\"1.2.4\",\"permissions\":\"tabs,cookies,webRequest\"}],\"action\":\"snapshot\"}"
+  ]
+}

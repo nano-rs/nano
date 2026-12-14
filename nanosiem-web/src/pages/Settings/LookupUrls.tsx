@@ -22,6 +22,7 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import type { LookupAllowlistSettings } from '@/lib/api/lookup-url-allowlist';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -95,10 +96,49 @@ export function LookupUrls() {
 
   const editable = canManage && !!settings && !settings.locked;
 
+  usePivtPage({
+    icon: 'BookOpen',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'Lookup URL Allowlist',
+      facts: [
+        {
+          label: 'mode',
+          value: settings
+            ? settings.mode === 'allowlist'
+              ? `allowlist (${settings.effective.length} hosts)`
+              : 'any public host'
+            : 'loading',
+        },
+        ...(settings?.locked ? [{ label: 'policy', value: 'locked by deployment' }] : []),
+      ],
+      data: {
+        mode: settings?.mode ?? null,
+        locked: settings?.locked ?? null,
+        effective_hosts: (settings?.effective ?? []).slice(0, 20),
+        settings_domains: (settings?.domains ?? []).slice(0, 15),
+        deployment_domains: (settings?.deployment_domains ?? []).slice(0, 15),
+      },
+    }),
+    suggestions: ['How does the lookup URL allowlist protect against SSRF?', 'Review the allowed external hosts for inputlookup'],
+  });
+
+  const normalizeHostKey = (raw: string) =>
+    raw.trim().toLowerCase().replace(/^\*\./, '').replace(/\.+$/, '');
+
   const onAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     const host = draft.trim();
     if (!settings || !host) return;
+    const normalized = normalizeHostKey(host);
+    if (settings.domains.some((d) => normalizeHostKey(d) === normalized)) {
+      toast({
+        title: 'Already listed',
+        description: `${normalized} is already in the allowlist.`,
+        variant: 'destructive',
+      });
+      return;
+    }
     if (await save([...settings.domains, host], `Added ${host}`)) setDraft('');
   };
 

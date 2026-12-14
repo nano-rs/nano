@@ -1,0 +1,23 @@
+{
+  "id": "skybox_firewall_assurance",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Skybox Firewall Assurance",
+  "description": "Google SecOps [SKYBOX_FIREWALL_ASSURANCE] (SYSLOG + KV) — Skybox Firewall Assurance rule compliance and change syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2003,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 10:40:01 skybox01.corp.internal Skybox[4102]: timestamp=\"2026-11-15T10:40:01Z\" event_type=\"RuleViolation\" firewall=\"pa-fw-01\" rule_name=\"Temp-Any-Any\" src_net=\"10.10.0.0/16\" dst_net=\"203.0.113.0/24\" service=\"tcp/445\" action=\"allow\" severity=\"High\" policy=\"PCI-DSS-Access-Control\" status=\"Open\"",
+    "<134>Nov 15 10:40:29 skybox01.corp.internal Skybox[4102]: timestamp=\"2026-11-15T10:40:29Z\" event_type=\"ShadowedRule\" firewall=\"fgt-hq-01\" rule_name=\"Legacy-RDP-Allow\" src_net=\"198.51.100.0/24\" dst_net=\"10.20.1.0/24\" service=\"tcp/3389\" action=\"allow\" severity=\"Medium\" policy=\"CIS-Firewall-Hygiene\" status=\"Open\"",
+    "<134>Nov 15 10:41:14 skybox01.corp.internal Skybox[4102]: timestamp=\"2026-11-15T10:41:14Z\" event_type=\"RuleModified\" firewall=\"cp-gw01\" rule_name=\"DMZ-Web-Inbound\" src_net=\"198.51.100.0/24\" dst_net=\"10.10.2.15\" service=\"tcp/443\" action=\"allow\" severity=\"Low\" policy=\"Change-Audit-Policy\" status=\"Approved\"",
+    "<134>Nov 15 10:41:48 skybox01.corp.internal Skybox[4102]: timestamp=\"2026-11-15T10:41:48Z\" event_type=\"RuleViolation\" firewall=\"srx-fw01\" rule_name=\"Direct-DB-Expose\" src_net=\"192.0.2.0/24\" dst_net=\"10.20.5.10\" service=\"tcp/5432\" action=\"allow\" severity=\"Critical\" policy=\"SOX-Data-Isolation\" status=\"Open\"",
+    "<134>Nov 15 10:42:22 skybox01.corp.internal Skybox[4102]: timestamp=\"2026-11-15T10:42:22Z\" event_type=\"UnusedRule\" firewall=\"pa-fw-02\" rule_name=\"Old-Partner-VPN\" src_net=\"10.30.0.0/16\" dst_net=\"198.51.100.64\" service=\"tcp/8443\" action=\"allow\" severity=\"Low\" policy=\"Rule-Lifecycle-Review\" status=\"Scheduled\"",
+    "<134>Nov 15 10:43:08 skybox01.corp.internal Skybox[4102]: timestamp=\"2026-11-15T10:43:08Z\" event_type=\"AccessPathRisk\" firewall=\"fgt-branch01\" rule_name=\"Branch-To-Core-Any\" src_net=\"10.55.0.0/16\" dst_net=\"10.10.0.0/16\" service=\"tcp/22\" action=\"allow\" severity=\"High\" policy=\"ZeroTrust-Segmentation\" status=\"Open\"",
+    "<134>Nov 15 10:43:45 skybox01.corp.internal Skybox[4102]: timestamp=\"2026-11-15T10:43:45Z\" event_type=\"RuleRemediated\" firewall=\"pa-fw-01\" rule_name=\"Temp-Telnet-Debug\" src_net=\"10.10.2.0/24\" dst_net=\"10.20.1.0/24\" service=\"tcp/23\" action=\"deny\" severity=\"Info\" policy=\"PCI-DSS-Access-Control\" status=\"Closed\""
+  ]
+}

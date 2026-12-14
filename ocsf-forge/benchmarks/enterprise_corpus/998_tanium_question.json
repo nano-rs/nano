@@ -1,0 +1,25 @@
+{
+  "id": "tanium_question",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Tanium Question",
+  "description": "Google SecOps [TANIUM_QUESTION] (JSON) — Tanium Connect Saved Question live endpoint process and hash query JSON results",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007,
+    5001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "process.name"
+  ],
+  "samples": [
+    "{\"Computer Name\":\"SRV-DB-02.corp.internal\",\"IP Address\":\"10.32.1.12\",\"Question\":\"Get Running Processes with Hash from all machines\",\"Timestamp\":\"2026-11-17T21:35:00Z\",\"Process Name\":\"postgres\",\"Command Line\":\"/usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main\",\"PID\":1421,\"User Name\":\"postgres\",\"MD5 Hash\":\"dcc557de00d5e311cd22ce5937501cad\",\"SHA256 Hash\":\"915491d0d20d5302c69ed4be9a1ca71b0723b17cce4af2780772c67894eac923\",\"Operating System\":\"Ubuntu 24.04\",\"Tanium Client IP\":\"10.32.1.12\"}",
+    "{\"Computer Name\":\"WKS-FIN-033.corp.internal\",\"IP Address\":\"10.24.3.33\",\"Question\":\"Get Running Processes with Hash from all machines\",\"Timestamp\":\"2026-11-17T21:36:00Z\",\"Process Name\":\"powershell.exe\",\"Command Line\":\"powershell.exe -NoP -W Hidden -c Get-ADComputer -Filter *\",\"PID\":6412,\"User Name\":\"CORP\\\\j.miller\",\"MD5 Hash\":\"927afcad8793b4746aab653e4a67dac1\",\"SHA256 Hash\":\"2e79436883bb5aea89293bacc1e5d455c5cb67a3c54cbd79ef66b3fcb18652de\",\"Operating System\":\"Windows 11 Enterprise\",\"Tanium Client IP\":\"10.24.3.33\"}",
+    "{\"Computer Name\":\"SRV-IIS-01.corp.internal\",\"IP Address\":\"10.30.1.11\",\"Question\":\"Get Running Processes with Hash from all machines\",\"Timestamp\":\"2026-11-17T21:37:00Z\",\"Process Name\":\"w3wp.exe\",\"Command Line\":\"c:\\\\windows\\\\system32\\\\inetsrv\\\\w3wp.exe -ap PortalPool\",\"PID\":3120,\"User Name\":\"IIS APPPOOL\\\\PortalPool\",\"MD5 Hash\":\"022b5771a8739757f12154e697b46e44\",\"SHA256 Hash\":\"3918cdd6cc60653c6e085ae31b246704e97216c9d2234becf0081ef38e5a069a\",\"Operating System\":\"Windows Server 2022\",\"Tanium Client IP\":\"10.30.1.11\"}",
+    "{\"Computer Name\":\"prod-api-04.corp.internal\",\"IP Address\":\"10.31.4.14\",\"Question\":\"Get Running Processes with Hash from all machines\",\"Timestamp\":\"2026-11-17T21:38:00Z\",\"Process Name\":\"java\",\"Command Line\":\"/usr/lib/jvm/java-21/bin/java -Xmx4g -jar /opt/app/billing.jar\",\"PID\":2208,\"User Name\":\"svc_billing\",\"MD5 Hash\":\"25c3decd33fae297adc4c4ce41587f34\",\"SHA256 Hash\":\"704341e80bd7797efa7bcb2877882d9b49896642abcd5f1c3e04b120c67bd38c\",\"Operating System\":\"RHEL 9.4\",\"Tanium Client IP\":\"10.31.4.14\"}",
+    "{\"Computer Name\":\"DC01.corp.internal\",\"IP Address\":\"10.10.1.10\",\"Question\":\"Get Running Processes with Hash from all machines\",\"Timestamp\":\"2026-11-17T21:39:00Z\",\"Process Name\":\"lsass.exe\",\"Command Line\":\"C:\\\\Windows\\\\system32\\\\lsass.exe\",\"PID\":680,\"User Name\":\"NT AUTHORITY\\\\SYSTEM\",\"MD5 Hash\":\"635b8b829b2e834b71cf32d30e24f4d8\",\"SHA256 Hash\":\"b42fc224a8ce68dd2c8d0baa5a086c4f7059dfe5b5803f450d4c85afd7294d87\",\"Operating System\":\"Windows Server 2022\",\"Tanium Client IP\":\"10.10.1.10\"}",
+    "{\"Computer Name\":\"WKS-ENG-074.corp.internal\",\"IP Address\":\"10.20.7.74\",\"Question\":\"Get Running Processes with Hash from all machines\",\"Timestamp\":\"2026-11-17T21:40:00Z\",\"Process Name\":\"python.exe\",\"Command Line\":\"C:\\\\Python312\\\\python.exe C:\\\\Users\\\\m.chen\\\\scripts\\\\audit.py\",\"PID\":8812,\"User Name\":\"CORP\\\\m.chen\",\"MD5 Hash\":\"824744e32967d5382f3bb5248df8e744\",\"SHA256 Hash\":\"0f8a2a47a148b49a7ed7ba702ebc99c4698e4c59edd1336c1290e083200a146c\",\"Operating System\":\"Windows 11 Enterprise\",\"Tanium Client IP\":\"10.20.7.74\"}",
+    "{\"Computer Name\":\"mac-dev-018.corp.internal\",\"IP Address\":\"10.23.1.18\",\"Question\":\"Get Running Processes with Hash from all machines\",\"Timestamp\":\"2026-11-17T21:41:00Z\",\"Process Name\":\"sshd\",\"Command Line\":\"/usr/sbin/sshd -i\",\"PID\":4410,\"User Name\":\"root\",\"MD5 Hash\":\"59591bd16ed35a23aef49f40275c22a5\",\"SHA256 Hash\":\"d4de3ae3523ae4526a8d09d37e2218661643e9356e002a2284c9d98723ab64c8\",\"Operating System\":\"macOS 15.6\",\"Tanium Client IP\":\"10.23.1.18\"}"
+  ]
+}

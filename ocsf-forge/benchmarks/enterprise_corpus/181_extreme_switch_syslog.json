@@ -1,0 +1,23 @@
+{
+  "id": "extreme_switch_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Extreme Switch Syslog",
+  "description": "Enterprise firewalls ngfw network telemetry (Syslog prose) for Extreme Switch Syslog [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 exos-core-01 aaa: Login passed for user admin through ssh (10.20.0.5)",
+    "<132>Nov 28 14:22:05 exos-core-01 aaa: Login failed for user root through ssh (203.0.113.77)",
+    "<134>Nov 28 14:22:10 exos-core-01 netLogin: MAC 00:11:22:33:44:55 user alice@corp.example.com authenticated via dot1x on port 1:14 vlan Corp-LAN",
+    "<132>Nov 28 14:22:15 exos-core-01 netLogin: MAC 00:11:22:33:44:66 user bob@corp.example.com authentication failed via dot1x on port 1:18",
+    "<134>Nov 28 14:22:20 exos-core-01 aaa: Login passed for user netops through ssh (10.20.0.8)",
+    "<132>Nov 28 14:22:25 exos-core-01 ACL.RuleHit: rule deny-lateral-smb denied tcp 10.20.5.33:49880 -> 10.20.9.5:445 on port 1:19",
+    "<134>Nov 28 14:22:30 exos-core-01 aaa: Logout for user admin through ssh (10.20.0.5)"
+  ]
+}

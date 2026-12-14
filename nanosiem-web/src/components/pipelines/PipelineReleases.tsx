@@ -11,7 +11,6 @@ import { STEP_LABELS } from './pipeline-catalog';
 import { PipelineLoading, PipelineNotice, PipelineStateBadge } from './PipelineCommon';
 import type { PipelineReleaseHistoryProps, PipelineReleaseReviewProps } from './types';
 import { cn } from '@/lib/utils';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Term } from '@/components/ui/term';
 
 /**
@@ -20,9 +19,8 @@ import { Term } from '@/components/ui/term';
  * refuses if any of them moved.
  */
 export function PipelineReleaseReview({ open, plan, canPublish, pending, stale, error, onOpenChange, onPublish }: PipelineReleaseReviewProps) {
-  const [acknowledged, setAcknowledged] = useState<typeof plan>(null);
   const previewOnly = plan?.previewOnly ?? [];
-  const needsAck = previewOnly.length > 0 && acknowledged !== plan;
+  const hasPreviewOnly = previewOnly.length > 0;
   const snapshot = plan?.snapshot;
   return (
     <DetailSheet
@@ -31,7 +29,7 @@ export function PipelineReleaseReview({ open, plan, canPublish, pending, stale, 
       size="xl"
       title="Review release"
       breadcrumb={['Pipelines', 'Release review']}
-      description="Makes the snapshot below the active version and deploys it to Vector."
+      description="Makes the snapshot below the active version and activates it on the nano/spool ingest pipeline."
       meta={
         plan && snapshot && (
           <>
@@ -45,8 +43,8 @@ export function PipelineReleaseReview({ open, plan, canPublish, pending, stale, 
         <>
           <Button variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>Back to editor</Button>
           <Button
-            disabled={!plan || !canPublish || !plan.validation.valid || !!stale || !!pending || needsAck}
-            title={needsAck ? 'Acknowledge the preview-only steps first' : undefined}
+            disabled={!plan || !canPublish || !plan.validation.valid || !!stale || !!pending || hasPreviewOnly}
+            title={hasPreviewOnly ? 'Disable or remove preview-only steps before publishing' : undefined}
             onClick={onPublish}
           >
             <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -77,11 +75,7 @@ export function PipelineReleaseReview({ open, plan, canPublish, pending, stale, 
               {previewOnly.map((entry) => (
                 <p key={entry.kind}><span className="font-mono">{entry.kind}</span>: {entry.reason}</p>
               ))}
-              <p>Publishing is refused while these steps are enabled; disable or remove them.</p>
-              <label className="mt-1 flex items-center gap-1.5 text-foreground">
-                <Checkbox aria-label="Acknowledge preview-only steps" className="h-3.5 w-3.5" checked={acknowledged === plan} disabled={!!pending} onCheckedChange={(checked) => setAcknowledged(checked === true ? plan : null)} />
-                I understand
-              </label>
+              <p>Publishing is disabled while these steps are enabled; disable or remove them in the editor first.</p>
             </PipelineNotice>
           )}
           {plan.steps.length > 0 && (

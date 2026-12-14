@@ -15,9 +15,45 @@
  */
 
 import type { BindableSource } from '@/lib/api/ingest-tokens';
+import type { IngestEndpoint } from '@/lib/api/types';
 
-export const HEC_PORT = 8088;
-export const HTTP_PORT = 8080;
+export type SnippetEndpointInput =
+  | Pick<IngestEndpoint, 'base_url' | 'hec_url' | 'hec_event_url' | 'nano_https_url' | 'direct_ocsf_url' | 'otlp_logs_url'>
+  | null
+  | undefined;
+
+export interface ResolvedSnippetEndpoints {
+  baseUrl: string;
+  hecUrl: string;
+  hecEventUrl: string;
+  httpIngestUrl: string;
+  directOcsfUrl: string;
+  otlpLogsUrl: string;
+}
+
+/**
+ * Resolve live ingest URLs from `GET /api/ingest-endpoint`, falling back to
+ * the current browser origin (never hardcoded legacy Vector `:8088`/`:8080` ports).
+ */
+export function resolveSnippetEndpoints(
+  endpoint?: SnippetEndpointInput,
+  fallbackOrigin?: string,
+): ResolvedSnippetEndpoints {
+  const origin = (
+    endpoint?.base_url ||
+    fallbackOrigin ||
+    (typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://nano.example')
+  ).replace(/\/+$/, '');
+  const hecUrl = (endpoint?.hec_url || origin).replace(/\/+$/, '');
+  return {
+    baseUrl: origin,
+    hecUrl,
+    hecEventUrl: endpoint?.hec_event_url || `${hecUrl}/services/collector/event`,
+    httpIngestUrl: endpoint?.nano_https_url || `${origin}/ingest`,
+    directOcsfUrl: endpoint?.direct_ocsf_url || `${origin}/v1/direct-ocsf`,
+    otlpLogsUrl: endpoint?.otlp_logs_url || `${origin}/otlp/v1/logs`,
+  };
+}
 
 /** `NANO_TOKEN_<ROUTE_KEY>`: the env var a snippet reads a source's token from. */
 export function tokenEnvVar(source: Pick<BindableSource, 'route_key'>): string {
@@ -37,23 +73,42 @@ function componentId(source: Pick<BindableSource, 'route_key'>): string {
   return id || 'source';
 }
 
-export function hecCurl(host: string, source: Pick<BindableSource, 'route_key'>): string {
+export function hecCurl(
+  endpoints: Pick<ResolvedSnippetEndpoints, 'hecEventUrl'>,
+  source: Pick<BindableSource, 'route_key'>,
+): string {
   const env = tokenEnvVar(source);
   return [
-    `curl -sS --fail-with-body http://${host}:${HEC_PORT}/services/collector/event \\`,
+    `curl -sS --fail-with-body ${endpoints.hecEventUrl} \\`,
     `  -H "Authorization: Splunk $${env}" \\`,
     `  -H "X-Splunk-Request-Channel: $(uuidgen)" \\`,
     `  -d '{"event": {"message": "hello from nano"}}'`,
   ].join('\n');
 }
 
-export function httpCurl(host: string, source: Pick<BindableSource, 'route_key'>): string {
+export function httpCurl(
+  endpoints: Pick<ResolvedSnippetEndpoints, 'httpIngestUrl'>,
+  source: Pick<BindableSource, 'route_key'>,
+): string {
   const env = tokenEnvVar(source);
   return [
-    `curl -sS --fail-with-body http://${host}:${HTTP_PORT}/ \\`,
+    `curl -sS --fail-with-body ${endpoints.httpIngestUrl} \\`,
     `  -H "Authorization: Bearer $${env}" \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -d '{"message": "hello from nano"}'`,
+  ].join('\n');
+}
+
+export function directOcsfCurl(
+  endpoints: Pick<ResolvedSnippetEndpoints, 'directOcsfUrl'>,
+  source: Pick<BindableSource, 'route_key'>,
+): string {
+  const env = tokenEnvVar(source);
+  return [
+    `curl -sS --fail-with-body ${endpoints.directOcsfUrl} \\`,
+    `  -H "Authorization: Bearer $${env}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '{"class_uid": 3002, "activity_id": 1, "category_uid": 3, "severity_id": 1, "time": 1700000000000, "metadata": {"version": "1.3.0"}}'`,
   ].join('\n');
 }
 
@@ -61,7 +116,10 @@ export function httpCurl(host: string, source: Pick<BindableSource, 'route_key'>
  * A Vector aggregator forwarding several log types: one HEC sink per type,
  * each authenticating with the token bound to that type's source.
  */
-export function vectorAggregator(host: string, sources: Pick<BindableSource, 'route_key' | 'name'>[]): string {
+export function vectorAggregator(
+  endpoints: Pick<ResolvedSnippetEndpoints, 'hecUrl'>,
+  sources: Pick<BindableSource, 'route_key' | 'name'>[],
+): string {
   const blocks = sources.map((source) => {
     const id = componentId(source);
     return [
@@ -69,7 +127,7 @@ export function vectorAggregator(host: string, sources: Pick<BindableSource, 'ro
       `[sinks.nano_${id}]`,
       `type = "splunk_hec_logs"`,
       `inputs = ["${id}_logs"]  # your pipeline for this log type`,
-      `endpoint = "http://${host}:${HEC_PORT}"`,
+      `endpoint = "${endpoints.hecUrl}"`,
       `default_token = "\${${tokenEnvVar(source)}}"`,
       `encoding.codec = "json"`,
     ].join('\n');

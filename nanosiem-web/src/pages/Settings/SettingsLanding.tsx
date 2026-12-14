@@ -21,6 +21,7 @@ import { Search as SearchIcon, ChevronRight, AlertCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useDeploymentFlags } from '@/hooks/use-air-gap';
 import { useRecentAuditChanges } from '@/hooks/use-api';
@@ -32,6 +33,7 @@ import {
   SETTINGS_SECTIONS,
   GROUP_LABEL,
   isSectionVisible,
+  isSectionChildVisible,
   type SettingsSection,
   type SectionStatus,
 } from '@/components/layout/settings/sections';
@@ -106,7 +108,6 @@ function LandingSearch({ visibleSections }: { visibleSections: SettingsSection[]
             placeholder="Search all settings: session timeout, SSO, storage retention…"
             className="flex-1 bg-transparent outline-none text-[14px] text-foreground placeholder:text-muted-foreground"
           />
-          <span className="font-mono text-[10.5px] text-muted-foreground/70 tracking-wide">⌘K</span>
         </div>
       </div>
       {results.length > 0 && (
@@ -266,7 +267,7 @@ function relativeAge(ts: string): string {
 function RecentChangesPreview() {
   const navigate = useNavigate();
   const query = useMemo(() => ({ limit: 6 }), []);
-  const { data, loading } = useRecentAuditChanges(query);
+  const { data, loading, error } = useRecentAuditChanges(query);
   const entries = data?.logs ?? [];
 
   return (
@@ -280,7 +281,17 @@ function RecentChangesPreview() {
         {loading && entries.length === 0 && (
           <div className="px-3 py-6 text-center text-[11px] text-muted-foreground">Loading…</div>
         )}
-        {!loading && entries.length === 0 && (
+        {error && (
+          <div role="alert" className="px-3 py-6 text-center text-[11px] text-destructive">
+            Couldn&apos;t load recent changes.{' '}
+            {error instanceof Error
+              ? error.message
+              : typeof error === 'object' && error !== null && 'message' in error
+                ? String((error as { message: unknown }).message)
+                : String(error)}
+          </div>
+        )}
+        {!loading && !error && entries.length === 0 && (
           <div className="px-3 py-6 text-center text-[11px] text-muted-foreground">No recent changes.</div>
         )}
         {entries.map(ev => {
@@ -332,16 +343,50 @@ export function SettingsLanding() {
   const isAirGap = useDeploymentFlags().airGap === true;
 
   const visibleSections = useMemo(() => {
+    const ctx = { capabilities, edition, isDemoUser, isAirGap, hasPermission, hasAnyPermission };
     return SETTINGS_SECTIONS
-      .map(s => {
-        if (!isSectionVisible(s, { capabilities, edition, isDemoUser, isAirGap, hasPermission, hasAnyPermission })) return null;
-        return s;
+      .map((s): SettingsSection | null => {
+        if (!isSectionVisible(s, ctx)) return null;
+        if (!s.children) return s;
+        const children = s.children.filter(c => isSectionChildVisible(c, ctx));
+        return { ...s, children };
       })
       .filter((s): s is SettingsSection => s !== null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasPermission, hasAnyPermission, isDemoUser, capabilities, edition, isAirGap]);
 
   const attention = useAttentionItems(visibleSections);
+
+  usePivtPage({
+    icon: 'Info',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'Settings',
+      facts: [
+        { label: 'sections', value: String(visibleSections.length) },
+        { label: 'attention', value: attention.length > 0 ? `${attention.length} needing attention` : 'all clear' },
+        ...(isAirGap ? [{ label: 'mode', value: 'air-gapped' }] : []),
+      ],
+      data: {
+        edition,
+        air_gap: isAirGap,
+        sections: visibleSections.slice(0, 20).map((s) => ({
+          id: s.id,
+          label: s.label,
+          group: s.group,
+          href: s.href,
+          status: s.status ?? 'ok',
+        })),
+        attention_items: attention.slice(0, 10).map((a) => ({
+          id: a.id,
+          title: a.title,
+          severity: a.severity,
+          href: a.href,
+        })),
+      },
+    }),
+    suggestions: ['Where do I configure log retention or SSO?', 'What settings items currently need attention?'],
+  });
 
   return (
     <div className="h-full">

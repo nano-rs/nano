@@ -1,0 +1,28 @@
+{
+  "id": "panther_docusign_connect",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Docusign Connect (Panther Analysis)",
+  "description": "Sanitized authentic Docusign.Connect JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/docusign_rules",
+  "samples": [
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"email\":\"user-ade723@corp-65e9.example.com\",\"envelopeDocuments\":[{\"documentId\":\"doc1\",\"name\":\"Contract.pdf\",\"pages\":5}],\"envelopeId\":\"envelope123\",\"envelopeSummary\":{\"created\":\"2024-01-15T09:00:00.000Z\",\"status\":\"corrected\"},\"recipientId\":\"recipient123\",\"senderEmail\":\"user-cb4ded@corp-65e9.example.com\",\"userId\":\"user123\"},\"event\":\"envelope-corrected\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123\"}",
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"envelopeId\":\"envelope123\",\"envelopeSummary\":{\"created\":\"2024-01-15T09:00:00.000Z\",\"status\":\"sent\"},\"senderEmail\":\"user-cb4ded@corp-65e9.example.com\",\"userId\":\"user123\"},\"event\":\"envelope-sent\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123\"}",
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"envelopeId\":\"envelope123\",\"recipientId\":\"recipient123\"},\"event\":\"recipient-signed\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123/recipients/recipient123\"}",
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"envelopeId\":\"envelope123\",\"envelopeSummary\":{\"created\":\"2024-01-15T09:00:00.000Z\",\"status\":\"voided\"},\"senderEmail\":\"user-cb4ded@corp-65e9.example.com\",\"terminated_by\":\"user123\",\"terminationReason\":\"User voided envelope\",\"userId\":\"user123\"},\"event\":\"envelope-voided\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123\"}",
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"envelopeId\":\"envelope123\",\"envelopeSummary\":{\"created\":\"2024-01-15T09:00:00.000Z\",\"status\":\"completed\"},\"senderEmail\":\"user-cb4ded@corp-65e9.example.com\",\"userId\":\"user123\"},\"event\":\"envelope-completed\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123\"}",
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"envelopeId\":\"envelope123\"},\"event\":\"envelope-sent\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123\"}",
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"authenticationStatus\":\"Failed\",\"email\":\"user-aadc4c@corp-65e9.example.com\",\"envelopeId\":\"envelope123\",\"errorReason\":\"Invalid authentication credentials\",\"method\":\"SMS\",\"name\":\"John Doe\",\"phoneNumber\":\"+1234567890\",\"recipientId\":\"recipient123\",\"routingOrder\":1,\"userId\":\"user123\"},\"event\":\"recipient-authentication-failure\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123/recipients/recipient123\"}",
+    "{\"apiVersion\":\"v2.1\",\"configurationId\":\"config123\",\"data\":{\"accountId\":\"12345\",\"authenticationStatus\":\"Success\",\"email\":\"user-aadc4c@corp-65e9.example.com\",\"envelopeId\":\"envelope123\",\"method\":\"SMS\",\"name\":\"John Doe\",\"phoneNumber\":\"+1234567890\",\"recipientId\":\"recipient123\",\"routingOrder\":1,\"userId\":\"user123\"},\"event\":\"recipient-authentication-success\",\"generatedDateTime\":\"2024-01-15T10:30:00.000Z\",\"retryCount\":0,\"uri\":\"/api/v2/accounts/12345/envelopes/abc123/recipients/recipient123\"}"
+  ]
+}

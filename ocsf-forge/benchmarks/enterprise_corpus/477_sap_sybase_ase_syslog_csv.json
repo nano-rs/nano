@@ -1,0 +1,23 @@
+{
+  "id": "sap_sybase_ase_syslog_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "SAP Sybase Adaptive Server Enterprise Database",
+  "description": "Google SecOps [SAP_ASE] (SYSLOG + CSV) — SAP Sybase Adaptive Server Enterprise database audit syslog+CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ase-db-01 sybase_audit: 2026-11-28 14:22:01.114,45,1,alice,FINANCE_DB,dbo,SELECT,ledgers,10.20.5.33,isql,SUCCESS,SELECT acct_id FROM dbo.ledgers",
+    "<132>Nov 28 14:22:07 ase-db-01 sybase_audit: 2026-11-28 14:22:07.412,45,2,sa,master,dbo,LOGIN,server,203.0.113.77,jdbc,FAILURE,Invalid login credentials",
+    "<134>Nov 28 14:22:13 ase-db-01 sybase_audit: 2026-11-28 14:22:13.805,46,1,svc_etl,FINANCE_DB,dbo,UPDATE,invoices,10.20.3.12,python-sybase,SUCCESS,UPDATE dbo.invoices SET paid=1",
+    "<132>Nov 28 14:22:19 ase-db-01 sybase_audit: 2026-11-28 14:22:19.220,47,1,adm_dave,master,dbo,GRANT,sa_role,10.20.0.42,isql,SUCCESS,GRANT ROLE sa_role TO ops_bob",
+    "<134>Nov 28 14:22:25 ase-db-02 sybase_audit: 2026-11-28 14:22:25.619,48,1,carol,HR_DB,dbo,DELETE,temp_imports,10.20.1.18,isql,SUCCESS,DELETE FROM dbo.temp_imports",
+    "<132>Nov 28 14:22:31 ase-db-02 sybase_audit: 2026-11-28 14:22:31.044,49,2,eve,HR_DB,dbo,SELECT,compensation,10.20.8.41,odbc,DENIED,Permission denied on compensation",
+    "<134>Nov 28 14:22:38 ase-db-01 sybase_audit: 2026-11-28 14:22:38.912,50,1,frank,FINANCE_DB,dbo,EXEC,sp_close_quarter,10.20.4.12,isql,SUCCESS,EXEC dbo.sp_close_quarter"
+  ]
+}

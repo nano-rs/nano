@@ -254,65 +254,99 @@ pub async fn create_detection(
         return Err(ApiError::ValidationError(e.to_string()));
     }
 
-    // Auto-correct real-time rules with piped commands
+    // Auto-correct real-time rules whose query cannot stream in real time.
     use nanosiem_core::detection::materialized_view::MaterializedViewGenerator;
     use nanosiem_core::models::detection_rule::DetectionMode;
 
     let mut warning = None;
+    let nano_mode = state.nano_ocsf.is_some();
 
-    tracing::info!(
-        "Creating detection '{}' with detection_mode: {:?}, query has pipes: {}",
-        request.name,
-        request.detection_mode,
-        MaterializedViewGenerator::has_piped_commands(&request.query)
-    );
-
-    if request.detection_mode == Some(DetectionMode::RealTime)
-        && MaterializedViewGenerator::has_piped_commands(&request.query)
-    {
-        // Auto-switch to scheduled mode
-        request.detection_mode = Some(DetectionMode::Scheduled);
-
-        // Set a fast schedule if not already set (30 seconds)
-        if request.schedule_cron.as_deref().is_none_or(|c| c.trim().is_empty()) {
-            request.schedule_cron = Some("*/30 * * * * *".to_string());
+    let rule = if nano_mode {
+        if request.detection_mode == Some(DetectionMode::RealTime) {
+            if let Err(reason) = classify_realtime_for_nano(&request.query) {
+                request.detection_mode = Some(DetectionMode::Scheduled);
+                if request
+                    .schedule_cron
+                    .as_deref()
+                    .is_none_or(|c| c.trim().is_empty())
+                {
+                    request.schedule_cron = Some("*/30 * * * * *".to_string());
+                }
+                warning = Some(format!(
+                    "Detection mode automatically changed from 'real-time' to 'scheduled' ({reason}). The rule will run every 30 seconds for near-real-time detection."
+                ));
+                tracing::info!(
+                    "Auto-corrected nanostore detection mode from real-time to scheduled for rule '{}': {}",
+                    request.name,
+                    reason
+                );
+            }
         }
 
-        warning = Some(
-            "Detection mode automatically changed from 'real-time' to 'scheduled' because the query contains piped commands (prevalence, stats, where, etc.). Real-time detections only support simple filter queries. The rule will run every 30 seconds for near-real-time detection.".to_string()
-        );
-
+        // Persist directly in PostgreSQL without ClickHouse materialized-view DDL,
+        // then hot-swap the Tier-0 real-time rule registry in nanostore.
+        let created = state.detection_service.create_rule(request).await?;
+        state.detection_service.sync_next_run_at(&created).await;
+        state.spawn_nano_tier0_rules_sync();
+        created
+    } else {
         tracing::info!(
-            "Auto-corrected detection mode from real-time to scheduled for rule '{}' due to piped commands",
-            request.name
+            "Creating detection '{}' with detection_mode: {:?}, query has pipes: {}",
+            request.name,
+            request.detection_mode,
+            MaterializedViewGenerator::has_piped_commands(&request.query)
         );
-    }
 
-    // NAN-1691 P1-C: an Alerting rule whose prevalence FILTER can't push into
-    // ClickHouse would run the bounded-but-approximate in-memory fallback inside
-    // the 1Gi jobs pod on every scheduled tick. Block it at author time; Staging/
-    // Live are allowed through so authors can iterate (validation soft-warns via
-    // /validate) — only Alerting runs on the jobs hot path and pages people.
-    if request.mode == Some(RuleMode::Alerting) {
-        let parsed = nanosiem_core::parse_query(&request.query)
-            .map_err(|e| ApiError::ValidationError(format!("Invalid query: {e}")))?;
-        if let Err(reason) =
-            nanosiem_core::search::query_processing::check_prevalence_pushdown_eligible(&parsed)
+        if request.detection_mode == Some(DetectionMode::RealTime)
+            && MaterializedViewGenerator::has_piped_commands(&request.query)
         {
-            return Err(ApiError::ValidationError(format!(
-                "This rule can't be saved in Alerting mode: {reason}"
-            )));
+            // Auto-switch to scheduled mode
+            request.detection_mode = Some(DetectionMode::Scheduled);
+
+            // Set a fast schedule if not already set (30 seconds)
+            if request.schedule_cron.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                request.schedule_cron = Some("*/30 * * * * *".to_string());
+            }
+
+            warning = Some(
+                "Detection mode automatically changed from 'real-time' to 'scheduled' because the query contains piped commands (prevalence, stats, where, etc.). Real-time detections only support simple filter queries. The rule will run every 30 seconds for near-real-time detection.".to_string()
+            );
+
+            tracing::info!(
+                "Auto-corrected detection mode from real-time to scheduled for rule '{}' due to piped commands",
+                request.name
+            );
         }
-    }
 
-    // Create rule with mode-based routing
-    let rule = state
-        .detection_service
-        .create_rule_with_mode(request, state.materialized_view_generator.as_ref())
-        .await?;
+        // NAN-1691 P1-C: an Alerting rule whose prevalence FILTER can't push into
+        // ClickHouse would run the bounded-but-approximate in-memory fallback inside
+        // the 1Gi jobs pod on every scheduled tick. Block it at author time; Staging/
+        // Live are allowed through so authors can iterate (validation soft-warns via
+        // /validate) — only Alerting runs on the jobs hot path and pages people.
+        // ClickHouse-only restriction: nanostore evaluates all 8 `| prevalence` kinds
+        // natively (matching `testing.rs`).
+        if request.mode == Some(RuleMode::Alerting) && state.nano_ocsf.is_none() {
+            let parsed = nanosiem_core::parse_query(&request.query)
+                .map_err(|e| ApiError::ValidationError(format!("Invalid query: {e}")))?;
+            if let Err(reason) =
+                nanosiem_core::search::query_processing::check_prevalence_pushdown_eligible(&parsed)
+            {
+                return Err(ApiError::ValidationError(format!(
+                    "This rule can't be saved in Alerting mode: {reason}"
+                )));
+            }
+        }
 
-    // Persist next_run_at for distributed scheduling
-    state.detection_service.sync_next_run_at(&rule).await;
+        // Create rule with mode-based routing
+        let created = state
+            .detection_service
+            .create_rule_with_mode(request, state.materialized_view_generator.as_ref())
+            .await?;
+
+        // Persist next_run_at for distributed scheduling
+        state.detection_service.sync_next_run_at(&created).await;
+        created
+    };
 
     // Emit audit event
     state.emit_audit(
@@ -392,10 +426,15 @@ pub async fn update_detection(
     if request.archived == Some(true) && !old_rule.archived {
         ensure_permission(&auth, permissions::DETECTIONS_DELETE)?;
         ensure_archive_only(&request)?;
-        state
-            .detection_service
-            .delete_rule_with_mode(*id, state.materialized_view_generator.as_ref())
-            .await?;
+        if state.nano_ocsf.is_some() {
+            archive_rule_for_nano(&state.pool, *id).await?;
+            state.spawn_nano_tier0_rules_sync();
+        } else {
+            state
+                .detection_service
+                .delete_rule_with_mode(*id, state.materialized_view_generator.as_ref())
+                .await?;
+        }
         state.emit_audit(rule_deleted_audit_event(
             &auth,
             &client,
@@ -442,53 +481,12 @@ pub async fn update_detection(
         return Err(ApiError::ValidationError(e.to_string()));
     }
 
-    // Auto-correct real-time rules with piped commands
+    // Auto-correct real-time rules whose query cannot stream in real time.
     use nanosiem_core::detection::materialized_view::MaterializedViewGenerator;
     use nanosiem_core::models::detection_rule::DetectionMode;
 
     let mut warning = None;
-
-    // Check if query is being updated and contains piped commands
-    if let Some(ref query) = request.query {
-        if request.detection_mode == Some(DetectionMode::RealTime)
-            && MaterializedViewGenerator::has_piped_commands(query)
-        {
-            // Auto-switch to scheduled mode
-            request.detection_mode = Some(DetectionMode::Scheduled);
-
-            // Set a fast schedule if not already set (30 seconds)
-            if request.schedule_cron.as_deref().is_none_or(|c| c.trim().is_empty()) {
-                request.schedule_cron = Some("*/30 * * * * *".to_string());
-            }
-
-            warning = Some(
-                "Detection mode automatically changed from 'real-time' to 'scheduled' because the query contains piped commands (prevalence, stats, where, etc.). Real-time detections only support simple filter queries. The rule will run every 30 seconds for near-real-time detection.".to_string()
-            );
-
-            tracing::info!(
-                "Auto-corrected detection mode from real-time to scheduled for rule {} due to piped commands",
-                id
-            );
-        }
-    }
-
-    // NAN-1691 P1-C: block an update that would leave the rule in Alerting mode
-    // with a non-pushable prevalence FILTER (see create handler). Uses the
-    // EFFECTIVE mode/query after this update — so changing only the query of an
-    // already-Alerting rule to an ineligible shape is also caught.
-    let effective_mode = request.mode.unwrap_or(old_rule.mode);
-    if effective_mode == RuleMode::Alerting {
-        let effective_query = request.query.as_deref().unwrap_or(&old_rule.query);
-        let parsed = nanosiem_core::parse_query(effective_query)
-            .map_err(|e| ApiError::ValidationError(format!("Invalid query: {e}")))?;
-        if let Err(reason) =
-            nanosiem_core::search::query_processing::check_prevalence_pushdown_eligible(&parsed)
-        {
-            return Err(ApiError::ValidationError(format!(
-                "This rule can't be saved in Alerting mode: {reason}"
-            )));
-        }
-    }
+    let nano_mode = state.nano_ocsf.is_some();
 
     // NAN-5826: whether the caller named the cron (else the service default
     // applies when this update activates a schedule; see below).
@@ -497,19 +495,156 @@ pub async fn update_detection(
         .as_deref()
         .is_some_and(|c| !c.trim().is_empty());
 
-    // Update rule with mode-based routing
-    let rule = state
-        .detection_service
-        .update_rule_with_mode(
-            *id,
-            request,
-            state.materialized_view_generator.as_ref(),
-            Some(auth.user_id()),
-        )
-        .await?;
+    let (old_rule, rule) = if nano_mode {
+        // Serialize read -> update -> version write per rule (matches `update_rule_with_mode`)
+        // to eliminate concurrent TOCTOU races on baseline snapshotting and mode checks.
+        let _runtime_lock = state
+            .detection_service
+            .acquire_rule_runtime_lock(*id)
+            .await?;
+        let locked_old_rule = state.detection_service.get_rule(*id).await?;
+        if requires_promote_for_update(&locked_old_rule, &request)
+            && !auth.has_permission(permissions::DETECTIONS_PROMOTE)
+        {
+            return Err(ApiError::Forbidden(
+                "Missing permission: detections:promote".to_string(),
+            ));
+        }
 
-    // Recompute next_run_at for distributed scheduling (sets or clears based on rule state)
-    state.detection_service.sync_next_run_at(&rule).await;
+        let effective_dm = request
+            .detection_mode
+            .unwrap_or(locked_old_rule.detection_mode);
+        let effective_query = request.query.as_deref().unwrap_or(&locked_old_rule.query);
+        if effective_dm == DetectionMode::RealTime
+            && (request.detection_mode == Some(DetectionMode::RealTime) || request.query.is_some())
+        {
+            if let Err(reason) = classify_realtime_for_nano(effective_query) {
+                request.detection_mode = Some(DetectionMode::Scheduled);
+                let existing_has_cron = locked_old_rule
+                    .schedule_cron
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty());
+                if !cron_explicit && !existing_has_cron {
+                    request.schedule_cron = Some("*/30 * * * * *".to_string());
+                }
+                warning = Some(format!(
+                    "Detection mode automatically changed from 'real-time' to 'scheduled' ({reason}). The rule will run every 30 seconds for near-real-time detection."
+                ));
+                tracing::info!(
+                    "Auto-corrected nanostore detection mode from real-time to scheduled for rule {}: {}",
+                    id,
+                    reason
+                );
+            }
+        }
+
+        let new_mode = request
+            .detection_mode
+            .unwrap_or(locked_old_rule.detection_mode);
+        if new_mode == DetectionMode::RealTime {
+            let effective_dataset = request
+                .dataset
+                .as_deref()
+                .or(locked_old_rule.dataset.as_deref());
+            if let Some(ds) = effective_dataset {
+                if nanosiem_core::query::Dataset::from_selector(ds)
+                    != nanosiem_core::query::Dataset::Logs
+                {
+                    return Err(ApiError::ValidationError(format!(
+                        "dataset '{ds}' is scheduled-only (only logs rules can use real-time evaluation)"
+                    )));
+                }
+            }
+        }
+
+        // Mirror `check_archive_transition`: unarchiving restores to staging.
+        if locked_old_rule.archived && request.archived == Some(false) && request.mode.is_none() {
+            request.mode = Some(RuleMode::Staging);
+        }
+        // Clear any legacy ClickHouse materialized_view_name when switching away from real-time.
+        if locked_old_rule.detection_mode == DetectionMode::RealTime
+            && new_mode == DetectionMode::Scheduled
+        {
+            request.materialized_view_name = Some(None);
+        }
+
+        let updated = state.detection_service.update_rule(*id, request).await?;
+        let change_reason = match (locked_old_rule.detection_mode, updated.detection_mode) {
+            (DetectionMode::Scheduled, DetectionMode::RealTime) => "mode_change_to_realtime",
+            (DetectionMode::RealTime, DetectionMode::Scheduled) => "mode_change_to_scheduled",
+            _ => "manual_edit",
+        };
+        record_nano_rule_version(
+            &state.pool,
+            Some(&locked_old_rule),
+            &updated,
+            Some(auth.user_id()),
+            change_reason,
+        )
+        .await;
+        state.detection_service.sync_next_run_at(&updated).await;
+        state.spawn_nano_tier0_rules_sync();
+        (locked_old_rule, updated)
+    } else {
+        // Check if query is being updated and contains piped commands
+        if let Some(ref query) = request.query {
+            if request.detection_mode == Some(DetectionMode::RealTime)
+                && MaterializedViewGenerator::has_piped_commands(query)
+            {
+                // Auto-switch to scheduled mode
+                request.detection_mode = Some(DetectionMode::Scheduled);
+
+                // Set a fast schedule if not already set (30 seconds)
+                if request.schedule_cron.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                    request.schedule_cron = Some("*/30 * * * * *".to_string());
+                }
+
+                warning = Some(
+                    "Detection mode automatically changed from 'real-time' to 'scheduled' because the query contains piped commands (prevalence, stats, where, etc.). Real-time detections only support simple filter queries. The rule will run every 30 seconds for near-real-time detection.".to_string()
+                );
+
+                tracing::info!(
+                    "Auto-corrected detection mode from real-time to scheduled for rule {} due to piped commands",
+                    id
+                );
+            }
+        }
+
+        // NAN-1691 P1-C: block an update that would leave the rule in Alerting mode
+        // with a non-pushable prevalence FILTER (see create handler). Uses the
+        // EFFECTIVE mode/query after this update — so changing only the query of an
+        // already-Alerting rule to an ineligible shape is also caught.
+        // ClickHouse-only restriction: nanostore evaluates all 8 `| prevalence` kinds
+        // natively (matching `testing.rs`).
+        let effective_mode = request.mode.unwrap_or(old_rule.mode);
+        if effective_mode == RuleMode::Alerting && state.nano_ocsf.is_none() {
+            let effective_query = request.query.as_deref().unwrap_or(&old_rule.query);
+            let parsed = nanosiem_core::parse_query(effective_query)
+                .map_err(|e| ApiError::ValidationError(format!("Invalid query: {e}")))?;
+            if let Err(reason) =
+                nanosiem_core::search::query_processing::check_prevalence_pushdown_eligible(&parsed)
+            {
+                return Err(ApiError::ValidationError(format!(
+                    "This rule can't be saved in Alerting mode: {reason}"
+                )));
+            }
+        }
+
+        // Update rule with mode-based routing
+        let updated = state
+            .detection_service
+            .update_rule_with_mode(
+                *id,
+                request,
+                state.materialized_view_generator.as_ref(),
+                Some(auth.user_id()),
+            )
+            .await?;
+
+        // Recompute next_run_at for distributed scheduling (sets or clears based on rule state)
+        state.detection_service.sync_next_run_at(&updated).await;
+        (old_rule, updated)
+    };
 
     // Build audit diff: only include fields that actually changed
     let mut changes = serde_json::Map::new();
@@ -663,10 +798,15 @@ pub async fn delete_detection(
         .unwrap_or_else(|_| ("unknown".to_string(), None));
 
     // Tear down the execution tier, then archive (history is kept)
-    state
-        .detection_service
-        .delete_rule_with_mode(*id, state.materialized_view_generator.as_ref())
-        .await?;
+    if state.nano_ocsf.is_some() {
+        archive_rule_for_nano(&state.pool, *id).await?;
+        state.spawn_nano_tier0_rules_sync();
+    } else {
+        state
+            .detection_service
+            .delete_rule_with_mode(*id, state.materialized_view_generator.as_ref())
+            .await?;
+    }
 
     // Emit audit event
     state.emit_audit(rule_deleted_audit_event(
@@ -678,6 +818,83 @@ pub async fn delete_detection(
     ));
 
     Ok(Json(serde_json::json!({"deleted": true, "archived": true})))
+}
+
+/// Classify whether a detection query is eligible for native `nanostore` Tier-0
+/// real-time in-flight evaluation (`< 50 ms`, zero ClickHouse MV).
+pub(super) fn classify_realtime_for_nano(query: &str) -> Result<(), String> {
+    use nanosiem_search::nano_ocsf::signals::{classify_npl_tier, DetectionTier};
+
+    match classify_npl_tier(query, 1) {
+        Ok(DetectionTier::Tier0Realtime) => Ok(()),
+        Ok(DetectionTier::Tier1Scheduled) => Err(
+            "query uses aggregations, joins, or stateful cross-event stages that run on the Tier-1 scheduled engine"
+                .to_string(),
+        ),
+        Err(err) => Err(format!(
+            "query cannot compile for Tier-0 real-time evaluation ({err})"
+        )),
+    }
+}
+
+/// Quiesce and archive a detection rule directly in PostgreSQL without ClickHouse
+/// materialized-view DDL (used when `state.nano_ocsf.is_some()`).
+async fn archive_rule_for_nano(pool: &sqlx::PgPool, id: uuid::Uuid) -> Result<(), ApiError> {
+    use nanosiem_core::db::repository::DetectionRuleRepository;
+    use nanosiem_core::DetectionError;
+
+    let repo = DetectionRuleRepository::new(pool.clone());
+    let rule = repo.find_by_id(id).await.map_err(DetectionError::from)?;
+    if rule.archived {
+        return Err(DetectionError::RuleNotFound(id).into());
+    }
+    if !repo
+        .quiesce_for_delete(id)
+        .await
+        .map_err(DetectionError::from)?
+    {
+        return Err(DetectionError::RuleExecuting(id).into());
+    }
+    if !repo
+        .archive_for_delete(id)
+        .await
+        .map_err(DetectionError::from)?
+    {
+        return Err(DetectionError::RuleNotFound(id).into());
+    }
+    Ok(())
+}
+
+/// Best-effort rule version history write after a `nano/spool`-mode PG update
+/// (mirrors `DetectionService::create_version_entry_with_baseline`).
+///
+/// If the rule currently has zero version rows, atomically snapshots `baseline`
+/// as inactive `v1` (`initial_creation`) first so the first edit lands as `v2`
+/// and remains revertible.
+async fn record_nano_rule_version(
+    pool: &sqlx::PgPool,
+    baseline: Option<&DetectionRule>,
+    rule: &DetectionRule,
+    created_by: Option<uuid::Uuid>,
+    change_reason: &str,
+) {
+    use nanosiem_core::tuning::types::RuleVersion;
+    use nanosiem_core::tuning::versions::RuleVersionManager;
+
+    let baseline_version = baseline.map(RuleVersion::baseline_from_rule);
+    let version = RuleVersion::from_rule(rule, created_by, change_reason, true, None);
+
+    if let Err(e) = RuleVersionManager::new(pool.clone())
+        .create_version_with_baseline(baseline_version, version)
+        .await
+    {
+        tracing::warn!(
+            rule_id = %rule.id,
+            reason = change_reason,
+            error = %e,
+            "Failed to record rule version in nano/spool mode"
+        );
+    }
 }
 
 /// An archive request carries nothing else, because the archive runs the
@@ -1298,5 +1515,21 @@ mod tests {
         req.auto_tuning_enabled = Some(false);
         req.auto_tuning_critical = Some(false);
         assert!(!requires_promote_for_create(&req));
+    }
+
+    #[test]
+    fn nano_realtime_classifier_accepts_stateless_ocsf_filters_and_rejects_pipes() {
+        assert!(classify_realtime_for_nano(
+            r#"class_uid = 1007 AND process.name = "powershell.exe""#
+        )
+        .is_ok());
+        assert!(classify_realtime_for_nano(
+            r#"class_uid = 3002 AND status_id = 2 | stats count by actor.user.name | where count > 5"#
+        )
+        .is_err());
+        assert!(classify_realtime_for_nano(
+            r#"class_uid = 4001 | prevalence field=src_endpoint.ip"#
+        )
+        .is_err());
     }
 }

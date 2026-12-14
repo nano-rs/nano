@@ -65,6 +65,7 @@ async fn claim_skips_disabled_owner() {
                 time_range_seconds: 3600,
                 cron_expression: "0 * * * *".to_string(),
                 owner_id: owner,
+                tenant_id: None,
                 enabled: true,
                 retention_runs: 10,
             },

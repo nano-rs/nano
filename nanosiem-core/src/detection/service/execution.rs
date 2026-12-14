@@ -13,8 +13,21 @@ use crate::models::{Alert, AlertMode, DetectionRule, RuleMode};
 use crate::query::{parse_query, PrettyPrint, Query};
 use crate::search::{SearchExecutionLimits, SearchRequest, TimeRangeInput};
 
+use super::circuit_breaker::{
+    build_rule_breaker_health_event, rule_breaker_health_dedup_key, BreakerAdmission,
+    BreakerTransition, AUDIT_RULE_BREAKER_RECOVERED, AUDIT_RULE_BREAKER_TRIPPED,
+};
 use super::DetectionError;
 use super::DetectionService;
+
+/// Internal execution summary returned by `execute_rule_inner` so the outer
+/// circuit-breaker wrapper can distinguish clean runs from `max_events_per_alert`
+/// / `PARTIAL` overflow storms.
+struct RuleExecutionOutcome {
+    alert: Option<Alert>,
+    hit_max_events_overflow: bool,
+    storm_detail: Option<String>,
+}
 
 /// How a rule's dataset relates to the `source_type` provenance dimension
 /// (NAN-2024, refined by NAN-2227).
@@ -784,6 +797,216 @@ impl DetectionService {
             return Ok(None);
         }
 
+        // NAN-6091 (Part B): per-rule auto-throttle circuit breaker.
+        // While a single spiraling rule is SoftPaused, skip ONLY that rule with a
+        // structured warning so all sibling rules continue uninterrupted. Once the
+        // cooldown elapses, automatically run a half-open probe.
+        match self.rule_breaker.check_admission(rule.id) {
+            BreakerAdmission::Admit => {}
+            BreakerAdmission::HalfOpenProbe { previous_reason } => {
+                info!(
+                    rule_id = %rule.id,
+                    rule_name = %rule.name,
+                    previous_reason = previous_reason.as_str(),
+                    "Detection rule circuit breaker cooldown elapsed; running half-open probe"
+                );
+            }
+            BreakerAdmission::Skipped {
+                until,
+                reason,
+                consecutive_failures,
+                consecutive_storms,
+            } => {
+                counter!(
+                    "nanosiem_detection_circuit_breaker_skips_total",
+                    "reason" => reason.as_str()
+                )
+                .increment(1);
+                warn!(
+                    rule_id = %rule.id,
+                    rule_name = %rule.name,
+                    reason = reason.as_str(),
+                    paused_until = %until,
+                    consecutive_failures,
+                    consecutive_storms,
+                    "Skipping scheduled detection rule execution while circuit breaker is soft-paused"
+                );
+                return Ok(None);
+            }
+        }
+
+        // Capture any `PARTIAL` overflow notes raised during this run while forwarding
+        // them unchanged to any enclosing `partial_run::collect` scope (such as the
+        // distributed scheduler's PARTIAL status tracker).
+        let (exec_result, inner_partial_notes) = crate::search::partial_run::collect(
+            self.execute_rule_inner(rule, time_range),
+        )
+        .await;
+        for note in &inner_partial_notes {
+            crate::search::partial_run::note(note.clone());
+        }
+
+        match exec_result {
+            Ok(outcome) => {
+                let storm_overflow =
+                    outcome.hit_max_events_overflow || !inner_partial_notes.is_empty();
+                if storm_overflow {
+                    let detail = match (outcome.storm_detail, inner_partial_notes.is_empty()) {
+                        (Some(d), true) => d,
+                        (Some(d), false) => format!("{d}; {}", inner_partial_notes.join("; ")),
+                        (None, _) => inner_partial_notes.join("; "),
+                    };
+                    self.record_rule_breaker_storm(rule, &detail).await;
+                } else {
+                    self.record_rule_breaker_success(rule).await;
+                }
+                Ok(outcome.alert)
+            }
+            Err(err) => {
+                self.record_rule_breaker_failure(rule, &err).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn record_rule_breaker_failure(&self, rule: &DetectionRule, err: &DetectionError) {
+        let transition = self.rule_breaker.record_failure(rule.id);
+        if let BreakerTransition::Tripped {
+            until,
+            reason,
+            consecutive_failures,
+            consecutive_storms,
+            re_tripped,
+        } = transition
+        {
+            let detail = err.redacted_summary();
+            counter!(
+                "nanosiem_detection_circuit_breaker_trips_total",
+                "reason" => reason.as_str()
+            )
+            .increment(1);
+            warn!(
+                audit_event = AUDIT_RULE_BREAKER_TRIPPED,
+                actor = "detection_circuit_breaker",
+                automatic = true,
+                rule_id = %rule.id,
+                rule_name = %rule.name,
+                reason = reason.as_str(),
+                paused_until = %until,
+                consecutive_failures,
+                consecutive_storms,
+                re_tripped,
+                error = %detail,
+                "Detection rule circuit breaker tripped into SoftPaused"
+            );
+            if let Some(ref health_repo) = self.system_health {
+                let event = build_rule_breaker_health_event(
+                    rule.id,
+                    &rule.name,
+                    reason,
+                    until,
+                    consecutive_failures,
+                    consecutive_storms,
+                    Some(&detail),
+                );
+                if let Err(health_err) = health_repo.publish(&event).await {
+                    warn!(
+                        rule_id = %rule.id,
+                        error = %health_err,
+                        "Failed to publish SystemHealth event for tripped rule circuit breaker"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn record_rule_breaker_storm(&self, rule: &DetectionRule, detail: &str) {
+        let transition = self.rule_breaker.record_storm(rule.id);
+        if let BreakerTransition::Tripped {
+            until,
+            reason,
+            consecutive_failures,
+            consecutive_storms,
+            re_tripped,
+        } = transition
+        {
+            counter!(
+                "nanosiem_detection_circuit_breaker_trips_total",
+                "reason" => reason.as_str()
+            )
+            .increment(1);
+            warn!(
+                audit_event = AUDIT_RULE_BREAKER_TRIPPED,
+                actor = "detection_circuit_breaker",
+                automatic = true,
+                rule_id = %rule.id,
+                rule_name = %rule.name,
+                reason = reason.as_str(),
+                paused_until = %until,
+                consecutive_failures,
+                consecutive_storms,
+                re_tripped,
+                detail = %detail,
+                "Detection rule circuit breaker tripped into SoftPaused on consecutive alert/PARTIAL storms"
+            );
+            if let Some(ref health_repo) = self.system_health {
+                let event = build_rule_breaker_health_event(
+                    rule.id,
+                    &rule.name,
+                    reason,
+                    until,
+                    consecutive_failures,
+                    consecutive_storms,
+                    Some(detail),
+                );
+                if let Err(health_err) = health_repo.publish(&event).await {
+                    warn!(
+                        rule_id = %rule.id,
+                        error = %health_err,
+                        "Failed to publish SystemHealth event for storm-tripped rule circuit breaker"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn record_rule_breaker_success(&self, rule: &DetectionRule) {
+        let transition = self.rule_breaker.record_success(rule.id);
+        if let BreakerTransition::AutoRecovered { previous_reason } = transition {
+            counter!(
+                "nanosiem_detection_circuit_breaker_recoveries_total",
+                "mode" => "auto"
+            )
+            .increment(1);
+            info!(
+                audit_event = AUDIT_RULE_BREAKER_RECOVERED,
+                actor = "detection_circuit_breaker",
+                automatic = true,
+                rule_id = %rule.id,
+                rule_name = %rule.name,
+                previous_reason = previous_reason.as_str(),
+                "Detection rule circuit breaker auto-recovered after clean half-open probe"
+            );
+            if let Some(ref health_repo) = self.system_health {
+                let dedup_key = rule_breaker_health_dedup_key(rule.id);
+                if let Err(health_err) = health_repo.resolve_by_dedup_key(&dedup_key).await {
+                    warn!(
+                        rule_id = %rule.id,
+                        dedup_key = %dedup_key,
+                        error = %health_err,
+                        "Failed to resolve SystemHealth event on rule circuit breaker auto-recovery"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn execute_rule_inner(
+        &self,
+        rule: &DetectionRule,
+        time_range: Option<TimeRangeInput>,
+    ) -> Result<RuleExecutionOutcome, DetectionError> {
+
         // NAN-5612: a rule that reads dataset=signals (persisted through any
         // path that skipped save-time validation) never runs: it would fire on
         // its own matches.
@@ -862,7 +1085,9 @@ impl DetectionService {
         // Audit D19: if a single window hit the 1M safety cap the rule is far too
         // broad — matches beyond 1M are still truncated, but now VISIBLY (a warn)
         // instead of silently at 100.
-        if results.len() >= crate::query::ClickHouseSqlGenerator::DEFAULT_RESULT_LIMIT {
+        let hit_result_limit =
+            results.len() >= crate::query::ClickHouseSqlGenerator::DEFAULT_RESULT_LIMIT;
+        if hit_result_limit {
             warn!(
                 rule_id = %rule.id,
                 "Rule {} hit the 1M result cap in a single window — the query is too broad; some matches are truncated",
@@ -902,6 +1127,23 @@ impl DetectionService {
         super::helpers::inject_detected_at(&mut results, detected_at);
 
         let match_count = results.len() as i64;
+        let hit_max_events =
+            rule.mode == RuleMode::Alerting && results.len() > self.config.max_events_per_alert;
+        let hit_max_events_overflow = hit_result_limit || hit_max_events;
+        let storm_detail = if hit_result_limit {
+            Some(format!(
+                "hit {} result cap",
+                crate::query::ClickHouseSqlGenerator::DEFAULT_RESULT_LIMIT
+            ))
+        } else if hit_max_events {
+            Some(format!(
+                "matched {} events exceeding max_events_per_alert ({})",
+                results.len(),
+                self.config.max_events_per_alert
+            ))
+        } else {
+            None
+        };
         let today = Utc::now().date_naive();
 
         // Record detection match metrics
@@ -1021,7 +1263,11 @@ impl DetectionService {
                 }
 
                 // No alert in live mode
-                Ok(None)
+                Ok(RuleExecutionOutcome {
+                    alert: None,
+                    hit_max_events_overflow,
+                    storm_detail,
+                })
             }
             RuleMode::Alerting => {
                 // In alerting mode, update match_count and generate alerts
@@ -1081,16 +1327,28 @@ impl DetectionService {
                     )
                     .await?;
 
-                    Ok(alert)
+                    Ok(RuleExecutionOutcome {
+                        alert,
+                        hit_max_events_overflow,
+                        storm_detail,
+                    })
                 } else {
                     debug!("Rule {} had no matches", rule.name);
-                    Ok(None)
+                    Ok(RuleExecutionOutcome {
+                        alert: None,
+                        hit_max_events_overflow,
+                        storm_detail,
+                    })
                 }
             }
             RuleMode::Paused => {
                 // Paused rules should never reach here (caught earlier in execute_rule)
                 warn!("Paused rule {} unexpectedly reached execution", rule.name);
-                Ok(None)
+                Ok(RuleExecutionOutcome {
+                    alert: None,
+                    hit_max_events_overflow,
+                    storm_detail,
+                })
             }
         }
     }

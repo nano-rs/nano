@@ -19,12 +19,14 @@ import {
   Rss,
   Search,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 import { Input } from '@/components/ui/input';
 import {
   AlertDialog,
@@ -58,6 +60,7 @@ import {
 } from '@/hooks/use-api';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { findAssociatedRoutingRules } from '@/lib/log-source-routing-rules';
 import { api } from '@/lib/api';
 import { toastDeployResult } from '@/lib/deploy-delivery';
@@ -109,7 +112,7 @@ export function LogSources() {
   const queryClient = useQueryClient();
   const { hasPermission } = useAuth();
 
-  const { data: logSources, loading, refetch } = useLogSources();
+  const { data: logSources, loading, error: logSourcesError, refetch } = useLogSources();
   const { data: ingestionHistory } = useIngestionHistory(24);
   const { mutate: deleteLogSource } = useDeleteLogSource();
   const { mutate: toggleLogSource } = useToggleLogSource();
@@ -132,8 +135,10 @@ export function LogSources() {
     enabled: canViewScopes,
     staleTime: 5 * 60 * 1000,
   });
+  // Deny sets are keyed lowercase; a source is restricted when its
+  // source_type OR any route key it claims (match_values) is in the registry.
   const restrictedSet = useMemo(
-    () => new Set((restrictedResp?.restricted ?? []).map((r) => r.source_type)),
+    () => new Set((restrictedResp?.restricted ?? []).map((r) => r.source_type.trim().toLowerCase())),
     [restrictedResp],
   );
 
@@ -233,6 +238,65 @@ export function LogSources() {
     });
   }, [sources, searchQuery, filter]);
 
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ filter?: FilterId; search?: string }>({
+        name: 'log_sources.filter',
+        description: 'Filter the log sources list by status (all, deployed, ready, warn, draft) or search query.',
+        params: {
+          filter: { type: 'enum', description: 'Status filter', values: ['all', 'deployed', 'ready', 'warn', 'draft'] },
+          search: { type: 'string', description: 'Name/vendor/product/source_type substring (empty clears)', maxLength: 200 },
+        },
+        permission: 'log_sources:view',
+        mutates: false,
+        run: async (p) => {
+          if (p.filter !== undefined) setFilter(p.filter);
+          if (p.search !== undefined) setSearchQuery(p.search);
+          return { summary: 'Filtered log sources' };
+        },
+      }),
+    ],
+    [],
+  );
+
+  usePivtPage({
+    icon: 'Package',
+    getContext: () => ({
+      pageKey: 'log-sources',
+      title: 'Log Sources',
+      facts: [
+        { label: 'showing', value: `${filtered.length} of ${stats.total}` },
+        { label: 'status', value: `${stats.deployed} deployed · ${stats.ready} ready · ${stats.draft} draft` },
+        ...(stats.warn > 0 ? [{ label: 'pending', value: `${stats.warn} pending deploy` }] : []),
+        ...(filter !== 'all' || searchQuery ? [{ label: 'filter', value: `${filter}${searchQuery ? ` · "${searchQuery}"` : ''}` }] : []),
+      ],
+      data: {
+        counts: stats,
+        filters: { status: filter, search: searchQuery || null },
+        sources: filtered.slice(0, 15).map((ls) => {
+          const connect = connectById.get(ls.id);
+          const attn = attentionBySource.get(ls.id);
+          return {
+            id: ls.id,
+            name: ls.name,
+            source_type: ls.source_type,
+            vendor: ls.vendor ?? null,
+            product: ls.product ?? null,
+            status: deriveStatus(ls),
+            pending_deploy: derivePendingDeploy(ls),
+            connect_state: connect?.state ?? null,
+            attention: attn?.length ? attn.slice(0, 3).map((a) => `${a.kind}:${a.level} (${a.reason})`) : null,
+          };
+        }),
+      },
+    }),
+    actions: pivtActions,
+    suggestions: [
+      'Which log sources have pending deploys or delivery issues?',
+      'Which sources are receiving unparsed events?',
+    ],
+  });
+
   // ----- mutations -----
 
   const handleOpenToggle = (ls: LogSource) => {
@@ -275,7 +339,7 @@ export function LogSources() {
       const result = await deployLogSource({ id: logSourceToAction.id });
       toastDeployResult(toast, (generation) => api.getDeliveryStatus(generation), result, {
         title: 'Deployed',
-        description: `"${logSourceToAction.name}" has been deployed to Vector.`,
+        description: `"${logSourceToAction.name}" has been deployed to the ingest pipeline.`,
       });
       setDeployDialogOpen(false);
       setLogSourceToAction(null);
@@ -301,7 +365,7 @@ export function LogSources() {
       await undeployLogSource(logSourceToAction.id);
       toast({
         title: 'Undeployed',
-        description: `"${logSourceToAction.name}" has been removed from Vector.`,
+        description: `"${logSourceToAction.name}" has been removed from the ingest pipeline.`,
       });
       setUndeployDialogOpen(false);
       setLogSourceToAction(null);
@@ -370,7 +434,7 @@ export function LogSources() {
           scroller. A fill-height column gave the table only the height left
           over by the chart, often ~0, and nothing scrolled. */}
       <LogSourcesPageShell active="sources" testId="log-sources-page">
-        <HeroStrip stats={stats} />
+        <HeroStrip stats={stats} unknown={!!logSourcesError} />
 
         <div className="shrink-0 border-b border-border bg-background px-4 pt-3 pb-3 flex flex-col gap-3">
           <IngestionActivityChart history={ingestionHistory ?? []} />
@@ -394,6 +458,8 @@ export function LogSources() {
             <div className="flex items-center justify-center py-16">
               <LoadingIcon className="w-6 h-6 text-muted-foreground" />
             </div>
+          ) : logSourcesError ? (
+            <LoadErrorBanner what="log sources" error={logSourcesError} onRetry={refetch} className="m-4" />
           ) : filtered.length === 0 ? (
             <EmptyState
               hasQuery={!!searchQuery || filter !== 'all'}
@@ -440,7 +506,7 @@ export function LogSources() {
           title="Deploy Log Source"
           description={
             logSourceToAction
-              ? `Deploy "${logSourceToAction.name}"? Vector will start ingesting from this source immediately.`
+              ? `Deploy "${logSourceToAction.name}"? nanostore ingest will start processing this source immediately.`
               : ''
           }
           confirmLabel="Deploy"
@@ -470,7 +536,7 @@ export function LogSources() {
               ? logSourceToAction.enabled
                 ? `Disable "${logSourceToAction.name}"? ${
                     logSourceToAction.deployed
-                      ? 'Vector keeps the parser running until you undeploy.'
+                      ? 'The ingest pipeline keeps the parser running until you undeploy.'
                       : ''
                   }`.trim()
                 : `Enable "${logSourceToAction.name}"?`
@@ -487,7 +553,9 @@ export function LogSources() {
 
 // ----- Hero strip -----
 
-function HeroStrip({ stats }: { stats: { total: number; deployed: number; ready: number; warn: number } }) {
+function HeroStrip({ stats, unknown = false }: { stats: { total: number; deployed: number; ready: number; warn: number }; unknown?: boolean }) {
+  // A failed list load has unknown counts, never 0/0/0/0.
+  const v = (n: number) => (unknown ? '—' : n);
   return (
     <div className="shrink-0 border-b border-border bg-card/40 px-5 py-4 flex items-center gap-4">
       <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0">
@@ -502,16 +570,26 @@ function HeroStrip({ stats }: { stats: { total: number; deployed: number; ready:
         </div>
       </div>
       <div className="hidden md:flex items-center gap-4 shrink-0">
-        <HeroStat value={stats.deployed} label="Deployed" />
+        <HeroStat value={v(stats.deployed)} label="Deployed" />
         <div className="w-px h-8 bg-border" />
-        <HeroStat value={stats.ready} label="Ready" />
+        <HeroStat value={v(stats.ready)} label="Ready" />
         <div className="w-px h-8 bg-border" />
-        <HeroStat value={stats.total} label="Sources" />
+        <HeroStat value={v(stats.total)} label="Sources" />
         <div className="w-px h-8 bg-border" />
-        <HeroStat value={stats.warn} label="Pending deploy" warn={stats.warn > 0} />
+        <HeroStat value={v(stats.warn)} label="Pending deploy" warn={!unknown && stats.warn > 0} />
       </div>
     </div>
   );
+}
+
+/** The source's source_type or any claimed route key is in the registry. */
+function isRestrictedSource(
+  ls: { source_type: string; match_values?: string[] | null },
+  restricted: Set<string>,
+): boolean {
+  if (restricted.size === 0) return false;
+  const keys = [ls.source_type, ...(ls.match_values ?? [])];
+  return keys.some((k) => restricted.has(k.trim().toLowerCase()));
 }
 
 function HeroStat({ value, label, warn }: { value: number | string; label: string; warn?: boolean }) {
@@ -599,10 +677,24 @@ function Toolbar({
         <RefreshCw className="w-3.5 h-3.5" />
       </Button>
       {canCreate && (
-        <Button size="sm" className="h-8 gap-1.5" onClick={onNew}>
-          <Plus className="w-3.5 h-3.5" />
-          Add source
-        </Button>
+        <>
+          <Button
+            asChild
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 text-[12px]"
+            data-testid="log-sources-quick-connect"
+          >
+            <Link to={`${ADD_DATA_PATH}?mode=quick`}>
+              <Zap className="w-3.5 h-3.5" strokeWidth={1.5} />
+              Quick connect
+            </Link>
+          </Button>
+          <Button size="sm" className="h-8 gap-1.5" onClick={onNew}>
+            <Plus className="w-3.5 h-3.5" />
+            Add source
+          </Button>
+        </>
       )}
     </div>
   );
@@ -671,7 +763,7 @@ function LogSourceTable({
               connect={connectById.get(ls.id)}
               attention={attentionBySource?.get(ls.id)}
               savedSession={savedSessionBySource?.get(ls.id)}
-              restricted={restrictedSet.has(ls.source_type)}
+              restricted={isRestrictedSource(ls, restrictedSet)}
               canEdit={canEdit}
               canDeploy={canDeploy}
               canDelete={canDelete}
@@ -756,7 +848,7 @@ function LogSourceRow({
                     </button>
                   </TooltipTrigger>
                   <TooltipContent side="top" sideOffset={6} collisionPadding={8} className="text-[11px]">
-                    Edits since the last deploy haven't been applied to Vector yet.
+                    Edits since the last deploy haven't been applied to the ingest pipeline yet.
                   </TooltipContent>
                 </Tooltip>
               )}

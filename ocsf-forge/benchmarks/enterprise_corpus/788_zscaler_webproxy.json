@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Zscaler",
+  "description": "Google SecOps [ZSCALER_WEBPROXY] (JSON) — Zscaler ZIA NSS Web Proxy JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"datetime\": \"2026-11-15 20:20:01\", \"user\": \"lpatel@corp.example\", \"department\": \"Product\", \"ClientIP\": \"10.14.22.30\", \"ClientPublicIP\": \"203.0.113.42\", \"serverip\": \"198.51.100.65\", \"url\": \"https://api.saas-app.example/v2/projects\", \"requestmethod\": \"GET\", \"status\": \"200\", \"action\": \"Allowed\", \"urlcategory\": \"Business and Economy\", \"appname\": \"SaaSApp\", \"threatcategory\": \"None\", \"requestsize\": 812, \"responsesize\": 18420, \"protocol\": \"HTTPS\"}",
+    "{\"datetime\": \"2026-11-15 20:20:29\", \"user\": \"rjohnson@corp.example\", \"department\": \"Sales\", \"ClientIP\": \"10.14.22.18\", \"ClientPublicIP\": \"203.0.113.42\", \"serverip\": \"198.51.100.91\", \"url\": \"https://phish-portal.bad.example/auth\", \"requestmethod\": \"POST\", \"status\": \"403\", \"action\": \"Blocked\", \"urlcategory\": \"Phishing\", \"appname\": \"General Browsing\", \"threatcategory\": \"Phishing\", \"requestsize\": 620, \"responsesize\": 0, \"protocol\": \"HTTPS\"}",
+    "{\"datetime\": \"2026-11-15 20:21:14\", \"user\": \"mchen@corp.example\", \"department\": \"Engineering\", \"ClientIP\": \"10.14.22.14\", \"ClientPublicIP\": \"203.0.113.42\", \"serverip\": \"198.51.100.40\", \"url\": \"https://packages.mirror.example/cli.tgz\", \"requestmethod\": \"GET\", \"status\": \"200\", \"action\": \"Allowed\", \"urlcategory\": \"Information Technology\", \"appname\": \"PackageRepo\", \"threatcategory\": \"None\", \"requestsize\": 512, \"responsesize\": 524288, \"protocol\": \"HTTPS\"}",
+    "{\"datetime\": \"2026-11-15 20:21:48\", \"user\": \"alvarez@corp.example\", \"department\": \"Finance\", \"ClientIP\": \"10.14.22.22\", \"ClientPublicIP\": \"203.0.113.42\", \"serverip\": \"192.0.2.144\", \"url\": \"http://drop.malware.example/run.exe\", \"requestmethod\": \"GET\", \"status\": \"403\", \"action\": \"Blocked\", \"urlcategory\": \"Malware\", \"appname\": \"General Browsing\", \"threatcategory\": \"Malware\", \"requestsize\": 420, \"responsesize\": 0, \"protocol\": \"HTTPS\"}",
+    "{\"datetime\": \"2026-11-15 20:22:22\", \"user\": \"kpatel@corp.example\", \"department\": \"Security\", \"ClientIP\": \"10.14.22.40\", \"ClientPublicIP\": \"203.0.113.42\", \"serverip\": \"198.51.100.70\", \"url\": \"https://threatfeed.vendor.example/feed\", \"requestmethod\": \"GET\", \"status\": \"200\", \"action\": \"Allowed\", \"urlcategory\": \"Security\", \"appname\": \"ThreatFeed\", \"threatcategory\": \"None\", \"requestsize\": 1024, \"responsesize\": 48200, \"protocol\": \"HTTPS\"}",
+    "{\"datetime\": \"2026-11-15 20:23:08\", \"user\": \"ekim@corp.example\", \"department\": \"Operations\", \"ClientIP\": \"10.14.22.35\", \"ClientPublicIP\": \"203.0.113.42\", \"serverip\": \"203.0.113.88\", \"url\": \"https://anon-vpn.bad.example/web\", \"requestmethod\": \"GET\", \"status\": \"403\", \"action\": \"Blocked\", \"urlcategory\": \"Anonymizer\", \"appname\": \"WebProxy\", \"threatcategory\": \"Proxy Avoidance\", \"requestsize\": 540, \"responsesize\": 0, \"protocol\": \"HTTPS\"}",
+    "{\"datetime\": \"2026-11-15 20:23:45\", \"user\": \"jdoe@corp.example\", \"department\": \"Operations\", \"ClientIP\": \"10.14.22.25\", \"ClientPublicIP\": \"203.0.113.42\", \"serverip\": \"198.51.100.32\", \"url\": \"https://docs.partner.example/api\", \"requestmethod\": \"GET\", \"status\": \"200\", \"action\": \"Allowed\", \"urlcategory\": \"Business and Economy\", \"appname\": \"PartnerDocs\", \"threatcategory\": \"None\", \"requestsize\": 720, \"responsesize\": 14280, \"protocol\": \"HTTPS\"}"
+  ]
+}

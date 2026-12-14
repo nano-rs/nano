@@ -19,47 +19,66 @@ import {
   CommandSeparator,
 } from '@/components/ui/command';
 import {
+  Activity,
   AlertTriangle,
+  Bell,
+  Bot,
   Briefcase,
+  Crosshair,
+  FileBarChart2,
   FileText,
+  GitBranch,
+  HeartPulse,
   Home,
+  LayoutDashboard,
   Layers,
+  List,
   Network,
+  Package,
   Plus,
   Search,
   Settings,
   Shield,
+  ShieldCheck,
+  Table,
+  Target,
   User,
+  Workflow,
   Zap,
 } from 'lucide-react';
+import { PivtIcon } from '@/components/icons/PivtIcon';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities, type Capabilities } from '@/hooks/use-capabilities';
+import { ingestionHomeFor } from '@/lib/ingestion-paths';
 
-interface CommandItem {
+interface CommandDefinition {
   id: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   action: () => void;
-  /** Every permission listed is required (a create command also needs the
-      view permission of the page it lands on). */
+  /** Every permission listed is required (e.g. create actions need both view + create). */
   permission?: string | string[];
-  /** Build capability the target page needs (open-core builds drop it). */
+  /** At least one of these permissions grants access (matching PermissionRoute anyPermission). */
+  anyPermission?: string[];
+  /** Build capability the target surface needs (open-core builds drop it). */
   capability?: keyof Capabilities;
+  /** Hide from demo users (e.g. AI settings, matching SETTINGS_SECTIONS). */
+  demoHidden?: boolean;
   group: 'navigation' | 'actions' | 'settings';
 }
 
 export function CommandPalette() {
   const [open, setOpen] = useState(false);
   const navigate = useNavigate();
-  const { hasPermission } = useAuth();
+  const { hasPermission, isDemoUser } = useAuth();
   const { capabilities } = useCapabilities();
 
-  // Toggle command palette with Cmd+K / Ctrl+K
+  // Toggle command palette with Cmd+K / Ctrl+K (case-insensitive for Caps Lock, ignoring Shift/Alt chords)
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setOpen((open) => !open);
+        setOpen((prev) => !prev);
       }
     };
 
@@ -72,14 +91,55 @@ export function CommandPalette() {
     command();
   }, []);
 
-  // Define all commands
-  const commands: CommandItem[] = [
+  // Define all commands — permissions and capabilities mirror App.tsx routes.
+  const commands: CommandDefinition[] = [
     // Navigation
     {
       id: 'home',
-      label: 'Go to Dashboard',
+      label: 'Go to Home',
       icon: Home,
       action: () => navigate('/'),
+      anyPermission: ['dashboards:view', 'search:view'],
+      group: 'navigation',
+    },
+    {
+      id: 'dashboards',
+      label: 'Go to Dashboards',
+      icon: LayoutDashboard,
+      action: () => navigate('/dashboards'),
+      permission: 'dashboards:view',
+      group: 'navigation',
+    },
+    {
+      id: 'search',
+      label: 'Go to Search',
+      icon: Search,
+      action: () => navigate('/search'),
+      permission: 'search:view',
+      group: 'navigation',
+    },
+    {
+      id: 'reports',
+      label: 'Go to Reports',
+      icon: FileBarChart2,
+      action: () => navigate('/reports'),
+      permission: 'search:view',
+      group: 'navigation',
+    },
+    {
+      id: 'alerts',
+      label: 'Go to Alerts',
+      icon: AlertTriangle,
+      action: () => navigate('/alerts'),
+      permission: 'alerts:view',
+      group: 'navigation',
+    },
+    {
+      id: 'observability',
+      label: 'Go to Observability',
+      icon: Activity,
+      action: () => navigate('/observability'),
+      permission: 'search:execute',
       group: 'navigation',
     },
     {
@@ -92,11 +152,12 @@ export function CommandPalette() {
       group: 'navigation',
     },
     {
-      id: 'search',
-      label: 'Go to Search',
-      icon: Search,
-      action: () => navigate('/search'),
-      permission: 'search:view',
+      id: 'playbooks',
+      label: 'Go to Playbooks',
+      icon: List,
+      action: () => navigate('/playbooks'),
+      permission: 'playbooks:view',
+      capability: 'playbooks',
       group: 'navigation',
     },
     {
@@ -108,28 +169,46 @@ export function CommandPalette() {
       group: 'navigation',
     },
     {
-      id: 'alerts',
-      label: 'Go to Alerts',
-      icon: AlertTriangle,
-      action: () => navigate('/alerts'),
-      permission: 'alerts:view',
+      id: 'mitre-coverage',
+      label: 'Go to MITRE Coverage',
+      icon: Target,
+      action: () => navigate('/rules/coverage'),
+      permission: 'detections:view',
       group: 'navigation',
     },
     {
-      id: 'risk',
-      label: 'Go to Risk Scoring',
-      icon: Zap,
-      action: () => navigate('/risk'),
-      permission: 'risk:view',
-      capability: 'risk',
+      id: 'lookup-tables',
+      label: 'Go to Lookup Tables',
+      icon: Table,
+      action: () => navigate('/rules/lookup-tables'),
+      permission: 'lookup:view',
       group: 'navigation',
     },
     {
-      id: 'prevalence',
-      label: 'Go to Prevalence',
-      icon: Network,
-      action: () => navigate('/prevalence'),
-      permission: 'prevalence:view',
+      id: 'ioc-lists',
+      label: 'Go to IOC Lists',
+      icon: ShieldCheck,
+      action: () => navigate('/rules/ioc-lists'),
+      permission: 'enrichments:view',
+      capability: 'iocLists',
+      group: 'navigation',
+    },
+    {
+      id: 'ai-tuning',
+      label: 'Go to AI Tuning',
+      icon: PivtIcon,
+      action: () => navigate('/rules/tuning'),
+      permission: 'detections:view',
+      capability: 'aiTuning',
+      group: 'navigation',
+    },
+    {
+      id: 'hunts',
+      label: 'Go to Hunts',
+      icon: Crosshair,
+      action: () => navigate('/hunts'),
+      permission: 'hunts:view',
+      capability: 'hunts',
       group: 'navigation',
     },
     {
@@ -142,15 +221,74 @@ export function CommandPalette() {
       group: 'navigation',
     },
     {
+      id: 'prevalence',
+      label: 'Go to Prevalence',
+      icon: Network,
+      action: () => navigate('/prevalence'),
+      permission: 'prevalence:view',
+      group: 'navigation',
+    },
+    {
+      id: 'risk',
+      label: 'Go to Risk Scoring',
+      icon: Zap,
+      action: () => navigate('/risk'),
+      permission: 'risk:view',
+      capability: 'risk',
+      group: 'navigation',
+    },
+    {
+      id: 'siem-health',
+      label: 'Go to SIEM Health',
+      icon: HeartPulse,
+      action: () => navigate('/platform/health'),
+      permission: 'settings:system',
+      group: 'navigation',
+    },
+    {
+      id: 'marketplace',
+      label: 'Go to Marketplace',
+      icon: Package,
+      action: () => navigate('/marketplace'),
+      permission: 'enrichments:view',
+      group: 'navigation',
+    },
+    {
+      id: 'automation',
+      label: 'Go to Automation',
+      icon: Workflow,
+      action: () => navigate('/automation/runs'),
+      permission: 'soar:view',
+      capability: 'soar',
+      group: 'navigation',
+    },
+    {
       id: 'log-sources',
       label: 'Go to Log Sources',
       icon: Layers,
-      action: () => navigate('/ingestion/log-sources'),
-      permission: 'log_sources:view',
+      action: () => navigate(ingestionHomeFor(hasPermission)),
+      anyPermission: ['log_sources:view', 'source_configs:view', 'credentials:view'],
+      group: 'navigation',
+    },
+    {
+      id: 'pipelines',
+      label: 'Go to Pipelines',
+      icon: GitBranch,
+      action: () => navigate('/ingestion/pipelines'),
+      permission: 'parsers:view',
       group: 'navigation',
     },
 
     // Actions
+    {
+      id: 'open-pivt',
+      label: 'Open pivt Assistant',
+      icon: PivtIcon,
+      action: () => window.dispatchEvent(new CustomEvent('pivt:open-panel')),
+      permission: 'melod:chat',
+      capability: 'melod',
+      group: 'actions',
+    },
     {
       id: 'new-case',
       label: 'Create New Case',
@@ -182,6 +320,21 @@ export function CommandPalette() {
 
     // Settings
     {
+      id: 'user-settings',
+      label: 'User Settings',
+      icon: User,
+      action: () => navigate('/settings/user'),
+      group: 'settings',
+    },
+    {
+      id: 'notifications-settings',
+      label: 'Notifications Settings',
+      icon: Bell,
+      action: () => navigate('/settings/notifications'),
+      permission: 'settings:webhooks',
+      group: 'settings',
+    },
+    {
       id: 'case-settings',
       label: 'Case Settings',
       icon: Settings,
@@ -191,11 +344,21 @@ export function CommandPalette() {
       group: 'settings',
     },
     {
+      id: 'ai-settings',
+      label: 'AI & pivt Settings',
+      icon: Bot,
+      action: () => navigate('/settings/ai'),
+      anyPermission: ['settings:ai', 'settings:ai_providers', 'settings:agent_models'],
+      capability: 'melod',
+      demoHidden: true,
+      group: 'settings',
+    },
+    {
       id: 'access-control',
       label: 'Access Control',
       icon: User,
       action: () => navigate('/settings/access-control'),
-      permission: 'users:view',
+      anyPermission: ['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'sessions:admin'],
       group: 'settings',
     },
     {
@@ -208,12 +371,15 @@ export function CommandPalette() {
     },
   ];
 
-  // Filter commands on permissions and on the build: an open-core build never
-  // offers a command whose page it does not ship (NAN-5864).
-  const filteredCommands = commands.filter(
-    (cmd) => [cmd.permission ?? []].flat().every((p) => hasPermission(p))
-      && (!cmd.capability || Boolean(capabilities[cmd.capability]))
-  );
+  // Filter commands on permissions, demo restrictions, and build capabilities:
+  // an open-core build never offers a command whose surface it does not ship (NAN-5864).
+  const filteredCommands = commands.filter((cmd) => {
+    if (cmd.capability && !capabilities[cmd.capability]) return false;
+    if (cmd.demoHidden && isDemoUser) return false;
+    if (cmd.permission && ![cmd.permission].flat().every((p) => hasPermission(p))) return false;
+    if (cmd.anyPermission && !cmd.anyPermission.some((p) => hasPermission(p))) return false;
+    return true;
+  });
 
   const navigationCommands = filteredCommands.filter((cmd) => cmd.group === 'navigation');
   const actionCommands = filteredCommands.filter((cmd) => cmd.group === 'actions');

@@ -1,0 +1,25 @@
+{
+  "id": "oort",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Oort Security Tool",
+  "description": "Google SecOps [OORT] (JSON) — Oort Security JSON identity threat detection and posture alerts",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"oort-al-3001\",\"timestamp\":\"2026-11-15T11:50:00Z\",\"event_type\":\"check_failed\",\"severity\":\"HIGH\",\"check_name\":\"impossible_travel\",\"user\":{\"id\":\"usr-oort-01\",\"email\":\"alice@corp.example\",\"display_name\":\"Alice Rivera\",\"department\":\"Engineering\",\"idp\":\"Okta\"},\"source_ip\":\"198.51.100.11\",\"location\":\"Frankfurt, DE\",\"risk_score\":82,\"status\":\"OPEN\",\"description\":\"Concurrent logins from distant geographies\"}",
+    "{\"id\":\"oort-al-3002\",\"timestamp\":\"2026-11-15T11:53:00Z\",\"event_type\":\"check_failed\",\"severity\":\"HIGH\",\"check_name\":\"mfa_fatigue\",\"user\":{\"id\":\"usr-oort-02\",\"email\":\"bob@corp.example\",\"display_name\":\"Bob Chen\",\"department\":\"Finance\",\"idp\":\"Okta\"},\"source_ip\":\"198.51.100.12\",\"location\":\"New York, US\",\"risk_score\":78,\"status\":\"OPEN\",\"description\":\"Repeated push rejections followed by approval\"}",
+    "{\"id\":\"oort-al-3003\",\"timestamp\":\"2026-11-15T11:56:00Z\",\"event_type\":\"check_failed\",\"severity\":\"MEDIUM\",\"check_name\":\"inactive_admin_account\",\"user\":{\"id\":\"usr-oort-03\",\"email\":\"carol@corp.example\",\"display_name\":\"Carol Patel\",\"department\":\"Security\",\"idp\":\"Okta\"},\"source_ip\":\"198.51.100.13\",\"location\":\"San Francisco, US\",\"risk_score\":55,\"status\":\"OPEN\",\"description\":\"Privileged account unused for 90 days\"}",
+    "{\"id\":\"oort-al-3004\",\"timestamp\":\"2026-11-15T11:59:00Z\",\"event_type\":\"check_failed\",\"severity\":\"MEDIUM\",\"check_name\":\"new_country_login\",\"user\":{\"id\":\"usr-oort-04\",\"email\":\"dave@corp.example\",\"display_name\":\"Dave Kim\",\"department\":\"IT\",\"idp\":\"Okta\"},\"source_ip\":\"198.51.100.14\",\"location\":\"Tokyo, JP\",\"risk_score\":60,\"status\":\"OPEN\",\"description\":\"First sign-in from country\"}",
+    "{\"id\":\"oort-al-3005\",\"timestamp\":\"2026-11-15T12:02:00Z\",\"event_type\":\"check_failed\",\"severity\":\"LOW\",\"check_name\":\"weak_mfa_factor\",\"user\":{\"id\":\"usr-oort-05\",\"email\":\"eve@corp.example\",\"display_name\":\"Eve Morales\",\"department\":\"Sales\",\"idp\":\"Okta\"},\"source_ip\":\"198.51.100.15\",\"location\":\"Austin, US\",\"risk_score\":35,\"status\":\"OPEN\",\"description\":\"User authenticated with SMS fallback\"}",
+    "{\"id\":\"oort-al-3006\",\"timestamp\":\"2026-11-15T12:05:00Z\",\"event_type\":\"check_failed\",\"severity\":\"HIGH\",\"check_name\":\"suspicious_ip_reputation\",\"user\":{\"id\":\"usr-oort-06\",\"email\":\"frank@corp.example\",\"display_name\":\"Frank Okafor\",\"department\":\"Legal\",\"idp\":\"Okta\"},\"source_ip\":\"198.51.100.16\",\"location\":\"Amsterdam, NL\",\"risk_score\":85,\"status\":\"OPEN\",\"description\":\"Sign-in from anonymous proxy exit node\"}",
+    "{\"id\":\"oort-al-3007\",\"timestamp\":\"2026-11-15T12:08:00Z\",\"event_type\":\"check_failed\",\"severity\":\"HIGH\",\"check_name\":\"privilege_escalation\",\"user\":{\"id\":\"usr-oort-07\",\"email\":\"grace@corp.example\",\"display_name\":\"Grace Lindqvist\",\"department\":\"HR\",\"idp\":\"Okta\"},\"source_ip\":\"198.51.100.17\",\"location\":\"Chicago, US\",\"risk_score\":80,\"status\":\"OPEN\",\"description\":\"User assigned global administrator role\"}"
+  ]
+}

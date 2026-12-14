@@ -69,13 +69,25 @@ describe('schema-fields: OCSF profile', () => {
   });
 
   it('class-dependent concepts carry every column, most specific first', () => {
-    expect(schemaFieldCandidates('ocsf', 'user')).toEqual(['actor.user.name', 'user.name']);
+    expect(schemaFieldCandidates('ocsf', 'user')).toEqual([
+      'actor.user.name',
+      'user.name',
+      'actor.user.email_addr',
+      'user.email_addr',
+      'actor.user.uid',
+      'user.uid',
+    ]);
+    expect(schemaFieldCandidates('ocsf', 'fileHash')).toEqual([
+      'file.hashes.value',
+      'process.file.hashes.value',
+      'actor.process.file.hashes.value',
+    ]);
     expect(schemaFieldCandidates('ocsf', 'host')).toEqual(['device.hostname', 'src_endpoint.hostname']);
   });
 
   it('builds single-column and OR-group filters', () => {
     expect(buildFieldFilter('ocsf', 'srcIp', '10.0.0.1')).toBe('src_endpoint.ip="10.0.0.1"');
-    expect(buildFieldFilter('ocsf', 'user', 'bob')).toBe('(actor.user.name="bob" OR user.name="bob")');
+    expect(buildFieldFilter('ocsf', 'user', 'bob')).toBe('(actor.user.name="bob" OR user.name="bob" OR actor.user.email_addr="bob" OR user.email_addr="bob" OR actor.user.uid="bob" OR user.uid="bob")');
   });
 
   it('preserves quotes by switching delimiter, and doubles backslashes', () => {
@@ -131,6 +143,11 @@ describe('schema-fields: reading rows', () => {
 
   it('falls through empty and "-" placeholders to the next class column', () => {
     const row = { 'actor.user.name': '-', 'user.name': 'alice' };
+    // An email-only identity (Okta / M365) still resolves to the user concept.
+    expect(readSchemaFieldEntry({ 'actor.user.email_addr': 'a@x.example' }, 'user', 'ocsf')).toEqual({
+      key: 'actor.user.email_addr',
+      value: 'a@x.example',
+    });
     expect(readSchemaFieldEntry(row, 'user', 'ocsf')).toEqual({ key: 'user.name', value: 'alice' });
     expect(readSchemaField({}, 'user', 'ocsf')).toBeUndefined();
   });
@@ -177,7 +194,11 @@ describe('schema-fields: helpers', () => {
   it('legacy OCSF_FIELD_FALLBACKS derive from the map', () => {
     expect(OCSF_FIELD_FALLBACKS.src_ip).toEqual(['src_endpoint.ip']);
     expect(OCSF_FIELD_FALLBACKS.src_host).toEqual(['src_endpoint.hostname', 'device.hostname']);
-    expect(OCSF_FIELD_FALLBACKS.file_hash).toEqual(['file.hashes.value']);
+    expect(OCSF_FIELD_FALLBACKS.file_hash).toEqual([
+      'file.hashes.value',
+      'process.file.hashes.value',
+      'actor.process.file.hashes.value',
+    ]);
     expect(fieldVal({ 'process.name': 'cmd.exe' }, 'process_name')).toBe('cmd.exe');
   });
 });

@@ -12,6 +12,9 @@
  * 10px eyebrow + 22px title, segmented step rail (numbered chips with a
  * progress fill underneath, like the Onboarding wizard), mono everywhere
  * for codes / secrets / backup grid. Buttons drop to h-9 / 12.5px.
+ *
+ * Renders inside the shared `AuthSplitShell`, so the forced-enrolment bounce
+ * `/login` → `/mfa-setup` → `/login` stays in one split-card frame.
  */
 
 import { useState, useRef, useEffect } from 'react';
@@ -31,8 +34,9 @@ import {
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Logo } from '@/components/ui/logo';
-import { useAuth } from '@/contexts/AuthContext';
+import { AuthSplitShell } from '@/components/auth/AuthSplitShell';
+import { AUTH_PRIMARY_BUTTON, InlineError } from '@/components/auth/auth-ui';
+import { sanitizeReturnPath, useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
 import type { MfaSetupResponse, MfaSetupCompleteResponse } from '@/lib/api/types';
@@ -42,6 +46,14 @@ import { OUTSIDE_ARRIVAL_STATE } from '@/lib/search-auto-run';
 import { Term } from '@/components/ui/term';
 
 type Step = 'scan' | 'verify' | 'backup';
+
+const SHELL_PROPS = {
+  themeTestId: 'mfa-setup-theme',
+  contentClassName: 'max-w-[460px]',
+  footer: 'Two-factor authentication protects every console session.',
+  heroTitle: 'Protect your session.',
+  heroSubtitle: 'Pair an authenticator app and save one-time recovery codes.',
+} as const;
 
 const STEPS: { id: Step; label: string; eyebrow: string }[] = [
   { id: 'scan', label: 'Pair authenticator', eyebrow: '01' },
@@ -61,7 +73,8 @@ export function MfaSetup() {
   const locationState = location.state as { challengeToken?: string; from?: string } | null;
   const challengeToken = ctxChallengeToken ?? locationState?.challengeToken ?? null;
   const isForced = !!challengeToken;
-  const returnTo = locationState?.from || '/settings/user';
+  // Only ever an in-app path (never off-origin or `/login`).
+  const returnTo = locationState?.from ? sanitizeReturnPath(locationState.from) : '/settings/user';
 
   const [step, setStep] = useState<Step>('scan');
   const [setupData, setSetupData] = useState<MfaSetupResponse | null>(null);
@@ -176,12 +189,12 @@ export function MfaSetup() {
   // ── Loading gate ──────────────────────────────────────────────────
   if (loading && !setupData) {
     return (
-      <div className="min-h-screen flex items-center justify-center" style={{ background: 'var(--background)' }}>
-        <div className="text-center">
-          <LoadingIcon className="w-6 h-6 text-primary mx-auto mb-3" />
-          <p className="text-[12px] text-muted-foreground">Setting up two-factor authentication…</p>
+      <AuthSplitShell {...SHELL_PROPS}>
+        <div className="flex items-center gap-2 text-[12px] text-muted-foreground" role="status">
+          <LoadingIcon className="h-3.5 w-3.5 text-primary" />
+          Setting up two-factor authentication…
         </div>
-      </div>
+      </AuthSplitShell>
     );
   }
 
@@ -189,24 +202,13 @@ export function MfaSetup() {
   const progress = ((stepIndex + 1) / STEPS.length) * 100;
 
   return (
-    <div
-      className="min-h-screen flex items-center justify-center px-4 py-10"
-      style={{ background: 'var(--background)' }}
-    >
-      <div className="w-full max-w-[520px]">
-        {/* Brand mark */}
-        <div className="flex items-center gap-2 mb-6">
-          <Logo className="w-6 h-6" size="small" />
-          <span className="text-[10px] font-mono uppercase tracking-[0.16em] text-muted-foreground">
-            nano · auth
-          </span>
-        </div>
-
+    <AuthSplitShell {...SHELL_PROPS}>
+      <div className="w-full">
         {/* Header */}
         <div className="mb-6">
           <div className="flex items-center gap-3 mb-3">
             <div className="w-10 h-10 rounded-md border border-border bg-card flex items-center justify-center shrink-0">
-              <ShieldCheck className="w-[18px] h-[18px] text-primary" />
+              <ShieldCheck strokeWidth={1.5} className="w-[18px] h-[18px] text-primary" />
             </div>
             <div className="min-w-0">
               <div className="text-[10px] font-mono uppercase tracking-[0.18em] text-muted-foreground">
@@ -220,7 +222,7 @@ export function MfaSetup() {
 
           {isForced ? (
             <div className="rounded-md border border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[color-mix(in_srgb,var(--warning)_8%,transparent)] px-3 py-2 flex items-start gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 text-[var(--warning)] mt-px shrink-0" />
+              <AlertTriangle strokeWidth={1.5} className="w-3.5 h-3.5 text-[var(--warning)] mt-px shrink-0" />
               <div className="text-[11.5px] text-foreground/85 leading-relaxed">
                 Your administrator requires <Term id="mfa">MFA</Term>. Finish setting it up to sign in.
               </div>
@@ -260,7 +262,7 @@ export function MfaSetup() {
                         : 'border-border text-muted-foreground',
                     )}
                   >
-                    {isDone ? <CheckCircle2 className="w-3 h-3" /> : i + 1}
+                    {isDone ? <CheckCircle2 strokeWidth={1.5} className="w-3 h-3" /> : i + 1}
                   </div>
                   <div className="min-w-0">
                     <div className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/80">
@@ -281,16 +283,16 @@ export function MfaSetup() {
           </div>
           <div className="mt-2 h-[2px] rounded-full bg-border overflow-hidden">
             <div
-              className="h-full bg-primary transition-[width] duration-200"
+              className="h-full bg-primary transition-[width] duration-200 motion-reduce:transition-none"
               style={{ width: `${progress}%` }}
             />
           </div>
         </div>
 
         {error && (
-          <div className="mb-5 rounded-md border border-destructive/30 bg-destructive/[0.08] px-3 py-2 text-[11.5px] text-destructive font-mono">
+          <InlineError id="mfa-setup-error" className="mb-5">
             {error}
-          </div>
+          </InlineError>
         )}
 
         {/* Step 1: Scan QR */}
@@ -303,7 +305,7 @@ export function MfaSetup() {
               <p className="text-[10.5px] font-mono text-muted-foreground/70 mt-0.5">
                 Google Authenticator · Authy · 1Password · Bitwarden
               </p>
-              <div className="mt-4 p-3 rounded-md bg-white shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
+              <div className="mt-4 rounded-lg border border-border bg-white p-3" data-testid="mfa-qr">
                 <img
                   src={`data:image/png;base64,${setupData.qr_code_base64}`}
                   alt="TOTP QR Code"
@@ -316,7 +318,8 @@ export function MfaSetup() {
                 className="mt-4 inline-flex items-center gap-1.5 text-[11.5px] text-foreground/85 hover:text-foreground"
               >
                 <ChevronRight
-                  className={cn('w-3 h-3 transition-transform', showSecret && 'rotate-90')}
+                  strokeWidth={1.5}
+                  className={cn('w-3 h-3 transition-transform motion-reduce:transition-none', showSecret && 'rotate-90')}
                 />
                 Can't scan? Enter key manually
               </button>
@@ -332,14 +335,14 @@ export function MfaSetup() {
               )}
             </div>
 
-            <Button
+            <button
+              type="button"
               onClick={() => setStep('verify')}
-              size="sm"
-              className="w-full h-9 text-[12.5px] font-semibold"
+              className={cn(AUTH_PRIMARY_BUTTON, 'h-9 text-[12.5px] font-semibold')}
             >
               Continue
-              <ArrowRight className="w-3.5 h-3.5 ml-2" />
-            </Button>
+              <ArrowRight strokeWidth={1.5} className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
@@ -347,13 +350,16 @@ export function MfaSetup() {
         {step === 'verify' && (
           <div className="space-y-4">
             <div className="rounded-md border border-border bg-card px-5 py-5">
-              <p className="text-[12px] text-foreground/85 mb-3">
+              <label htmlFor="mfa-verify-code" className="mb-3 block text-[12px] text-foreground/85">
                 Enter the 6-digit code from your authenticator app.
-              </p>
+              </label>
               <div className="relative">
-                <KeyRound className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+                <KeyRound strokeWidth={1.5} className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
                 <Input
+                  id="mfa-verify-code"
                   ref={verifyInputRef}
+                  aria-invalid={!!error}
+                  aria-describedby={error ? 'mfa-setup-error' : undefined}
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
@@ -377,22 +383,22 @@ export function MfaSetup() {
                 onClick={() => setStep('scan')}
                 className="h-9 text-[12.5px]"
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
+                <ArrowLeft strokeWidth={1.5} className="w-3.5 h-3.5" />
                 Back
               </Button>
-              <Button
+              <button
+                type="button"
                 onClick={handleVerify}
                 disabled={loading || verifyCode.length < 6}
-                size="sm"
-                className="h-9 text-[12.5px] font-semibold flex-1"
+                className={cn(AUTH_PRIMARY_BUTTON, 'h-9 w-auto flex-1 text-[12.5px] font-semibold')}
               >
                 {loading ? (
                   <LoadingIcon className="w-3.5 h-3.5" />
                 ) : (
-                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <ShieldCheck strokeWidth={1.5} className="w-3.5 h-3.5" />
                 )}
                 Verify
-              </Button>
+              </button>
             </div>
           </div>
         )}
@@ -402,7 +408,7 @@ export function MfaSetup() {
           <div className="space-y-4">
             <div className="rounded-md border border-border bg-card px-5 py-5">
               <div className="flex items-start gap-2 mb-3">
-                <KeyRound className="w-3.5 h-3.5 text-[var(--warning)] mt-0.5 shrink-0" />
+                <KeyRound strokeWidth={1.5} className="w-3.5 h-3.5 text-[var(--warning)] mt-0.5 shrink-0" />
                 <div>
                   <p className="text-[12.5px] font-medium text-foreground">Save your <Term id="backup-codes">backup codes</Term></p>
                   <p className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed">
@@ -429,7 +435,7 @@ export function MfaSetup() {
                   onClick={copyBackupCodes}
                   className="h-8 text-[11.5px] flex-1"
                 >
-                  <Copy className="w-3 h-3" />
+                  <Copy strokeWidth={1.5} className="w-3 h-3" />
                   Copy
                 </Button>
                 <Button
@@ -438,7 +444,7 @@ export function MfaSetup() {
                   onClick={downloadBackupCodes}
                   className="h-8 text-[11.5px] flex-1"
                 >
-                  <Download className="w-3 h-3" />
+                  <Download strokeWidth={1.5} className="w-3 h-3" />
                   Download
                 </Button>
               </div>
@@ -455,18 +461,18 @@ export function MfaSetup() {
               </span>
             </label>
 
-            <Button
+            <button
+              type="button"
               onClick={handleComplete}
               disabled={!savedConfirmed}
-              size="sm"
-              className="w-full h-9 text-[12.5px] font-semibold"
+              className={cn(AUTH_PRIMARY_BUTTON, 'h-9 text-[12.5px] font-semibold')}
             >
-              <CheckCircle2 className="w-3.5 h-3.5" />
+              <CheckCircle2 strokeWidth={1.5} className="w-3.5 h-3.5" />
               Done
-            </Button>
+            </button>
           </div>
         )}
       </div>
-    </div>
+    </AuthSplitShell>
   );
 }

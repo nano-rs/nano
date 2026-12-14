@@ -1,0 +1,25 @@
+{
+  "id": "winscp",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "Winscp",
+  "description": "Google SecOps [WINSCP] (SYSLOG, CSV) — WinSCP SFTP/SCP automated transfer logs forwarded via syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4010,
+    4007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 23:00:05 jump01.corp.internal winscp: 2026-11-15 23:00:05.210 session=sftp://svc_backup@sftp.partner.example:22 user=svc_backup src_ip=10.22.5.14 action=upload file=/outbound/batch_09.csv size=94208 status=success",
+    "<134>Nov 16 23:07:18 jump01.corp.internal winscp: 2026-11-16 23:07:18.321 session=sftp://svc_etl@sftp.partner.example:22 user=svc_etl src_ip=10.28.4.19 action=download file=/inbound/partner_rates.xlsx size=214016 status=success",
+    "<134>Nov 17 23:14:31 jump01.corp.internal winscp: 2026-11-17 23:14:31.432 session=sftp://svc_deploy@sftp.partner.example:22 user=svc_deploy src_ip=10.30.1.22 action=connect file=/ size=0 status=success",
+    "<134>Nov 18 23:21:44 jump01.corp.internal winscp: 2026-11-18 23:21:44.543 session=sftp://svc_scanner@sftp.partner.example:22 user=svc_scanner src_ip=10.34.2.55 action=upload file=/outbound/audit_bundle.tar.gz size=1048576 status=success",
+    "<134>Nov 19 23:28:57 jump01.corp.internal winscp: 2026-11-19 23:28:57.654 session=sftp://svc_sync@sftp.partner.example:22 user=svc_sync src_ip=10.40.8.23 action=connect file=/ size=0 status=failed_auth",
+    "<134>Nov 15 23:35:11 jump01.corp.internal winscp: 2026-11-15 23:35:11.765 session=sftp://svc_billing@sftp.partner.example:22 user=svc_billing src_ip=10.44.2.18 action=delete file=/outbound/stale_temp.csv size=0 status=success",
+    "<134>Nov 16 23:42:24 jump01.corp.internal winscp: 2026-11-16 23:42:24.876 session=sftp://svc_monitor@sftp.partner.example:22 user=svc_monitor src_ip=10.50.2.14 action=disconnect file=/ size=0 status=success"
+  ]
+}

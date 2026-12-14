@@ -1,0 +1,23 @@
+{
+  "id": "veeam_backup_syslog",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Veeam Backup Syslog",
+  "description": "Enterprise databases storage mainframe ot telemetry (KV) for Veeam Backup Syslog [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.120Z veeam-bkp-01 Veeam_MP - 10110 [categoryId=\"0\" instanceId=\"10110\" UserName=\"CORP\\alice\" ClientIP=\"10.20.1.15\" JobName=\"Prod-SQL-Backup\" JobResult=\"Success\" Version=\"1\" Description=\"Backup job Prod-SQL-Backup finished with Success\"]",
+    "<132>1 2026-11-28T14:22:05.230Z veeam-bkp-01 Veeam_MP - 23400 [categoryId=\"0\" instanceId=\"23400\" UserName=\"CORP\\eve\" ClientIP=\"203.0.113.77\" JobName=\"Prod-SQL-Backup\" Action=\"DeleteBackup\" Result=\"Denied\" Version=\"1\" Description=\"Backup deletion denied by Hardened Repository immutability\"]",
+    "<134>1 2026-11-28T14:22:10.340Z veeam-bkp-01 Veeam_MP - 23100 [categoryId=\"0\" instanceId=\"23100\" UserName=\"CORP\\secadmin\" ClientIP=\"10.20.0.5\" Action=\"Login\" Result=\"Success\" Version=\"1\" Description=\"User CORP\\secadmin logged into Veeam Backup console\"]",
+    "<132>1 2026-11-28T14:22:15.450Z veeam-bkp-01 Veeam_MP - 23101 [categoryId=\"0\" instanceId=\"23101\" UserName=\"CORP\\admin\" ClientIP=\"192.0.2.88\" Action=\"Login\" Result=\"Failed\" Version=\"1\" Description=\"Failed login attempt for user CORP\\admin\"]",
+    "<131>1 2026-11-28T14:22:20.560Z veeam-bkp-01 Veeam_MP - 41600 [categoryId=\"0\" instanceId=\"41600\" UserName=\"SYSTEM\" ClientIP=\"10.20.9.5\" HostName=\"srv-files-01.corp.example.com\" MalwareType=\"SuspiciousEncryption\" Version=\"1\" Description=\"Inline entropy analysis flagged potential ransomware activity\"]",
+    "<134>1 2026-11-28T14:22:25.670Z veeam-bkp-01 Veeam_MP - 24110 [categoryId=\"0\" instanceId=\"24110\" UserName=\"CORP\\charlie\" ClientIP=\"10.20.1.18\" JobName=\"Prod-VM-Restore\" Action=\"InstantRecovery\" Result=\"Success\" Version=\"1\" Description=\"Instant VM Recovery started for srv-web-01\"]",
+    "<132>1 2026-11-28T14:22:30.780Z veeam-bkp-01 Veeam_MP - 23600 [categoryId=\"0\" instanceId=\"23600\" UserName=\"CORP\\secadmin\" ClientIP=\"10.20.0.5\" Action=\"FourEyesApproval\" Result=\"Approved\" Version=\"1\" Description=\"Multi-factor four-eyes authorization enabled globally\"]"
+  ]
+}

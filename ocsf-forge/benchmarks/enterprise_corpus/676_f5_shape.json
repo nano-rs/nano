@@ -1,0 +1,24 @@
+{
+  "id": "f5_shape",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "F5 Shape",
+  "description": "Google SecOps [F5_SHAPE] (JSON) — F5 Shape Security Bot Defense telemetry JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T17:15:01Z\", \"requestId\": \"shp-8102930\", \"clientIp\": \"198.51.100.93\", \"host\": \"auth.corp.example\", \"uri\": \"/oauth/token\", \"method\": \"POST\", \"httpStatus\": 403, \"mitigationAction\": \"BLOCK\", \"botCategory\": \"CredentialStuffing\", \"threatType\": \"AUTOMATED_TOOL\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6860\", \"country\": \"DE\", \"userAgent\": \"HeadlessChrome/128.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:15:29Z\", \"requestId\": \"shp-8102931\", \"clientIp\": \"198.51.100.94\", \"host\": \"shop.corp.example\", \"uri\": \"/api/inventory\", \"method\": \"GET\", \"httpStatus\": 403, \"mitigationAction\": \"MITIGATE\", \"botCategory\": \"WebScraping\", \"threatType\": \"BAD_BOT\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6861\", \"country\": \"NL\", \"userAgent\": \"python-urllib/3.12\"}",
+    "{\"timestamp\": \"2026-11-15T17:16:14Z\", \"requestId\": \"shp-8102932\", \"clientIp\": \"203.0.113.52\", \"host\": \"auth.corp.example\", \"uri\": \"/login\", \"method\": \"POST\", \"httpStatus\": 200, \"mitigationAction\": \"ALLOW\", \"botCategory\": \"Human\", \"threatType\": \"BENIGN\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6862\", \"country\": \"US\", \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:16:48Z\", \"requestId\": \"shp-8102933\", \"clientIp\": \"192.0.2.84\", \"host\": \"shop.corp.example\", \"uri\": \"/api/checkout\", \"method\": \"POST\", \"httpStatus\": 403, \"mitigationAction\": \"BLOCK\", \"botCategory\": \"Carding\", \"threatType\": \"AUTOMATED_TOOL\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6863\", \"country\": \"RO\", \"userAgent\": \"Puppeteer/22.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:17:22Z\", \"requestId\": \"shp-8102934\", \"clientIp\": \"198.51.100.98\", \"host\": \"auth.corp.example\", \"uri\": \"/register\", \"method\": \"POST\", \"httpStatus\": 429, \"mitigationAction\": \"CHALLENGE\", \"botCategory\": \"AccountCreationAbuse\", \"threatType\": \"SUSPICIOUS_BOT\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6864\", \"country\": \"FR\", \"userAgent\": \"Go-http-client/2.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:18:08Z\", \"requestId\": \"shp-8102935\", \"clientIp\": \"198.51.100.22\", \"host\": \"shop.corp.example\", \"uri\": \"/catalog\", \"method\": \"GET\", \"httpStatus\": 200, \"mitigationAction\": \"ALLOW\", \"botCategory\": \"GoodBot\", \"threatType\": \"SEARCH_ENGINE\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6865\", \"country\": \"US\", \"userAgent\": \"ExampleSearchBot/1.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:18:45Z\", \"requestId\": \"shp-8102936\", \"clientIp\": \"198.51.100.105\", \"host\": \"auth.corp.example\", \"uri\": \"/password-reset\", \"method\": \"POST\", \"httpStatus\": 403, \"mitigationAction\": \"BLOCK\", \"botCategory\": \"AccountTakeover\", \"threatType\": \"AUTOMATED_TOOL\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6866\", \"country\": \"BR\", \"userAgent\": \"curl/8.4.0\"}"
+  ]
+}

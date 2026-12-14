@@ -781,12 +781,20 @@ impl SourceConfigRepository {
         Ok(())
     }
 
-    /// Update a routing rule
+    /// Update a routing rule owned by `source_configuration_id`
     pub async fn update_rule(
         &self,
+        source_configuration_id: Uuid,
         rule_id: Uuid,
         mut request: UpdateRoutingRule,
     ) -> Result<RoutingRule, SourceConfigRepositoryError> {
+        let current = self.get_rule(rule_id).await?;
+        if current.source_configuration_id != source_configuration_id {
+            return Err(SourceConfigRepositoryError::RuleNotFound(
+                rule_id.to_string(),
+            ));
+        }
+
         // NAN-1271: fallback-last invariant. A `default` (catch-all) rule must
         // always sort AFTER every non-default rule — it is the route's `else`,
         // and the UI orders by priority. create_rule and reorder_rules already
@@ -796,7 +804,6 @@ impl SourceConfigRepository {
         // sit above all non-defaults here so it can never be written ahead of a
         // real rule.
         if let Some(req_priority) = request.priority {
-            let current = self.get_rule(rule_id).await?;
             let effective_type = request
                 .match_type
                 .as_deref()
@@ -818,7 +825,7 @@ impl SourceConfigRepository {
         }
 
         let mut updates = Vec::new();
-        let mut param_idx = 1;
+        let mut param_idx = 2;
 
         if request.priority.is_some() {
             param_idx += 1;
@@ -842,17 +849,20 @@ impl SourceConfigRepository {
         }
 
         if updates.is_empty() {
-            return self.get_rule(rule_id).await;
+            return Ok(current);
         }
 
         let query = format!(
-            "UPDATE routing_rules SET {} WHERE id = $1 \
+            "UPDATE routing_rules SET {} WHERE id = $1 AND source_configuration_id = $2 \
              RETURNING id, source_configuration_id, priority, match_field, match_type, \
              match_value, target_source_type, created_at",
             updates.join(", ")
         );
 
-        let mut query_builder = sqlx::query_as::<_, RoutingRuleRow>(sqlx::AssertSqlSafe(query.as_str())).bind(rule_id);
+        let mut query_builder =
+            sqlx::query_as::<_, RoutingRuleRow>(sqlx::AssertSqlSafe(query.as_str()))
+                .bind(rule_id)
+                .bind(source_configuration_id);
 
         if let Some(priority) = request.priority {
             query_builder = query_builder.bind(priority);
@@ -896,12 +906,19 @@ impl SourceConfigRepository {
         Ok(rule.into())
     }
 
-    /// Delete a routing rule
-    pub async fn delete_rule(&self, rule_id: Uuid) -> Result<(), SourceConfigRepositoryError> {
-        let result = sqlx::query("DELETE FROM routing_rules WHERE id = $1")
-            .bind(rule_id)
-            .execute(&self.pool)
-            .await?;
+    /// Delete a routing rule owned by `source_configuration_id`
+    pub async fn delete_rule(
+        &self,
+        source_configuration_id: Uuid,
+        rule_id: Uuid,
+    ) -> Result<(), SourceConfigRepositoryError> {
+        let result = sqlx::query(
+            "DELETE FROM routing_rules WHERE id = $1 AND source_configuration_id = $2",
+        )
+        .bind(rule_id)
+        .bind(source_configuration_id)
+        .execute(&self.pool)
+        .await?;
 
         if result.rows_affected() == 0 {
             return Err(SourceConfigRepositoryError::RuleNotFound(

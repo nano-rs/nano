@@ -28,6 +28,8 @@ import pytest
 from nano_e2e.client import Nano, expect
 from nano_e2e.stack import Stack
 
+pytestmark = pytest.mark.clickhouse_only("inserts 100k+ synthetic rows into ClickHouse ocsf_logs_raw and queries system.tables")
+
 ROW_BOUND = 100_000  # SPILL_INVENTORY_MATCHED_ROWS
 STATS_CAP = 100_000  # FIELD_STATS_ROW_CAP
 

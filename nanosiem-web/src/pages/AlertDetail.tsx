@@ -11,7 +11,13 @@
 import { useEffect, useMemo } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { usePivtPage } from '@/contexts/pivt-page';
-import { alertActions, alertSummary, projectEvent, searchPivotAction } from './alerts/alertsPivt';
+import {
+  alertActions,
+  alertSummary,
+  projectEvent,
+  searchPivotAction,
+  searchUrlFor,
+} from './alerts/alertsPivt';
 import {
   Activity,
   AlertTriangle,
@@ -19,6 +25,7 @@ import {
   Code,
   ExternalLink,
   FileText,
+  Search as SearchIcon,
   Zap,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -29,6 +36,8 @@ import {
   useDetection,
 } from '@/hooks/use-api';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
+import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { useRecordActivity } from '@/hooks/useRecentActivity';
 import { cn } from '@/lib/utils';
@@ -40,6 +49,7 @@ import { parseMonitorAlert } from '@/components/alerts/monitorAlert';
 import { AlertTriageBar } from '@/components/alerts/AlertTriageBar';
 import { AssociateCaseButton } from '@/components/alerts/AssociateCaseButton';
 import { EventViewer } from '@/components/matches/EventViewer';
+import { isAggregateRow } from '@/components/matches/helpers';
 import { retroMatchOf, retroSearchUrl, type RetroMatch } from '@/components/search/retro/links';
 import { RiskNotableBreakdown } from '@/enterprise/components/risk/RiskNotableBreakdown';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -94,9 +104,24 @@ export function AlertDetail() {
 
   // Monitor alerts have no rule; `alert.ruleId` is undefined so `useDetection`
   // no-ops. The rule fetch only matters for detection alerts.
-  const { data: apiRule } = useDetection(alert?.ruleId);
+  const { data: apiRule, loading: ruleLoading, error: ruleError } = useDetection(alert?.ruleId);
+  // Schema-aware top identities + entity pivots (the active profile's columns).
+  const { resolveEntityType } = useSchemaEntityMap();
+  const { profile: schemaProfile } = useSchemaFieldMap();
   // The Rule tab pulls `query` and `narrative` directly off the raw API
-  // type — `fromApiDetection` is unused here.
+  // type — `fromApiDetection` is unused here. A deleted rule (rule_id NULL)
+  // or a failed / empty fetch is a terminal state, never an endless spinner.
+  const ruleState: RuleState = !alert?.ruleId
+    ? 'deleted'
+    : ruleLoading
+      ? 'loading'
+      : apiRule
+        ? 'ready'
+        : 'unavailable';
+  // The rule query: the alert carries it (joined server-side); the rule
+  // fetch is the fallback for an older API.
+  const ruleQuery = alert?.ruleQuery ?? apiRule?.query ?? null;
+  const ruleDataset = apiRule?.dataset ?? null;
 
   useDocumentTitle(displayName ? `Alert · ${displayName}` : 'Alert', [alert?.id]);
   useBreadcrumbTitle(displayName ? `Alert · ${displayName}` : null);
@@ -134,9 +159,9 @@ export function AlertDetail() {
         },
         { triageAllowed: !capabilities.cases || isMonitor, status: apiAlert?.status },
       ),
-      searchPivotAction(navigate),
+      searchPivotAction(navigate, { dataset: ruleDataset }),
     ],
-    [apiAlert, refetchAlert, navigate, capabilities.cases, isMonitor],
+    [apiAlert, refetchAlert, navigate, capabilities.cases, isMonitor, ruleDataset],
   );
   usePivtPage({
     icon: 'AlertTriangle',
@@ -154,7 +179,7 @@ export function AlertDetail() {
             ],
             data: {
               alert: alertSummary(apiAlert),
-              rule_query: apiAlert.rule_query ?? null,
+              rule_query: apiAlert.rule_query ?? apiRule?.query ?? null,
               matched_events: matchedEvents.slice(0, 2).map((e) => projectEvent(e as Record<string, unknown>)),
             },
           }
@@ -265,7 +290,10 @@ export function AlertDetail() {
               triageVerdict: alert.triageVerdict,
             }}
             rule={apiRule}
+            ruleState={ruleState}
             linkedNotebookCount={0}
+            resolveEntityType={resolveEntityType}
+            schemaProfile={schemaProfile}
           />
         )}
         {/* NAN-967: triage CTAs (Acknowledge / Assign / Close) — were
@@ -282,6 +310,17 @@ export function AlertDetail() {
           {/* NAN-1552: reverse entry point — attach this alert to a case
               (enterprise; self-gates). Works for detection + monitor alerts. */}
           <AssociateCaseButton alertId={alert.id} onAssociated={refetchAlert} />
+          {!isMonitor && ruleQuery && (
+            <Link
+              to={searchUrlFor(ruleQuery, ruleDataset)}
+              data-testid="alert-open-in-search"
+              title="Run this alert's rule query in Search"
+              className="mt-2 h-7 px-2.5 rounded-md border border-border bg-card text-[11.5px] text-foreground hover:bg-foreground/5 inline-flex items-center gap-1.5"
+            >
+              <SearchIcon className="h-3 w-3" strokeWidth={1.5} />
+              Open in search
+            </Link>
+          )}
         </div>
         {capabilities.risk && riskNotable && (
           <div className="mt-3">
@@ -340,10 +379,16 @@ export function AlertDetail() {
           (monitor ? (
             <MonitorBreachTab events={matchedEvents} />
           ) : (
-            <EventsTab events={matchedEvents} alertTimestamp={alert.timestamp} />
+            <EventsTab
+              key={alert.id}
+              alertId={alert.id}
+              events={matchedEvents}
+              alertTimestamp={alert.timestamp}
+              totalEventCount={alert.matchedEventCount}
+            />
           ))}
         {activeTab === 'rule' && (
-          <RuleTab apiRule={apiRule} />
+          <RuleTab apiRule={apiRule} state={ruleState} error={ruleError?.message} />
         )}
         {activeTab === 'timeline' && (
           <TimelineTab alert={alert} />
@@ -358,11 +403,16 @@ export function AlertDetail() {
 // ------------------------------------------------------------------
 
 function EventsTab({
+  alertId,
   events,
   alertTimestamp,
+  totalEventCount,
 }: {
+  alertId: string;
   events: Record<string, unknown>[];
   alertTimestamp: Date;
+  /** The true match count; the stored events are a sample when larger. */
+  totalEventCount: number;
 }) {
   if (events.length === 0) {
     return (
@@ -376,14 +426,34 @@ function EventsTab({
     );
   }
   const retro = retroMatchOf(events[0]);
+  const truncated = totalEventCount > events.length;
   return (
     <div className="space-y-2">
       {retro && <RetroMatchStrip match={retro} />}
+      {truncated && (
+        <div
+          data-testid="alert-events-sample-note"
+          className="rounded-md border border-border bg-card h-[30px] px-3 flex items-center gap-2 text-[11.5px] text-muted-foreground"
+        >
+          <span>
+            Showing a sample of{' '}
+            <span className="font-mono tabular-nums text-foreground">{events.length.toLocaleString()}</span> stored
+            events out of{' '}
+            <span className="font-mono tabular-nums text-foreground">{totalEventCount.toLocaleString()}</span> matched.
+          </span>
+        </div>
+      )}
+      {/* Keyed by alert so paging / expanded rows never carry over to the
+          next alert. */}
       <EventViewer
+        key={alertId}
         events={events}
         matchDetectedAt={alertTimestamp}
         hoveredId={null}
         onHover={() => {}}
+        isAggregate={events.length > 0 && events.every((e) => isAggregateRow(e))}
+        totalEventCount={totalEventCount}
+        eventsTruncated={truncated}
       />
     </div>
   );
@@ -478,17 +548,42 @@ function MonitorBreachTab({ events }: { events: Record<string, unknown>[] }) {
   );
 }
 
+/** Where the alert's source rule stands: still loading, gone, or shown. */
+export type RuleState = 'loading' | 'ready' | 'deleted' | 'unavailable';
+
 function RuleTab({
   apiRule,
+  state,
+  error,
 }: {
   apiRule: ReturnType<typeof useDetection>['data'];
+  state: RuleState;
+  error?: string;
 }) {
   const ruleNarrative = apiRule?.narrative;
-  if (!apiRule) {
+  if (state === 'loading') {
     return (
       <div className="p-6 text-center">
         <LoadingIcon className="w-5 h-5 mx-auto text-muted-foreground" />
         <p className="text-[11.5px] text-muted-foreground mt-2">Loading rule details…</p>
+      </div>
+    );
+  }
+  if (!apiRule) {
+    return (
+      <div
+        data-testid="alert-rule-unavailable"
+        className="rounded-md border border-border bg-card p-6 text-center"
+      >
+        <AlertTriangle className="w-5 h-5 mx-auto text-muted-foreground" strokeWidth={1.5} />
+        <p className="text-[12px] text-foreground mt-2">
+          {state === 'deleted' ? 'The rule behind this alert was deleted.' : 'The rule behind this alert is unavailable.'}
+        </p>
+        <p className="text-[10.5px] text-muted-foreground mt-1">
+          {state === 'deleted'
+            ? 'The alert and its matched events are kept.'
+            : error || 'It may have been deleted, or you may not have access to it.'}
+        </p>
       </div>
     );
   }

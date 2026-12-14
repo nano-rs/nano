@@ -104,7 +104,7 @@ export function buildCsp(opts: {
   if (opts.allowBlobWorker) {
     directives.push("worker-src 'self' blob:");
   }
-  directives.push("base-uri 'self'", "form-action 'self'");
+  directives.push("object-src 'none'", "base-uri 'self'", "form-action 'self'");
   return directives.join('; ');
 }
 

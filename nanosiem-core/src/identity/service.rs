@@ -62,7 +62,20 @@ pub struct IdentitySyncService {
 
 impl IdentitySyncService {
     pub fn new(repo: IdentityRepository, lane_client: EnrichmentLaneClient) -> Self {
-        if !lane_client.is_configured() {
+        if lane_client.is_nano_ocsf() || crate::enrichment::nano_feeds::is_nano_ocsf_mode() {
+            if lane_client.is_configured() {
+                tracing::info!(
+                    url = %lane_client.ingest_url(),
+                    "identity enrichment lane client configured for nanostore"
+                );
+            } else {
+                // NAN-6080: never emit spurious VECTOR_AUTH_TOKEN warnings in nano_ocsf mode.
+                tracing::debug!(
+                    url = %lane_client.ingest_url(),
+                    "identity enrichment lane client targeting nanostore without static NANO_INGEST_TOKEN"
+                );
+            }
+        } else if !lane_client.is_configured() {
             // A token-protected Vector rejects unauthenticated pushes — surface
             // the provisioning gap (NAN-1151) rather than discover it as silent
             // 401s once the providers are rerouted.
@@ -535,6 +548,9 @@ impl IdentitySyncService {
         provider_id: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64, IdentityServiceError> {
+        if self.lane_client.is_nano_ocsf() || crate::enrichment::nano_feeds::is_nano_ocsf_mode() {
+            return Ok(0);
+        }
         let disabled = self
             .repo
             .mark_absent_users_by_sync_time(provider_id, cutoff)
@@ -630,5 +646,37 @@ impl IdentitySyncService {
 
     pub async fn get_stats(&self) -> Result<IdentityStats, IdentityServiceError> {
         Ok(self.repo.get_stats().await?)
+    }
+}
+
+#[cfg(test)]
+mod nanostore_identity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn identity_service_in_nanostore_mode_skips_clickhouse_reconcile_without_vector_token() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let repo = IdentityRepository::new_with_encryption(
+            pool,
+            crate::crypto::EncryptionService::new(&[7u8; 32]),
+        );
+        let lane = EnrichmentLaneClient::from_env_values(
+            Some("http://127.0.0.1:18080"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(lane.is_nano_ocsf());
+        assert_eq!(lane.ingest_url(), "http://127.0.0.1:18080/ingest");
+
+        let svc = IdentitySyncService::new(repo, lane);
+        let disabled = svc
+            .reconcile_stale_users("okta-main", chrono::Utc::now())
+            .await
+            .expect("nanostore reconcile must not hit ClickHouse");
+        assert_eq!(disabled, 0);
     }
 }

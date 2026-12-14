@@ -1,0 +1,22 @@
+{
+  "id": "extrahop_revealx_cef",
+  "category": "ids_ips_ndr",
+  "vendor": "Extrahop Revealx CEF",
+  "description": "Enterprise ids ips ndr telemetry (CEF) for Extrahop Revealx CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 extrahop-01 CEF:0|ExtraHop|Reveal(x)|9.6|1001|Cobalt Strike HTTP Beaconing|9|rt=1795875721000 src=10.20.8.41 dst=203.0.113.199 dpt=8080 proto=TCP shost=wks-eve.corp.example.com dhost=c2.example.net cs1Label=MitreTactic cs1=Command and Control cn1Label=RiskScore cn1=92",
+    "<132>Nov 28 14:22:05 extrahop-01 CEF:0|ExtraHop|Reveal(x)|9.6|1002|DCSync Replication Attempt|10|rt=1795875725000 src=10.20.5.33 dst=10.20.0.10 dpt=49155 proto=TCP shost=wks-diana.corp.example.com dhost=dc-01.corp.example.com cs1Label=MitreTactic cs1=Credential Access cn1Label=RiskScore cn1=97",
+    "<132>Nov 28 14:22:10 extrahop-01 CEF:0|ExtraHop|Reveal(x)|9.6|1003|CVE-2021-44228 Log4Shell Exploit Attempt|9|rt=1795875730000 src=192.0.2.88 dst=198.51.100.12 dpt=443 proto=TCP shost=external dhost=app-01.corp.example.com cs1Label=MitreTactic cs1=Initial Access cn1Label=RiskScore cn1=91",
+    "<132>Nov 28 14:22:15 extrahop-01 CEF:0|ExtraHop|Reveal(x)|9.6|1004|Unusual SMB File Write Volume|8|rt=1795875735000 src=10.20.5.33 dst=10.20.9.5 dpt=445 proto=TCP shost=wks-diana.corp.example.com dhost=filesrv-01.corp.example.com cs1Label=MitreTactic cs1=Impact cn1Label=RiskScore cn1=86",
+    "<132>Nov 28 14:22:20 extrahop-01 CEF:0|ExtraHop|Reveal(x)|9.6|1005|Weak TLS Cipher Negotiated|4|rt=1795875740000 src=10.20.1.16 dst=203.0.113.88 dpt=443 proto=TCP shost=wks-bob.corp.example.com dhost=legacy.example.org cs1Label=MitreTactic cs1=Defense Evasion cn1Label=RiskScore cn1=42",
+    "<132>Nov 28 14:22:25 extrahop-01 CEF:0|ExtraHop|Reveal(x)|9.6|1006|Database Bulk Dump Over Wire|8|rt=1795875745000 src=10.20.3.12 dst=10.20.9.20 dpt=5432 proto=TCP shost=app-01.corp.example.com dhost=pg-prod-01.corp.example.com cs1Label=MitreTactic cs1=Collection cn1Label=RiskScore cn1=84"
+  ]
+}

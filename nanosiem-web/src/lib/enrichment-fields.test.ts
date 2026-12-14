@@ -18,7 +18,7 @@ describe('enrichment field predicates (NAN-5271)', () => {
     expect(isGeoEnrichmentField('enriched_src_country')).toBe(true);
     expect(isGeoEnrichmentField('src_endpoint.hostname')).toBe(false);
   });
-  it('files OCSF IOC and geo hits in their buckets, not Core', () => {
+  it('files OCSF IOC hits in IOC and keeps standard OCSF geo/ASN fields in OCSF', () => {
     const known = new Set(['src_endpoint.ip', 'src_endpoint.location.country', 'enrichments.ioc_src_ip_threat_type']);
     const cats = buildFieldCategories(
       [
@@ -31,7 +31,12 @@ describe('enrichment field predicates (NAN-5271)', () => {
     );
     const byLabel = Object.fromEntries(cats.map((c) => [c.label, c.fields.map(([k]) => k)]));
     expect(byLabel.IOC).toEqual(['enrichments.ioc_src_ip_threat_type']);
-    expect(byLabel.Enrichment).toEqual(['src_endpoint.location.country']);
+    expect(byLabel.OCSF).toEqual(['src_endpoint.ip', 'src_endpoint.location.country']);
+
+    // Legacy non-OCSF profile still separates geo enrichment into its own bucket.
+    const legacy = buildFieldCategories([['enriched_src_country', 'RU']], new Set(), false);
+    const legacyByLabel = Object.fromEntries(legacy.map((c) => [c.label, c.fields.map(([k]) => k)]));
+    expect(legacyByLabel.Enrichment).toEqual(['enriched_src_country']);
   });
   it('the IOC and geo toggles hide the OCSF columns', () => {
     expect(isFieldHidden('enrichments.ioc_src_ip_malware', new Set(['ioc']))).toBe(true);

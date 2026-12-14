@@ -6,6 +6,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Cloud,
   Eye,
   EyeOff,
@@ -103,7 +105,19 @@ function AwsAuthModeButton({
 }
 
 function newExternalId(): string {
-  return `nano-${crypto.randomUUID()}`;
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `nano-${crypto.randomUUID()}`;
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `nano-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 type ProviderFilter = 'all' | Provider;
 type EnvironmentFilter = 'all' | CredentialEnvironment;
@@ -771,6 +785,8 @@ export function CredentialsManager({
   const [searchQuery, setSearchQuery] = useState('');
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
   const [envFilter, setEnvFilter] = useState<EnvironmentFilter>('all');
+  const [page, setPage] = useState(1);
+  const pageSize = 15;
   const [openId, setOpenId] = useState<string | null>(() => searchParams.get('cred'));
   const requestedAdd = searchParams.get('add');
   const [addOpen, setAddOpen] = useState<boolean>(() => !!requestedAdd && addProviders.includes(requestedAdd as Provider));
@@ -789,7 +805,13 @@ export function CredentialsManager({
     }
   }, [searchParams, setSearchParams]);
 
-  const { data: allCredentials = [], isLoading, refetch } = useQuery({
+  const {
+    data: allCredentials = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ['credentials'],
     queryFn: () => api.listCredentials().then((r) => r.credentials),
   });
@@ -824,6 +846,14 @@ export function CredentialsManager({
     return { total: credentials.length, inUse, expiresSoon, expired };
   }, [credentials, usageByCredential]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pageStart = (safePage - 1) * pageSize;
+  const pagedCredentials = useMemo(
+    () => filtered.slice(pageStart, pageStart + pageSize),
+    [filtered, pageStart, pageSize],
+  );
+
   const opened = openId ? credentials.find((c) => c.id === openId) ?? null : null;
 
   // If the open id no longer matches (just deleted), close the drawer.
@@ -838,11 +868,20 @@ export function CredentialsManager({
       <Toolbar
         providers={providers}
         query={searchQuery}
-        onQueryChange={setSearchQuery}
+        onQueryChange={(v) => {
+          setSearchQuery(v);
+          setPage(1);
+        }}
         provider={providerFilter}
-        onProviderChange={setProviderFilter}
+        onProviderChange={(v) => {
+          setProviderFilter(v);
+          setPage(1);
+        }}
         env={envFilter}
-        onEnvChange={setEnvFilter}
+        onEnvChange={(v) => {
+          setEnvFilter(v);
+          setPage(1);
+        }}
         resultsCount={filtered.length}
         totalCount={credentials.length}
         onRefresh={refetch}
@@ -854,6 +893,19 @@ export function CredentialsManager({
         {isLoading ? (
           <div className="flex items-center justify-center py-8">
             <LoadingIcon className="w-5 h-5 text-muted-foreground" />
+          </div>
+        ) : isError ? (
+          <div
+            role="alert"
+            data-testid="credentials-load-error"
+            className="flex items-center justify-between gap-3 px-4 py-6 text-[12px] text-red-600 dark:text-red-400"
+          >
+            <span>
+              Failed to load credentials: {error instanceof Error ? error.message : 'Request failed'}
+            </span>
+            <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={() => void refetch()}>
+              Retry
+            </Button>
           </div>
         ) : credentials.length === 0 ? (
           <EmptyState
@@ -871,12 +923,49 @@ export function CredentialsManager({
               setSearchQuery('');
               setProviderFilter('all');
               setEnvFilter('all');
+              setPage(1);
             }}
           />
         ) : (
-          <CredentialsTable rows={filtered} activeId={openId} usageByCredential={usageByCredential} onOpen={setOpenId} />
+          <CredentialsTable rows={pagedCredentials} activeId={openId} usageByCredential={usageByCredential} onOpen={setOpenId} />
         )}
       </div>
+
+      {totalPages > 1 && (
+        <div
+          className="flex items-center justify-between gap-3 border-t border-border px-4 py-2 text-[11px] text-muted-foreground"
+          data-testid="credentials-pagination"
+        >
+          <span className="font-mono tabular-nums">
+            Showing {pageStart + 1}–{Math.min(pageStart + pageSize, filtered.length)} of {filtered.length} credentials
+          </span>
+          <div className="flex items-center gap-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-[11px] gap-0.5"
+              disabled={safePage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              <ChevronLeft className="w-3 h-3" /> Prev
+            </Button>
+            <span className="font-mono tabular-nums px-1.5 text-foreground">
+              {safePage} / {totalPages}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-[11px] gap-0.5"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            >
+              Next <ChevronRight className="w-3 h-3" />
+            </Button>
+          </div>
+        </div>
+      )}
 
       <CredentialInspectorSheet
         cred={opened}

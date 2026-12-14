@@ -1,0 +1,25 @@
+{
+  "id": "virtru_email_encryption",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Virtru Email Encryption",
+  "description": "Google SecOps [VIRTRU_EMAIL_ENCRYPTION] (JSON) — Virtru Email Encryption JSON policy lifecycle and encrypted access audit logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"vrt-6601\",\"timestamp\":\"2026-11-15T12:00:00Z\",\"eventType\":\"policy_created\",\"actor\":\"alice@corp.example\",\"owner\":\"alice@corp.example\",\"recipients\":[\"partner@vendor-co.example\"],\"policyId\":\"pol-vrt-101\",\"subject\":\"Q4 Financial Review\",\"clientIp\":\"198.51.100.11\",\"platform\":\"Gmail Extension\",\"status\":\"SUCCESS\",\"controls\":{\"watermark\":true,\"disableForwarding\":true}}",
+    "{\"eventId\":\"vrt-6602\",\"timestamp\":\"2026-11-15T12:03:00Z\",\"eventType\":\"message_decrypted\",\"actor\":\"bob@corp.example\",\"owner\":\"bob@corp.example\",\"recipients\":[\"ceo-urgent@spoof-mail.example\"],\"policyId\":\"pol-vrt-102\",\"subject\":\"Urgent Wire Transfer Request\",\"clientIp\":\"198.51.100.12\",\"platform\":\"Virtru Secure Reader\",\"status\":\"SUCCESS\",\"controls\":{\"watermark\":true,\"disableForwarding\":false}}",
+    "{\"eventId\":\"vrt-6603\",\"timestamp\":\"2026-11-15T12:06:00Z\",\"eventType\":\"policy_revoked\",\"actor\":\"carol@corp.example\",\"owner\":\"carol@corp.example\",\"recipients\":[\"billing@invoice-portal.example\"],\"policyId\":\"pol-vrt-103\",\"subject\":\"Invoice #44210 Overdue\",\"clientIp\":\"198.51.100.13\",\"platform\":\"Virtru Control Center\",\"status\":\"SUCCESS\",\"controls\":{\"watermark\":true,\"disableForwarding\":true}}",
+    "{\"eventId\":\"vrt-6604\",\"timestamp\":\"2026-11-15T12:09:00Z\",\"eventType\":\"access_denied\",\"actor\":\"dave@corp.example\",\"owner\":\"dave@corp.example\",\"recipients\":[\"hr-alerts@benefits-hub.example\"],\"policyId\":\"pol-vrt-104\",\"subject\":\"Updated Benefits Enrollment\",\"clientIp\":\"198.51.100.14\",\"platform\":\"Virtru Secure Reader\",\"status\":\"DENIED\",\"controls\":{\"watermark\":true,\"disableForwarding\":true}}",
+    "{\"eventId\":\"vrt-6605\",\"timestamp\":\"2026-11-15T12:12:00Z\",\"eventType\":\"expiration_updated\",\"actor\":\"eve@corp.example\",\"owner\":\"eve@corp.example\",\"recipients\":[\"pm@client-org.example\"],\"policyId\":\"pol-vrt-105\",\"subject\":\"Project Roadmap Sync\",\"clientIp\":\"198.51.100.15\",\"platform\":\"Outlook Add-in\",\"status\":\"SUCCESS\",\"controls\":{\"watermark\":false,\"disableForwarding\":true}}",
+    "{\"eventId\":\"vrt-6606\",\"timestamp\":\"2026-11-15T12:15:00Z\",\"eventType\":\"attachment_downloaded\",\"actor\":\"frank@corp.example\",\"owner\":\"frank@corp.example\",\"recipients\":[\"updates@saas-notify.example\"],\"policyId\":\"pol-vrt-106\",\"subject\":\"Security Patch Notice\",\"clientIp\":\"198.51.100.16\",\"platform\":\"Virtru Secure Reader\",\"status\":\"SUCCESS\",\"controls\":{\"watermark\":true,\"disableForwarding\":false}}",
+    "{\"eventId\":\"vrt-6607\",\"timestamp\":\"2026-11-15T12:18:00Z\",\"eventType\":\"policy_created\",\"actor\":\"grace@corp.example\",\"owner\":\"grace@corp.example\",\"recipients\":[\"counsel@law-firm.example\"],\"policyId\":\"pol-vrt-107\",\"subject\":\"Signed Vendor NDA\",\"clientIp\":\"198.51.100.17\",\"platform\":\"Outlook Add-in\",\"status\":\"SUCCESS\",\"controls\":{\"watermark\":true,\"disableForwarding\":true}}"
+  ]
+}

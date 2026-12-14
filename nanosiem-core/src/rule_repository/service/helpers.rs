@@ -130,46 +130,155 @@ pub(crate) fn apply_customizations_to_query(
     query
 }
 
-/// Replace all source_type=X (including OR chains) with a single source type
+fn format_source_value(value: &str, quote: Option<char>) -> String {
+    if let Some(q) = quote {
+        let escaped = value.replace('\\', "\\\\").replace(q, &format!("\\{q}"));
+        return format!("{q}{escaped}{q}");
+    }
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        value.to_string()
+    } else {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+}
+
+/// Replace all `metadata.log_source` / `source_type` predicates (including `IN (...)`
+/// lists and `OR` chains) with a single source type while preserving the canonical field name.
 fn apply_merged_source_type(query: &str, merged_type: &str) -> String {
-    // Match OR chains: source_type=X OR source_type=Y OR source_type=Z
-    // Optionally wrapped in parentheses
+    let formatted = format_source_value(merged_type, None);
+
+    // 1. Match `metadata.log_source IN (...)` or `source_type IN (...)`
+    let in_pattern = regex::Regex::new(
+        r#"(?i)\(?\b(?P<field>metadata\.log_source|source_type)\s+IN\s*\([^)]*\)\)?"#,
+    )
+    .unwrap();
+    let in_result = in_pattern.replace_all(query, |caps: &regex::Captures| {
+        format!("{}={}", &caps["field"], formatted)
+    });
+    if in_result != query {
+        return in_result.to_string();
+    }
+
+    // 2. Match OR chains: `metadata.log_source=X OR metadata.log_source=Y` or `source_type=...`
     let chain_pattern = regex::Regex::new(
-        r#"(?i)\(?source_type\s*=\s*["']?[a-zA-Z0-9_-]+["']?(?:\s+OR\s+source_type\s*=\s*["']?[a-zA-Z0-9_-]+["']?)+\)?"#
-    ).unwrap();
+        r#"(?i)\(?\b(?P<field>metadata\.log_source|source_type)\s*=\s*["']?[a-zA-Z0-9_.:-]+["']?(?:\s+OR\s+(?:metadata\.log_source|source_type)\s*=\s*["']?[a-zA-Z0-9_.:-]+["']?)+\)?"#,
+    )
+    .unwrap();
+    let chain_result = chain_pattern.replace_all(query, |caps: &regex::Captures| {
+        format!("{}={}", &caps["field"], formatted)
+    });
+    if chain_result != query {
+        return chain_result.to_string();
+    }
 
-    let result = chain_pattern.replace_all(query, format!("source_type={}", merged_type).as_str());
+    // 3. Fallback: replace individual `metadata.log_source=` / `source_type=` occurrences
+    let single_pattern = regex::Regex::new(
+        r#"(?i)\b(?P<field>metadata\.log_source|source_type)\s*=\s*["']?[a-zA-Z0-9_.:-]+["']?"#,
+    )
+    .unwrap();
+    single_pattern
+        .replace_all(query, |caps: &regex::Captures| {
+            format!("{}={}", &caps["field"], formatted)
+        })
+        .to_string()
+}
 
-    // If no chain was found, try replacing individual source_type= occurrences
-    if result == query {
-        let single_pattern =
-            regex::Regex::new(r#"(?i)source_type\s*=\s*["']?[a-zA-Z0-9_-]+["']?"#).unwrap();
-        return single_pattern
-            .replace_all(query, format!("source_type={}", merged_type).as_str())
+/// Replace a single `metadata.log_source` / `source_type` value (in `=` predicates or
+/// `IN (...)` lists) with its mapped replacement, preserving the field name and quoting.
+fn apply_single_source_type_mapping(query: &str, original: &str, replacement: &str) -> String {
+    let orig_lower = original.to_ascii_lowercase();
+    let mut result = query.to_string();
+
+    // 1. Rewrite matching items inside `metadata.log_source IN (...)` / `source_type IN (...)`.
+    let in_re = regex::Regex::new(
+        r#"(?i)\b(?P<field>metadata\.log_source|source_type)\s+IN\s*\((?P<list>[^)]*)\)"#,
+    )
+    .unwrap();
+    result = in_re
+        .replace_all(&result, |caps: &regex::Captures| {
+            let field = &caps["field"];
+            let list = &caps["list"];
+            let items: Vec<String> = list
+                .split(',')
+                .map(|raw_item| {
+                    let trimmed_start = raw_item.trim_start();
+                    let lead_len = raw_item.len() - trimmed_start.len();
+                    let lead = &raw_item[..lead_len];
+                    let trimmed = trimmed_start.trim_end();
+                    let trail = &trimmed_start[trimmed.len()..];
+
+                    let (quote, inner) =
+                        if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
+                        {
+                            (Some('"'), &trimmed[1..trimmed.len() - 1])
+                        } else if trimmed.len() >= 2
+                            && trimmed.starts_with('\'')
+                            && trimmed.ends_with('\'')
+                        {
+                            (Some('\''), &trimmed[1..trimmed.len() - 1])
+                        } else {
+                            (None, trimmed)
+                        };
+
+                    if inner.trim().to_ascii_lowercase() == orig_lower {
+                        format!("{lead}{}{trail}", format_source_value(replacement, quote))
+                    } else {
+                        raw_item.to_string()
+                    }
+                })
+                .collect();
+            format!("{field} IN ({})", items.join(","))
+        })
+        .to_string();
+
+    // 2. Rewrite `metadata.log_source=<original>` and legacy `source_type=<original>`.
+    let escaped = regex::escape(original);
+    let dq_re = regex::Regex::new(&format!(
+        r#"(?i)\b(?P<field>metadata\.log_source|source_type)\s*=\s*"{}""#,
+        escaped
+    ));
+    if let Ok(re) = dq_re {
+        let formatted = format_source_value(replacement, Some('"'));
+        result = re
+            .replace_all(&result, |caps: &regex::Captures| {
+                format!("{}={formatted}", &caps["field"])
+            })
             .to_string();
     }
 
-    result.to_string()
-}
-
-/// Replace a single source_type value with its mapped replacement
-fn apply_single_source_type_mapping(query: &str, original: &str, replacement: &str) -> String {
-    let escaped = regex::escape(original);
-    // Match source_type=original with optional quotes, case-insensitive
-    let patterns = [
-        format!(r#"(?i)source_type\s*=\s*"{}""#, escaped),
-        format!(r#"(?i)source_type\s*=\s*'{}'"#, escaped),
-        format!(r#"(?i)source_type\s*=\s*{}(?![a-zA-Z0-9_-])"#, escaped),
-    ];
-
-    let mut result = query.to_string();
-    for pat in &patterns {
-        if let Ok(re) = regex::Regex::new(pat) {
-            result = re
-                .replace_all(&result, format!("source_type={}", replacement).as_str())
-                .to_string();
-        }
+    let sq_re = regex::Regex::new(&format!(
+        r#"(?i)\b(?P<field>metadata\.log_source|source_type)\s*=\s*'{}'"#,
+        escaped
+    ));
+    if let Ok(re) = sq_re {
+        let formatted = format_source_value(replacement, Some('\''));
+        result = re
+            .replace_all(&result, |caps: &regex::Captures| {
+                format!("{}={formatted}", &caps["field"])
+            })
+            .to_string();
     }
+
+    // Bare (unquoted) token without lookahead (Rust `regex` crate does not support lookahead):
+    // match optional trailing boundary char and preserve it.
+    let bare_re = regex::Regex::new(&format!(
+        r#"(?i)\b(?P<field>metadata\.log_source|source_type)\s*=\s*{}(?P<tail>$|\s|\)|\|)"#,
+        escaped
+    ));
+    if let Ok(re) = bare_re {
+        let formatted = format_source_value(replacement, None);
+        result = re
+            .replace_all(&result, |caps: &regex::Captures| {
+                format!("{}={}{}", &caps["field"], formatted, &caps["tail"])
+            })
+            .to_string();
+    }
+
     result
 }
 
@@ -201,5 +310,65 @@ pub(crate) fn collect_rule_files(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn maps_and_merges_ocsf_metadata_log_source_and_legacy_source_type() {
+        // 1. OCSF equality + IN list individual mapping
+        let q1 = r#"metadata.log_source="windows_sysmon" AND class_uid=1007"#.to_string();
+        let cust = Some(json!({
+            "source_type_mappings": { "windows_sysmon": "corp_sysmon" }
+        }));
+        assert_eq!(
+            apply_customizations_to_query(q1, &cust),
+            r#"metadata.log_source="corp_sysmon" AND class_uid=1007"#
+        );
+
+        let q_in = r#"metadata.log_source IN ("windows_sysmon", "windows_security") AND class_uid=1007"#.to_string();
+        assert_eq!(
+            apply_customizations_to_query(q_in, &cust),
+            r#"metadata.log_source IN ("corp_sysmon", "windows_security") AND class_uid=1007"#
+        );
+
+        // 2. OCSF OR-chain and IN-list merge
+        let merge_cust = Some(json!({
+            "merge_to_single_source_type": "corp_windows"
+        }));
+        assert_eq!(
+            apply_customizations_to_query(
+                r#"(metadata.log_source="windows_sysmon" OR metadata.log_source="windows_security") AND class_uid=1007"#.to_string(),
+                &merge_cust
+            ),
+            r#"metadata.log_source=corp_windows AND class_uid=1007"#
+        );
+        assert_eq!(
+            apply_customizations_to_query(
+                r#"metadata.log_source IN ("windows_sysmon", "windows_security") AND class_uid=1007"#.to_string(),
+                &merge_cust
+            ),
+            r#"metadata.log_source=corp_windows AND class_uid=1007"#
+        );
+
+        // 3. Legacy `source_type` still supported cleanly
+        assert_eq!(
+            apply_customizations_to_query(
+                r#"(source_type=windows_sysmon OR source_type=windows_security) AND event_id=1"#.to_string(),
+                &merge_cust
+            ),
+            r#"source_type=corp_windows AND event_id=1"#
+        );
+        assert_eq!(
+            apply_customizations_to_query(
+                r#"source_type=windows_sysmon AND event_id=1"#.to_string(),
+                &cust
+            ),
+            r#"source_type=corp_sysmon AND event_id=1"#
+        );
     }
 }

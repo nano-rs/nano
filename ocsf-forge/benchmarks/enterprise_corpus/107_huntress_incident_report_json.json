@@ -1,0 +1,22 @@
+{
+  "id": "huntress_incident_report_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Huntress Incident Report",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Huntress Incident Report [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"incident_report_id\":88401,\"created_at\":\"2026-11-28T14:22:01Z\",\"status\":\"sent\",\"severity\":\"critical\",\"organization\":{\"id\":101,\"name\":\"Example Corp\"},\"host\":{\"hostname\":\"wkstn-alice.corp.example.com\",\"ip_address\":\"10.20.1.15\",\"os\":\"Windows 11 Pro\"},\"summary\":\"Persistent Scheduled Task launching encoded PowerShell payload\",\"footholds\":[{\"type\":\"Scheduled Task\",\"name\":\"AdobeUpdateSync\",\"command\":\"powershell.exe -NoP -W Hidden -Enc SQBFAFgA\",\"sha256\":\"1111111111111111111111111111111111111111111111111111111111110001\"}],\"remediations\":[{\"action\":\"Delete Scheduled Task\",\"status\":\"pending\"}]}",
+    "{\"incident_report_id\":88402,\"created_at\":\"2026-11-28T14:22:06Z\",\"status\":\"sent\",\"severity\":\"high\",\"organization\":{\"id\":101,\"name\":\"Example Corp\"},\"host\":{\"hostname\":\"srv-web-01.corp.example.com\",\"ip_address\":\"10.20.2.10\",\"os\":\"Windows Server 2022\"},\"summary\":\"Suspicious ASPX Webshell dropped in IIS wwwroot\",\"footholds\":[{\"type\":\"Webshell\",\"path\":\"C:\\\\inetpub\\\\wwwroot\\\\uploads\\\\shell.aspx\",\"sha256\":\"2222222222222222222222222222222222222222222222222222222222220002\"}],\"remediations\":[{\"action\":\"Quarantine File\",\"status\":\"approved\"}]}",
+    "{\"incident_report_id\":88403,\"created_at\":\"2026-11-28T14:22:11Z\",\"status\":\"resolved\",\"severity\":\"critical\",\"organization\":{\"id\":101,\"name\":\"Example Corp\"},\"host\":{\"hostname\":\"srv-dc-01.corp.example.com\",\"ip_address\":\"10.20.0.10\",\"os\":\"Windows Server 2022\"},\"summary\":\"Ransomware Canary File Modification Detected\",\"indicators\":[{\"type\":\"process\",\"name\":\"locker.exe\",\"pid\":7742,\"user\":\"CORP\\\\eve\"}],\"remediations\":[{\"action\":\"Isolate Host\",\"status\":\"completed\"}]}",
+    "{\"incident_report_id\":88404,\"created_at\":\"2026-11-28T14:22:16Z\",\"status\":\"sent\",\"severity\":\"high\",\"organization\":{\"id\":101,\"name\":\"Example Corp\"},\"host\":{\"hostname\":\"wkstn-bob.corp.example.com\",\"ip_address\":\"10.20.1.16\",\"os\":\"Windows 11 Pro\"},\"summary\":\"Registry Run Key Persistence pointing to AppData DLL\",\"footholds\":[{\"type\":\"Run Key\",\"path\":\"HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run\\\\OneDriveSync\",\"command\":\"rundll32.exe C:\\\\Users\\\\bob\\\\AppData\\\\Local\\\\sync.dll,Run\"}],\"remediations\":[{\"action\":\"Delete Registry Key\",\"status\":\"pending\"}]}",
+    "{\"incident_report_id\":88405,\"created_at\":\"2026-11-28T14:22:21Z\",\"status\":\"sent\",\"severity\":\"high\",\"organization\":{\"id\":101,\"name\":\"Example Corp\"},\"host\":{\"hostname\":\"m365-tenant.corp.example.com\",\"ip_address\":\"203.0.113.77\",\"os\":\"M365\"},\"summary\":\"Malicious Inbox Forwarding Rule Created for Finance User\",\"indicators\":[{\"type\":\"user\",\"email\":\"alice@corp.example.com\",\"src_ip\":\"203.0.113.77\",\"rule\":\"Forward to drop@example.net\"}],\"remediations\":[{\"action\":\"Revoke Sessions & Remove Rule\",\"status\":\"completed\"}]}",
+    "{\"incident_report_id\":88406,\"created_at\":\"2026-11-28T14:22:26Z\",\"status\":\"sent\",\"severity\":\"low\",\"organization\":{\"id\":101,\"name\":\"Example Corp\"},\"host\":{\"hostname\":\"wkstn-dave.corp.example.com\",\"ip_address\":\"10.20.1.25\",\"os\":\"Windows 11 Pro\"},\"summary\":\"Unauthorized RMM Tool Installed\",\"footholds\":[{\"type\":\"Service\",\"name\":\"RemoteSupportAgent\",\"path\":\"C:\\\\ProgramData\\\\rmm\\\\agent.exe\"}],\"remediations\":[{\"action\":\"Uninstall RMM Service\",\"status\":\"pending\"}]}"
+  ]
+}

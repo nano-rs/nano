@@ -1,0 +1,22 @@
+{
+  "id": "freeradius_auth_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Freeradius Auth Syslog",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Freeradius Auth Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 radius-01 radiusd[2410]: (101) Login OK: [alice@corp.example.com] (from client sw-access-01 port 12 cli 00-11-22-33-44-55)",
+    "<132>Nov 28 14:22:05 radius-01 radiusd[2410]: (102) Login incorrect (mschap: MS-CHAP2-Response is incorrect): [bob@corp.example.com] (from client wlc-corp-01 port 0 cli aa-bb-cc-dd-ee-01)",
+    "<134>Nov 28 14:22:10 radius-01 radiusd[2410]: (103) Login OK: [charlie@corp.example.com] (from client vpn-gw-01 port 0 cli 203.0.113.44 via TLS tunnel)",
+    "<132>Nov 28 14:22:15 radius-01 radiusd[2410]: (104) Login incorrect (pap: Cleartext password does not match): [admin] (from client core-rtr-01 port 0 cli 192.0.2.88)",
+    "<134>Nov 28 14:22:20 radius-01 radiusd[2410]: (105) Login OK: [dave@corp.example.com] (from client sw-access-02 port 5 cli 00-11-22-33-44-88)",
+    "<132>Nov 28 14:22:25 radius-01 radiusd[2410]: (106) Auth: Invalid user (ldap: User not found): [eve@corp.example.com] (from client vpn-gw-01 port 0 cli 203.0.113.77)"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "datto_file_protection",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Datto File Protection",
+  "description": "Google SecOps [DATTO_FILE_PROTECTION] (SYSLOG) — Datto File Protection endpoint cloud backup and alert syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:05 datto-fp01.corp.internal datto-fp: 2026-11-15T17:00:05Z event=BACKUP_COMPLETED user=a.morgan@corp.example device=LAPTOP-FIN-09 src_ip=192.0.2.14 files_backed_up=412 bytes=58492104 status=SUCCESS",
+    "<134>Nov 16 17:13:18 datto-fp01.corp.internal datto-fp: 2026-11-16T17:13:18Z event=FILE_RESTORED user=b.patel@corp.example device=LAPTOP-ENG-14 src_ip=192.0.2.27 files_backed_up=18 bytes=9421008 status=SUCCESS",
+    "<134>Nov 17 17:26:31 datto-fp01.corp.internal datto-fp: 2026-11-17T17:26:31Z event=RANSOMWARE_ANOMALY user=c.rivera@corp.example device=WKSTN-HR-04 src_ip=192.0.2.48 files_backed_up=2490 bytes=412098112 status=ALERT",
+    "<134>Nov 18 17:39:44 datto-fp01.corp.internal datto-fp: 2026-11-18T17:39:44Z event=DEVICE_PROVISIONED user=d.kim@corp.example device=LAPTOP-SALES-21 src_ip=192.0.2.63 files_backed_up=0 bytes=0 status=SUCCESS",
+    "<134>Nov 19 17:52:57 datto-fp01.corp.internal datto-fp: 2026-11-19T17:52:57Z event=BACKUP_FAILED user=e.vance@corp.example device=LAPTOP-OPS-03 src_ip=192.0.2.77 files_backed_up=0 bytes=0 status=FAILURE",
+    "<134>Nov 15 17:06:11 datto-fp01.corp.internal datto-fp: 2026-11-15T17:06:11Z event=POLICY_UPDATED user=f.okonkwo@corp.example device=Corp_Default_Policy src_ip=192.0.2.91 files_backed_up=0 bytes=0 status=SUCCESS",
+    "<134>Nov 16 17:19:24 datto-fp01.corp.internal datto-fp: 2026-11-16T17:19:24Z event=USER_LOGIN user=g.chen@corp.example device=DFP_Portal src_ip=192.0.2.104 files_backed_up=0 bytes=0 status=SUCCESS"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "netiq_access_manager_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "NetIQ Access Manager",
+  "description": "Google SecOps [NETIQ_ACCESS_MANAGER] (SYSLOG + KV) — NetIQ Access Manager IdP SSO authentication syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 nam-idp-01.corp.example.com NAM-IDP: timestamp=\"2026-11-28T14:22:01Z\" event=\"AUTH_SUCCESS\" user=\"alice\" dn=\"cn=alice,ou=users,o=corp\" src_ip=\"198.51.100.44\" contract=\"NamePassword-MFA\" target_app=\"https://erp.example.com\" status=\"Success\" session_id=\"nam-88201\"",
+    "<132>Nov 28 14:22:07 nam-idp-01.corp.example.com NAM-IDP: timestamp=\"2026-11-28T14:22:07Z\" event=\"AUTH_FAILURE\" user=\"bob\" dn=\"cn=bob,ou=users,o=corp\" src_ip=\"203.0.113.77\" contract=\"NamePassword-MFA\" target_app=\"https://portal.example.com\" status=\"Failure\" session_id=\"nam-88202\"",
+    "<134>Nov 28 14:22:13 nam-idp-01.corp.example.com NAM-IDP: timestamp=\"2026-11-28T14:22:13Z\" event=\"SAML_ASSERTION\" user=\"carol\" dn=\"cn=carol,ou=users,o=corp\" src_ip=\"198.51.100.18\" contract=\"Kerberos-SSO\" target_app=\"https://workday.example.com\" status=\"Success\" session_id=\"nam-88203\"",
+    "<132>Nov 28 14:22:19 nam-idp-02.corp.example.com NAM-IDP: timestamp=\"2026-11-28T14:22:19Z\" event=\"RISK_DENIED\" user=\"eve\" dn=\"cn=eve,ou=users,o=corp\" src_ip=\"192.0.2.88\" contract=\"RiskBased-Auth\" target_app=\"https://admin.example.com\" status=\"Denied\" session_id=\"nam-88204\"",
+    "<134>Nov 28 14:22:25 nam-idp-02.corp.example.com NAM-IDP: timestamp=\"2026-11-28T14:22:25Z\" event=\"OAUTH_TOKEN\" user=\"dave\" dn=\"cn=dave,ou=users,o=corp\" src_ip=\"10.20.2.25\" contract=\"OAuth2-OIDC\" target_app=\"https://api.example.com\" status=\"Success\" session_id=\"nam-88205\"",
+    "<134>Nov 28 14:22:31 nam-idp-01.corp.example.com NAM-IDP: timestamp=\"2026-11-28T14:22:31Z\" event=\"AUTH_SUCCESS\" user=\"frank\" dn=\"cn=frank,ou=users,o=corp\" src_ip=\"198.51.100.61\" contract=\"FIDO2-WebAuthn\" target_app=\"https://git.example.com\" status=\"Success\" session_id=\"nam-88206\"",
+    "<134>Nov 28 14:22:38 nam-idp-01.corp.example.com NAM-IDP: timestamp=\"2026-11-28T14:22:38Z\" event=\"LOGOUT\" user=\"alice\" dn=\"cn=alice,ou=users,o=corp\" src_ip=\"198.51.100.44\" contract=\"NamePassword-MFA\" target_app=\"https://erp.example.com\" status=\"Success\" session_id=\"nam-88201\""
+  ]
+}

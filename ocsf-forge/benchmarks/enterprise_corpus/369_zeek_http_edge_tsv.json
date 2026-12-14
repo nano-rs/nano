@@ -1,0 +1,26 @@
+{
+  "id": "zeek_http_edge_tsv",
+  "category": "wire_format_edge_cases",
+  "vendor": "Zeek HTTP Edge",
+  "description": "Enterprise wire format edge cases telemetry (TSV/CSV/Pipe/ELFF) for Zeek HTTP Edge [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\ttrans_depth\tmethod\thost\turi\treferrer\tversion\tuser_agent\trequest_body_len\tresponse_body_len\tstatus_code\tstatus_msg\ttags\tproxied\tresp_mime_types",
+    "#types\ttime\tstring\taddr\tport\taddr\tport\tcount\tstring\tstring\tstring\tstring\tstring\tstring\tcount\tcount\tcount\tstring\tset[enum]\tset[string]\tvector[string]",
+    "1795875721.112000\tChttpE0001\t2001:db8:10::15\t54321\t2001:db8:20::44\t80\t1\tGET\tportal.example.com\t/api/v1/search?q=a%20b\thttps://portal.example.com/\t1.1\tMozilla/5.0 (X11; Linux x86_64)\t0\t4096\t200\tOK\t(empty)\t-\tapplication/json",
+    "1795875724.223000\tChttpE0002\t203.0.113.77\t48210\t198.51.100.12\t80\t1\tPOST\tapp.example.com\t/login\t-\t1.1\tpython-requests/2.32.3\t128\t256\t401\tUnauthorized\t(empty)\tX-FORWARDED-FOR -> 192.0.2.88\tapplication/json",
+    "1795875728.334000\tChttpE0003\t10.20.5.33\t49880\t203.0.113.199\t8080\t1\tGET\tdrop.example.net\t/stage2.bin\t-\t1.1\tCertUtil URL Agent\t0\t245760\t200\tOK\t(empty)\t-\tapplication/x-dosexec",
+    "1795875732.445000\tChttpE0004\t2001:db8:dead::77\t59102\t2001:db8:20::10\t80\t1\tGET\twww.example.com\t/cgi-bin/..%2f..%2fetc/passwd\t-\t1.1\tcurl/8.7.1\t0\t162\t403\tForbidden\tHTTP::URI_TRAVERSAL\t-\ttext/html",
+    "1795875736.556000\tChttpE0005\t10.20.1.16\t52104\t198.51.100.44\t80\t2\tPUT\tstorage.example.com\t/upload/archive.zip\thttps://storage.example.com/ui\t1.1\tMozilla/5.0\t524288\t64\t201\tCreated\t(empty)\t-\tapplication/json",
+    "1795875740.667000\tChttpE0006\t192.0.2.88\t44100\t198.51.100.12\t80\t1\tPOST\tapi.example.com\t/v1/graphql\t-\t1.1\t-\t1024\t0\t502\tBad Gateway\t(empty)\t-\t-",
+    "1795875744.778000\tChttpE0007\t10.20.1.25\t55210\t198.51.100.55\t80\t1\tHEAD\tupdates.example.com\t/manifest.json\t-\t1.1\tAgentUpdater/3.1\t0\t0\t304\tNot Modified\t(empty)\t-\t-"
+  ]
+}

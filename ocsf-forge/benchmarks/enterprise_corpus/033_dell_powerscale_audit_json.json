@@ -1,0 +1,22 @@
+{
+  "id": "dell_powerscale_audit_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Dell Powerscale Audit",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Dell Powerscale Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"cluster\":\"isilon-prod-01\",\"node\":1,\"zone\":\"System\",\"protocol\":\"SMB2\",\"eventType\":\"CREATE\",\"clientIP\":\"10.20.1.15\",\"user\":\"CORP\\\\alice\",\"userSid\":\"S-1-5-21-1001-2002-3003-1104\",\"shareName\":\"Finance\",\"objectPath\":\"/ifs/data/finance/Q4_Budget.xlsx\",\"status\":\"STATUS_SUCCESS\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"cluster\":\"isilon-prod-01\",\"node\":2,\"zone\":\"System\",\"protocol\":\"SMB2\",\"eventType\":\"RENAME\",\"clientIP\":\"10.20.5.33\",\"user\":\"CORP\\\\eve\",\"userSid\":\"S-1-5-21-1001-2002-3003-1109\",\"shareName\":\"Finance\",\"objectPath\":\"/ifs/data/finance/Q4_Budget.xlsx.encrypted\",\"oldPath\":\"/ifs/data/finance/Q4_Budget.xlsx\",\"status\":\"STATUS_SUCCESS\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"cluster\":\"isilon-prod-01\",\"node\":1,\"zone\":\"System\",\"protocol\":\"SMB2\",\"eventType\":\"DELETE\",\"clientIP\":\"10.20.5.33\",\"user\":\"CORP\\\\eve\",\"userSid\":\"S-1-5-21-1001-2002-3003-1109\",\"shareName\":\"Backups\",\"objectPath\":\"/ifs/data/backups/sql_2026.bak\",\"status\":\"STATUS_ACCESS_DENIED\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"cluster\":\"isilon-prod-01\",\"node\":3,\"zone\":\"System\",\"protocol\":\"NFSv4\",\"eventType\":\"SET_SECURITY\",\"clientIP\":\"10.20.4.18\",\"user\":\"root\",\"objectPath\":\"/ifs/data/shared/exports\",\"permissions\":\"0777\",\"status\":\"STATUS_SUCCESS\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"cluster\":\"isilon-prod-01\",\"node\":1,\"zone\":\"System\",\"protocol\":\"PAPI\",\"eventType\":\"CONFIG_CHANGE\",\"clientIP\":\"10.20.0.15\",\"user\":\"alice\",\"objectPath\":\"/platform/12/snapshot/locks\",\"status\":\"200\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"cluster\":\"isilon-prod-01\",\"node\":2,\"zone\":\"System\",\"protocol\":\"SMB2\",\"eventType\":\"OPEN\",\"clientIP\":\"10.20.1.18\",\"user\":\"CORP\\\\charlie\",\"userSid\":\"S-1-5-21-1001-2002-3003-1106\",\"shareName\":\"Legal\",\"objectPath\":\"/ifs/data/legal/MSA_2026.pdf\",\"status\":\"STATUS_SUCCESS\"}"
+  ]
+}

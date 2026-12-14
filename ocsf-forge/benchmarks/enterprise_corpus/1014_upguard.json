@@ -1,0 +1,26 @@
+{
+  "id": "upguard",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "UpGuard",
+  "description": "Google SecOps [UPGUARD] (JSON) — UpGuard BreachSight external attack surface and risk rating finding JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002,
+    2001,
+    2003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"ug-risk-44120\",\"timestamp\":\"2026-11-16T23:15:00Z\",\"hostname\":\"api-legacy.corp.example\",\"ip\":\"198.51.100.62\",\"domain\":\"corp.example\",\"riskType\":\"exposed_service\",\"riskId\":\"tls_deprecated_1_0\",\"title\":\"Deprecated TLS 1.0 Enabled on Public Endpoint\",\"category\":\"Website Security\",\"severity\":\"high\",\"severityName\":\"High\",\"finding\":\"UpGuard external scan detected: Deprecated TLS 1.0 Enabled on Public Endpoint on api-legacy.corp.example (198.51.100.62)\",\"firstDetected\":\"2026-11-13T12:00:00Z\",\"status\":\"active\",\"cve\":\"CVE-2026-20112\",\"vendorName\":\"Corp External Perimeter\",\"scoreImpact\":-25}",
+    "{\"id\":\"ug-risk-44121\",\"timestamp\":\"2026-11-16T23:20:00Z\",\"hostname\":\"mail.corp.example\",\"ip\":\"198.51.100.63\",\"domain\":\"corp.example\",\"riskType\":\"email_security\",\"riskId\":\"dmarc_not_enforced\",\"title\":\"DMARC Policy Set to None (Monitor Only)\",\"category\":\"Email Security\",\"severity\":\"medium\",\"severityName\":\"Medium\",\"finding\":\"UpGuard external scan detected: DMARC Policy Set to None (Monitor Only) on mail.corp.example (198.51.100.63)\",\"firstDetected\":\"2026-11-13T12:00:00Z\",\"status\":\"active\",\"cve\":\"\",\"vendorName\":\"Corp External Perimeter\",\"scoreImpact\":-15}",
+    "{\"id\":\"ug-risk-44122\",\"timestamp\":\"2026-11-16T23:25:00Z\",\"hostname\":\"s3-archive.corp.example\",\"ip\":\"198.51.100.64\",\"domain\":\"corp.example\",\"riskType\":\"data_leak\",\"riskId\":\"public_bucket_acl\",\"title\":\"Publicly Readable Cloud Storage Bucket Detected\",\"category\":\"Data Leakage\",\"severity\":\"critical\",\"severityName\":\"Critical\",\"finding\":\"UpGuard external scan detected: Publicly Readable Cloud Storage Bucket Detected on s3-archive.corp.example (198.51.100.64)\",\"firstDetected\":\"2026-11-13T12:00:00Z\",\"status\":\"active\",\"cve\":\"\",\"vendorName\":\"Corp External Perimeter\",\"scoreImpact\":-60}",
+    "{\"id\":\"ug-risk-44123\",\"timestamp\":\"2026-11-16T23:30:00Z\",\"hostname\":\"vpn.corp.example\",\"ip\":\"198.51.100.65\",\"domain\":\"corp.example\",\"riskType\":\"vulnerable_software\",\"riskId\":\"verified_cve_edge\",\"title\":\"Externally Exposed Unpatched SSL-VPN Appliance\",\"category\":\"Network Security\",\"severity\":\"critical\",\"severityName\":\"Critical\",\"finding\":\"UpGuard external scan detected: Externally Exposed Unpatched SSL-VPN Appliance on vpn.corp.example (198.51.100.65)\",\"firstDetected\":\"2026-11-13T12:00:00Z\",\"status\":\"active\",\"cve\":\"CVE-2026-21902\",\"vendorName\":\"Corp External Perimeter\",\"scoreImpact\":-55}",
+    "{\"id\":\"ug-risk-44124\",\"timestamp\":\"2026-11-16T23:35:00Z\",\"hostname\":\"portal.corp.example\",\"ip\":\"198.51.100.66\",\"domain\":\"corp.example\",\"riskType\":\"http_headers\",\"riskId\":\"missing_csp_header\",\"title\":\"Content-Security-Policy Header Missing\",\"category\":\"Website Security\",\"severity\":\"low\",\"severityName\":\"Low\",\"finding\":\"UpGuard external scan detected: Content-Security-Policy Header Missing on portal.corp.example (198.51.100.66)\",\"firstDetected\":\"2026-11-13T12:00:00Z\",\"status\":\"active\",\"cve\":\"\",\"vendorName\":\"Corp External Perimeter\",\"scoreImpact\":-5}",
+    "{\"id\":\"ug-risk-44125\",\"timestamp\":\"2026-11-16T23:40:00Z\",\"hostname\":\"git-ext.corp.example\",\"ip\":\"198.51.100.67\",\"domain\":\"corp.example\",\"riskType\":\"exposed_service\",\"riskId\":\"open_ssh_internet\",\"title\":\"Administrative SSH Service Exposed to Internet\",\"category\":\"Network Security\",\"severity\":\"high\",\"severityName\":\"High\",\"finding\":\"UpGuard external scan detected: Administrative SSH Service Exposed to Internet on git-ext.corp.example (198.51.100.67)\",\"firstDetected\":\"2026-11-13T12:00:00Z\",\"status\":\"active\",\"cve\":\"CVE-2026-20612\",\"vendorName\":\"Corp External Perimeter\",\"scoreImpact\":-30}",
+    "{\"id\":\"ug-risk-44126\",\"timestamp\":\"2026-11-16T23:45:00Z\",\"hostname\":\"status.vendor-partner.example\",\"ip\":\"203.0.113.84\",\"domain\":\"corp.example\",\"riskType\":\"typosquatting\",\"riskId\":\"lookalike_domain_active\",\"title\":\"Active Lookalike Domain Hosting Cloned Login Page\",\"category\":\"Brand Protection\",\"severity\":\"high\",\"severityName\":\"High\",\"finding\":\"UpGuard external scan detected: Active Lookalike Domain Hosting Cloned Login Page on status.vendor-partner.example (203.0.113.84)\",\"firstDetected\":\"2026-11-13T12:00:00Z\",\"status\":\"active\",\"cve\":\"\",\"vendorName\":\"Corp External Perimeter\",\"scoreImpact\":-35}"
+  ]
+}

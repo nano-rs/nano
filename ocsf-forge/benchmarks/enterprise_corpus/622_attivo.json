@@ -1,0 +1,24 @@
+{
+  "id": "attivo",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Attivo Networks",
+  "description": "Google SecOps [ATTIVO] (SYSLOG + KV (CEF)) — Attivo Networks BOTsink deception trap CEF over syslog events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 21:30:01 botsink01.corp.internal CEF:0|Attivo Networks|BOTsink|5.2|1001|Decoy SMB Credential Trap|9|rt=Nov 15 2026 21:30:01 src=10.14.5.88 spt=54812 dst=10.14.99.10 dpt=445 proto=TCP suser=svc_decoy_backup act=Alert cs1Label=AttackVector cs1=Lateral Movement cs2Label=DecoyName cs2=FS-BACKUP-TRAP01",
+    "<134>Nov 15 21:30:29 botsink01.corp.internal CEF:0|Attivo Networks|BOTsink|5.2|1002|Decoy SSH Honeypot Login|8|rt=Nov 15 2026 21:30:29 src=10.14.6.41 spt=52104 dst=10.14.99.11 dpt=22 proto=TCP suser=root act=Alert cs1Label=AttackVector cs1=Reconnaissance cs2Label=DecoyName cs2=LIN-JUMP-TRAP02",
+    "<134>Nov 15 21:31:14 botsink01.corp.internal CEF:0|Attivo Networks|BOTsink|5.2|1003|AD Decoy Kerberoast Attempt|10|rt=Nov 15 2026 21:31:14 src=10.14.3.19 spt=59011 dst=10.14.99.12 dpt=88 proto=TCP suser=svc_decoy_sql act=Alert cs1Label=AttackVector cs1=Credential Access cs2Label=DecoyName cs2=DC-DECOY-01",
+    "<134>Nov 15 21:31:48 botsink01.corp.internal CEF:0|Attivo Networks|BOTsink|5.2|1004|Decoy RDP Access Probe|8|rt=Nov 15 2026 21:31:48 src=10.14.8.22 spt=51400 dst=10.14.99.13 dpt=3389 proto=TCP suser=admin_trap act=Alert cs1Label=AttackVector cs1=Lateral Movement cs2Label=DecoyName cs2=WIN-ADMIN-TRAP03",
+    "<134>Nov 15 21:32:22 botsink01.corp.internal CEF:0|Attivo Networks|BOTsink|5.2|1005|Decoy HTTP Admin Portal Scan|7|rt=Nov 15 2026 21:32:22 src=10.14.7.33 spt=60211 dst=10.14.99.14 dpt=443 proto=TCP suser=unknown act=Alert cs1Label=AttackVector cs1=Discovery cs2Label=DecoyName cs2=WEB-ERP-TRAP04",
+    "<134>Nov 15 21:33:08 botsink01.corp.internal CEF:0|Attivo Networks|BOTsink|5.2|1006|Decoy LDAP Enumeration|9|rt=Nov 15 2026 21:33:08 src=10.14.9.15 spt=53810 dst=10.14.99.12 dpt=389 proto=TCP suser=corp\\rjohnson act=Alert cs1Label=AttackVector cs1=Discovery cs2Label=DecoyName cs2=DC-DECOY-01",
+    "<134>Nov 15 21:33:45 botsink01.corp.internal CEF:0|Attivo Networks|BOTsink|5.2|1007|Decoy MySQL Connection Trap|8|rt=Nov 15 2026 21:33:45 src=10.14.4.44 spt=55410 dst=10.14.99.15 dpt=3306 proto=TCP suser=db_decoy_ro act=Alert cs1Label=AttackVector cs1=Collection cs2Label=DecoyName cs2=DB-FIN-TRAP05"
+  ]
+}

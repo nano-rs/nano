@@ -568,8 +568,13 @@ async fn builder_results_match_pre_refactor_inline_queries() {
         .fetch_all()
         .await
         .expect("old contributions");
+    // NAN-6140 added the cleared boundary to contributions. The pre-refactor
+    // inline SQL above has none, so compare against an EMPTY clear set: an
+    // empty boundary array makes `arrayElement(_, indexOf(_, e))` yield 0 and
+    // `ts > 0` keeps every row, i.e. byte-for-byte the old semantics.
+    let no_clears = ClearedBoundaries::from_map(&HashMap::new());
     let new_contrib: Vec<ContributionRow> =
-        rule_contributions_query(&source, now, &decay, &contrib_entities)
+        rule_contributions_query(&source, now, &decay, &no_clears, &contrib_entities)
             .to_clickhouse_query(&client)
             .fetch_all()
             .await

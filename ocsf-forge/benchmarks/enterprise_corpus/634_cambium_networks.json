@@ -1,0 +1,23 @@
+{
+  "id": "cambium_networks",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cambium Networks",
+  "description": "Google SecOps [CAMBIUM_NETWORKS] (SYSLOG) — Cambium Networks cnMatrix switch and cnPilot wireless syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 11:40:01 cnmatrix-sw01.corp.internal hostapd: wlan0: STA 00:11:22:33:44:01 IEEE 802.11: associated (aid 4) client_ip=10.41.5.22 ssid=Corp-Wireless",
+    "<134>Nov 15 11:40:29 cnmatrix-sw01.corp.internal hostapd: wlan0: STA 00:11:22:33:44:01 RADIUS: accounting session started user=jdoe ip=10.41.5.22",
+    "<134>Nov 15 11:41:14 cnmatrix-sw01.corp.internal hostapd: wlan0: STA 00:11:22:33:44:02 IEEE 802.11: authentication failed reason=wrong_psk ip=10.41.5.25",
+    "<134>Nov 15 11:41:48 cnmatrix-sw01.corp.internal switchd: Port GigabitEthernet0/12 link status changed to UP vlan=410",
+    "<134>Nov 15 11:42:22 cnmatrix-sw01.corp.internal sshd[1904]: Accepted publickey for netadmin from 10.10.2.30 port 51904 ssh2",
+    "<134>Nov 15 11:43:08 cnmatrix-sw01.corp.internal hostapd: wlan0: STA 00:11:22:33:44:03 IEEE 802.11: disassociated client_ip=10.41.5.31 ssid=Corp-Wireless",
+    "<134>Nov 15 11:43:45 cnmatrix-sw01.corp.internal switchd: Port GigabitEthernet0/14 802.1X authorization succeeded mac=00:11:22:33:44:05 vlan=410"
+  ]
+}

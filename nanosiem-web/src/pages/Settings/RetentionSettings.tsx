@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useState, type ComponentType } from 'react';
+import { useCallback, useEffect, useState, type ComponentType } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import {
@@ -14,6 +14,8 @@ import {
   PauseCircle,
   PlayCircle,
   Clock,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import {
@@ -22,6 +24,7 @@ import {
   ClickHouseStorageStats,
   DiskPressureStatus,
   IngestionPauseStatus,
+  UpdateClickHouseRetentionResponse,
 } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -29,6 +32,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { formatUTC } from '@/lib/date-utils';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { SettingsSubsectionShell, type SubsectionTab } from '@/components/settings/SettingsSubsectionShell';
 import { DiskUsageNotice } from '@/components/DiskSpaceBanner';
@@ -36,8 +40,8 @@ import { StatGrid, type StatCell } from '@/components/settings/StatGrid';
 import { StorageTieringPanel } from '@/enterprise/components/settings/StorageTieringPanel';
 import { Term } from '@/components/ui/term';
 
-type StorageTabId = 'clickhouse' | 'postgres';
-const TAB_IDS: StorageTabId[] = ['clickhouse', 'postgres'];
+type StorageTabId = 'nanostore' | 'postgres';
+const TAB_IDS: StorageTabId[] = ['nanostore', 'postgres'];
 
 function isStorageTab(value: string | null): value is StorageTabId {
   return value !== null && (TAB_IDS as string[]).includes(value);
@@ -45,10 +49,10 @@ function isStorageTab(value: string | null): value is StorageTabId {
 
 const TABS: SubsectionTab<StorageTabId>[] = [
   {
-    id: 'clickhouse',
-    label: 'ClickHouse · Logs',
+    id: 'nanostore',
+    label: 'nanostore · OCSF Logs',
     icon: Zap,
-    desc: 'Where events are stored, how long they are kept, and optional cold storage.',
+    desc: 'Where OCSF events are stored, how long they are kept, and optional cold storage.',
   },
   {
     id: 'postgres',
@@ -66,38 +70,99 @@ export function RetentionSettings() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [overview, setOverview] = useState<StorageOverview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const requested = searchParams.get('tab');
-  const activeTab: StorageTabId = isStorageTab(requested) ? requested : 'clickhouse';
+  const rawRequested = searchParams.get('tab');
+  // Preserve backwards-compatibility for bookmarked ?tab=clickhouse URLs.
+  const requested = rawRequested === 'clickhouse' ? 'nanostore' : rawRequested;
+  const activeTab: StorageTabId = isStorageTab(requested) ? requested : 'nanostore';
 
   // Canonicalize URL on mount so the rail child highlights when arriving at bare /settings/storage
   useEffect(() => {
-    if (!isStorageTab(searchParams.get('tab'))) {
-      setSearchParams({ tab: 'clickhouse' }, { replace: true });
+    const current = searchParams.get('tab');
+    if (!isStorageTab(current)) {
+      setSearchParams({ tab: 'nanostore' }, { replace: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const loadOverview = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const overviewRes = await api.getStorageOverview();
+      setOverview(overviewRes);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to load storage overview';
+      setLoadError(message);
+      toast({ title: 'Error', description: message, variant: 'destructive' });
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
   useEffect(() => {
-    const load = async () => {
-      setLoading(true);
-      try {
-        const overviewRes = await api.getStorageOverview();
-        setOverview(overviewRes);
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Failed to load settings';
-        toast({ title: 'Error', description: message, variant: 'destructive' });
-      } finally {
-        setLoading(false);
-      }
-    };
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    void loadOverview();
+  }, [loadOverview]);
 
   const handleTabChange = (id: StorageTabId) => {
     setSearchParams({ tab: id });
   };
+
+  usePivtPage({
+    icon: 'Gauge',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: `Storage & Retention · ${activeTab === 'nanostore' ? 'nanostore' : 'PostgreSQL'}`,
+      facts: [
+        { label: 'tab', value: activeTab },
+        ...(overview?.clickhouse
+          ? [
+              { label: 'log storage', value: overview.clickhouse.total_size_pretty },
+              ...(overview.clickhouse.ttl_days != null
+                ? [{ label: 'retention', value: `${overview.clickhouse.ttl_days} days` }]
+                : []),
+            ]
+          : []),
+        ...(overview?.disk_pressure
+          ? [{ label: 'disk pressure', value: `${overview.disk_pressure.level} (${Math.round(overview.disk_pressure.usage_fraction * 100)}%)` }]
+          : []),
+        ...(overview?.ingestion?.paused ? [{ label: 'ingestion', value: `paused (${overview.ingestion.source ?? 'manual'})` }] : []),
+      ],
+      data: {
+        active_tab: activeTab,
+        clickhouse: overview?.clickhouse
+          ? {
+              total_size_pretty: overview.clickhouse.total_size_pretty,
+              row_count: overview.clickhouse.row_count,
+              ttl_days: overview.clickhouse.ttl_days,
+              oldest_log: overview.clickhouse.oldest_log,
+              newest_log: overview.clickhouse.newest_log,
+              compression_ratio: overview.clickhouse.compression_ratio,
+            }
+          : null,
+        postgres: overview?.postgres
+          ? {
+              total_size_pretty: overview.postgres.total_size_pretty,
+              log_count: overview.postgres.log_count,
+            }
+          : null,
+        disk_pressure: overview?.disk_pressure
+          ? {
+              level: overview.disk_pressure.level,
+              usage_pct: Math.round(overview.disk_pressure.usage_fraction * 100),
+              estimated_retention_days: overview.disk_pressure.estimated_retention_days,
+              ingestion_paused: overview.disk_pressure.ingestion_paused,
+            }
+          : null,
+        ingestion_paused: overview?.ingestion?.paused ?? null,
+      },
+    }),
+    suggestions: [
+      'Explain my current storage usage and retention window',
+      'Why is disk pressure elevated or ingestion paused?',
+    ],
+  });
 
   return (
     <SettingsSubsectionShell
@@ -110,12 +175,33 @@ export function RetentionSettings() {
         <div className="flex items-center justify-center py-12">
           <LoadingIcon className="w-5 h-5 text-muted-foreground" />
         </div>
+      ) : loadError && !overview ? (
+        <div className="px-6 py-5" data-testid="storage-load-error">
+          <div className="rounded-md border border-red-500/30 bg-red-500/5 p-4 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-[12.5px] font-medium text-foreground">Failed to load storage overview</p>
+                <p className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed">{loadError}</p>
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-[11.5px] shrink-0"
+              onClick={() => void loadOverview()}
+            >
+              <RefreshCw className="w-3.5 h-3.5 mr-1" />
+              Retry
+            </Button>
+          </div>
+        </div>
       ) : (
         <div className="px-6 py-5 space-y-5">
           {/* NAN-5450: data disks at 80 % or more, with the forecast. */}
           <DiskUsageNotice />
-          {/* ClickHouse */}
-          <div style={{ display: activeTab === 'clickhouse' ? 'block' : 'none' }} className="space-y-5">
+          {/* nanostore */}
+          <div style={{ display: activeTab === 'nanostore' ? 'block' : 'none' }} className="space-y-5">
             {overview?.ingestion && (
               <IngestionPausePanel
                 status={overview.ingestion}
@@ -138,40 +224,79 @@ export function RetentionSettings() {
 
             {overview?.clickhouse ? (
               <>
-                <ClickHouseStats stats={overview.clickhouse} />
+                <EventStoreStats stats={overview.clickhouse} />
                 <RetentionPanel
                   stats={overview.clickhouse}
                   diskDays={overview.disk_pressure?.estimated_retention_days ?? null}
                   onSaved={(days) =>
                     setOverview((prev) =>
                       prev?.clickhouse
-                        ? { ...prev, clickhouse: { ...prev.clickhouse, ttl_days: days, retention_source: 'ui' } }
+                        ? {
+                            ...prev,
+                            clickhouse: {
+                              ...prev.clickhouse,
+                              ttl_days: days,
+                              effective_retention_days: days,
+                              engine_retention_days: days,
+                              pending_retention_days: null,
+                              retention_sync_status: 'synced',
+                              retention_source: 'ui',
+                            },
+                          }
                         : prev,
                     )
+                  }
+                  onUpdated={(res) =>
+                    setOverview((prev) => {
+                      if (!prev?.clickhouse) return prev;
+                      const isPending = res.sync_status === 'pending_engine_apply';
+                      const engineDays =
+                        res.engine_retention_days !== undefined
+                          ? res.engine_retention_days
+                          : isPending
+                            ? prev.clickhouse.engine_retention_days ?? prev.clickhouse.ttl_days
+                            : res.retention_days;
+                      return {
+                        ...prev,
+                        clickhouse: {
+                          ...prev.clickhouse,
+                          ttl_days: isPending ? engineDays : res.retention_days,
+                          effective_retention_days: isPending ? engineDays : res.retention_days,
+                          engine_retention_days: engineDays,
+                          pending_retention_days: isPending
+                            ? res.pending_retention_days ?? res.retention_days
+                            : null,
+                          retention_sync_status: res.sync_status ?? 'synced',
+                          retention_source: isPending
+                            ? prev.clickhouse.retention_source ?? 'deployment'
+                            : 'ui',
+                        },
+                      };
+                    })
                   }
                 />
                 {/* Enterprise + licensed only: the open stub renders nothing (NAN-2356 gate). */}
                 {capabilities.storageTiering && <StorageTieringPanel />}
                 <HelperNote
                   icon={Archive}
-                  iconColor="text-cyan-400"
+                  iconColor="text-cyan-600 dark:text-cyan-400"
                   title="How retention works"
-                  body="nano deletes each whole day of events once it is older than the retention, in the cold tier too. If the disk gets too full and there is no cold tier, the oldest days go first. A value set at install (NANO_RETENTION_DAYS or nano.retention.days) replaces this one on the next deploy."
+                  body="nano deletes each whole day of events once it is older than the retention, in the cold tier too. If the disk gets too full and there is no cold tier, the oldest days go first. Values saved here persist to retention_policy.json for nano-spool restarts; deployment defaults come from NANO_OCSF_RETENTION_DAYS (or NANO_RETENTION_DAYS / nano.retention.days)."
                 />
               </>
             ) : overview?.clickhouse_enabled ? (
               <HelperNote
                 icon={Database}
-                iconColor="text-yellow-400"
+                iconColor="text-amber-600 dark:text-yellow-400"
                 title="No log data yet"
-                body="No logs ingested yet."
+                body="No OCSF logs ingested yet."
               />
             ) : (
               <HelperNote
                 icon={Database}
                 iconColor="text-muted-foreground"
-                title="ClickHouse not configured"
-                body="Log storage is using PostgreSQL."
+                title="nanostore not configured"
+                body="OCSF event storage is not enabled for this deployment."
               />
             )}
           </div>
@@ -183,7 +308,7 @@ export function RetentionSettings() {
               icon={Database}
               iconColor="text-primary"
               title="Metadata storage"
-              body="Rules, alerts, dashboards, saved searches, parsers and AI settings. Logs live in ClickHouse."
+              body="Rules, alerts, dashboards, saved searches, parsers and AI settings. OCSF events live in nanostore."
             />
           </div>
         </div>
@@ -220,40 +345,65 @@ const MAX_RETENTION_DAYS = 3650;
 /** Below this, the installer refuses a disk (NAN-5449); the UI warns. */
 const SHORT_RETENTION_DAYS = 7;
 
-/** NAN-5449: the event retention (ClickHouse TTL) and the control that sets it. */
+/** NAN-5449: the event retention (ClickHouse/nanostore TTL) and the control that sets it. */
 export function RetentionPanel({
   stats,
   diskDays,
   onSaved,
+  onUpdated,
 }: {
   stats: ClickHouseStorageStats;
   diskDays: number | null;
   onSaved: (days: number) => void;
+  onUpdated?: (res: UpdateClickHouseRetentionResponse) => void;
 }) {
   const { toast } = useToast();
   const { hasPermission } = useAuth();
   const canEdit = hasPermission('settings:retention');
-  const current = stats.ttl_days;
-  const [value, setValue] = useState(current != null ? String(current) : '');
+  const current = stats.effective_retention_days ?? stats.ttl_days;
+  const pendingDays =
+    stats.retention_sync_status === 'pending_engine_apply' ? (stats.pending_retention_days ?? null) : null;
+  const [value, setValue] = useState(
+    pendingDays != null ? String(pendingDays) : current != null ? String(current) : '',
+  );
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setValue(current != null ? String(current) : '');
-  }, [current]);
+    setValue(pendingDays != null ? String(pendingDays) : current != null ? String(current) : '');
+  }, [current, pendingDays]);
 
   const parsed = /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
   const valid = Number.isInteger(parsed) && parsed >= MIN_RETENTION_DAYS && parsed <= MAX_RETENTION_DAYS;
-  const changed = valid && parsed !== current;
+  const changed = valid && parsed !== (pendingDays ?? current);
   // Unknown current TTL: the new value may be a reduction, so confirm too.
   const reducing = changed && (current == null || parsed < current);
 
   const save = async () => {
     setBusy(true);
     try {
-      await api.updateClickHouseRetention(parsed);
-      onSaved(parsed);
-      toast({ title: 'Retention updated', description: `Events are kept for ${parsed} days.` });
+      const res = await api.updateClickHouseRetention(parsed);
+      const isPending = res?.sync_status === 'pending_engine_apply';
+      if (onUpdated) {
+        onUpdated(res);
+      } else if (!isPending) {
+        onSaved(parsed);
+      }
+      if (isPending) {
+        toast({
+          title: 'Retention saved (pending engine apply)',
+          description:
+            res.message ||
+            `Requested ${parsed} days saved; active engine currently enforces ${
+              res.engine_retention_days != null ? `${res.engine_retention_days} days` : 'no configured TTL'
+            }.`,
+        });
+      } else {
+        toast({
+          title: 'Retention updated',
+          description: res?.message || `Events are kept for ${parsed} days.`,
+        });
+      }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Request failed';
       toast({ title: 'Error', description: message, variant: 'destructive' });
@@ -274,7 +424,7 @@ export function RetentionPanel({
     <section className="space-y-2 pb-4 border-b border-border/60" aria-label="Event retention">
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
+          <Clock className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" />
           <div className="min-w-0">
             <p className="text-[12.5px] font-medium text-foreground">
               <Term id="event-retention">Event retention</Term>{' '}
@@ -314,13 +464,23 @@ export function RetentionPanel({
           </form>
         )}
       </div>
+      {pendingDays != null && (
+        <p
+          className="text-[11.5px] text-amber-600 dark:text-yellow-400 leading-relaxed"
+          data-testid="retention-pending-notice"
+        >
+          Pending engine apply: requested <span className="font-mono">{pendingDays} days</span> saved to policy file,
+          while the active storage engine currently enforces{' '}
+          <span className="font-mono">{current != null ? `${current} days` : 'no configured TTL'}</span>.
+        </p>
+      )}
       {value.trim() !== '' && !valid && (
-        <p className="text-[11.5px] text-red-400">
+        <p className="text-[11.5px] text-red-600 dark:text-red-400">
           Enter a whole number of days, {MIN_RETENTION_DAYS}-{MAX_RETENTION_DAYS}.
         </p>
       )}
       {valid && parsed < SHORT_RETENTION_DAYS && (
-        <p className="text-[11.5px] text-yellow-400">
+        <p className="text-[11.5px] text-amber-600 dark:text-yellow-400">
           Under {SHORT_RETENTION_DAYS} days leaves little history for investigations and detection tuning.
         </p>
       )}
@@ -348,7 +508,7 @@ export function RetentionPanel({
   );
 }
 
-function ClickHouseStats({ stats }: { stats: ClickHouseStorageStats }) {
+function EventStoreStats({ stats }: { stats: ClickHouseStorageStats }) {
   const hasDetailedStats = stats.total_size_bytes > 0 || stats.parts_count > 0;
   const cells: StatCell[] = [
     {
@@ -361,9 +521,11 @@ function ClickHouseStats({ stats }: { stats: ClickHouseStorageStats }) {
       value: stats.row_count.toLocaleString(),
     },
     {
-      label: 'Partitions',
-      value: hasDetailedStats ? String(stats.partition_count) : '—',
-      sub: hasDetailedStats ? `${stats.parts_count} parts` : null,
+      label: 'Segments',
+      value: hasDetailedStats ? stats.parts_count.toLocaleString() : '—',
+      sub: hasDetailedStats
+        ? `${stats.partition_count.toLocaleString()} UTC ${stats.partition_count === 1 ? 'day' : 'days'}`
+        : null,
     },
     {
       label: 'Date range',
@@ -399,21 +561,29 @@ function PostgresStats({
   return <StatGrid cells={cells} />;
 }
 
+export function formatStorageBytesBinary(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const KiB = 1024;
+  const MiB = KiB * 1024;
+  const GiB = MiB * 1024;
+  const TiB = GiB * 1024;
+  if (bytes >= TiB) return `${(bytes / TiB).toFixed(1)} TiB`;
+  if (bytes >= GiB) return `${(bytes / GiB).toFixed(1)} GiB`;
+  if (bytes >= MiB) return `${(bytes / MiB).toFixed(1)} MiB`;
+  if (bytes >= KiB) return `${(bytes / KiB).toFixed(1)} KiB`;
+  return `${Math.round(bytes)} B`;
+}
+
 function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
-  const formatBytes = (bytes: number) => {
-    if (bytes >= 1e12) return `${(bytes / 1e12).toFixed(1)} TB`;
-    if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
-    if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
-    return `${(bytes / 1e3).toFixed(1)} KB`;
-  };
+  const formatBytes = formatStorageBytesBinary;
 
   const usagePct = (status.usage_fraction * 100).toFixed(1);
 
   const levelConfig: Record<string, { bg: string; text: string; border: string; bar: string; label: string }> = {
-    normal:    { bg: 'bg-emerald-500/10', text: 'text-emerald-400', border: 'border-emerald-500/20', bar: 'bg-emerald-500', label: 'Normal' },
-    elevated:  { bg: 'bg-yellow-500/10',  text: 'text-yellow-400',  border: 'border-yellow-500/20',  bar: 'bg-yellow-500',  label: 'Elevated' },
-    critical:  { bg: 'bg-orange-500/10',  text: 'text-orange-400',  border: 'border-orange-500/20',  bar: 'bg-orange-500',  label: 'Critical' },
-    emergency: { bg: 'bg-red-500/10',     text: 'text-red-400',     border: 'border-red-500/20',     bar: 'bg-red-500',     label: 'Emergency' },
+    normal:    { bg: 'bg-emerald-500/10', text: 'text-emerald-600 dark:text-emerald-400', border: 'border-emerald-500/20', bar: 'bg-emerald-500', label: 'Normal' },
+    elevated:  { bg: 'bg-yellow-500/10',  text: 'text-amber-600 dark:text-yellow-400',    border: 'border-yellow-500/20',  bar: 'bg-yellow-500',  label: 'Elevated' },
+    critical:  { bg: 'bg-orange-500/10',  text: 'text-orange-600 dark:text-orange-400',   border: 'border-orange-500/20',  bar: 'bg-orange-500',  label: 'Critical' },
+    emergency: { bg: 'bg-red-500/10',     text: 'text-red-600 dark:text-red-400',         border: 'border-red-500/20',     bar: 'bg-red-500',     label: 'Emergency' },
   };
   const level = levelConfig[status.level] ?? levelConfig.normal;
 
@@ -481,12 +651,14 @@ function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
                   : `${status.estimated_retention_days.toFixed(0)} days`
                 : '—',
           },
-          { icon: Trash2, label: 'Partitions dropped', value: String(status.partitions_dropped) },
+          { icon: Trash2, label: 'Segments dropped', value: String(status.partitions_dropped) },
           {
             icon: Activity,
             label: 'Ingestion',
             value: status.ingestion_paused ? 'Paused' : 'Active',
-            valueColor: status.ingestion_paused ? 'text-red-400' : 'text-emerald-400',
+            valueColor: status.ingestion_paused
+              ? 'text-red-600 dark:text-red-400'
+              : 'text-emerald-600 dark:text-emerald-400',
           },
         ].map(({ icon: Icon, label, value, valueColor }) => (
           <div key={label} className="flex items-center gap-1.5 min-w-0">
@@ -543,20 +715,28 @@ function IngestionPausePanel({
         ? 'automatic · disk pressure'
         : null;
   const guardLabel: Record<IngestionPauseStatus['clickhouse_guard'], string> = {
-    applied: 'ClickHouse refusing ingest writes',
-    absent: status.paused ? 'ClickHouse guard pending' : 'ClickHouse accepting ingest writes',
-    unknown: 'ClickHouse guard state unknown',
+    applied: 'nanostore refusing ingest writes',
+    absent: status.paused ? 'nanostore guard pending' : 'nanostore accepting ingest writes',
+    unknown: 'nanostore guard state unknown',
   };
 
   return (
     <section className="space-y-2 pb-4 border-b border-border/60">
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Activity className={`w-4 h-4 shrink-0 ${status.paused ? 'text-red-400' : 'text-emerald-400'}`} />
+          <Activity
+            className={`w-4 h-4 shrink-0 ${
+              status.paused ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          />
           <div className="min-w-0">
             <p className="text-[12.5px] font-medium text-foreground">
               Ingestion{' '}
-              <span className={`font-mono ${status.paused ? 'text-red-400' : 'text-emerald-400'}`}>
+              <span
+                className={`font-mono ${
+                  status.paused ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'
+                }`}
+              >
                 {status.paused ? 'Paused' : 'Active'}
               </span>
             </p>

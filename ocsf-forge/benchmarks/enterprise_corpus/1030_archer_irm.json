@@ -1,0 +1,26 @@
+{
+  "id": "archer_irm",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Archer Integrated Risk Management",
+  "description": "Google SecOps [ARCHER_IRM] (SYSLOG) — Archer Integrated Risk Management (IRM) audit syslog messages",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    2003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:05 archer01.corp.internal ArcherIRM: 2026-11-15T17:00:05Z EventType=SecurityAudit Action=RecordUpdated User=a.morgan SrcIP=10.18.2.44 Module=\"Enterprise Risk Register\" RecordId=RISK-2026-0194 Status=Success",
+    "<134>Nov 16 17:13:18 archer01.corp.internal ArcherIRM: 2026-11-16T17:13:18Z EventType=Authentication Action=UserLogin User=b.patel SrcIP=10.22.5.14 Module=\"ArcherPortal\" RecordId=SESS-4410 Status=Success",
+    "<134>Nov 17 17:26:31 archer01.corp.internal ArcherIRM: 2026-11-17T17:26:31Z EventType=AccessControl Action=RoleModified User=c.rivera SrcIP=10.28.4.19 Module=\"GRC_Approvers\" RecordId=ROLE-218 Status=Success",
+    "<134>Nov 18 17:39:44 archer01.corp.internal ArcherIRM: 2026-11-18T17:39:44Z EventType=Compliance Action=ExceptionApproved User=d.kim SrcIP=10.30.1.22 Module=\"PCI_Scope_Exceptions\" RecordId=EXC-2026-082 Status=Success",
+    "<134>Nov 19 17:52:57 archer01.corp.internal ArcherIRM: 2026-11-19T17:52:57Z EventType=Authentication Action=LoginFailed User=e.vance SrcIP=10.34.2.55 Module=\"ArcherPortal\" RecordId=SESS-4419 Status=Failure",
+    "<134>Nov 15 17:06:11 archer01.corp.internal ArcherIRM: 2026-11-15T17:06:11Z EventType=DataFeed Action=FeedExecuted User=f.okonkwo SrcIP=10.40.8.23 Module=\"Qualys_Vuln_Import\" RecordId=FEED-901 Status=Success",
+    "<134>Nov 16 17:19:24 archer01.corp.internal ArcherIRM: 2026-11-16T17:19:24Z EventType=Reporting Action=ReportExported User=g.chen SrcIP=10.44.2.18 Module=\"Board_Risk_Heatmap\" RecordId=RPT-440 Status=Success"
+  ]
+}

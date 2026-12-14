@@ -9,16 +9,13 @@
 //! bucketed metric series) and executed via the SearchService's single-SELECT
 //! `query_otel_*` glue.
 //!
-//! Source scoping (NAN-1801): `otel_spans` / `otel_metrics` carry NO
-//! `source_type` column, so the per-source RBAC deny-set does not apply to the
-//! data these handlers return (out of scope by design — the scoping unit is
-//! the ingest `source_type` string). No handler in this module reads the
-//! source-scopeable `signals` table; the service-detail security-signals panel
-//! is served by the api crate's `/api/observability/services/{service}/
-//! security-signals`, which threads the viewer's scope into
-//! `observability_service_security_signals`. Cache keys here accordingly stay
-//! on the unrestricted `ScopeSet` — the cached bodies are identical for every
-//! authorized viewer.
+//! Source scoping (NAN-1801) & Multi-Tenant Isolation (W10-P0-2): `otel_spans` /
+//! `otel_metrics` carry NO `source_type` column, so the per-source RBAC deny-set
+//! does not apply to the data these handlers return. However, every handler in
+//! this module strictly isolates callers by their server-verified `tenant_id`
+//! (`auth.tenant_id()`): both the underlying `otel_*_for_tenant` backend calls
+//! AND every Valkey / `METRIC_CATALOG` cache key include `tenant_id.as_bytes()`
+//! so tenants never share cached responses or observe cross-tenant telemetry.
 //!
 //! Authorization (NAN-2030): source scope is NOT an authorization boundary here
 //! (it defaults open and, per above, does not even apply to these tables), so
@@ -51,6 +48,10 @@ use crate::{SearchState, error::SearchError, metrics::record_search_query};
 /// the response is trimmed to the cap and [`TraceResponse::truncated`] is set —
 /// the UI shows a partial-waterfall indicator instead of silently dropping spans.
 const TRACE_SPAN_CAP: usize = 100_000;
+
+/// Skip caching giant traces (`spans.len() > MAX_CACHEABLE_TRACE_SPANS`) so `get_trace` cache
+/// misses never deep-clone 100k-span JSON payloads (~400 MiB+) onto a background task (Carbon #480 #4).
+const MAX_CACHEABLE_TRACE_SPANS: usize = 5_000;
 
 /// Response for a single trace: every span, ordered by `start_time` so the
 /// caller can build the waterfall directly. Spans are returned as raw JSON
@@ -100,22 +101,18 @@ pub async fn get_trace(
 ) -> Result<(axum::http::HeaderMap, Json<TraceResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
+    let gdpr_tenant = auth.explicit_tenant_id();
 
     let start = Instant::now();
 
-    // NAN-1593: the trace waterfall re-fetches on every load / shared-link
-    // follow — cache it through the same Valkey layer as the main search.
-    // NAN-1801 (resolved in P3): otel_spans has no source_type, so this read is
-    // out of the per-source scope's reach by design — the unrestricted key is
-    // correct, not a gap (see module doc).
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "trace",
-        &[trace_id.to_ascii_lowercase().as_bytes()],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
-    );
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key (zero cross-tenant sharing).
+    let cache_key = trace_cache_key(&tenant_id, &trace_id);
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<TraceResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<TraceResponse>(&cache_key).await {
+                crate::redact_gdpr_values_for_tenant(&mut cached.spans, gdpr_tenant.as_deref())
+                    .await;
                 record_search_query("otel_trace_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -123,23 +120,40 @@ pub async fn get_trace(
         }
     }
 
-    let result = state.search.query_otel_trace_by_id(&trace_id).await;
+    let (mut spans, truncated) = if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .otel_get_trace_for_tenant(Some(&tenant_id), &trace_id, TRACE_SPAN_CAP)
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("otel_trace", duration_ms, result.is_ok());
+        result.map_err(|e| {
+            tracing::error!(error = %e, "Native OTel trace fetch failed");
+            SearchError::QueryError("Failed to fetch trace".to_string())
+        })?
+    } else {
+        let result = state.search.query_otel_trace_by_id(&trace_id).await;
 
-    let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-    record_search_query("otel_trace", duration_ms, result.is_ok());
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("otel_trace", duration_ms, result.is_ok());
 
-    let mut spans = result.map_err(|e| {
-        tracing::error!(error = %e, "OTEL trace fetch failed");
-        SearchError::QueryError("Failed to fetch trace".to_string())
-    })?;
+        let mut spans = result.map_err(|e| {
+            tracing::error!(error = %e, "OTEL trace fetch failed");
+            SearchError::QueryError("Failed to fetch trace".to_string())
+        })?;
 
-    // O41: the SQL fetches TRACE_SPAN_CAP + 1 rows. If the extra row came back
-    // the trace is larger than we return — trim to the cap and flag it so the
-    // waterfall renders a "truncated" state rather than silently losing spans.
-    let truncated = spans.len() > TRACE_SPAN_CAP;
-    if truncated {
+        // O41: the SQL fetches TRACE_SPAN_CAP + 1 rows. If the extra row came back
+        // the trace is larger than we return — trim to the cap and flag it so the
+        // waterfall renders a "truncated" state rather than silently losing spans.
+        let truncated = spans.len() > TRACE_SPAN_CAP;
+        if truncated {
+            spans.truncate(TRACE_SPAN_CAP);
+        }
+        (spans, truncated)
+    };
+    if spans.len() > TRACE_SPAN_CAP {
         spans.truncate(TRACE_SPAN_CAP);
     }
+    crate::redact_gdpr_values_for_tenant(&mut spans, gdpr_tenant.as_deref()).await;
 
     let response = TraceResponse {
         trace_id: trace_id.to_ascii_lowercase(),
@@ -147,16 +161,14 @@ pub async fn get_trace(
         truncated,
         spans,
     };
-    // O42: never cache an empty span list. A trace opened mid-ingest (or an
-    // unknown id) returns zero spans; caching that for the full TTL would serve
-    // every later viewer a stale "empty trace". Trace analog of NAN-1027's
-    // "0 hits" no-cache rule. Non-empty traces (incl. truncated) still cache.
-    if !response.spans.is_empty() {
+    // O42 + Carbon #480 #4: never cache an empty span list, and skip caching oversized traces
+    // (>5,000 spans) upfront so we never clone 100k-span payloads (~400 MiB) into a background task.
+    if !response.spans.is_empty() && response.spans.len() <= MAX_CACHEABLE_TRACE_SPANS {
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_owned(cache_key, resp).await;
             });
         }
     }
@@ -267,6 +279,7 @@ pub async fn get_metric_timeseries(
 ) -> Result<(axum::http::HeaderMap, Json<MetricTimeseriesResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -330,26 +343,25 @@ pub async fn get_metric_timeseries(
             .collect::<Vec<_>>(),
     )
     .unwrap_or_default();
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "mts",
-        &[
-            request.metric_name.as_bytes(),
-            service.unwrap_or("").as_bytes(),
-            request.time_range.start.timestamp_micros().to_string().as_bytes(),
-            request.time_range.end.timestamp_micros().to_string().as_bytes(),
-            request.step_secs.to_string().as_bytes(),
-            agg.as_str().as_bytes(),
-            group_by.unwrap_or("").as_bytes(),
-            filters_key.as_bytes(),
-        ],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    let cache_key = metric_timeseries_cache_key(
+        &tenant_id,
+        &request.metric_name,
+        service,
+        &time_range,
+        request.step_secs,
+        agg,
+        group_by,
+        &filters_key,
     );
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache
+            if let Some(mut cached) = cache
                 .get_cached::<MetricTimeseriesResponse>(&cache_key)
                 .await
             {
+                crate::redact_gdpr_values_for_tenant(&mut cached.series, gdpr_tenant.as_deref())
+                    .await;
                 record_search_query("otel_metric_timeseries_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -357,18 +369,25 @@ pub async fn get_metric_timeseries(
         }
     }
 
-    let result = state
-        .search
-        .query_otel_metric_timeseries_v2(&query, &time_range)
-        .await;
+    let result = if let Some(ref nano) = state.nano_ocsf {
+        nano.otel_metric_timeseries_v2_for_tenant(Some(&tenant_id), &query, &time_range)
+            .await
+    } else {
+        state
+            .search
+            .query_otel_metric_timeseries_v2(&query, &time_range)
+            .await
+            .map_err(SearchError::from)
+    };
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("otel_metric_timeseries", duration_ms, result.is_ok());
 
-    let series = result.map_err(|e| {
+    let mut series = result.map_err(|e| {
         tracing::error!(error = %e, "OTEL metric timeseries query failed");
         SearchError::QueryError("Failed to fetch metric time series".to_string())
     })?;
+    crate::redact_gdpr_values_for_tenant(&mut series, gdpr_tenant.as_deref()).await;
 
     let response = MetricTimeseriesResponse {
         metric_name: request.metric_name,
@@ -449,6 +468,7 @@ pub async fn list_metric_tags(
 ) -> Result<(axum::http::HeaderMap, Json<MetricTagsResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -460,22 +480,20 @@ pub async fn list_metric_tags(
 
     let time_range = resolve_window(params.start, params.end, params.window_hours)?;
 
-    // NAN-1593: the group-by / filter-value pickers re-fetch on every metrics
-    // explorer load — cache through the same Valkey layer. Keyed on the
-    // metric name, the optional tag key, and the resolved window.
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "mtags",
-        &[
-            params.metric_name.as_bytes(),
-            params.key.as_deref().unwrap_or("").as_bytes(),
-            time_range.start.timestamp_micros().to_string().as_bytes(),
-            time_range.end.timestamp_micros().to_string().as_bytes(),
-        ],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key.
+    let cache_key = metric_tags_cache_key(
+        &tenant_id,
+        &params.metric_name,
+        params.key.as_deref(),
+        &time_range,
     );
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<MetricTagsResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<MetricTagsResponse>(&cache_key).await {
+                if let Some(ref mut vals) = cached.tag_values {
+                    crate::redact_gdpr_string_slice_for_tenant(vals, gdpr_tenant.as_deref()).await;
+                }
                 record_search_query("otel_metric_tags_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -485,10 +503,20 @@ pub async fn list_metric_tags(
 
     let response = match params.key.as_deref().filter(|s| !s.is_empty()) {
         None => {
-            let result = state
-                .search
-                .list_otel_metric_tag_keys(&params.metric_name, &time_range)
-                .await;
+            let result = if let Some(ref nano) = state.nano_ocsf {
+                nano.otel_list_metric_tag_keys_for_tenant(
+                    Some(&tenant_id),
+                    &params.metric_name,
+                    &time_range,
+                )
+                .await
+            } else {
+                state
+                    .search
+                    .list_otel_metric_tag_keys(&params.metric_name, &time_range)
+                    .await
+                    .map_err(SearchError::from)
+            };
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
             record_search_query("otel_metric_tag_keys", duration_ms, result.is_ok());
             let tag_keys = result.map_err(|e| {
@@ -504,16 +532,29 @@ pub async fn list_metric_tags(
             if !valid_tag_key(key) {
                 return Err(SearchError::BadRequest(format!("invalid tag key: {key}")));
             }
-            let result = state
-                .search
-                .list_otel_metric_tag_values(&params.metric_name, key, &time_range)
-                .await;
+            let result = if let Some(ref nano) = state.nano_ocsf {
+                nano.otel_list_metric_tag_values_for_tenant(
+                    Some(&tenant_id),
+                    &params.metric_name,
+                    key,
+                    &time_range,
+                )
+                .await
+            } else {
+                state
+                    .search
+                    .list_otel_metric_tag_values(&params.metric_name, key, &time_range)
+                    .await
+                    .map_err(SearchError::from)
+            };
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
             record_search_query("otel_metric_tag_values", duration_ms, result.is_ok());
-            let tag_values = result.map_err(|e| {
+            let mut tag_values = result.map_err(|e| {
                 tracing::error!(error = %e, "OTEL metric tag-values query failed");
                 SearchError::QueryError("Failed to list metric tag values".to_string())
             })?;
+            crate::redact_gdpr_string_slice_for_tenant(&mut tag_values, gdpr_tenant.as_deref())
+                .await;
             MetricTagsResponse {
                 tag_keys: None,
                 tag_values: Some(tag_values),
@@ -608,6 +649,7 @@ pub async fn list_traces(
 ) -> Result<(axum::http::HeaderMap, Json<ListTracesResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -637,33 +679,14 @@ pub async fn list_traces(
         before: params.before,
     };
 
-    // NAN-1593: the Traces explorer list re-fetches on every load / paging /
-    // shared-link follow — cache through the same Valkey layer. Keyed on the
-    // resolved window plus every filter + the keyset cursor that shapes the page.
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "traces",
-        &[
-            time_range.start.timestamp_micros().to_string().as_bytes(),
-            time_range.end.timestamp_micros().to_string().as_bytes(),
-            service.unwrap_or("").as_bytes(),
-            if params.errors_only { "e1" } else { "e0" }.as_bytes(),
-            params
-                .min_duration_ns
-                .map(|v| v.to_string())
-                .unwrap_or_default()
-                .as_bytes(),
-            params.limit.map(|v| v.to_string()).unwrap_or_default().as_bytes(),
-            params
-                .before
-                .map(|t| t.timestamp_micros().to_string())
-                .unwrap_or_default()
-                .as_bytes(),
-        ],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
-    );
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key.
+    let cache_key = traces_list_cache_key(&tenant_id, &time_range, &filters);
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<ListTracesResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<ListTracesResponse>(&cache_key).await {
+                crate::redact_gdpr_values_for_tenant(&mut cached.traces, gdpr_tenant.as_deref())
+                    .await;
                 record_search_query("otel_traces_list_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -671,15 +694,25 @@ pub async fn list_traces(
         }
     }
 
-    let result = state.search.list_otel_traces(&time_range, &filters).await;
+    let result = if let Some(ref nano) = state.nano_ocsf {
+        nano.otel_list_traces_for_tenant(Some(&tenant_id), &time_range, &filters)
+            .await
+    } else {
+        state
+            .search
+            .list_otel_traces(&time_range, &filters)
+            .await
+            .map_err(SearchError::from)
+    };
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("otel_traces_list", duration_ms, result.is_ok());
 
-    let traces = result.map_err(|e| {
+    let mut traces = result.map_err(|e| {
         tracing::error!(error = %e, "OTEL recent-traces query failed");
         SearchError::QueryError("Failed to list traces".to_string())
     })?;
+    crate::redact_gdpr_values_for_tenant(&mut traces, gdpr_tenant.as_deref()).await;
 
     let response = ListTracesResponse {
         count: traces.len(),
@@ -761,6 +794,7 @@ pub async fn list_metric_names(
 ) -> Result<(axum::http::HeaderMap, Json<MetricNamesResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -769,18 +803,15 @@ pub async fn list_metric_names(
         .window_hours
         .unwrap_or(nanosiem_core::query::METRIC_NAMES_DEFAULT_WINDOW_HOURS)
         .clamp(1, nanosiem_core::query::METRIC_NAMES_MAX_WINDOW_HOURS);
-    let window_key = window_hours.to_string();
 
-    // NAN-1593: the metrics-explorer dropdown re-fetches on every load — cache
-    // through the same Valkey layer. Keyed on the service filter + window.
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "mnames",
-        &[service.unwrap_or("").as_bytes(), window_key.as_bytes()],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
-    );
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key.
+    let cache_key = metric_names_cache_key(&tenant_id, service, window_hours);
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<MetricNamesResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<MetricNamesResponse>(&cache_key).await {
+                crate::redact_gdpr_values_for_tenant(&mut cached.names, gdpr_tenant.as_deref())
+                    .await;
                 record_search_query("otel_metric_names_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -788,12 +819,27 @@ pub async fn list_metric_names(
         }
     }
 
-    // NAN-4098: concurrent loads share one bounded scan; reuse for 60 s.
-    let local_key = format!("{}\u{1f}{window_hours}", service.unwrap_or(""));
+    // NAN-4098 / W10-P0-2: concurrent loads for the SAME tenant share one bounded scan;
+    // distinct tenants NEVER share a `METRIC_CATALOG` entry.
+    let local_key = crate::metric_catalog::catalog_cache_key_for_tenant(
+        state.nano_ocsf.as_ref().map(|n| n.store().data_dir()),
+        &tenant_id,
+        service,
+        window_hours,
+    );
+    let tenant_for_load = tenant_id.clone();
     let result = METRIC_CATALOG
-        .get_or_load(&local_key, bypass, || async {
-            let (names, window_start, partial) =
-                state.search.list_otel_metric_names(service, window_hours).await?;
+        .get_or_load(&local_key, bypass, || async move {
+            let (names, window_start, partial) = if let Some(ref nano) = state.nano_ocsf {
+                nano.otel_list_metric_names_for_tenant(
+                    Some(&tenant_for_load),
+                    service,
+                    window_hours,
+                )
+                .await?
+            } else {
+                state.search.list_otel_metric_names(service, window_hours).await?
+            };
             Ok::<_, SearchError>(MetricNamesResponse {
                 count: names.len(),
                 names,
@@ -806,10 +852,11 @@ pub async fn list_metric_names(
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("otel_metric_names", duration_ms, result.is_ok());
 
-    let (response, from_local_cache) = result.map_err(|e| {
+    let (mut response, from_local_cache) = result.map_err(|e| {
         tracing::error!(error = %e, "OTEL metric-names query failed");
         SearchError::QueryError("Failed to list metric names".to_string())
     })?;
+    crate::redact_gdpr_values_for_tenant(&mut response.names, gdpr_tenant.as_deref()).await;
 
     if !from_local_cache {
         if let Some(cache) = state.result_cache.as_ref() {
@@ -950,6 +997,7 @@ pub async fn list_services(
 ) -> Result<(axum::http::HeaderMap, Json<ServicesOverviewResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -977,29 +1025,26 @@ pub async fn list_services(
         sort,
     };
 
-    // NAN-1593: the Services tab re-fetches on every console load / filter /
-    // paging — cache through the same Valkey layer. Keyed on the resolved
-    // window, bucket width, and every filter/sort/paging param.
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "svcs",
-        &[
-            time_range.start.timestamp_micros().to_string().as_bytes(),
-            time_range.end.timestamp_micros().to_string().as_bytes(),
-            step.to_string().as_bytes(),
-            filters.q.unwrap_or("").as_bytes(),
-            health.as_deref().unwrap_or("").as_bytes(),
-            params.sort.as_deref().unwrap_or("").as_bytes(),
-            params.offset.to_string().as_bytes(),
-            params.limit.map(|v| v.to_string()).unwrap_or_default().as_bytes(),
-        ],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key.
+    let cache_key = services_overview_cache_key(
+        &tenant_id,
+        &time_range,
+        step,
+        filters.q,
+        health.as_deref(),
+        params.sort.as_deref(),
+        params.offset,
+        params.limit,
     );
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache
+            if let Some(mut cached) = cache
                 .get_cached::<ServicesOverviewResponse>(&cache_key)
                 .await
             {
+                crate::redact_gdpr_values_for_tenant(&mut cached.services, gdpr_tenant.as_deref())
+                    .await;
                 record_search_query("otel_services_overview_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -1007,9 +1052,9 @@ pub async fn list_services(
         }
     }
 
-    let result = state
-        .search
-        .observability_services_overview(
+    let result = if let Some(ref nano) = state.nano_ocsf {
+        nano.otel_services_overview_for_tenant(
+            Some(&tenant_id),
             &time_range,
             step,
             &filters,
@@ -1017,15 +1062,30 @@ pub async fn list_services(
             params.offset,
             params.limit,
         )
-        .await;
+        .await
+    } else {
+        state
+            .search
+            .observability_services_overview(
+                &time_range,
+                step,
+                &filters,
+                health.as_deref(),
+                params.offset,
+                params.limit,
+            )
+            .await
+            .map_err(SearchError::from)
+    };
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("otel_services_overview", duration_ms, result.is_ok());
 
-    let (services, total) = result.map_err(|e| {
+    let (mut services, total) = result.map_err(|e| {
         tracing::error!(error = %e, "OTEL services-overview query failed");
         SearchError::QueryError("Failed to list services".to_string())
     })?;
+    crate::redact_gdpr_values_for_tenant(&mut services, gdpr_tenant.as_deref()).await;
 
     let has_more = (params.offset as usize) + services.len() < total;
     let response = ServicesOverviewResponse {
@@ -1106,10 +1166,9 @@ pub async fn get_service_detail(
     crate::cache::CacheBypass(bypass): crate::cache::CacheBypass,
 ) -> Result<(axum::http::HeaderMap, Json<ServiceDetailResponse>), SearchError> {
     // NAN-1801 / NAN-2030: this drill-in was BEARER-ONLY, then inline-gated; route
-    // it through the one shared gate like every sibling handler. The detail body
-    // reads only `otel_spans` (no source_type — unscoped by design, see module
-    // doc); the security-signals panel lives on the api crate's scoped endpoint.
+    // it through the one shared gate like every sibling handler.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -1122,23 +1181,20 @@ pub async fn get_service_detail(
     let time_range = resolve_window(params.start, params.end, params.window_hours)?;
     let step = step_for_window(&time_range);
 
-    // NAN-1593: the service-detail drill-in re-fetches on every open / shared-link
-    // follow — cache through the same Valkey layer. Keyed on the service name,
-    // resolved window, bucket width, and exemplar sample cap.
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "svcdetail",
-        &[
-            service.as_bytes(),
-            time_range.start.timestamp_micros().to_string().as_bytes(),
-            time_range.end.timestamp_micros().to_string().as_bytes(),
-            step.to_string().as_bytes(),
-            params.exemplar_limit.to_string().as_bytes(),
-        ],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key.
+    let cache_key = service_detail_cache_key(
+        &tenant_id,
+        &service,
+        &time_range,
+        step,
+        params.exemplar_limit,
     );
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<ServiceDetailResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<ServiceDetailResponse>(&cache_key).await {
+                crate::redact_gdpr_value_for_tenant(&mut cached.detail, gdpr_tenant.as_deref())
+                    .await;
                 record_search_query("otel_service_detail_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -1146,18 +1202,31 @@ pub async fn get_service_detail(
         }
     }
 
-    let result = state
-        .search
-        .observability_service_detail(&service, &time_range, step, Some(params.exemplar_limit))
-        .await;
+    let result = if let Some(ref nano) = state.nano_ocsf {
+        nano.otel_service_detail_for_tenant(
+            Some(&tenant_id),
+            &service,
+            &time_range,
+            step,
+            Some(params.exemplar_limit),
+        )
+        .await
+    } else {
+        state
+            .search
+            .observability_service_detail(&service, &time_range, step, Some(params.exemplar_limit))
+            .await
+            .map_err(SearchError::from)
+    };
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("otel_service_detail", duration_ms, result.is_ok());
 
-    let detail = result.map_err(|e| {
+    let mut detail = result.map_err(|e| {
         tracing::error!(error = %e, "OTEL service-detail query failed");
         SearchError::QueryError("Failed to fetch service detail".to_string())
     })?;
+    crate::redact_gdpr_value_for_tenant(&mut detail, gdpr_tenant.as_deref()).await;
 
     let response = ServiceDetailResponse { detail };
     if let Some(cache) = state.result_cache.as_ref() {
@@ -1254,6 +1323,7 @@ pub async fn list_infra_hosts(
 ) -> Result<(axum::http::HeaderMap, Json<InfraHostsResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -1274,26 +1344,21 @@ pub async fn list_infra_hosts(
         env: params.env.as_deref().filter(|s| !s.is_empty()),
     };
 
-    // NAN-1593: the Infra tab re-fetches on every console load / filter / paging
-    // — cache through the same Valkey layer. Keyed on the resolved window plus
-    // every filter/status/paging param.
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "infra",
-        &[
-            time_range.start.timestamp_micros().to_string().as_bytes(),
-            time_range.end.timestamp_micros().to_string().as_bytes(),
-            filters.q.unwrap_or("").as_bytes(),
-            filters.group.unwrap_or("").as_bytes(),
-            filters.env.unwrap_or("").as_bytes(),
-            status.as_deref().unwrap_or("").as_bytes(),
-            params.offset.to_string().as_bytes(),
-            params.limit.map(|v| v.to_string()).unwrap_or_default().as_bytes(),
-        ],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key.
+    let cache_key = infra_hosts_cache_key(
+        &tenant_id,
+        &time_range,
+        &filters,
+        status.as_deref(),
+        params.offset,
+        params.limit,
     );
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<InfraHostsResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<InfraHostsResponse>(&cache_key).await {
+                crate::redact_gdpr_values_for_tenant(&mut cached.hosts, gdpr_tenant.as_deref())
+                    .await;
                 record_search_query("otel_infra_hosts_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -1301,18 +1366,38 @@ pub async fn list_infra_hosts(
         }
     }
 
-    let result = state
-        .search
-        .observability_infra_hosts(&time_range, &filters, status.as_deref(), params.offset, params.limit)
-        .await;
+    let result = if let Some(ref nano) = state.nano_ocsf {
+        nano.otel_infra_hosts_for_tenant(
+            Some(&tenant_id),
+            &time_range,
+            &filters,
+            status.as_deref(),
+            params.offset,
+            params.limit,
+        )
+        .await
+    } else {
+        state
+            .search
+            .observability_infra_hosts(
+                &time_range,
+                &filters,
+                status.as_deref(),
+                params.offset,
+                params.limit,
+            )
+            .await
+            .map_err(SearchError::from)
+    };
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("otel_infra_hosts", duration_ms, result.is_ok());
 
-    let (hosts, total) = result.map_err(|e| {
+    let (mut hosts, total) = result.map_err(|e| {
         tracing::error!(error = %e, "OTEL infra-hosts query failed");
         SearchError::QueryError("Failed to list infra hosts".to_string())
     })?;
+    crate::redact_gdpr_values_for_tenant(&mut hosts, gdpr_tenant.as_deref()).await;
 
     let has_more = (params.offset as usize) + hosts.len() < total;
     let response = InfraHostsResponse {
@@ -1394,6 +1479,7 @@ pub async fn get_rum_summary(
 ) -> Result<(axum::http::HeaderMap, Json<RumSummaryResponse>), SearchError> {
     // NAN-2030: authN is not authZ — gate on search:execute before any work.
     super::require_search_execute(&auth)?;
+    let tenant_id = auth.tenant_id();
 
     let start = Instant::now();
 
@@ -1406,24 +1492,13 @@ pub async fn get_rum_summary(
         env: params.env.as_deref().filter(|s| !s.is_empty()),
     };
 
-    // NAN-1593: the RUM tab re-fetches on every console load / filter / shared-link
-    // follow — cache through the same Valkey layer. Keyed on the resolved
-    // window, bucket width, and every filter param.
-    let cache_key = crate::cache::SearchResultCache::companion_key(
-        "rum",
-        &[
-            time_range.start.timestamp_micros().to_string().as_bytes(),
-            time_range.end.timestamp_micros().to_string().as_bytes(),
-            step.to_string().as_bytes(),
-            filters.page.unwrap_or("").as_bytes(),
-            filters.browser.unwrap_or("").as_bytes(),
-            filters.env.unwrap_or("").as_bytes(),
-        ],
-        &nanosiem_core::auth::ScopeSet::unrestricted(),
-    );
+    // NAN-1593 / W10-P0-2: tenant-scoped Valkey cache key.
+    let cache_key = rum_summary_cache_key(&tenant_id, &time_range, step, &filters);
+    let gdpr_tenant = auth.explicit_tenant_id();
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<RumSummaryResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<RumSummaryResponse>(&cache_key).await {
+                crate::redact_gdpr_value_for_tenant(&mut cached.rum, gdpr_tenant.as_deref()).await;
                 record_search_query("otel_rum_summary_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -1431,18 +1506,25 @@ pub async fn get_rum_summary(
         }
     }
 
-    let result = state
-        .search
-        .observability_rum_summary(&time_range, step, &filters)
-        .await;
+    let result = if let Some(ref nano) = state.nano_ocsf {
+        nano.otel_rum_summary_for_tenant(Some(&tenant_id), &time_range, step, &filters)
+            .await
+    } else {
+        state
+            .search
+            .observability_rum_summary(&time_range, step, &filters)
+            .await
+            .map_err(SearchError::from)
+    };
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("otel_rum_summary", duration_ms, result.is_ok());
 
-    let rum = result.map_err(|e| {
+    let mut rum = result.map_err(|e| {
         tracing::error!(error = %e, "OTEL RUM-summary query failed");
         SearchError::QueryError("Failed to fetch RUM summary".to_string())
     })?;
+    crate::redact_gdpr_value_for_tenant(&mut rum, gdpr_tenant.as_deref()).await;
 
     let response = RumSummaryResponse { rum };
     if let Some(cache) = state.result_cache.as_ref() {
@@ -1454,4 +1536,368 @@ pub async fn get_rum_summary(
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
+}
+
+// ============================================================================
+// Tenant-Scoped Valkey Cache Key Builders (W10-P0-2)
+// ============================================================================
+
+fn trace_cache_key(tenant_id: &str, trace_id: &str) -> String {
+    crate::cache::SearchResultCache::companion_key(
+        "trace",
+        &[
+            tenant_id.as_bytes(),
+            trace_id.to_ascii_lowercase().as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metric_timeseries_cache_key(
+    tenant_id: &str,
+    metric_name: &str,
+    service: Option<&str>,
+    time_range: &TimeRange,
+    step_secs: u64,
+    agg: MetricAgg,
+    group_by: Option<&str>,
+    filters_key: &str,
+) -> String {
+    let start_s = time_range.start.timestamp_micros().to_string();
+    let end_s = time_range.end.timestamp_micros().to_string();
+    let step_s = step_secs.to_string();
+    crate::cache::SearchResultCache::companion_key(
+        "mts",
+        &[
+            tenant_id.as_bytes(),
+            metric_name.as_bytes(),
+            service.unwrap_or("").as_bytes(),
+            start_s.as_bytes(),
+            end_s.as_bytes(),
+            step_s.as_bytes(),
+            agg.as_str().as_bytes(),
+            group_by.unwrap_or("").as_bytes(),
+            filters_key.as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+fn metric_tags_cache_key(
+    tenant_id: &str,
+    metric_name: &str,
+    key: Option<&str>,
+    time_range: &TimeRange,
+) -> String {
+    let start_s = time_range.start.timestamp_micros().to_string();
+    let end_s = time_range.end.timestamp_micros().to_string();
+    crate::cache::SearchResultCache::companion_key(
+        "mtags",
+        &[
+            tenant_id.as_bytes(),
+            metric_name.as_bytes(),
+            key.unwrap_or("").as_bytes(),
+            start_s.as_bytes(),
+            end_s.as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+fn traces_list_cache_key(
+    tenant_id: &str,
+    time_range: &TimeRange,
+    filters: &TraceListFilters<'_>,
+) -> String {
+    let start_s = time_range.start.timestamp_micros().to_string();
+    let end_s = time_range.end.timestamp_micros().to_string();
+    let min_dur = filters
+        .min_duration_ns
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let limit_s = filters.limit.map(|v| v.to_string()).unwrap_or_default();
+    let before_s = filters
+        .before
+        .map(|t| t.timestamp_micros().to_string())
+        .unwrap_or_default();
+    crate::cache::SearchResultCache::companion_key(
+        "traces",
+        &[
+            tenant_id.as_bytes(),
+            start_s.as_bytes(),
+            end_s.as_bytes(),
+            filters.service.unwrap_or("").as_bytes(),
+            if filters.errors_only { b"e1" } else { b"e0" },
+            min_dur.as_bytes(),
+            limit_s.as_bytes(),
+            before_s.as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+fn metric_names_cache_key(tenant_id: &str, service: Option<&str>, window_hours: u32) -> String {
+    let window_key = window_hours.to_string();
+    crate::cache::SearchResultCache::companion_key(
+        "mnames",
+        &[
+            tenant_id.as_bytes(),
+            service.unwrap_or("").as_bytes(),
+            window_key.as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn services_overview_cache_key(
+    tenant_id: &str,
+    time_range: &TimeRange,
+    step: u64,
+    q: Option<&str>,
+    health: Option<&str>,
+    sort: Option<&str>,
+    offset: u32,
+    limit: Option<u32>,
+) -> String {
+    let start_s = time_range.start.timestamp_micros().to_string();
+    let end_s = time_range.end.timestamp_micros().to_string();
+    let step_s = step.to_string();
+    let offset_s = offset.to_string();
+    let limit_s = limit.map(|v| v.to_string()).unwrap_or_default();
+    crate::cache::SearchResultCache::companion_key(
+        "svcs",
+        &[
+            tenant_id.as_bytes(),
+            start_s.as_bytes(),
+            end_s.as_bytes(),
+            step_s.as_bytes(),
+            q.unwrap_or("").as_bytes(),
+            health.unwrap_or("").as_bytes(),
+            sort.unwrap_or("").as_bytes(),
+            offset_s.as_bytes(),
+            limit_s.as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+fn service_detail_cache_key(
+    tenant_id: &str,
+    service: &str,
+    time_range: &TimeRange,
+    step: u64,
+    exemplar_limit: u32,
+) -> String {
+    let start_s = time_range.start.timestamp_micros().to_string();
+    let end_s = time_range.end.timestamp_micros().to_string();
+    let step_s = step.to_string();
+    let ex_s = exemplar_limit.to_string();
+    crate::cache::SearchResultCache::companion_key(
+        "svcdetail",
+        &[
+            tenant_id.as_bytes(),
+            service.as_bytes(),
+            start_s.as_bytes(),
+            end_s.as_bytes(),
+            step_s.as_bytes(),
+            ex_s.as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+fn infra_hosts_cache_key(
+    tenant_id: &str,
+    time_range: &TimeRange,
+    filters: &InfraHostsFilters<'_>,
+    status: Option<&str>,
+    offset: u32,
+    limit: Option<u32>,
+) -> String {
+    let start_s = time_range.start.timestamp_micros().to_string();
+    let end_s = time_range.end.timestamp_micros().to_string();
+    let offset_s = offset.to_string();
+    let limit_s = limit.map(|v| v.to_string()).unwrap_or_default();
+    crate::cache::SearchResultCache::companion_key(
+        "infra",
+        &[
+            tenant_id.as_bytes(),
+            start_s.as_bytes(),
+            end_s.as_bytes(),
+            filters.q.unwrap_or("").as_bytes(),
+            filters.group.unwrap_or("").as_bytes(),
+            filters.env.unwrap_or("").as_bytes(),
+            status.unwrap_or("").as_bytes(),
+            offset_s.as_bytes(),
+            limit_s.as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+fn rum_summary_cache_key(
+    tenant_id: &str,
+    time_range: &TimeRange,
+    step: u64,
+    filters: &RumFilters<'_>,
+) -> String {
+    let start_s = time_range.start.timestamp_micros().to_string();
+    let end_s = time_range.end.timestamp_micros().to_string();
+    let step_s = step.to_string();
+    crate::cache::SearchResultCache::companion_key(
+        "rum",
+        &[
+            tenant_id.as_bytes(),
+            start_s.as_bytes(),
+            end_s.as_bytes(),
+            step_s.as_bytes(),
+            filters.page.unwrap_or("").as_bytes(),
+            filters.browser.unwrap_or("").as_bytes(),
+            filters.env.unwrap_or("").as_bytes(),
+        ],
+        &nanosiem_core::auth::ScopeSet::unrestricted(),
+    )
+}
+
+#[cfg(test)]
+mod tenant_isolation_tests {
+    use super::*;
+    use nanosiem_core::auth::TokenClaims;
+
+    fn auth_with_roles(roles: &[&str]) -> crate::AuthContext {
+        crate::AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: "test".to_string(),
+            aud: "test".to_string(),
+            sub: uuid::Uuid::nil(),
+            roles: roles.iter().map(|r| (*r).to_string()).collect(),
+            permissions: vec![nanosiem_core::auth::permissions::SEARCH_EXECUTE.to_string()],
+            exp: i64::MAX,
+            iat: 0,
+            jti: uuid::Uuid::nil(),
+            purpose: "access".to_string(),
+        })
+    }
+
+    #[test]
+    fn auth_context_derives_tenant_id_from_verified_role_claims() {
+        let a = auth_with_roles(&["analyst", "tenant:acme-corp"]);
+        let b = auth_with_roles(&["TENANT:beta_1"]);
+        let invalid = auth_with_roles(&["tenant:../escape"]);
+        assert_eq!(a.explicit_tenant_id().as_deref(), Some("acme-corp"));
+        assert_eq!(a.tenant_id(), "acme-corp");
+        assert_eq!(b.explicit_tenant_id().as_deref(), Some("beta_1"));
+        assert_eq!(b.tenant_id(), "beta_1");
+        assert_eq!(invalid.explicit_tenant_id(), None);
+    }
+
+    #[test]
+    fn w10_p0_2_all_nine_otel_valkey_and_catalog_cache_keys_isolate_tenants() {
+        let start = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let tr = TimeRange::new(start, start + chrono::Duration::hours(1));
+
+        // 1. trace
+        assert_ne!(
+            trace_cache_key("tenant-a", "deadbeef"),
+            trace_cache_key("tenant-b", "deadbeef")
+        );
+        // 2. metric timeseries
+        assert_ne!(
+            metric_timeseries_cache_key(
+                "tenant-a",
+                "http.duration",
+                Some("api"),
+                &tr,
+                60,
+                MetricAgg::Avg,
+                None,
+                "[]"
+            ),
+            metric_timeseries_cache_key(
+                "tenant-b",
+                "http.duration",
+                Some("api"),
+                &tr,
+                60,
+                MetricAgg::Avg,
+                None,
+                "[]"
+            )
+        );
+        // 3. metric tags
+        assert_ne!(
+            metric_tags_cache_key("tenant-a", "http.duration", Some("env"), &tr),
+            metric_tags_cache_key("tenant-b", "http.duration", Some("env"), &tr)
+        );
+        // 4. traces list
+        let tf = TraceListFilters::default();
+        assert_ne!(
+            traces_list_cache_key("tenant-a", &tr, &tf),
+            traces_list_cache_key("tenant-b", &tr, &tf)
+        );
+        // 5. metric names (Valkey + METRIC_CATALOG local key)
+        assert_ne!(
+            metric_names_cache_key("tenant-a", Some("api"), 24),
+            metric_names_cache_key("tenant-b", Some("api"), 24)
+        );
+        assert_ne!(
+            crate::metric_catalog::catalog_cache_key_for_tenant(None, "tenant-a", Some("api"), 24),
+            crate::metric_catalog::catalog_cache_key_for_tenant(None, "tenant-b", Some("api"), 24)
+        );
+        // 6. services overview
+        assert_ne!(
+            services_overview_cache_key("tenant-a", &tr, 60, None, None, None, 0, Some(50)),
+            services_overview_cache_key("tenant-b", &tr, 60, None, None, None, 0, Some(50))
+        );
+        // 7. service detail
+        assert_ne!(
+            service_detail_cache_key("tenant-a", "checkout", &tr, 60, 20),
+            service_detail_cache_key("tenant-b", "checkout", &tr, 60, 20)
+        );
+        // 8. infra hosts
+        let ihf = InfraHostsFilters::default();
+        assert_ne!(
+            infra_hosts_cache_key("tenant-a", &tr, &ihf, None, 0, Some(100)),
+            infra_hosts_cache_key("tenant-b", &tr, &ihf, None, 0, Some(100))
+        );
+        // 9. rum summary
+        let rf = RumFilters::default();
+        assert_ne!(
+            rum_summary_cache_key("tenant-a", &tr, 60, &rf),
+            rum_summary_cache_key("tenant-b", &tr, 60, &rf)
+        );
+    }
+
+    #[test]
+    fn w10_p0_2_handlers_otel_never_calls_unscoped_nano_wrappers() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/handlers/otel.rs"
+        ))
+        .expect("read handlers/otel.rs");
+        let prod_src = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before tests");
+        for forbidden in [
+            "nano.otel_get_trace(",
+            "nano.otel_metric_timeseries_v2(",
+            "nano.otel_list_metric_tag_keys(",
+            "nano.otel_list_metric_tag_values(",
+            "nano.otel_list_traces(",
+            "nano.otel_list_metric_names(",
+            "nano.otel_services_overview(",
+            "nano.otel_service_detail(",
+            "nano.otel_infra_hosts(",
+            "nano.otel_rum_summary(",
+            "catalog_cache_key(",
+        ] {
+            assert!(
+                !prod_src.contains(forbidden),
+                "handlers/otel.rs must never call unscoped `{forbidden}` — use tenant-scoped variant"
+            );
+        }
+    }
 }

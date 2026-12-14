@@ -1,0 +1,23 @@
+{
+  "id": "linux_journald_json",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Linux Journald JSON",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (JSON) for Linux Journald JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"__REALTIME_TIMESTAMP\":\"1795875721123456\",\"_HOSTNAME\":\"srv-app-02.corp.example.com\",\"_SYSTEMD_UNIT\":\"ssh.service\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"_PID\":\"18201\",\"_UID\":\"0\",\"_COMM\":\"sshd\",\"_EXE\":\"/usr/sbin/sshd\",\"_CMDLINE\":\"sshd: alice [priv]\",\"PRIORITY\":\"6\",\"_TRANSPORT\":\"syslog\",\"MESSAGE\":\"Accepted publickey for alice from 10.20.0.5 port 53210 ssh2: ED25519 SHA256:abcd1234efgh5678\"}",
+    "{\"__REALTIME_TIMESTAMP\":\"1795875725234567\",\"_HOSTNAME\":\"srv-app-02.corp.example.com\",\"_SYSTEMD_UNIT\":\"ssh.service\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"_PID\":\"18215\",\"_UID\":\"0\",\"_COMM\":\"sshd\",\"_EXE\":\"/usr/sbin/sshd\",\"_CMDLINE\":\"sshd: root [net]\",\"PRIORITY\":\"4\",\"_TRANSPORT\":\"syslog\",\"MESSAGE\":\"Failed password for root from 203.0.113.77 port 44100 ssh2\"}",
+    "{\"__REALTIME_TIMESTAMP\":\"1795875730345678\",\"_HOSTNAME\":\"srv-app-02.corp.example.com\",\"_SYSTEMD_UNIT\":\"session-412.scope\",\"SYSLOG_IDENTIFIER\":\"sudo\",\"_PID\":\"18240\",\"_UID\":\"1001\",\"_COMM\":\"sudo\",\"_EXE\":\"/usr/bin/sudo\",\"_CMDLINE\":\"sudo systemctl restart nginx\",\"PRIORITY\":\"5\",\"_TRANSPORT\":\"syslog\",\"MESSAGE\":\"alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/systemctl restart nginx\"}",
+    "{\"__REALTIME_TIMESTAMP\":\"1795875735456789\",\"_HOSTNAME\":\"srv-app-02.corp.example.com\",\"_SYSTEMD_UNIT\":\"ssh.service\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"_PID\":\"18255\",\"_UID\":\"0\",\"_COMM\":\"sshd\",\"_EXE\":\"/usr/sbin/sshd\",\"_CMDLINE\":\"sshd: unknown [net]\",\"PRIORITY\":\"4\",\"_TRANSPORT\":\"syslog\",\"MESSAGE\":\"Invalid user admin from 192.0.2.88 port 60112\"}",
+    "{\"__REALTIME_TIMESTAMP\":\"1795875740567890\",\"_HOSTNAME\":\"srv-app-02.corp.example.com\",\"_SYSTEMD_UNIT\":\"systemd-logind.service\",\"SYSLOG_IDENTIFIER\":\"systemd-logind\",\"_PID\":\"812\",\"_UID\":\"0\",\"_COMM\":\"systemd-logind\",\"_EXE\":\"/lib/systemd/systemd-logind\",\"_CMDLINE\":\"/lib/systemd/systemd-logind\",\"PRIORITY\":\"6\",\"_TRANSPORT\":\"journal\",\"MESSAGE\":\"New session 412 of user alice.\"}",
+    "{\"__REALTIME_TIMESTAMP\":\"1795875745678901\",\"_HOSTNAME\":\"srv-db-01.corp.example.com\",\"_SYSTEMD_UNIT\":\"ssh.service\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"_PID\":\"21401\",\"_UID\":\"0\",\"_COMM\":\"sshd\",\"_EXE\":\"/usr/sbin/sshd\",\"_CMDLINE\":\"sshd: svc_backup [priv]\",\"PRIORITY\":\"6\",\"_TRANSPORT\":\"syslog\",\"MESSAGE\":\"Accepted publickey for svc_backup from 10.20.0.12 port 47210 ssh2: RSA SHA256:99887766aabbccdd\"}",
+    "{\"__REALTIME_TIMESTAMP\":\"1795875750789012\",\"_HOSTNAME\":\"srv-app-02.corp.example.com\",\"_SYSTEMD_UNIT\":\"ssh.service\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"_PID\":\"18201\",\"_UID\":\"0\",\"_COMM\":\"sshd\",\"_EXE\":\"/usr/sbin/sshd\",\"_CMDLINE\":\"sshd: alice [priv]\",\"PRIORITY\":\"6\",\"_TRANSPORT\":\"syslog\",\"MESSAGE\":\"Disconnected from user alice 10.20.0.5 port 53210\"}"
+  ]
+}

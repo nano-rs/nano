@@ -1,0 +1,25 @@
+{
+  "id": "forescout_eyeinspect",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Forescout eyeInspect",
+  "description": "Google SecOps [FORESCOUT_EYEINSPECT] (SYSLOG, CEF) — Forescout eyeInspect OT/ICS NDR CEF over syslog events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:30:01 eyeinspect01.corp.internal CEF:0|Forescout|eyeInspect|5.4|MODBUS_WRITE|Unauthorized Modbus Write Command|8|rt=Nov 15 2026 22:30:01 src=10.70.1.44 spt=49812 dst=10.70.2.10 dpt=502 proto=TCP act=Alert cs1Label=SensorName cs1=ot-sensor-plant1 cs2Label=Protocol cs2=Modbus msg=Function code 6 write to PLC register",
+    "<134>Nov 15 22:30:29 eyeinspect01.corp.internal CEF:0|Forescout|eyeInspect|5.4|S7_STOP_CPU|Siemens S7 PLC Stop Command|10|rt=Nov 15 2026 22:30:29 src=10.70.1.50 spt=54120 dst=10.70.2.12 dpt=102 proto=TCP act=Alert cs1Label=SensorName cs1=ot-sensor-plant1 cs2Label=Protocol cs2=S7Comm msg=PLC CPU stop instruction observed",
+    "<134>Nov 15 22:31:14 eyeinspect01.corp.internal CEF:0|Forescout|eyeInspect|5.4|NEW_OT_ASSET|New Unrecognized OT Endpoint|6|rt=Nov 15 2026 22:31:14 src=10.70.3.99 spt=51400 dst=10.70.2.10 dpt=502 proto=TCP act=Alert cs1Label=SensorName cs1=ot-sensor-plant1 cs2Label=Protocol cs2=ARP msg=New MAC 00:50:56:70:99:01 on plant floor VLAN",
+    "<134>Nov 15 22:31:48 eyeinspect01.corp.internal CEF:0|Forescout|eyeInspect|5.4|DNP3_RESTART|DNP3 Cold Restart Request|9|rt=Nov 15 2026 22:31:48 src=10.70.1.44 spt=59011 dst=10.70.4.15 dpt=20000 proto=TCP act=Alert cs1Label=SensorName cs1=ot-sensor-plant1 cs2Label=Protocol cs2=DNP3 msg=Outstation cold restart issued",
+    "<134>Nov 15 22:32:22 eyeinspect01.corp.internal CEF:0|Forescout|eyeInspect|5.4|IT_TO_OT_SMB|Unauthorized SMB Traffic in OT Zone|8|rt=Nov 15 2026 22:32:22 src=10.14.6.32 spt=52811 dst=10.70.2.20 dpt=445 proto=TCP act=Alert cs1Label=SensorName cs1=ot-sensor-plant1 cs2Label=Protocol cs2=SMB msg=Workstation probing HMI SMB share",
+    "<134>Nov 15 22:33:08 eyeinspect01.corp.internal CEF:0|Forescout|eyeInspect|5.4|OPCUA_ANON|OPC-UA Anonymous Session|5|rt=Nov 15 2026 22:33:08 src=10.70.1.22 spt=60211 dst=10.70.2.18 dpt=4840 proto=TCP act=Alert cs1Label=SensorName cs1=ot-sensor-plant1 cs2Label=Protocol cs2=OPC-UA msg=Unauthenticated OPC-UA read session",
+    "<134>Nov 15 22:33:45 eyeinspect01.corp.internal CEF:0|Forescout|eyeInspect|5.4|BACNET_REINIT|BACnet Device Reinitialize|7|rt=Nov 15 2026 22:33:45 src=10.70.5.14 spt=47808 dst=10.70.5.50 dpt=47808 proto=UDP act=Alert cs1Label=SensorName cs1=ot-sensor-plant1 cs2Label=Protocol cs2=BACnet msg=HVAC controller reinitialization command"
+  ]
+}

@@ -12,6 +12,7 @@ import {
   prevalenceDrilldownFragment,
   prevalencePivotFilter,
   prevalencePivotFragment,
+  type LegacyPrevalenceArtifactClass,
   type PrevalenceArtifactClass,
 } from './pivot';
 
@@ -27,7 +28,7 @@ const repoFile = (rel: string) => readFileSync(repoUrl(rel), 'utf8');
 const HAS_OCSF_SCHEMA = existsSync(repoUrl('clickhouse/ocsf/init.sql'));
 const schemaIt = HAS_OCSF_SCHEMA ? it : it.skip;
 
-const CLASSES: readonly PrevalenceArtifactClass[] = ['hash', 'domain', 'ip'];
+const CLASSES: readonly LegacyPrevalenceArtifactClass[] = ['hash', 'domain', 'ip'];
 
 /** Drop `uniqState(...)` (the host-count key, not an artifact source). */
 function stripHostKey(stmt: string): string {
@@ -44,7 +45,7 @@ function stripHostKey(stmt: string): string {
   return out;
 }
 
-const COLUMN_SHAPE: Record<PrevalenceArtifactClass, RegExp> = {
+const COLUMN_SHAPE: Record<LegacyPrevalenceArtifactClass, RegExp> = {
   hash: /\.hashes\./,
   domain: /hostname$/,
   ip: /\.ip$/,
@@ -55,15 +56,15 @@ const COLUMN_SHAPE: Record<PrevalenceArtifactClass, RegExp> = {
  * ALTER … MODIFY QUERY, any view name, matched by the `(hash|domain|ip)_prevalence`
  * name or target table), keyed by view name, with the artifact columns it reads.
  */
-function prevalenceProducers(sql: string): Map<string, { cls: PrevalenceArtifactClass; cols: Set<string> }> {
-  const out = new Map<string, { cls: PrevalenceArtifactClass; cols: Set<string> }>();
+function prevalenceProducers(sql: string): Map<string, { cls: LegacyPrevalenceArtifactClass; cols: Set<string> }> {
+  const out = new Map<string, { cls: LegacyPrevalenceArtifactClass; cols: Set<string> }>();
   const clean = sql.replace(/--[^\n]*/g, '');
   for (const stmt of clean.split(';')) {
     const name = stmt.match(/(?:CREATE MATERIALIZED VIEW(?:\s+IF NOT EXISTS)?|ALTER TABLE)\s+nanosiem\.(\w+)/)?.[1];
     if (!name || !/FROM\s+nanosiem\.ocsf_logs\b/.test(stmt)) continue;
     const head = stmt.slice(0, stmt.search(/\bSELECT\b/));
     const cls = (name.match(/(hash|domain|ip)_prevalence/) ?? head.match(/(hash|domain|ip)_prevalence/))?.[1] as
-      | PrevalenceArtifactClass
+      | LegacyPrevalenceArtifactClass
       | undefined;
     if (!cls) continue;
     const cols = new Set<string>();
@@ -83,14 +84,14 @@ describe('prevalence pivot columns follow the prevalence MVs (NAN-5704)', () => 
     // source-attributed (`*_prevalence_source_ocsf*_mv`) family is included.
     expect(producers.size).toBeGreaterThanOrEqual(13);
     expect([...producers.keys()].some((n) => n.includes('_source_ocsf'))).toBe(true);
-    const read: Record<PrevalenceArtifactClass, Set<string>> = { hash: new Set(), domain: new Set(), ip: new Set() };
+    const read: Record<LegacyPrevalenceArtifactClass, Set<string>> = { hash: new Set(), domain: new Set(), ip: new Set() };
     for (const { cls, cols } of producers.values()) for (const c of cols) read[cls].add(pivotColumn(c));
     for (const cls of CLASSES) expect(new Set(PREVALENCE_SOURCE_FIELDS[cls]), cls).toEqual(read[cls]);
   });
 
   schemaIt('upgrade path: the latest migration definition of each producer reads the same columns', () => {
     const fresh = prevalenceProducers(repoFile('clickhouse/ocsf/init.sql'));
-    const latest = new Map<string, { cls: PrevalenceArtifactClass; cols: Set<string> }>();
+    const latest = new Map<string, { cls: LegacyPrevalenceArtifactClass; cols: Set<string> }>();
     const dir = 'clickhouse/ocsf/migrations';
     for (const mig of readdirSync(repoUrl(dir)).filter((f) => f.endsWith('.sql')).sort()) {
       for (const [name, def] of prevalenceProducers(repoFile(`${dir}/${mig}`))) latest.set(name, def);
@@ -138,10 +139,134 @@ describe('prevalence pivot (NAN-5704)', () => {
       ['hash_unknown', 'hash'],
       ['domain', 'domain'],
       ['subdomain', 'domain'],
+      ['registered_domain', 'registered_domain'],
       ['ip_address', 'ip'],
       ['ip_address_private', 'ip'],
+      ['src_ip', 'src_ip'],
+      ['web_src_ip', 'web_src_ip'],
+      ['process_name', 'process_name'],
+      ['parent_child_process', 'parent_child_process'],
     ];
     for (const [type, cls] of cases) expect(prevalenceArtifactClass(type), type).toBe(cls);
+  });
+
+  it('builds OCSF pivot clauses for registered_domain, src_ip, web_src_ip, process_name, and parent_child_process', () => {
+    expect(prevalencePivotFilter('registered_domain', 'evil.co.uk')).toBe(
+      '(query.hostname="*.evil.co.uk" OR query.hostname="evil.co.uk" OR http_request.url.hostname="*.evil.co.uk" OR http_request.url.hostname="evil.co.uk" OR dst_endpoint.domain="*.evil.co.uk" OR dst_endpoint.domain="evil.co.uk" OR dst_endpoint.hostname="*.evil.co.uk" OR dst_endpoint.hostname="evil.co.uk")',
+    );
+    expect(prevalencePivotFilter('src_ip', '198.51.100.7')).toBe('src_endpoint.ip="198.51.100.7"');
+
+    const web = prevalencePivotFilter('web_src_ip', '203.0.113.42');
+    expect(web).toContain('class_uid=4002');
+    expect(web).toContain('http_request.http_method=*');
+    expect(web).toContain('http_request.url.hostname=*');
+    expect(web).toContain('http_request.x_forwarded_for=*');
+    expect(web).toContain('src_endpoint.ip="203.0.113.42"');
+    expect(web).toContain('http_request.x_forwarded_for="203.0.113.42"');
+    expect(web).toContain('http_request.x_forwarded_for="203.0.113.42,*"');
+    expect(web).toContain('http_request.x_forwarded_for="*, 203.0.113.42"');
+    expect(web).toContain('http_request.x_forwarded_for="*, 203.0.113.42,*"');
+    expect(web).toContain('http_request.x_forwarded_for="*,203.0.113.42"');
+    expect(web).toContain('http_request.x_forwarded_for="*,203.0.113.42,*"');
+    expect(web).toContain(`http_request.x_forwarded_for='*"203.0.113.42"*'`);
+    // Must never emit unanchored substring `*203.0.113.42*` that matches 203.0.113.420 or 1203.0.113.42.
+    expect(web).not.toContain('"*203.0.113.42*"');
+
+    const proc = prevalencePivotFilter('process_name', 'powershell.exe');
+    expect(proc).toContain('process.name="powershell.exe"');
+    expect(proc).toContain('process.file.name="powershell.exe"');
+    expect(proc).toContain('process.file.path="powershell.exe"');
+    expect(proc).toContain('process.file.path="*\\\\powershell.exe"');
+    expect(proc).toContain('process.file.path="*/powershell.exe"');
+    expect(proc).toContain('process.name="*\\\\powershell.exe"');
+    expect(proc).toContain('process.name="*/powershell.exe"');
+
+    const pc = prevalencePivotFilter('parent_child_process', 'winword.exe->powershell.exe');
+    expect(pc).toContain('process.parent_process.name="winword.exe"');
+    expect(pc).toContain('process.parent_process.file.name="winword.exe"');
+    expect(pc).toContain('process.parent_process.file.path="*\\\\winword.exe"');
+    expect(pc).toContain('process.parent_process.file.path="*/winword.exe"');
+    expect(pc).toContain('actor.process.name="winword.exe"');
+    expect(pc).toContain('actor.process.file.name="winword.exe"');
+    expect(pc).toContain('actor.process.file.path="*\\\\winword.exe"');
+    expect(pc).toContain('actor.process.file.path="*/winword.exe"');
+    expect(pc).toContain(' AND ');
+    expect(pc).toContain('process.file.path="*\\\\powershell.exe"');
+    expect(pc).toContain('process.file.path="*/powershell.exe"');
+  });
+
+  it('web_src_ip XFF patterns match bounded hops and JSON arrays without IP substring over-matching', () => {
+    const q = prevalencePivotFilter('web_src_ip', '1.2.3.4');
+    // Extract every `http_request.x_forwarded_for=<literal>` pattern (excluding `=*`).
+    const rawPatterns = [...q.matchAll(/http_request\.x_forwarded_for=(?:"([^"]*)"|'([^']*)')/g)].map(
+      (m) => m[1] ?? m[2],
+    );
+    expect(rawPatterns.length).toBeGreaterThanOrEqual(7);
+    const toRegex = (glob: string) =>
+      new RegExp(
+        '^' +
+          glob
+            .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+            .replace(/\*/g, '.*')
+            .replace(/\?/g, '.') +
+          '$',
+      );
+    const matchers = rawPatterns.map(toRegex);
+    const matchesXff = (header: string) => matchers.some((re) => re.test(header));
+
+    for (const positive of [
+      '1.2.3.4',
+      '1.2.3.4, 10.0.0.1',
+      '1.2.3.4,10.0.0.1',
+      '10.0.0.1, 1.2.3.4',
+      '10.0.0.1, 1.2.3.4, 10.0.0.2',
+      '10.0.0.1,1.2.3.4',
+      '10.0.0.1,1.2.3.4,10.0.0.2',
+      '["1.2.3.4", "10.0.0.5"]',
+      '["10.0.0.5", "1.2.3.4"]',
+    ]) {
+      expect(matchesXff(positive), `should match ${positive}`).toBe(true);
+    }
+
+    for (const negative of [
+      '1.2.3.40',
+      '11.2.3.4',
+      '1.2.3.41, 10.0.0.1',
+      '10.0.0.1, 11.2.3.4',
+      '10.0.0.1, 1.2.3.40, 10.0.0.2',
+      '["1.2.3.40", "10.0.0.5"]',
+      '["11.2.3.4"]',
+    ]) {
+      expect(matchesXff(negative), `must NOT match ${negative}`).toBe(false);
+    }
+  });
+
+  it('sanitizes wildcard metacharacters (* and ?) in wildcard pivots and avoids degenerate wildcards', () => {
+    const proc = prevalencePivotFilter('process_name', 'bad*?proc.exe');
+    // Exact clauses use `IN (...)` safely; wildcard path suffixes strip `*` and `?`.
+    expect(proc).toContain('process.name IN ("bad*?proc.exe")');
+    expect(proc).toContain('process.file.path="*\\\\badproc.exe"');
+    expect(proc).toContain('process.file.path="*/badproc.exe"');
+
+    const reg = prevalencePivotFilter('registered_domain', 'a*b?.example.com');
+    expect(reg).toContain('query.hostname="*.ab.example.com"');
+    expect(reg).toContain('query.hostname IN ("a*b?.example.com")');
+
+    // All-wildcard inputs must emit zero degenerate `"*."`, `"*/"`, or `"*\\\\"` clauses.
+    const starProc = prevalencePivotFilter('process_name', '***');
+    expect(starProc).not.toContain('"*\\\\"');
+    expect(starProc).not.toContain('"*/"');
+    expect(starProc).toContain('process.name IN ("***")');
+
+    const starReg = prevalencePivotFilter('registered_domain', '?*');
+    expect(starReg).not.toContain('"*."');
+    expect(starReg).toContain('query.hostname IN ("?*")');
+
+    const starWeb = prevalencePivotFilter('web_src_ip', '*');
+    expect(starWeb).toContain('src_endpoint.ip IN ("*")');
+    expect(starWeb).toContain('http_request.x_forwarded_for IN ("*")');
+    expect(starWeb).not.toContain('",*"');
+    expect(starWeb).not.toContain('"*, "');
   });
 
   it('the filter stays a valid nPL term for hostile values', () => {

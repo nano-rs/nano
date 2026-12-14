@@ -1,0 +1,25 @@
+{
+  "id": "cisco_firesight",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Cisco FireSIGHT Management Center",
+  "description": "Google SecOps [CISCO_FIRESIGHT] (KV, SYSLOG+KV,SYSLOG) — Cisco FireSIGHT Management Center (SFIMS) syslog+KV connection and policy events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:50:02 fmc01.corp.internal SFIMS: SrcIP=10.10.8.22 DstIP=198.51.100.88 SrcPort=54102 DstPort=443 Protocol=TCP AccessControlRuleAction=\"Allow\" AccessControlRuleName=\"Allow-Outbound-TLS\" IngressZone=Inside EgressZone=Outside User=jsmith InitiatorBytes=2410 ResponderBytes=18940",
+    "<134>Nov 15 09:50:28 fmc01.corp.internal SFIMS: SrcIP=198.51.100.92 DstIP=10.10.2.15 SrcPort=51804 DstPort=22 Protocol=TCP AccessControlRuleAction=\"Block\" AccessControlRuleName=\"Deny-Inbound-SSH\" IngressZone=Outside EgressZone=DMZ User=unknown InitiatorBytes=60 ResponderBytes=0",
+    "<134>Nov 15 09:51:14 fmc01.corp.internal SFIMS: SrcIP=10.10.4.35 DstIP=198.51.100.53 SrcPort=59011 DstPort=53 Protocol=UDP AccessControlRuleAction=\"Allow\" AccessControlRuleName=\"Allow-Corp-DNS\" IngressZone=Inside EgressZone=Outside User=alvarez InitiatorBytes=128 ResponderBytes=340",
+    "<134>Nov 15 09:51:49 fmc01.corp.internal SFIMS: SrcIP=10.10.6.14 DstIP=192.0.2.144 SrcPort=52310 DstPort=8443 Protocol=TCP AccessControlRuleAction=\"Block\" AccessControlRuleName=\"Block-C2-Category\" IngressZone=Inside EgressZone=Outside User=mchen InitiatorBytes=412 ResponderBytes=0",
+    "<134>Nov 15 09:52:22 fmc01.corp.internal SFIMS: SrcIP=10.10.3.18 DstIP=10.20.5.10 SrcPort=49122 DstPort=5432 Protocol=TCP AccessControlRuleAction=\"Allow\" AccessControlRuleName=\"App-To-DB\" IngressZone=AppZone EgressZone=DBZone User=svc_app InitiatorBytes=8420 ResponderBytes=42100",
+    "<134>Nov 15 09:53:05 fmc01.corp.internal SFIMS: SrcIP=203.0.113.66 DstIP=10.10.2.20 SrcPort=60412 DstPort=443 Protocol=TCP AccessControlRuleAction=\"Interactive Block\" AccessControlRuleName=\"IPS-Inspect-Web\" IngressZone=Outside EgressZone=DMZ User=unknown InitiatorBytes=1840 ResponderBytes=512",
+    "<134>Nov 15 09:53:41 fmc01.corp.internal SFIMS: SrcIP=10.10.9.40 DstIP=198.51.100.12 SrcPort=55901 DstPort=80 Protocol=TCP AccessControlRuleAction=\"Allow\" AccessControlRuleName=\"Allow-HTTP-Proxy\" IngressZone=Inside EgressZone=Outside User=kpatel InitiatorBytes=1024 ResponderBytes=9420"
+  ]
+}

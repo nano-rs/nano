@@ -29,6 +29,8 @@ pub mod changes;
 mod changes_tests;
 mod context;
 mod emitter;
+#[cfg(test)]
+mod emitter_nano_outage_tests;
 pub mod outbox;
 pub mod outbox_drain;
 #[cfg(test)]
@@ -37,7 +39,7 @@ pub mod query;
 
 pub use actions::*;
 pub use context::{ClientContext, ORIGIN_HEADER};
-pub use emitter::{AuditEmitError, AuditEmitter, DurableOutcome};
+pub use emitter::{audit_event_to_nano_ocsf, AuditEmitError, AuditEmitter, DurableOutcome};
 pub use outbox::{AuditOutboxStats, SecurityAuditOutbox};
 pub use outbox_drain::{AuditOutboxDrainer, DrainOutcome};
 pub use query::{

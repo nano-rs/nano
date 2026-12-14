@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
 import {
+  CURATED_DATASET_FIELDS,
   CURATED_OCSF_FIELDS,
   curatedFieldsFor,
   rankFieldSuggestions,
@@ -30,9 +31,9 @@ const UDM_COMMON: RankableField[] = [
   { value: 'user' },
 ];
 
-describe('rankFieldSuggestions on the UDM schema', () => {
-  it('cold start: the UDM common list leads, then the rest A-Z', () => {
-    const ranked = rankFieldSuggestions({ partial: '', universe: UDM, usage: null, curated: curatedFieldsFor(UDM, UDM_COMMON) });
+describe('rankFieldSuggestions with custom override', () => {
+  it('cold start: honors an explicit curated override, then the rest A-Z', () => {
+    const ranked = rankFieldSuggestions({ partial: '', universe: UDM, usage: null, curated: curatedFieldsFor(UDM, [], UDM_COMMON) });
     expect(ranked.slice(0, 3).map((r) => [r.value, r.section])).toEqual([
       ['source_type', 'common'],
       ['src_ip', 'common'],
@@ -46,7 +47,7 @@ describe('rankFieldSuggestions on the UDM schema', () => {
       partial: '',
       universe: UDM,
       usage: { recent: ['process_name', 'user'], popular: ['user', 'dest_ip', 'src_ip'] },
-      curated: curatedFieldsFor(UDM, UDM_COMMON),
+      curated: curatedFieldsFor(UDM, [], UDM_COMMON),
     });
     expect(ranked.map((r) => [r.value, r.section])).toEqual([
       ['process_name', 'recent'],
@@ -141,11 +142,39 @@ describe('curatedFieldsFor', () => {
     expect(curated).toEqual(['metadata.log_source', 'src_endpoint.ip']);
   });
 
-  it('keeps the UDM list on a UDM schema or before the schema loads, and honors an override', () => {
+  it('defaults to OCSF 1.10.0 on cold start (no UDM fallback) and honors an override', () => {
     const legacy = [{ value: 'src_ip' }];
-    expect(curatedFieldsFor(universe('src_ip', 'user'), legacy)).toBe(legacy);
-    expect(curatedFieldsFor(new Map(), legacy)).toBe(legacy);
+    expect(curatedFieldsFor(new Map(), legacy)).toEqual(CURATED_OCSF_FIELDS);
+    expect(curatedFieldsFor(universe('src_ip', 'user'), legacy).map((f) => f.value)).toContain('metadata.log_source');
     const override = [{ value: 'time' }];
     expect(curatedFieldsFor(OCSF, legacy, override)).toBe(override);
+  });
+});
+
+describe('curated field data types', () => {
+  it('every curated field carries a data type', () => {
+    const all = [...CURATED_OCSF_FIELDS, ...Object.values(CURATED_DATASET_FIELDS).flat()];
+    for (const f of all) expect(f.dataType, f.value).toBeTruthy();
+  });
+
+  it('numeric curated fields are typed numeric', () => {
+    const type = (list: RankableField[], v: string) => list.find((f) => f.value === v)?.dataType;
+    expect(type(CURATED_OCSF_FIELDS, 'dst_endpoint.port')).toBe('integer');
+    expect(type(CURATED_OCSF_FIELDS, 'class_uid')).toBe('integer');
+    expect(type(CURATED_OCSF_FIELDS, 'src_endpoint.ip')).toBe('string');
+    expect(type(CURATED_DATASET_FIELDS.metrics, 'value')).toBe('float');
+    expect(type(CURATED_DATASET_FIELDS.spans, 'timestamp')).toBe('timestamp');
+    expect(type(CURATED_DATASET_FIELDS.risk, 'risk_score_7d')).toBe('integer');
+  });
+
+  it('ranking keeps the curated type and lets the live schema type win', () => {
+    const live = new Map<string, RankableField>([
+      ['class_uid', { value: 'class_uid', dataType: 'UInt32' }],
+      ['src_endpoint.ip', { value: 'src_endpoint.ip' }],
+    ]);
+    const ranked = rankFieldSuggestions({ partial: '', universe: live, usage: null, curated: CURATED_OCSF_FIELDS });
+    const byName = Object.fromEntries(ranked.map((r) => [r.value, r.dataType]));
+    expect(byName['class_uid']).toBe('UInt32');
+    expect(byName['src_endpoint.ip']).toBe('string');
   });
 });

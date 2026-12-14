@@ -1,10 +1,18 @@
 # Upgrade (guided)
 
-Use this for "update nano", "upgrade to 2.0.x", "is there a new version?".
-The public [Upgrade a self-hosted deployment](https://nano.rs/docs/releases/upgrading)
-guide and the multi-server sections of
+Use this for "update nano", "upgrade to v2.6", "upgrade to 2.0.x", "is there a
+new version?". The public
+[Upgrade a self-hosted deployment](https://nano.rs/docs/releases/upgrading)
+guide, [Cut over from ClickHouse to nano/spool](https://nano.rs/docs/releases/spool-cutover),
+and the multi-server sections of
 [High availability](https://nano.rs/docs/getting-started/high-availability#upgrade)
 are the authority.
+
+> **Upgrading to v2.6 keeps ClickHouse running until you choose to cut over.**
+> Run the normal v2.6 upgrade below first; then, if the operator wants to flip
+> a single-host ClickHouse deployment in place to `nano/spool` + `nano/etch`,
+> switch to the official [`nano-spool-cutover`](../../nano-spool-cutover/SKILL.md)
+> skill.
 
 Upgrades are high-risk. Every path below is: **precheck → backup → dry run →
 upgrade → verify**, and you ask before the backup, before the dry run and
@@ -64,7 +72,7 @@ The lock is the license hard stop. Tell the operator exactly what it means:
 - **Stops** (licensed API routes answer `403 LICENSE_REQUIRED` and licensed
   workers pause): SSO sign-in (OIDC) and identity-provider sync; pull
   collectors and agent enrichments; cases, notebooks and case grouping;
-  SOAR playbook runs; AI (meloD, pivt, shadow investigation, AI provider
+  SOAR playbook runs; AI (pivt, shadow investigation, AI provider
   settings); risk, prevalence and entity views (risk decoration also leaves
   search results); custom enrichments, integration instances, threat-intel
   and IOC lists, the marketplace preview and air-gapped imports.

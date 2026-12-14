@@ -30,6 +30,15 @@ export class AgentLaneApi {
   schema(): Promise<never> {
     return ENTERPRISE_ONLY();
   }
+  liveSchema(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  queryNpl(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  querySql(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
   setLimits(): Promise<never> {
     return ENTERPRISE_ONLY();
   }

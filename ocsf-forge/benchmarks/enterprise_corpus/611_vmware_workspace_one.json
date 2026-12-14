@@ -1,0 +1,24 @@
+{
+  "id": "vmware_workspace_one",
+  "category": "gsec_w5_cloud_sec",
+  "vendor": "VMware Workspace ONE",
+  "description": "Google SecOps [VMWARE_WORKSPACE_ONE] (SYSLOG) — VMware Workspace ONE UEM (AirWatch) RFC5424 syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    5002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>1 2026-11-12T08:14:22Z ws1-uem-cn01.corp.internal AirWatch 1024 - - EventType=Console Event=AdminLogin User=alice.chen@acme.example DeviceFriendlyName=\"Alice-MBP-01\" SerialNumber=WS1ACME202601 Platform=AppleOsX ComplianceStatus=Compliant SourceIP=198.51.100.14 OrganizationGroup=\"Acme Corp Global\" Severity=Informational EventData=\"Admin login succeeded via SAML SSO\"",
+    "<134>1 2026-11-14T11:37:05Z ws1-uem-cn01.corp.internal AirWatch 1025 - - EventType=Device Event=DeviceComplianceStatusChanged User=bob.patel@acme.example DeviceFriendlyName=\"Bob-iPhone-16\" SerialNumber=WS1ACME202602 Platform=Apple ComplianceStatus=NonCompliant SourceIP=203.0.113.27 OrganizationGroup=\"Acme Corp Global\" Severity=Warning EventData=\"Passcode policy violation detected\"",
+    "<134>1 2026-11-15T14:22:41Z ws1-uem-cn01.corp.internal AirWatch 1026 - - EventType=Device Event=DeviceEnrolled User=carol.kim@acme.example DeviceFriendlyName=\"Carol-ThinkPad-X1\" SerialNumber=WS1ACME202603 Platform=WinRT ComplianceStatus=Compliant SourceIP=192.0.2.45 OrganizationGroup=\"Acme Corp Global\" Severity=Informational EventData=\"Device enrolled into Engineering OG\"",
+    "<134>1 2026-11-17T16:48:19Z ws1-uem-cn01.corp.internal AirWatch 1027 - - EventType=Device Event=EnterpriseWipeRequested User=dave.okafor@acme.example DeviceFriendlyName=\"Dave-Pixel-9\" SerialNumber=WS1ACME202604 Platform=Android ComplianceStatus=NonCompliant SourceIP=198.51.100.88 OrganizationGroup=\"Acme Corp Global\" Severity=Warning EventData=\"Remote enterprise wipe queued for lost device\"",
+    "<134>1 2026-11-19T09:05:33Z ws1-uem-cn01.corp.internal AirWatch 1028 - - EventType=Console Event=AdminLoginFailed User=elena.rossi@acme.example DeviceFriendlyName=\"ConsoleSession\" SerialNumber=WS1ACME202605 Platform=Web ComplianceStatus=NA SourceIP=203.0.113.104 OrganizationGroup=\"Acme Corp Global\" Severity=Error EventData=\"Invalid MFA verification code\"",
+    "<134>1 2026-11-21T19:51:12Z ws1-uem-cn01.corp.internal AirWatch 1029 - - EventType=Device Event=ProfileInstalled User=frank.silva@acme.example DeviceFriendlyName=\"Elena-MacBookAir\" SerialNumber=WS1ACME202606 Platform=AppleOsX ComplianceStatus=Compliant SourceIP=192.0.2.163 OrganizationGroup=\"Acme Corp Global\" Severity=Informational EventData=\"Installed FileVault2 Disk Encryption profile\"",
+    "<134>1 2026-11-24T22:18:47Z ws1-uem-cn01.corp.internal AirWatch 1030 - - EventType=Device Event=CompromisedStatusChanged User=grace.wu@acme.example DeviceFriendlyName=\"Frank-iPad-Pro\" SerialNumber=WS1ACME202607 Platform=Apple ComplianceStatus=NonCompliant SourceIP=198.51.100.219 OrganizationGroup=\"Acme Corp Global\" Severity=Critical EventData=\"Jailbreak detected on managed iOS device\""
+  ]
+}

@@ -12,12 +12,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    sha256_hex, TokenDelivery, IngestTokenRepository, IngestTokenRepositoryError, IngestTokenService,
+    sha256_hex, IngestMode, IngestTokenPolicy, TokenDelivery, IngestTokenRepository, IngestTokenRepositoryError, IngestTokenService,
     IngestTokenServiceError, InstallTokenMode, INSTALL_CREDENTIAL_ID, MULTIPLEX_ROUTE,
     PLATFORM_PULL_CREDENTIAL_ID,
 };
 
-const MIGRATION: &str = include_str!("../../../migrations/postgres/290_ingest_tokens.sql");
+const MIGRATION: &str = concat!(
+    include_str!("../../../migrations/postgres/290_ingest_tokens.sql"),
+    include_str!("../../../migrations/postgres/416_ingest_token_direct_ocsf.sql"),
+);
 const APACHE: Uuid = Uuid::from_u128(0xa1);
 const FIREWALL: Uuid = Uuid::from_u128(0xf1);
 const OTLP: Uuid = Uuid::from_u128(0x07);
@@ -536,5 +539,50 @@ async fn http_delivery_renders_what_the_file_would_hold() {
         shared.render_current().await,
         Err(IngestTokenServiceError::DeliveryNotConfigured)
     ));
+    drop_schema(&pool, &schema).await;
+}
+
+/// NAN-6137: the policy is stored, synced, kept by a rotation and never written
+/// to Vector's file. The database refuses a skip on a `standard` token even
+/// from a writer that bypasses the service.
+#[tokio::test]
+#[ignore = "requires a disposable NANOSIEM_TEST_DATABASE_URL"]
+async fn direct_ocsf_policy_is_stored_synced_and_survives_rotation() {
+    let Some((pool, schema)) = pool_with("").await else {
+        return;
+    };
+    add_source(&pool, APACHE, "Apache", "routed", &["apache_access"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tokens.json");
+    let svc = service(&pool, file.clone(), None);
+
+    let (standard, _) = svc.create("plain", APACHE, None).await.unwrap();
+    assert_eq!(standard.ingest_mode, IngestMode::Standard);
+    assert!(!standard.skip_enrichment && !standard.skip_pipelines);
+
+    let policy = IngestTokenPolicy::new(IngestMode::DirectOcsf, Some(false), None).unwrap();
+    let (direct, _) = svc.create_with_policy("tenzir", APACHE, policy, None).await.unwrap();
+    assert_eq!(direct.ingest_mode, IngestMode::DirectOcsf);
+    assert!(!direct.skip_enrichment);
+    assert!(direct.skip_pipelines);
+
+    let (_, rotated, _) = svc.rotate(direct.credential_id, None).await.unwrap();
+    assert_eq!(rotated.ingest_mode, IngestMode::DirectOcsf);
+    assert!(!rotated.skip_enrichment && rotated.skip_pipelines);
+
+    let synced = svc.active_entries_for_sync().await.unwrap();
+    let policy_of = |id: Uuid| synced.iter().find(|e| e.id == id).unwrap().policy;
+    assert_eq!(policy_of(rotated.credential_id), policy);
+    assert_eq!(policy_of(standard.credential_id), IngestTokenPolicy::default());
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("direct_ocsf"));
+
+    for bad in ["skip_pipelines = TRUE", "skip_enrichment = TRUE", "ingest_mode = 'other'"] {
+        let sql = format!("UPDATE ingest_tokens SET {bad} WHERE id = $1");
+        let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(standard.credential_id)
+            .execute(&pool)
+            .await;
+        assert!(result.is_err(), "{bad} must be refused on a standard token");
+    }
     drop_schema(&pool, &schema).await;
 }

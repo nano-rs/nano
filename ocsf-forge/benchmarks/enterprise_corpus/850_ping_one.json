@@ -1,0 +1,25 @@
+{
+  "id": "ping_one",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Ping One",
+  "description": "Google SecOps [PING_ONE] (JSON) — PingOne Audit Activities API JSON authentication and IAM lifecycle events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"p1-act-8801\",\"recordedAt\":\"2026-11-15T12:10:00.125Z\",\"createdAt\":\"2026-11-15T12:10:00.125Z\",\"actors\":{\"user\":{\"id\":\"u-p1-01\",\"name\":\"alice@corp.example\",\"type\":\"USER\"},\"client\":{\"id\":\"c-p1-01\",\"name\":\"Corp Portal\",\"type\":\"CLIENT\"}},\"action\":{\"type\":\"FLOW.UPDATED\",\"description\":\"Authentication succeeded\"},\"resources\":[{\"id\":\"u-p1-01\",\"name\":\"alice@corp.example\",\"type\":\"USER\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"MFA Push approved\"},\"sourceIP\":\"198.51.100.11\"}",
+    "{\"id\":\"p1-act-8802\",\"recordedAt\":\"2026-11-15T12:13:00.125Z\",\"createdAt\":\"2026-11-15T12:13:00.125Z\",\"actors\":{\"user\":{\"id\":\"u-p1-02\",\"name\":\"bob@corp.example\",\"type\":\"USER\"},\"client\":{\"id\":\"c-p1-02\",\"name\":\"Corp Portal\",\"type\":\"CLIENT\"}},\"action\":{\"type\":\"FLOW.FAILED\",\"description\":\"Authentication failed\"},\"resources\":[{\"id\":\"u-p1-02\",\"name\":\"bob@corp.example\",\"type\":\"USER\"}],\"result\":{\"status\":\"FAILED\",\"description\":\"Invalid password\"},\"sourceIP\":\"198.51.100.12\"}",
+    "{\"id\":\"p1-act-8803\",\"recordedAt\":\"2026-11-15T12:16:00.125Z\",\"createdAt\":\"2026-11-15T12:16:00.125Z\",\"actors\":{\"user\":{\"id\":\"u-p1-03\",\"name\":\"carol@corp.example\",\"type\":\"USER\"},\"client\":{\"id\":\"c-p1-03\",\"name\":\"Admin Console\",\"type\":\"CLIENT\"}},\"action\":{\"type\":\"USER.CREATED\",\"description\":\"Created identity record\"},\"resources\":[{\"id\":\"u-p1-03\",\"name\":\"carol@corp.example\",\"type\":\"USER\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"New employee provisioned\"},\"sourceIP\":\"198.51.100.13\"}",
+    "{\"id\":\"p1-act-8804\",\"recordedAt\":\"2026-11-15T12:19:00.125Z\",\"createdAt\":\"2026-11-15T12:19:00.125Z\",\"actors\":{\"user\":{\"id\":\"u-p1-04\",\"name\":\"dave@corp.example\",\"type\":\"USER\"},\"client\":{\"id\":\"c-p1-04\",\"name\":\"AWS SSO\",\"type\":\"CLIENT\"}},\"action\":{\"type\":\"MFA.CHALLENGE\",\"description\":\"Sent FIDO2 challenge\"},\"resources\":[{\"id\":\"u-p1-04\",\"name\":\"dave@corp.example\",\"type\":\"USER\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"Security key verified\"},\"sourceIP\":\"198.51.100.14\"}",
+    "{\"id\":\"p1-act-8805\",\"recordedAt\":\"2026-11-15T12:22:00.125Z\",\"createdAt\":\"2026-11-15T12:22:00.125Z\",\"actors\":{\"user\":{\"id\":\"u-p1-05\",\"name\":\"eve@corp.example\",\"type\":\"USER\"},\"client\":{\"id\":\"c-p1-05\",\"name\":\"Self Service\",\"type\":\"CLIENT\"}},\"action\":{\"type\":\"PASSWORD.RESET\",\"description\":\"User password changed\"},\"resources\":[{\"id\":\"u-p1-05\",\"name\":\"eve@corp.example\",\"type\":\"USER\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"Password policy satisfied\"},\"sourceIP\":\"198.51.100.15\"}",
+    "{\"id\":\"p1-act-8806\",\"recordedAt\":\"2026-11-15T12:25:00.125Z\",\"createdAt\":\"2026-11-15T12:25:00.125Z\",\"actors\":{\"user\":{\"id\":\"u-p1-06\",\"name\":\"frank@corp.example\",\"type\":\"USER\"},\"client\":{\"id\":\"c-p1-06\",\"name\":\"Admin Console\",\"type\":\"CLIENT\"}},\"action\":{\"type\":\"ROLE.ASSIGNED\",\"description\":\"Assigned admin role\"},\"resources\":[{\"id\":\"u-p1-06\",\"name\":\"frank@corp.example\",\"type\":\"USER\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"Environment Admin granted\"},\"sourceIP\":\"198.51.100.16\"}",
+    "{\"id\":\"p1-act-8807\",\"recordedAt\":\"2026-11-15T12:28:00.125Z\",\"createdAt\":\"2026-11-15T12:28:00.125Z\",\"actors\":{\"user\":{\"id\":\"u-p1-07\",\"name\":\"grace@corp.example\",\"type\":\"USER\"},\"client\":{\"id\":\"c-p1-07\",\"name\":\"Admin Console\",\"type\":\"CLIENT\"}},\"action\":{\"type\":\"SESSION.REVOKED\",\"description\":\"Revoked active sessions\"},\"resources\":[{\"id\":\"u-p1-07\",\"name\":\"grace@corp.example\",\"type\":\"USER\"}],\"result\":{\"status\":\"SUCCESS\",\"description\":\"Forced sign-out completed\"},\"sourceIP\":\"198.51.100.17\"}"
+  ]
+}

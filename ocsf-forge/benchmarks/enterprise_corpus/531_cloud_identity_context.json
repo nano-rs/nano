@@ -1,0 +1,23 @@
+{
+  "id": "cloud_identity_context",
+  "category": "gsec_w5_gcp",
+  "vendor": "Google Cloud Identity Context",
+  "description": "Google SecOps [CLOUD_IDENTITY_CONTEXT] (JSON) — Google Cloud Identity Groups and membership directory context JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5003,
+    3006
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"name\":\"groups/01abc00001xyz\",\"groupKey\":{\"id\":\"gcp-secops-admins@acme.example\"},\"parent\":\"customers/C01acme1\",\"displayName\":\"GCP SecOps Admins\",\"description\":\"Cloud Identity security group for GCP SecOps Admins\",\"createTime\":\"2025-02-14T10:00:00Z\",\"updateTime\":\"2026-11-12T08:14:22Z\",\"labels\":{\"cloudidentity.googleapis.com/groups.discussion_forum\":\"\",\"cloudidentity.googleapis.com/groups.security\":\"\"},\"memberships\":[{\"preferredMemberKey\":{\"id\":\"alice.chen@acme.example\"},\"roles\":[{\"name\":\"MEMBER\"},{\"name\":\"OWNER\"}],\"type\":\"USER\"}]}",
+    "{\"name\":\"groups/01abc00002xyz\",\"groupKey\":{\"id\":\"gcp-billing-viewers@acme.example\"},\"parent\":\"customers/C01acme2\",\"displayName\":\"GCP Billing Viewers\",\"description\":\"Cloud Identity security group for GCP Billing Viewers\",\"createTime\":\"2025-02-14T10:00:00Z\",\"updateTime\":\"2026-11-14T11:37:05Z\",\"labels\":{\"cloudidentity.googleapis.com/groups.discussion_forum\":\"\",\"cloudidentity.googleapis.com/groups.security\":\"\"},\"memberships\":[{\"preferredMemberKey\":{\"id\":\"bob.patel@acme.example\"},\"roles\":[{\"name\":\"MEMBER\"},{\"name\":\"MEMBER\"}],\"type\":\"USER\"}]}",
+    "{\"name\":\"groups/01abc00003xyz\",\"groupKey\":{\"id\":\"k8s-cluster-admins@acme.example\"},\"parent\":\"customers/C01acme3\",\"displayName\":\"GKE Cluster Admins\",\"description\":\"Cloud Identity security group for GKE Cluster Admins\",\"createTime\":\"2025-02-14T10:00:00Z\",\"updateTime\":\"2026-11-15T14:22:41Z\",\"labels\":{\"cloudidentity.googleapis.com/groups.discussion_forum\":\"\",\"cloudidentity.googleapis.com/groups.security\":\"\"},\"memberships\":[{\"preferredMemberKey\":{\"id\":\"carol.kim@acme.example\"},\"roles\":[{\"name\":\"MEMBER\"},{\"name\":\"MEMBER\"}],\"type\":\"USER\"}]}",
+    "{\"name\":\"groups/01abc00004xyz\",\"groupKey\":{\"id\":\"data-platform-eng@acme.example\"},\"parent\":\"customers/C01acme4\",\"displayName\":\"Data Platform Engineering\",\"description\":\"Cloud Identity security group for Data Platform Engineering\",\"createTime\":\"2025-02-14T10:00:00Z\",\"updateTime\":\"2026-11-17T16:48:19Z\",\"labels\":{\"cloudidentity.googleapis.com/groups.discussion_forum\":\"\",\"cloudidentity.googleapis.com/groups.security\":\"\"},\"memberships\":[{\"preferredMemberKey\":{\"id\":\"dave.okafor@acme.example\"},\"roles\":[{\"name\":\"MEMBER\"},{\"name\":\"OWNER\"}],\"type\":\"USER\"}]}",
+    "{\"name\":\"groups/01abc00005xyz\",\"groupKey\":{\"id\":\"prod-sre-oncall@acme.example\"},\"parent\":\"customers/C01acme5\",\"displayName\":\"Production SRE On-Call\",\"description\":\"Cloud Identity security group for Production SRE On-Call\",\"createTime\":\"2025-02-14T10:00:00Z\",\"updateTime\":\"2026-11-19T09:05:33Z\",\"labels\":{\"cloudidentity.googleapis.com/groups.discussion_forum\":\"\",\"cloudidentity.googleapis.com/groups.security\":\"\"},\"memberships\":[{\"preferredMemberKey\":{\"id\":\"elena.rossi@acme.example\"},\"roles\":[{\"name\":\"MEMBER\"},{\"name\":\"MEMBER\"}],\"type\":\"USER\"}]}",
+    "{\"name\":\"groups/01abc00006xyz\",\"groupKey\":{\"id\":\"corp-all-employees@acme.example\"},\"parent\":\"customers/C01acme6\",\"displayName\":\"All Employees\",\"description\":\"Cloud Identity security group for All Employees\",\"createTime\":\"2025-02-14T10:00:00Z\",\"updateTime\":\"2026-11-21T19:51:12Z\",\"labels\":{\"cloudidentity.googleapis.com/groups.discussion_forum\":\"\",\"cloudidentity.googleapis.com/groups.security\":\"\"},\"memberships\":[{\"preferredMemberKey\":{\"id\":\"frank.silva@acme.example\"},\"roles\":[{\"name\":\"MEMBER\"},{\"name\":\"MEMBER\"}],\"type\":\"USER\"}]}",
+    "{\"name\":\"groups/01abc00007xyz\",\"groupKey\":{\"id\":\"external-auditors@partner.example\"},\"parent\":\"customers/C01acme7\",\"displayName\":\"External SOC2 Auditors\",\"description\":\"Cloud Identity security group for External SOC2 Auditors\",\"createTime\":\"2025-02-14T10:00:00Z\",\"updateTime\":\"2026-11-24T22:18:47Z\",\"labels\":{\"cloudidentity.googleapis.com/groups.discussion_forum\":\"\",\"cloudidentity.googleapis.com/groups.security\":\"\"},\"memberships\":[{\"preferredMemberKey\":{\"id\":\"grace.wu@acme.example\"},\"roles\":[{\"name\":\"MEMBER\"},{\"name\":\"OWNER\"}],\"type\":\"USER\"}]}"
+  ]
+}

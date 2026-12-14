@@ -14,7 +14,8 @@ def test_health_endpoints(stack: Stack) -> None:
     api = httpx.get(f"{stack.api_url}/health", timeout=10)
     assert api.status_code == 200 and api.json().get("status") == "ok", api.text
     search = httpx.get(f"{stack.search_url}/health", timeout=10)
-    assert search.status_code == 200 and search.json().get("status") == "healthy", search.text
+    expected_search_status = "ok" if stack.backend == "spool" else "healthy"
+    assert search.status_code == 200 and search.json().get("status") == expected_search_status, search.text
     jobs = httpx.get(f"{stack.jobs_url}/health", timeout=10)
     assert jobs.status_code == 200 and jobs.text.strip() == "ok", jobs.text
     ready = httpx.get(f"{stack.api_url}/ready", timeout=10)

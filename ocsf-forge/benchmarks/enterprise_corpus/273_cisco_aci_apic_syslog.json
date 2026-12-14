@@ -1,0 +1,22 @@
+{
+  "id": "cisco_aci_apic_syslog",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Cisco Aci Apic",
+  "description": "Enterprise network firewall sase routing telemetry (Syslog prose) for Cisco Aci Apic [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 apic-01.corp.example.com %LOG_LOCAL0-6-SYSTEM_MSG [audit][creation][user=admin][affected=uni/tn-Prod/brc-Allow-SQL][descr=Contract brc-Allow-SQL created from 10.20.0.15]",
+    "<132>Nov 28 14:22:05 apic-01.corp.example.com %LOG_LOCAL0-4-SYSTEM_MSG [F0321][raised][configuration-failed][major][uni/tn-Prod/ap-Web/epg-App] Deployment of contract failed on leaf-101",
+    "<134>Nov 28 14:22:10 apic-01.corp.example.com %LOG_LOCAL0-6-SYSTEM_MSG [audit][modification][user=netops][affected=uni/tn-Prod/BD-Corp-BD][descr=Subnet 10.20.4.1/24 modified from 10.20.0.18]",
+    "<134>Nov 28 14:22:15 apic-02.corp.example.com %LOG_LOCAL0-6-SYSTEM_MSG [audit][deletion][user=admin][affected=uni/tn-Prod/flt-Block-RDP][descr=Filter flt-Block-RDP deleted from 10.20.0.15]",
+    "<131>Nov 28 14:22:20 apic-01.corp.example.com %LOG_LOCAL0-3-SYSTEM_MSG [audit][session][user=eve][affected=uni/userext/user-eve][descr=Login failed for user eve from 203.0.113.77 via REST API]",
+    "<134>Nov 28 14:22:25 apic-02.corp.example.com %LOG_LOCAL0-6-SYSTEM_MSG [audit][modification][user=svc_terraform][affected=uni/tn-Prod/out-WAN-L3Out][descr=External EPG route-map updated from 10.20.0.22]"
+  ]
+}

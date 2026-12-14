@@ -1,0 +1,25 @@
+{
+  "id": "thales_dis",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Thales Digital Identity and Security",
+  "description": "Google SecOps [THALES_DIS] (SYSLOG) — Thales Digital Identity and Security syslog MFA and HSM signing events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 10:00:00 thales-sta.corp.internal ThalesDIS: timestamp=\"2026-11-15T10:00:00Z\" event=\"AUTH_REQUEST\" user=\"alice@corp.example\" src_ip=\"198.51.100.11\" token_type=\"MobilePASS+\" app=\"VPN_Gateway\" policy=\"Corp_MFA\" result=\"AUTH_SUCCEEDED\" reason=\"OTP validated\"",
+    "<134>Nov 15 10:04:00 thales-sta.corp.internal ThalesDIS: timestamp=\"2026-11-15T10:04:00Z\" event=\"AUTH_REQUEST\" user=\"bob@corp.example\" src_ip=\"198.51.100.12\" token_type=\"FIDO2_Key\" app=\"Corp_SSO\" policy=\"Corp_MFA\" result=\"AUTH_SUCCEEDED\" reason=\"WebAuthn assertion verified\"",
+    "<134>Nov 15 10:08:00 thales-sta.corp.internal ThalesDIS: timestamp=\"2026-11-15T10:08:00Z\" event=\"AUTH_REQUEST\" user=\"carol@corp.example\" src_ip=\"198.51.100.13\" token_type=\"MobilePASS+\" app=\"VPN_Gateway\" policy=\"Corp_MFA\" result=\"AUTH_FAILED\" reason=\"Invalid OTP code\"",
+    "<134>Nov 15 10:12:00 thales-sta.corp.internal ThalesDIS: timestamp=\"2026-11-15T10:12:00Z\" event=\"TOKEN_PROVISION\" user=\"dave@corp.example\" src_ip=\"198.51.100.14\" token_type=\"MobilePASS+\" app=\"STA_Console\" policy=\"Corp_MFA\" result=\"SUCCESS\" reason=\"Software token activated\"",
+    "<134>Nov 15 10:16:00 thales-sta.corp.internal ThalesDIS: timestamp=\"2026-11-15T10:16:00Z\" event=\"AUTH_REQUEST\" user=\"eve@corp.example\" src_ip=\"198.51.100.15\" token_type=\"Push_OTP\" app=\"Admin_Portal\" policy=\"Corp_MFA\" result=\"AUTH_DENIED\" reason=\"User rejected push notification\"",
+    "<134>Nov 15 10:20:00 thales-sta.corp.internal ThalesDIS: timestamp=\"2026-11-15T10:20:00Z\" event=\"HSM_KEY_SIGN\" user=\"frank@corp.example\" src_ip=\"198.51.100.16\" token_type=\"Luna_HSM\" app=\"PKI_CA_01\" policy=\"Corp_MFA\" result=\"SUCCESS\" reason=\"Signed certificate request\"",
+    "<134>Nov 15 10:24:00 thales-sta.corp.internal ThalesDIS: timestamp=\"2026-11-15T10:24:00Z\" event=\"USER_LOCKOUT\" user=\"grace@corp.example\" src_ip=\"198.51.100.17\" token_type=\"MobilePASS+\" app=\"VPN_Gateway\" policy=\"Corp_MFA\" result=\"LOCKED\" reason=\"Exceeded maximum failed OTP attempts\""
+  ]
+}

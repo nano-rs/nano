@@ -1,0 +1,23 @@
+{
+  "id": "pan_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "PAN Autofocus",
+  "description": "Google SecOps [PAN_IOC] (JSON) — Palo Alto Networks AutoFocus / Unit 42 threat indicator JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"indicator_value\":\"192.0.2.162\",\"indicator_type\":\"ipv4\",\"latest_panw_verdict\":\"malware\",\"first_seen\":\"2026-11-15T16:00:05Z\",\"last_seen\":\"2026-11-15T22:00:05Z\",\"malware_family\":\"CobaltStrike\",\"confidence\":95,\"tags\":[\"Unit42.CobaltStrike\",\"malware\"],\"source\":\"PANW AutoFocus\",\"sha256\":\"b54f976cc13363b74a9c00bd942cd875a02ac381f3d1e056ddc48d27b93a50c9\"}",
+    "{\"indicator_value\":\"cdn-sync-update.bad.example\",\"indicator_type\":\"domain\",\"latest_panw_verdict\":\"phishing\",\"first_seen\":\"2026-11-16T16:09:18Z\",\"last_seen\":\"2026-11-16T22:09:18Z\",\"malware_family\":\"EvilProxy\",\"confidence\":91,\"tags\":[\"Unit42.EvilProxy\",\"phishing\"],\"source\":\"PANW AutoFocus\",\"sha256\":\"8c5a1930fe6989b03738e347ed3673469e5619ff22f8211f3b2ac4bd950a26ee\"}",
+    "{\"indicator_value\":\"d80c4e3eae6e75e170c4e8c1d985450f939a513c7b1b3a850036a4cb3914b02c\",\"indicator_type\":\"sha256\",\"latest_panw_verdict\":\"malware\",\"first_seen\":\"2026-11-17T16:18:31Z\",\"last_seen\":\"2026-11-17T22:18:31Z\",\"malware_family\":\"LockBit\",\"confidence\":98,\"tags\":[\"Unit42.LockBit\",\"malware\"],\"source\":\"PANW AutoFocus\",\"sha256\":\"d80c4e3eae6e75e170c4e8c1d985450f939a513c7b1b3a850036a4cb3914b02c\"}",
+    "{\"indicator_value\":\"https://telemetry-beacon.bad.example/payload.dll\",\"indicator_type\":\"url\",\"latest_panw_verdict\":\"malware\",\"first_seen\":\"2026-11-18T16:27:44Z\",\"last_seen\":\"2026-11-18T22:27:44Z\",\"malware_family\":\"QakBot\",\"confidence\":93,\"tags\":[\"Unit42.QakBot\",\"malware\"],\"source\":\"PANW AutoFocus\",\"sha256\":\"0ebe4923a2402542d5d175df24b83ace574a9b1f2308533d1bb04f13e610d396\"}",
+    "{\"indicator_value\":\"192.0.2.188\",\"indicator_type\":\"ipv4\",\"latest_panw_verdict\":\"grayware\",\"first_seen\":\"2026-11-19T16:36:57Z\",\"last_seen\":\"2026-11-19T22:36:57Z\",\"malware_family\":\"GenericScanner\",\"confidence\":72,\"tags\":[\"Unit42.GenericScanner\",\"grayware\"],\"source\":\"PANW AutoFocus\",\"sha256\":\"fa34388612021545757bdcd4298ec6b8ae36613864441dc3cca84f614ebb1b72\"}",
+    "{\"indicator_value\":\"api-dropper.bad.example\",\"indicator_type\":\"domain\",\"latest_panw_verdict\":\"c2\",\"first_seen\":\"2026-11-15T16:45:11Z\",\"last_seen\":\"2026-11-15T22:45:11Z\",\"malware_family\":\"Sliver\",\"confidence\":94,\"tags\":[\"Unit42.Sliver\",\"c2\"],\"source\":\"PANW AutoFocus\",\"sha256\":\"0ac00414146ea639e5520c2abfbe7a23ddfcbbb23053bcda05366e8305455d48\"}",
+    "{\"indicator_value\":\"e19c53edb4736a74f219e09e591b8f085ae39ffdc8c99608b953e36e48eb939c\",\"indicator_type\":\"sha256\",\"latest_panw_verdict\":\"malware\",\"first_seen\":\"2026-11-16T16:54:24Z\",\"last_seen\":\"2026-11-16T22:54:24Z\",\"malware_family\":\"LummaStealer\",\"confidence\":96,\"tags\":[\"Unit42.LummaStealer\",\"malware\"],\"source\":\"PANW AutoFocus\",\"sha256\":\"e19c53edb4736a74f219e09e591b8f085ae39ffdc8c99608b953e36e48eb939c\"}"
+  ]
+}

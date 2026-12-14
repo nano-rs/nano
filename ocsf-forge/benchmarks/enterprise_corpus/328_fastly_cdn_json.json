@@ -1,0 +1,23 @@
+{
+  "id": "fastly_cdn_json",
+  "category": "proxies_waf_sase",
+  "vendor": "Fastly Cdn JSON",
+  "description": "Enterprise proxies waf sase telemetry (JSON) for Fastly Cdn JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01.123Z\",\"client_ip\":\"203.0.113.10\",\"geo_country\":\"US\",\"request_method\":\"GET\",\"host\":\"www.example.com\",\"url\":\"/assets/app.js?v=42\",\"request_protocol\":\"HTTP/2\",\"request_user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\",\"request_referer\":\"https://www.example.com/\",\"response_status\":200,\"response_body_size\":48210,\"time_elapsed\":4120,\"fastly_state\":\"HIT\",\"datacenter\":\"IAD\",\"tls_client_protocol\":\"TLSv1.3\",\"waf_logged\":0,\"waf_executed\":1}",
+    "{\"timestamp\":\"2026-11-28T14:22:05.234Z\",\"client_ip\":\"203.0.113.77\",\"geo_country\":\"US\",\"request_method\":\"POST\",\"host\":\"api.example.com\",\"url\":\"/v1/login\",\"request_protocol\":\"HTTP/1.1\",\"request_user_agent\":\"sqlmap/1.8\",\"request_referer\":\"\",\"response_status\":403,\"response_body_size\":312,\"time_elapsed\":1850,\"fastly_state\":\"ERROR\",\"datacenter\":\"IAD\",\"tls_client_protocol\":\"TLSv1.2\",\"waf_logged\":1,\"waf_executed\":1}",
+    "{\"timestamp\":\"2026-11-28T14:22:10.345Z\",\"client_ip\":\"192.0.2.55\",\"geo_country\":\"GB\",\"request_method\":\"GET\",\"host\":\"cdn.example.org\",\"url\":\"/images/hero.webp\",\"request_protocol\":\"HTTP/3\",\"request_user_agent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\",\"request_referer\":\"https://www.example.com/pricing\",\"response_status\":200,\"response_body_size\":128400,\"time_elapsed\":2100,\"fastly_state\":\"HIT\",\"datacenter\":\"LHR\",\"tls_client_protocol\":\"TLSv1.3\",\"waf_logged\":0,\"waf_executed\":1}",
+    "{\"timestamp\":\"2026-11-28T14:22:15.456Z\",\"client_ip\":\"198.51.100.80\",\"geo_country\":\"DE\",\"request_method\":\"POST\",\"host\":\"api.example.com\",\"url\":\"/v2/webhooks\",\"request_protocol\":\"HTTP/2\",\"request_user_agent\":\"Go-http-client/2.0\",\"request_referer\":\"\",\"response_status\":202,\"response_body_size\":128,\"time_elapsed\":18400,\"fastly_state\":\"PASS\",\"datacenter\":\"FRA\",\"tls_client_protocol\":\"TLSv1.3\",\"waf_logged\":0,\"waf_executed\":1}",
+    "{\"timestamp\":\"2026-11-28T14:22:20.567Z\",\"client_ip\":\"192.0.2.88\",\"geo_country\":\"US\",\"request_method\":\"GET\",\"host\":\"docs.example.com\",\"url\":\"/../../etc/passwd\",\"request_protocol\":\"HTTP/1.1\",\"request_user_agent\":\"curl/8.7.1\",\"request_referer\":\"\",\"response_status\":403,\"response_body_size\":280,\"time_elapsed\":910,\"fastly_state\":\"ERROR\",\"datacenter\":\"SJC\",\"tls_client_protocol\":\"TLSv1.2\",\"waf_logged\":1,\"waf_executed\":1}",
+    "{\"timestamp\":\"2026-11-28T14:22:25.678Z\",\"client_ip\":\"203.0.113.44\",\"geo_country\":\"US\",\"request_method\":\"GET\",\"host\":\"portal.example.com\",\"url\":\"/api/me\",\"request_protocol\":\"HTTP/2\",\"request_user_agent\":\"Mozilla/5.0 (X11; Linux x86_64)\",\"request_referer\":\"https://portal.example.com/dashboard\",\"response_status\":200,\"response_body_size\":1540,\"time_elapsed\":24100,\"fastly_state\":\"MISS\",\"datacenter\":\"IAD\",\"tls_client_protocol\":\"TLSv1.3\",\"waf_logged\":0,\"waf_executed\":1}",
+    "{\"timestamp\":\"2026-11-28T14:22:30.789Z\",\"client_ip\":\"203.0.113.91\",\"geo_country\":\"JP\",\"request_method\":\"HEAD\",\"host\":\"www.example.com\",\"url\":\"/healthz\",\"request_protocol\":\"HTTP/2\",\"request_user_agent\":\"UptimeBot/2.1\",\"request_referer\":\"\",\"response_status\":200,\"response_body_size\":0,\"time_elapsed\":620,\"fastly_state\":\"HIT\",\"datacenter\":\"NRT\",\"tls_client_protocol\":\"TLSv1.3\",\"waf_logged\":0,\"waf_executed\":0}"
+  ]
+}

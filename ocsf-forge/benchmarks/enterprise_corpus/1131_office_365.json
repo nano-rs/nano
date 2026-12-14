@@ -1,0 +1,27 @@
+{
+  "id": "office_365",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Office 365",
+  "description": "Google SecOps [OFFICE_365] (JSON) — Microsoft Office 365 Management Activity API unified audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002,
+    6006,
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"Id\":\"b12132be-e65a-46cb-a432-e77bf6efb670\",\"CreationTime\":\"2026-11-15T21:00:05Z\",\"RecordType\":6,\"Operation\":\"FileDownloaded\",\"OrganizationId\":\"44a32fce-dbf1-4030-ac89-79612d3614bc\",\"UserType\":0,\"UserKey\":\"100320000A1B2C3\",\"Workload\":\"SharePoint\",\"ResultStatus\":\"Succeeded\",\"UserId\":\"a.morgan@corp.example\",\"ClientIP\":\"192.0.2.14\",\"ObjectId\":\"https://corp.sharepoint.example/sites/Finance/Budget2027.xlsx\",\"SourceFileName\":\"Budget2027.xlsx\",\"UserAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"CorrelationId\":\"70eb7b5a-8ef5-468b-ad20-2e2a2b7a504b\"}",
+    "{\"Id\":\"cbddebb6-43bc-4c43-a73b-eb3d0d0dc65d\",\"CreationTime\":\"2026-11-16T21:07:18Z\",\"RecordType\":1,\"Operation\":\"Set-Mailbox\",\"OrganizationId\":\"44a32fce-dbf1-4030-ac89-79612d3614bc\",\"UserType\":0,\"UserKey\":\"100320001A1B2C3\",\"Workload\":\"Exchange\",\"ResultStatus\":\"Succeeded\",\"UserId\":\"b.patel@corp.example\",\"ClientIP\":\"192.0.2.27\",\"ObjectId\":\"exec-inbox@corp.example\",\"SourceFileName\":\"\",\"UserAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"CorrelationId\":\"675447e6-2285-4f39-a405-0fdce15172b1\"}",
+    "{\"Id\":\"b60a1869-a74d-4363-afd2-1d31f777544b\",\"CreationTime\":\"2026-11-17T21:14:31Z\",\"RecordType\":15,\"Operation\":\"UserLoggedIn\",\"OrganizationId\":\"44a32fce-dbf1-4030-ac89-79612d3614bc\",\"UserType\":0,\"UserKey\":\"100320002A1B2C3\",\"Workload\":\"AzureActiveDirectory\",\"ResultStatus\":\"Succeeded\",\"UserId\":\"c.rivera@corp.example\",\"ClientIP\":\"192.0.2.48\",\"ObjectId\":\"00000003-0000-0ff1-ce00-000000000000\",\"SourceFileName\":\"\",\"UserAgent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"CorrelationId\":\"41726d9f-4f80-449f-afed-580fe363f12e\"}",
+    "{\"Id\":\"2749f6d2-4890-4049-a94a-f0aab435469b\",\"CreationTime\":\"2026-11-18T21:21:44Z\",\"RecordType\":6,\"Operation\":\"SharingSet\",\"OrganizationId\":\"44a32fce-dbf1-4030-ac89-79612d3614bc\",\"UserType\":0,\"UserKey\":\"100320003A1B2C3\",\"Workload\":\"OneDrive\",\"ResultStatus\":\"Succeeded\",\"UserId\":\"d.kim@corp.example\",\"ClientIP\":\"192.0.2.63\",\"ObjectId\":\"https://corp-my.sharepoint.example/personal/d_kim/Specs.docx\",\"SourceFileName\":\"Specs.docx\",\"UserAgent\":\"curl/8.9.1\",\"CorrelationId\":\"302e56ff-960b-4f44-a7bb-eff8c0a9eff8\"}",
+    "{\"Id\":\"90e06c00-ce5d-4fce-a51a-7633e5c8fb32\",\"CreationTime\":\"2026-11-19T21:28:57Z\",\"RecordType\":25,\"Operation\":\"MemberAdded\",\"OrganizationId\":\"44a32fce-dbf1-4030-ac89-79612d3614bc\",\"UserType\":0,\"UserKey\":\"100320004A1B2C3\",\"Workload\":\"MicrosoftTeams\",\"ResultStatus\":\"Succeeded\",\"UserId\":\"e.vance@corp.example\",\"ClientIP\":\"192.0.2.77\",\"ObjectId\":\"SecOps-WarRoom\",\"SourceFileName\":\"\",\"UserAgent\":\"Python-urllib/3.12\",\"CorrelationId\":\"c70e2983-da9a-4b0d-a810-19365ea0ab13\"}",
+    "{\"Id\":\"a0d20347-dc51-454d-aa97-71a59aca300d\",\"CreationTime\":\"2026-11-15T21:35:11Z\",\"RecordType\":1,\"Operation\":\"New-InboxRule\",\"OrganizationId\":\"44a32fce-dbf1-4030-ac89-79612d3614bc\",\"UserType\":0,\"UserKey\":\"100320005A1B2C3\",\"Workload\":\"Exchange\",\"ResultStatus\":\"Succeeded\",\"UserId\":\"f.okonkwo@corp.example\",\"ClientIP\":\"192.0.2.91\",\"ObjectId\":\"f.okonkwo@corp.example\",\"SourceFileName\":\"\",\"UserAgent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"CorrelationId\":\"2503bffe-43db-4127-a4f8-e373b9566cab\"}",
+    "{\"Id\":\"a97ec724-907e-4754-a52f-ffe11b778456\",\"CreationTime\":\"2026-11-16T21:42:24Z\",\"RecordType\":15,\"Operation\":\"UserLoginFailed\",\"OrganizationId\":\"44a32fce-dbf1-4030-ac89-79612d3614bc\",\"UserType\":0,\"UserKey\":\"100320006A1B2C3\",\"Workload\":\"AzureActiveDirectory\",\"ResultStatus\":\"Failed\",\"UserId\":\"g.chen@corp.example\",\"ClientIP\":\"192.0.2.104\",\"ObjectId\":\"00000003-0000-0ff1-ce00-000000000000\",\"SourceFileName\":\"\",\"UserAgent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"CorrelationId\":\"f8b72355-28b2-42cc-ac92-28496dfadd1f\"}"
+  ]
+}

@@ -9,6 +9,7 @@ fn entry(n: u128, name: &str) -> TokenFileEntry {
         sha256: format!("{n:064x}"),
         id: Uuid::from_u128(n),
         route: name.into(),
+        policy: Default::default(),
     }
 }
 

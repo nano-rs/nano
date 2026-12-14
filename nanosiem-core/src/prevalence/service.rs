@@ -534,6 +534,11 @@ impl PrevalenceService {
                         domains.push(artifact.clone());
                     } else if artifact_type.is_ip() {
                         ips.push(artifact.clone());
+                    } else {
+                        results.insert(
+                            artifact.to_lowercase(),
+                            PrevalenceData::empty(artifact.clone(), artifact_type),
+                        );
                     }
                 }
             }
@@ -546,6 +551,11 @@ impl PrevalenceService {
                     domains.push(artifact.clone());
                 } else if artifact_type.is_ip() {
                     ips.push(artifact.clone());
+                } else {
+                    results.insert(
+                        artifact.to_lowercase(),
+                        PrevalenceData::empty(artifact.clone(), artifact_type),
+                    );
                 }
             }
         }
@@ -1544,6 +1554,11 @@ impl PrevalenceService {
             hash_points,
             domain_points,
             ip_points,
+            registered_domain_points: Vec::new(),
+            src_ip_points: Vec::new(),
+            web_src_ip_points: Vec::new(),
+            process_points: Vec::new(),
+            parent_child_points: Vec::new(),
             rarity_threshold,
             product_state: Some(state),
         })

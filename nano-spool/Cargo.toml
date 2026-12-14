@@ -1,0 +1,97 @@
+[package]
+name = "nano-spool"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+description = "nano/spool: native OCSF 1.10.0 ingest front door, columnar storage engine, WAL, compactor, Tier-0 detections, OTLP, and Two-Gear Native-nPL (Rust + Embedded MIT DuckDB)"
+
+[dependencies]
+# Embedded MIT DuckDB + zero-copy Arrow C Data Interface (re-exports arrow 5x/60)
+duckdb = { version = "1.20001.0", features = ["bundled", "vtab-arrow", "appender-arrow", "json", "parquet", "vscalar", "vscalar-arrow"] }
+# Native Pure-Rust Cold-Tier Parquet reader (T3.3 — matches workspace arrow 60.2.0, zero DuckDB spin-up)
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap", "flate2", "flate2-zlib-rs", "lz4"] }
+
+# Native VRL compiler/runtime (matches nanosiem-core v2.0.36 for 100% parity with ../parsers/parsers-ocsf)
+vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }
+
+# Compression & immutable filters
+zstd = "0.14"
+# `default-features = false` drops xorf's `uniform-random` feature, which fills unused
+# fingerprint slots from `thread_rng()`. That made which non-member keys pass a filter differ
+# from one build to the next: segment bytes were not reproducible and pruning/IOC tests
+# flaked. Zero-filled slots keep the same ~1/256 (8-bit) false-positive rate, deterministically.
+xorf = { version = "0.13", default-features = false, features = ["binary-fuse", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+fsst-rs = "0.5"
+memmap2 = "0.9"
+psl = "2.1"
+crc32fast = "1.5"
+
+# SIMD search & regex
+aho-corasick = "1.1"
+regex = "1.12"
+regex-automata = "0.4"
+regex-syntax = "0.8"
+memchr = "2.7"
+
+# Async HTTP front door (log-blaster / HEC / raw HTTP), S3 SigV4 client & hot-reload
+tokio = { version = "1.48", features = ["full"] }
+async-trait = "0.1"
+sqlx = { workspace = true }
+axum = { version = "0.8", features = ["macros"] }
+arc-swap = "1.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Serialization, UUID, time, CLI, logging
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+bincode = "1.3"
+uuid = { version = "1.19", features = ["v4", "v7", "v8", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+nom = "8.0"
+rayon = "1.10"
+maxminddb = { version = "0.30", features = ["mmap"] }
+
+# Autonomous OCSF 1.10.0 CEGIS parser compiler & 5-Gate verifier (NAN-6021)
+ocsf-forge = { path = "../ocsf-forge" }
+
+# OTLP/HTTP protobuf decode (`application/x-protobuf`, NAN-6079; already vendored in workspace Cargo.lock)
+opentelemetry-proto = { version = "0.27", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
+prost = "0.13"
+
+# Native Vector v2 gRPC/HTTP2 over mandatory mTLS listener (NAN-6103 / NAN-5515; all locked in workspace Cargo.lock)
+# R3-a1-1: verify the nginx OTLP edge identity assertion (same HMAC as nanosiem-core).
+hmac = "0.13"
+# R3-a3-3: GDPR subject / text folding (NFC).
+unicode-normalization = "0.1.25"
+sha2 = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+x509-parser = { version = "0.18", features = ["verify-aws"] }
+rcgen = "0.14"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+flate2 = "1.1"
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+# Use default prefixed symbols (`_rjem_*`) so embedded DuckDB / C++ system malloc stays untouched.
+tikv-jemallocator = { version = "0.7", features = ["stats"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile = "3.15"
+hyper = { version = "1", features = ["http2", "server", "client"] }

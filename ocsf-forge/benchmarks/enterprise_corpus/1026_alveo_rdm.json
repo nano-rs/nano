@@ -1,0 +1,25 @@
+{
+  "id": "alveo_rdm",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Alveo Risk Data Management",
+  "description": "Google SecOps [ALVEO_RDM] (JSON) — Alveo Prime Risk Data Management SaaS audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"3bdb1d11-4eba-4861-a6c7-512e4c7c9970\",\"eventTime\":\"2026-11-15T17:00:05.042Z\",\"service\":\"alveo-prime-rdm\",\"orgId\":\"org-fin-001\",\"eventType\":\"DATA_EXPORT\",\"dataset\":\"MarketCurves_FX\",\"actor\":\"a.morgan@corp.example\",\"sourceIp\":\"192.0.2.48\",\"outcome\":\"SUCCESS\",\"message\":\"Exported 1200 yield curve points\"}",
+    "{\"eventId\":\"ec75c270-fb69-4919-ad0b-7ac14a81e146\",\"eventTime\":\"2026-11-16T17:06:18.179Z\",\"service\":\"alveo-prime-rdm\",\"orgId\":\"org-fin-001\",\"eventType\":\"SCHEMA_UPDATE\",\"dataset\":\"CreditSpreads_EMEA\",\"actor\":\"b.patel@corp.example\",\"sourceIp\":\"192.0.2.63\",\"outcome\":\"SUCCESS\",\"message\":\"Modified validation rule threshold\"}",
+    "{\"eventId\":\"f26bf152-8304-4e7d-ac8f-c6161265629f\",\"eventTime\":\"2026-11-17T17:12:31.316Z\",\"service\":\"alveo-prime-rdm\",\"orgId\":\"org-fin-001\",\"eventType\":\"USER_LOGIN\",\"dataset\":\"PrimePortal\",\"actor\":\"c.rivera@corp.example\",\"sourceIp\":\"192.0.2.77\",\"outcome\":\"SUCCESS\",\"message\":\"OIDC login via corporate IdP\"}",
+    "{\"eventId\":\"9954f1c9-ef58-4968-af01-1c69001c2ec1\",\"eventTime\":\"2026-11-18T17:18:44.453Z\",\"service\":\"alveo-prime-rdm\",\"orgId\":\"org-fin-001\",\"eventType\":\"API_QUERY\",\"dataset\":\"PricingMaster_EQ\",\"actor\":\"d.kim@corp.example\",\"sourceIp\":\"192.0.2.91\",\"outcome\":\"SUCCESS\",\"message\":\"Retrieved EOD composite prices\"}",
+    "{\"eventId\":\"9df4be42-5b6e-4ddf-a493-3f2221394815\",\"eventTime\":\"2026-11-19T17:24:57.590Z\",\"service\":\"alveo-prime-rdm\",\"orgId\":\"org-fin-001\",\"eventType\":\"ACCESS_DENIED\",\"dataset\":\"RiskFactors_Internal\",\"actor\":\"e.vance@corp.example\",\"sourceIp\":\"192.0.2.104\",\"outcome\":\"FAILURE\",\"message\":\"Missing entitlement RISK_WRITE\"}",
+    "{\"eventId\":\"33bfe6ab-a40f-40e7-ac60-c1c3ab805459\",\"eventTime\":\"2026-11-15T17:30:11.727Z\",\"service\":\"alveo-prime-rdm\",\"orgId\":\"org-fin-001\",\"eventType\":\"JOB_EXECUTE\",\"dataset\":\"ValuationBatch_EOD\",\"actor\":\"f.okonkwo@corp.example\",\"sourceIp\":\"192.0.2.118\",\"outcome\":\"SUCCESS\",\"message\":\"Triggered nightly curve build\"}",
+    "{\"eventId\":\"3818e178-129b-4dc5-af82-e31588cfd353\",\"eventTime\":\"2026-11-16T17:36:24.864Z\",\"service\":\"alveo-prime-rdm\",\"orgId\":\"org-fin-001\",\"eventType\":\"ROLE_GRANTED\",\"dataset\":\"IAM_Entitlements\",\"actor\":\"g.chen@corp.example\",\"sourceIp\":\"192.0.2.131\",\"outcome\":\"SUCCESS\",\"message\":\"Granted DataSteward role to user\"}"
+  ]
+}

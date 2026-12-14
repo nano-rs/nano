@@ -3,5 +3,10 @@
 export { PrevalenceBadge, PrevalenceBadgeCompact } from './PrevalenceBadge';
 export type { PrevalenceData } from './PrevalenceBadge';
 export { PrevalenceScatterPlot } from './PrevalenceScatterPlot';
-export type { PrevalenceScatterPoint, PrevalenceScatterData } from './PrevalenceScatterPlot';
+export { allScatterPoints } from './scatter-helpers';
+export type {
+  PrevalenceScatterArtifactType,
+  PrevalenceScatterPoint,
+  PrevalenceScatterData,
+} from './PrevalenceScatterPlot';
 export { PrevalenceExplorerHeatmap } from './PrevalenceExplorerHeatmap';

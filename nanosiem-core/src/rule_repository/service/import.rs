@@ -214,6 +214,56 @@ pub(crate) struct ExistingImportTarget {
     pub(crate) lookback_minutes: Option<i32>,
 }
 
+impl ExistingImportTarget {
+    pub(crate) fn from_detection_rule(rule: &crate::models::DetectionRule) -> Self {
+        Self {
+            id: rule.id,
+            dataset: rule.dataset.clone(),
+            risk_score: rule.risk_score,
+            severity: Some(format!("{:?}", rule.severity).to_lowercase()),
+            schedule_cron: rule.schedule_cron.clone(),
+            lookback_minutes: rule.lookback_minutes,
+        }
+    }
+}
+
+/// Validate the freshly loaded rule under `acquire_rule_runtime_lock` before a
+/// repository-sync `UPDATE` (P2-3): refuses deleted or concurrently archived rules
+/// with `RuleNotFound`, re-checks promotion capabilities against the locked row,
+/// and re-runs risk-dataset invariants.
+pub(crate) fn validate_locked_import_update_target<'a>(
+    previous_rule: Option<&'a crate::models::DetectionRule>,
+    repo_id: Uuid,
+    path: &str,
+    lifecycle: &ImportLifecycle,
+    grants: &TargetGrants,
+    new_query: &str,
+) -> Result<&'a crate::models::DetectionRule, RuleRepositoryError> {
+    let prev = match previous_rule {
+        Some(r) if !r.archived => r,
+        _ => {
+            return Err(RuleRepositoryError::RuleNotFound {
+                repo_id,
+                path: path.to_string(),
+            });
+        }
+    };
+    let locked_target = ExistingImportTarget::from_detection_rule(prev);
+    if lifecycle.requires_promote_for_update(&locked_target) {
+        grants
+            .ensure(TargetEffect::DetectionPromote)
+            .map_err(|effect| RuleRepositoryError::Forbidden(effect.permission().to_string()))?;
+    }
+    crate::detection::DetectionService::validate_risk_dataset_rule(
+        prev.dataset.as_deref(),
+        new_query,
+        prev.risk_score,
+        true, // imported updates never write risk_modifiers
+    )
+    .map_err(|e| RuleRepositoryError::ConversionFailed(e.to_string()))?;
+    Ok(prev)
+}
+
 /// Severity ordering, mirroring
 /// `nanosiem-api::handlers::detections::crud::severity_rank`.
 pub(crate) fn severity_rank(severity: Severity) -> u8 {
@@ -607,8 +657,35 @@ impl RuleRepositoryService {
                     .map_err(|e| RuleRepositoryError::ConversionFailed(e.to_string()))?;
             }
 
-            // Update the existing rule's query, severity, and metadata
-            sqlx::query(
+            // Serialize read -> update -> version write per rule to prevent concurrent
+            // TOCTOU races on baseline snapshotting with edits, tuning, archive, or reverts.
+            let _runtime_lock = detection_service
+                .acquire_rule_runtime_lock(existing_id)
+                .await
+                .map_err(|e| RuleRepositoryError::DetectionService(e.to_string()))?;
+
+            // Reload and re-validate the target rule under the lock so a concurrent
+            // archive, delete, severity/schedule change, or dataset switch cannot slip
+            // past pre-lock checks or corrupt version history (P2-3).
+            let locked_rule = match detection_service.get_rule(existing_id).await {
+                Ok(rule) => Some(rule),
+                Err(crate::detection::DetectionError::RuleNotFound(_)) => None,
+                Err(e) => return Err(RuleRepositoryError::DetectionService(e.to_string())),
+            };
+            let previous_rule = validate_locked_import_update_target(
+                locked_rule.as_ref(),
+                repo_id,
+                path,
+                &lifecycle,
+                &grants,
+                &new_rule.query,
+            )?;
+            detection_service
+                .validate_rule_query(&new_rule.query, previous_rule.dataset.as_deref())
+                .map_err(|e| RuleRepositoryError::ConversionFailed(e.to_string()))?;
+
+            // Update the existing active rule's query, severity, and metadata
+            let update_res = sqlx::query(
                 r#"
                 UPDATE detection_rules
                 SET query = $2, description = $3, severity = $4,
@@ -616,7 +693,7 @@ impl RuleRepositoryService {
                     schedule_cron = $7, lookback_minutes = $8,
                     tags = $9, source_rule_path = $10,
                     updated_at = NOW()
-                WHERE id = $1
+                WHERE id = $1 AND archived = FALSE
                 "#,
             )
             .bind(existing_id)
@@ -633,9 +710,25 @@ impl RuleRepositoryService {
             .await
             .map_err(map_rule_mitre_write_error)?;
 
-            // Sync next_run_at in case mode/schedule changed
+            // Treat 0 rows affected as stale/archived — skip version history and sync mark.
+            if update_res.rows_affected() == 0 {
+                warn!(
+                    rule_id = %existing_id,
+                    repo_id = %repo_id,
+                    path = %path,
+                    "Repository sync UPDATE affected 0 active rows; skipping version write"
+                );
+                return Err(RuleRepositoryError::RuleNotFound {
+                    repo_id,
+                    path: path.to_string(),
+                });
+            }
+
+            // Sync next_run_at and record version history (seeding v1 baseline if missing)
             if let Ok(rule) = detection_service.get_rule(existing_id).await {
                 detection_service.sync_next_run_at(&rule).await;
+                self.record_repo_sync_version(Some(previous_rule), &rule, user_id)
+                    .await;
             }
 
             // Mark the import record as synced so the row drops out of the
@@ -669,16 +762,27 @@ impl RuleRepositoryService {
                 .map_err(|effect| RuleRepositoryError::Forbidden(effect.permission().to_string()))?;
         }
 
-        // Create the detection rule
-        let detection_rule = detection_service
-            .create_rule_with_mode(new_rule, materialized_view_generator)
-            .await
-            .map_err(|error| match error {
-                crate::detection::DetectionError::InvalidMitreMapping(message) => {
-                    RuleRepositoryError::ConversionFailed(message)
-                }
-                error => RuleRepositoryError::DetectionService(error.to_string()),
-            })?;
+        // Create the detection rule. In zero-ClickHouse `nano/spool` mode
+        // (`skip_materialized_views`), skip ClickHouse MV DDL for `RealTime`
+        // rules — Tier-0 hot-swap compiles and evaluates them natively.
+        let detection_rule = if self.skip_materialized_views {
+            detection_service.create_rule(new_rule).await
+        } else {
+            detection_service
+                .create_rule_with_mode(new_rule, materialized_view_generator)
+                .await
+        }
+        .map_err(|error| match error {
+            crate::detection::DetectionError::InvalidMitreMapping(message) => {
+                RuleRepositoryError::ConversionFailed(message)
+            }
+            error => RuleRepositoryError::DetectionService(error.to_string()),
+        })?;
+
+        // Ensure an initial v1 (`initial_creation`) snapshot exists for the
+        // newly imported rule (no-op if `create_rule*` already seeded it).
+        self.ensure_imported_initial_version(&detection_rule, user_id)
+            .await;
 
         // Set next_run_at so the distributed scheduler picks up the rule immediately
         detection_service.sync_next_run_at(&detection_rule).await;
@@ -915,6 +1019,100 @@ impl RuleRepositoryService {
             Err(e) => Err(RuleRepositoryError::Internal(e.to_string())),
         }
     }
+
+    /// Best-effort seed of `v1` (`initial_creation`) for a newly imported rule.
+    /// No-op when `detection_service.create_rule*` already inserted `v1`.
+    async fn ensure_imported_initial_version(
+        &self,
+        rule: &crate::models::DetectionRule,
+        user_id: Option<Uuid>,
+    ) {
+        use crate::tuning::types::{RuleVersion, VersionChangeReason};
+        use crate::tuning::versions::RuleVersionManager;
+
+        let mut initial = RuleVersion::from_rule(
+            rule,
+            user_id,
+            VersionChangeReason::InitialCreation.to_string(),
+            true,
+            None,
+        );
+        initial.created_at = rule.created_at;
+        if let Err(e) = RuleVersionManager::new(self.pg_pool.clone())
+            .ensure_initial_version(initial)
+            .await
+        {
+            warn!(
+                rule_id = %rule.id,
+                rule_name = %rule.name,
+                error = %e,
+                "Failed to ensure initial v1 version for imported rule"
+            );
+        }
+    }
+
+    /// Best-effort version history recording when a repository sync updates an
+    /// existing rule: if query or synced metadata changed, snapshots `previous`
+    /// as inactive `v1` (`initial_creation`) when missing and inserts a new
+    /// active `repo_sync` version. If nothing changed, ensures `v1` exists.
+    async fn record_repo_sync_version(
+        &self,
+        previous: Option<&crate::models::DetectionRule>,
+        updated: &crate::models::DetectionRule,
+        user_id: Option<Uuid>,
+    ) {
+        use crate::tuning::types::{RuleVersion, VersionChangeReason};
+        use crate::tuning::versions::RuleVersionManager;
+
+        let manager = RuleVersionManager::new(self.pg_pool.clone());
+        let changed = previous.is_none_or(|prev| repo_sync_changed_rule(prev, updated));
+
+        if !changed {
+            let mut initial = RuleVersion::from_rule(
+                updated,
+                user_id,
+                VersionChangeReason::InitialCreation.to_string(),
+                true,
+                None,
+            );
+            initial.created_at = previous.map_or(updated.created_at, |prev| prev.created_at);
+            if let Err(e) = manager.ensure_initial_version(initial).await {
+                warn!(
+                    rule_id = %updated.id,
+                    rule_name = %updated.name,
+                    error = %e,
+                    "Failed to ensure initial v1 version on unchanged repo sync"
+                );
+            }
+            return;
+        }
+
+        let baseline = previous.map(RuleVersion::baseline_from_rule);
+        let version = RuleVersion::from_rule(updated, user_id, "repo_sync", true, None);
+        if let Err(e) = manager.create_version_with_baseline(baseline, version).await {
+            warn!(
+                rule_id = %updated.id,
+                rule_name = %updated.name,
+                error = %e,
+                "Failed to record repo_sync version for updated rule"
+            );
+        }
+    }
+}
+
+/// Whether a repository sync update modified the rule's query or synced metadata.
+pub(crate) fn repo_sync_changed_rule(
+    previous: &crate::models::DetectionRule,
+    updated: &crate::models::DetectionRule,
+) -> bool {
+    previous.query != updated.query
+        || previous.description != updated.description
+        || previous.severity != updated.severity
+        || previous.mitre_tactics != updated.mitre_tactics
+        || previous.mitre_techniques != updated.mitre_techniques
+        || previous.schedule_cron != updated.schedule_cron
+        || previous.lookback_minutes != updated.lookback_minutes
+        || previous.tags != updated.tags
 }
 
 fn map_rule_mitre_write_error(error: sqlx::Error) -> RuleRepositoryError {
@@ -932,5 +1130,188 @@ pub(crate) fn parse_rule_file_detection_mode(value: Option<&str>) -> crate::mode
     match value.map(|v| v.trim().to_ascii_lowercase().replace(['-', '_'], "")) {
         Some(v) if v == "realtime" => crate::models::DetectionMode::RealTime,
         _ => crate::models::DetectionMode::Scheduled,
+    }
+}
+
+#[cfg(test)]
+mod version_sync_tests {
+    use super::*;
+    use crate::models::detection_rule::{AlertMode, DetectionMode, DetectionRule};
+    use chrono::Utc;
+
+    fn sample_rule() -> DetectionRule {
+        DetectionRule {
+            id: Uuid::now_v7(),
+            name: "suspicious_powershell".into(),
+            description: Some("Detects encoded powershell".into()),
+            query: r#"class_uid=1007 process.name="powershell.exe""#.into(),
+            severity: Severity::High,
+            mitre_tactics: vec!["TA0002".into()],
+            mitre_techniques: vec!["T1059.001".into()],
+            schedule_cron: Some("*/5 * * * *".into()),
+            mode: RuleMode::Alerting,
+            narrative: None,
+            reference_url: None,
+            author: None,
+            tags: vec!["nano".into()],
+            ai_generated: false,
+            realtime_enabled: false,
+            detection_mode: DetectionMode::Scheduled,
+            materialized_view_name: None,
+            risk_score: None,
+            risk_entity_field: None,
+            risk_modifiers: sqlx::types::Json(vec![]),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_run_at: None,
+            last_match_at: None,
+            match_count: 0,
+            live_match_count: 0,
+            archived: false,
+            folder: None,
+            ai_triage_hints: sqlx::types::Json(Default::default()),
+            lookback_minutes: Some(15),
+            dataset: None,
+            auto_tuning_enabled: true,
+            auto_tuning_min_confidence: 0.8,
+            auto_tuning_critical: false,
+            auto_tuning_disabled_until: None,
+            case_visibility: "public".into(),
+            case_assigned_group: None,
+            alert_mode: AlertMode::Grouped,
+            next_run_at: None,
+            claimed_by: None,
+            claimed_at: None,
+            playbook_selector_mode: "none".into(),
+            playbook_id: None,
+            source_path: None,
+            source_repo_url: None,
+            kind: "standard".into(),
+            alert_cooldown_minutes: None,
+            consecutive_failures: 0,
+            failing_since: None,
+            last_error: None,
+            last_error_at: None,
+        }
+    }
+
+    #[test]
+    fn repo_sync_changed_rule_detects_query_and_metadata_changes() {
+        let base = sample_rule();
+        assert!(!repo_sync_changed_rule(&base, &base));
+
+        let mut query_changed = base.clone();
+        query_changed.query = r#"class_uid=1007 process.name="pwsh.exe""#.into();
+        assert!(repo_sync_changed_rule(&base, &query_changed));
+
+        let mut severity_changed = base.clone();
+        severity_changed.severity = Severity::Critical;
+        assert!(repo_sync_changed_rule(&base, &severity_changed));
+
+        let mut desc_changed = base.clone();
+        desc_changed.description = Some("Updated description".into());
+        assert!(repo_sync_changed_rule(&base, &desc_changed));
+
+        let mut tags_changed = base.clone();
+        tags_changed.tags.push("windows".into());
+        assert!(repo_sync_changed_rule(&base, &tags_changed));
+
+        let mut cron_changed = base.clone();
+        cron_changed.schedule_cron = Some("*/15 * * * *".into());
+        assert!(repo_sync_changed_rule(&base, &cron_changed));
+
+        let mut lookback_changed = base.clone();
+        lookback_changed.lookback_minutes = Some(30);
+        assert!(repo_sync_changed_rule(&base, &lookback_changed));
+
+        // Non-synced runtime stats alone do not create a spurious repo_sync version.
+        let mut stats_only = base.clone();
+        stats_only.match_count = 42;
+        assert!(!repo_sync_changed_rule(&base, &stats_only));
+    }
+
+    #[test]
+    fn locked_import_update_guard_rejects_archived_missing_and_rechecks_promote_and_risk() {
+        let repo_id = Uuid::now_v7();
+        let path = "rules/powershell.yml";
+        let base = sample_rule();
+        let lifecycle = ImportLifecycle {
+            mode: RuleMode::Alerting,
+            realtime: false,
+            detection_mode: DetectionMode::Scheduled,
+            severity: Severity::High,
+            schedule_cron: base.schedule_cron.clone(),
+            lookback_minutes: base.lookback_minutes,
+        };
+        let edit_only = TargetGrants::from_effects([TargetEffect::DetectionEdit]);
+        let edit_and_promote =
+            TargetGrants::from_effects([TargetEffect::DetectionEdit, TargetEffect::DetectionPromote]);
+
+        // 1. Missing rule (concurrently deleted) -> RuleNotFound
+        assert!(matches!(
+            validate_locked_import_update_target(
+                None,
+                repo_id,
+                path,
+                &lifecycle,
+                &edit_only,
+                &base.query,
+            ),
+            Err(RuleRepositoryError::RuleNotFound { .. })
+        ));
+
+        // 2. Concurrently archived rule -> RuleNotFound (must never update or version archived rows!)
+        let mut archived = base.clone();
+        archived.archived = true;
+        assert!(matches!(
+            validate_locked_import_update_target(
+                Some(&archived),
+                repo_id,
+                path,
+                &lifecycle,
+                &edit_and_promote,
+                &base.query,
+            ),
+            Err(RuleRepositoryError::RuleNotFound { .. })
+        ));
+
+        // 3. Rule upgraded to Critical concurrently -> import to High is now a downgrade requiring promote!
+        let mut upgraded = base.clone();
+        upgraded.severity = Severity::Critical;
+        assert!(matches!(
+            validate_locked_import_update_target(
+                Some(&upgraded),
+                repo_id,
+                path,
+                &lifecycle,
+                &edit_only,
+                &base.query,
+            ),
+            Err(RuleRepositoryError::Forbidden(_))
+        ));
+        assert!(validate_locked_import_update_target(
+            Some(&upgraded),
+            repo_id,
+            path,
+            &lifecycle,
+            &edit_and_promote,
+            &base.query,
+        )
+        .is_ok());
+
+        // 4. Rule moved to `dataset = risk` concurrently while import query has `| risk` -> rejected!
+        let mut risk_rule = base.clone();
+        risk_rule.dataset = Some("risk".into());
+        assert!(matches!(
+            validate_locked_import_update_target(
+                Some(&risk_rule),
+                repo_id,
+                path,
+                &lifecycle,
+                &edit_and_promote,
+                "class_uid=1007 | risk score=50 entity=actor.user.name",
+            ),
+            Err(RuleRepositoryError::ConversionFailed(_))
+        ));
     }
 }

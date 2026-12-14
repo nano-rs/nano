@@ -61,6 +61,38 @@ pub struct IdentityResolveResponse {
     pub title: Option<String>,
 }
 
+/// Apply tenant-scoped GDPR Art. 17 read-time PII redaction to an identity resolution response.
+async fn redact_identity_response(
+    resp: &mut IdentityResolveResponse,
+    tenant_id: Option<&str>,
+) {
+    let Some((_caller_tenant, tombstones, salt)) =
+        crate::load_gdpr_redaction_context(tenant_id).await
+    else {
+        return;
+    };
+    let redact_str = |s: &mut String| {
+        let scrubbed =
+            nanosiem_core::search::external_executor::redact_string(s, &tombstones, salt.as_deref());
+        if scrubbed != *s {
+            *s = scrubbed;
+        }
+    };
+    let redact_opt = |opt: &mut Option<String>| {
+        if let Some(ref mut s) = opt {
+            redact_str(s);
+        }
+    };
+    redact_str(&mut resp.ip);
+    redact_opt(&mut resp.hostname);
+    redact_opt(&mut resp.user);
+    redact_opt(&mut resp.fqdn);
+    redact_opt(&mut resp.display_name);
+    redact_opt(&mut resp.department);
+    redact_opt(&mut resp.email);
+    redact_opt(&mut resp.title);
+}
+
 /// Resolve an IP address to identity context
 ///
 /// GET /api/identity/resolve?ip=10.0.1.42&timestamp=2024-01-15T12:00:00Z
@@ -106,26 +138,78 @@ pub async fn resolve_identity(
     }
 
     // Parse timestamp or default to now
-    let reference_time = if let Some(ref ts) = params.timestamp {
+    let (reference_dt, reference_time) = if let Some(ref ts) = params.timestamp {
         // Validate ISO8601 timestamp
-        if chrono::DateTime::parse_from_rfc3339(ts).is_err() {
-            return Err(SearchError::BadRequest(format!(
-                "Invalid timestamp: {}",
-                ts
-            )));
-        }
-        format!("toDateTime64('{}', 3, 'UTC')", ts)
+        let parsed = chrono::DateTime::parse_from_rfc3339(ts).map_err(|_| {
+            SearchError::BadRequest(format!("Invalid timestamp: {}", ts))
+        })?;
+        (
+            parsed.with_timezone(&chrono::Utc),
+            format!("toDateTime64('{}', 3, 'UTC')", ts),
+        )
     } else {
-        "now64(3)".to_string()
+        (chrono::Utc::now(), "now64(3)".to_string())
     };
 
-    // NAN-1801: fold the viewer's source-scope deny-set into the hand-built SQL.
-    // identity_observations is populated by identity_observations_mv, which
-    // writes `source_type AS source` (clickhouse/init.sql) — the scoped column
-    // HERE is `source`, NOT `source_type`. Filtering on `source_type` would
-    // silently fail OPEN (unknown column never matches the deny predicate).
-    // Empty deny-set → None → byte-identical SQL (back-compat).
+    // NAN-1801: fold the viewer's source-scope deny-set into the query.
     let scope = crate::handlers::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
+
+    // NAN-6084: native `nano_ocsf` identity resolution over nanostore OCSF segments
+    // (+ optional best-effort PG `user_registry` enrichment).
+    if let Some(ref nano) = state.nano_ocsf {
+        if let Some(obs) = nano
+            .resolve_identity_ip_for_tenant(&ip, reference_dt, &scope, caller_tenant.as_deref())
+            .await?
+        {
+            let age_seconds = (reference_dt - obs.observed_at).num_seconds().max(0);
+            let confidence = match age_seconds {
+                s if s < 3600 => "high",
+                s if s < 14400 => "medium",
+                s if s < 86400 => "low",
+                _ => "stale",
+            };
+            let (display_name, department, reg_email, title) = match obs.user.as_deref() {
+                Some(u) => nano.enrich_user_registry_metadata(u).await,
+                None => (None, None, None, None),
+            };
+            let fqdn = obs
+                .hostname
+                .as_deref()
+                .filter(|h| h.contains('.'))
+                .map(str::to_string);
+            let mut resp = IdentityResolveResponse {
+                ip,
+                hostname: obs.hostname,
+                user: obs.user,
+                confidence: confidence.to_string(),
+                observed_at: Some(obs.observed_at.to_rfc3339()),
+                source: obs.source,
+                fqdn,
+                display_name,
+                department,
+                email: reg_email.or(obs.email),
+                title,
+            };
+            redact_identity_response(&mut resp, caller_tenant.as_deref()).await;
+            return Ok(Json(resp));
+        }
+        let mut resp = IdentityResolveResponse {
+            ip,
+            hostname: None,
+            user: None,
+            confidence: "none".to_string(),
+            observed_at: None,
+            source: None,
+            fqdn: None,
+            display_name: None,
+            department: None,
+            email: None,
+            title: None,
+        };
+        redact_identity_response(&mut resp, caller_tenant.as_deref()).await;
+        return Ok(Json(resp));
+    }
     // NAN-5793: bound — the query below binds `scope.deny_set()`.
     let scope_predicate = source_scope_bound_predicate("source", scope.deny_set())
         .map(|pred| format!("\n    AND ({pred})"))
@@ -212,7 +296,7 @@ LIMIT 1"#,
                     .map(|s| s.to_string())
             };
 
-            return Ok(Json(IdentityResolveResponse {
+            let mut resp = IdentityResolveResponse {
                 ip: ip.clone(),
                 hostname: opt_str("hostname"),
                 user: opt_str("user"),
@@ -224,12 +308,14 @@ LIMIT 1"#,
                 department: opt_str("department"),
                 email: opt_str("email"),
                 title: opt_str("title"),
-            }));
+            };
+            redact_identity_response(&mut resp, caller_tenant.as_deref()).await;
+            return Ok(Json(resp));
         }
     }
 
     // No observation found
-    Ok(Json(IdentityResolveResponse {
+    let mut resp = IdentityResolveResponse {
         ip,
         hostname: None,
         user: None,
@@ -241,7 +327,9 @@ LIMIT 1"#,
         department: None,
         email: None,
         title: None,
-    }))
+    };
+    redact_identity_response(&mut resp, caller_tenant.as_deref()).await;
+    Ok(Json(resp))
 }
 
 // ============================================================================

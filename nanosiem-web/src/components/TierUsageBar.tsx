@@ -28,9 +28,9 @@ export function TierUsageBar({ label, current, limit, className }: TierUsageBarP
     : 'bg-emerald-400 dark:bg-emerald-400';
 
   const textColor = percent >= 95
-    ? 'text-red-400'
+    ? 'text-red-700 dark:text-red-400'
     : percent >= 80
-    ? 'text-yellow-400'
+    ? 'text-amber-700 dark:text-yellow-400'
     : 'text-muted-foreground/70';
 
   const tooltipText = percent >= 95

@@ -8,11 +8,10 @@
 // investigation, no AI triage hints. The page is the open-edition analyst
 // inbox — list, filter, ack, close, assign.
 //
-// Backend already exists in `nanosiem-api/src/handlers/alerts.rs`. The TS
-// `BulkAlertRequest` is missing the `user` field the backend bulk endpoint
-// requires, so bulk ack / close fan out to single-call mutations here. That
-// keeps us off the broken bulk path without touching the API client surface
-// shared with other callers.
+// Backend: `nanosiem-api/src/handlers/alerts.rs`. Status, severity, time
+// range, search and the severity-first order all run server-side, paged by
+// "Load more"; bulk acknowledge / close / assign go through
+// `POST /api/alerts/bulk` (100 ids per call).
 //
 // Density per CLAUDE.md UI conventions cookbook:
 //   - 11.5px body / 10.5px mono meta
@@ -20,8 +19,8 @@
 //   - mono on alert id, rule name, event count, timestamps
 //   - severity / status as tone-tinted pills (no big colored backgrounds)
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowDown,
@@ -70,17 +69,32 @@ import { useCapabilities } from '@/hooks/use-capabilities';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
-import type { Alert as ApiAlert, AlertCounts, UserDetail } from '@/lib/api/types';
+import type { Alert as ApiAlert, AlertCounts } from '@/lib/api/types';
 import { cn } from '@/lib/utils';
-import { alertAssigneeLabel, pickableAssignee } from '@/lib/alert-assignee';
+import {
+  alertAssigneeLabel,
+  assigneePickerPlaceholder,
+  pickableAssignee,
+} from '@/lib/alert-assignee';
+import { useAlertAssignees } from '@/hooks/use-alert-assignees';
+import {
+  appendPage,
+  chunkIds,
+  createdAfterFor,
+  hasMoreAlerts,
+  parseAlertsSearchParams,
+  serverSortFor,
+  timeRangeMs,
+  type SeverityFilter,
+  type StatusFilter,
+  type TimeRangeFilter,
+} from './alerts/alertsList';
 import { trailingWindowTitle } from '@/lib/time-range';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { alertActions, alertSummary } from './alerts/alertsPivt';
 import { Term } from '@/components/ui/term';
+import { shortAlertId as shortAlertIdOf } from '@/lib/alert-id';
 
-type StatusFilter = 'all' | 'new' | 'acknowledged' | 'closed';
-type SeverityFilter = 'all' | 'critical' | 'high' | 'medium' | 'low' | 'informational';
-type TimeRangeFilter = '1h' | '24h' | '7d' | '30d' | 'all';
 type SortField = 'created_at' | 'severity' | 'status' | 'rule_name' | 'matched_event_count';
 type SortDirection = 'asc' | 'desc';
 type Disposition = 'true_positive' | 'false_positive' | 'benign';
@@ -152,12 +166,7 @@ function fmtUTC(iso: string): string {
 }
 
 function shortAlertId(id: string): string {
-  // typeids look like alert_<base32>; show alert_<first 6 of suffix>
-  if (id.startsWith('alert_')) {
-    const suffix = id.slice('alert_'.length);
-    return `alert_${suffix.slice(0, 6)}`;
-  }
-  return id.slice(0, 12);
+  return shortAlertIdOf(id);
 }
 
 // NAN-1792: risk notables ride the alert spine with rule_id NULL; the display
@@ -174,28 +183,21 @@ function alertDisplayName(alert: ApiAlert): string {
   return alert.rule_name || 'Unknown rule';
 }
 
-function timeRangeCutoff(range: TimeRangeFilter): number | null {
-  const now = Date.now();
-  switch (range) {
-    case '1h':
-      return now - 1 * 60 * 60 * 1000;
-    case '24h':
-      return now - 24 * 60 * 60 * 1000;
-    case '7d':
-      return now - 7 * 24 * 60 * 60 * 1000;
-    case '30d':
-      return now - 30 * 24 * 60 * 60 * 1000;
-    case 'all':
-    default:
-      return null;
-  }
-}
-
 // NAN-3884: the selector stays relative ("Last 7d"); its resolved window,
 // in the viewer's timezone, is the hover text.
 function timeRangeWindowTitle(range: TimeRangeFilter): string | undefined {
-  const cutoff = timeRangeCutoff(range);
-  return cutoff == null ? undefined : trailingWindowTitle(Date.now() - cutoff);
+  const ms = timeRangeMs(range);
+  return ms == null ? undefined : trailingWindowTitle(ms);
+}
+
+/** Debounce a value (search box → server `q`). */
+function useDebounced<T>(value: T, ms: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return debounced;
 }
 
 export function Alerts() {
@@ -206,14 +208,43 @@ export function Alerts() {
 
   useDocumentTitle('Alerts');
 
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
-  const [timeRangeFilter, setTimeRangeFilter] = useState<TimeRangeFilter>('24h');
+  // Deep links (`/alerts?status=new`, `?severity=high` from the dashboard,
+  // `?selected=<id>` from recent activity) set the initial filters. A linked
+  // status / severity widens the window to all time: the counts that link
+  // here are lifetime totals.
+  const [searchParams] = useSearchParams();
+  const initialUrl = useMemo(() => parseAlertsSearchParams(searchParams), [searchParams]);
+  const linkedFilter = initialUrl.status !== 'all' || initialUrl.severity !== 'all';
+
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialUrl.status);
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>(initialUrl.severity);
+  const [timeRangeFilter, setTimeRangeFilter] = useState<TimeRangeFilter>(
+    initialUrl.range ?? (linkedFilter ? 'all' : '24h'),
+  );
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearch = useDebounced(searchQuery.trim(), 300);
   const [sortField, setSortField] = useState<SortField>('created_at');
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
+  const serverSort = serverSortFor(sortField, sortDirection);
+
+  // A changed URL (in-app link while on /alerts) re-applies its filters.
+  useEffect(() => {
+    setStatusFilter(initialUrl.status);
+    setSeverityFilter(initialUrl.severity);
+    if (initialUrl.range) setTimeRangeFilter(initialUrl.range);
+    else if (initialUrl.status !== 'all' || initialUrl.severity !== 'all') setTimeRangeFilter('all');
+  }, [initialUrl]);
+
+  // `?selected=<id>` opens that alert.
+  useEffect(() => {
+    if (initialUrl.selected) {
+      navigate(`/alerts/${encodeURIComponent(initialUrl.selected)}`, { replace: true });
+    }
+  }, [initialUrl.selected, navigate]);
 
   const [alerts, setAlerts] = useState<ApiAlert[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [counts, setCounts] = useState<AlertCounts | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
@@ -227,10 +258,12 @@ export function Alerts() {
   >(null);
   const [closeDisposition, setCloseDisposition] = useState<Disposition>('true_positive');
 
-  // Assign dialog — opens with a user picker populated from /api/users.
-  const [assignDialog, setAssignDialog] = useState<{ id: string; ruleName?: string } | null>(null);
+  // Assign dialog — a user picker from /api/alerts/assignees. `id: null`
+  // assigns the current selection.
+  const [assignDialog, setAssignDialog] = useState<{ id: string | null; ruleName?: string } | null>(null);
   const [assignTo, setAssignTo] = useState('');
-  const [users, setUsers] = useState<UserDetail[]>([]);
+  const assignees = useAlertAssignees(assignDialog != null);
+  const users = assignees.users;
 
   // NAN-1066: ack/close/assign are open-core triage. Enterprise tenants
   // run the Cases workflow instead — keep the page navigable, hide the
@@ -240,48 +273,70 @@ export function Alerts() {
   const canClose = isOpenCoreTriage && hasPermission('alerts:close');
   const canAssign = isOpenCoreTriage && hasPermission('alerts:assign');
 
-  // NAN-1066: lazy-load active users when the assign dialog opens.
-  useEffect(() => {
-    if (!assignDialog || users.length > 0) return;
-    let cancelled = false;
-    api
-      .listUsers()
-      .then((res) => {
-        if (cancelled) return;
-        setUsers(res.users.filter((u) => u.status === 'active'));
-      })
-      .catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error('Failed to load users for assign picker', err);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [assignDialog, users.length]);
+  // The list request for the current filters at `offset`. Every filter runs
+  // server-side, so paging never hides rows a client filter would drop.
+  const listParams = useCallback(
+    (offset: number, createdAfter: string | undefined): Parameters<typeof api.listAlerts>[0] => ({
+      limit: PAGE_SIZE,
+      offset,
+      // NAN-1541: SIEM alerts view shows ONLY security streams — detections
+      // plus risk notables (NAN-1792). Observability monitor alerts
+      // (metric_monitor/slo/synthetic) live in their own surface.
+      kinds: ['detection', 'risk_notable'],
+      status: statusFilter !== 'all' ? statusFilter : undefined,
+      severity: severityFilter !== 'all' ? severityFilter : undefined,
+      created_after: createdAfter,
+      q: debouncedSearch || undefined,
+      sort: serverSort,
+    }),
+    [statusFilter, severityFilter, debouncedSearch, serverSort],
+  );
 
+  // Drops a slow response for superseded filters.
+  const fetchSeq = useRef(0);
+  // The time window is fixed when the first page loads, so "Load more" pages
+  // through the same window instead of one that slid forward meanwhile.
+  const windowStart = useRef<string | undefined>(undefined);
   const fetchAlerts = useCallback(async () => {
+    const seq = ++fetchSeq.current;
     try {
       setIsLoading(true);
       setError(null);
-      const params: Parameters<typeof api.listAlerts>[0] = {
-        limit: PAGE_SIZE,
-        // NAN-1541: SIEM alerts view shows ONLY security streams — detections
-        // plus risk notables (NAN-1792). Observability monitor alerts
-        // (metric_monitor/slo/synthetic) live in their own surface.
-        kinds: ['detection', 'risk_notable'],
-      };
-      if (statusFilter !== 'all') params.status = statusFilter;
-      if (severityFilter !== 'all') params.severity = severityFilter;
-      const data = await api.listAlerts(params);
-      setAlerts(Array.isArray(data) ? data : []);
+      windowStart.current = createdAfterFor(timeRangeFilter);
+      const { alerts: rows, truncated } = await api.listAlertsPage(listParams(0, windowStart.current));
+      if (seq !== fetchSeq.current) return;
+      setAlerts(rows);
+      setHasMore(hasMoreAlerts(rows.length, PAGE_SIZE, truncated));
     } catch (err) {
+      if (seq !== fetchSeq.current) return;
       setError(err as Error);
       // eslint-disable-next-line no-console
       console.error('Failed to fetch alerts:', err);
     } finally {
-      setIsLoading(false);
+      if (seq === fetchSeq.current) setIsLoading(false);
     }
-  }, [statusFilter, severityFilter]);
+  }, [listParams, timeRangeFilter]);
+
+  const loadMore = useCallback(async () => {
+    const seq = fetchSeq.current;
+    setLoadingMore(true);
+    try {
+      const { alerts: rows, truncated } = await api.listAlertsPage(listParams(alerts.length, windowStart.current));
+      if (seq !== fetchSeq.current) return;
+      setAlerts((prev) => appendPage(prev, rows));
+      setHasMore(hasMoreAlerts(rows.length, PAGE_SIZE, truncated));
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('Failed to load more alerts:', err);
+      toast({
+        title: 'Could not load more alerts',
+        description: err instanceof Error ? err.message : undefined,
+        variant: 'destructive',
+      });
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [alerts.length, listParams, toast]);
 
   const fetchCounts = useCallback(async () => {
     try {
@@ -311,24 +366,11 @@ export function Alerts() {
     fetchCounts();
   }, [fetchAlerts, fetchCounts]);
 
+  // Filters ran server-side; this only orders the loaded rows by the
+  // clicked column.
   const filteredAlerts = useMemo(() => {
-    const cutoff = timeRangeCutoff(timeRangeFilter);
-    const q = searchQuery.trim().toLowerCase();
-    let out = alerts;
-    if (cutoff != null) {
-      out = out.filter((a) => {
-        const ts = new Date(a.created_at).getTime();
-        return Number.isFinite(ts) && ts >= cutoff;
-      });
-    }
-    if (q.length > 0) {
-      out = out.filter((a) => {
-        const name = alertDisplayName(a).toLowerCase();
-        return name.includes(q) || a.id.toLowerCase().includes(q);
-      });
-    }
     const dir = sortDirection === 'asc' ? 1 : -1;
-    out = [...out].sort((a, b) => {
+    return [...alerts].sort((a, b) => {
       switch (sortField) {
         case 'severity':
           return ((SEVERITY_ORDER[a.severity] ?? 99) - (SEVERITY_ORDER[b.severity] ?? 99)) * dir;
@@ -350,8 +392,7 @@ export function Alerts() {
         }
       }
     });
-    return out;
-  }, [alerts, timeRangeFilter, searchQuery, sortField, sortDirection]);
+  }, [alerts, sortField, sortDirection]);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -420,19 +461,61 @@ export function Alerts() {
     [runOnIds],
   );
 
+  // Bulk actions go through POST /api/alerts/bulk, 100 ids per call.
+  const runBulk = useCallback(
+    async (
+      ids: string[],
+      request: Omit<Parameters<typeof api.bulkAlerts>[0], 'alert_ids'>,
+      verb: string,
+    ) => {
+      if (ids.length === 0) return;
+      setActionBusy(true);
+      let affected = 0;
+      let failedChunks = 0;
+      for (const chunk of chunkIds(ids)) {
+        try {
+          const res = await api.bulkAlerts({ ...request, alert_ids: chunk });
+          affected += res?.affected ?? 0;
+        } catch (err) {
+          failedChunks += 1;
+          // eslint-disable-next-line no-console
+          console.error(`${verb} failed for ${chunk.length} alerts:`, err);
+        }
+      }
+      const noun = (n: number) => `alert${n === 1 ? '' : 's'}`;
+      if (failedChunks > 0) {
+        toast({
+          title: `${verb} ${affected} of ${ids.length} ${noun(ids.length)}; some requests failed`,
+          variant: 'destructive',
+        });
+      } else if (affected < ids.length) {
+        toast({
+          title: `${verb} ${affected} of ${ids.length} ${noun(ids.length)}`,
+          description: 'The rest were already in that state or are not visible to you.',
+        });
+      } else {
+        toast({ title: `${verb} ${affected} ${noun(affected)}` });
+      }
+      setSelected(new Set());
+      setActionBusy(false);
+      refetch();
+    },
+    [refetch, toast],
+  );
+
   const acknowledgeBulk = useCallback(async () => {
-    await runOnIds(Array.from(selected), (i) => api.acknowledgeAlert(i), 'Acknowledged');
-  }, [runOnIds, selected]);
+    await runBulk(Array.from(selected), { action: 'acknowledge' }, 'Acknowledged');
+  }, [runBulk, selected]);
 
   const closeBulk = useCallback(async () => {
     const ids = closeDialog?.id ? [closeDialog.id] : Array.from(selected);
     setCloseDialog(null);
-    await runOnIds(
-      ids,
-      (i) => api.closeAlert(i, { disposition: closeDisposition }),
-      'Closed',
-    );
-  }, [closeDialog, closeDisposition, runOnIds, selected]);
+    if (ids.length === 1) {
+      await runOnIds(ids, (i) => api.closeAlert(i, { disposition: closeDisposition }), 'Closed');
+      return;
+    }
+    await runBulk(ids, { action: 'close', disposition: closeDisposition }, 'Closed');
+  }, [closeDialog, closeDisposition, runBulk, runOnIds, selected]);
 
   // NAN-5774: the picker lists active users only. A current assignee who is
   // not among them (a deleted user) is never preselected, shown raw, or
@@ -446,9 +529,17 @@ export function Alerts() {
       return;
     }
     const assignee = users.find((u) => u.id === pickedAssignee);
-    const displayName = assignee?.name ?? 'the analyst';
+    const displayName = assignee?.display_name ?? 'the analyst';
     setAssignDialog(null);
     setAssignTo('');
+    if (target.id == null) {
+      await runBulk(
+        Array.from(selected),
+        { action: 'assign', assigned_to: pickedAssignee },
+        `Assigned to ${displayName}:`,
+      );
+      return;
+    }
     setActionBusy(true);
     try {
       await api.assignAlert(target.id, pickedAssignee);
@@ -461,7 +552,7 @@ export function Alerts() {
     } finally {
       setActionBusy(false);
     }
-  }, [assignDialog, pickedAssignee, refetch, toast, users]);
+  }, [assignDialog, pickedAssignee, refetch, runBulk, selected, toast, users]);
 
   const selectionCount = selected.size;
 
@@ -513,7 +604,7 @@ export function Alerts() {
       pageKey: 'alerts',
       title: 'Alerts',
       facts: [
-        { label: 'showing', value: `${filteredAlerts.length} of ${alerts.length}` },
+        { label: 'showing', value: `${alerts.length}${hasMore ? '+' : ''}` },
         { label: 'filters', value: `${statusFilter} · ${severityFilter} · ${timeRangeFilter}` },
         ...(selected.size > 0 ? [{ label: 'selected', value: String(selected.size) }] : []),
       ],
@@ -530,7 +621,7 @@ export function Alerts() {
   // NAN-1066: only render selection UI when at least one bulk action is
   // available. In enterprise (cases-mode) all three are hidden, so the
   // checkboxes + bulk bar collapse and the table stays read-only.
-  const showSelection = canAck || canClose;
+  const showSelection = canAck || canClose || canAssign;
   const showBulkBar = showSelection && selectionCount > 0;
 
   return (
@@ -672,8 +763,8 @@ export function Alerts() {
         </Select>
         <div className="flex-1" />
         <div data-testid="alerts-shown-count" className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-          {filteredAlerts.length.toLocaleString()}
-          {filteredAlerts.length !== alerts.length ? ` of ${alerts.length.toLocaleString()}` : ''} shown
+          {alerts.length.toLocaleString()}
+          {hasMore ? '+' : ''} shown
         </div>
       </div>
 
@@ -706,6 +797,22 @@ export function Alerts() {
             >
               <CircleCheck className=" h-3 w-3" />
               Close…
+            </Button>
+          )}
+          {canAssign && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={actionBusy}
+              data-testid="alerts-bulk-assign"
+              onClick={() => {
+                setAssignDialog({ id: null });
+                setAssignTo('');
+              }}
+              className="h-7 border-border text-[11px]"
+            >
+              <UserPlus className=" h-3 w-3" />
+              Assign…
             </Button>
           )}
           <div className="flex-1" />
@@ -936,6 +1043,21 @@ export function Alerts() {
               )}
             </TableBody>
           </Table>
+          {hasMore && (
+            <div className="flex items-center justify-center border-t border-border py-2">
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="alerts-load-more"
+                onClick={loadMore}
+                disabled={loadingMore}
+                className="h-7 border-border text-[11px]"
+              >
+                {loadingMore ? <LoadingIcon className="h-3 w-3" /> : null}
+                Load more
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -985,7 +1107,11 @@ export function Alerts() {
       <Dialog open={assignDialog != null} onOpenChange={(o) => !o && setAssignDialog(null)}>
         <DialogContent className="sm:max-w-[400px]">
           <DialogHeader>
-            <DialogTitle className="text-[14px]">Assign alert</DialogTitle>
+            <DialogTitle className="text-[14px]">
+              {assignDialog && assignDialog.id == null
+                ? `Assign ${selectionCount} alert${selectionCount === 1 ? '' : 's'}`
+                : 'Assign alert'}
+            </DialogTitle>
             <DialogDescription className="text-[11.5px]">
               {assignDialog?.ruleName ? (
                 <span className="font-mono">{assignDialog.ruleName}</span>
@@ -996,21 +1122,47 @@ export function Alerts() {
           </DialogHeader>
           <div className="space-y-2 py-2">
             <Label htmlFor="assign-to" className="text-[11.5px]">Assignee</Label>
-            <Select value={pickedAssignee} onValueChange={setAssignTo}>
+            <Select
+              value={pickedAssignee}
+              onValueChange={setAssignTo}
+              disabled={assignees.loading || users.length === 0}
+            >
               <SelectTrigger id="assign-to" className="h-8 text-[11.5px]">
-                <SelectValue placeholder={users.length === 0 ? 'Loading users…' : 'Select an analyst'} />
+                <SelectValue
+                  placeholder={assigneePickerPlaceholder({
+                    loading: assignees.loading,
+                    error: assignees.error != null,
+                    count: users.length,
+                  })}
+                />
               </SelectTrigger>
               <SelectContent>
                 {users.map((u) => (
                   <SelectItem key={u.id} value={u.id} className="text-[11.5px]">
-                    {u.name}
+                    {u.display_name}
                     <span className="ml-2 text-muted-foreground font-mono text-[10.5px]">
-                      {u.email}
+                      {u.username}
                     </span>
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {assignees.error && (
+              <div
+                role="alert"
+                data-testid="assign-users-error"
+                className="flex items-center gap-2 text-[11px] text-destructive"
+              >
+                <span>Could not load users: {assignees.error}</span>
+                <button
+                  type="button"
+                  onClick={assignees.retry}
+                  className="font-mono text-[10.5px] underline underline-offset-2 hover:text-foreground"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
           </div>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setAssignDialog(null)} className="h-8 text-[11.5px]">

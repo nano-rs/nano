@@ -92,14 +92,20 @@ export function MarketplacePageShell<Filter extends string>({
     .sort()
     .at(-1);
 
-  // Hotkeys: ⌘K focus search, Esc clear search, "/" focus search.
+  // Hotkey: "/" focuses the Marketplace filter input when not typing in an
+  // editable control. Leave ⌘K/Ctrl+K uncaptured so global CommandPalette owns it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const isInput = (e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA';
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        document.getElementById('marketplace-search')?.focus();
-      } else if (e.key === '/' && !isInput) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isEditable =
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable === true ||
+        Boolean(target?.closest?.('.cm-editor'));
+      if (e.key === '/' && !isEditable) {
         e.preventDefault();
         document.getElementById('marketplace-search')?.focus();
       }
@@ -259,7 +265,7 @@ export function MarketplacePageShell<Filter extends string>({
         <span className="mx-2 text-muted-foreground/40">·</span>
         new integrations install in <span className="text-foreground px-1">~ 8s</span>
         <span className="flex-1" />
-        <span>⌘K search · / search</span>
+        <span>/ search</span>
       </div>
 
       {overlays}

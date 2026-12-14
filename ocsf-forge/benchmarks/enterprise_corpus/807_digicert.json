@@ -1,0 +1,25 @@
+{
+  "id": "digicert",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Digicert",
+  "description": "Google SecOps [DIGICERT] (JSON) — DigiCert CertCentral JSON certificate lifecycle and PKI audit logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"dc-8801\",\"timestamp\":\"2026-11-15T08:10:00Z\",\"event_type\":\"certificate_issued\",\"actor\":\"alice@corp.example\",\"source_ip\":\"198.51.100.11\",\"order_id\":9940110,\"certificate_id\":8830110,\"common_name\":\"api.corp.example\",\"product\":\"Secure Site OV SSL\",\"validity_days\":397,\"serial_number\":\"0A1B2C3D4E5F60718290\",\"status\":\"issued\"}",
+    "{\"event_id\":\"dc-8802\",\"timestamp\":\"2026-11-15T08:15:00Z\",\"event_type\":\"certificate_renewed\",\"actor\":\"bob@corp.example\",\"source_ip\":\"198.51.100.12\",\"order_id\":9940111,\"certificate_id\":8830111,\"common_name\":\"portal.corp.example\",\"product\":\"Secure Site EV SSL\",\"validity_days\":397,\"serial_number\":\"0A1B2C3D4E5F60718291\",\"status\":\"issued\"}",
+    "{\"event_id\":\"dc-8803\",\"timestamp\":\"2026-11-15T08:20:00Z\",\"event_type\":\"certificate_revoked\",\"actor\":\"carol@corp.example\",\"source_ip\":\"198.51.100.13\",\"order_id\":9940112,\"certificate_id\":8830112,\"common_name\":\"legacy-vpn.corp.example\",\"product\":\"Secure Site OV SSL\",\"validity_days\":0,\"serial_number\":\"0A1B2C3D4E5F60718292\",\"status\":\"revoked\"}",
+    "{\"event_id\":\"dc-8804\",\"timestamp\":\"2026-11-15T08:25:00Z\",\"event_type\":\"order_approved\",\"actor\":\"dave@corp.example\",\"source_ip\":\"198.51.100.14\",\"order_id\":9940113,\"certificate_id\":8830113,\"common_name\":\"auth.corp.example\",\"product\":\"Secure Site Wildcard\",\"validity_days\":397,\"serial_number\":\"0A1B2C3D4E5F60718293\",\"status\":\"approved\"}",
+    "{\"event_id\":\"dc-8805\",\"timestamp\":\"2026-11-15T08:30:00Z\",\"event_type\":\"certificate_reissued\",\"actor\":\"eve@corp.example\",\"source_ip\":\"198.51.100.15\",\"order_id\":9940114,\"certificate_id\":8830114,\"common_name\":\"mail.corp.example\",\"product\":\"Secure Site OV SSL\",\"validity_days\":365,\"serial_number\":\"0A1B2C3D4E5F60718294\",\"status\":\"issued\"}",
+    "{\"event_id\":\"dc-8806\",\"timestamp\":\"2026-11-15T08:35:00Z\",\"event_type\":\"user_login\",\"actor\":\"frank@corp.example\",\"source_ip\":\"198.51.100.16\",\"order_id\":9940115,\"certificate_id\":8830115,\"common_name\":\"certcentral.corp.example\",\"product\":\"Admin Console\",\"validity_days\":0,\"serial_number\":\"0A1B2C3D4E5F60718295\",\"status\":\"success\"}",
+    "{\"event_id\":\"dc-8807\",\"timestamp\":\"2026-11-15T08:40:00Z\",\"event_type\":\"domain_validated\",\"actor\":\"grace@corp.example\",\"source_ip\":\"198.51.100.17\",\"order_id\":9940116,\"certificate_id\":8830116,\"common_name\":\"payments.corp.example\",\"product\":\"DCV Check\",\"validity_days\":0,\"serial_number\":\"0A1B2C3D4E5F60718296\",\"status\":\"validated\"}"
+  ]
+}

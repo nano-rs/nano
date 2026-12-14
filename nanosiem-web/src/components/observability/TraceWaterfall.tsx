@@ -18,6 +18,7 @@ import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
+  AlertTriangle,
   GitBranch,
   CornerDownRight,
   X,
@@ -38,11 +39,13 @@ const TRACE_LOGS_PAD_MS = 10 * 60 * 1000;
 
 // Build the trace→logs pivot URL, centered on the trace's own time window so the
 // analyst lands on the correlated logs rather than the search's default preset.
-// Falls back to a window-less `q=` pivot when the spans carry no usable
-// timestamps (traceStartMs === 0), matching the "don't fabricate a window" rule.
-function buildTraceLogsHref(traceId: string, traceStartMs: number, durMs: number): string {
+// Normalizes the trace ID to lowercase, escapes quotes/backslashes, and matches
+// both `trace_id` and OCSF `metadata.correlation_uid`.
+export function buildTraceLogsHref(traceId: string, traceStartMs: number, durMs: number): string {
+  const normalized = traceId.trim().toLowerCase();
+  const escaped = normalized.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const params = new URLSearchParams();
-  params.set('q', `trace_id="${traceId}"`);
+  params.set('q', `trace_id="${escaped}" OR metadata.correlation_uid="${escaped}"`);
   if (Number.isFinite(traceStartMs) && traceStartMs > 0) {
     const startMs = traceStartMs - TRACE_LOGS_PAD_MS;
     const endMs = traceStartMs + (Number.isFinite(durMs) ? Math.max(durMs, 0) : 0) + TRACE_LOGS_PAD_MS;
@@ -50,6 +53,78 @@ function buildTraceLogsHref(traceId: string, traceStartMs: number, durMs: number
     params.set('end', new Date(endMs).toISOString());
   }
   return `/search#${params.toString()}`;
+}
+
+/** Render scalar or nested JSON attribute values cleanly without `[object Object]`. */
+export function formatAttrValue(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export interface ParsedSpanEvent {
+  name: string;
+  timestamp?: string;
+  attributes: Array<[string, string]>;
+}
+
+/** Parse OTel span events (JSON string on nanostore or structured array on ClickHouse). */
+export function parseSpanEvents(raw: OtelSpan['events']): ParsedSpanEvent[] {
+  if (!raw) return [];
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '[]') return [];
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: ParsedSpanEvent[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'event';
+    let timestamp: string | undefined;
+    if (typeof rec.timestamp === 'string' && rec.timestamp) {
+      timestamp = rec.timestamp;
+    } else if (typeof rec.timeUnixNano === 'string' || typeof rec.timeUnixNano === 'number') {
+      const ns = Number(rec.timeUnixNano);
+      if (Number.isFinite(ns) && ns > 0) timestamp = new Date(ns / 1e6).toISOString();
+    } else if (typeof rec.time_unix_nano === 'string' || typeof rec.time_unix_nano === 'number') {
+      const ns = Number(rec.time_unix_nano);
+      if (Number.isFinite(ns) && ns > 0) timestamp = new Date(ns / 1e6).toISOString();
+    }
+    const attrs: Array<[string, string]> = [];
+    const rawAttrs = rec.attributes;
+    if (Array.isArray(rawAttrs)) {
+      for (const a of rawAttrs) {
+        if (!a || typeof a !== 'object') continue;
+        const ao = a as Record<string, unknown>;
+        const k = typeof ao.key === 'string' ? ao.key : undefined;
+        if (!k) continue;
+        const vObj = ao.value as Record<string, unknown> | undefined;
+        const v =
+          vObj && typeof vObj === 'object'
+            ? (vObj.stringValue ?? vObj.intValue ?? vObj.doubleValue ?? vObj.boolValue ?? vObj)
+            : ao.value;
+        attrs.push([k, formatAttrValue(v)]);
+      }
+    } else if (rawAttrs && typeof rawAttrs === 'object') {
+      for (const [k, v] of Object.entries(rawAttrs as Record<string, unknown>)) {
+        attrs.push([k, formatAttrValue(v)]);
+      }
+    }
+    out.push({ name, timestamp, attributes: attrs });
+  }
+  return out;
 }
 
 // Span-kind → short tag tone (mirrors the design's SPAN_KIND_TONE).
@@ -196,6 +271,7 @@ function SpanDrawer({
   ];
   const attrEntries = Object.entries(span.attributes ?? {});
   const resEntries = Object.entries(span.resource_attributes ?? {});
+  const spanEvents = parseSpanEvents(span.events);
 
   return (
     <div className="w-[320px] shrink-0 border-l border-border bg-card flex flex-col min-h-0">
@@ -256,7 +332,7 @@ function SpanDrawer({
                 <span className="font-mono text-[11px] text-fg-3 w-[120px] shrink-0 break-all">
                   {k}
                 </span>
-                <span className="font-mono text-[11px] text-foreground break-all">{String(v)}</span>
+                <span className="font-mono text-[11px] text-foreground break-all">{formatAttrValue(v)}</span>
               </div>
             ))}
           </>
@@ -272,9 +348,59 @@ function SpanDrawer({
                 <span className="font-mono text-[11px] text-fg-3 w-[120px] shrink-0 break-all">
                   {k}
                 </span>
-                <span className="font-mono text-[11px] text-fg-2 break-all">{String(v)}</span>
+                <span className="font-mono text-[11px] text-fg-2 break-all">{formatAttrValue(v)}</span>
               </div>
             ))}
+          </>
+        )}
+
+        {spanEvents.length > 0 && (
+          <>
+            <div className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-fg-4 mt-3 mb-1.5">
+              Events ({spanEvents.length})
+            </div>
+            <div className="flex flex-col gap-2">
+              {spanEvents.map((ev, idx) => {
+                const isExc = ev.name.toLowerCase().includes('exception');
+                return (
+                  <div
+                    key={`${ev.name}-${idx}`}
+                    className={cn(
+                      'rounded-md border p-2',
+                      isExc ? 'border-danger/30 bg-danger/8' : 'border-border bg-foreground/[0.02]'
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span
+                        className={cn(
+                          'font-mono text-[10.5px] font-semibold truncate',
+                          isExc ? 'text-danger' : 'text-foreground'
+                        )}
+                      >
+                        {ev.name}
+                      </span>
+                      {ev.timestamp && (
+                        <span className="font-mono text-[9.5px] text-fg-4 shrink-0">
+                          {ev.timestamp.slice(11, 23)}Z
+                        </span>
+                      )}
+                    </div>
+                    {ev.attributes.map(([k, v]) => (
+                      <div key={k} className="py-0.5 text-[10.5px] font-mono">
+                        <span className="text-fg-3">{k}: </span>
+                        {v.includes('\n') ? (
+                          <pre className="mt-0.5 whitespace-pre-wrap break-all text-[10px] text-fg-2 bg-background/60 rounded p-1.5 max-h-40 overflow-auto">
+                            {v}
+                          </pre>
+                        ) : (
+                          <span className="text-fg-2 break-all">{v}</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
           </>
         )}
 
@@ -310,6 +436,8 @@ function SpanDrawer({
 export interface TraceWaterfallProps {
   traceId: string;
   spans: OtelSpan[];
+  /** True when the backend capped the returned span list (TraceResponse.truncated). */
+  truncated?: boolean;
   onBack: () => void;
   /**
    * Back-button label. Defaults to "Traces" for the in-console Traces tab; the
@@ -325,7 +453,14 @@ export interface TraceWaterfallProps {
   cacheNotice?: ReactNode;
 }
 
-export function TraceWaterfall({ traceId, spans, onBack, backLabel = 'Traces', cacheNotice }: TraceWaterfallProps) {
+export function TraceWaterfall({
+  traceId,
+  spans,
+  truncated = false,
+  onBack,
+  backLabel = 'Traces',
+  cacheNotice,
+}: TraceWaterfallProps) {
   const [sel, setSel] = useState<OtelSpan | null>(null);
   const { rows, durMs, traceStartMs } = useMemo(() => layout(spans), [spans]);
 
@@ -401,6 +536,19 @@ export function TraceWaterfall({ traceId, spans, onBack, backLabel = 'Traces', c
         </div>
       </div>
 
+      {/* truncation banner */}
+      {truncated && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3.5 py-2 text-[11.5px] text-warn"
+        >
+          <AlertTriangle className="w-[14px] h-[14px] shrink-0" />
+          <span>
+            Trace truncated — showing the first {spans.length.toLocaleString()} spans. Additional spans in this trace were omitted.
+          </span>
+        </div>
+      )}
+
       {/* waterfall + drawer */}
       <div className="rounded-lg border border-border bg-card overflow-hidden flex min-h-0">
         <div className="flex-1 min-w-0 flex flex-col">
@@ -416,8 +564,8 @@ export function TraceWaterfall({ traceId, spans, onBack, backLabel = 'Traces', c
             </div>
           ) : (
             rows.map(({ span, depth, startMs, durMs: spanDur }) => {
-              const leftPct = (startMs / durMs) * 100;
-              const widthPct = Math.max(1.5, (spanDur / durMs) * 100);
+              const leftPct = Math.min(100, Math.max(0, (startMs / durMs) * 100));
+              const widthPct = Math.min(100 - leftPct, Math.max(1.5, (spanDur / durMs) * 100));
               const isError = span.status_code === 'ERROR';
               const active = sel?.span_id === span.span_id;
               const labelRight = leftPct + widthPct > 80;

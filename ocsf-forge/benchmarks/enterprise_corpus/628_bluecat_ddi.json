@@ -1,0 +1,23 @@
+{
+  "id": "bluecat_ddi",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Bluecat DDI",
+  "description": "Google SecOps [BLUECAT_DDI] (SYSLOG) — BlueCat Address Manager / BDDS DNS and DHCP syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003,
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 08:10:05 bdds-01.corp.internal named[2104]: client 10.24.5.12#51234 (app.corp.internal): view internal: query: app.corp.internal IN A + (10.24.0.10)",
+    "<134>Nov 15 08:10:18 bdds-01.corp.internal dhcpd[2190]: DHCPACK on 10.24.8.44 to 00:50:56:8a:11:22 (laptop-044) via eth0",
+    "<134>Nov 15 08:11:02 bdds-01.corp.internal named[2104]: client 10.24.5.19#54901 (portal.vendor.example): view internal: query: portal.vendor.example IN AAAA +E (10.24.0.10)",
+    "<134>Nov 15 08:11:44 bdds-01.corp.internal dhcpd[2190]: DHCPREQUEST for 10.24.8.45 (10.24.0.10) from 00:50:56:8a:11:25 (laptop-045) via eth0",
+    "<134>Nov 15 08:12:15 bdds-01.corp.internal named[2104]: client 10.24.7.31#61022 (suspicious-c2.bad.example): view internal: rpz QNAME NXDOMAIN rewrite suspicious-c2.bad.example/A/IN via base.rpz.corp.internal",
+    "<134>Nov 15 08:13:09 bdds-01.corp.internal dhcpd[2190]: DHCPRELEASE of 10.24.8.41 from 00:50:56:8a:11:21 (laptop-041) via eth0 (found)",
+    "<134>Nov 15 08:14:20 bdds-01.corp.internal named[2104]: client 10.24.6.88#49812 (mx.partner.example): view internal: query: mx.partner.example IN MX + (10.24.0.10)"
+  ]
+}

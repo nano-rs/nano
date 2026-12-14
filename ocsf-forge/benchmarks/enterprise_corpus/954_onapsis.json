@@ -1,0 +1,26 @@
+{
+  "id": "onapsis",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Onapsis",
+  "description": "Google SecOps [ONAPSIS] (JSON , SYSLOG , KV) — Onapsis Platform SAP threat detection, vulnerability assessment, and code security JSON alerts",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    2002,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"event_id\":\"ona-20261116-01\",\"timestamp\":\"2026-11-16T10:15:11Z\",\"module\":\"Defend\",\"severity\":\"Critical\",\"alarm_name\":\"SAP RFC Gateway Unauthorized Program Execution\",\"alarm_code\":\"SAP-GW-004\",\"sap_system\":\"PRD\",\"sap_sid\":\"S4P\",\"sap_client\":\"100\",\"hostname\":\"sap-s4p-app01.corp.internal\",\"host_ip\":\"10.35.1.11\",\"source_ip\":\"10.22.4.88\",\"username\":\"RFC_EXT_USR\",\"tcode\":\"SM49\",\"cve\":\"CVE-2026-20911\",\"mitre_technique\":\"T1190\",\"status\":\"Open\",\"description\":\"Onapsis Defend: SAP RFC Gateway Unauthorized Program Execution on S4P (sap-s4p-app01.corp.internal) by RFC_EXT_USR\"}",
+    "{\"event_id\":\"ona-20261116-02\",\"timestamp\":\"2026-11-16T10:23:44Z\",\"module\":\"Defend\",\"severity\":\"High\",\"alarm_name\":\"Critical Profile SAP_ALL Assigned Outside Change Window\",\"alarm_code\":\"SAP-IAM-019\",\"sap_system\":\"PRD\",\"sap_sid\":\"S4P\",\"sap_client\":\"100\",\"hostname\":\"sap-s4p-app01.corp.internal\",\"host_ip\":\"10.35.1.11\",\"source_ip\":\"10.10.4.22\",\"username\":\"BASIS_ADM\",\"tcode\":\"SU01\",\"cve\":\"\",\"mitre_technique\":\"T1098\",\"status\":\"Open\",\"description\":\"Onapsis Defend: Critical Profile SAP_ALL Assigned Outside Change Window on S4P (sap-s4p-app01.corp.internal) by BASIS_ADM\"}",
+    "{\"event_id\":\"ona-20261116-03\",\"timestamp\":\"2026-11-16T10:32:09Z\",\"module\":\"Defend\",\"severity\":\"Critical\",\"alarm_name\":\"Suspicious ABAP Debug Replace in Production\",\"alarm_code\":\"SAP-ABAP-007\",\"sap_system\":\"PRD\",\"sap_sid\":\"ECC\",\"sap_client\":\"200\",\"hostname\":\"sap-ecc-01.corp.internal\",\"host_ip\":\"10.35.2.11\",\"source_ip\":\"10.20.8.14\",\"username\":\"DEV_TEMP02\",\"tcode\":\"SE38\",\"cve\":\"\",\"mitre_technique\":\"T1562\",\"status\":\"Open\",\"description\":\"Onapsis Defend: Suspicious ABAP Debug Replace in Production on ECC (sap-ecc-01.corp.internal) by DEV_TEMP02\"}",
+    "{\"event_id\":\"ona-20261116-04\",\"timestamp\":\"2026-11-16T10:40:51Z\",\"module\":\"Assess\",\"severity\":\"Critical\",\"alarm_name\":\"Unpatched SAP NetWeaver ICM Request Smuggling\",\"alarm_code\":\"SAP-VULN-102\",\"sap_system\":\"PRD\",\"sap_sid\":\"S4P\",\"sap_client\":\"100\",\"hostname\":\"sap-s4p-web01.corp.internal\",\"host_ip\":\"10.35.1.21\",\"source_ip\":\"10.35.1.21\",\"username\":\"SYSTEM\",\"tcode\":\"SMICM\",\"cve\":\"CVE-2026-21304\",\"mitre_technique\":\"T1190\",\"status\":\"Open\",\"description\":\"Onapsis Assess: Unpatched SAP NetWeaver ICM Request Smuggling on S4P (sap-s4p-web01.corp.internal) by SYSTEM\"}",
+    "{\"event_id\":\"ona-20261116-05\",\"timestamp\":\"2026-11-16T10:49:18Z\",\"module\":\"Defend\",\"severity\":\"High\",\"alarm_name\":\"Mass Extraction of USR02 Password Hashes via RFC_READ_TABLE\",\"alarm_code\":\"SAP-EXFIL-003\",\"sap_system\":\"PRD\",\"sap_sid\":\"S4P\",\"sap_client\":\"100\",\"hostname\":\"sap-s4p-app02.corp.internal\",\"host_ip\":\"10.35.1.12\",\"source_ip\":\"10.24.3.71\",\"username\":\"SVC_BI_RFC\",\"tcode\":\"SE16\",\"cve\":\"\",\"mitre_technique\":\"T1003\",\"status\":\"Open\",\"description\":\"Onapsis Defend: Mass Extraction of USR02 Password Hashes via RFC_READ_TABLE on S4P (sap-s4p-app02.corp.internal) by SVC_BI_RFC\"}",
+    "{\"event_id\":\"ona-20261116-06\",\"timestamp\":\"2026-11-16T10:57:40Z\",\"module\":\"Defend\",\"severity\":\"Medium\",\"alarm_name\":\"SAP Security Audit Log Disabled Temporarily\",\"alarm_code\":\"SAP-AUD-001\",\"sap_system\":\"PRD\",\"sap_sid\":\"ECC\",\"sap_client\":\"200\",\"hostname\":\"sap-ecc-01.corp.internal\",\"host_ip\":\"10.35.2.11\",\"source_ip\":\"10.10.2.19\",\"username\":\"SAP_BASIS\",\"tcode\":\"SM19\",\"cve\":\"\",\"mitre_technique\":\"T1562.002\",\"status\":\"Open\",\"description\":\"Onapsis Defend: SAP Security Audit Log Disabled Temporarily on ECC (sap-ecc-01.corp.internal) by SAP_BASIS\"}",
+    "{\"event_id\":\"ona-20261116-07\",\"timestamp\":\"2026-11-16T11:06:12Z\",\"module\":\"Control\",\"severity\":\"High\",\"alarm_name\":\"Insecure Custom ABAP OS Command Injection Finding\",\"alarm_code\":\"SAP-CODE-044\",\"sap_system\":\"DEV\",\"sap_sid\":\"DEV\",\"sap_client\":\"100\",\"hostname\":\"sap-dev-01.corp.internal\",\"host_ip\":\"10.35.9.10\",\"source_ip\":\"10.20.3.55\",\"username\":\"ABAP_DEV01\",\"tcode\":\"SE80\",\"cve\":\"CVE-2026-20550\",\"mitre_technique\":\"T1059\",\"status\":\"Open\",\"description\":\"Onapsis Control: Insecure Custom ABAP OS Command Injection Finding on DEV (sap-dev-01.corp.internal) by ABAP_DEV01\"}"
+  ]
+}

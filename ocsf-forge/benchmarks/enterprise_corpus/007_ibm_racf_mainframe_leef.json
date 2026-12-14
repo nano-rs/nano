@@ -1,0 +1,23 @@
+{
+  "id": "ibm_racf_mainframe_leef",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Ibm Racf Mainframe",
+  "description": "Enterprise databases storage mainframe ot telemetry (LEEF) for Ibm Racf Mainframe [wave2]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 zos-lpar1.corp.example.com LEEF:2.0|IBM|RACF|2.5|RACF_LOGON|x09|devTime=Nov 28 2026 14:22:01\tusrName=ALICE01\tsrc=10.20.1.15\taction=LOGON\tresult=SUCCESS\tresource=TSO\tresourceName=TSOPROD\tjobName=ALICE01\tsystemId=LPAR1",
+    "<132>Nov 28 14:22:05 zos-lpar1.corp.example.com LEEF:2.0|IBM|RACF|2.5|RACF_LOGON_FAIL|x09|devTime=Nov 28 2026 14:22:05\tusrName=IBMUSER\tsrc=203.0.113.77\taction=LOGON\tresult=FAILURE\treason=ICH408I INVALID PASSWORD\tresource=TSO\tresourceName=TSOPROD\tjobName=IBMUSER\tsystemId=LPAR1",
+    "<132>Nov 28 14:22:10 zos-lpar1.corp.example.com LEEF:2.0|IBM|RACF|2.5|RACF_VIOLATION|x09|devTime=Nov 28 2026 14:22:10\tusrName=EVE05\tsrc=10.20.8.41\taction=ACCESS\tresult=DENIED\treason=ICH408I INSUFFICIENT ACCESS AUTHORITY\tresource=DATASET\tresourceName=SYS1.PARMLIB\tjobName=BATCH99\tsystemId=LPAR1",
+    "<134>Nov 28 14:22:15 zos-lpar1.corp.example.com LEEF:2.0|IBM|RACF|2.5|RACF_ALTUSER|x09|devTime=Nov 28 2026 14:22:15\tusrName=SECADM1\tsrc=10.20.0.5\taction=ALTUSER\tresult=SUCCESS\tresource=USER\tresourceName=EVE05\tcommand=ALTUSER EVE05 REVOKE\tsystemId=LPAR1",
+    "<134>Nov 28 14:22:20 zos-lpar2.corp.example.com LEEF:2.0|IBM|RACF|2.5|RACF_ACCESS|x09|devTime=Nov 28 2026 14:22:20\tusrName=SVCDB2\tsrc=10.20.3.12\taction=READ\tresult=SUCCESS\tresource=DATASET\tresourceName=PROD.FIN.LEDGER\tjobName=DB2PROD\tsystemId=LPAR2",
+    "<132>Nov 28 14:22:25 zos-lpar1.corp.example.com LEEF:2.0|IBM|RACF|2.5|RACF_PERMIT|x09|devTime=Nov 28 2026 14:22:25\tusrName=BOB02\tsrc=10.20.1.16\taction=PERMIT\tresult=DENIED\tresource=FACILITY\tresourceName=BPX.SUPERUSER\tjobName=BOB02\tsystemId=LPAR1",
+    "<134>Nov 28 14:22:30 zos-lpar1.corp.example.com LEEF:2.0|IBM|RACF|2.5|RACF_LOGOFF|x09|devTime=Nov 28 2026 14:22:30\tusrName=ALICE01\tsrc=10.20.1.15\taction=LOGOFF\tresult=SUCCESS\tresource=TSO\tresourceName=TSOPROD\tjobName=ALICE01\tsystemId=LPAR1"
+  ]
+}

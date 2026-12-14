@@ -236,6 +236,11 @@ impl WebhookRepository {
             None // Don't update
         };
 
+        // Severity filter: None = no change; Some([]) = clear to NULL (all severities);
+        // Some([severities]) = replace. Modeled with a should-update flag like rule_filter.
+        let (severity_filter_should_update, severity_filter_value) =
+            resolve_severity_filter_update(request.severity_filter.as_deref());
+
         // Rule filter (NAN-1790): None = no change; Some([]) = clear to NULL;
         // Some([ids]) = replace. Modeled with a should-update flag like secrets.
         let rule_filter_decoded = request
@@ -269,7 +274,7 @@ impl WebhookRepository {
                 url = COALESCE($3, url),
                 headers_encrypted = CASE WHEN $4 THEN $5 ELSE headers_encrypted END,
                 secret_encrypted = CASE WHEN $6 THEN $7 ELSE secret_encrypted END,
-                severity_filter = COALESCE($8, severity_filter),
+                severity_filter = CASE WHEN $20 THEN $8::text[] ELSE severity_filter END,
                 enabled = COALESCE($9, enabled),
                 event_types = COALESCE($10, event_types),
                 -- Explicit casts: these params appear only inside COALESCE/CASE,
@@ -297,7 +302,7 @@ impl WebhookRepository {
         .bind(headers_encrypted.as_ref().and_then(|h| h.as_deref())) // $5: new headers value
         .bind(secret_encrypted.is_some()) // $6: should update secret?
         .bind(secret_encrypted.as_ref().and_then(|s| s.as_deref())) // $7: new secret value
-        .bind(&request.severity_filter)
+        .bind(severity_filter_value) // $8: new severity filter (NULL = clear)
         .bind(request.enabled)
         .bind(&request.event_types) // $10: replace subscription set (None = no change)
         .bind(&request.channel_type) // $11: channel type (None = no change)
@@ -309,6 +314,7 @@ impl WebhookRepository {
         .bind(url_host_value) // $17: new display host
         .bind(&request.health_category_filter) // $18: health category routing
         .bind(&request.health_resource_filter) // $19: health resource routing
+        .bind(severity_filter_should_update) // $20: should update severity filter?
         .fetch_optional(&self.pool)
         .await?
         .ok_or(WebhookRepositoryError::NotFound(id))?;
@@ -594,5 +600,44 @@ impl WebhookRepository {
         .await?;
 
         Ok(logs)
+    }
+}
+
+/// Resolve `UpdateWebhookRequest.severity_filter` into `(should_update, value)`:
+/// - `None` => `(false, None)` (preserve existing DB filter)
+/// - `Some([])` => `(true, None)` (explicitly clear to `NULL` = all severities)
+/// - `Some([..])` => `(true, Some([..]))` (replace filter)
+pub(crate) fn resolve_severity_filter_update(
+    severity_filter: Option<&[String]>,
+) -> (bool, Option<&[String]>) {
+    match severity_filter {
+        None => (false, None),
+        Some([]) => (true, None),
+        Some(vals) => (true, Some(vals)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_severity_filter_update;
+
+    #[test]
+    fn severity_filter_update_distinguishes_omitted_empty_and_non_empty() {
+        // Omitted field preserves existing DB value.
+        assert_eq!(resolve_severity_filter_update(None), (false, None));
+
+        // Explicit empty slice clears severity_filter to NULL (All severities).
+        let empty: Vec<String> = vec![];
+        assert_eq!(
+            resolve_severity_filter_update(Some(&empty)),
+            (true, None)
+        );
+
+        // Non-empty slice replaces severity_filter.
+        let severities = vec!["high".to_string(), "critical".to_string()];
+        assert_eq!(
+            resolve_severity_filter_update(Some(&severities)),
+            (true, Some(severities.as_slice()))
+        );
     }
 }

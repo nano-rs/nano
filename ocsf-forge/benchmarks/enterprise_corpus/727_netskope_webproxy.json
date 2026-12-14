@@ -1,0 +1,23 @@
+{
+  "id": "netskope_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Netskope Web Proxy",
+  "description": "Google SecOps [NETSKOPE_WEBPROXY] (SYSLOG, SYSLOG+JSON, JSON, CSV) — Netskope Next Gen SWG web proxy syslog+JSON page events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:30:01 ns-logshipper01 netskope_swg: {\"timestamp\": 1794767401, \"type\": \"page\", \"access_method\": \"Client\", \"app\": \"GitHub\", \"category\": \"Developer Tools\", \"user\": \"ekim@corp.example\", \"srcip\": \"10.14.11.24\", \"dstip\": \"198.51.100.90\", \"dstport\": 443, \"url\": \"https://github.example/corp/repo\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"allow\", \"client_bytes\": 1024, \"server_bytes\": 24810}",
+    "<134>Nov 15 18:30:29 ns-logshipper01 netskope_swg: {\"timestamp\": 1794767429, \"type\": \"page\", \"access_method\": \"Client\", \"app\": \"Web\", \"category\": \"Phishing\", \"user\": \"rjohnson@corp.example\", \"srcip\": \"10.14.11.25\", \"dstip\": \"198.51.100.91\", \"dstport\": 443, \"url\": \"https://login-check.bad.example/sso\", \"http_method\": \"POST\", \"http_status\": 403, \"action\": \"block\", \"client_bytes\": 620, \"server_bytes\": 0}",
+    "<134>Nov 15 18:31:14 ns-logshipper01 netskope_swg: {\"timestamp\": 1794767474, \"type\": \"page\", \"access_method\": \"Client\", \"app\": \"Salesforce\", \"category\": \"CRM\", \"user\": \"alvarez@corp.example\", \"srcip\": \"10.14.11.20\", \"dstip\": \"198.51.100.61\", \"dstport\": 443, \"url\": \"https://corp.salesforce.example/api/v58\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"allow\", \"client_bytes\": 1840, \"server_bytes\": 48200}",
+    "<134>Nov 15 18:31:48 ns-logshipper01 netskope_swg: {\"timestamp\": 1794767508, \"type\": \"page\", \"access_method\": \"Client\", \"app\": \"Web\", \"category\": \"Malware\", \"user\": \"jdoe@corp.example\", \"srcip\": \"10.14.11.12\", \"dstip\": \"192.0.2.144\", \"dstport\": 80, \"url\": \"http://cdn.bad-drop.example/stage.exe\", \"http_method\": \"GET\", \"http_status\": 403, \"action\": \"block\", \"client_bytes\": 412, \"server_bytes\": 0}",
+    "<134>Nov 15 18:32:22 ns-logshipper01 netskope_swg: {\"timestamp\": 1794767542, \"type\": \"page\", \"access_method\": \"Client\", \"app\": \"Google Workspace\", \"category\": \"Productivity\", \"user\": \"mchen@corp.example\", \"srcip\": \"10.14.11.15\", \"dstip\": \"198.51.100.70\", \"dstport\": 443, \"url\": \"https://docs.workspace.example/d/104\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"allow\", \"client_bytes\": 1420, \"server_bytes\": 18940}",
+    "<134>Nov 15 18:33:08 ns-logshipper01 netskope_swg: {\"timestamp\": 1794767588, \"type\": \"page\", \"access_method\": \"Client\", \"app\": \"Web\", \"category\": \"Anonymizers\", \"user\": \"lpatel@corp.example\", \"srcip\": \"10.14.11.55\", \"dstip\": \"203.0.113.88\", \"dstport\": 443, \"url\": \"https://freeproxy.bad.example/browse\", \"http_method\": \"GET\", \"http_status\": 403, \"action\": \"block\", \"client_bytes\": 512, \"server_bytes\": 0}",
+    "<134>Nov 15 18:33:45 ns-logshipper01 netskope_swg: {\"timestamp\": 1794767625, \"type\": \"page\", \"access_method\": \"Client\", \"app\": \"Jira\", \"category\": \"Developer Tools\", \"user\": \"kpatel@corp.example\", \"srcip\": \"10.14.11.42\", \"dstip\": \"198.51.100.40\", \"dstport\": 443, \"url\": \"https://jira.partner.example/browse/SEC-1\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"allow\", \"client_bytes\": 980, \"server_bytes\": 14280}"
+  ]
+}

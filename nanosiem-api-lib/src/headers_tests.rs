@@ -82,3 +82,37 @@ fn unknown_or_empty_header_lists_fall_back_to_the_default() {
     );
     assert_eq!(parse_trusted_client_ip_headers(Some("")), vec![ClientIpHeader::XForwardedFor]);
 }
+
+#[test]
+fn xff_non_ascii_prefix_and_duplicate_headers_cannot_bypass_allowlist() {
+    let default = parse_trusted_client_ip_headers(None);
+    // Carbon-21 P0-1: non-ASCII obs-text prefix must NOT poison rightmost proxy-appended IP.
+    let mut h = HeaderMap::new();
+    h.insert(
+        axum::http::header::HeaderName::from_static("x-forwarded-for"),
+        axum::http::HeaderValue::from_bytes(b"\xff, 203.0.113.9").unwrap(),
+    );
+    let got = extract_client_ip_with(&h, Some(&peer("127.0.0.1")), &default, true);
+    assert_eq!(got, Some(ClientIp { ip: "203.0.113.9".into(), from_socket: false }));
+
+    // Unparseable forwarding header from trusted proxy fails closed (never falls back to loopback).
+    let mut bad = HeaderMap::new();
+    bad.insert(
+        axum::http::header::HeaderName::from_static("x-forwarded-for"),
+        axum::http::HeaderValue::from_bytes(b"127.0.0.1, \xffgarbage").unwrap(),
+    );
+    assert_eq!(extract_client_ip_with(&bad, Some(&peer("127.0.0.1")), &default, true), None);
+
+    // Duplicate X-Forwarded-For headers must inspect the LAST (proxy-appended) entry.
+    let mut dup = HeaderMap::new();
+    dup.append(
+        axum::http::header::HeaderName::from_static("x-forwarded-for"),
+        "10.0.0.5".parse().unwrap(),
+    );
+    dup.append(
+        axum::http::header::HeaderName::from_static("x-forwarded-for"),
+        "203.0.113.9".parse().unwrap(),
+    );
+    let got = extract_client_ip_with(&dup, Some(&peer("127.0.0.1")), &default, true);
+    assert_eq!(got, Some(ClientIp { ip: "203.0.113.9".into(), from_socket: false }));
+}

@@ -32,6 +32,8 @@ export interface RuleVersionSummary {
   id: number | string;
   /** Human label like `v7` — falls back to `#<id>`. */
   label?: string;
+  /** The API's `version_number`, when present. */
+  versionNumber?: number;
   /** Relative time like `4 days ago` — falls back to the raw date. */
   when?: string;
   by?: string;
@@ -45,6 +47,9 @@ interface BottomTrayProps {
   /** Short relative label ("12m ago") pulled from `last_run_at`. */
   lastSavedLabel?: string;
   versions?: RuleVersionSummary[];
+  /** Set when the version history request failed — shown in place of the
+   *  "no history" empty state so a failure never reads as "no versions". */
+  versionsError?: string | null;
   /** 28-day history used for the 7-day sparkline + trend in ImpactCard. */
   dailyStats?: DailyStat[];
   /** Rule ID — when present, Tune settings popover opens against it. */
@@ -64,6 +69,7 @@ export function BottomTray({
   matchCount,
   lastSavedLabel,
   versions,
+  versionsError,
   dailyStats,
   ruleId,
   readOnly,
@@ -81,6 +87,12 @@ export function BottomTray({
     : 'unchecked';
 
   const versionCount = versions?.length ?? 0;
+  // The tray shows the LATEST version number, not how many versions were
+  // listed (a pruned or paginated history would otherwise read low).
+  const latestVersion = (versions ?? []).reduce<number>(
+    (max, v) => (typeof v.versionNumber === 'number' && v.versionNumber > max ? v.versionNumber : max),
+    0,
+  ) || versionCount;
 
   // NAN-1688 — the rule is scheduled but its query shape qualifies for the
   // lower-latency real-time (materialized-view) path. Offer a one-click switch.
@@ -93,12 +105,17 @@ export function BottomTray({
     // the column can be ~410px: the header wraps (Tune settings and Test rule
     // used to run under the inspector rail) and the cards stack.
     <div className="@container/tray border-t border-border bg-[var(--panel)] shrink-0">
+      {/* The header row holds several controls (tune settings popover, the
+          real-time nudge, Test rule), so it is a plain row with a separate
+          toggle button — never a <button> wrapping other buttons. */}
+      <div className="w-full min-h-9 py-1.5 flex flex-wrap items-center px-4 gap-x-4 gap-y-1 text-[11.5px] font-mono hover:bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] transition-colors">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full min-h-9 py-1.5 flex flex-wrap items-center px-4 gap-x-4 gap-y-1 text-[11.5px] font-mono hover:bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] transition-colors"
+        className="flex flex-wrap items-center gap-x-4 gap-y-1 text-left"
         aria-expanded={open}
         aria-controls="rule-editor-bottom-tray-body"
+        aria-label={open ? 'Collapse rule details' : 'Expand rule details'}
       >
         <ChevronUp
           className={cn('w-3 h-3 text-muted-foreground shrink-0 transition-transform', open && 'rotate-180')}
@@ -137,27 +154,26 @@ export function BottomTray({
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
               <Layers className="w-3 h-3 text-muted-foreground shrink-0" strokeWidth={1.75} />
               <span className="text-muted-foreground">
-                v{versionCount}
+                v{latestVersion}
                 {lastSavedLabel && <span className="text-muted-foreground/60"> · {lastSavedLabel}</span>}
               </span>
             </span>
           </>
         )}
+      </button>
 
         {showRealtimeNudge && (
           <>
             <Separator orientation="vertical" className="h-4" />
-            <span
-              onClick={(e) => {
-                e.stopPropagation();
-                onSwitchToRealtime?.();
-              }}
+            <button
+              type="button"
+              onClick={() => onSwitchToRealtime?.()}
               title={validation?.realtimeEligibleReason}
               className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--primary)] hover:underline cursor-pointer"
             >
               <Zap className="w-3 h-3" strokeWidth={1.75} />
               Eligible for real-time · Switch
-            </span>
+            </button>
           </>
         )}
 
@@ -174,18 +190,16 @@ export function BottomTray({
         )}
 
         {onOpenTest && (
-          <span
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenTest();
-            }}
+          <button
+            type="button"
+            onClick={onOpenTest}
             className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--primary)] font-semibold hover:underline cursor-pointer"
           >
             <Play className="w-3 h-3" strokeWidth={1.75} />
             Test rule
-          </span>
+          </button>
         )}
-      </button>
+      </div>
 
       {open && (
         <div
@@ -198,7 +212,7 @@ export function BottomTray({
             onSwitchToRealtime={onSwitchToRealtime}
           />
           <ImpactCard matchCount={matchCount} lastSavedLabel={lastSavedLabel} dailyStats={dailyStats} />
-          <VersionsCard versions={versions} onOpenVersion={onOpenVersion} />
+          <VersionsCard versions={versions} error={versionsError} onOpenVersion={onOpenVersion} />
         </div>
       )}
     </div>
@@ -463,9 +477,11 @@ function ImpactCard({
 
 function VersionsCard({
   versions,
+  error,
   onOpenVersion,
 }: {
   versions?: RuleVersionSummary[];
+  error?: string | null;
   onOpenVersion?: (version: RuleVersionSummary) => void;
 }) {
   const slice = (versions || []).slice(0, 4);
@@ -482,7 +498,11 @@ function VersionsCard({
           </span>
         )}
       </div>
-      {slice.length === 0 ? (
+      {error ? (
+        <div role="alert" className="text-[11px] text-[var(--destructive)]">
+          Could not load version history: <span className="font-mono">{error}</span>
+        </div>
+      ) : slice.length === 0 ? (
         <div className="text-[11px] text-muted-foreground">No version history yet.</div>
       ) : (
         <div className="space-y-1.5">

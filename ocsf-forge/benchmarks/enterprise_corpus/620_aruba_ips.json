@@ -1,0 +1,25 @@
+{
+  "id": "aruba_ips",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Aruba IPS",
+  "description": "Google SecOps [ARUBA_IPS] (JSON) — HPE Aruba Gateway IPS/IDS threat detection JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T21:25:01Z\", \"gateway\": \"aruba-gw01.corp.internal\", \"event_type\": \"IDS_ALERT\", \"signature_id\": 2024897, \"signature\": \"ET EXPLOIT Apache Log4j RCE Attempt\", \"category\": \"Attempted Administrator Privilege Gain\", \"severity\": \"Critical\", \"action\": \"DROP\", \"src_ip\": \"198.51.100.141\", \"src_port\": 51902, \"dst_ip\": \"10.20.1.25\", \"dst_port\": 8080, \"protocol\": \"TCP\", \"vlan\": 200}",
+    "{\"timestamp\": \"2026-11-15T21:25:29Z\", \"gateway\": \"aruba-gw01.corp.internal\", \"event_type\": \"IDS_ALERT\", \"signature_id\": 2019401, \"signature\": \"ET SCAN SSH Brute Force Attempt\", \"category\": \"Attempted User Privilege Gain\", \"severity\": \"High\", \"action\": \"DROP\", \"src_ip\": \"198.51.100.88\", \"src_port\": 49102, \"dst_ip\": \"10.20.1.10\", \"dst_port\": 22, \"protocol\": \"TCP\", \"vlan\": 200}",
+    "{\"timestamp\": \"2026-11-15T21:26:14Z\", \"gateway\": \"aruba-gw01.corp.internal\", \"event_type\": \"IDS_ALERT\", \"signature_id\": 2027865, \"signature\": \"ET MALWARE Cobalt Strike Malleable C2 Profile\", \"category\": \"A Network Trojan was Detected\", \"severity\": \"Critical\", \"action\": \"DROP\", \"src_ip\": \"10.14.5.22\", \"src_port\": 54120, \"dst_ip\": \"192.0.2.144\", \"dst_port\": 443, \"protocol\": \"TCP\", \"vlan\": 110}",
+    "{\"timestamp\": \"2026-11-15T21:26:48Z\", \"gateway\": \"aruba-gw01.corp.internal\", \"event_type\": \"IDS_ALERT\", \"signature_id\": 2010935, \"signature\": \"ET POLICY Suspicious inbound to MSSQL port 1433\", \"category\": \"Potentially Bad Traffic\", \"severity\": \"Medium\", \"action\": \"ALERT\", \"src_ip\": \"10.14.9.18\", \"src_port\": 52811, \"dst_ip\": \"10.20.5.10\", \"dst_port\": 1433, \"protocol\": \"TCP\", \"vlan\": 205}",
+    "{\"timestamp\": \"2026-11-15T21:27:22Z\", \"gateway\": \"aruba-gw01.corp.internal\", \"event_type\": \"IDS_ALERT\", \"signature_id\": 2022973, \"signature\": \"ET DNS Query for Suspicious .top TLD\", \"category\": \"Potentially Bad Traffic\", \"severity\": \"Low\", \"action\": \"ALERT\", \"src_ip\": \"10.14.3.14\", \"src_port\": 59011, \"dst_ip\": \"10.10.0.53\", \"dst_port\": 53, \"protocol\": \"UDP\", \"vlan\": 110}",
+    "{\"timestamp\": \"2026-11-15T21:28:08Z\", \"gateway\": \"aruba-gw01.corp.internal\", \"event_type\": \"IDS_ALERT\", \"signature_id\": 2024218, \"signature\": \"ET EXPLOIT SMBv1 EternalBlue Probe\", \"category\": \"Attempted Administrator Privilege Gain\", \"severity\": \"Critical\", \"action\": \"DROP\", \"src_ip\": \"10.14.8.44\", \"src_port\": 60211, \"dst_ip\": \"10.10.0.10\", \"dst_port\": 445, \"protocol\": \"TCP\", \"vlan\": 100}",
+    "{\"timestamp\": \"2026-11-15T21:28:45Z\", \"gateway\": \"aruba-gw01.corp.internal\", \"event_type\": \"IDS_ALERT\", \"signature_id\": 2013504, \"signature\": \"ET WEB_SERVER SQL Injection UNION SELECT\", \"category\": \"Web Application Attack\", \"severity\": \"High\", \"action\": \"DROP\", \"src_ip\": \"203.0.113.74\", \"src_port\": 55410, \"dst_ip\": \"10.20.1.15\", \"dst_port\": 443, \"protocol\": \"TCP\", \"vlan\": 200}"
+  ]
+}

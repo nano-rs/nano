@@ -1,0 +1,27 @@
+{
+  "id": "crowdsec_mariadb_logs",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Mariadb (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/mariadb-logs): Parse MariaDB logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/crowdsecurity/mariadb-logs.yaml",
+  "samples": [
+    "220109 14:49:17 [Warning] Access denied for user 'root'@'192.168.1.192' (using password: NO)",
+    "221128 14:49:17 [Warning] Access denied for user 'root'@'192.168.1.192' (using password: YES)",
+    "2021-11-09  5:13:13 8 [Warning] Access denied for user 'example-user'@'172.17.0.1' (using password: NO)",
+    "2021-11-09  5:13:12 8 [Warning] Access denied for user 'example-user'@'172.17.0.1' (using password: YES)",
+    "2023-11-21 19:42:20 134334 [Warning] Access denied for user 'root'@'198.51.100.77' (using password: NO)",
+    "2022-05-01 11:38:05 356 [Warning] Access denied for user 'root'@'127.0.0.1' (using password: NO)"
+  ]
+}

@@ -776,6 +776,12 @@ pub(crate) fn api_key_daily_usage_sql(segments: &[AuditSegment]) -> (String, Vec
     )
 }
 
+/// Clamp a ClickHouse audit query `limit` to `[1, 1000]` (default 50) so
+/// negative or zero limits never propagate into SQL or underflow `as u64`.
+pub(crate) fn clamp_audit_query_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(50).clamp(1, 1000)
+}
+
 /// An audit column with a distinct-values reader.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AuditColumn {
@@ -850,8 +856,8 @@ impl AuditQueryService {
         query: &ClickHouseAuditQuery,
     ) -> Result<Vec<ClickHouseAuditEntry>, AuditQueryError> {
         let client = self.dual_pool.clickhouse();
-        let limit = query.limit.unwrap_or(50).min(1000);
-        let offset = query.offset.unwrap_or(0);
+        let limit = clamp_audit_query_limit(query.limit);
+        let offset = query.offset.unwrap_or(0).max(0);
         let filters = resolve_filters(query);
 
         let segments = self.sources(filters.start, Some(filters.end)).await;
@@ -1053,5 +1059,15 @@ mod tests {
 
         let entry = row_to_entry(row("", "{}"));
         assert_eq!(entry.user, None);
+    }
+
+    #[test]
+    fn audit_query_limit_clamps_negative_zero_and_oversized_values() {
+        assert_eq!(clamp_audit_query_limit(Some(-1)), 1);
+        assert_eq!(clamp_audit_query_limit(Some(i64::MIN)), 1);
+        assert_eq!(clamp_audit_query_limit(Some(0)), 1);
+        assert_eq!(clamp_audit_query_limit(None), 50);
+        assert_eq!(clamp_audit_query_limit(Some(250)), 250);
+        assert_eq!(clamp_audit_query_limit(Some(50_000)), 1000);
     }
 }

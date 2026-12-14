@@ -1,0 +1,22 @@
+{
+  "id": "mssql_server_audit_json",
+  "category": "databases_storage_ot",
+  "vendor": "Mssql Server Audit",
+  "description": "Enterprise databases storage ot telemetry (JSON) for Mssql Server Audit [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"event_time\": \"2026-11-28T14:22:01.123Z\", \"action_id\": \"LGIS\", \"succeeded\": true, \"session_id\": 62, \"server_principal_name\": \"CORP\\\\alice\", \"database_principal_name\": \"dbo\", \"server_instance_name\": \"SQL-PROD-01\", \"database_name\": \"ERP_Prod\", \"schema_name\": \"\", \"object_name\": \"\", \"statement\": \"\", \"client_ip\": \"10.20.1.15\", \"application_name\": \"Microsoft SQL Server Management Studio\"}",
+    "{\"event_time\": \"2026-11-28T14:22:05.234Z\", \"action_id\": \"SL\", \"succeeded\": true, \"session_id\": 62, \"server_principal_name\": \"CORP\\\\alice\", \"database_principal_name\": \"dbo\", \"server_instance_name\": \"SQL-PROD-01\", \"database_name\": \"ERP_Prod\", \"schema_name\": \"dbo\", \"object_name\": \"Payroll\", \"statement\": \"SELECT TOP 100 EmployeeId, Salary FROM dbo.Payroll\", \"client_ip\": \"10.20.1.15\", \"application_name\": \"Microsoft SQL Server Management Studio\"}",
+    "{\"event_time\": \"2026-11-28T14:22:10.345Z\", \"action_id\": \"LGIF\", \"succeeded\": false, \"session_id\": 63, \"server_principal_name\": \"sa\", \"database_principal_name\": \"\", \"server_instance_name\": \"SQL-PROD-01\", \"database_name\": \"master\", \"schema_name\": \"\", \"object_name\": \"\", \"statement\": \"Login failed for user 'sa'. Reason: Password did not match.\", \"client_ip\": \"192.0.2.88\", \"application_name\": \"sqlcmd\"}",
+    "{\"event_time\": \"2026-11-28T14:22:15.456Z\", \"action_id\": \"APRL\", \"succeeded\": true, \"session_id\": 64, \"server_principal_name\": \"CORP\\\\dba_admin\", \"database_principal_name\": \"dbo\", \"server_instance_name\": \"SQL-PROD-01\", \"database_name\": \"master\", \"schema_name\": \"\", \"object_name\": \"sysadmin\", \"statement\": \"ALTER SERVER ROLE [sysadmin] ADD MEMBER [CORP\\\\svc_backup]\", \"client_ip\": \"10.20.1.5\", \"application_name\": \"Microsoft SQL Server Management Studio\"}",
+    "{\"event_time\": \"2026-11-28T14:22:20.567Z\", \"action_id\": \"EX\", \"succeeded\": true, \"session_id\": 65, \"server_principal_name\": \"CORP\\\\svc_app\", \"database_principal_name\": \"app_role\", \"server_instance_name\": \"SQL-PROD-01\", \"database_name\": \"ERP_Prod\", \"schema_name\": \"dbo\", \"object_name\": \"sp_ProcessOrder\", \"statement\": \"EXEC dbo.sp_ProcessOrder @OrderId=99412\", \"client_ip\": \"10.20.3.12\", \"application_name\": \"CoreSqlClient\"}",
+    "{\"event_time\": \"2026-11-28T14:22:25.678Z\", \"action_id\": \"DR\", \"succeeded\": true, \"session_id\": 64, \"server_principal_name\": \"CORP\\\\dba_admin\", \"database_principal_name\": \"dbo\", \"server_instance_name\": \"SQL-PROD-01\", \"database_name\": \"ERP_Prod\", \"schema_name\": \"dbo\", \"object_name\": \"Staging_Old\", \"statement\": \"DROP TABLE dbo.Staging_Old\", \"client_ip\": \"10.20.1.5\", \"application_name\": \"Microsoft SQL Server Management Studio\"}"
+  ]
+}

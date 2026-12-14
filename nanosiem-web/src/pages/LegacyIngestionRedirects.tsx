@@ -6,12 +6,12 @@
  *
  * - /ingestion/source-configurations      → Cloud pull
  * - /ingestion/source-configurations/:id  → /ingestion/log-sources/inputs/:id
- * - /ingestion/credentials[?add=|?cred=]  → Cloud pull, or Pull feeds for a
- *   connector credential, with the add form or the credential opened
- * - /ingestion/credentials/:id            → same, by the credential's provider; a
+ * - /ingestion/credentials[?add=|?cred=]  → Credentials tab, with the add form
+ *   or the credential opened
+ * - /ingestion/credentials/:id            → Credentials tab (?cred=:id); a
  *   failed lookup stays here with a retry, a 404 says the credential is gone
- * - /ingestion/credentials/new            → Cloud pull with the add form
- * - /ingestion/pull-feeds, /ingestion/connector-feeds → Pull feeds
+ * - /ingestion/credentials/new            → Credentials tab with the add form
+ * - /ingestion/pull-feeds, /ingestion/connector-feeds → 3rd-Party Feeds
  */
 
 import { useQuery } from '@tanstack/react-query';
@@ -20,7 +20,7 @@ import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
 import { api, ApiClientError } from '@/lib/api';
-import { CLOUD_PULL_PATH, PULL_FEEDS_PATH, credentialTarget, sourceConfigPath } from '@/lib/ingestion-paths';
+import { CLOUD_PULL_PATH, INGEST_CREDENTIALS_PATH, PULL_FEEDS_PATH, credentialTarget, sourceConfigPath } from '@/lib/ingestion-paths';
 import { Term } from '@/components/ui/term';
 
 export function LegacySourceConfigRedirect() {
@@ -77,10 +77,10 @@ export function LegacyCredentialRedirect({ adding = false }: { adding?: boolean 
             </Button>
           )}
           <Button asChild size="sm" variant="outline" className="h-7 text-[11.5px]">
-            <Link to={CLOUD_PULL_PATH}><Term nested id="cloud-pull">Cloud pull</Term></Link>
+            <Link to={INGEST_CREDENTIALS_PATH}>Credentials</Link>
           </Button>
           <Button asChild size="sm" variant="outline" className="h-7 text-[11.5px]">
-            <Link to={PULL_FEEDS_PATH}><Term nested id="pull-feed">Pull feeds</Term></Link>
+            <Link to={PULL_FEEDS_PATH}><Term nested id="pull-feed">3rd-Party Feeds</Term></Link>
           </Button>
         </div>
       </div>

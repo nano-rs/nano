@@ -483,7 +483,7 @@ impl SearchService {
                 self.table_names.is_clustered(),
             )
             .with_source_scope(scope),
-            config: self.risk_query_config.resolve().await,
+            config: self.risk_query_config.resolve_for_scope(scope).await,
         };
         let graph_payload =
             build_lateral_graph_payload(&raw_events, seed_field, seed_value, &risk_ctx).await;

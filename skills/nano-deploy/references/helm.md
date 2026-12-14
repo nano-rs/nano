@@ -1,5 +1,14 @@
 # Kubernetes (Helm)
 
+> **`nano/spool` `multivm` (v2.6+, recommended for new Kubernetes lakes):** For
+> multi-node `nano/spool` + `nano/etch` backed by S3, R2, GCS, Azure Blob, or
+> RustFS (`clickhouse-operator.enabled: false`, `nanostore.enabled: true`,
+> `nanostore.topology: multivm`), follow the `nano/spool` sizing tiers, HPA
+> guardrails, and values snippet in
+> [nano-spool.md](nano-spool.md#multi-node-kubernetes-helm-nanostoretopology-multivm)
+> alongside Steps 2 and 4 below. The ClickHouse-specific steps below apply only
+> when deploying ClickHouse + ClickHouse Keeper on Kubernetes.
+
 The `nano` Helm chart is the only Kubernetes path. The authority is the
 product guide (nano.rs/docs → Kubernetes (Helm)). This page is the agent
 procedure. It assumes the operator's cluster exists. You do not create or

@@ -1,0 +1,23 @@
+{
+  "id": "postgresql_csv_audit",
+  "category": "databases_storage_ot",
+  "vendor": "Postgresql CSV Audit",
+  "description": "Enterprise databases storage ot telemetry (TSV/CSV/Pipe/ELFF) for Postgresql CSV Audit [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "log_time,user_name,database_name,process_id,connection_from,session_id,session_line_num,command_tag,session_start_time,virtual_transaction_id,transaction_id,error_severity,sql_state_code,message,detail,hint,internal_query,internal_query_pos,context,query,query_pos,location,application_name",
+    "2026-11-28 14:22:01.123 UTC,\"svc_app\",\"orders_prod\",18420,\"10.20.3.12:47210\",67487d09.47f4,1,\"authentication\",2026-11-28 14:22:01 UTC,3/101,0,LOG,00000,\"connection authorized: user=svc_app database=orders_prod SSL enabled (protocol=TLSv1.3)\",,,,,,,,,\"orders-api\"",
+    "2026-11-28 14:22:05.234 UTC,\"svc_app\",\"orders_prod\",18420,\"10.20.3.12:47210\",67487d09.47f4,2,\"SELECT\",2026-11-28 14:22:01 UTC,3/102,0,LOG,00000,\"AUDIT: SESSION,1,1,READ,SELECT,TABLE,public.customers,SELECT id,email FROM public.customers WHERE id = 42\",,,,,,,,,\"orders-api\"",
+    "2026-11-28 14:22:10.345 UTC,\"postgres\",\"postgres\",18425,\"192.0.2.88:48811\",67487d12.47f9,1,\"authentication\",2026-11-28 14:22:10 UTC,4/1,0,FATAL,28P01,\"password authentication failed for user \"\"postgres\"\"\",\"Role \"\"postgres\"\" password mismatch.\",,,,,,,,\"psql\"",
+    "2026-11-28 14:22:15.456 UTC,\"dba_alice\",\"orders_prod\",18430,\"10.20.1.15:51422\",67487d17.47fe,1,\"ALTER ROLE\",2026-11-28 14:22:14 UTC,5/10,99210,LOG,00000,\"AUDIT: SESSION,2,1,ROLE,ALTER ROLE,,,ALTER ROLE svc_reporting WITH LOGIN\",,,,,,,,,\"psql\"",
+    "2026-11-28 14:22:20.567 UTC,\"svc_app\",\"orders_prod\",18420,\"10.20.3.12:47210\",67487d09.47f4,3,\"INSERT\",2026-11-28 14:22:01 UTC,3/103,99211,LOG,00000,\"AUDIT: SESSION,3,1,WRITE,INSERT,TABLE,public.orders,INSERT INTO public.orders (customer_id, total) VALUES (42, 199.00)\",,,,,,,,,\"orders-api\"",
+    "2026-11-28 14:22:25.678 UTC,\"dba_alice\",\"orders_prod\",18430,\"10.20.1.15:51422\",67487d17.47fe,2,\"DROP TABLE\",2026-11-28 14:22:14 UTC,5/11,99212,LOG,00000,\"AUDIT: SESSION,4,1,DDL,DROP TABLE,TABLE,public.tmp_stage,DROP TABLE public.tmp_stage\",,,,,,,,,\"psql\""
+  ]
+}

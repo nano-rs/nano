@@ -83,6 +83,12 @@ pub struct AuditLogListResponse {
     /// Why the response is degraded (the ClickHouse error), when it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
+    /// True when the underlying nanostore audit scan hit its hard scan cap (`total` is a lower bound).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Explicit non-pagination warnings from the audit store (e.g. scan-cap truncation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Audit log entry (sourced from the ClickHouse audit store)
@@ -165,6 +171,68 @@ fn resource_typeid_prefix(resource_type: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Carbon-15 P1-5: NEVER fall back to unscoped PG outbox if caller's ScopeSet denies
+/// `"audit"` or caller is scoped to a specific tenant (PG outbox has no tenant filter).
+pub(crate) fn allow_pg_outbox_fallback(
+    scope: &nanosiem_core::auth::ScopeSet,
+    caller_tenant: Option<&str>,
+) -> bool {
+    let audit_denied = scope.deny_set().iter().any(|s| {
+        let lc = s.trim().to_ascii_lowercase();
+        lc == "audit" || lc == "audit_ocsf"
+    });
+    !audit_denied && caller_tenant.is_none()
+}
+
+/// Filter `NanoAuditQueryResult.warnings` down to scan-cap / backend warnings
+/// (normal multi-page pagination is already represented by `total > limit`).
+pub(crate) fn filter_scan_warnings(scan_truncated: bool, warnings: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = warnings
+        .into_iter()
+        .filter(|w| !w.starts_with("audit log results capped at "))
+        .collect();
+    if scan_truncated && out.is_empty() {
+        out.push(
+            "Audit scan reached its maximum row cap; narrow the time range or filters to inspect all events."
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// Merge `nanostore` audit entries with fresh PostgreSQL outbox entries, deduplicating
+/// by `event_id` (preferring the `nanostore` copy), sorted newest-first and capped at `limit`.
+pub(crate) fn merge_nanostore_and_outbox_entries(
+    nano_logs: Vec<ClickHouseAuditEntry>,
+    outbox_logs: Vec<ClickHouseAuditEntry>,
+    limit: usize,
+) -> Vec<ClickHouseAuditEntry> {
+    if outbox_logs.is_empty() {
+        return nano_logs.into_iter().take(limit).collect();
+    }
+    let mut seen_ids = std::collections::HashSet::with_capacity(nano_logs.len() + outbox_logs.len());
+    let mut merged = Vec::with_capacity(nano_logs.len() + outbox_logs.len());
+    for entry in nano_logs {
+        if !entry.event_id.is_empty() {
+            seen_ids.insert(entry.event_id.clone());
+        }
+        merged.push(entry);
+    }
+    for entry in outbox_logs {
+        if !entry.event_id.is_empty() && !seen_ids.insert(entry.event_id.clone()) {
+            continue;
+        }
+        merged.push(entry);
+    }
+    merged.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| b.event_id.cmp(&a.event_id))
+    });
+    merged.truncate(limit);
+    merged
+}
+
 /// Query audit logs with filtering
 ///
 /// Queries the ClickHouse audit store (`source_type='audit'`).
@@ -222,6 +290,94 @@ pub async fn query_audit_logs(
         offset: None,
         ..ch_query.clone()
     };
+
+    // NAN-6009: Zero-ClickHouse path on `nanostore` `source_type = "audit"` segments.
+    if let Some(ref nano) = state.nano_ocsf {
+        let scope = auth.effective_viewer_scope();
+        let caller_tenant = auth.explicit_tenant_id();
+        let scoped_nano = nano.for_tenant(caller_tenant.clone());
+        let allow_fallback = allow_pg_outbox_fallback(&scope, caller_tenant.as_deref());
+        match scoped_nano.query_audit_logs_with_meta(&ch_query, &scope).await {
+            Ok(res) => {
+                // If nanostore has not flushed its first audit segment yet, surface any
+                // matching security-critical records from the PostgreSQL outbox cleanly
+                // (degraded: false) so freshly-logged security actions appear immediately.
+                if res.total == 0 && allow_fallback {
+                    if let Ok((pg_logs, pg_total)) =
+                        state.audit_emitter.outbox().query(&ch_query).await
+                    {
+                        if pg_total > 0 {
+                            return Ok(Json(AuditLogListResponse {
+                                logs: pg_logs.into_iter().map(AuditLogEntry::from).collect(),
+                                total: pg_total,
+                                limit,
+                                offset,
+                                degraded: false,
+                                degraded_reason: None,
+                                truncated: false,
+                                warnings: Vec::new(),
+                            }));
+                        }
+                    }
+                }
+                let warnings = filter_scan_warnings(res.scan_truncated, res.warnings);
+                return Ok(Json(AuditLogListResponse {
+                    logs: res.entries.into_iter().map(AuditLogEntry::from).collect(),
+                    total: res.total.min(i64::MAX as u64) as i64,
+                    limit,
+                    offset,
+                    degraded: false,
+                    degraded_reason: None,
+                    truncated: res.scan_truncated,
+                    warnings,
+                }));
+            }
+            Err(nano_error) => {
+                if !allow_fallback {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(AuditApiError::new(
+                            "audit_unavailable",
+                            &format!("Audit store unavailable (nanostore: {nano_error})"),
+                        )),
+                    ));
+                }
+                tracing::warn!(
+                    error = %nano_error,
+                    "Audit query failed on nanostore; serving security-critical events from PostgreSQL"
+                );
+                let (logs, total) = state
+                    .audit_emitter
+                    .outbox()
+                    .query(&ch_query)
+                    .await
+                    .map_err(|pg_error| {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(AuditApiError::new(
+                                "audit_unavailable",
+                                &format!(
+                                    "Audit store unavailable (nanostore: {nano_error}; PostgreSQL fallback: {pg_error})"
+                                ),
+                            )),
+                        )
+                    })?;
+                return Ok(Json(AuditLogListResponse {
+                    logs: logs.into_iter().map(AuditLogEntry::from).collect(),
+                    total,
+                    limit,
+                    offset,
+                    degraded: true,
+                    degraded_reason: Some(format!(
+                        "Nanostore audit query failed ({nano_error}); showing security-critical events from PostgreSQL only"
+                    )),
+                    truncated: false,
+                    warnings: Vec::new(),
+                }));
+            }
+        }
+    }
+
     let from_clickhouse = async {
         let logs = state.audit_query_service.query(&ch_query).await?;
         let total = state.audit_query_service.count(&count_query).await?;
@@ -237,6 +393,8 @@ pub async fn query_audit_logs(
             offset,
             degraded: false,
             degraded_reason: None,
+            truncated: false,
+            warnings: Vec::new(),
         })),
         Err(ch_error) => {
             // NAN-4954: ClickHouse cannot answer (e.g. MEMORY_LIMIT_EXCEEDED).
@@ -271,6 +429,8 @@ pub async fn query_audit_logs(
                 degraded_reason: Some(format!(
                     "ClickHouse audit store unavailable ({ch_error}); showing security-critical events from PostgreSQL only"
                 )),
+                truncated: false,
+                warnings: Vec::new(),
             }))
         }
     }
@@ -303,6 +463,86 @@ pub struct ExportAuditLogsQuery {
     pub limit: Option<i64>,
 }
 
+/// Maximum serialized bytes allowed for a single audit log export response (25 MiB).
+const AUDIT_EXPORT_MAX_BYTES: usize = 25 * 1024 * 1024;
+
+/// Clamp an audit export `limit` to `[1, 100_000]` (default `10_000`) so
+/// negative or zero limits never reach downstream SQL or underflow.
+pub(crate) fn clamp_audit_export_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(10_000).clamp(1, 100_000)
+}
+
+/// Process-global concurrency semaphore bounding simultaneous high-memory audit
+/// exports so concurrent callers cannot OOM an API replica.
+fn audit_export_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::env::var("AUDIT_EXPORT_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .max(1);
+        std::sync::Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+
+/// `std::io::Write` adapter that aborts with `WriteZero` once output exceeds `limit` bytes.
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "export byte limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_audit_json_bounded(
+    entries: &[AuditLogEntry],
+    max_bytes: usize,
+) -> Result<Vec<u8>, (StatusCode, Json<AuditApiError>)> {
+    let mut writer = BoundedVecWriter::new(max_bytes);
+    serde_json::to_writer_pretty(&mut writer, entries).map_err(|e| {
+        if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(AuditApiError::new(
+                    "export_too_large",
+                    "Audit export exceeds the 25 MiB limit; narrow the time range or lower limit",
+                )),
+            )
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(AuditApiError::new("serialization_error", &e.to_string())),
+            )
+        }
+    })?;
+    Ok(writer.buf)
+}
+
 /// Export audit logs to CSV or JSON
 ///
 /// SECURITY: Non-admin users can only export their own audit logs.
@@ -329,6 +569,19 @@ pub async fn export_audit_logs(
     check_permission(&auth, permissions::AUDIT_VIEW)
         .map_err(|(s, j)| (s, Json(AuditApiError::new(&j.error, &j.message))))?;
 
+    let _export_permit = audit_export_semaphore()
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(AuditApiError::new(
+                    "too_many_exports",
+                    "Too many audit exports in flight; try again shortly",
+                )),
+            )
+        })?;
+
     let is_admin = check_permission(&auth, permissions::SETTINGS_SYSTEM).is_ok();
     let effective_user_id = if is_admin {
         query.user_id
@@ -336,7 +589,7 @@ pub async fn export_audit_logs(
         Some(auth.user_id())
     };
 
-    let limit = query.limit.unwrap_or(10000).min(100000);
+    let limit = clamp_audit_export_limit(query.limit);
     let format = query.format.unwrap_or_default();
 
     let ch_query = ClickHouseAuditQuery {
@@ -352,12 +605,69 @@ pub async fn export_audit_logs(
         offset: Some(0),
     };
 
-    let logs = state.audit_query_service.query(&ch_query).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(AuditApiError::new("query_error", &e.to_string())),
-        )
-    })?;
+    let logs = if let Some(ref nano) = state.nano_ocsf {
+        let scope = auth.effective_viewer_scope();
+        let caller_tenant = auth.explicit_tenant_id();
+        let scoped_nano = nano.for_tenant(caller_tenant.clone());
+        let allow_fallback = allow_pg_outbox_fallback(&scope, caller_tenant.as_deref());
+        match scoped_nano.export_audit_logs(&ch_query, &scope).await {
+            Ok(nano_logs) => {
+                if allow_fallback {
+                    match state.audit_emitter.outbox().query(&ch_query).await {
+                        Ok((pg_logs, _)) if !pg_logs.is_empty() => {
+                            merge_nanostore_and_outbox_entries(
+                                nano_logs,
+                                pg_logs,
+                                limit.max(0) as usize,
+                            )
+                        }
+                        _ => nano_logs,
+                    }
+                } else {
+                    nano_logs
+                }
+            }
+            Err(nano_error) => {
+                if !allow_fallback {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(AuditApiError::new(
+                            "audit_unavailable",
+                            &format!("Audit store unavailable (nanostore: {nano_error})"),
+                        )),
+                    ));
+                }
+                tracing::warn!(
+                    error = %nano_error,
+                    "Audit export failed on nanostore; serving security-critical events from PostgreSQL"
+                );
+                let (pg_logs, _) = state
+                    .audit_emitter
+                    .outbox()
+                    .query(&ch_query)
+                    .await
+                    .map_err(|pg_error| {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(AuditApiError::new(
+                                "audit_unavailable",
+                                &format!(
+                                    "Audit store unavailable (nanostore: {nano_error}; PostgreSQL fallback: {pg_error})"
+                                ),
+                            )),
+                        )
+                    })?;
+                pg_logs
+            }
+        }
+    } else {
+        state.audit_query_service.query(&ch_query).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(AuditApiError::new("query_error", &e.to_string())),
+            )
+        })?
+    };
 
     let entries: Vec<AuditLogEntry> = logs.into_iter().map(AuditLogEntry::from).collect();
 
@@ -386,12 +696,7 @@ pub async fn export_audit_logs(
 
     match format {
         ExportFormat::Json => {
-            let json_data = serde_json::to_string_pretty(&entries).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(AuditApiError::new("serialization_error", &e.to_string())),
-                )
-            })?;
+            let json_data = serialize_audit_json_bounded(&entries, AUDIT_EXPORT_MAX_BYTES)?;
 
             Ok((
                 StatusCode::OK,
@@ -407,12 +712,7 @@ pub async fn export_audit_logs(
                 .into_response())
         }
         ExportFormat::Csv => {
-            let csv_data = generate_csv(&entries).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(AuditApiError::new("csv_generation_error", &e)),
-                )
-            })?;
+            let csv_data = generate_csv_bounded(&entries, AUDIT_EXPORT_MAX_BYTES)?;
 
             Ok((
                 StatusCode::OK,
@@ -430,8 +730,11 @@ pub async fn export_audit_logs(
     }
 }
 
-/// Generate CSV from audit log entries
-fn generate_csv(entries: &[AuditLogEntry]) -> Result<String, String> {
+/// Generate CSV from audit log entries with a hard byte ceiling to prevent OOM.
+fn generate_csv_bounded(
+    entries: &[AuditLogEntry],
+    max_bytes: usize,
+) -> Result<String, (StatusCode, Json<AuditApiError>)> {
     let mut csv = String::new();
 
     // Header row
@@ -464,10 +767,24 @@ fn generate_csv(entries: &[AuditLogEntry]) -> Result<String, String> {
             escape_csv_field(entry.message.as_deref().unwrap_or("")),
             escape_csv_field(&details),
         );
+        if csv.len().saturating_add(row.len()) > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(AuditApiError::new(
+                    "export_too_large",
+                    "Audit export exceeds the 25 MiB limit; narrow the time range or lower limit",
+                )),
+            ));
+        }
         csv.push_str(&row);
     }
 
     Ok(csv)
+}
+
+#[cfg(test)]
+fn generate_csv(entries: &[AuditLogEntry]) -> Result<String, String> {
+    generate_csv_bounded(entries, AUDIT_EXPORT_MAX_BYTES).map_err(|(_, j)| j.message.clone())
 }
 
 /// Get available action types
@@ -492,16 +809,29 @@ pub async fn get_action_types(
     check_permission(&auth, permissions::AUDIT_VIEW)
         .map_err(|(s, j)| (s, Json(AuditApiError::new(&j.error, &j.message))))?;
 
-    let actions = state
-        .audit_query_service
-        .get_distinct_actions()
-        .await
-        .map_err(|e| {
+    let actions = if let Some(ref nano) = state.nano_ocsf {
+        let scope = auth.effective_viewer_scope();
+        nano.for_tenant(auth.explicit_tenant_id())
+            .audit_action_types(&scope)
+            .await
+            .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(AuditApiError::new("query_error", &e.to_string())),
             )
-        })?;
+        })?
+    } else {
+        state
+            .audit_query_service
+            .get_distinct_actions()
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(AuditApiError::new("query_error", &e.to_string())),
+                )
+            })?
+    };
 
     Ok(Json(actions))
 }
@@ -528,16 +858,29 @@ pub async fn get_resource_types(
     check_permission(&auth, permissions::AUDIT_VIEW)
         .map_err(|(s, j)| (s, Json(AuditApiError::new(&j.error, &j.message))))?;
 
-    let sources = state
-        .audit_query_service
-        .get_distinct_sources()
-        .await
-        .map_err(|e| {
+    let sources = if let Some(ref nano) = state.nano_ocsf {
+        let scope = auth.effective_viewer_scope();
+        nano.for_tenant(auth.explicit_tenant_id())
+            .audit_resource_types(&scope)
+            .await
+            .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(AuditApiError::new("query_error", &e.to_string())),
             )
-        })?;
+        })?
+    } else {
+        state
+            .audit_query_service
+            .get_distinct_sources()
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(AuditApiError::new("query_error", &e.to_string())),
+                )
+            })?
+    };
 
     Ok(Json(sources))
 }
@@ -720,5 +1063,112 @@ mod tests {
             assert!(!cell.trim_start().starts_with(['=', '+', '-', '@', '\t']), "raw formula {cell:?} in {row}");
         }
         assert!(row.contains("'=cmd|' /c calc'!A0") && row.contains("'\t=1+1"), "{row}");
+    }
+
+    fn sample_ch_entry(event_id: &str, ts_secs: i64, message: &str) -> ClickHouseAuditEntry {
+        let mut entry = ch_entry_with_metadata(json!({}));
+        entry.event_id = event_id.to_string();
+        entry.timestamp = DateTime::<Utc>::from_timestamp(ts_secs, 0).unwrap();
+        entry.message = message.to_string();
+        entry
+    }
+
+    #[test]
+    fn allow_pg_outbox_fallback_respects_audit_deny_and_tenant_scope() {
+        let unrestricted = nanosiem_core::auth::ScopeSet::unrestricted();
+        assert!(allow_pg_outbox_fallback(&unrestricted, None));
+        assert!(!allow_pg_outbox_fallback(&unrestricted, Some("tenant-a")));
+
+        let denied_audit = nanosiem_core::auth::ScopeSet::from_denied(
+            ["audit".to_string()].into_iter().collect(),
+        );
+        assert!(!allow_pg_outbox_fallback(&denied_audit, None));
+
+        let denied_audit_ocsf = nanosiem_core::auth::ScopeSet::from_denied(
+            ["AUDIT_OCSF".to_string()].into_iter().collect(),
+        );
+        assert!(!allow_pg_outbox_fallback(&denied_audit_ocsf, None));
+
+        let denied_other = nanosiem_core::auth::ScopeSet::from_denied(
+            ["aws_cloudtrail".to_string()].into_iter().collect(),
+        );
+        assert!(allow_pg_outbox_fallback(&denied_other, None));
+    }
+
+    #[test]
+    fn filter_scan_warnings_strips_pagination_cap_and_synthesizes_scan_cap_warning() {
+        assert!(filter_scan_warnings(
+            false,
+            vec!["audit log results capped at 50 rows".to_string()]
+        )
+        .is_empty());
+
+        let kept = filter_scan_warnings(
+            true,
+            vec![
+                "audit log results capped at 50 rows".to_string(),
+                "scan reached 100000 row cap".to_string(),
+            ],
+        );
+        assert_eq!(kept, vec!["scan reached 100000 row cap".to_string()]);
+
+        let synthetic = filter_scan_warnings(true, vec![]);
+        assert_eq!(synthetic.len(), 1);
+        assert!(synthetic[0].contains("maximum row cap"));
+    }
+
+    #[test]
+    fn merge_nanostore_and_outbox_entries_dedups_sorts_newest_first_and_caps() {
+        let nano = vec![
+            sample_ch_entry("evt_shared", 1_700_000_200, "from-nano"),
+            sample_ch_entry("evt_old", 1_700_000_100, "old-nano"),
+        ];
+        let outbox = vec![
+            sample_ch_entry("evt_fresh", 1_700_000_300, "fresh-outbox"),
+            sample_ch_entry("evt_shared", 1_700_000_200, "from-outbox-dup"),
+        ];
+
+        let merged = merge_nanostore_and_outbox_entries(nano, outbox, 10);
+        let ids: Vec<&str> = merged.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["evt_fresh", "evt_shared", "evt_old"]);
+        // Nanostore entry wins on duplicate event_id.
+        assert_eq!(merged[1].message, "from-nano");
+
+        // Limit cap preserves the newest events.
+        let capped = merge_nanostore_and_outbox_entries(
+            vec![sample_ch_entry("evt_1", 100, "1")],
+            vec![
+                sample_ch_entry("evt_3", 300, "3"),
+                sample_ch_entry("evt_2", 200, "2"),
+            ],
+            2,
+        );
+        let capped_ids: Vec<&str> = capped.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(capped_ids, vec!["evt_3", "evt_2"]);
+    }
+
+    #[test]
+    fn audit_export_limit_clamps_negative_zero_and_oversized_values() {
+        assert_eq!(clamp_audit_export_limit(Some(-1)), 1);
+        assert_eq!(clamp_audit_export_limit(Some(i64::MIN)), 1);
+        assert_eq!(clamp_audit_export_limit(Some(0)), 1);
+        assert_eq!(clamp_audit_export_limit(None), 10_000);
+        assert_eq!(clamp_audit_export_limit(Some(42)), 42);
+        assert_eq!(clamp_audit_export_limit(Some(500_000)), 100_000);
+    }
+
+    #[test]
+    fn audit_export_bounded_serializers_reject_oversized_payloads_with_413() {
+        let entry = AuditLogEntry::from(sample_ch_entry("evt_big", 1_700_000_000, &"x".repeat(512)));
+        let entries = vec![entry.clone(), entry];
+
+        let json_err = serialize_audit_json_bounded(&entries, 128).unwrap_err();
+        assert_eq!(json_err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let csv_err = generate_csv_bounded(&entries, 256).unwrap_err();
+        assert_eq!(csv_err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        assert!(serialize_audit_json_bounded(&entries, 10_000).is_ok());
+        assert!(generate_csv_bounded(&entries, 10_000).is_ok());
     }
 }

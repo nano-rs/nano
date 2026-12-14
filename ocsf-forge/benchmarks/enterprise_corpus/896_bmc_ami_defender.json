@@ -1,0 +1,26 @@
+{
+  "id": "bmc_ami_defender",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "BMC AMI Defender",
+  "description": "Google SecOps [BMC_AMI_DEFENDER] (SYSLOG) — BMC AMI Defender for z/OS RFC 3164 syslog SMF80 RACF and SMF119 mainframe audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3005,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 06:05:11 zos-lpar1.corp.internal BMC_AMI_Defender: SMF80: RACF Audit Event=ACCESS(READ) Result=FAILURE User=TUSER09 Group=DEVGRP Job=BATCH991 ResourceClass=DATASET Resource=SYS1.PARMLIB.PROD Terminal=TCP1020 SrcIP=10.20.2.44 LPAR=SYSA Date=2026-11-18 Time=06:05:11.21 Msg=\"ICH408I USER(TUSER09) GROUP(DEVGRP) INSUFFICIENT ACCESS AUTHORITY ON SYS1.PARMLIB.PROD\"",
+    "<134>Nov 18 06:13:29 zos-lpar1.corp.internal BMC_AMI_Defender: SMF80: RACF Audit Event=LOGON Result=FAILURE User=SYSPROG2 Group=SYS1 Job=TSOLOG02 ResourceClass=TSOAUTH Resource=CONSOLE Terminal=TCP1021 SrcIP=10.10.8.22 LPAR=SYSA Date=2026-11-18 Time=06:13:29.21 Msg=\"ICH408I USER(SYSPROG2) REVOKED OR INVALID PASSWORD ON TSO LOGON\"",
+    "<134>Nov 18 06:22:04 zos-lpar1.corp.internal BMC_AMI_Defender: SMF80: RACF Audit Event=ALTUSER Result=SUCCESS User=RACFADM1 Group=SECADMIN Job=TSOADM01 ResourceClass=USER Resource=TUSER09 Terminal=TCP1022 SrcIP=10.10.2.15 LPAR=SYSA Date=2026-11-18 Time=06:22:04.21 Msg=\"RACF ALTUSER TUSER09 SPECIAL ATTRIBUTE GRANTED\"",
+    "<134>Nov 18 06:30:41 zos-lpar1.corp.internal BMC_AMI_Defender: SMF80: RACF Audit Event=ACCESS(UPDATE) Result=FAILURE User=APPBAT04 Group=APPGRP Job=JOBPAY04 ResourceClass=DATASET Resource=PAYROLL.MASTER.VSAM Terminal=TCP1023 SrcIP=10.35.4.18 LPAR=SYSB Date=2026-11-18 Time=06:30:41.21 Msg=\"ICH408I USER(APPBAT04) INSUFFICIENT UPDATE AUTHORITY ON PAYROLL.MASTER.VSAM\"",
+    "<134>Nov 18 06:39:18 zos-lpar1.corp.internal BMC_AMI_Defender: SMF119: RACF Audit Event=FTP_RETR Result=SUCCESS User=MFTUSR01 Group=MFTGRP Job=FTPD1 ResourceClass=DATASET Resource=FIN.EOD.EXTRACT.G0412 Terminal=TCP1024 SrcIP=10.34.2.19 LPAR=SYSA Date=2026-11-18 Time=06:39:18.21 Msg=\"IBM z/OS FTP server transferred dataset FIN.EOD.EXTRACT.G0412\"",
+    "<134>Nov 18 06:47:55 zos-lpar1.corp.internal BMC_AMI_Defender: SMF80: RACF Audit Event=SETROPTS Result=SUCCESS User=RACFADM1 Group=SECADMIN Job=TSOADM01 ResourceClass=SYSTEM Resource=SETROPTS Terminal=TCP1025 SrcIP=10.10.2.15 LPAR=SYSA Date=2026-11-18 Time=06:47:55.21 Msg=\"RACF SETROPTS AUDIT(DATASET) updated by RACFADM1\"",
+    "<134>Nov 18 06:56:32 zos-lpar1.corp.internal BMC_AMI_Defender: SMF80: RACF Audit Event=ACCESS(EXECUTE) Result=FAILURE User=OPER07 Group=OPSGRP Job=CICSPRD1 ResourceClass=TCICSTRN Resource=CEMT Terminal=TCP1026 SrcIP=10.21.4.31 LPAR=SYSB Date=2026-11-18 Time=06:56:32.21 Msg=\"ICH408I USER(OPER07) NOT AUTHORIZED TO EXECUTE CICS TRANSACTION CEMT\""
+  ]
+}

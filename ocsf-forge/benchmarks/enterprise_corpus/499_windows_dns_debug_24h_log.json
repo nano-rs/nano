@@ -1,0 +1,23 @@
+{
+  "id": "windows_dns_debug_24h_log",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Windows DNS",
+  "description": "Google SecOps [WINDOWS_DNS] (Space Separated) — Windows DNS Server 24-hour debug packet log with Rcv/Snd queries and responses",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "28/11/2026 14:22:01 0E18 PACKET  000002B4C5D6E701 UDP Rcv 10.20.4.22      b4c1   Q [0001   D   NOERROR] A      (4)auth(4)corp(7)example(3)com(0)",
+    "28/11/2026 14:22:02 0E18 PACKET  000002B4C5D6E702 UDP Snd 10.20.4.22      b4c1 R Q [8081   DR  NOERROR] A      (4)auth(4)corp(7)example(3)com(0)",
+    "28/11/2026 14:22:08 0E18 PACKET  000002B4C5D6E703 UDP Rcv 10.20.8.41      b4c2   Q [0001   D   NOERROR] A      (6)beacon(7)example(3)net(0)",
+    "28/11/2026 14:22:09 0E18 PACKET  000002B4C5D6E704 UDP Snd 10.20.8.41      b4c2 R Q [8083   DR NXDOMAIN] A      (6)beacon(7)example(3)net(0)",
+    "28/11/2026 14:22:15 0E18 PACKET  000002B4C5D6E705 UDP Rcv 10.20.1.15      b4c3   Q [0001   D   NOERROR] SRV    (5)_ldap(4)_tcp(4)corp(7)example(3)com(0)",
+    "28/11/2026 14:22:21 0E18 PACKET  000002B4C5D6E706 TCP Rcv 10.20.2.25      b4c4   Q [0001   D   NOERROR] TXT    (6)_dmarc(7)example(3)org(0)",
+    "28/11/2026 14:22:28 0E18 PACKET  000002B4C5D6E707 UDP Snd 203.0.113.77    b4c5 R Q [8085   D   REFUSED] AXFR   (4)corp(7)example(3)com(0)"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "thinkst_canary_syslog_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Thinkst Canary",
+  "description": "Google SecOps [THINKST_CANARY] (SYSLOG + KV) — Thinkst Canary honeypot bird and canarytoken alert syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 canary-console-01.corp.example.com canaryd: timestamp=\"2026-11-28T14:22:01Z\" incident_id=\"CNRY-5501\" flock=\"Prod-DC-Flock\" node_id=\"canary-nas-01\" dst_host=\"10.20.99.10\" dst_port=\"22\" src_host=\"10.20.8.41\" src_port=\"54812\" logtype=\"4002\" description=\"SSH Login Attempt\" username=\"root\" severity=\"High\" action=\"Alert\"",
+    "<130>Nov 28 14:22:07 canary-console-01.corp.example.com canaryd: timestamp=\"2026-11-28T14:22:07Z\" incident_id=\"CNRY-5502\" flock=\"Prod-DC-Flock\" node_id=\"canary-fs-02\" dst_host=\"10.20.99.11\" dst_port=\"445\" src_host=\"10.20.8.41\" src_port=\"54901\" logtype=\"5001\" description=\"Shared File Opened\" username=\"CORP\\eve\" severity=\"Critical\" action=\"Alert\"",
+    "<130>Nov 28 14:22:13 canary-console-01.corp.example.com canaryd: timestamp=\"2026-11-28T14:22:13Z\" incident_id=\"CNRY-5503\" flock=\"DMZ-Flock\" node_id=\"canary-web-03\" dst_host=\"10.20.99.12\" dst_port=\"443\" src_host=\"203.0.113.77\" src_port=\"51422\" logtype=\"3001\" description=\"HTTP Login Attempt\" username=\"admin\" severity=\"High\" action=\"Alert\"",
+    "<130>Nov 28 14:22:19 canary-console-01.corp.example.com canaryd: timestamp=\"2026-11-28T14:22:19Z\" incident_id=\"CNRY-5504\" flock=\"Prod-DC-Flock\" node_id=\"canary-sql-04\" dst_host=\"10.20.99.13\" dst_port=\"1433\" src_host=\"10.20.2.21\" src_port=\"52104\" logtype=\"9001\" description=\"MSSQL Login Attempt\" username=\"sa\" severity=\"High\" action=\"Alert\"",
+    "<132>Nov 28 14:22:25 canary-console-01.corp.example.com canaryd: timestamp=\"2026-11-28T14:22:25Z\" incident_id=\"CNRY-5505\" flock=\"Corp-Tokens\" node_id=\"token-aws-key\" dst_host=\"198.51.100.10\" dst_port=\"443\" src_host=\"192.0.2.88\" src_port=\"48210\" logtype=\"17001\" description=\"AWS Canarytoken Triggered\" username=\"decoy_svc\" severity=\"Critical\" action=\"Alert\"",
+    "<132>Nov 28 14:22:31 canary-console-01.corp.example.com canaryd: timestamp=\"2026-11-28T14:22:31Z\" incident_id=\"CNRY-5506\" flock=\"Prod-DC-Flock\" node_id=\"canary-nas-01\" dst_host=\"10.20.99.10\" dst_port=\"3389\" src_host=\"10.20.8.41\" src_port=\"55102\" logtype=\"14001\" description=\"RDP Login Attempt\" username=\"Administrator\" severity=\"High\" action=\"Alert\"",
+    "<132>Nov 28 14:22:38 canary-console-01.corp.example.com canaryd: timestamp=\"2026-11-28T14:22:38Z\" incident_id=\"CNRY-5507\" flock=\"DMZ-Flock\" node_id=\"canary-nas-01\" dst_host=\"10.20.99.10\" dst_port=\"0\" src_host=\"10.20.4.88\" src_port=\"0\" logtype=\"5003\" description=\"Host Port Scan Detected\" username=\"unknown\" severity=\"Medium\" action=\"Alert\""
+  ]
+}

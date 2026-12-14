@@ -1,0 +1,23 @@
+{
+  "id": "sentinelone_leef",
+  "category": "sentinelone",
+  "vendor": "Sentinelone LEEF",
+  "description": "Enterprise sentinelone telemetry (LEEF) for Sentinelone LEEF [wave2]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 s1-mgmt-01 LEEF:2.0|SentinelOne|Mgmt|24.1|ThreatDetected|0x09|devTime=Nov 28 2026 14:22:01\tcat=Trojan\tsev=9\tsrc=10.20.1.15\tidentHostName=wkstn-alice.corp.example.com\tusrName=CORP\\alice\tfileName=invoice.exe\tfilePath=C:\\Users\\alice\\Downloads\\invoice.exe\tfileHash=1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001\tthreatName=Trojan.GenericKD.44120\taction=quarantine",
+    "<134>Nov 28 14:22:05 s1-mgmt-01 LEEF:2.0|SentinelOne|Mgmt|24.1|ThreatDetected|0x09|devTime=Nov 28 2026 14:22:05\tcat=Exploit\tsev=8\tsrc=10.20.1.16\tidentHostName=wkstn-bob.corp.example.com\tusrName=CORP\\bob\tfileName=powershell.exe\tfilePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\tfileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002\tthreatName=PowerShell.Suspicious.Encoded\taction=kill",
+    "<134>Nov 28 14:22:10 s1-mgmt-01 LEEF:2.0|SentinelOne|Mgmt|24.1|ThreatMitigated|0x09|devTime=Nov 28 2026 14:22:10\tcat=Cryptominer\tsev=7\tsrc=10.20.3.12\tidentHostName=srv-app-02.corp.example.com\tusrName=root\tfileName=xmrig\tfilePath=/tmp/.cache/xmrig\tfileHash=3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003\tthreatName=Linux.XMRig.Miner\taction=quarantine",
+    "<134>Nov 28 14:22:15 s1-mgmt-01 LEEF:2.0|SentinelOne|Mgmt|24.1|ThreatDetected|0x09|devTime=Nov 28 2026 14:22:15\tcat=Hacktool\tsev=10\tsrc=10.20.0.10\tidentHostName=srv-dc-01.corp.example.com\tusrName=CORP\\svc_ad_admin\tfileName=mimi.exe\tfilePath=C:\\Temp\\mimi.exe\tfileHash=4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd44440004\tthreatName=HackTool.Mimikatz.Gen\taction=kill",
+    "<134>Nov 28 14:22:20 s1-mgmt-01 LEEF:2.0|SentinelOne|Mgmt|24.1|ThreatDetected|0x09|devTime=Nov 28 2026 14:22:20\tcat=Infostealer\tsev=8\tsrc=10.20.1.18\tidentHostName=macbook-charlie.corp.example.com\tusrName=charlie\tfileName=Update.dmg\tfilePath=/Users/charlie/Downloads/Update.dmg\tfileHash=5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee55550005\tthreatName=OSX.AtomicStealer.A\taction=quarantine",
+    "<134>Nov 28 14:22:25 s1-mgmt-01 LEEF:2.0|SentinelOne|Mgmt|24.1|ThreatMitigated|0x09|devTime=Nov 28 2026 14:22:25\tcat=Ransomware\tsev=10\tsrc=10.20.2.25\tidentHostName=wkstn-dave.corp.example.com\tusrName=CORP\\dave\tfileName=enc.exe\tfilePath=C:\\Users\\dave\\AppData\\Local\\Temp\\enc.exe\tfileHash=6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006\tthreatName=Ransom.LockBit.Gen\taction=rollback",
+    "<134>Nov 28 14:22:30 s1-mgmt-01 LEEF:2.0|SentinelOne|Mgmt|24.1|AgentThreatResolved|0x09|devTime=Nov 28 2026 14:22:30\tcat=PUA\tsev=4\tsrc=10.20.8.41\tidentHostName=wkstn-eve.corp.example.com\tusrName=CORP\\eve\tfileName=setup_free.exe\tfilePath=C:\\Users\\eve\\Downloads\\setup_free.exe\tfileHash=7777000077770000777700007777000077770000777700007777000077770007\tthreatName=PUA.Adware.Bundle\taction=detect"
+  ]
+}

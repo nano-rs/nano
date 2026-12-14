@@ -1,0 +1,23 @@
+{
+  "id": "rubrik_audit_cef",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Rubrik Audit CEF",
+  "description": "Enterprise databases storage mainframe ot telemetry (CEF) for Rubrik Audit CEF [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 rubrik-cdm-01 CEF:0|Rubrik|CDM|9.2|Audit|Snapshot Access|5|rt=Nov 28 2026 14:22:01 dvc=10.20.9.40 dvchost=rubrik-cdm-01.corp.example.com src=10.20.1.15 suser=alice@corp.example.com act=Success cs1Label=ObjectName cs1=Prod-SQL-Cluster cs2Label=AuditType cs2=Recovery msg=Live Mount initiated for database snapshot",
+    "<132>Nov 28 14:22:05 rubrik-cdm-01 CEF:0|Rubrik|CDM|9.2|Audit|SLA Domain Modification|8|rt=Nov 28 2026 14:22:05 dvc=10.20.9.40 dvchost=rubrik-cdm-01.corp.example.com src=203.0.113.77 suser=eve@corp.example.com act=Failure cs1Label=ObjectName cs1=Gold-Immutable-SLA cs2Label=AuditType cs2=Configuration msg=Attempted retention reduction blocked by Retention Lock",
+    "<134>Nov 28 14:22:10 rubrik-cdm-01 CEF:0|Rubrik|CDM|9.2|Audit|User Login|3|rt=Nov 28 2026 14:22:10 dvc=10.20.9.40 dvchost=rubrik-cdm-01.corp.example.com src=10.20.0.5 suser=secadmin@corp.example.com act=Success cs1Label=ObjectName cs1=CDM-UI cs2Label=AuditType cs2=Login msg=SSO SAML login succeeded",
+    "<131>Nov 28 14:22:15 rubrik-cdm-01 CEF:0|Rubrik|CDM|9.2|Anomaly|Ransomware Encryption Anomaly|10|rt=Nov 28 2026 14:22:15 dvc=10.20.9.40 dvchost=rubrik-cdm-01.corp.example.com src=10.20.9.5 suser=system act=Alert cs1Label=ObjectName cs1=srv-files-01 cs2Label=AuditType cs2=Anomaly msg=High entropy file encryption spike detected across 4120 files",
+    "<134>Nov 28 14:22:20 rubrik-cdm-01 CEF:0|Rubrik|CDM|9.2|Audit|Backup Completed|2|rt=Nov 28 2026 14:22:20 dvc=10.20.9.40 dvchost=rubrik-cdm-01.corp.example.com src=10.20.9.40 suser=system act=Success cs1Label=ObjectName cs1=srv-dc-01 cs2Label=AuditType cs2=Backup msg=Incremental snapshot completed in 42s",
+    "<132>Nov 28 14:22:25 rubrik-cdm-01 CEF:0|Rubrik|CDM|9.2|Audit|Delete Snapshot|9|rt=Nov 28 2026 14:22:25 dvc=10.20.9.40 dvchost=rubrik-cdm-01.corp.example.com src=203.0.113.77 suser=eve@corp.example.com act=Denied cs1Label=ObjectName cs1=Prod-SQL-Cluster cs2Label=AuditType cs2=Delete msg=Delete snapshot rejected by Quorum Authorization",
+    "<134>Nov 28 14:22:30 rubrik-cdm-01 CEF:0|Rubrik|CDM|9.2|Audit|Role Assignment|6|rt=Nov 28 2026 14:22:30 dvc=10.20.9.40 dvchost=rubrik-cdm-01.corp.example.com src=10.20.0.5 suser=secadmin@corp.example.com act=Success cs1Label=ObjectName cs1=charlie@corp.example.com cs2Label=AuditType cs2=Authorization msg=Assigned Backup Operator role"
+  ]
+}

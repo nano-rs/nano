@@ -1,0 +1,23 @@
+{
+  "id": "cisco_acs_radius_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Cisco ACS",
+  "description": "Google SecOps [CISCO_ACS] (SYSLOG + KV) — Cisco Secure ACS RADIUS passed/failed authentication syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 acs-01.corp.example.com CSCOacs_Passed_Authentications: timestamp=\"2026-11-28T14:22:01Z\" EventID=5200 Message=\"Passed-Authentication\" UserName=alice NAS-IP-Address=10.10.0.5 Remote-Address=10.20.1.15 Protocol=Radius NetworkDeviceName=WLC-HQ-01 Action=Allow Result=Success SelectedAccessService=Corp-RADIUS",
+    "<132>Nov 28 14:22:07 acs-01.corp.example.com CSCOacs_Failed_Attempts: timestamp=\"2026-11-28T14:22:07Z\" EventID=5400 Message=\"Failed-Authentication\" UserName=bob NAS-IP-Address=10.10.0.6 Remote-Address=203.0.113.77 Protocol=Radius NetworkDeviceName=ASA-VPN-01 Action=Reject Result=Failure SelectedAccessService=Corp-VPN-RADIUS",
+    "<134>Nov 28 14:22:13 acs-01.corp.example.com CSCOacs_Passed_Authentications: timestamp=\"2026-11-28T14:22:13Z\" EventID=5200 Message=\"Passed-Authentication\" UserName=carol NAS-IP-Address=10.10.0.8 Remote-Address=10.20.1.18 Protocol=Radius NetworkDeviceName=SW-HQ-FL2 Action=Allow Result=Success SelectedAccessService=Wired-8021X",
+    "<132>Nov 28 14:22:19 acs-02.corp.example.com CSCOacs_Failed_Attempts: timestamp=\"2026-11-28T14:22:19Z\" EventID=5400 Message=\"Failed-Authentication\" UserName=eve NAS-IP-Address=10.10.0.6 Remote-Address=192.0.2.88 Protocol=Radius NetworkDeviceName=ASA-VPN-01 Action=Reject Result=Failure SelectedAccessService=Corp-VPN-RADIUS",
+    "<134>Nov 28 14:22:25 acs-02.corp.example.com CSCOacs_Passed_Authentications: timestamp=\"2026-11-28T14:22:25Z\" EventID=5200 Message=\"Passed-Authentication\" UserName=dave NAS-IP-Address=10.10.0.5 Remote-Address=10.20.2.25 Protocol=Radius NetworkDeviceName=WLC-HQ-01 Action=Allow Result=Success SelectedAccessService=Corp-RADIUS",
+    "<134>Nov 28 14:22:31 acs-01.corp.example.com CSCOacs_RADIUS_Accounting: timestamp=\"2026-11-28T14:22:31Z\" EventID=3000 Message=\"RADIUS-Accounting-Start\" UserName=frank NAS-IP-Address=10.10.0.9 Remote-Address=10.20.4.12 Protocol=Radius NetworkDeviceName=WLC-LON-01 Action=AccountingStart Result=Success SelectedAccessService=Branch-RADIUS",
+    "<132>Nov 28 14:22:38 acs-02.corp.example.com CSCOacs_Failed_Attempts: timestamp=\"2026-11-28T14:22:38Z\" EventID=5401 Message=\"Account-Locked\" UserName=guest_ext NAS-IP-Address=10.10.0.6 Remote-Address=203.0.113.199 Protocol=Radius NetworkDeviceName=ASA-VPN-01 Action=Reject Result=Locked SelectedAccessService=Corp-VPN-RADIUS"
+  ]
+}

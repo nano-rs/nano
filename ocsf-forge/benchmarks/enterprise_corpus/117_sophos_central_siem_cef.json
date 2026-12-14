@@ -1,0 +1,22 @@
+{
+  "id": "sophos_central_siem_cef",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Sophos Central Siem",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (CEF) for Sophos Central Siem [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 sophos-siem-01 CEF:0|Sophos|Central|2.0|Event::Endpoint::Threat::Detected|Malware Detected|8|rt=2026-11-28T14:22:01Z dhost=wkstn-alice.corp.example.com src=10.20.1.15 suser=CORP\\alice fname=C:\\Users\\alice\\Downloads\\stage2.exe act=cleaned msg=Mal/Generic-S detected and cleaned",
+    "<130>Nov 28 14:22:05 sophos-siem-01 CEF:0|Sophos|Central|2.0|Event::Endpoint::InterceptX::CryptoGuard|CryptoGuard Ransomware Blocked|10|rt=2026-11-28T14:22:05Z dhost=srv-file-01.corp.example.com src=10.20.9.5 suser=CORP\\eve sproc=lock.exe act=blocked msg=CryptoGuard detected unauthorized encryption",
+    "<132>Nov 28 14:22:10 sophos-siem-01 CEF:0|Sophos|Central|2.0|Event::Endpoint::WebControlViolation|Malicious Website Blocked|7|rt=2026-11-28T14:22:10Z dhost=wkstn-bob.corp.example.com src=10.20.1.16 suser=CORP\\bob request=https://c2.example.net/dl act=blocked msg=Blocked access to C2 URL",
+    "<130>Nov 28 14:22:15 sophos-siem-01 CEF:0|Sophos|Central|2.0|Event::Endpoint::ExploitPrevented|Credential Theft Prevented|9|rt=2026-11-28T14:22:15Z dhost=wkstn-charlie.corp.example.com src=10.20.1.18 suser=CORP\\charlie sproc=rundll32.exe act=prevented msg=CredGuard blocked LSASS dump",
+    "<132>Nov 28 14:22:20 sophos-siem-01 CEF:0|Sophos|Central|2.0|Event::Endpoint::Application::Blocked|PUA Blocked|6|rt=2026-11-28T14:22:20Z dhost=wkstn-dave.corp.example.com src=10.20.1.25 suser=CORP\\dave fname=miner.exe act=blocked msg=PUA/CoinMiner blocked",
+    "<132>Nov 28 14:22:25 sophos-siem-01 CEF:0|Sophos|Central|2.0|Event::Endpoint::Device::Isolated|Host Isolated|8|rt=2026-11-28T14:22:25Z dhost=wkstn-eve.corp.example.com src=10.20.5.33 suser=soc_admin act=isolated msg=Endpoint isolated by MDR analyst"
+  ]
+}

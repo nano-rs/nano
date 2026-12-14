@@ -7,7 +7,7 @@
 //! Explicit SSL_CERT_FILE/SSL_CERT_DIR overrides use only those roots, as the
 //! native loader documents. An empty loaded store rejects HTTPS; certificate
 //! and server-name verification are never disabled.
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioExecutor};
 
@@ -30,13 +30,11 @@ pub fn client() -> clickhouse::Client {
     // client's construction. No verification is disabled when roots are absent.
     let native = rustls_native_certs::load_native_certs();
     let roots = trust_roots(native.certs, explicit);
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("AWS-LC supports the default TLS protocol versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(super::tls_provider::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("AWS-LC supports the default TLS protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let mut tcp = HttpConnector::new();
     tcp.set_keepalive(Some(Duration::from_secs(60)));
     tcp.enforce_http(false);

@@ -1,0 +1,26 @@
+{
+  "id": "zeek_modbus_ot_tsv",
+  "category": "wire_format_edge_cases",
+  "vendor": "Zeek Modbus OT",
+  "description": "Enterprise wire format edge cases telemetry (TSV/CSV/Pipe/ELFF) for Zeek Modbus OT [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tfunc\texception",
+    "#types\ttime\tstring\taddr\tport\taddr\tport\tstring\tstring",
+    "1795875721.112000\tCmod00001\t10.20.80.5\t51022\t10.20.80.14\t502\tREAD_HOLDING_REGISTERS\t-",
+    "1795875724.223000\tCmod00002\t10.20.80.5\t51023\t10.20.80.14\t502\tWRITE_SINGLE_COIL\t-",
+    "1795875728.334000\tCmod00003\t10.20.80.99\t49880\t10.20.80.14\t502\tWRITE_MULTIPLE_REGISTERS\t-",
+    "1795875732.445000\tCmod00004\t10.20.80.99\t49881\t10.20.80.15\t502\tDIAGNOSTICS\tILLEGAL_FUNCTION",
+    "1795875736.556000\tCmod00005\t10.20.80.5\t51025\t10.20.80.16\t502\tREAD_INPUT_REGISTERS\t-",
+    "1795875740.667000\tCmod00006\t10.20.80.99\t49882\t10.20.80.14\t502\tWRITE_SINGLE_REGISTER\tILLEGAL_DATA_ADDRESS",
+    "1795875744.778000\tCmod00007\t10.20.80.6\t52010\t10.20.80.15\t502\tREAD_COILS\t-"
+  ]
+}

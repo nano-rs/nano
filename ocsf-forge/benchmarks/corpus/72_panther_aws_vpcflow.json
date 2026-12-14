@@ -1,0 +1,29 @@
+{
+  "id": "panther_aws_vpcflow",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "AWS VPCFlow (Panther Analysis)",
+  "description": "Sanitized authentic AWS.VPCFlow JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/aws_vpc_flow_rules",
+  "samples": [
+    "{\"dstAddr\":\"192.168.1.1\",\"dstPort\":8080,\"flowDirection\":\"egress\",\"region\":\"us-east-1\",\"srcAddr\":\"10.0.0.1\",\"srcPort\":54321,\"subNetId\":\"subnet-12345678\",\"vpcId\":\"vpc-12345678\"}",
+    "{\"dstAddr\":\"10.0.0.1\",\"dstPort\":22,\"srcAddr\":\"198.51.100.66\"}",
+    "{\"action\":\"ACCEPT\",\"dstAddr\":\"10.0.0.1\",\"dstPort\":22,\"instanceId\":\"i-0d4c7318592c6a2c7\",\"srcAddr\":\"198.51.100.66\"}",
+    "{\"action\":\"REJECT\",\"dstAddr\":\"10.0.0.1\",\"dstPort\":22,\"instanceId\":\"i-0d4c7318592c6a2c7\",\"srcAddr\":\"198.51.100.66\"}",
+    "{\"dstAddr\":\"192.168.1.1\",\"dstPort\":8080,\"flowDirection\":\"ingress\",\"region\":\"us-east-1\",\"srcAddr\":\"10.0.0.1\",\"srcPort\":54321,\"subNetId\":\"subnet-12345678\",\"vpcId\":\"vpc-12345678\"}",
+    "{\"dstAddr\":\"10.0.0.1\",\"dstPort\":443,\"srcAddr\":\"198.51.100.66\"}",
+    "{\"action\":\"ACCEPT\",\"dstAddr\":\"10.0.0.1\",\"dstPort\":443,\"instanceId\":\"i-0d4c7318592c6a2c7\",\"srcAddr\":\"198.51.100.66\"}",
+    "{\"dstAddr\":\"192.168.1.1\",\"dstPort\":443,\"flowDirection\":\"egress\",\"region\":\"us-east-1\",\"srcAddr\":\"10.0.0.1\",\"srcPort\":54321,\"subNetId\":\"subnet-12345678\",\"vpcId\":\"vpc-12345678\"}"
+  ]
+}

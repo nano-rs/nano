@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- nanostore: all query engines now share one set of comparison rules (numbers compare as
+  numbers, text ignores case, lists match any element), and regular expressions are
+  case-insensitive by default; write `(?-i)` for a case-sensitive match. See
+  [nanostore query semantics](docs/releases/nanostore-query-semantics.md).
+
 ## 2.0.0
 
 nano v2.0.0 is the first v2 release. It makes OCSF the default schema for new

@@ -1,0 +1,24 @@
+{
+  "id": "jamf_pro",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "JAMF Pro",
+  "description": "Google SecOps [JAMF_PRO] (SYSLOG + KV, JSON) — Jamf Pro syslog KV endpoint management check-in and MDM policy events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    5001,
+    2003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 08:30:00 jamfpro01.corp.internal JAMF: timestamp=\"2026-11-15T08:30:00Z\" event=\"ComputerCheckIn\" computerName=\"MAC-ENG-041\" serialNumber=\"C02ZN100MD6T\" username=\"alice\" ipAddress=\"10.14.2.11\" osVersion=\"15.1\" managed=\"true\" status=\"Success\"",
+    "<134>Nov 15 08:34:00 jamfpro01.corp.internal JAMF: timestamp=\"2026-11-15T08:34:00Z\" event=\"PolicyCompleted\" computerName=\"MAC-ENG-042\" serialNumber=\"C02ZN101MD6T\" username=\"bob\" ipAddress=\"10.14.2.12\" osVersion=\"15.1\" managed=\"true\" status=\"Success\"",
+    "<134>Nov 15 08:38:00 jamfpro01.corp.internal JAMF: timestamp=\"2026-11-15T08:38:00Z\" event=\"MDMProfileInstalled\" computerName=\"MAC-ENG-043\" serialNumber=\"C02ZN102MD6T\" username=\"carol\" ipAddress=\"10.14.2.13\" osVersion=\"15.0\" managed=\"true\" status=\"Success\"",
+    "<134>Nov 15 08:42:00 jamfpro01.corp.internal JAMF: timestamp=\"2026-11-15T08:42:00Z\" event=\"SmartGroupChange\" computerName=\"MAC-ENG-044\" serialNumber=\"C02ZN103MD6T\" username=\"dave\" ipAddress=\"10.14.2.14\" osVersion=\"15.1\" managed=\"true\" status=\"NonCompliant\"",
+    "<134>Nov 15 08:46:00 jamfpro01.corp.internal JAMF: timestamp=\"2026-11-15T08:46:00Z\" event=\"ComputerAdded\" computerName=\"MAC-ENG-045\" serialNumber=\"C02ZN104MD6T\" username=\"eve\" ipAddress=\"10.14.2.15\" osVersion=\"15.1\" managed=\"true\" status=\"Success\"",
+    "<134>Nov 15 08:50:00 jamfpro01.corp.internal JAMF: timestamp=\"2026-11-15T08:50:00Z\" event=\"PatchPolicyApplied\" computerName=\"MAC-ENG-046\" serialNumber=\"C02ZN105MD6T\" username=\"frank\" ipAddress=\"10.14.2.16\" osVersion=\"15.1\" managed=\"true\" status=\"Success\"",
+    "<134>Nov 15 08:54:00 jamfpro01.corp.internal JAMF: timestamp=\"2026-11-15T08:54:00Z\" event=\"RemoteLockSent\" computerName=\"MAC-ENG-047\" serialNumber=\"C02ZN106MD6T\" username=\"grace\" ipAddress=\"10.14.2.17\" osVersion=\"14.7\" managed=\"true\" status=\"Executed\""
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "cyberx",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Microsoft CyberX",
+  "description": "Google SecOps [CYBERX] (SYSLOG+KV) — Microsoft CyberX (Defender for IoT) OT sensor syslog key-value ICS threat alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 20 11:05:09 cyberx-sensor01.corp.internal CyberX: timestamp=\"2026-11-20T11:05:09Z\" alert_id=\"cx-99100\" engine=\"Protocol Violation\" title=\"Unauthorized DNP3 Cold Restart Command\" severity=\"Critical\" src_ip=\"10.60.5.31\" src_mac=\"00:50:56:77:05:0a\" dst_ip=\"10.61.5.10\" dst_mac=\"00:0e:8c:12:05:14\" protocol=\"DNP3\" dst_port=\"20000\" sensor=\"substation-north-01\" handled=\"false\" description=\"DNP3 Cold Restart function code 13 sent to RTU-05\"",
+    "<134>Nov 20 11:13:28 cyberx-sensor01.corp.internal CyberX: timestamp=\"2026-11-20T11:13:28Z\" alert_id=\"cx-99101\" engine=\"Operational\" title=\"Siemens S7 PLC Firmware Modification\" severity=\"Critical\" src_ip=\"10.60.4.22\" src_mac=\"00:50:56:77:05:0b\" dst_ip=\"10.61.4.15\" dst_mac=\"00:0e:8c:12:05:15\" protocol=\"S7Comm\" dst_port=\"102\" sensor=\"plant-austin-01\" handled=\"false\" description=\"Unauthorized PLC firmware upload initiated by engineering host\"",
+    "<134>Nov 20 11:21:55 cyberx-sensor01.corp.internal CyberX: timestamp=\"2026-11-20T11:21:55Z\" alert_id=\"cx-99102\" engine=\"Malware\" title=\"NotPetya SMB EternalBlue Signature\" severity=\"Critical\" src_ip=\"10.60.2.88\" src_mac=\"00:50:56:77:05:0c\" dst_ip=\"10.60.2.15\" dst_mac=\"00:0e:8c:12:05:16\" protocol=\"SMB\" dst_port=\"445\" sensor=\"plant-chicago-01\" handled=\"false\" description=\"Exploit traffic targeting MS17-010 detected in OT zone\"",
+    "<134>Nov 20 11:30:19 cyberx-sensor01.corp.internal CyberX: timestamp=\"2026-11-20T11:30:19Z\" alert_id=\"cx-99103\" engine=\"Policy Violation\" title=\"Internet Connectivity from OT Asset\" severity=\"High\" src_ip=\"10.61.3.18\" src_mac=\"00:50:56:77:05:0d\" dst_ip=\"198.51.100.144\" dst_mac=\"00:0e:8c:12:05:17\" protocol=\"HTTPS\" dst_port=\"443\" sensor=\"plant-chicago-01\" handled=\"false\" description=\"Purdue Level 1 controller attempted direct outbound internet connection\"",
+    "<134>Nov 20 11:38:44 cyberx-sensor01.corp.internal CyberX: timestamp=\"2026-11-20T11:38:44Z\" alert_id=\"cx-99104\" engine=\"Anomaly\" title=\"Port Scan Originating from Historian\" severity=\"High\" src_ip=\"10.60.1.12\" src_mac=\"00:50:56:77:05:0e\" dst_ip=\"10.61.1.0\" dst_mac=\"00:0e:8c:12:05:18\" protocol=\"TCP\" dst_port=\"502\" sensor=\"plant-austin-01\" handled=\"false\" description=\"SCADA historian performed sequential TCP/502 scan across PLC subnet\"",
+    "<134>Nov 20 11:47:12 cyberx-sensor01.corp.internal CyberX: timestamp=\"2026-11-20T11:47:12Z\" alert_id=\"cx-99105\" engine=\"Operational\" title=\"Allen-Bradley PLC Program Upload\" severity=\"Medium\" src_ip=\"10.60.2.24\" src_mac=\"00:50:56:77:05:0f\" dst_ip=\"10.61.2.20\" dst_mac=\"00:0e:8c:12:05:19\" protocol=\"CIP\" dst_port=\"44818\" sensor=\"plant-chicago-01\" handled=\"false\" description=\"Ladder logic uploaded from ControlLogix PLC during shift change\"",
+    "<134>Nov 20 11:55:39 cyberx-sensor01.corp.internal CyberX: timestamp=\"2026-11-20T11:55:39Z\" alert_id=\"cx-99106\" engine=\"Protocol Violation\" title=\"Modbus Exception Response Flood\" severity=\"Medium\" src_ip=\"10.60.3.14\" src_mac=\"00:50:56:77:05:10\" dst_ip=\"10.61.3.11\" dst_mac=\"00:0e:8c:12:05:1a\" protocol=\"Modbus\" dst_port=\"502\" sensor=\"plant-chicago-01\" handled=\"false\" description=\"High rate of Modbus Illegal Data Address exceptions\""
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "rockwell_factorytalk_syslog",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Rockwell Factorytalk Syslog",
+  "description": "Enterprise db storage backup dataplane ot telemetry (Syslog prose) for Rockwell Factorytalk Syslog [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ft-hmi-01 FactoryTalkAudit: 2026-11-28T14:22:01.112Z Resource=\"Line3_PLC_01\" User=\"CORP\\ot_eng_bob\" Workstation=\"ENG-WS-01.corp.example.com\" SrcIP=\"10.20.80.5\" Action=\"DownloadProject\" Message=\"Studio 5000 Logix Designer downloaded logic revision 4.12 to Controller Slot 0\"",
+    "<132>Nov 28 14:22:05 ft-hmi-01 FactoryTalkAudit: 2026-11-28T14:22:05.224Z Resource=\"Line3_PLC_01\" User=\"CORP\\ot_eng_eve\" Workstation=\"ENG-WS-02.corp.example.com\" SrcIP=\"10.20.80.99\" Action=\"ChangeMode\" Message=\"Controller keyswitch mode changed from RUN to PROGRAM\"",
+    "<132>Nov 28 14:22:10 ft-hmi-01 FactoryTalkAudit: 2026-11-28T14:22:10.336Z Resource=\"FactoryTalkDirectory\" User=\"CORP\\unknown_op\" Workstation=\"HMI-04.corp.example.com\" SrcIP=\"10.20.80.12\" Action=\"LoginFailed\" Message=\"Authentication failed: invalid operator credentials\"",
+    "<134>Nov 28 14:22:15 ft-hmi-01 FactoryTalkAudit: 2026-11-28T14:22:15.448Z Resource=\"Boiler_Setpoint_Tag\" User=\"CORP\\ot_op_alice\" Workstation=\"HMI-01.corp.example.com\" SrcIP=\"10.20.80.10\" Action=\"TagWrite\" Message=\"Tag Boiler.TempSetpoint changed from 180.0 to 185.0\"",
+    "<132>Nov 28 14:22:20 ft-hmi-01 FactoryTalkAudit: 2026-11-28T14:22:20.560Z Resource=\"Safety_Interlock_01\" User=\"CORP\\ot_eng_eve\" Workstation=\"ENG-WS-02.corp.example.com\" SrcIP=\"10.20.80.99\" Action=\"ForceEnable\" Message=\"I/O Force enabled on GuardLogix safety output\"",
+    "<134>Nov 28 14:22:25 ft-hmi-01 FactoryTalkAudit: 2026-11-28T14:22:25.672Z Resource=\"FactoryTalkDirectory\" User=\"CORP\\ot_admin_alice\" Workstation=\"ENG-WS-01.corp.example.com\" SrcIP=\"10.20.80.5\" Action=\"PolicyUpdate\" Message=\"Updated FactoryTalk Security group permissions for Engineers\""
+  ]
+}

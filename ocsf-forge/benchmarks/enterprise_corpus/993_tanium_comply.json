@@ -1,0 +1,25 @@
+{
+  "id": "tanium_comply",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Tanium Comply",
+  "description": "Google SecOps [TANIUM_COMPLY] (JSON) — Tanium Comply CIS/STIG configuration compliance benchmark assessment JSON findings",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2003,
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"Computer Name\":\"SRV-LIN-012.corp.internal\",\"IP Address\":\"10.31.2.12\",\"Operating System\":\"Red Hat Enterprise Linux 9.4\",\"Assessment Name\":\"CIS RHEL 9 Benchmark v2.0\",\"Rule ID\":\"xccdf_org.cisecurity.benchmarks_rule_5.2.8\",\"Check Title\":\"Ensure SSH root login is disabled\",\"State\":\"fail\",\"Severity\":\"high\",\"Score\":78.4,\"First Found\":\"2026-11-10T06:00:00Z\",\"Last Scanned\":\"2026-11-17T17:35:00Z\",\"Remediation\":\"Remediate compliance check: Ensure SSH root login is disabled\"}",
+    "{\"Computer Name\":\"DC01.corp.internal\",\"IP Address\":\"10.10.1.10\",\"Operating System\":\"Windows Server 2022\",\"Assessment Name\":\"CIS Windows Server 2022 v3.0\",\"Rule ID\":\"xccdf_org.cisecurity.benchmarks_rule_2.3.11.7\",\"Check Title\":\"Ensure LAN Manager authentication level is NTLMv2 only\",\"State\":\"fail\",\"Severity\":\"high\",\"Score\":84.1,\"First Found\":\"2026-11-10T06:00:00Z\",\"Last Scanned\":\"2026-11-17T17:40:00Z\",\"Remediation\":\"Remediate compliance check: Ensure LAN Manager authentication level is NTLMv2 only\"}",
+    "{\"Computer Name\":\"WKS-FIN-041.corp.internal\",\"IP Address\":\"10.24.4.41\",\"Operating System\":\"Windows 11 Enterprise\",\"Assessment Name\":\"CIS Windows 11 Enterprise v3.0\",\"Rule ID\":\"xccdf_org.cisecurity.benchmarks_rule_18.9.10\",\"Check Title\":\"Ensure BitLocker drive encryption is enabled on OS volume\",\"State\":\"pass\",\"Severity\":\"high\",\"Score\":96.2,\"First Found\":\"2026-11-10T06:00:00Z\",\"Last Scanned\":\"2026-11-17T17:45:00Z\",\"Remediation\":\"Remediate compliance check: Ensure BitLocker drive encryption is enabled on OS volume\"}",
+    "{\"Computer Name\":\"SRV-DB-03.corp.internal\",\"IP Address\":\"10.32.3.13\",\"Operating System\":\"Ubuntu 24.04.1 LTS\",\"Assessment Name\":\"CIS Ubuntu 24.04 Benchmark v1.0\",\"Rule ID\":\"xccdf_org.cisecurity.benchmarks_rule_4.1.1.2\",\"Check Title\":\"Ensure auditd service is enabled and active\",\"State\":\"fail\",\"Severity\":\"medium\",\"Score\":81.0,\"First Found\":\"2026-11-10T06:00:00Z\",\"Last Scanned\":\"2026-11-17T17:50:00Z\",\"Remediation\":\"Remediate compliance check: Ensure auditd service is enabled and active\"}",
+    "{\"Computer Name\":\"mac-eng-019.corp.internal\",\"IP Address\":\"10.20.9.19\",\"Operating System\":\"macOS Sequoia 15.6\",\"Assessment Name\":\"CIS Apple macOS 15 Benchmark v1.0\",\"Rule ID\":\"xccdf_org.cisecurity.benchmarks_rule_2.6.1\",\"Check Title\":\"Ensure FileVault is enabled\",\"State\":\"pass\",\"Severity\":\"high\",\"Score\":94.5,\"First Found\":\"2026-11-10T06:00:00Z\",\"Last Scanned\":\"2026-11-17T17:55:00Z\",\"Remediation\":\"Remediate compliance check: Ensure FileVault is enabled\"}",
+    "{\"Computer Name\":\"SRV-IIS-02.corp.internal\",\"IP Address\":\"10.30.2.12\",\"Operating System\":\"Windows Server 2022\",\"Assessment Name\":\"DISA STIG Windows Server 2022\",\"Rule ID\":\"V-254312\",\"Check Title\":\"Ensure SMBv1 protocol is disabled\",\"State\":\"fail\",\"Severity\":\"critical\",\"Score\":71.8,\"First Found\":\"2026-11-10T06:00:00Z\",\"Last Scanned\":\"2026-11-17T18:00:00Z\",\"Remediation\":\"Remediate compliance check: Ensure SMBv1 protocol is disabled\"}",
+    "{\"Computer Name\":\"prod-k8s-01.corp.internal\",\"IP Address\":\"10.33.1.11\",\"Operating System\":\"Ubuntu 24.04.1 LTS\",\"Assessment Name\":\"CIS Kubernetes Benchmark v1.9\",\"Rule ID\":\"xccdf_org.cisecurity.benchmarks_rule_1.2.1\",\"Check Title\":\"Ensure anonymous-auth argument is set to false\",\"State\":\"fail\",\"Severity\":\"critical\",\"Score\":74.0,\"First Found\":\"2026-11-10T06:00:00Z\",\"Last Scanned\":\"2026-11-17T18:05:00Z\",\"Remediation\":\"Remediate compliance check: Ensure anonymous-auth argument is set to false\"}"
+  ]
+}

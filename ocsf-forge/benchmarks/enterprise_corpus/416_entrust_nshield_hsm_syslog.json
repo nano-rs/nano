@@ -1,0 +1,23 @@
+{
+  "id": "entrust_nshield_hsm_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Entrust nShield HSM",
+  "description": "Google SecOps [ENTRUST_HSM] (SYSLOG) — Entrust nShield HSM hardserver cryptographic audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 hsm-prod-01.corp.example.com hardserver[1120]: [AUDIT] Module 1 operation GenerateKeyPair by user svc_pki_ca from 10.20.3.12 on key rsa-4096-ca-2026 completed with status OK",
+    "<134>Nov 28 14:22:07 hsm-prod-01.corp.example.com hardserver[1120]: [AUDIT] Module 1 operation Sign by user svc_codesign from 10.20.3.14 on key ecdsa-p384-release completed with status OK",
+    "<132>Nov 28 14:22:13 hsm-prod-01.corp.example.com hardserver[1120]: [AUDIT] Module 1 operation ExportKey by user eve from 10.20.8.41 on key aes-256-master-kek completed with status Denied",
+    "<134>Nov 28 14:22:19 hsm-prod-02.corp.example.com hardserver[1122]: [AUDIT] Module 2 operation UnwrapKey by user svc_payments from 10.20.5.33 on key tdes-pin-zpk completed with status OK",
+    "<132>Nov 28 14:22:25 hsm-prod-02.corp.example.com hardserver[1122]: [AUDIT] Module 2 operation LoadOCS by user adm_bob from 10.20.0.42 on cardset prod-ocs-01 completed with status FailedBadPassphrase",
+    "<134>Nov 28 14:22:31 hsm-prod-01.corp.example.com hardserver[1120]: [AUDIT] Module 1 operation DestroyKey by user adm_alice from 10.20.0.40 on key rsa-2048-deprecated completed with status OK",
+    "<134>Nov 28 14:22:38 hsm-prod-01.corp.example.com hardserver[1120]: [AUDIT] Module 1 operation VerifyAuditLog by user adm_carol from 10.20.0.45 on log seq-44100 completed with status OK"
+  ]
+}

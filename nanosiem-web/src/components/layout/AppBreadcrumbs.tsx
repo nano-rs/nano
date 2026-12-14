@@ -33,6 +33,7 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   // Main nav
   { path: '/search', segments: [{ label: 'Home', href: '/' }, { label: 'Search' }] },
   { path: '/settings/search', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Search' }] },
+  { path: '/settings/etch', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'nano/etch Auto-Heal' }] },
   { path: '/dashboards', segments: [{ label: 'Home', href: '/' }, { label: 'Dashboards' }] },
   { path: '/dashboards/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Dashboards', href: '/dashboards' }, { label: ':dynamic' }] },
   // NAN-437: the Cases nav item points at /inbox now. Breadcrumb trails
@@ -57,7 +58,6 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   // Playbooks
   { path: '/playbooks', segments: [{ label: 'Home', href: '/' }, { label: 'Playbooks' }], capability: 'playbooks' },
   { path: '/playbooks/new', segments: [{ label: 'Home', href: '/' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'New playbook' }], capability: 'playbooks' },
-  { path: '/playbooks/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Playbooks', href: '/playbooks' }, { label: ':dynamic' }], capability: 'playbooks' },
   { path: '/playbooks/repositories', segments: [{ label: 'Home', href: '/' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'Repositories' }], capability: 'playbooks' },
   { path: '/rules/tuning', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'AI Tuning' }], capability: 'aiTuning' },
   { path: '/rules/tuning/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'AI Tuning', href: '/rules/tuning' }, { label: ':dynamic' }], capability: 'aiTuning' },
@@ -98,7 +98,7 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   { path: '/risk/watchlists', segments: [{ label: 'Home', href: '/' }, { label: 'Risk', href: '/risk' }, { label: 'Watchlists' }], capability: 'risk' },
   { path: '/settings/risk', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Risk Scoring' }], capability: 'risk' },
   { path: '/settings/agentlane', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Agent Lane' }], capability: 'agentLane' },
-  { path: '/platform/health', segments: [{ label: 'Home', href: '/' }, { label: 'SIEM Health' }], capability: 'siemHealth' },
+  { path: '/platform/health', segments: [{ label: 'Home', href: '/' }, { label: 'SIEM Health' }] },
 
   // Observability (NAN-1536 console; NAN-3280: these were missing, so the
   // TopBar title fell back to "Home"). The console sets the :dynamic label to
@@ -129,7 +129,7 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   { path: '/ingestion/log-sources/wizard', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Add source' }] },
   { path: '/ingestion/log-sources/credentials', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Credentials' }] },
   { path: '/ingestion/log-sources/cloud-pull', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Cloud pull' }] },
-  { path: '/ingestion/log-sources/pull-feeds', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Pull feeds' }] },
+  { path: '/ingestion/log-sources/pull-feeds', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: '3rd-Party Feeds' }] },
   { path: '/ingestion/log-sources/inputs/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: ':dynamic' }] },
   { path: '/ingestion/log-sources/repositories', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: 'Repositories' }] },
   { path: '/ingestion/log-sources/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: ':dynamic' }] },
@@ -170,9 +170,8 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   { path: '/settings/sessions', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Access Control', href: '/settings/access-control' }, { label: 'Sessions' }] },
   { path: '/settings/audit', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Access Control', href: '/settings/access-control' }, { label: 'Audit Log' }] },
   { path: '/settings/gdpr', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'GDPR Anonymization' }] },
+  { path: '/settings/compliance/evidence-pack', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Evidence Pack' }], capability: 'complianceExport' },
   { path: '/settings/user', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'User Settings' }] },
-
-  { path: '/help', segments: [{ label: 'Home', href: '/' }, { label: 'Help' }] },
 ];
 
 /**
@@ -221,8 +220,10 @@ function useResolvedSegments() {
 
 /** Hook to get the current page title from the breadcrumb config. */
 export function useCurrentPageTitle(): string {
+  const location = useLocation();
   const segments = useResolvedSegments();
-  if (!segments || segments.length === 0) return 'Home';
+  if (location.pathname === '/') return 'Home';
+  if (!segments || segments.length === 0) return 'Not Found';
   return segments[segments.length - 1].label;
 }
 

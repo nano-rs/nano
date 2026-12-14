@@ -230,21 +230,33 @@ pub(super) fn is_command_page_marker(display_type: DisplayType) -> bool {
 /// An unparseable query falls back to a token-boundary text match (fail
 /// closed: the caller gets a parse error from the search anyway).
 pub fn touches_signals_dataset(dataset: Option<&str>, raw_query: &str) -> bool {
+    touches_signals_dataset_parsed(dataset, raw_query, crate::query::parse_query(raw_query).ok().as_ref())
+}
+
+/// Like [`touches_signals_dataset`] but reuses an already-parsed nPL AST (`CP-12`)
+/// instead of re-running `parse_query` on the hot search path.
+pub fn touches_signals_dataset_parsed(
+    dataset: Option<&str>,
+    raw_query: &str,
+    parsed: Option<&crate::query::Query>,
+) -> bool {
     use crate::query::Dataset;
     let explicit = dataset.map(str::trim).filter(|d| !d.is_empty());
     if explicit.map(Dataset::from_selector) == Some(Dataset::Signals) {
         return true;
     }
     if explicit.is_none() {
-        if let Ok((_, Some(d))) = crate::search::query_processing::resolve_dataset_selector(raw_query, None) {
+        if let Ok((_, Some(d))) =
+            crate::search::query_processing::resolve_dataset_selector(raw_query, None)
+        {
             if Dataset::from_selector(&d) == Dataset::Signals {
                 return true;
             }
         }
     }
-    match crate::query::parse_query(raw_query) {
-        Ok(parsed) => query_selects_dataset(&parsed, Dataset::Signals),
-        Err(_) => signals_token_in_text(raw_query),
+    match parsed {
+        Some(ast) => query_selects_dataset(ast, Dataset::Signals),
+        None => signals_token_in_text(raw_query),
     }
 }
 
@@ -1020,6 +1032,12 @@ pub struct SearchService {
     /// via `Arc` so the memo survives the per-request service clones.
     baseline_agg_active_since:
         std::sync::Arc<tokio::sync::OnceCell<Option<chrono::DateTime<chrono::Utc>>>>,
+    /// Optional pluggable external search executor (for example, stateless
+    /// `NanoOcsfBackend` in `nanosiem-api` / `nanosiem-jobs`). When set,
+    /// `SearchService` dispatches log search, field stats/values, explain,
+    /// row fetch, dynamic inventory, histogram, and raw SQL directly to this
+    /// executor instead of ClickHouse.
+    external_executor: Option<std::sync::Arc<dyn super::ExternalSearchExecutor>>,
 }
 
 impl SearchService {
@@ -1119,16 +1137,17 @@ impl SearchService {
         &self,
         dataset: Option<&str>,
         raw_query: &str,
-        deny_set: &std::collections::BTreeSet<String>,
+        scope: &crate::auth::ScopeSet,
     ) -> ClickHouseSqlGenerator {
         let ds = crate::query::Dataset::from_selector(dataset.unwrap_or("logs"));
         // NAN-2009 (F20/F21): carry the caller's source-scope deny-set so the
         // resolve_identity ASOF join to identity_observations (reached via the
         // explain and field-values paths, which build their generator here)
         // filters its build side. Empty deny-set = byte-identical SQL.
-        let mut generator = self.sql_generator(crate::query::GeneratorScope::deny_set(deny_set));
+        let mut generator =
+            self.sql_generator(crate::query::GeneratorScope::deny_set(scope.deny_set()));
         if touches_risk_dataset(dataset, raw_query) {
-            generator = generator.with_risk_config(self.risk_query_config.resolve().await);
+            generator = generator.with_risk_config(self.risk_query_config.resolve_for_scope(scope).await);
         }
         match ds {
             crate::query::Dataset::Logs => generator,
@@ -1283,6 +1302,7 @@ impl SearchService {
                 ),
             ),
             baseline_agg_active_since: std::sync::Arc::new(tokio::sync::OnceCell::new()),
+            external_executor: None,
         }
     }
     /// Create a new search service with DualPool, lookup, and prevalence support.
@@ -1370,12 +1390,45 @@ impl SearchService {
                 ),
             ),
             baseline_agg_active_since: std::sync::Arc::new(tokio::sync::OnceCell::new()),
+            external_executor: None,
         }
     }
 
     /// The active schema profile this service queries under.
     pub fn active_profile(&self) -> &std::sync::Arc<dyn crate::schema::SchemaProfile> {
         &self.active_profile
+    }
+
+    /// Attach a pluggable external search executor (builder form) so all
+    /// `SearchService` operations dispatch directly to it instead of ClickHouse,
+    /// wrapped in deterministic tenant-scoped GDPR Art. 17 read-time PII redaction.
+    pub fn with_external_executor(
+        mut self,
+        executor: std::sync::Arc<dyn super::ExternalSearchExecutor>,
+    ) -> Self {
+        self.external_executor =
+            Some(crate::search::external_executor::wrap_with_gdpr_redaction(executor));
+        self
+    }
+
+    /// Attach a pluggable external search executor in place, wrapped in
+    /// deterministic tenant-scoped GDPR Art. 17 read-time PII redaction.
+    pub fn set_external_executor(
+        &mut self,
+        executor: std::sync::Arc<dyn super::ExternalSearchExecutor>,
+    ) {
+        self.external_executor =
+            Some(crate::search::external_executor::wrap_with_gdpr_redaction(executor));
+    }
+
+    /// Whether an external search executor is attached to this `SearchService`.
+    pub fn has_external_executor(&self) -> bool {
+        self.external_executor.is_some()
+    }
+
+    /// Active schema profile identifier (`SchemaId::Ocsf` or `SchemaId::Udm`).
+    pub fn active_profile_id(&self) -> crate::schema::SchemaId {
+        self.active_profile.id()
     }
     /// Get the current backend type
     pub fn backend(&self) -> SearchBackend {

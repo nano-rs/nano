@@ -171,6 +171,7 @@ impl GitHubWriteClient {
     /// the seam GHES (user-supplied API host) support plugs into — and it keeps
     /// the PAT from ever egressing anywhere but a publicly-routable GitHub host.
     async fn validate_endpoint(url: &str) -> Result<(), GitHubWriteError> {
+        ensure_github_egress_allowed(crate::ai_provider::airgap_mode_enabled())?;
         SsrfValidator::new(SsrfConfig::default())
             .validate_with_dns(url)
             .await
@@ -221,6 +222,7 @@ impl GitHubWriteClient {
     /// Authenticate a request. NAN-5441: under `NANO_EGRESS_PROXY_REQUIRED`
     /// with no `HTTPS_PROXY`, refuse rather than reach GitHub directly.
     fn auth(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder, GitHubWriteError> {
+        ensure_github_egress_allowed(crate::ai_provider::airgap_mode_enabled())?;
         crate::egress_proxy::require_env_proxy(GITHUB_API)
             .map_err(|e| GitHubWriteError::BlockedEndpoint(e.to_string()))?;
         Ok(rb
@@ -382,13 +384,12 @@ impl GitHubWriteClient {
         Self::validate_endpoint(GITHUB_API).await?;
         let (owner, repo) = Self::parse_github_repo(repo_url)?;
         let url = format!("{GITHUB_API}/repos/{owner}/{repo}/contents/{file_path}?ref={git_ref}");
+        // Carbon-33 P1-4: route through `self.auth(...)` so host/proxy policy and headers match
+        // every other GitHub write client call.
         let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", self.token))
+            .auth(self.http.get(&url))?
             // Raw media type returns the file body directly (not base64 JSON).
             .header("Accept", "application/vnd.github.raw")
-            .header("X-GitHub-Api-Version", API_VERSION)
             .send()
             .await?;
         if resp.status() == StatusCode::NOT_FOUND {
@@ -967,5 +968,31 @@ fn validate_gh_repo(repo: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse outbound GitHub API requests when `AIRGAP_MODE=true`.
+pub(crate) fn ensure_github_egress_allowed(air_gapped: bool) -> Result<(), GitHubWriteError> {
+    if air_gapped {
+        return Err(GitHubWriteError::BlockedEndpoint(
+            "Outbound GitHub requests are disabled in air-gapped mode (AIRGAP_MODE=true)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod airgap_tests {
+    use super::*;
+
+    #[test]
+    fn github_write_client_airgap_guard_refuses_egress() {
+        assert!(ensure_github_egress_allowed(false).is_ok());
+        let err = ensure_github_egress_allowed(true).unwrap_err();
+        assert!(
+            matches!(err, GitHubWriteError::BlockedEndpoint(ref msg) if msg.contains("AIRGAP_MODE")),
+            "got {err:?}"
+        );
+    }
+}

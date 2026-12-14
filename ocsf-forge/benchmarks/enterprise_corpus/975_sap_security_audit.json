@@ -1,0 +1,26 @@
+{
+  "id": "sap_security_audit",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "SAP Security Audit",
+  "description": "Google SecOps [SAP_SECURITY_AUDIT] (JSON) — SAP Security Audit Log (SAL) JSON logon, RFC call, user master, and debugger events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"TIMESTAMP\":\"2026-11-19T17:05:18Z\",\"MANDT\":\"100\",\"SYSID\":\"S4P\",\"INSTANCE\":\"s4p_app01\",\"EVENT_ID\":\"AU1\",\"EVENT_CLASS\":\"DIALOG_LOGON\",\"SEVERITY\":\"HIGH\",\"USER\":\"FIN_ADMIN\",\"TERMINAL\":\"10.24.5.22\",\"PEER_ADDRESS\":\"10.24.5.22\",\"TCODE\":\"SE38\",\"PROGRAM\":\"RSUSR003\",\"STATUS\":\"FAILURE\",\"MESSAGE\":\"Dialog logon failed (reason=1, type=A) for FIN_ADMIN\"}",
+    "{\"TIMESTAMP\":\"2026-11-19T17:13:44Z\",\"MANDT\":\"100\",\"SYSID\":\"S4P\",\"INSTANCE\":\"s4p_app01\",\"EVENT_ID\":\"AU2\",\"EVENT_CLASS\":\"RFC_LOGON\",\"SEVERITY\":\"INFO\",\"USER\":\"SVC_BW_RFC\",\"TERMINAL\":\"10.35.4.12\",\"PEER_ADDRESS\":\"10.35.4.12\",\"TCODE\":\"SM59\",\"PROGRAM\":\"SAPLRFC\",\"STATUS\":\"SUCCESS\",\"MESSAGE\":\"RFC/CPIC logon successful for SVC_BW_RFC\"}",
+    "{\"TIMESTAMP\":\"2026-11-19T17:22:09Z\",\"MANDT\":\"100\",\"SYSID\":\"S4P\",\"INSTANCE\":\"s4p_app01\",\"EVENT_ID\":\"AUK\",\"EVENT_CLASS\":\"RFC_CALL\",\"SEVERITY\":\"CRITICAL\",\"USER\":\"EXT_RFC_01\",\"TERMINAL\":\"10.22.9.51\",\"PEER_ADDRESS\":\"10.22.9.51\",\"TCODE\":\"SE37\",\"PROGRAM\":\"RFC_READ_TABLE\",\"STATUS\":\"SUCCESS\",\"MESSAGE\":\"Successful RFC call RFC_READ_TABLE executed by EXT_RFC_01\"}",
+    "{\"TIMESTAMP\":\"2026-11-19T17:30:51Z\",\"MANDT\":\"100\",\"SYSID\":\"S4P\",\"INSTANCE\":\"s4p_app01\",\"EVENT_ID\":\"AUM\",\"EVENT_CLASS\":\"USER_MASTER\",\"SEVERITY\":\"HIGH\",\"USER\":\"BASIS_ADM\",\"TERMINAL\":\"10.10.2.15\",\"PEER_ADDRESS\":\"10.10.2.15\",\"TCODE\":\"SU01\",\"PROGRAM\":\"SAPMSUU0\",\"STATUS\":\"SUCCESS\",\"MESSAGE\":\"User master record changed for DEV_TEMP01 (role SAP_ALL added)\"}",
+    "{\"TIMESTAMP\":\"2026-11-19T17:39:18Z\",\"MANDT\":\"100\",\"SYSID\":\"S4P\",\"INSTANCE\":\"s4p_app01\",\"EVENT_ID\":\"AUW\",\"EVENT_CLASS\":\"REPORT_START\",\"SEVERITY\":\"MEDIUM\",\"USER\":\"ABAP_DEV02\",\"TERMINAL\":\"10.20.4.32\",\"PEER_ADDRESS\":\"10.20.4.32\",\"TCODE\":\"SA38\",\"PROGRAM\":\"RSPARAM\",\"STATUS\":\"SUCCESS\",\"MESSAGE\":\"Report RSPARAM started in production client 100\"}",
+    "{\"TIMESTAMP\":\"2026-11-19T17:47:44Z\",\"MANDT\":\"100\",\"SYSID\":\"S4P\",\"INSTANCE\":\"s4p_app01\",\"EVENT_ID\":\"CUQ\",\"EVENT_CLASS\":\"DEBUG_CHANGE\",\"SEVERITY\":\"CRITICAL\",\"USER\":\"SUP_ENG01\",\"TERMINAL\":\"10.24.3.18\",\"PEER_ADDRESS\":\"10.24.3.18\",\"TCODE\":\"SE80\",\"PROGRAM\":\"SAPMSSY0\",\"STATUS\":\"SUCCESS\",\"MESSAGE\":\"Field contents changed in ABAP debugger during production run\"}",
+    "{\"TIMESTAMP\":\"2026-11-19T17:56:22Z\",\"MANDT\":\"100\",\"SYSID\":\"S4P\",\"INSTANCE\":\"s4p_app01\",\"EVENT_ID\":\"AUC\",\"EVENT_CLASS\":\"USER_LOCK\",\"SEVERITY\":\"HIGH\",\"USER\":\"FIN_ADMIN\",\"TERMINAL\":\"10.24.5.22\",\"PEER_ADDRESS\":\"10.24.5.22\",\"TCODE\":\"SM04\",\"PROGRAM\":\"SAPMSYST\",\"STATUS\":\"SUCCESS\",\"MESSAGE\":\"User FIN_ADMIN locked after 5 consecutive failed logon attempts\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "umbrella_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Cisco Umbrella Web Proxy",
+  "description": "Google SecOps [UMBRELLA_WEBPROXY] (CSV) — Cisco Umbrella SWG Web Proxy v11 CSV logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "Timestamp,Identities,Internal IP,External IP,Destination IP,Content Type,Verdict,URL,Referer,userAgent,statusCode,requestSize,responseSize,Categories,AMP Disposition,Rule Name",
+    "2026-11-15T19:40:01Z,alvarez@corp.example,10.14.2.50,203.0.113.40,198.51.100.40,application/json,ALLOWED,https://api.vendor.example/v1/data,,Mozilla/5.0,200,840,18420,Business Services,CLEAN,Allow-Business",
+    "2026-11-15T19:40:29Z,rjohnson@corp.example,10.14.3.19,203.0.113.40,198.51.100.91,text/html,BLOCKED,https://phish-sso.bad.example/login,,Mozilla/5.0,403,620,0,Phishing,UNKNOWN,Block-Phishing",
+    "2026-11-15T19:41:14Z,mchen@corp.example,10.14.4.18,203.0.113.40,198.51.100.65,application/octet-stream,ALLOWED,https://packages.mirror.example/sdk.tgz,,curl/8.4.0,200,480,1048576,Software/Technology,CLEAN,Allow-Engineering",
+    "2026-11-15T19:41:48Z,jdoe@corp.example,10.14.5.14,203.0.113.40,192.0.2.144,application/x-msdownload,BLOCKED,http://drop.malware.example/agent.exe,,Mozilla/5.0,403,420,0,Malware,MALICIOUS,Block-Malware",
+    "2026-11-15T19:42:22Z,kpatel@corp.example,10.14.6.31,203.0.113.40,198.51.100.70,text/html,ALLOWED,https://docs.saas.example/security,,Mozilla/5.0,200,980,24100,Computer Security,CLEAN,Allow-SecOps",
+    "2026-11-15T19:43:08Z,lpatel@corp.example,10.14.8.22,203.0.113.40,203.0.113.88,text/html,BLOCKED,https://proxy-anon.bad.example/browse,,Mozilla/5.0,403,512,0,Proxy/Anonymizer,UNKNOWN,Block-Anonymizers"
+  ]
+}

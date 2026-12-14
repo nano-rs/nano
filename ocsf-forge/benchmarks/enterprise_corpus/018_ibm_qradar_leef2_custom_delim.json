@@ -1,0 +1,22 @@
+{
+  "id": "ibm_qradar_leef2_custom_delim",
+  "category": "databases_storage_ot",
+  "vendor": "Ibm Qradar Leef2",
+  "description": "Enterprise databases storage ot telemetry (LEEF) for Ibm Qradar Leef2 [wave1]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 qradar-01 LEEF:2.0|IBM|QRadar|7.5|1001|x7c|src=203.0.113.50|dst=10.20.1.15|srcPort=55123|dstPort=22|proto=TCP|usrName=root|action=deny|devTime=Nov 28 2026 14:22:01",
+    "<134>Nov 28 14:22:04 qradar-01 LEEF:2.0|IBM|QRadar|7.5|1002|x7c|src=10.20.1.15|dst=198.51.100.44|srcPort=51422|dstPort=443|proto=TCP|usrName=alice|action=allow|devTime=Nov 28 2026 14:22:04",
+    "<134>Nov 28 14:22:08 qradar-01 LEEF:2.0|IBM|QRadar|7.5|1003|x7c|src=192.0.2.77|dst=10.20.2.10|srcPort=49200|dstPort=3389|proto=TCP|usrName=admin|action=drop|devTime=Nov 28 2026 14:22:08",
+    "<134>Nov 28 14:22:12 qradar-02 LEEF:2.0|Acme|NetGuard|3.2|FW_BLOCK|^|src=203.0.113.51^dst=10.20.1.20^srcPort=41234^dstPort=443^proto=TCP^usrName=bob^action=block^devTime=Nov 28 2026 14:22:12",
+    "<134>Nov 28 14:22:16 qradar-02 LEEF:2.0|Acme|NetGuard|3.2|FW_ALLOW|^|src=10.20.1.30^dst=198.51.100.80^srcPort=52901^dstPort=53^proto=UDP^usrName=charlie^action=permit^devTime=Nov 28 2026 14:22:16",
+    "<134>Nov 28 14:22:20 qradar-02 LEEF:2.0|Acme|NetGuard|3.2|FW_DENY|^|src=192.0.2.110^dst=10.20.9.5^srcPort=60110^dstPort=445^proto=TCP^usrName=eve^action=deny^devTime=Nov 28 2026 14:22:20"
+  ]
+}

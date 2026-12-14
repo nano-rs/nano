@@ -1,0 +1,22 @@
+{
+  "id": "splunk_audit_kv",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Splunk Audit KV",
+  "description": "Enterprise db storage backup dataplane ot telemetry (KV) for Splunk Audit KV [wave3]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "11-28-2026 14:22:01.112 +0000 INFO  AuditLogger - Audit:[timestamp=11-28-2026 14:22:01.112, user=alice, action=search, info=granted, search_id='1795875721.412', search='search index=sec_prod src_ip=203.0.113.77 | stats count by user', autojoin='1', buckets=0, ttl=600, max_count=500000, savedsearch_name=\"\"]",
+    "11-28-2026 14:22:05.224 +0000 INFO  AuditLogger - Audit:[timestamp=11-28-2026 14:22:05.224, user=eve, action=login attempt, info=failed, src=203.0.113.77, reason=\"Login failed\"]",
+    "11-28-2026 14:22:10.336 +0000 INFO  AuditLogger - Audit:[timestamp=11-28-2026 14:22:10.336, user=bob, action=edit_user, operation=edit, object=charlie, roles=\"admin,sc_admin\", info=succeeded, src=10.20.0.15]",
+    "11-28-2026 14:22:15.448 +0000 INFO  AuditLogger - Audit:[timestamp=11-28-2026 14:22:15.448, user=eve, action=search, info=denied, search_id='1795875735.109', search='search index=sec_prod | delete', reason=\"User lacks delete_by_keyword capability\"]",
+    "11-28-2026 14:22:20.560 +0000 INFO  AuditLogger - Audit:[timestamp=11-28-2026 14:22:20.560, user=alice, action=update, object=\"savedsearch:BruteForce_Alert\", operation=edit, info=succeeded, src=10.20.1.15]",
+    "11-28-2026 14:22:25.672 +0000 INFO  AuditLogger - Audit:[timestamp=11-28-2026 14:22:25.672, user=svc_soar, action=search, info=granted, search_id='1795875745.882', search='| tstats count from datamodel=Authentication where Authentication.action=failure by Authentication.src', savedsearch_name=\"SOAR_Triage\"]"
+  ]
+}

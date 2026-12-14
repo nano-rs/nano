@@ -1,0 +1,23 @@
+{
+  "id": "radware_alteon",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Radware Alteon",
+  "description": "Google SecOps [RADWARE_ALTEON] (SYSLOG) — Radware Alteon ADC SLB, health-check, and AppWall security syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 18:55:01 alteon-adc01.corp.internal AlteonOS: [SLB] VIP 203.0.113.90:443 -> Real Server 10.20.3.10:443 client=198.51.100.63 action=ALLOW proto=TCP bytes=9420 status=UP",
+    "<132>Nov 15 18:55:29 alteon-adc01.corp.internal AlteonOS: [AppWall] Blocked SQL Injection from 198.51.100.91 to VIP 203.0.113.90:443 uri=\"/api/search?q=1'\" action=BLOCK",
+    "<134>Nov 15 18:56:14 alteon-adc01.corp.internal AlteonOS: [SLB] Real Server 10.20.3.11 health check failed on port 443 status=DOWN",
+    "<134>Nov 15 18:56:48 alteon-adc01.corp.internal AlteonOS: [SLB] Real Server 10.20.3.11 health check recovered on port 443 status=UP",
+    "<132>Nov 15 18:57:22 alteon-adc01.corp.internal AlteonOS: [Security] SYN Flood protection triggered for VIP 203.0.113.90 from 192.0.2.88 action=DROP",
+    "<134>Nov 15 18:58:08 alteon-adc01.corp.internal AlteonOS: [SSH] Admin user netadmin logged in from 10.10.2.30 status=SUCCESS",
+    "<134>Nov 15 18:58:45 alteon-adc01.corp.internal AlteonOS: [SLB] VIP 203.0.113.91:443 -> Real Server 10.20.3.12:8443 client=203.0.113.44 action=ALLOW proto=TCP bytes=28410 status=UP"
+  ]
+}

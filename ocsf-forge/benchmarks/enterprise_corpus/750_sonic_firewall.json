@@ -1,0 +1,24 @@
+{
+  "id": "sonic_firewall",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "SonicWall",
+  "description": "Google SecOps [SONIC_FIREWALL] (SYSLOG + KV) — SonicWall SonicOS firewall connection and drop syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 10:45:01 sw-nsa4700 id=firewall sn=C0EAE4000001 time=\"2026-11-15 10:45:01 UTC\" fw=203.0.113.1 pri=6 c=262144 m=98 msg=\"Connection Opened\" sess=\"None\" n=148201 src=10.12.1.35:52104:X0 dst=198.51.100.52:443:X1 proto=tcp/https sent=512 rcvd=2048 fw_action=\"allow\"",
+    "<134>Nov 15 10:45:24 sw-nsa4700 id=firewall sn=C0EAE4000001 time=\"2026-11-15 10:45:24 UTC\" fw=203.0.113.1 pri=4 c=262144 m=36 msg=\"TCP connection dropped\" sess=\"None\" n=148202 src=198.51.100.88:49102:X1 dst=203.0.113.1:22:X1 proto=tcp/ssh sent=60 rcvd=0 fw_action=\"drop\"",
+    "<134>Nov 15 10:46:10 sw-nsa4700 id=firewall sn=C0EAE4000001 time=\"2026-11-15 10:46:10 UTC\" fw=203.0.113.1 pri=6 c=262144 m=537 msg=\"Connection Closed\" sess=\"None\" n=148203 src=10.12.1.41:54811:X0 dst=198.51.100.53:53:X1 proto=udp/dns sent=128 rcvd=340 fw_action=\"allow\"",
+    "<134>Nov 15 10:46:44 sw-nsa4700 id=firewall sn=C0EAE4000001 time=\"2026-11-15 10:46:44 UTC\" fw=203.0.113.1 pri=4 c=262144 m=1197 msg=\"IPS Detection Alert\" sess=\"None\" n=148204 src=198.51.100.92:60114:X1 dst=10.12.10.15:443:X2 proto=tcp/https sent=840 rcvd=0 fw_action=\"drop\"",
+    "<134>Nov 15 10:47:19 sw-nsa4700 id=firewall sn=C0EAE4000001 time=\"2026-11-15 10:47:19 UTC\" fw=203.0.113.1 pri=6 c=262144 m=98 msg=\"Connection Opened\" sess=\"None\" n=148205 src=10.12.2.18:51920:X0 dst=198.51.100.30:443:X1 proto=tcp/https sent=1024 rcvd=9420 fw_action=\"allow\"",
+    "<134>Nov 15 10:48:05 sw-nsa4700 id=firewall sn=C0EAE4000001 time=\"2026-11-15 10:48:05 UTC\" fw=203.0.113.1 pri=4 c=262144 m=36 msg=\"UDP packet dropped\" sess=\"None\" n=148206 src=192.0.2.77:53104:X1 dst=203.0.113.1:161:X1 proto=udp/snmp sent=92 rcvd=0 fw_action=\"drop\"",
+    "<134>Nov 15 10:48:41 sw-nsa4700 id=firewall sn=C0EAE4000001 time=\"2026-11-15 10:48:41 UTC\" fw=203.0.113.1 pri=6 c=262144 m=537 msg=\"Connection Closed\" sess=\"None\" n=148207 src=10.12.3.22:55410:X0 dst=198.51.100.64:80:X1 proto=tcp/http sent=640 rcvd=4820 fw_action=\"allow\""
+  ]
+}

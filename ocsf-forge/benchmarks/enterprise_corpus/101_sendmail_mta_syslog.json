@@ -1,0 +1,22 @@
+{
+  "id": "sendmail_mta_syslog",
+  "category": "email_mta",
+  "vendor": "Sendmail Mta Syslog",
+  "description": "Enterprise email mta telemetry (Syslog prose) for Sendmail Mta Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "<22>Nov 28 14:22:01 mail-relay-01 sm-mta[5200]: 4ASDM12345: from=<alerts@corp.example.com>, size=1280, class=0, nrcpts=1, msgid=<alert1@corp.example.com>, proto=ESMTP, daemon=MTA, relay=app01.corp.example.com [10.20.3.12]",
+    "<22>Nov 28 14:22:02 mail-relay-01 sm-mta[5202]: 4ASDM12345: to=<oncall@corp.example.com>, delay=00:00:01, xdelay=00:00:01, mailer=esmtp, pri=121280, relay=mail.corp.example.com. [10.20.3.10], dsn=2.0.0, stat=Sent (250 2.0.0 Ok)",
+    "<22>Nov 28 14:22:08 mail-relay-01 sm-mta[5210]: 4ASDM12346: from=<partner@vendor.example.org>, size=14200, class=0, nrcpts=1, msgid=<inv22@vendor.example.org>, proto=ESMTPS, daemon=MTA, relay=mail.vendor.example.org [203.0.113.25]",
+    "<22>Nov 28 14:22:09 mail-relay-01 sm-mta[5212]: 4ASDM12346: to=<alice@corp.example.com>, delay=00:00:01, xdelay=00:00:01, mailer=esmtp, pri=134200, relay=mail.corp.example.com. [10.20.3.10], dsn=2.0.0, stat=Sent (250 2.0.0 Ok)",
+    "<20>Nov 28 14:22:15 mail-relay-01 sm-mta[5220]: 4ASDM12347: ruleset=check_rcpt, arg1=<bob@corp.example.com>, relay=unknown [192.0.2.77], reject=550 5.7.1 <bob@corp.example.com>... Relaying denied",
+    "<22>Nov 28 14:22:22 mail-relay-02 sm-mta[5310]: 4ASDM12348: to=<bounced@bad.example.net>, delay=00:00:03, xdelay=00:00:02, mailer=esmtp, pri=120900, relay=mx.bad.example.net. [203.0.113.88], dsn=5.1.1, stat=User unknown"
+  ]
+}

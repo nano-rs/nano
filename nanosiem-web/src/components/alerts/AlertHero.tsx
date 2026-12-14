@@ -24,14 +24,15 @@ import {
   SEV_META,
   classifyLatency,
   eventLatency,
-  extractEventTime,
-  extractEntity,
   formatLatency,
   normalizeSeverity,
   primaryTactic,
   primaryTechnique,
   type Latency,
 } from '@/components/matches/helpers';
+import type { SchemaProfileId } from '@/lib/schema-fields';
+import { searchUrlFor } from '@/lib/alert-search-url';
+import { entitySearchQuery, eventWindow, fmtUtc, topEntities as rankEntities } from './alertHeroModel';
 import { LatencyPill } from '@/components/matches/LatencyPill';
 import { Term } from '@/components/ui/term';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
@@ -61,7 +62,15 @@ interface AlertHeroAlert {
 interface AlertHeroProps {
   alert: AlertHeroAlert;
   rule: DetectionRule | null;
+  /** Where the rule fetch stands. Default: loading while a rule id has no
+   *  rule yet, deleted when the alert has no rule id. */
+  ruleState?: 'loading' | 'ready' | 'deleted' | 'unavailable';
   linkedNotebookCount: number;
+  /** The active schema's field → entity-type resolver (useSchemaEntityMap),
+   *  so any promoted entity field resolves as a top identity. */
+  resolveEntityType?: (fieldName: string) => string | undefined;
+  /** Schema profile for the entity → Search pivot. Default OCSF. */
+  schemaProfile?: SchemaProfileId;
 }
 
 const VERDICT_LABEL: Record<string, string> = {
@@ -88,15 +97,16 @@ const DISPOSITION_LABEL: Record<string, string> = {
   benign: 'Benign',
 };
 
-function fmtTimeShort(d: Date): string {
-  return d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
-}
-
 export function AlertHero({
   alert,
   rule,
+  ruleState,
   linkedNotebookCount,
+  resolveEntityType,
+  schemaProfile = 'ocsf',
 }: AlertHeroProps) {
+  const effectiveRuleState =
+    ruleState ?? (rule ? 'ready' : alert.ruleId ? 'loading' : 'deleted');
   const navigate = useNavigate();
   // NAN-968: Back button uses browser-back when there's history (so analysts
   // return to whatever surface they came from — /alerts, /inbox, or a search
@@ -140,34 +150,15 @@ export function AlertHero({
     return { ms: avg, level: classifyLatency(avg), formatted: formatLatency(avg) };
   }, [latencies]);
 
-  // Event time window (first → last) when we can pull at least one timestamp.
-  const window = useMemo(() => {
-    const ts: number[] = [];
-    for (const e of alert.matchedEvents || []) {
-      const t = extractEventTime(e);
-      if (t) ts.push(t.getTime());
-    }
-    if (ts.length === 0) return null;
-    const first = new Date(Math.min(...ts));
-    const last = new Date(Math.max(...ts));
-    return { first, last, durationMs: last.getTime() - first.getTime() };
-  }, [alert.matchedEvents]);
+  // Event time window (first → last): raw event times (numeric OCSF epochs
+  // included) and both ends of an aggregate row's first/last-seen span.
+  const window = useMemo(() => eventWindow(alert.matchedEvents || []), [alert.matchedEvents]);
 
   // Top entities derived from the matched events. Counts unique identities.
-  const topEntities = useMemo(() => {
-    const m = new Map<string, { label: string; type: string; count: number }>();
-    for (const e of alert.matchedEvents || []) {
-      const ent = extractEntity([e]);
-      if (ent.id === 'unknown') continue;
-      const cur = m.get(ent.id);
-      if (cur) cur.count += 1;
-      else m.set(ent.id, { label: ent.label, type: ent.type, count: 1 });
-    }
-    return [...m.entries()]
-      .map(([id, v]) => ({ id, ...v }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5);
-  }, [alert.matchedEvents]);
+  const topEntities = useMemo(
+    () => rankEntities(alert.matchedEvents || [], resolveEntityType),
+    [alert.matchedEvents, resolveEntityType],
+  );
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -214,7 +205,7 @@ export function AlertHero({
             {alert.ruleName}
           </h1>
           <p className="text-[12px] text-muted-foreground mt-1.5 max-w-[720px] leading-[1.55]">
-            Alert triggered on {fmtTimeShort(alert.timestamp)} ·{' '}
+            Detected {fmtUtc(alert.timestamp)} ·{' '}
             {alert.matchedEventCount} matched event{alert.matchedEventCount === 1 ? '' : 's'}
           </p>
 
@@ -279,11 +270,11 @@ export function AlertHero({
               <div className="mt-1.5 font-mono text-[10px] text-muted-foreground">
                 <div className="flex items-center justify-between">
                   <span>first event</span>
-                  <span className="text-foreground">{window.first.toISOString().slice(11, 19)}</span>
+                  <span className="text-foreground tabular-nums">{fmtUtc(window.first)}</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span>last event</span>
-                  <span className="text-foreground">{window.last.toISOString().slice(11, 19)}</span>
+                  <span className="text-foreground tabular-nums">{fmtUtc(window.last)}</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span>span</span>
@@ -326,7 +317,7 @@ export function AlertHero({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">acked</span>
                   <span className="text-foreground tabular-nums truncate">
-                    {alert.acknowledgedAt.toISOString().slice(0, 19).replace('T', ' ')}
+                    {fmtUtc(alert.acknowledgedAt)}
                   </span>
                 </div>
               )}
@@ -352,7 +343,7 @@ export function AlertHero({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">closed</span>
                   <span className="text-foreground tabular-nums truncate">
-                    {alert.closedAt.toISOString().slice(0, 19).replace('T', ' ')}
+                    {fmtUtc(alert.closedAt)}
                   </span>
                 </div>
               )}
@@ -398,15 +389,27 @@ export function AlertHero({
                     ent.type === 'role' ? 'bg-warning'
                     : ent.type === 'service' ? 'bg-primary'
                     : 'bg-muted-foreground';
+                  const query = entitySearchQuery(ent, schemaProfile);
                   return (
                     <div
                       key={ent.id}
                       className="flex items-center gap-2 text-[11px] -mx-1 px-1 rounded"
                     >
                       <span className={cn('w-[5px] h-[5px] rounded-full shrink-0', typeDot)} />
-                      <span className="font-mono text-foreground w-[130px] truncate">
-                        {ent.label}
-                      </span>
+                      {query ? (
+                        <Link
+                          to={searchUrlFor(query)}
+                          data-testid="alert-top-entity"
+                          title={`Search ${ent.type} ${ent.label}`}
+                          className="font-mono text-foreground w-[130px] truncate hover:text-primary hover:underline underline-offset-2"
+                        >
+                          {ent.label}
+                        </Link>
+                      ) : (
+                        <span className="font-mono text-foreground w-[130px] truncate">
+                          {ent.label}
+                        </span>
+                      )}
                       <div
                         className="flex-1 h-[5px] rounded-full overflow-hidden relative"
                         style={{ background: 'color-mix(in srgb, var(--foreground) 6%, transparent)' }}
@@ -473,8 +476,15 @@ export function AlertHero({
                 )}
               </div>
             ) : (
-              <div className="mt-2 text-[10.5px] text-muted-foreground/70 font-mono">
-                Loading rule context…
+              <div
+                data-testid="alert-hero-rule-state"
+                className="mt-2 text-[10.5px] text-muted-foreground/70 font-mono"
+              >
+                {effectiveRuleState === 'loading'
+                  ? 'Loading rule context…'
+                  : effectiveRuleState === 'deleted'
+                    ? 'Rule deleted. The alert is kept.'
+                    : 'Rule unavailable.'}
               </div>
             )}
           </div>

@@ -1,0 +1,25 @@
+{
+  "id": "ion_spectrum",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "ION Spectrum",
+  "description": "Google SecOps [ION_SPECTRUM] (CSV) — ION Spectrum enterprise automation platform headered CSV audit logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "Timestamp,EventId,Severity,User,SourceIP,Component,Action,TargetObject,Status,Message",
+    "2026-11-15T18:00:05Z,ION-1001,INFO,a.morgan,10.12.4.15,Scheduler,WORKFLOW_START,EOD_Trade_Recon,SUCCESS,\"Triggered scheduled reconciliation job\"",
+    "2026-11-16T18:09:18Z,ION-1002,INFO,b.patel,10.12.4.28,AuthService,USER_LOGIN,SpectrumPortal,SUCCESS,\"Kerberos SSO login verified\"",
+    "2026-11-17T18:18:31Z,ION-1003,WARN,c.rivera,10.15.8.21,RuleEngine,RULE_MODIFIED,Margin_Limit_Check,SUCCESS,\"Updated intraday threshold to 5M\"",
+    "2026-11-18T18:27:44Z,ION-1004,ERROR,d.kim,10.18.2.44,AuthService,LOGIN_FAILED,SpectrumPortal,FAILURE,\"Account locked after repeated bad PIN\"",
+    "2026-11-19T18:36:57Z,ION-1005,INFO,e.vance,10.22.5.14,DataFeed,FEED_EXPORT,Positions_EMEA.csv,SUCCESS,\"Exported signed settlement file\"",
+    "2026-11-15T18:45:11Z,ION-1006,WARN,f.okonkwo,10.28.4.19,AdminConsole,ROLE_GRANTED,Ops_Supervisor,SUCCESS,\"Granted elevated workflow override role\""
+  ]
+}

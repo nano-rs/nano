@@ -1,13 +1,13 @@
 ---
 name: nano-deploy
-description: Deploy, size, verify, upgrade and operate nano Self-run (the licensed, self-hosted enterprise edition of the nano SIEM) on the operator's own Linux hosts over SSH, as a single node, a 3-node HA Docker Compose cluster, a fully highly available cluster of N VMs (existing VMs, or new ones on AWS, Azure or GCP, laid out from the data volume), or on Kubernetes with Helm. Use when asked to install, deploy, set up, size, plan, upgrade, update, back up, restore, add a node to, rotate certificates on, troubleshoot or collect a support bundle for nano / nano SIEM / nano Self-run, including requests like "deploy nano to 8 VMs", "…to 8 VMs in AWS", "update nano", "upgrade to 2.0.x" or "is there a new version of nano?".
+description: Deploy, size, verify, upgrade, cut over, and operate nano Self-run (the licensed, self-hosted enterprise edition of the nano SIEM) on the operator's own Linux hosts over SSH or on Kubernetes with Helm, using either nano/spool + nano/etch (v2.6+ native Rust OCSF lake, single node or Kubernetes multivm) or ClickHouse + Vector (single node, 3-node HA, N-VM HA on existing or AWS/Azure/GCP VMs, or Helm). Use when asked to install, deploy, set up, size, plan, upgrade, update, cut over from ClickHouse to nano/spool, back up, restore, add a node to, rotate certificates on, troubleshoot or collect a support bundle for nano / nano SIEM / nano Self-run, including requests like "deploy nano/spool", "deploy nano to Kubernetes", "size nano/spool for 10 TB/day", "deploy nano to 8 VMs", "update nano", "upgrade to v2.6", "cut over from ClickHouse to nano/spool", or "is there a new version of nano?".
 license: AGPL-3.0-or-later
 compatibility: Runs from the operator's workstation. Needs ssh, scp, python3 and bash locally; targets are Linux hosts reachable over SSH (or a Kubernetes cluster via kubectl and helm). Cloud VM deployments also use the operator's own logged-in aws, az or gcloud CLI.
 metadata:
   author: nano-rs
-  version: "1.0"
+  version: "2.0"
   product: nano Self-run
-  tested-with: nano 2.0.x enterprise compose bundle
+  tested-with: nano 2.6.x enterprise compose bundle and Helm chart
   docs: https://nano.rs/docs/getting-started/deploy-with-ai-agent/
 ---
 
@@ -158,11 +158,14 @@ Pick the path, then follow that reference step by step:
 
 | Topology | Reference |
 |---|---|
-| Single node (Compose) | [references/single-node.md](references/single-node.md) |
-| 3-node HA (Compose role split) | [references/multi-node-ha.md](references/multi-node-ha.md) |
+| Single node (`nano/spool` + `nano/etch`, v2.6+ recommended; pass `--engine spool`) | [references/nano-spool.md](references/nano-spool.md) + [references/single-node.md](references/single-node.md) |
+| Kubernetes `multivm` (`nano/spool` + `nano/etch`, multi-TB/day lake) | [references/nano-spool.md](references/nano-spool.md) + [references/helm.md](references/helm.md) |
+| ClickHouse → `nano/spool` + `nano/etch` in-place cutover (single host) | [../nano-spool-cutover/SKILL.md](../nano-spool-cutover/SKILL.md) |
+| Single node (ClickHouse + Vector Compose) | [references/single-node.md](references/single-node.md) |
+| 3-node HA (ClickHouse Compose role split) | [references/multi-node-ha.md](references/multi-node-ha.md) |
 | No single point of failure (6+ hosts, any one may die) | [references/full-ha.md](references/full-ha.md) |
 | PostgreSQL + Valkey failover (2-3 postgres hosts) | [references/postgres-ha.md](references/postgres-ha.md) |
-| Kubernetes (Helm) | [references/helm.md](references/helm.md) |
+| Kubernetes (ClickHouse Helm) | [references/helm.md](references/helm.md) |
 | N VMs, full HA (existing VMs, or AWS, Azure, GCP) | [references/cloud-vm.md](references/cloud-vm.md); new cloud VMs also [cloud-aws.md](references/cloud-aws.md), [cloud-azure.md](references/cloud-azure.md) or [cloud-gcp.md](references/cloud-gcp.md) |
 
 Check [references/known-issues.md](references/known-issues.md) for the release
@@ -259,11 +262,15 @@ are proven with real output, not assumed:
 - the admin can log in;
 - the license is active (or you report exactly why not);
 - a unique test event is ingested and then found by search
-  ([scripts/smoke-test.py](scripts/smoke-test.py)), and HEC plus OTLP
-  logs, traces and metrics over HTTP and gRPC are accepted and stored
-  (`--hec --otlp-all`);
-- on HA, Keeper has a quorum and every ClickHouse replica is healthy
-  ([scripts/cluster-health.py](scripts/cluster-health.py)).
+  ([scripts/smoke-test.py](scripts/smoke-test.py)): on ClickHouse installs,
+  verify HEC plus OTLP logs, traces and metrics over HTTP and gRPC
+  (`--hec --otlp-all`); on `nano/spool` installs, verify HEC plus OTLP/HTTP
+  logs, traces, metrics and auth (`--hec --otlp --otlp-traces --otlp-metrics --otlp-auth-check`,
+  using `--app-url http://localhost:8080 --ingest-url http://localhost:18080`
+  on fresh `--engine spool` installs; see [references/verify.md](references/verify.md));
+- on ClickHouse HA, Keeper has a quorum and every ClickHouse replica is healthy;
+  on `nano/spool`, every `nano/spool` service passes
+  [scripts/cluster-health.py](scripts/cluster-health.py) (`--engine spool`).
 
 Report a table of the checks with their results. A failed check is reported as
 failed, with the evidence.
@@ -276,9 +283,17 @@ tiering to object storage (`scripts/nano tiering`), and support
 bundles (`scripts/nano support-bundle`, redacted; see
 [When something goes wrong](#when-something-goes-wrong)). Upgrades: see below.
 
-### Upgrade ("update nano", "upgrade to 2.0.x", "is there a new version?")
+### Upgrade ("update nano", "upgrade to v2.6", "cut over to nano/spool", "is there a new version?")
 
-Follow [references/upgrade.md](references/upgrade.md). Start read-only with
+Follow [references/upgrade.md](references/upgrade.md). Upgrading an existing
+ClickHouse + Vector install to v2.6 does **not** force a backend switch —
+ClickHouse stays live until the operator explicitly chooses to cut over. When
+the operator wants to cut a single-host ClickHouse deployment over in place to
+`nano/spool` + `nano/etch`, follow the dedicated
+[`nano-spool-cutover`](../nano-spool-cutover/SKILL.md) skill after completing
+the v2.6 upgrade.
+
+Start read-only with
 [scripts/upgrade-plan.py](scripts/upgrade-plan.py): it reads every host (over
 SSH, from the inventory) or every Helm workload (kubectl), the latest release
 from `GET https://api.nano.rs/api/releases/latest`, and the license, health,

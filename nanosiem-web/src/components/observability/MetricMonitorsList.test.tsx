@@ -1,13 +1,20 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MetricMonitorsList } from './MetricMonitorsList';
-const list = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/api', () => ({ api: { observability: { listMetricMonitors: list } } }));
+const { list, update, perms } = vi.hoisted(() => ({
+  list: vi.fn(),
+  update: vi.fn(),
+  perms: { allowManage: true },
+}));
+vi.mock('@/lib/api', () => ({ api: { observability: { listMetricMonitors: list, updateMetricMonitor: update } } }));
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ hasPermission: (p: string) => (p === 'settings:system' ? perms.allowManage : true) }),
+}));
 vi.mock('./MetricMonitorDialog', () => ({ MetricMonitorDialog: () => null }));
 vi.mock('@/components/ui/confirm-dialog', () => ({ ConfirmDialog: () => null }));
-const monitor = { id: 'mon_1', name: 'API errors', metric_name: 'errors', filters: [], agg: 'sum', comparator: 'gt', threshold: 1, enabled: true, window_secs: 300, eval_interval_secs: 60 };
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+const monitor = { id: 'mon_1', name: 'API errors', metric_name: 'errors', service_name: 'checkout', filters: [], agg: 'sum', comparator: 'gt', threshold: 1, enabled: true, window_secs: 300, eval_interval_secs: 60 };
+afterEach(() => { cleanup(); vi.clearAllMocks(); perms.allowManage = true; });
 it('distinguishes a saved monitor without recent evaluations from a healthy result', async () => {
   list.mockResolvedValue({ monitors: [monitor], evaluation_summaries: [], evaluations: [] });
   render(<MetricMonitorsList />);
@@ -29,4 +36,25 @@ it('derives status from the complete summary, not the bounded series sample', as
   expect(await screen.findByText('Breaching')).toBeTruthy();
   expect(screen.getByText(/1\/10051 series/)).toBeTruthy();
   expect(screen.queryByText('Within threshold')).toBeNull();
+});
+it('displays service_name in summary, preserves it on toggle, and gates mutations on settings:system', async () => {
+  list.mockResolvedValue({ monitors: [monitor], evaluation_summaries: [], evaluations: [] });
+  update.mockResolvedValue({});
+  render(<MetricMonitorsList />);
+  expect(await screen.findByText(/service=checkout/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Disable monitor' }));
+  await waitFor(() =>
+    expect(update).toHaveBeenCalledWith(
+      'mon_1',
+      expect.objectContaining({ service_name: 'checkout', enabled: false }),
+    ),
+  );
+
+  cleanup();
+  perms.allowManage = false;
+  render(<MetricMonitorsList />);
+  expect(await screen.findByText('API errors')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Disable monitor' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Edit monitor' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Delete monitor' })).toBeNull();
 });

@@ -70,15 +70,16 @@ pub async fn get_asset_dossier(
     // of result identity; two users with different scopes must not share a
     // cached dossier).
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
 
     // NAN-1593: the asset dossier fires on every Asset-view load / shared-link
-    // follow and runs 8 parallel ClickHouse aggregates — cache it through the
-    // same Valkey layer so reloads return instantly. Keyed on the
-    // identifier, the resolved identities (they widen the match set), the
-    // time range, and the caller's effective scope.
+    // follow and runs 8 parallel aggregates — cache it through the same Valkey
+    // layer so reloads return instantly. Keyed on tenant, identifier, resolved
+    // identities, time range, and effective scope.
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "adossier",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -91,7 +92,8 @@ pub async fn get_asset_dossier(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<AssetDossier>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<AssetDossier>(&cache_key).await {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("asset_dossier_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -100,6 +102,31 @@ pub async fn get_asset_dossier(
     }
 
     let start = Instant::now();
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .asset_dossier_for_tenant(
+                &request.identifier_field,
+                &request.identifier_value,
+                &request.identities,
+                &request.time_range,
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("asset_dossier_nano_ocsf", duration_ms, result.is_ok());
+        let mut response = result?;
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
+    }
 
     let time_range =
         nanosiem_core::query::TimeRange::new(request.time_range.start, request.time_range.end);
@@ -118,10 +145,11 @@ pub async fn get_asset_dossier(
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("asset_dossier", duration_ms, result.is_ok());
 
-    let response = result.map_err(|e| {
+    let mut response = result.map_err(|e| {
         tracing::error!(error = %e, "Asset dossier query failed");
         SearchError::QueryError("Failed to fetch asset dossier".to_string())
     })?;
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
 
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();

@@ -1,0 +1,26 @@
+{
+  "id": "microsoft_dynamics_365",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Microsoft Dynamics 365 User Activity",
+  "description": "Google SecOps [MICROSOFT_DYNAMICS_365] (CSV) — Microsoft Dynamics 365 user activity audit export CSV (header + 6 data rows)",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003,
+    3002,
+    3005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.email_addr",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "RecordId,CreationDate,UserIds,Operations,ResultStatus,ClientIP,OrganizationId,EntityName,ObjectId,Details",
+    "df5e7b54-3e16-4ec7-adef-644ee13982ff,2026-11-17T11:05:11Z,j.miller@corp.example,UserLogin,Succeeded,198.51.100.41,org-d365-prod01,SystemUser,usr-1001,Interactive login to Dynamics 365 Sales Hub",
+    "18515abf-e510-4e2c-af09-27e9ff04166b,2026-11-17T11:14:29Z,k.brooks@corp.example,ExportToExcel,Succeeded,198.51.100.48,org-d365-prod01,Account,view-all-accounts,Exported 4820 customer account records to Excel",
+    "3c1e1970-32e9-461b-a099-5d925bdd5c37,2026-11-17T11:23:05Z,crm.admin@corp.example,AssignUserRoles,Succeeded,10.10.2.19,org-d365-prod01,Role,role-sysadmin,Assigned System Administrator role to temp.contractor@corp.example",
+    "5aeff111-1f29-4890-a2e6-634c0188a49d,2026-11-17T11:32:41Z,a.patel@corp.example,RetrieveMultiple,Succeeded,198.51.100.55,org-d365-prod01,Contact,qry-contacts-vip,Queried 1250 VIP executive contact records via Web API",
+    "c1452c97-ef2d-4662-acc9-ee64e279c546,2026-11-17T11:41:19Z,s.davis@corp.example,Delete,Failed,198.51.100.62,org-d365-prod01,Invoice,inv-2026-9941,Insufficient privileges to delete finalized invoice record",
+    "61a8d1bd-4236-4e2a-aba8-873848a76255,2026-11-17T11:50:02Z,crm.admin@corp.example,UpdateSecuritySettings,Succeeded,10.10.2.19,org-d365-prod01,Organization,org-d365-prod01,Updated auditing retention policy to 365 days"
+  ]
+}

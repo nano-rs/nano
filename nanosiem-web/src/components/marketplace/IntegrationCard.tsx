@@ -2,6 +2,7 @@
 
 import { AlertTriangle, Download, RefreshCw, Settings, WifiOff, FileDown, Wifi } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { formatUTC } from '@/lib/date-utils';
 import type { MarketplaceCatalogEntry } from '@/lib/api/marketplace';
 import { isIpInfoEntry, CC_BY_SA_4_URL } from '@/lib/api/marketplace';
 import { MonoSwatch, getCategoryTone } from './MonoSwatch';
@@ -196,7 +197,7 @@ function FreshnessStatus({ entry }: { entry: MarketplaceCatalogEntry }) {
   return (
     <span
       className="text-[11px] text-muted-foreground font-mono inline-flex items-center gap-1"
-      title={`Last updated: ${new Date(entry.last_sync_at).toLocaleString()}`}
+      title={`Last updated: ${formatUTC(entry.last_sync_at)}`}
     >
       updated {ago}{count}
     </span>
@@ -306,7 +307,7 @@ function FooterStatus({ state, entry }: { state: IntegrationState; entry: Market
     return (
       <span
         className="text-[11px] text-emerald-500 font-mono inline-flex items-center gap-1"
-        title={`Last sync: ${new Date(entry.last_sync_at).toLocaleString()}`}
+        title={`Last sync: ${formatUTC(entry.last_sync_at)}`}
       >
         <span
           className="w-1 h-1 rounded-full bg-emerald-500"

@@ -1,0 +1,24 @@
+{
+  "id": "azion",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Azion",
+  "description": "Google SecOps [AZION] (JSON) — Azion Edge Firewall and WAF real-time JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"time\": \"2026-11-15T09:40:01Z\", \"client\": \"198.51.100.14\", \"host\": \"api.shop.example\", \"request_uri\": \"/v1/checkout\", \"request_method\": \"POST\", \"status\": \"403\", \"waf_attack_family\": \"SQLI\", \"waf_attack_action\": \"deny\", \"waf_match\": \"ARGS:id\", \"edge_firewall_rule_id\": \"49102\", \"edge_firewall_action\": \"deny\", \"country\": \"US\", \"asn\": \"64512\", \"bytes_sent\": 512, \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"time\": \"2026-11-15T09:40:22Z\", \"client\": \"198.51.100.19\", \"host\": \"www.shop.example\", \"request_uri\": \"/catalog\", \"request_method\": \"GET\", \"status\": \"200\", \"waf_attack_family\": \"\", \"waf_attack_action\": \"allow\", \"waf_match\": \"\", \"edge_firewall_rule_id\": \"49100\", \"edge_firewall_action\": \"allow\", \"country\": \"GB\", \"asn\": \"64512\", \"bytes_sent\": 18420, \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"time\": \"2026-11-15T09:41:05Z\", \"client\": \"203.0.113.41\", \"host\": \"api.shop.example\", \"request_uri\": \"/v1/search?q=<script>\", \"request_method\": \"GET\", \"status\": \"403\", \"waf_attack_family\": \"XSS\", \"waf_attack_action\": \"deny\", \"waf_match\": \"ARGS:q\", \"edge_firewall_rule_id\": \"49105\", \"edge_firewall_action\": \"deny\", \"country\": \"DE\", \"asn\": \"64512\", \"bytes_sent\": 480, \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"time\": \"2026-11-15T09:41:38Z\", \"client\": \"192.0.2.55\", \"host\": \"admin.shop.example\", \"request_uri\": \"/.env\", \"request_method\": \"GET\", \"status\": \"403\", \"waf_attack_family\": \"RFI\", \"waf_attack_action\": \"deny\", \"waf_match\": \"REQUEST_URI\", \"edge_firewall_rule_id\": \"49108\", \"edge_firewall_action\": \"deny\", \"country\": \"NL\", \"asn\": \"64512\", \"bytes_sent\": 412, \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"time\": \"2026-11-15T09:42:12Z\", \"client\": \"198.51.100.62\", \"host\": \"api.shop.example\", \"request_uri\": \"/v1/orders\", \"request_method\": \"GET\", \"status\": \"200\", \"waf_attack_family\": \"\", \"waf_attack_action\": \"allow\", \"waf_match\": \"\", \"edge_firewall_rule_id\": \"49100\", \"edge_firewall_action\": \"allow\", \"country\": \"CA\", \"asn\": \"64512\", \"bytes_sent\": 9420, \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"time\": \"2026-11-15T09:42:49Z\", \"client\": \"203.0.113.73\", \"host\": \"login.shop.example\", \"request_uri\": \"/auth/token\", \"request_method\": \"POST\", \"status\": \"429\", \"waf_attack_family\": \"RATELIMIT\", \"waf_attack_action\": \"drop\", \"waf_match\": \"CLIENT_IP\", \"edge_firewall_rule_id\": \"49112\", \"edge_firewall_action\": \"drop\", \"country\": \"FR\", \"asn\": \"64512\", \"bytes_sent\": 256, \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"time\": \"2026-11-15T09:43:18Z\", \"client\": \"198.51.100.88\", \"host\": \"api.shop.example\", \"request_uri\": \"/v1/upload\", \"request_method\": \"PUT\", \"status\": \"403\", \"waf_attack_family\": \"RCE\", \"waf_attack_action\": \"deny\", \"waf_match\": \"BODY\", \"edge_firewall_rule_id\": \"49115\", \"edge_firewall_action\": \"deny\", \"country\": \"JP\", \"asn\": \"64512\", \"bytes_sent\": 520, \"user_agent\": \"Mozilla/5.0\"}"
+  ]
+}

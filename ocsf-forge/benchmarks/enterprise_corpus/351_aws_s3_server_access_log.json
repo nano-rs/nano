@@ -1,0 +1,23 @@
+{
+  "id": "aws_s3_server_access_log",
+  "category": "wire_format_edge_cases",
+  "vendor": "AWS S3 Server",
+  "description": "Enterprise wire format edge cases telemetry (Syslog prose) for AWS S3 Server [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be corp-prod-finance [28/Nov/2026:14:22:01 +0000] 203.0.113.10 arn:aws:sts::111122223333:assumed-role/FinanceAnalyst/alice@corp.example.com 3E57427F33A59F07 REST.GET.OBJECT ledger/2026-q4.parquet \"GET /corp-prod-finance/ledger/2026-q4.parquet HTTP/1.1\" 200 - 1048576 1048576 42 18 \"-\" \"aws-cli/2.18.0\" - hostid0001 SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader s3.example.com TLSv1.2 - -",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be corp-prod-finance [28/Nov/2026:14:22:05 +0000] 203.0.113.77 arn:aws:iam::111122223333:user/eve 3E57427F33A59F08 REST.GET.OBJECT payroll/salaries.csv \"GET /corp-prod-finance/payroll/salaries.csv HTTP/1.1\" 403 AccessDenied 243 - 5 - \"-\" \"Boto3/1.35.0\" - hostid0002 SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader s3.example.com TLSv1.2 - -",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be corp-prod-backups [28/Nov/2026:14:22:10 +0000] 10.20.4.18 arn:aws:sts::111122223333:assumed-role/BackupService/worker-01 3E57427F33A59F09 REST.PUT.OBJECT db/pg-20261128.tar.zst \"PUT /corp-prod-backups/db/pg-20261128.tar.zst HTTP/1.1\" 200 - - 52428800 310 95 \"-\" \"aws-sdk-go-v2/1.32.0\" v0001 hostid0003 SigV4 TLS_AES_128_GCM_SHA256 AuthHeader s3.example.com TLSv1.3 - -",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be corp-prod-backups [28/Nov/2026:14:22:15 +0000] 192.0.2.88 arn:aws:iam::111122223333:user/compromised_ci 3E57427F33A59F0A REST.DELETE.OBJECT db/pg-20261127.tar.zst \"DELETE /corp-prod-backups/db/pg-20261127.tar.zst HTTP/1.1\" 204 - - - 22 20 \"-\" \"aws-cli/2.18.0\" v0002 hostid0004 SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader s3.example.com TLSv1.2 - -",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be corp-public-assets [28/Nov/2026:14:22:20 +0000] 198.51.100.44 - 3E57427F33A59F0B REST.GET.OBJECT static/logo.svg \"GET /corp-public-assets/static/logo.svg HTTP/1.1\" 200 - 4096 4096 8 7 \"https://www.example.com/\" \"Mozilla/5.0\" - hostid0005 - ECDHE-RSA-AES128-GCM-SHA256 - s3.example.com TLSv1.2 - -",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be corp-prod-finance [28/Nov/2026:14:22:25 +0000] 203.0.113.199 - 3E57427F33A59F0C REST.GET.BUCKET - \"GET /corp-prod-finance?list-type=2 HTTP/1.1\" 403 AccessDenied 243 - 4 - \"-\" \"curl/8.7.1\" - hostid0006 - TLS_AES_128_GCM_SHA256 - s3.example.com TLSv1.3 - -",
+    "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be corp-prod-finance [28/Nov/2026:14:22:30 +0000] 2001:db8:10::15 arn:aws:sts::111122223333:assumed-role/Auditor/charlie@corp.example.com 3E57427F33A59F0D REST.PUT.BUCKETPOLICY - \"PUT /corp-prod-finance?policy HTTP/1.1\" 204 - - - 34 31 \"-\" \"Terraform/1.9.8\" - hostid0007 SigV4 TLS_AES_256_GCM_SHA384 AuthHeader s3.example.com TLSv1.3 - -"
+  ]
+}

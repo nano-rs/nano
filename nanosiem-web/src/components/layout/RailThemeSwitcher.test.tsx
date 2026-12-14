@@ -44,9 +44,21 @@ describe('LightDarkToggle (NAN-5858)', () => {
     unmount();
 
     resolvedTheme = 'paper';
-    render(<LightDarkToggle />);
+    const { unmount: unmountPaper } = render(<LightDarkToggle />);
     await user.click(screen.getByRole('button', { name: 'Switch to dark theme' }));
     expect(setTheme).toHaveBeenLastCalledWith('dark');
+    unmountPaper();
+
+    resolvedTheme = 'catppuccin-latte';
+    const { unmount: unmountLatte } = render(<LightDarkToggle />);
+    await user.click(screen.getByRole('button', { name: 'Switch to dark theme' }));
+    expect(setTheme).toHaveBeenLastCalledWith('dark');
+    unmountLatte();
+
+    resolvedTheme = 'catppuccin-mocha';
+    render(<LightDarkToggle />);
+    await user.click(screen.getByRole('button', { name: 'Switch to light theme' }));
+    expect(setTheme).toHaveBeenLastCalledWith('light');
   });
 });
 
@@ -63,6 +75,12 @@ describe('RailThemeStrip (NAN-5858)', () => {
 
     await user.click(screen.getByRole('button', { name: 'Dark · Amber' }));
     expect(setTheme).toHaveBeenCalledWith('dark-amber');
+
+    await user.click(screen.getByRole('button', { name: 'Catppuccin Latte' }));
+    expect(setTheme).toHaveBeenCalledWith('catppuccin-latte');
+
+    await user.click(screen.getByRole('button', { name: 'Catppuccin Mocha' }));
+    expect(setTheme).toHaveBeenCalledWith('catppuccin-mocha');
   });
 });
 

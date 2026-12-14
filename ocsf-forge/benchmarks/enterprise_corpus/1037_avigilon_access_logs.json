@@ -1,0 +1,24 @@
+{
+  "id": "avigilon_access_logs",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Avigilon Access Logs",
+  "description": "Google SecOps [AVIGILON_ACCESS_LOGS] (XML) — Avigilon Access Control Manager (ACM) compact single-line XML badge access logs",
+  "expected_format": "xml",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<AccessEvent timestamp=\"2026-11-15T16:00:05Z\" eventId=\"ACM-90120\"><Door>HQ-ServerRoom-North</Door><Panel>ACM-Panel-02</Panel><BadgeNumber>441082</BadgeNumber><Identity><FullName>Alex Morgan</FullName><Email>a.morgan@corp.example</Email></Identity><EventType>Local Grant</EventType><Result>Granted</Result><SourceIP>10.12.4.15</SourceIP></AccessEvent>",
+    "<AccessEvent timestamp=\"2026-11-16T16:12:18Z\" eventId=\"ACM-90121\"><Door>HQ-MainLobby-Turnstile1</Door><Panel>ACM-Panel-01</Panel><BadgeNumber>441095</BadgeNumber><Identity><FullName>Bina Patel</FullName><Email>b.patel@corp.example</Email></Identity><EventType>Local Grant</EventType><Result>Granted</Result><SourceIP>10.12.4.28</SourceIP></AccessEvent>",
+    "<AccessEvent timestamp=\"2026-11-17T16:24:31Z\" eventId=\"ACM-90122\"><Door>DC1-Cage-A-Entry</Door><Panel>ACM-Panel-05</Panel><BadgeNumber>441102</BadgeNumber><Identity><FullName>Carlos Rivera</FullName><Email>c.rivera@corp.example</Email></Identity><EventType>Invalid Badge</EventType><Result>Denied</Result><SourceIP>10.15.8.21</SourceIP></AccessEvent>",
+    "<AccessEvent timestamp=\"2026-11-18T16:36:44Z\" eventId=\"ACM-90123\"><Door>HQ-ExecSuite-Door03</Door><Panel>ACM-Panel-03</Panel><BadgeNumber>441118</BadgeNumber><Identity><FullName>Dana Kim</FullName><Email>d.kim@corp.example</Email></Identity><EventType>Local Grant</EventType><Result>Granted</Result><SourceIP>10.18.2.44</SourceIP></AccessEvent>",
+    "<AccessEvent timestamp=\"2026-11-19T16:48:57Z\" eventId=\"ACM-90124\"><Door>DC1-UPS-Room</Door><Panel>ACM-Panel-06</Panel><BadgeNumber>441124</BadgeNumber><Identity><FullName>Elena Vance</FullName><Email>e.vance@corp.example</Email></Identity><EventType>Door Forced Open</EventType><Result>Alert</Result><SourceIP>10.22.5.14</SourceIP></AccessEvent>",
+    "<AccessEvent timestamp=\"2026-11-15T16:01:11Z\" eventId=\"ACM-90125\"><Door>HQ-Lab-Biometric01</Door><Panel>ACM-Panel-04</Panel><BadgeNumber>441139</BadgeNumber><Identity><FullName>Femi Okonkwo</FullName><Email>f.okonkwo@corp.example</Email></Identity><EventType>PIN + Card Grant</EventType><Result>Granted</Result><SourceIP>10.28.4.19</SourceIP></AccessEvent>",
+    "<AccessEvent timestamp=\"2026-11-16T16:13:24Z\" eventId=\"ACM-90126\"><Door>HQ-LoadingDock-South</Door><Panel>ACM-Panel-07</Panel><BadgeNumber>441145</BadgeNumber><Identity><FullName>Grace Chen</FullName><Email>g.chen@corp.example</Email></Identity><EventType>Access Expired</EventType><Result>Denied</Result><SourceIP>10.30.1.22</SourceIP></AccessEvent>"
+  ]
+}

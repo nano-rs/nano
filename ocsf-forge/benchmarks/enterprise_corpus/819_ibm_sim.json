@@ -1,0 +1,25 @@
+{
+  "id": "ibm_sim",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "IBM Security Identity Manager",
+  "description": "Google SecOps [IBM_SIM] (JSON + KV) — IBM Security Identity Manager JSON with KV attribute governance events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    3005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T10:40:00Z\",\"component\":\"ISIM\",\"eventId\":\"isim-3001\",\"eventType\":\"CREATE_ACCOUNT\",\"initiator\":\"secadmin@corp.example\",\"targetUser\":\"alice@corp.example\",\"service\":\"ActiveDirectory\",\"srcIp\":\"10.14.2.11\",\"status\":\"SUCCESS\",\"attributes\":\"action=create role=Engineering state=active\"}",
+    "{\"timestamp\":\"2026-11-15T10:43:00Z\",\"component\":\"ISIM\",\"eventId\":\"isim-3002\",\"eventType\":\"MODIFY_ACCOUNT\",\"initiator\":\"secadmin@corp.example\",\"targetUser\":\"bob@corp.example\",\"service\":\"ActiveDirectory\",\"srcIp\":\"10.14.2.12\",\"status\":\"SUCCESS\",\"attributes\":\"action=modify role=Finance_Analyst state=active\"}",
+    "{\"timestamp\":\"2026-11-15T10:46:00Z\",\"component\":\"ISIM\",\"eventId\":\"isim-3003\",\"eventType\":\"SUSPEND_ACCOUNT\",\"initiator\":\"secadmin@corp.example\",\"targetUser\":\"carol@corp.example\",\"service\":\"SAP_ERP\",\"srcIp\":\"10.14.2.13\",\"status\":\"SUCCESS\",\"attributes\":\"action=suspend reason=leave_of_absence state=suspended\"}",
+    "{\"timestamp\":\"2026-11-15T10:49:00Z\",\"component\":\"ISIM\",\"eventId\":\"isim-3004\",\"eventType\":\"PASSWORD_RESET\",\"initiator\":\"secadmin@corp.example\",\"targetUser\":\"dave@corp.example\",\"service\":\"ActiveDirectory\",\"srcIp\":\"10.14.2.14\",\"status\":\"SUCCESS\",\"attributes\":\"action=reset_pwd initiator=helpdesk policy=corp_pwd\"}",
+    "{\"timestamp\":\"2026-11-15T10:52:00Z\",\"component\":\"ISIM\",\"eventId\":\"isim-3005\",\"eventType\":\"ASSIGN_ROLE\",\"initiator\":\"secadmin@corp.example\",\"targetUser\":\"eve@corp.example\",\"service\":\"AWS_IAM\",\"srcIp\":\"10.14.2.15\",\"status\":\"SUCCESS\",\"attributes\":\"action=grant role=ReadOnlyAuditor approval=REQ4401\"}",
+    "{\"timestamp\":\"2026-11-15T10:55:00Z\",\"component\":\"ISIM\",\"eventId\":\"isim-3006\",\"eventType\":\"REVOKE_ROLE\",\"initiator\":\"secadmin@corp.example\",\"targetUser\":\"frank@corp.example\",\"service\":\"AWS_IAM\",\"srcIp\":\"10.14.2.16\",\"status\":\"SUCCESS\",\"attributes\":\"action=revoke role=DeployAdmin review=Q4_AccessCert\"}",
+    "{\"timestamp\":\"2026-11-15T10:58:00Z\",\"component\":\"ISIM\",\"eventId\":\"isim-3007\",\"eventType\":\"AUTHENTICATION_FAIL\",\"initiator\":\"secadmin@corp.example\",\"targetUser\":\"grace@corp.example\",\"service\":\"ISIM_Console\",\"srcIp\":\"10.14.2.17\",\"status\":\"FAILURE\",\"attributes\":\"action=login reason=invalid_password attempts=3\"}"
+  ]
+}

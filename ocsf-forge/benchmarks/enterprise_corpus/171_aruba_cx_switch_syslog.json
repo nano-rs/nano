@@ -1,0 +1,23 @@
+{
+  "id": "aruba_cx_switch_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Aruba Cx Switch",
+  "description": "Enterprise firewalls ngfw network telemetry (Syslog prose) for Aruba Cx Switch [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.123Z aruba-cx6300-01 port-accessd 1420 - - Event|10401|LOG_INFO|CDTR|1|Client 00:11:22:33:44:55 (user alice@corp.example.com) authenticated via dot1x on port 1/1/14 assigned role Corp-Employee VLAN 20",
+    "<132>1 2026-11-28T14:22:05.234Z aruba-cx6300-01 port-accessd 1420 - - Event|10402|LOG_WARN|CDTR|1|Client 00:11:22:33:44:66 (user bob@corp.example.com) failed dot1x authentication on port 1/1/18 reason: RADIUS-Reject",
+    "<134>1 2026-11-28T14:22:10.345Z aruba-cx6300-01 hpe-mgmt 1102 - - Event|4601|LOG_INFO|CDTR|1|SSH login succeeded for user netops from 10.20.0.5 via TACACS+",
+    "<131>1 2026-11-28T14:22:15.456Z aruba-cx6300-01 hpe-mgmt 1102 - - Event|4602|LOG_ERR|CDTR|1|SSH login failed for user admin from 203.0.113.77 reason: invalid credentials",
+    "<134>1 2026-11-28T14:22:20.567Z aruba-cx6300-01 port-accessd 1420 - - Event|10401|LOG_INFO|CDTR|1|Client 00:11:22:33:44:77 (user charlie@corp.example.com) authenticated via dot1x on port 1/1/22 assigned role Corp-Employee VLAN 20",
+    "<132>1 2026-11-28T14:22:25.678Z aruba-cx6300-01 acld 1580 - - Event|6102|LOG_WARN|CDTR|1|ACL CORP-IN-V4 denied TCP 10.20.5.33:49880 -> 10.20.9.5:445 on interface 1/1/19",
+    "<134>1 2026-11-28T14:22:30.789Z aruba-cx6300-01 hpe-mgmt 1102 - - Event|4603|LOG_INFO|CDTR|1|SSH logout for user netops from 10.20.0.5"
+  ]
+}

@@ -86,14 +86,23 @@ pub enum ArtifactKind {
 impl ArtifactKind {
     pub const ALL: [ArtifactKind; 3] = [ArtifactKind::Hash, ArtifactKind::Domain, ArtifactKind::Ip];
 
-    pub fn of(artifact_type: ArtifactType) -> Self {
+    /// Map an [`ArtifactType`] to its ClickHouse prevalence table kind, returning
+    /// `None` for spool-only process variants (`ProcessName`, `ParentChildProcess`)
+    /// that have no ClickHouse aggregate table.
+    pub fn try_of(artifact_type: ArtifactType) -> Option<Self> {
         if artifact_type.is_hash() {
-            ArtifactKind::Hash
-        } else if artifact_type.is_ip() {
-            ArtifactKind::Ip
+            Some(ArtifactKind::Hash)
+        } else if artifact_type.is_any_ip() {
+            Some(ArtifactKind::Ip)
+        } else if artifact_type.is_any_domain() {
+            Some(ArtifactKind::Domain)
         } else {
-            ArtifactKind::Domain
+            None
         }
+    }
+
+    pub fn of(artifact_type: ArtifactType) -> Self {
+        Self::try_of(artifact_type).unwrap_or(ArtifactKind::Hash)
     }
 
     fn index(self) -> usize {
@@ -294,9 +303,18 @@ impl CoverageReport {
     }
 
     /// Turn a miss into "unknown" with ITS kind's coverage (a covered hash
-    /// table never vouches for an empty domain table).
+    /// table never vouches for an empty domain table). Spool-only process
+    /// variants have no ClickHouse coverage table: a miss there is always
+    /// unknown (`host_count: None, is_rare: false`) rather than a false 0-host
+    /// "Rare" hit.
     pub fn apply(&self, data: &mut PrevalenceData) {
-        data.apply_coverage(self.kind(ArtifactKind::of(data.artifact_type)));
+        if let Some(kind) = ArtifactKind::try_of(data.artifact_type) {
+            data.apply_coverage(self.kind(kind));
+        } else if data.is_miss() {
+            data.host_count = None;
+            data.is_rare = false;
+            data.prevalence_score = 0;
+        }
     }
 
     /// One response-level state over `kinds`, conservatively: the worst state,

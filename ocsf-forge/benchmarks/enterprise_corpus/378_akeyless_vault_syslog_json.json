@@ -1,0 +1,23 @@
+{
+  "id": "akeyless_vault_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "Akeyless Vault Platform",
+  "description": "Google SecOps [AKEYLESS_VAULT] (SYSLOG + JSON) — Akeyless Vault Platform secrets access audit RFC 5424 syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.118Z akeyless-gw-01.corp.example.com akeyless-audit - - - {\"time\":\"2026-11-28T14:22:01.118Z\",\"action\":\"get-secret-value\",\"access_id\":\"p-example001\",\"sub_claims\":{\"email\":\"alice@example.com\"},\"client_ip\":\"10.20.1.15\",\"item_name\":\"/prod/payments/db-password\",\"item_type\":\"STATIC_SECRET\",\"status\":\"succeeded\"}",
+    "<134>1 2026-11-28T14:22:07.405Z akeyless-gw-01.corp.example.com akeyless-audit - - - {\"time\":\"2026-11-28T14:22:07.405Z\",\"action\":\"get-dynamic-secret-value\",\"access_id\":\"p-example002\",\"sub_claims\":{\"email\":\"svc_deploy@example.com\"},\"client_ip\":\"10.20.3.12\",\"item_name\":\"/prod/aws/sts-deploy\",\"item_type\":\"DYNAMIC_SECRET\",\"status\":\"succeeded\"}",
+    "<132>1 2026-11-28T14:22:13.819Z akeyless-gw-01.corp.example.com akeyless-audit - - - {\"time\":\"2026-11-28T14:22:13.819Z\",\"action\":\"get-secret-value\",\"access_id\":\"p-example005\",\"sub_claims\":{\"email\":\"eve@example.com\"},\"client_ip\":\"10.20.8.41\",\"item_name\":\"/prod/root/signing-key\",\"item_type\":\"STATIC_SECRET\",\"status\":\"denied\"}",
+    "<134>1 2026-11-28T14:22:19.224Z akeyless-gw-01.corp.example.com akeyless-audit - - - {\"time\":\"2026-11-28T14:22:19.224Z\",\"action\":\"rotate-secret\",\"access_id\":\"p-example003\",\"sub_claims\":{\"email\":\"adm_carol@example.com\"},\"client_ip\":\"10.20.0.45\",\"item_name\":\"/prod/db/postgres-admin\",\"item_type\":\"ROTATED_SECRET\",\"status\":\"succeeded\"}",
+    "<134>1 2026-11-28T14:22:25.630Z akeyless-gw-01.corp.example.com akeyless-audit - - - {\"time\":\"2026-11-28T14:22:25.630Z\",\"action\":\"get-pki-certificate\",\"access_id\":\"p-example004\",\"sub_claims\":{\"email\":\"svc_mesh@example.com\"},\"client_ip\":\"10.20.30.14\",\"item_name\":\"/pki/internal-mtls\",\"item_type\":\"PKI_CERT_ISSUER\",\"status\":\"succeeded\"}",
+    "<132>1 2026-11-28T14:22:31.015Z akeyless-gw-01.corp.example.com akeyless-audit - - - {\"time\":\"2026-11-28T14:22:31.015Z\",\"action\":\"delete-item\",\"access_id\":\"p-example006\",\"sub_claims\":{\"email\":\"adm_dave@example.com\"},\"client_ip\":\"10.20.0.42\",\"item_name\":\"/staging/legacy/token\",\"item_type\":\"STATIC_SECRET\",\"status\":\"succeeded\"}",
+    "<134>1 2026-11-28T14:22:38.901Z akeyless-gw-01.corp.example.com akeyless-audit - - - {\"time\":\"2026-11-28T14:22:38.901Z\",\"action\":\"update-role\",\"access_id\":\"p-example001\",\"sub_claims\":{\"email\":\"adm_alice@example.com\"},\"client_ip\":\"10.20.0.40\",\"item_name\":\"/roles/prod-readonly\",\"item_type\":\"ROLE\",\"status\":\"succeeded\"}"
+  ]
+}

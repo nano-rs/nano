@@ -288,7 +288,7 @@ impl Broker {
                 .add(r.clone())
                 .map_err(|e| BrokerError::Tls("extra root".into(), e.to_string()))?;
         }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = crate::tls::crypto_provider();
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| BrokerError::Tls("config".into(), e.to_string()))?

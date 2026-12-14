@@ -463,10 +463,12 @@ fn boolean_function_expr(input: &str) -> ParseResult<'_, SearchExpr> {
     // rather than the field-or-value heuristic below.
     if lower == "in" {
         let (input, _) = char('(').parse(input)?;
+        // Carbon-12 P0-1: guard recursive `in(1, in(1, ...))` with nesting budget + stacker.
+        let _guard = super::enter_nesting(input)?;
         let (input, _) = multispace0(input)?;
         let (input, args) = separated_list1(
             delimited(multispace0, char(','), multispace0),
-            eval_expression,
+            |i| crate::query::complexity::ensure_sufficient_stack(|| eval_expression(i)),
         )
         .parse(input)?;
         let (input, _) = multispace0(input)?;

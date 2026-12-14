@@ -3,6 +3,7 @@
 import React from 'react';
 import { Percent, TrendingDown } from 'lucide-react';
 import { CHART_SERIES } from '@/lib/chart-colors';
+import { formatUTCShort, parseUTCTimestamp } from '@/lib/date-utils';
 
 interface SearchResult {
   id: string;
@@ -278,18 +279,9 @@ function parseSequenceResult(fields: Record<string, unknown>): SequenceMatch {
 // Format timestamp for display
 function formatStepTime(time: string): string {
   if (!time) return '-';
-  try {
-    const date = new Date(time.replace(' ', 'T') + 'Z');
-    return date.toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-  } catch {
-    return time;
-  }
+  const date = parseUTCTimestamp(time);
+  if (Number.isNaN(date.getTime())) return time;
+  return formatUTCShort(date);
 }
 
 function SequenceVisualization({ results, onDrilldown }: { results: SearchResult[]; onDrilldown?: FlowVisualizationProps['onDrilldown'] }) {

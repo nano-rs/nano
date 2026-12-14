@@ -68,8 +68,14 @@ export interface RejectionResponse {
   message: string;
 }
 
+export interface ListProposalsParams {
+  limit?: number;
+  offset?: number;
+  status?: string;
+}
+
 export class TuningAPI {
-  listProposals(): Promise<TuningProposal[]> {
+  listProposals(_params?: ListProposalsParams): Promise<TuningProposal[]> {
     return ENTERPRISE_ONLY();
   }
   getProposal(_id: string): Promise<TuningProposal> {

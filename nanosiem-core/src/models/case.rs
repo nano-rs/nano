@@ -1115,6 +1115,11 @@ pub struct CaseFilter {
     /// `SlaTargets::from_sla_config`.
     #[serde(skip)]
     pub sla_targets: Option<SlaTargets>,
+    /// Case ids to leave out (demo isolation: peer demo sessions' cases).
+    /// Applied in SQL so `count` and `LIMIT/OFFSET` agree with the rows
+    /// returned. `None` disables the filter. Server-side only.
+    #[serde(skip)]
+    pub exclude_ids: Option<Vec<Uuid>>,
 }
 
 /// NAN-1093: order options for `CaseRepository::list`. The Signal Inbox

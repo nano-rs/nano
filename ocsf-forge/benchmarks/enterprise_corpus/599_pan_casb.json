@@ -1,0 +1,26 @@
+{
+  "id": "pan_casb",
+  "category": "gsec_w5_cloud_sec",
+  "vendor": "Palo Alto Prisma Access",
+  "description": "Google SecOps [PAN_CASB] (JSON, SYSLOG + CSV, SYSLOG) — Palo Alto Networks Prisma Access / Enterprise CASB Cortex Data Lake JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    2006,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"EventType\":\"SAAS\",\"ReceiveTime\":\"2026-11-12T08:14:22Z\",\"GenerateTime\":\"2026-11-12T08:14:22Z\",\"SerialNumber\":\"007951000142001\",\"Type\":\"SAAS\",\"Subtype\":\"dlp\",\"SourceAddress\":\"10.20.1.15\",\"DestinationAddress\":\"203.0.113.10\",\"SourcePort\":51100,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"alice.chen@acme.example\",\"Application\":\"dropbox\",\"SaaSApplication\":\"dropbox\",\"Action\":\"block\",\"RuleName\":\"Financial_PCI_DLP\",\"Severity\":\"high\",\"FileName\":\"cards_export.csv\",\"DLPPolicyName\":\"Financial_PCI_DLP\",\"SessionID\":841200,\"DeviceName\":\"prisma-access-us-east-01\",\"CategoryOfApp\":\"business-systems\"}",
+    "{\"EventType\":\"SAAS\",\"ReceiveTime\":\"2026-11-14T11:37:05Z\",\"GenerateTime\":\"2026-11-14T11:37:05Z\",\"SerialNumber\":\"007951000142001\",\"Type\":\"SAAS\",\"Subtype\":\"file\",\"SourceAddress\":\"10.20.2.28\",\"DestinationAddress\":\"192.0.2.21\",\"SourcePort\":51187,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"bob.patel@acme.example\",\"Application\":\"ms-onedrive\",\"SaaSApplication\":\"ms-onedrive\",\"Action\":\"alert\",\"RuleName\":\"External_Share_Monitor\",\"Severity\":\"medium\",\"FileName\":\"roadmap_2027.pptx\",\"DLPPolicyName\":\"\",\"SessionID\":841201,\"DeviceName\":\"prisma-access-us-east-01\",\"CategoryOfApp\":\"business-systems\"}",
+    "{\"EventType\":\"THREAT\",\"ReceiveTime\":\"2026-11-15T14:22:41Z\",\"GenerateTime\":\"2026-11-15T14:22:41Z\",\"SerialNumber\":\"007951000142001\",\"Type\":\"THREAT\",\"Subtype\":\"spyware\",\"SourceAddress\":\"10.20.4.42\",\"DestinationAddress\":\"198.51.100.62\",\"SourcePort\":51274,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"carol.kim@acme.example\",\"Application\":\"web-browsing\",\"SaaSApplication\":\"web-browsing\",\"Action\":\"reset-both\",\"RuleName\":\"Strict_Outbound_Threat\",\"Severity\":\"critical\",\"FileName\":\"\",\"DLPPolicyName\":\"\",\"SessionID\":841202,\"DeviceName\":\"prisma-access-us-east-01\",\"CategoryOfApp\":\"business-systems\"}",
+    "{\"EventType\":\"SAAS\",\"ReceiveTime\":\"2026-11-17T16:48:19Z\",\"GenerateTime\":\"2026-11-17T16:48:19Z\",\"SerialNumber\":\"007951000142001\",\"Type\":\"SAAS\",\"Subtype\":\"dlp\",\"SourceAddress\":\"10.20.8.71\",\"DestinationAddress\":\"203.0.113.79\",\"SourcePort\":51361,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"dave.okafor@acme.example\",\"Application\":\"slack\",\"SaaSApplication\":\"slack\",\"Action\":\"block\",\"RuleName\":\"Secrets_In_Chat_DLP\",\"Severity\":\"high\",\"FileName\":\"env_vars.txt\",\"DLPPolicyName\":\"Secrets_In_Chat_DLP\",\"SessionID\":841203,\"DeviceName\":\"prisma-access-us-east-01\",\"CategoryOfApp\":\"business-systems\"}",
+    "{\"EventType\":\"TRAFFIC\",\"ReceiveTime\":\"2026-11-19T09:05:33Z\",\"GenerateTime\":\"2026-11-19T09:05:33Z\",\"SerialNumber\":\"007951000142001\",\"Type\":\"TRAFFIC\",\"Subtype\":\"end\",\"SourceAddress\":\"172.16.12.19\",\"DestinationAddress\":\"192.0.2.118\",\"SourcePort\":51448,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"elena.rossi@acme.example\",\"Application\":\"ssl\",\"SaaSApplication\":\"ssl\",\"Action\":\"allow\",\"RuleName\":\"Allow_Approved_SaaS\",\"Severity\":\"informational\",\"FileName\":\"\",\"DLPPolicyName\":\"\",\"SessionID\":841204,\"DeviceName\":\"prisma-access-us-east-01\",\"CategoryOfApp\":\"business-systems\"}",
+    "{\"EventType\":\"SAAS\",\"ReceiveTime\":\"2026-11-21T19:51:12Z\",\"GenerateTime\":\"2026-11-21T19:51:12Z\",\"SerialNumber\":\"007951000142001\",\"Type\":\"SAAS\",\"Subtype\":\"wildfire\",\"SourceAddress\":\"172.16.18.64\",\"DestinationAddress\":\"198.51.100.154\",\"SourcePort\":51535,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"frank.silva@acme.example\",\"Application\":\"google-drive\",\"SaaSApplication\":\"google-drive\",\"Action\":\"block\",\"RuleName\":\"WildFire_Malware_Block\",\"Severity\":\"critical\",\"FileName\":\"invoice_macro.docm\",\"DLPPolicyName\":\"\",\"SessionID\":841205,\"DeviceName\":\"prisma-access-us-east-01\",\"CategoryOfApp\":\"business-systems\"}",
+    "{\"EventType\":\"SAAS\",\"ReceiveTime\":\"2026-11-24T22:18:47Z\",\"GenerateTime\":\"2026-11-24T22:18:47Z\",\"SerialNumber\":\"007951000142001\",\"Type\":\"SAAS\",\"Subtype\":\"dlp\",\"SourceAddress\":\"10.24.6.103\",\"DestinationAddress\":\"203.0.113.201\",\"SourcePort\":51622,\"DestinationPort\":443,\"Protocol\":\"tcp\",\"SourceUser\":\"grace.wu@acme.example\",\"Application\":\"salesforce\",\"SaaSApplication\":\"salesforce\",\"Action\":\"alert\",\"RuleName\":\"CRM_Bulk_Export_DLP\",\"Severity\":\"high\",\"FileName\":\"leads_full.csv\",\"DLPPolicyName\":\"CRM_Bulk_Export_DLP\",\"SessionID\":841206,\"DeviceName\":\"prisma-access-us-east-01\",\"CategoryOfApp\":\"business-systems\"}"
+  ]
+}

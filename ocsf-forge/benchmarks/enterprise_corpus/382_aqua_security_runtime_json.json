@@ -1,0 +1,23 @@
+{
+  "id": "aqua_security_runtime_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Aqua Security",
+  "description": "Google SecOps [AQUA_SECURITY] (JSON) — Aqua Security container runtime drift and vulnerability alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"time\":1795875721,\"category\":\"runtime\",\"type\":\"container.exec\",\"action\":\"block\",\"severity\":\"high\",\"policy\":\"Block-Drift-Execution\",\"rule\":\"Drift Prevention\",\"host\":\"k8s-worker-04.corp.example.com\",\"hostip\":\"10.20.30.14\",\"container\":\"payments-api-7d9f\",\"image\":\"registry.example.com/payments:2.4.1\",\"k8s_namespace\":\"prod-payments\",\"user\":\"root\",\"process\":\"/tmp/xmrig\",\"message\":\"Blocked execution of binary not in original image\"}",
+    "{\"time\":1795875727,\"category\":\"runtime\",\"type\":\"container.file\",\"action\":\"alert\",\"severity\":\"critical\",\"policy\":\"Protect-Etc-Shadow\",\"rule\":\"ReadOnlySensitiveFiles\",\"host\":\"k8s-worker-02.corp.example.com\",\"hostip\":\"10.20.30.12\",\"container\":\"web-frontend-4a2b\",\"image\":\"registry.example.com/web:1.9.0\",\"k8s_namespace\":\"prod-web\",\"user\":\"www-data\",\"process\":\"/bin/cat\",\"message\":\"Attempted read of /etc/shadow inside container\"}",
+    "{\"time\":1795875733,\"category\":\"runtime\",\"type\":\"container.network\",\"action\":\"block\",\"severity\":\"high\",\"policy\":\"Block-C2-Egress\",\"rule\":\"MaliciousOutboundIP\",\"host\":\"k8s-worker-01.corp.example.com\",\"hostip\":\"10.20.30.11\",\"container\":\"worker-batch-8c1e\",\"image\":\"registry.example.com/worker:3.1.0\",\"k8s_namespace\":\"prod-batch\",\"user\":\"app\",\"dst_ip\":\"203.0.113.199\",\"message\":\"Blocked outbound connection to known C2 server\"}",
+    "{\"time\":1795875739,\"category\":\"runtime\",\"type\":\"container.privilege\",\"action\":\"block\",\"severity\":\"critical\",\"policy\":\"No-Privileged-Escalation\",\"rule\":\"ContainerEscapeAttempt\",\"host\":\"k8s-worker-03.corp.example.com\",\"hostip\":\"10.20.30.13\",\"container\":\"ci-runner-9e3f\",\"image\":\"registry.example.com/runner:2.0\",\"k8s_namespace\":\"ci-cd\",\"user\":\"root\",\"process\":\"/bin/nsenter\",\"message\":\"Blocked nsenter host namespace breakout attempt\"}",
+    "{\"time\":1795875745,\"category\":\"runtime\",\"type\":\"container.exec\",\"action\":\"alert\",\"severity\":\"medium\",\"policy\":\"Detect-Reverse-Shell\",\"rule\":\"InteractiveShellSpawned\",\"host\":\"k8s-worker-04.corp.example.com\",\"hostip\":\"10.20.30.14\",\"container\":\"api-gw-5f1a\",\"image\":\"registry.example.com/gateway:4.2\",\"k8s_namespace\":\"prod-edge\",\"user\":\"nobody\",\"process\":\"/bin/sh\",\"message\":\"Interactive shell spawned from web worker\"}",
+    "{\"time\":1795875751,\"category\":\"image\",\"type\":\"image.assurance\",\"action\":\"block\",\"severity\":\"high\",\"policy\":\"Block-Critical-CVEs\",\"rule\":\"UnpatchedVulnerability\",\"host\":\"k8s-master-01.corp.example.com\",\"hostip\":\"10.20.30.10\",\"container\":\"legacy-svc-2b4c\",\"image\":\"registry.example.com/legacy:0.8\",\"k8s_namespace\":\"staging\",\"user\":\"deploy\",\"process\":\"kube-apiserver\",\"message\":\"Deployment blocked due to CVE-2024-9901\"}",
+    "{\"time\":1795875758,\"category\":\"runtime\",\"type\":\"host.fim\",\"action\":\"alert\",\"severity\":\"high\",\"policy\":\"Host-FIM-Kubelet\",\"rule\":\"KubeletConfigModified\",\"host\":\"k8s-worker-02.corp.example.com\",\"hostip\":\"10.20.30.12\",\"container\":\"host\",\"image\":\"host\",\"k8s_namespace\":\"kube-system\",\"user\":\"root\",\"process\":\"/usr/bin/vi\",\"message\":\"Kubelet configuration modified on worker node\"}"
+  ]
+}

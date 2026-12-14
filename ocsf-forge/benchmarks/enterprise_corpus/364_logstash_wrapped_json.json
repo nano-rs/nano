@@ -1,0 +1,23 @@
+{
+  "id": "logstash_wrapped_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "Logstash Wrapped JSON",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for Logstash Wrapped JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"@version\":\"1\",\"@timestamp\":\"2026-11-28T14:22:01.201Z\",\"host\":{\"name\":\"bastion-01.corp.example.com\"},\"tags\":[\"beats_input_codec_plain_applied\",\"linux_auth\"],\"event\":{\"original\":\"<38>Nov 28 14:22:01 bastion-01 sshd[9412]: Accepted publickey for alice from 10.20.1.15 port 54120 ssh2: ED25519 SHA256:abc123example\"},\"message\":\"Accepted publickey for alice from 10.20.1.15 port 54120 ssh2\"}",
+    "{\"@version\":\"1\",\"@timestamp\":\"2026-11-28T14:22:05.312Z\",\"host\":{\"name\":\"bastion-01.corp.example.com\"},\"tags\":[\"beats_input_codec_plain_applied\",\"linux_auth\"],\"event\":{\"original\":\"<38>Nov 28 14:22:05 bastion-01 sshd[9420]: Failed password for invalid user admin from 203.0.113.77 port 48210 ssh2\"},\"message\":\"Failed password for invalid user admin from 203.0.113.77 port 48210 ssh2\"}",
+    "{\"@version\":\"1\",\"@timestamp\":\"2026-11-28T14:22:10.423Z\",\"host\":{\"name\":\"bastion-01.corp.example.com\"},\"tags\":[\"beats_input_codec_plain_applied\",\"linux_auth\"],\"event\":{\"original\":\"<38>Nov 28 14:22:10 bastion-01 sshd[9435]: Failed password for root from 192.0.2.88 port 51092 ssh2\"},\"message\":\"Failed password for root from 192.0.2.88 port 51092 ssh2\"}",
+    "{\"@version\":\"1\",\"@timestamp\":\"2026-11-28T14:22:15.534Z\",\"host\":{\"name\":\"app-prod-02.corp.example.com\"},\"tags\":[\"beats_input_codec_plain_applied\",\"linux_auth\"],\"event\":{\"original\":\"<86>Nov 28 14:22:15 app-prod-02 sudo[11204]: bob : TTY=pts/0 ; PWD=/opt/app ; USER=root ; COMMAND=/usr/bin/systemctl restart nginx\"},\"message\":\"bob : TTY=pts/0 ; PWD=/opt/app ; USER=root ; COMMAND=/usr/bin/systemctl restart nginx\"}",
+    "{\"@version\":\"1\",\"@timestamp\":\"2026-11-28T14:22:20.645Z\",\"host\":{\"name\":\"bastion-02.corp.example.com\"},\"tags\":[\"beats_input_codec_plain_applied\",\"linux_auth\"],\"event\":{\"original\":\"<38>Nov 28 14:22:20 bastion-02 sshd[9510]: Accepted keyboard-interactive/pam for charlie from 2001:db8:10::18 port 60114 ssh2\"},\"message\":\"Accepted keyboard-interactive/pam for charlie from 2001:db8:10::18 port 60114 ssh2\"}",
+    "{\"@version\":\"1\",\"@timestamp\":\"2026-11-28T14:22:25.756Z\",\"host\":{\"name\":\"bastion-02.corp.example.com\"},\"tags\":[\"beats_input_codec_plain_applied\",\"linux_auth\"],\"event\":{\"original\":\"<38>Nov 28 14:22:25 bastion-02 sshd[9518]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.91 user=deploy\"},\"message\":\"pam_unix(sshd:auth): authentication failure; rhost=203.0.113.91 user=deploy\"}",
+    "{\"@version\":\"1\",\"@timestamp\":\"2026-11-28T14:22:30.867Z\",\"host\":{\"name\":\"bastion-01.corp.example.com\"},\"tags\":[\"beats_input_codec_plain_applied\",\"linux_auth\"],\"event\":{\"original\":\"<38>Nov 28 14:22:30 bastion-01 sshd[9412]: Disconnected from user alice 10.20.1.15 port 54120\"},\"message\":\"Disconnected from user alice 10.20.1.15 port 54120\"}"
+  ]
+}

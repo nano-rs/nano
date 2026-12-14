@@ -21,10 +21,16 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use nanosiem_core::auth::{
-    ApiKeyInfo, ApiKeyService, ApiKeyServiceError, PermissionResolver, SourceScopeResolver,
-    TokenClaims, TokenConfig, TokenService, UserStatusResolver,
+    permissions, ApiKeyInfo, ApiKeyService, ApiKeyServiceError, PermissionResolver,
+    SourceScopeResolver, TokenClaims, TokenConfig, TokenService, UserStatusResolver,
 };
 use nanosiem_core::ip_allowlist::{AllowlistDecision, IpAllowlistScope, IpAllowlistService};
+
+pub use crate::agentlane_gate::{
+    is_agentlane_path, AgentLaneGateError, AgentLaneGateStore, AgentLaneSettingsState,
+    AgentLaneTokenContext, AgentLaneTokenRecord, AgentLaneUsageDelta, InMemoryAgentLaneGate,
+    PgAgentLaneGate,
+};
 
 // NAN-5102: shared with nanosiem-api (one implementation, one fix).
 pub use nanosiem_api_lib::request_id::{RequestId, REQUEST_ID_HEADER, request_id_middleware};
@@ -152,6 +158,57 @@ impl AuthContext {
             self.claims.sub
         }
     }
+
+    /// Derive an explicit tenant identifier from server-verified `tenant:<id>` role claims,
+    /// returning `None` when the principal carries no explicit tenant claim (W10-P0-2).
+    pub fn explicit_tenant_id(&self) -> Option<String> {
+        self.claims.roles.iter().find_map(|r| {
+            let trimmed = r.trim();
+            if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("tenant:") {
+                return None;
+            }
+            let tenant = trimmed[7..].trim();
+            if !tenant.is_empty()
+                && tenant.len() <= 64
+                && tenant
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                Some(tenant.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Derive the authoritative fail-closed tenant identifier for this authenticated caller
+    /// (`tenant:<id>` role claim -> `NANO_VECTOR_NATIVE_TENANT_ID` -> `NANO_TENANT_ID` ->
+    /// `NANO_DEFAULT_TENANT_ID` -> `NANO_ORG_ID` -> `"default"`).
+    /// NEVER reads untrusted client request parameters or headers (W10-P0-2).
+    pub fn tenant_id(&self) -> String {
+        if let Some(explicit) = self.explicit_tenant_id() {
+            return nano_spool::storage::otel_store::normalize_otel_tenant(&explicit);
+        }
+        resolve_default_tenant_id()
+    }
+}
+
+/// Resolve the deployment's fail-closed default tenant identifier
+/// (`NANO_VECTOR_NATIVE_TENANT_ID` -> `NANO_TENANT_ID` -> `NANO_DEFAULT_TENANT_ID` ->
+/// `NANO_ORG_ID` -> `"default"`), aligned 1:1 with `nano-spool` Vector v2 ingest and
+/// `nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id` (Fable rc17 P1 #6).
+pub(crate) fn resolve_default_tenant_id() -> String {
+    resolve_default_tenant_id_from_lookup(|var| std::env::var(var).ok())
+}
+
+pub(crate) fn resolve_default_tenant_id_from_lookup<F>(lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id_from_lookup(
+        lookup,
+    );
+    nano_spool::storage::otel_store::normalize_otel_tenant(&raw)
 }
 
 /// Check if a path is a public endpoint
@@ -248,6 +305,151 @@ pub struct AuthState {
     /// (fail-closed, short-TTL cache) so the JWT path rejects disabled/locked/
     /// deleted users and pre-revocation tokens. `None` disables the gate.
     pub user_status_resolver: Option<Arc<UserStatusResolver>>,
+    /// P0-5: PostgreSQL-backed Agent Lane data-plane gate (`agentlane_settings`,
+    /// `agentlane_tokens`, `agentlane_network`, usage accounting). `None` in
+    /// standalone / minimal test setups.
+    pub agentlane_gate: Option<Arc<dyn AgentLaneGateStore>>,
+    /// Mythos f010: resolves an API key / Agent Lane token OWNER's
+    /// `tenant:<id>` role claims so the credential runs in its owner's tenant
+    /// instead of silently falling back to the deployment default tenant.
+    /// `None` in standalone / minimal test setups (no tenant claims anywhere).
+    pub owner_tenant_claims: Option<Arc<dyn OwnerTenantClaimStore>>,
+}
+
+/// Boxed future returned by [`OwnerTenantClaimStore`].
+pub type BoxTenantClaimFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'a>,
+>;
+
+/// Mythos f010: source of a credential owner's `tenant:<id>` role names.
+pub trait OwnerTenantClaimStore: Send + Sync {
+    /// The owner's CURRENT role names that carry a `tenant:` prefix.
+    fn owner_tenant_roles(&self, owner: Uuid) -> BoxTenantClaimFuture<'_>;
+}
+
+/// PostgreSQL-backed [`OwnerTenantClaimStore`] (owner → groups → roles).
+#[derive(Clone)]
+pub struct PgOwnerTenantClaims {
+    pool: sqlx::PgPool,
+}
+
+impl PgOwnerTenantClaims {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl OwnerTenantClaimStore for PgOwnerTenantClaims {
+    fn owner_tenant_roles(&self, owner: Uuid) -> BoxTenantClaimFuture<'_> {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, String>(
+                r#"
+                SELECT DISTINCT r.name
+                  FROM user_groups ug
+                  JOIN group_roles gr ON gr.group_id = ug.group_id
+                  JOIN roles r ON r.id = gr.role_id
+                 WHERE ug.user_id = $1
+                   AND lower(btrim(r.name)) LIKE 'tenant:%'
+                "#,
+            )
+            .bind(owner)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// In-memory [`OwnerTenantClaimStore`] for tests.
+#[derive(Default)]
+pub struct InMemoryOwnerTenantClaims {
+    pub roles: std::collections::HashMap<Uuid, Vec<String>>,
+    pub fail: bool,
+}
+
+impl OwnerTenantClaimStore for InMemoryOwnerTenantClaims {
+    fn owner_tenant_roles(&self, owner: Uuid) -> BoxTenantClaimFuture<'_> {
+        let result = if self.fail {
+            Err("owner tenant store unavailable".to_string())
+        } else {
+            Ok(self.roles.get(&owner).cloned().unwrap_or_default())
+        };
+        Box::pin(async move { result })
+    }
+}
+
+/// Sentinel role carried when a credential owner's tenant cannot be
+/// determined unambiguously: it resolves to a tenant id no data is stored
+/// under, so the request sees nothing rather than the default tenant.
+const INVALID_TENANT_ROLE: &str = "tenant:__invalid_tenant__";
+
+/// Mythos f010: append the credential OWNER's tenant claim to a synthetic
+/// API-key / Agent Lane role list. Fails closed:
+/// * store error → 503 (never proceed in the default tenant);
+/// * owner holds conflicting tenant claims → unmatchable sentinel tenant.
+///
+/// No store configured, or an owner-less credential, leaves `roles` untouched
+/// (single-tenant / minimal setups keep their behavior).
+async fn attach_owner_tenant_claim(
+    auth_state: &AuthState,
+    owner: Option<Uuid>,
+    roles: &mut Vec<String>,
+) -> Result<(), Response> {
+    let (Some(store), Some(owner)) = (auth_state.owner_tenant_claims.as_ref(), owner) else {
+        return Ok(());
+    };
+    let owner_roles = match store.owner_tenant_roles(owner).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, owner = %owner, "credential owner tenant lookup failed — failing closed (503)");
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(AuthErrorResponse {
+                    error: "tenant_scope_unavailable".to_string(),
+                    message: "Tenant authorization is temporarily unavailable".to_string(),
+                }),
+            )
+                .into_response());
+        }
+    };
+    if let Some(role) = owner_tenant_role(&owner_roles) {
+        roles.push(role);
+    }
+    Ok(())
+}
+
+/// Pure half of [`attach_owner_tenant_claim`]: the one tenant role to attach,
+/// `None` when the owner is unscoped, the sentinel when claims conflict or
+/// are malformed.
+fn owner_tenant_role(owner_roles: &[String]) -> Option<String> {
+    let mut tenants: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for role in owner_roles {
+        let trimmed = role.trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
+        {
+            continue;
+        }
+        let tenant = trimmed[7..].trim();
+        let valid = !tenant.is_empty()
+            && tenant != "."
+            && tenant != ".."
+            && tenant.len() <= 64
+            && tenant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid {
+            // A malformed claim on the owner must not read as "unscoped".
+            return Some(INVALID_TENANT_ROLE.to_string());
+        }
+        tenants.insert(tenant.to_string());
+    }
+    match tenants.len() {
+        0 => None,
+        1 => tenants.into_iter().next().map(|t| format!("tenant:{t}")),
+        _ => Some(INVALID_TENANT_ROLE.to_string()),
+    }
 }
 
 impl AuthState {
@@ -264,6 +466,8 @@ impl AuthState {
             permission_resolver: None,
             source_scope_resolver: None,
             user_status_resolver: None,
+            agentlane_gate: None,
+            owner_tenant_claims: None,
         }
     }
 
@@ -279,6 +483,8 @@ impl AuthState {
             permission_resolver: None,
             source_scope_resolver: None,
             user_status_resolver: None,
+            agentlane_gate: None,
+            owner_tenant_claims: None,
         }
     }
 
@@ -308,6 +514,19 @@ impl AuthState {
         self
     }
 
+    /// P0-5: attach the Agent Lane data-plane gate (`PgAgentLaneGate` in production
+    /// or `InMemoryAgentLaneGate` in tests).
+    pub fn with_agentlane_gate(mut self, gate: Arc<dyn AgentLaneGateStore>) -> Self {
+        self.agentlane_gate = Some(gate);
+        self
+    }
+
+    /// Mythos f010: attach the credential-owner tenant claim resolver.
+    pub fn with_owner_tenant_claims(mut self, store: Arc<dyn OwnerTenantClaimStore>) -> Self {
+        self.owner_tenant_claims = Some(store);
+        self
+    }
+
     /// Disable authentication (for development/testing)
     pub fn disabled() -> Self {
         let token_config = TokenConfig::new("disabled".to_string());
@@ -320,6 +539,8 @@ impl AuthState {
             permission_resolver: None,
             source_scope_resolver: None,
             user_status_resolver: None,
+            agentlane_gate: None,
+            owner_tenant_claims: None,
         }
     }
 }
@@ -341,11 +562,15 @@ async fn resolve_denied_sources(
     user_id: Uuid,
     roles: &[String],
     permissions: &[String],
+    known_generation: Option<i64>,
 ) -> Result<nanosiem_core::auth::ScopeSet, Response> {
     let Some(resolver) = auth_state.source_scope_resolver.as_ref() else {
         return Ok(nanosiem_core::auth::ScopeSet::default());
     };
-    match resolver.resolve(user_id, roles, permissions).await {
+    match resolver
+        .resolve_with_generation(user_id, roles, permissions, known_generation)
+        .await
+    {
         Ok(scope) => Ok(scope),
         Err(e) => {
             tracing::error!(
@@ -364,21 +589,24 @@ async fn resolve_denied_sources(
     }
 }
 
-/// F-32: enforce that the JWT principal is still `active` and that the token was
-/// issued after any forced-revocation watermark.
+/// F-32 + CP-10: enforce that the JWT principal is still `active` and that the
+/// token was issued after any forced-revocation watermark, returning the
+/// freshly-fetched `users.authz_generation` so downstream `PermissionResolver`
+/// and `SourceScopeResolver` reuse it in 1 total PG round-trip while preserving
+/// 100% of NAN-3904 instant revocation.
 ///
 /// FAIL-CLOSED (mirrors [`resolve_denied_sources`]): a resolver error returns the
 /// 503 [`Response`] the caller MUST return — never proceeds as if active. A
 /// non-active status or pre-revocation token returns 401. No resolver configured
-/// → gate skipped (back-compat). ONLY the JWT path calls this; the API-key path
-/// checks the owner's status inside `ApiKeyService::validate_key`.
+/// → gate skipped (back-compat, returns `Ok(None)`). ONLY the JWT path calls this;
+/// the API-key path checks the owner's status inside `ApiKeyService::validate_key`.
 async fn enforce_user_status(
     auth_state: &AuthState,
     user_id: Uuid,
     token_iat: i64,
-) -> Result<(), Response> {
+) -> Result<Option<i64>, Response> {
     let Some(resolver) = auth_state.user_status_resolver.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     match resolver.resolve(user_id).await {
         Ok(snapshot) => {
@@ -396,7 +624,7 @@ async fn enforce_user_status(
                 )
                     .into_response());
             }
-            Ok(())
+            Ok(snapshot.authz_generation)
         }
         Err(e) => {
             tracing::error!(
@@ -420,6 +648,286 @@ async fn enforce_user_status(
 ///
 /// Validates JWT tokens from Authorization header or API keys from X-API-Key header.
 /// Allows public endpoints (health, ready, metrics) without authentication.
+
+/// NAN-6032 (P0-5): structured Agent Lane gate error payload matching `/api/agentlane/*`.
+#[derive(Serialize)]
+struct AgentLaneGateErrorResponse {
+    error: AgentLaneGateErrorBody,
+}
+
+#[derive(Serialize)]
+struct AgentLaneGateErrorBody {
+    code: &'static str,
+    message: String,
+}
+
+fn agentlane_gate_error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+) -> Response {
+    let mut resp = (
+        status,
+        Json(AgentLaneGateErrorResponse {
+            error: AgentLaneGateErrorBody {
+                code,
+                message: message.into(),
+            },
+        }),
+    )
+        .into_response();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("5"),
+        );
+    }
+    resp
+}
+
+/// NAN-6032 (P0-5) + NAN-6099: fail-closed Agent Lane license & settings loader.
+///
+/// Always enforces `settings.license_suspended_at.is_none()` immediately (even for internal
+/// Hunts tokens). Returns `AgentLaneSettingsState` so `nal_*` token authentication can allow
+/// `purpose = "hunts"` when `!settings.enabled` while still requiring `settings.enabled == true`
+/// for external tokens and non-`nal_*` callers.
+async fn load_agentlane_settings(
+    gate: &dyn AgentLaneGateStore,
+) -> Result<AgentLaneSettingsState, Response> {
+    match gate.load_settings().await {
+        Ok(Some(settings)) => {
+            if settings.license_suspended_at.is_some() {
+                return Err(agentlane_gate_error_response(
+                    StatusCode::FORBIDDEN,
+                    "AGENTLANE_LICENSE_SUSPENDED",
+                    "Agent Lane access is suspended due to license status",
+                ));
+            }
+            Ok(settings)
+        }
+        Ok(None) | Err(AgentLaneGateError::TableMissing) => Err(agentlane_gate_error_response(
+            StatusCode::FORBIDDEN,
+            "AGENTLANE_DISABLED",
+            "Agent Lane is not enabled in this deployment",
+        )),
+        Err(AgentLaneGateError::Database(err)) => {
+            tracing::error!(error = %err, "Agent Lane settings check failed — failing closed (503)");
+            Err(agentlane_gate_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AGENTLANE_UNAVAILABLE",
+                "Agent Lane control plane is temporarily unavailable; retry shortly",
+            ))
+        }
+    }
+}
+
+fn agentlane_disabled_response() -> Response {
+    agentlane_gate_error_response(
+        StatusCode::FORBIDDEN,
+        "AGENTLANE_DISABLED",
+        "Agent Lane is disabled by administrator settings",
+    )
+}
+
+/// NAN-6032 (P0-5) + NAN-6099: constant-time `Authorization: Bearer nal_<id>_<secret>`
+/// authentication, per-purpose enablement enforcement (`purpose = "hunts"` allowed when
+/// `!settings.enabled` while license is active; external tokens require `settings.enabled`),
+/// CIDR allowlist enforcement, per-token `QuotaTier` binding, and async login-failure accounting.
+async fn authenticate_agentlane_nal_token(
+    auth_state: &AuthState,
+    gate: &Arc<dyn AgentLaneGateStore>,
+    settings: &AgentLaneSettingsState,
+    raw_token: &str,
+    ip_address: Option<String>,
+    request: &mut Request,
+) -> Result<(), Response> {
+    use crate::agentlane_gate::{
+        ip_in_cidrs, parse_nal_token, quota_for_tier_name, verify_nal_secret,
+    };
+    use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
+
+    let Some((token_id, secret)) = parse_nal_token(raw_token) else {
+        if !settings.enabled {
+            return Err(agentlane_disabled_response());
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized("Invalid Agent Lane token")),
+        )
+            .into_response());
+    };
+
+    let record = match gate.load_token(token_id).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            if !settings.enabled {
+                return Err(agentlane_disabled_response());
+            }
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(AuthErrorResponse::unauthorized("Invalid Agent Lane token")),
+            )
+                .into_response());
+        }
+        Err(AgentLaneGateError::TableMissing) => {
+            return Err(agentlane_gate_error_response(
+                StatusCode::FORBIDDEN,
+                "AGENTLANE_DISABLED",
+                "Agent Lane is not enabled in this deployment",
+            ));
+        }
+        Err(AgentLaneGateError::Database(err)) => {
+            tracing::error!(token_id = %token_id, error = %err, "Agent Lane token lookup failed — failing closed (503)");
+            return Err(agentlane_gate_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AGENTLANE_UNAVAILABLE",
+                "Agent Lane authentication is temporarily unavailable; retry shortly",
+            ));
+        }
+    };
+
+    let is_hunts = record.purpose.eq_ignore_ascii_case("hunts");
+    if !settings.enabled && !is_hunts {
+        return Err(agentlane_disabled_response());
+    }
+
+    let now = chrono::Utc::now();
+    let secret_ok = verify_nal_secret(secret, &record.secret_salt, &record.secret_hash);
+    let not_revoked = record.revoked_at.is_none();
+    let not_expired = record.expires_at.is_none_or(|exp| exp > now);
+
+    if !secret_ok || !not_revoked || !not_expired {
+        let gate_bg = Arc::clone(gate);
+        let ip_bg = ip_address.clone();
+        tokio::spawn(async move {
+            gate_bg
+                .record_token_usage(
+                    token_id,
+                    ip_bg,
+                    now,
+                    AgentLaneUsageDelta {
+                        login_failures: 1,
+                        ..Default::default()
+                    },
+                )
+                .await;
+        });
+        if !settings.enabled && !secret_ok {
+            return Err(agentlane_disabled_response());
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "Invalid, revoked, or expired Agent Lane token",
+            )),
+        )
+            .into_response());
+    }
+
+    let net_cidrs = match gate.load_network_allow_cidrs().await {
+        Ok(cidrs) => cidrs,
+        Err(AgentLaneGateError::TableMissing) => Vec::new(),
+        Err(AgentLaneGateError::Database(err)) => {
+            tracing::error!(token_id = %token_id, error = %err, "Agent Lane network allowlist lookup failed — failing closed (503)");
+            return Err(agentlane_gate_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AGENTLANE_UNAVAILABLE",
+                "Agent Lane network allowlist is temporarily unavailable; retry shortly",
+            ));
+        }
+    };
+
+    let effective_cidrs: &[String] = if !record.ip_allowlist.is_empty() {
+        &record.ip_allowlist
+    } else {
+        &net_cidrs
+    };
+
+    let ip_allowed = if effective_cidrs.is_empty() {
+        // Fail closed for external tokens when neither token nor install allowlist is configured.
+        record.purpose.eq_ignore_ascii_case("internal") || is_hunts
+    } else {
+        ip_address
+            .as_deref()
+            .is_some_and(|ip| ip_in_cidrs(ip, effective_cidrs))
+    };
+
+    if !ip_allowed {
+        let gate_bg = Arc::clone(gate);
+        let ip_bg = ip_address.clone();
+        tokio::spawn(async move {
+            gate_bg
+                .record_token_usage(
+                    token_id,
+                    ip_bg,
+                    now,
+                    AgentLaneUsageDelta {
+                        refused: 1,
+                        ..Default::default()
+                    },
+                )
+                .await;
+        });
+        tracing::warn!(
+            token_id = %token_id,
+            client_ip = ?ip_address,
+            "Agent Lane request denied by CIDR allowlist"
+        );
+        return Err(agentlane_gate_error_response(
+            StatusCode::FORBIDDEN,
+            "AGENTLANE_IP_DENIED",
+            "Client IP address is not permitted by Agent Lane CIDR allowlist",
+        ));
+    }
+
+    let mut roles = vec!["agentlane_token".to_string()];
+    // Mythos f010: the token runs in its OWNER's tenant, not the default one.
+    attach_owner_tenant_claim(auth_state, record.owner_id, &mut roles).await?;
+    let mut perms = vec![permissions::SEARCH_EXECUTE.to_string()];
+    if is_hunts {
+        perms.push(permissions::DETECTIONS_VIEW.to_string());
+    }
+    let denied_sources =
+        resolve_denied_sources(auth_state, record.id, &roles, &perms, None).await?;
+
+    let claims = TokenClaims {
+        sid: None,
+        iss: DEFAULT_TOKEN_ISSUER.to_string(),
+        aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+        sub: record.id,
+        roles,
+        permissions: perms,
+        exp: record
+            .expires_at
+            .map(|e| e.timestamp())
+            .unwrap_or(i64::MAX),
+        iat: now.timestamp(),
+        jti: Uuid::now_v7(),
+        purpose: "agentlane".to_string(),
+    };
+    let auth_context = AuthContext {
+        claims: claims.clone(),
+        is_api_key: true,
+        api_key_id: Some(record.id),
+        api_key_owner: record.owner_id,
+        denied_sources,
+        agent_credential: true,
+    };
+    let token_ctx = AgentLaneTokenContext {
+        token_id: record.id,
+        token_name: record.name,
+        quota: quota_for_tier_name(&record.quota_tier),
+        quota_tier: record.quota_tier,
+        client_ip: ip_address,
+        purpose: record.purpose,
+    };
+    let client = client_context(request);
+    request.extensions_mut().insert(client);
+    request.extensions_mut().insert(auth_context);
+    request.extensions_mut().insert(claims);
+    request.extensions_mut().insert(token_ctx);
+    Ok(())
+}
 
 /// NAN-5214: the JWT revocation denylist (Valkey) could not be read. Refuse
 /// the request with 503 + Retry-After: never 200 for a token that may have
@@ -471,6 +979,50 @@ pub async fn auth_middleware(
         .map(|ci| ci.0);
     let ip_address = extract_ip_address(&request, connect_info.as_ref());
 
+    // P0-5 + NAN-6099: Dedicated Agent Lane data-plane gate on `/api/agentlane/{npl,sql,schema}`:
+    // (a) always enforce fail-closed `license_suspended_at.is_none()`,
+    // (b) authenticate `Bearer nal_<id>_<secret>` first so `purpose = "hunts"` succeeds even when
+    //     external Agent Lane (`settings.enabled`) is off, while external tokens & non-nal callers
+    //     still require `settings.enabled == true`.
+    if is_agentlane_path(&path) {
+        if let Some(ref gate) = auth_state.agentlane_gate {
+            let settings = match load_agentlane_settings(gate.as_ref()).await {
+                Ok(s) => s,
+                Err(response) => return Err(response),
+            };
+            if let Some(token) = extract_bearer_token(&request) {
+                if token.starts_with(crate::agentlane_gate::NAL_TOKEN_PREFIX) {
+                    authenticate_agentlane_nal_token(
+                        &auth_state,
+                        gate,
+                        &settings,
+                        &token,
+                        ip_address,
+                        &mut request,
+                    )
+                    .await?;
+                    let req_tenant = request
+                        .extensions()
+                        .get::<AuthContext>()
+                        .and_then(AuthContext::explicit_tenant_id)
+                        .unwrap_or_else(
+                            nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id,
+                        );
+                    return Ok(
+                        nanosiem_core::search::external_executor::with_gdpr_tenant(
+                            req_tenant,
+                            next.run(request),
+                        )
+                        .await,
+                    );
+                }
+            }
+            if !settings.enabled {
+                return Err(agentlane_disabled_response());
+            }
+        }
+    }
+
     // Try JWT token first (Authorization: Bearer <token>)
     if let Some(token) = extract_bearer_token(&request) {
         match auth_state
@@ -487,37 +1039,49 @@ pub async fn auth_middleware(
                     )
                         .into_response());
                 }
-                // F-32: reject disabled/locked/deleted users and pre-revocation
-                // tokens (fail-closed 503 on lookup error).
-                if let Err(response) =
-                    enforce_user_status(&auth_state, claims.sub, claims.iat).await
-                {
-                    return Err(response);
-                }
+                // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
+                // tokens (fail-closed 503 on lookup error) and reuse the fetched
+                // `users.authz_generation` for downstream permission & source-scope checks.
+                let authz_generation =
+                    enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
                 // Resolve permissions server-side (not stored in JWT)
                 if let Some(ref resolver) = auth_state.permission_resolver {
-                    claims.permissions = resolver.resolve_with_roles(claims.sub, &claims.roles).await;
+                    claims.permissions = resolver
+                        .resolve_with_roles_and_generation(
+                            claims.sub,
+                            &claims.roles,
+                            authz_generation,
+                        )
+                        .await;
                 }
                 // Resolve the per-user source-scope deny set (fail closed → 503).
-                let denied_sources = match resolve_denied_sources(
+                let denied_sources = resolve_denied_sources(
                     &auth_state,
                     claims.sub,
                     &claims.roles,
                     &claims.permissions,
+                    authz_generation,
                 )
-                .await
-                {
-                    Ok(scope) => scope,
-                    Err(response) => return Err(response),
-                };
+                .await?;
                 let mut auth_context = AuthContext::from_jwt(claims.clone());
                 auth_context.denied_sources = denied_sources;
+                let req_tenant = auth_context
+                    .explicit_tenant_id()
+                    .unwrap_or_else(
+                        nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id,
+                    );
                 // NAN-5571: IP, user agent and X-Nano-Origin for handler audit events.
                 let client = client_context(&request);
                 request.extensions_mut().insert(client);
                 request.extensions_mut().insert(auth_context);
                 request.extensions_mut().insert(claims);
-                return Ok(next.run(request).await);
+                return Ok(
+                    nanosiem_core::search::external_executor::with_gdpr_tenant(
+                        req_tenant,
+                        next.run(request),
+                    )
+                    .await,
+                );
             }
             Err(nanosiem_core::auth::TokenError::RevocationUnavailable) => {
                 return Err(revocation_unavailable_response());
@@ -538,6 +1102,15 @@ pub async fn auth_middleware(
             {
                 Ok(info) => {
                     let mut auth_context = AuthContext::from_api_key(&info);
+                    // Mythos f010: carry the key OWNER's tenant claim; the
+                    // synthetic `["api_key"]` role set otherwise resolves to
+                    // the deployment default tenant for every key.
+                    attach_owner_tenant_claim(
+                        &auth_state,
+                        info.user_id,
+                        &mut auth_context.claims.roles,
+                    )
+                    .await?;
                     // Resolve the per-user source-scope deny set (fail closed → 503).
                     // NOTE: the API-key principal's `sub` is the KEY id (not the
                     // owner), so it resolves to empty groups => deny-all-restricted.
@@ -545,24 +1118,32 @@ pub async fn auth_middleware(
                     // A key that itself carries `source_scopes:view_all` bypasses
                     // (NAN-1841): the bypass is a POSITIVE permission check on the
                     // key's own permission set, applied inside `resolve`.
-                    let denied_sources = match resolve_denied_sources(
+                    let denied_sources = resolve_denied_sources(
                         &auth_state,
                         auth_context.claims.sub,
                         &auth_context.claims.roles,
                         &auth_context.claims.permissions,
+                        None,
                     )
-                    .await
-                    {
-                        Ok(scope) => scope,
-                        Err(response) => return Err(response),
-                    };
+                    .await?;
                     auth_context.denied_sources = denied_sources;
+                    let req_tenant = auth_context
+                        .explicit_tenant_id()
+                        .unwrap_or_else(
+                            nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id,
+                        );
                     let claims = auth_context.claims.clone();
                     let client = client_context(&request);
                     request.extensions_mut().insert(client);
                     request.extensions_mut().insert(auth_context);
                     request.extensions_mut().insert(claims);
-                    return Ok(next.run(request).await);
+                    return Ok(
+                        nanosiem_core::search::external_executor::with_gdpr_tenant(
+                            req_tenant,
+                            next.run(request),
+                        )
+                        .await,
+                    );
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "API key validation failed");
@@ -902,6 +1483,77 @@ mod tests {
         assert_eq!(ctx.ownership_user_id(), None);
     }
 
+    // ---- Mythos f010: credentials keep their owner's tenant scope ----
+
+    fn state_with_owner_tenants(store: InMemoryOwnerTenantClaims) -> AuthState {
+        AuthState::from_jwt_secret("f010-test-secret-f010-test-secret-0000")
+            .with_owner_tenant_claims(Arc::new(store))
+    }
+
+    #[tokio::test]
+    async fn f010_api_key_inherits_owner_tenant_claim() {
+        let owner = Uuid::now_v7();
+        let mut store = InMemoryOwnerTenantClaims::default();
+        store.roles.insert(owner, vec!["tenant:acme".to_string()]);
+        let state = state_with_owner_tenants(store);
+
+        let mut ctx = AuthContext::from_api_key(&api_key_info(Uuid::now_v7(), Some(owner)));
+        assert_eq!(ctx.explicit_tenant_id(), None, "pre-fix: key reads as unscoped");
+        attach_owner_tenant_claim(&state, Some(owner), &mut ctx.claims.roles)
+            .await
+            .unwrap();
+        assert_eq!(ctx.explicit_tenant_id().as_deref(), Some("acme"));
+        assert_eq!(ctx.tenant_id(), "acme", "must not fall back to the default tenant");
+    }
+
+    #[tokio::test]
+    async fn f010_agentlane_owner_tenant_is_attached_to_token_roles() {
+        let owner = Uuid::now_v7();
+        let mut store = InMemoryOwnerTenantClaims::default();
+        store.roles.insert(owner, vec!["TENANT: globex".to_string()]);
+        let state = state_with_owner_tenants(store);
+        let mut roles = vec!["agentlane_token".to_string()];
+        attach_owner_tenant_claim(&state, Some(owner), &mut roles)
+            .await
+            .unwrap();
+        assert_eq!(roles, vec!["agentlane_token".to_string(), "tenant:globex".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn f010_owner_tenant_lookup_failure_fails_closed_503() {
+        let state = state_with_owner_tenants(InMemoryOwnerTenantClaims {
+            fail: true,
+            ..Default::default()
+        });
+        let mut roles = vec!["api_key".to_string()];
+        let resp = attach_owner_tenant_claim(&state, Some(Uuid::now_v7()), &mut roles)
+            .await
+            .unwrap_err();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn f010_conflicting_owner_tenants_resolve_to_unmatchable_sentinel() {
+        let role = owner_tenant_role(&["tenant:acme".into(), "tenant:globex".into()]);
+        assert_eq!(role.as_deref(), Some(INVALID_TENANT_ROLE));
+        assert_eq!(owner_tenant_role(&[]), None, "unscoped owner stays unscoped");
+        // A malformed claim on the owner must not read as "unscoped".
+        assert_eq!(
+            owner_tenant_role(&["tenant:../etc".into()]).as_deref(),
+            Some(INVALID_TENANT_ROLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn f010_no_store_or_no_owner_keeps_single_tenant_behavior() {
+        let state = AuthState::from_jwt_secret("f010-test-secret-f010-test-secret-0000");
+        let mut roles = vec!["api_key".to_string()];
+        attach_owner_tenant_claim(&state, Some(Uuid::now_v7()), &mut roles)
+            .await
+            .unwrap();
+        assert_eq!(roles, vec!["api_key".to_string()]);
+    }
+
     /// For a JWT session the owner IS `claims.sub` (behavior unchanged).
     #[test]
     fn ownership_user_id_is_sub_for_jwt_sessions() {
@@ -920,5 +1572,41 @@ mod tests {
         };
         let ctx = AuthContext::from_jwt(claims);
         assert_eq!(ctx.ownership_user_id(), Some(sub));
+    }
+
+    #[test]
+    fn fable_p1_6_search_middleware_default_tenant_matches_vector_native_ingest_precedence() {
+        assert_eq!(
+            resolve_default_tenant_id_from_lookup(|k| match k {
+                "NANO_VECTOR_NATIVE_TENANT_ID" => Some("acme".into()),
+                "NANO_TENANT_ID" => Some("other".into()),
+                _ => None,
+            }),
+            "acme"
+        );
+        assert_eq!(
+            resolve_default_tenant_id_from_lookup(|k| match k {
+                "NANO_VECTOR_NATIVE_TENANT_ID" => Some("".into()),
+                "NANO_TENANT_ID" => Some("corp".into()),
+                _ => None,
+            }),
+            "corp"
+        );
+        assert_eq!(
+            resolve_default_tenant_id_from_lookup(|k| match k {
+                "NANO_DEFAULT_TENANT_ID" => Some("staging".into()),
+                "NANO_ORG_ID" => Some("org".into()),
+                _ => None,
+            }),
+            "staging"
+        );
+        assert_eq!(
+            resolve_default_tenant_id_from_lookup(|k| match k {
+                "NANO_ORG_ID" => Some("org".into()),
+                _ => None,
+            }),
+            "org"
+        );
+        assert_eq!(resolve_default_tenant_id_from_lookup(|_| None), "default");
     }
 }

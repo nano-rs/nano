@@ -1,0 +1,22 @@
+{
+  "id": "postfix_mta_syslog",
+  "category": "email_mta",
+  "vendor": "Postfix Mta Syslog",
+  "description": "Enterprise email mta telemetry (Syslog prose) for Postfix Mta Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "<22>Nov 28 14:22:01 mail-gw-01 postfix/smtpd[4120]: connect from mail.vendor.example.org[203.0.113.25]",
+    "<22>Nov 28 14:22:02 mail-gw-01 postfix/smtpd[4120]: A1B2C3D4E5: client=mail.vendor.example.org[203.0.113.25]",
+    "<22>Nov 28 14:22:03 mail-gw-01 postfix/qmgr[1102]: A1B2C3D4E5: from=<partner@vendor.example.org>, size=4821, nrcpt=1 (queue active)",
+    "<22>Nov 28 14:22:04 mail-gw-01 postfix/smtp[4125]: A1B2C3D4E5: to=<alice@corp.example.com>, relay=10.20.3.10[10.20.3.10]:25, delay=0.45, status=sent (250 2.0.0 Ok: queued as 998877)",
+    "<22>Nov 28 14:22:10 mail-gw-01 postfix/smtpd[4130]: NOQUEUE: reject: RCPT from unknown[192.0.2.77]: 554 5.7.1 Service unavailable; Client host [192.0.2.77] blocked using rbl.example.org; from=<spoof@phish.example.net> to=<bob@corp.example.com> proto=ESMTP",
+    "<22>Nov 28 14:22:15 mail-gw-01 postfix/smtp[4128]: B2C3D4E5F6: to=<client@external.example.com>, relay=mx.external.example.com[198.51.100.30]:25, delay=1.12, status=sent (250 2.0.0 Ok)"
+  ]
+}

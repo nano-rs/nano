@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_sshd_logs",
+  "category": "cat1_syslog_network",
+  "vendor": "Sshd (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/sshd-logs): Parse openSSH logs.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/crowdsecurity/sshd-logs.yaml",
+  "samples": [
+    "2023-11-14T00:20:42.738197+01:00 myserver sshd[1112652]: User root from 192.168.1.1 not allowed because not listed in AllowUsers",
+    "Apr  6 18:51:41 eve sshd[2784424]: Failed password for invalid user root from 192.168.1.2 port 51182 ssh2",
+    "Aug 03 21:39:20 hostname sshd[69420]: Connection closed by invalid user root 198.51.100.131 port 45362 [preauth]",
+    "Dec 22 14:53:37 ip-172-31-20-90 sshd[4177]: Connection closed by authenticating user root 198.51.100.131 port 45362 [preauth]",
+    "Dec 12 14:10:24 myhost sshd[16379]: refused connect from _U2FsdGVkX19P3BCJmFBHhjLza8BcMH06WCUVwttMHpE=_@::ffff:192.168.1.1 (::ffff:192.168.1.1)",
+    "Dec 16 14:10:24 myhost sshd[16379]: refused connect from example.com (192.168.1.1)",
+    "Feb 8 17:15:01 hostname sshd[1478159]: Connection reset by authenticating user root 192.0.2.44 port 49115 [preauth]",
+    "Feb 19 10:38:14 myhost sshd[3355]: Disconnected from authenticating user ftp 198.51.100.115 port 26138 [preauth]"
+  ]
+}

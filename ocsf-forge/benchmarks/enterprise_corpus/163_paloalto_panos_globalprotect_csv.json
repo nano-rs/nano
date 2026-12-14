@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_panos_globalprotect_csv",
+  "category": "firewalls_ngfw",
+  "vendor": "Palo Alto PAN-OS Globalprotect",
+  "description": "Enterprise firewalls ngfw telemetry (TSV/CSV/Pipe/ELFF) for Palo Alto PAN-OS Globalprotect [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "1,2026/11/28 14:22:01,013101000123,GLOBALPROTECT,,2561,2026/11/28 14:22:01,vsys1,portal-auth,login,SAML,,corp\\alice,US,LAPTOP-ALICE,203.0.113.10,,0.0.0.0,,host-0001,SN-LAP-01,6.2.3,Mac,\"macOS 15.1\",1,,,\"Auth Succeeded\",success,US-East-Portal,1420,User-logon,0,GP-Portal-US,800001,0x8000000000000000,2026-11-28T14:22:01.123Z,pa-5220-01",
+    "1,2026/11/28 14:22:05,013101000123,GLOBALPROTECT,,2561,2026/11/28 14:22:05,vsys1,gateway-auth,login,SAML,IPSec,corp\\alice,US,LAPTOP-ALICE,203.0.113.10,,10.20.99.14,,host-0001,SN-LAP-01,6.2.3,Mac,\"macOS 15.1\",1,,,\"Tunnel Connected\",success,US-East-GW,850,User-logon,0,GP-GW-US,800002,0x8000000000000000,2026-11-28T14:22:05.234Z,pa-5220-01",
+    "1,2026/11/28 14:22:10,013101000123,GLOBALPROTECT,,2561,2026/11/28 14:22:10,vsys1,portal-auth,login,LDAP,,corp\\bob,US,WKSTN-BOB,192.0.2.88,,0.0.0.0,,host-0002,SN-WK-02,6.2.3,Windows,\"Windows 11\",1,\"Authentication failed: Invalid username or password\",\"Invalid credentials\",\"Login Failed\",failure,US-East-Portal,210,User-logon,401,GP-Portal-US,800003,0x8000000000000000,2026-11-28T14:22:10.345Z,pa-5220-01",
+    "1,2026/11/28 14:22:15,013101000123,GLOBALPROTECT,,2561,2026/11/28 14:22:15,vsys1,gateway-connected,tunnel,Certificate,IPSec,corp\\charlie,GB,LAPTOP-CHARLIE,203.0.113.44,,10.20.99.22,,host-0003,SN-LAP-03,6.2.2,Windows,\"Windows 11\",1,,,\"IPSec tunnel established\",success,EU-West-GW,620,Always-on,0,GP-GW-EU,800004,0x8000000000000000,2026-11-28T14:22:15.456Z,pa-5220-01",
+    "1,2026/11/28 14:22:20,013101000123,GLOBALPROTECT,,2561,2026/11/28 14:22:20,vsys1,gateway-logout,logout,SAML,SSL,corp\\dave,US,LAPTOP-DAVE,203.0.113.55,,10.20.99.31,,host-0004,SN-LAP-04,6.2.3,Linux,\"Ubuntu 24.04\",1,\"User requested disconnect\",,\"Logout Succeeded\",success,US-East-GW,3600,User-logon,0,GP-GW-US,800005,0x8000000000000000,2026-11-28T14:22:20.567Z,pa-5220-01",
+    "1,2026/11/28 14:22:25,013101000123,GLOBALPROTECT,,2561,2026/11/28 14:22:25,vsys1,gateway-auth,login,MFA,,corp\\eve,DE,UNKNOWN-HOST,192.0.2.110,,0.0.0.0,,host-0005,SN-UNK-05,6.1.4,Windows,\"Windows 10\",1,\"MFA challenge rejected\",\"MFA denied\",\"Login Failed\",failure,EU-West-GW,310,User-logon,403,GP-GW-EU,800006,0x8000000000000000,2026-11-28T14:22:25.678Z,pa-5220-01",
+    "1,2026/11/28 14:22:30,013101000123,GLOBALPROTECT,,2561,2026/11/28 14:22:30,vsys1,portal-getconfig,config,SAML,,corp\\frank,US,LAPTOP-FRANK,203.0.113.120,,0.0.0.0,,host-0006,SN-LAP-06,6.2.3,Mac,\"macOS 15.1\",1,,,\"Config delivered\",success,US-East-Portal,180,User-logon,0,GP-Portal-US,800007,0x8000000000000000,2026-11-28T14:22:30.789Z,pa-5220-01"
+  ]
+}

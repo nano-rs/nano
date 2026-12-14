@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
+import { copyText } from '@/lib/clipboard';
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useUserPreferences } from '@/contexts/UserPreferencesContext';
@@ -384,9 +385,10 @@ export function SearchHub({
   }, [open, activeTab, fetchQueries, fetchCategories]);
 
   const handleCopy = async (query: string, id: number | string) => {
-    await navigator.clipboard.writeText(query);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+    if (await copyText(query)) {
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 2000);
+    }
   };
 
   const handleUse = (query: string, mode?: 'piped' | 'sql') => {

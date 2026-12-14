@@ -1,0 +1,22 @@
+{
+  "id": "microsoft_defender_edr_json",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Microsoft Defender EDR",
+  "description": "Enterprise endpoint os hypervisor telemetry (JSON) for Microsoft Defender EDR [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "samples": [
+    "{\"Timestamp\": \"2026-11-28T14:22:01.123Z\", \"DeviceId\": \"mde-dev-01\", \"DeviceName\": \"wks-alice.corp.example.com\", \"ActionType\": \"ProcessCreated\", \"FileName\": \"powershell.exe\", \"FolderPath\": \"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\", \"ProcessId\": 4120, \"ProcessCommandLine\": \"powershell.exe -NoP -Command Get-Process\", \"InitiatingProcessFileName\": \"cmd.exe\", \"InitiatingProcessId\": 1820, \"AccountName\": \"alice\", \"AccountDomain\": \"CORP\", \"SHA256\": \"4444444444444444444444444444444444444444444444444444444444444444\"}",
+    "{\"Timestamp\": \"2026-11-28T14:22:05.234Z\", \"DeviceId\": \"mde-dev-02\", \"DeviceName\": \"wks-diana.corp.example.com\", \"ActionType\": \"ProcessCreated\", \"FileName\": \"whoami.exe\", \"FolderPath\": \"C:\\\\Windows\\\\System32\\\\whoami.exe\", \"ProcessId\": 5192, \"ProcessCommandLine\": \"whoami.exe /priv\", \"InitiatingProcessFileName\": \"powershell.exe\", \"InitiatingProcessId\": 4800, \"AccountName\": \"diana\", \"AccountDomain\": \"CORP\", \"SHA256\": \"5555555555555555555555555555555555555555555555555555555555555555\"}",
+    "{\"Timestamp\": \"2026-11-28T14:22:10.345Z\", \"DeviceId\": \"mde-dev-03\", \"DeviceName\": \"wks-eve.corp.example.com\", \"ActionType\": \"ConnectionSuccess\", \"LocalIP\": \"10.20.8.41\", \"LocalPort\": 50100, \"RemoteIP\": \"203.0.113.199\", \"RemotePort\": 8080, \"RemoteUrl\": \"http://c2.example.net/beacon\", \"Protocol\": \"Tcp\", \"InitiatingProcessFileName\": \"rundll32.exe\", \"InitiatingProcessId\": 6102, \"AccountName\": \"eve\"}",
+    "{\"Timestamp\": \"2026-11-28T14:22:15.456Z\", \"DeviceId\": \"mde-dev-01\", \"DeviceName\": \"wks-alice.corp.example.com\", \"ActionType\": \"LogonSuccess\", \"AccountName\": \"alice\", \"AccountDomain\": \"CORP\", \"LogonType\": \"Interactive\", \"RemoteIP\": \"10.20.1.15\", \"Protocol\": \"Kerberos\"}",
+    "{\"Timestamp\": \"2026-11-28T14:22:20.567Z\", \"DeviceId\": \"mde-dev-02\", \"DeviceName\": \"wks-diana.corp.example.com\", \"ActionType\": \"FileCreated\", \"FileName\": \"dropper.exe\", \"FolderPath\": \"C:\\\\Users\\\\diana\\\\AppData\\\\Local\\\\Temp\\\\dropper.exe\", \"FileSize\": 65400, \"SHA256\": \"6666666666666666666666666666666666666666666666666666666666666666\", \"InitiatingProcessFileName\": \"powershell.exe\", \"AccountName\": \"diana\"}",
+    "{\"Timestamp\": \"2026-11-28T14:22:25.678Z\", \"DeviceId\": \"mde-dev-04\", \"DeviceName\": \"srv-db-01.corp.example.com\", \"ActionType\": \"LogonFailed\", \"AccountName\": \"admin\", \"AccountDomain\": \"CORP\", \"LogonType\": \"RemoteInteractive\", \"RemoteIP\": \"192.0.2.88\", \"FailureReason\": \"InvalidPassword\"}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "cis_albert_alert",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "CIS Albert Alerts",
+  "description": "Google SecOps [CIS_ALBERT_ALERT] (SYSLOG, JSON) — CIS Albert managed IDS Suricata-style alert syslog lines",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 15 17:00:05 albert-sensor01.corp.internal albert: [1:2034812:4] ET MALWARE Observed DNS Query to Suspected C2 Domain [Classification: A Network Trojan was detected] [Priority: 1] {UDP} 10.12.4.15:51822 -> 192.0.2.131:53",
+    "<132>Nov 16 17:08:18 albert-sensor01.corp.internal albert: [1:2029441:2] ET SCAN Potential SSH Brute Force Inbound [Classification: Attempted Administrator Privilege Gain] [Priority: 1] {TCP} 10.12.4.28:44192 -> 192.0.2.149:22",
+    "<132>Nov 17 17:16:31 albert-sensor01.corp.internal albert: [1:2031205:3] ET EXPLOIT Attempted HTTP Path Traversal [Classification: Web Application Attack] [Priority: 1] {TCP} 10.15.8.21:59014 -> 192.0.2.162:443",
+    "<132>Nov 18 17:24:44 albert-sensor01.corp.internal albert: [1:2027811:5] ET POLICY External IP Lookup Service Request [Classification: Potentially Bad Traffic] [Priority: 2] {TCP} 10.18.2.44:49120 -> 192.0.2.188:80",
+    "<132>Nov 19 17:32:57 albert-sensor01.corp.internal albert: [1:2038901:1] ET TROJAN Cobalt Strike Malleable C2 Beacon Activity [Classification: A Network Trojan was detected] [Priority: 1] {TCP} 10.22.5.14:52004 -> 192.0.2.201:8443",
+    "<132>Nov 15 17:40:11 albert-sensor01.corp.internal albert: [1:2024119:4] ET HUNTING Suspicious TLS Self-Signed Certificate Observed [Classification: Misc Activity] [Priority: 3] {TCP} 10.28.4.19:56411 -> 192.0.2.219:443",
+    "<132>Nov 16 17:48:24 albert-sensor01.corp.internal albert: [1:2036702:2] ET PHISHING Successful Generic Credential Phish POST [Classification: Attempted User Privilege Gain] [Priority: 1] {TCP} 10.30.1.22:60215 -> 198.51.100.19:443"
+  ]
+}

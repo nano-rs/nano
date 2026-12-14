@@ -1,0 +1,23 @@
+{
+  "id": "windows_dhcp_headless_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Windows DHCP",
+  "description": "Google SecOps [WINDOWS_DHCP] (CSV) — Windows DHCP Server headless audit CSV rows (DhcpSrvLog without file preamble)",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "10,11/28/26,14:22:01,Assign,10.20.14.101,wkstn-alice.corp.example.com,00155D010203,,39182041,0,,,,4D53465420352E30,MSFT 5.0,,,,0",
+    "11,11/28/26,14:22:07,Renew,10.20.14.102,wkstn-bob.corp.example.com,00155D010204,,39182042,0,,,,4D53465420352E30,MSFT 5.0,,,,0",
+    "12,11/28/26,14:22:13,Release,10.20.14.103,macbook-carol.corp.example.com,00155D010205,,39182043,0,,,,,,,,0",
+    "13,11/28/26,14:22:19,IP Address in Use,10.20.14.104,rogue-dev.corp.example.com,AABBCCDDEEFF,,39182044,0,,,,,,,,0",
+    "15,11/28/26,14:22:25,NACK,10.20.15.99,guest-mobile.corp.example.com,112233445566,,39182045,0,,,,,,,,0",
+    "30,11/28/26,14:22:31,DNS Update Request,10.20.14.105,wkstn-dave.corp.example.com,00155D010207,,39182046,0,,,,4D53465420352E30,MSFT 5.0,,,,0",
+    "31,11/28/26,14:22:37,DNS Update Failed,10.20.14.106,printer-hq02.corp.example.com,223344556677,,39182047,6,,,,,,,,9005"
+  ]
+}

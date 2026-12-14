@@ -5,7 +5,7 @@ use super::*;
 use serde_json::json;
 use uuid::Uuid;
 
-const ROOT: &str = "0123456789abcdef0123456789abcdef";
+const ROOT: &str = "k9mP4xQ7wR2nV8bL5tY1zC6jH3sF0dA8";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
 const THIRD: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
 
@@ -485,6 +485,7 @@ fn rotation_targets_cover_every_encrypted_column() {
         "webhooks.headers_encrypted",
         "webhooks.secret_encrypted",
         "agentlane_network.key_enc",
+        "vector_native_client_certs.ca_key_enc",
     ];
     let names: Vec<_> = rotation::TARGETS.iter().map(|t| t.name).collect();
     assert_eq!(names, expected);
@@ -596,19 +597,39 @@ fn v2_envelopes_sealed_by_earlier_crates_still_open() {
             ciphertext: s("ciphertext"),
             nonce: s("nonce"),
         };
-        let root = if active == "k1" { ROOT } else { OTHER };
+        // Fixture `k1` was originally sealed under the historical ASCII hex string
+        // (now flagged as a shipped public placeholder, so allowed only as a retired
+        // decrypt-only key alongside a non-public active key).
+        const FIXTURE_K1: &str = "0123456789abcdef0123456789abcdef";
+        let root = if active == "k1" { FIXTURE_K1 } else { OTHER };
         let key = derive(root.as_bytes(), &CredentialContext::new(scope, purpose, &row)).unwrap();
         assert_eq!(hex::encode(key.as_ref()), s("derived_key_hex"), "HKDF output moved: {f}");
 
-        // Opens under the ring whichever key is active now (the header names it).
-        for current in ["k1", "k2"] {
-            let svc = two_key_ring(current).with_context(scope, purpose, &row);
+        let fixture_ring = |active_id: &str| {
+            EncryptionService::from_config(
+                &json!({
+                    "version": 1,
+                    "active": active_id,
+                    "keys": [
+                        {"id": "k1", "key": STANDARD.encode(FIXTURE_K1)},
+                        {"id": "k2", "key": STANDARD.encode(OTHER)},
+                        {"id": "k3", "key": STANDARD.encode(THIRD)},
+                    ],
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+
+        // Opens under the ring whichever non-public key is active now (the header names it).
+        for current in ["k2", "k3"] {
+            let svc = fixture_ring(current).with_context(scope, purpose, &row);
             let (plain, id) = svc.decrypt_with_key_id(&sealed).unwrap();
             assert_eq!(plain, s("plaintext").as_bytes(), "{f}");
             assert_eq!(id, active);
         }
         // Still context-bound: another row must not open it.
-        let wrong = two_key_ring(&active).with_context(scope, purpose, "another-row");
+        let wrong = fixture_ring("k2").with_context(scope, purpose, "another-row");
         assert!(wrong.decrypt(&sealed).is_err());
     }
 }

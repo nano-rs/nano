@@ -1,0 +1,26 @@
+{
+  "id": "crushftp",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "CrushFTP",
+  "description": "Google SecOps [CRUSHFTP] (SYSLOG+KV) — CrushFTP managed file transfer key-value logs over syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4008,
+    4010,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 ftp01.corp.internal crushftp: timestamp=2026-11-15T19:00:05Z event=UPLOAD user=a.morgan src_ip=192.0.2.27 protocol=SFTP port=2222 path=/inbound/orders_20261115.csv bytes=48210 status=SUCCESS session_id=S99100",
+    "<134>Nov 16 19:06:18 ftp01.corp.internal crushftp: timestamp=2026-11-16T19:06:18Z event=DOWNLOAD user=b.patel src_ip=192.0.2.48 protocol=FTPS port=990 path=/outbound/settlement_04.pgp bytes=184220 status=SUCCESS session_id=S99101",
+    "<134>Nov 17 19:12:31 ftp01.corp.internal crushftp: timestamp=2026-11-17T19:12:31Z event=LOGIN user=c.rivera src_ip=192.0.2.63 protocol=SFTP port=2222 path=/ bytes=0 status=SUCCESS session_id=S99102",
+    "<134>Nov 18 19:18:44 ftp01.corp.internal crushftp: timestamp=2026-11-18T19:18:44Z event=LOGIN_FAILED user=d.kim src_ip=192.0.2.77 protocol=SFTP port=2222 path=/ bytes=0 status=FAILURE session_id=S99103",
+    "<134>Nov 19 19:24:57 ftp01.corp.internal crushftp: timestamp=2026-11-19T19:24:57Z event=DELETE user=e.vance src_ip=192.0.2.91 protocol=HTTPS port=443 path=/staging/temp_batch_01.zip bytes=0 status=SUCCESS session_id=S99104",
+    "<134>Nov 15 19:30:11 ftp01.corp.internal crushftp: timestamp=2026-11-15T19:30:11Z event=MKDIR user=f.okonkwo src_ip=192.0.2.104 protocol=SFTP port=2222 path=/inbound/2026-11-16 bytes=0 status=SUCCESS session_id=S99105",
+    "<134>Nov 16 19:36:24 ftp01.corp.internal crushftp: timestamp=2026-11-16T19:36:24Z event=UPLOAD user=g.chen src_ip=192.0.2.118 protocol=HTTPS port=443 path=/partner_drop/manifest.xml bytes=12490 status=DENIED session_id=S99106"
+  ]
+}

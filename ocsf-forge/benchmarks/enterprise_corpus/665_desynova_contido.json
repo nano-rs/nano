@@ -1,0 +1,23 @@
+{
+  "id": "desynova_contido",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Desynova Contido",
+  "description": "Google SecOps [DESYNOVA_CONTIDO] (SYSLOG + JSON) — Desynova Contido switch syslog+JSON telemetry events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 12:35:01 contido-sw01.corp.internal contido: {\"timestamp\": \"2026-11-15T12:35:01Z\", \"event\": \"PORT_AUTH\", \"device\": \"contido-sw01\", \"src_ip\": \"10.58.1.14\", \"dst_ip\": \"10.58.0.1\", \"port\": \"ge-0/0/14\", \"vlan\": 200, \"action\": \"ALLOW\", \"severity\": \"INFO\", \"user\": \"ops_user\"}",
+    "<134>Nov 15 12:35:29 contido-sw01.corp.internal contido: {\"timestamp\": \"2026-11-15T12:35:29Z\", \"event\": \"PORT_DENY\", \"device\": \"contido-sw01\", \"src_ip\": \"10.58.1.99\", \"dst_ip\": \"10.58.0.1\", \"port\": \"ge-0/0/18\", \"vlan\": 200, \"action\": \"DENY\", \"severity\": \"WARN\", \"user\": \"unknown\"}",
+    "<134>Nov 15 12:36:14 contido-sw01.corp.internal contido: {\"timestamp\": \"2026-11-15T12:36:14Z\", \"event\": \"CONFIG_UPDATE\", \"device\": \"contido-sw01\", \"src_ip\": \"10.10.2.30\", \"dst_ip\": \"10.58.0.1\", \"port\": \"mgmt0\", \"vlan\": 10, \"action\": \"ALLOW\", \"severity\": \"INFO\", \"user\": \"netadmin\"}",
+    "<134>Nov 15 12:36:48 contido-sw01.corp.internal contido: {\"timestamp\": \"2026-11-15T12:36:48Z\", \"event\": \"LINK_STATE\", \"device\": \"contido-sw01\", \"src_ip\": \"10.58.0.1\", \"dst_ip\": \"10.58.0.2\", \"port\": \"xe-0/1/0\", \"vlan\": 100, \"action\": \"UP\", \"severity\": \"INFO\", \"user\": \"system\"}",
+    "<134>Nov 15 12:37:22 contido-sw01.corp.internal contido: {\"timestamp\": \"2026-11-15T12:37:22Z\", \"event\": \"ACL_DROP\", \"device\": \"contido-sw01\", \"src_ip\": \"198.51.100.88\", \"dst_ip\": \"10.58.2.15\", \"port\": \"ge-0/0/1\", \"vlan\": 300, \"action\": \"DROP\", \"severity\": \"WARN\", \"user\": \"system\"}",
+    "<134>Nov 15 12:38:08 contido-sw01.corp.internal contido: {\"timestamp\": \"2026-11-15T12:38:08Z\", \"event\": \"SSH_LOGIN\", \"device\": \"contido-sw01\", \"src_ip\": \"10.10.2.31\", \"dst_ip\": \"10.58.0.1\", \"port\": \"mgmt0\", \"vlan\": 10, \"action\": \"ALLOW\", \"severity\": \"INFO\", \"user\": \"netops\"}",
+    "<134>Nov 15 12:38:45 contido-sw01.corp.internal contido: {\"timestamp\": \"2026-11-15T12:38:45Z\", \"event\": \"MAC_FLAP\", \"device\": \"contido-sw01\", \"src_ip\": \"10.58.1.44\", \"dst_ip\": \"10.58.0.1\", \"port\": \"ge-0/0/22\", \"vlan\": 200, \"action\": \"ALERT\", \"severity\": \"HIGH\", \"user\": \"system\"}"
+  ]
+}

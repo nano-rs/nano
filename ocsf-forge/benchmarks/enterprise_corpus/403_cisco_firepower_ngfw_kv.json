@@ -1,0 +1,23 @@
+{
+  "id": "cisco_firepower_ngfw_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Cisco Firepower NGFW",
+  "description": "Google SecOps [CISCO_FIREPOWER_FIREWALL] (SYSLOG + KV) — Cisco Firepower Threat Defense FTD %FTD-6-430002 colon-delimited syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ftd-edge-01 %FTD-6-430002: DeviceUUID: 11223344-5566-7788-99aa-bbccddeeff01, AccessControlRuleAction: Allow, SrcIP: 10.20.1.15, DstIP: 198.51.100.44, SrcPort: 51422, DstPort: 443, Protocol: tcp, IngressInterface: inside, EgressInterface: outside, AccessControlRuleName: Permit-Outbound-TLS, InitiatorBytes: 1420, ResponderBytes: 18420",
+    "<132>Nov 28 14:22:07 ftd-edge-01 %FTD-6-430002: DeviceUUID: 11223344-5566-7788-99aa-bbccddeeff01, AccessControlRuleAction: Block, SrcIP: 203.0.113.77, DstIP: 10.20.2.10, SrcPort: 49102, DstPort: 3389, Protocol: tcp, IngressInterface: outside, EgressInterface: dmz, AccessControlRuleName: Deny-External-RDP, InitiatorBytes: 60, ResponderBytes: 0",
+    "<134>Nov 28 14:22:13 ftd-edge-01 %FTD-6-430003: DeviceUUID: 11223344-5566-7788-99aa-bbccddeeff01, AccessControlRuleAction: Allow, SrcIP: 10.20.1.18, DstIP: 192.0.2.53, SrcPort: 53011, DstPort: 53, Protocol: udp, IngressInterface: inside, EgressInterface: outside, AccessControlRuleName: Permit-DNS, InitiatorBytes: 84, ResponderBytes: 248",
+    "<132>Nov 28 14:22:19 ftd-edge-02 %FTD-6-430002: DeviceUUID: 11223344-5566-7788-99aa-bbccddeeff02, AccessControlRuleAction: Block with reset, SrcIP: 10.20.8.41, DstIP: 203.0.113.199, SrcPort: 54812, DstPort: 4444, Protocol: tcp, IngressInterface: inside, EgressInterface: outside, AccessControlRuleName: Block-C2-SI, InitiatorBytes: 120, ResponderBytes: 0",
+    "<134>Nov 28 14:22:25 ftd-edge-02 %FTD-6-430003: DeviceUUID: 11223344-5566-7788-99aa-bbccddeeff02, AccessControlRuleAction: Allow, SrcIP: 10.20.3.12, DstIP: 10.20.9.10, SrcPort: 47210, DstPort: 5432, Protocol: tcp, IngressInterface: app-zone, EgressInterface: db-zone, AccessControlRuleName: App-To-Postgres, InitiatorBytes: 8420, ResponderBytes: 92100",
+    "<132>Nov 28 14:22:31 ftd-edge-01 %FTD-6-430002: DeviceUUID: 11223344-5566-7788-99aa-bbccddeeff01, AccessControlRuleAction: Block, SrcIP: 192.0.2.88, DstIP: 10.20.2.10, SrcPort: 55812, DstPort: 445, Protocol: tcp, IngressInterface: outside, EgressInterface: dmz, AccessControlRuleName: Default-Deny, InitiatorBytes: 52, ResponderBytes: 0",
+    "<134>Nov 28 14:22:38 ftd-edge-02 %FTD-6-430003: DeviceUUID: 11223344-5566-7788-99aa-bbccddeeff02, AccessControlRuleAction: Allow, SrcIP: 10.20.0.40, DstIP: 10.20.2.10, SrcPort: 50214, DstPort: 22, Protocol: tcp, IngressInterface: mgmt, EgressInterface: dmz, AccessControlRuleName: Admin-SSH, InitiatorBytes: 2840, ResponderBytes: 6410"
+  ]
+}

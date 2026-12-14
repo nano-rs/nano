@@ -1,0 +1,22 @@
+{
+  "id": "suricata_eve_json",
+  "category": "ids_ips_ndr",
+  "vendor": "Suricata Eve JSON",
+  "description": "Enterprise ids ips ndr telemetry (JSON) for Suricata Eve JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-28T14:22:01.123456+0000\", \"flow_id\": 1001001, \"in_iface\": \"eth0\", \"event_type\": \"alert\", \"src_ip\": \"10.20.8.41\", \"src_port\": 50100, \"dest_ip\": \"203.0.113.199\", \"dest_port\": 8080, \"proto\": \"TCP\", \"alert\": {\"action\": \"blocked\", \"gid\": 1, \"signature_id\": 2024364, \"rev\": 4, \"signature\": \"ET MALWARE Possible Cobalt Strike Beacon Activity\", \"category\": \"A Network Trojan was detected\", \"severity\": 1}, \"http\": {\"hostname\": \"c2.example.net\", \"url\": \"/beacon?id=42\", \"http_user_agent\": \"Mozilla/4.0\", \"http_method\": \"GET\", \"status\": 200}}",
+    "{\"timestamp\": \"2026-11-28T14:22:05.234567+0000\", \"flow_id\": 1001002, \"in_iface\": \"eth0\", \"event_type\": \"alert\", \"src_ip\": \"192.0.2.88\", \"src_port\": 48811, \"dest_ip\": \"198.51.100.12\", \"dest_port\": 443, \"proto\": \"TCP\", \"alert\": {\"action\": \"blocked\", \"gid\": 1, \"signature_id\": 2019401, \"rev\": 5, \"signature\": \"ET EXPLOIT Apache Log4j RCE Attempt\", \"category\": \"Attempted Administrator Privilege Gain\", \"severity\": 1}}",
+    "{\"timestamp\": \"2026-11-28T14:22:10.345678+0000\", \"flow_id\": 1001003, \"in_iface\": \"eth0\", \"event_type\": \"alert\", \"src_ip\": \"203.0.113.77\", \"src_port\": 44100, \"dest_ip\": \"198.51.100.10\", \"dest_port\": 22, \"proto\": \"TCP\", \"alert\": {\"action\": \"allowed\", \"gid\": 1, \"signature_id\": 2001219, \"rev\": 20, \"signature\": \"ET SCAN Potential SSH Scan\", \"category\": \"Attempted Information Leak\", \"severity\": 2}}",
+    "{\"timestamp\": \"2026-11-28T14:22:15.456789+0000\", \"flow_id\": 1001004, \"in_iface\": \"eth1\", \"event_type\": \"dns\", \"src_ip\": \"10.20.1.15\", \"src_port\": 53011, \"dest_ip\": \"192.0.2.53\", \"dest_port\": 53, \"proto\": \"UDP\", \"dns\": {\"type\": \"query\", \"id\": 41201, \"rrname\": \"api.example.com\", \"rrtype\": \"A\"}}",
+    "{\"timestamp\": \"2026-11-28T14:22:20.567890+0000\", \"flow_id\": 1001005, \"in_iface\": \"eth1\", \"event_type\": \"http\", \"src_ip\": \"10.20.1.18\", \"src_port\": 51499, \"dest_ip\": \"198.51.100.44\", \"dest_port\": 443, \"proto\": \"TCP\", \"http\": {\"hostname\": \"portal.example.com\", \"url\": \"/api/v1/upload\", \"http_user_agent\": \"Mozilla/5.0\", \"http_method\": \"POST\", \"protocol\": \"HTTP/1.1\", \"status\": 201, \"length\": 1024}}",
+    "{\"timestamp\": \"2026-11-28T14:22:25.678901+0000\", \"flow_id\": 1001006, \"in_iface\": \"eth1\", \"event_type\": \"alert\", \"src_ip\": \"10.20.5.33\", \"src_port\": 49880, \"dest_ip\": \"10.20.9.5\", \"dest_port\": 445, \"proto\": \"TCP\", \"alert\": {\"action\": \"blocked\", \"gid\": 1, \"signature_id\": 2024218, \"rev\": 2, \"signature\": \"ET EXPLOIT Possible ETERNALBLUE MS17-010 Echo Response\", \"category\": \"Attempted Administrator Privilege Gain\", \"severity\": 1}}"
+  ]
+}

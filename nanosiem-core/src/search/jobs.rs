@@ -702,13 +702,26 @@ impl RedisJobStore {
             }
         };
 
-        match redis::aio::ConnectionManager::new(client).await {
-            Ok(conn) => {
-                tracing::info!("RedisJobStore connected to {}", redis_url);
+        let redacted_url = redact_redis_url_for_log(redis_url);
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            redis::aio::ConnectionManager::new(client),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => {
+                tracing::info!("RedisJobStore connected to {}", redacted_url);
                 Some(Self { conn })
             }
-            Err(e) => {
-                tracing::warn!("RedisJobStore: failed to connect to {}: {}", redis_url, e);
+            Ok(Err(e)) => {
+                tracing::warn!("RedisJobStore: failed to connect to {}: {}", redacted_url, e);
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "RedisJobStore: timed out connecting to {} after 5s",
+                    redacted_url
+                );
                 None
             }
         }
@@ -717,6 +730,19 @@ impl RedisJobStore {
     fn job_key(job_id: &str) -> String {
         format!("search:job:{}", job_id)
     }
+}
+
+fn redact_redis_url_for_log(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, host_part)) => format!("{scheme}://***@{host_part}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
+impl RedisJobStore {
 
     fn user_index_key(user_id: &Uuid) -> String {
         format!("search:job:index:user:{}", user_id)

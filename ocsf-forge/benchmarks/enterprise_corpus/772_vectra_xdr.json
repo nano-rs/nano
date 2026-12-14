@@ -1,0 +1,23 @@
+{
+  "id": "vectra_xdr",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Vectra XDR",
+  "description": "Google SecOps [VECTRA_XDR] (JSON) — Vectra AI Platform (RUX/XDR) hybrid attack detection JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\": 904810, \"created_timestamp\": \"2026-11-15T23:55:01Z\", \"last_timestamp\": \"2026-11-15T23:55:06Z\", \"detection_category\": \"lateral\", \"detection_type\": \"Kerberos Brute Force\", \"state\": \"active\", \"urgency_score\": 84, \"src_ip\": \"10.14.5.77\", \"src_account\": \"rjohnson@corp.example\", \"dst_ip\": \"10.10.0.10\", \"dst_port\": 88, \"protocol\": \"TCP\", \"sensor_name\": \"vectra-brain01\", \"is_targeting_key_asset\": true}",
+    "{\"id\": 904811, \"created_timestamp\": \"2026-11-15T23:55:29Z\", \"last_timestamp\": \"2026-11-15T23:55:34Z\", \"detection_category\": \"command\", \"detection_type\": \"Hidden DNS Tunnel\", \"state\": \"active\", \"urgency_score\": 89, \"src_ip\": \"10.14.7.33\", \"src_account\": \"jdoe@corp.example\", \"dst_ip\": \"198.51.100.53\", \"dst_port\": 53, \"protocol\": \"UDP\", \"sensor_name\": \"vectra-brain01\", \"is_targeting_key_asset\": false}",
+    "{\"id\": 904812, \"created_timestamp\": \"2026-11-15T23:56:14Z\", \"last_timestamp\": \"2026-11-15T23:56:19Z\", \"detection_category\": \"exfiltration\", \"detection_type\": \"Unusual Cloud Storage Upload\", \"state\": \"active\", \"urgency_score\": 78, \"src_ip\": \"10.14.3.19\", \"src_account\": \"alvarez@corp.example\", \"dst_ip\": \"198.51.100.80\", \"dst_port\": 443, \"protocol\": \"TCP\", \"sensor_name\": \"vectra-brain01\", \"is_targeting_key_asset\": true}",
+    "{\"id\": 904813, \"created_timestamp\": \"2026-11-15T23:56:48Z\", \"last_timestamp\": \"2026-11-15T23:56:53Z\", \"detection_category\": \"reconnaissance\", \"detection_type\": \"Privileged Group Enumeration\", \"state\": \"active\", \"urgency_score\": 72, \"src_ip\": \"10.14.9.18\", \"src_account\": \"ekim@corp.example\", \"dst_ip\": \"10.10.0.10\", \"dst_port\": 389, \"protocol\": \"TCP\", \"sensor_name\": \"vectra-brain01\", \"is_targeting_key_asset\": true}",
+    "{\"id\": 904814, \"created_timestamp\": \"2026-11-15T23:57:22Z\", \"last_timestamp\": \"2026-11-15T23:57:27Z\", \"detection_category\": \"lateral\", \"detection_type\": \"Suspected Privilege Escalation\", \"state\": \"active\", \"urgency_score\": 91, \"src_ip\": \"10.14.4.18\", \"src_account\": \"mchen@corp.example\", \"dst_ip\": \"10.20.1.10\", \"dst_port\": 445, \"protocol\": \"TCP\", \"sensor_name\": \"vectra-brain01\", \"is_targeting_key_asset\": true}",
+    "{\"id\": 904815, \"created_timestamp\": \"2026-11-15T23:58:08Z\", \"last_timestamp\": \"2026-11-15T23:58:13Z\", \"detection_category\": \"command\", \"detection_type\": \"External C2 Beaconing\", \"state\": \"active\", \"urgency_score\": 94, \"src_ip\": \"10.14.6.32\", \"src_account\": \"svc_sync@corp.example\", \"dst_ip\": \"192.0.2.144\", \"dst_port\": 443, \"protocol\": \"TCP\", \"sensor_name\": \"vectra-brain01\", \"is_targeting_key_asset\": false}",
+    "{\"id\": 904816, \"created_timestamp\": \"2026-11-15T23:58:45Z\", \"last_timestamp\": \"2026-11-15T23:58:50Z\", \"detection_category\": \"lateral\", \"detection_type\": \"Suspicious Remote Execution\", \"state\": \"inactive\", \"urgency_score\": 64, \"src_ip\": \"10.14.2.50\", \"src_account\": \"netadmin@corp.example\", \"dst_ip\": \"10.20.2.15\", \"dst_port\": 5985, \"protocol\": \"TCP\", \"sensor_name\": \"vectra-brain01\", \"is_targeting_key_asset\": false}"
+  ]
+}

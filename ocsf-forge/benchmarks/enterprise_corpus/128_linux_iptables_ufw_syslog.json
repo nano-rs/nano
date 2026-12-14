@@ -1,0 +1,22 @@
+{
+  "id": "linux_iptables_ufw_syslog",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Linux Iptables Ufw",
+  "description": "Enterprise endpoint os hypervisor telemetry (KV) for Linux Iptables Ufw [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<4>Nov 28 14:22:01 fw-edge-01 kernel: [123456.789012] [UFW BLOCK] IN=eth0 OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:bb:08:00 SRC=203.0.113.77 DST=198.51.100.10 LEN=60 TOS=0x00 PREC=0x00 TTL=52 ID=41234 DF PROTO=TCP SPT=51422 DPT=443 WINDOW=64240 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:05 fw-edge-01 kernel: [123460.123456] [UFW ALLOW] IN=eth1 OUT=eth0 MAC=00:11:22:33:44:55:66:77:88:99:aa:cc:08:00 SRC=10.20.1.15 DST=198.51.100.44 LEN=52 TOS=0x00 PREC=0x00 TTL=63 ID=19201 DF PROTO=TCP SPT=54321 DPT=443 WINDOW=502 RES=0x00 ACK URGP=0",
+    "<4>Nov 28 14:22:10 fw-edge-01 kernel: [123465.234567] [UFW BLOCK] IN=eth0 OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:bb:08:00 SRC=192.0.2.88 DST=198.51.100.10 LEN=44 TOS=0x00 PREC=0x00 TTL=240 ID=54321 PROTO=TCP SPT=60012 DPT=22 WINDOW=1024 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:15 fw-edge-02 kernel: [223470.345678] [UFW BLOCK] IN=eth0 OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:dd:08:00 SRC=203.0.113.199 DST=198.51.100.12 LEN=76 TOS=0x00 PREC=0x00 TTL=55 ID=11223 DF PROTO=UDP SPT=51820 DPT=53 LEN=56",
+    "<4>Nov 28 14:22:20 fw-edge-02 kernel: [223475.456789] [UFW AUDIT] IN=eth1 OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:ee:08:00 SRC=10.20.5.33 DST=10.20.9.5 LEN=60 TOS=0x00 PREC=0x00 TTL=64 ID=33110 DF PROTO=TCP SPT=49880 DPT=445 WINDOW=64240 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:25 fw-edge-01 kernel: [123480.567890] [UFW BLOCK] IN=eth0 OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:bb:08:00 SRC=192.0.2.45 DST=198.51.100.10 LEN=84 TOS=0x00 PREC=0x00 TTL=48 ID=9812 DF PROTO=ICMP TYPE=8 CODE=0 ID=1234 SEQ=1"
+  ]
+}

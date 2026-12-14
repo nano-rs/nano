@@ -1,0 +1,25 @@
+{
+  "id": "kyriba",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Kyriba Treasury Management",
+  "description": "Google SecOps [KYRIBA] (CSV) — Kyriba Treasury Management headered CSV audit trail logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "Date,Time,UserCode,UserName,IPAddress,Module,Function,Action,Status,Entity,Reference,Details",
+    "2026-11-15,09:10:12,USR001,a.morgan,192.0.2.14,Payments,PaymentFactory,APPROVE_BATCH,SUCCESS,CORP_US,PAY-2026-991,\"Approved wire batch 14 items\"",
+    "2026-11-15,09:24:45,USR002,b.patel,192.0.2.27,Security,Login,SSO_LOGIN,SUCCESS,CORP_UK,SESS-4412,\"SAML assertion verified\"",
+    "2026-11-15,09:38:19,USR003,c.rivera,192.0.2.48,Cash,BankStatements,EXPORT_CSV,SUCCESS,CORP_US,STMT-8821,\"Exported BAI2 intraday feed\"",
+    "2026-11-15,09:51:03,USR004,d.kim,192.0.2.63,Admin,UserProfiles,ROLE_UPDATE,SUCCESS,CORP_APAC,PROF-219,\"Assigned Treasury Signer L2\"",
+    "2026-11-15,10:04:55,USR005,e.vance,192.0.2.77,Security,Login,MFA_VERIFY,FAILURE,CORP_EU,SESS-4488,\"Expired TOTP token\"",
+    "2026-11-15,10:19:30,USR006,f.okonkwo,192.0.2.91,Payments,Counterparties,BANK_ACCT_EDIT,PENDING_DUAL,CORP_US,CP-774,\"Updated IBAN awaiting second signoff\""
+  ]
+}

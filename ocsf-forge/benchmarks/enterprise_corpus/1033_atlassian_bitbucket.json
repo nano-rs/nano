@@ -1,0 +1,26 @@
+{
+  "id": "atlassian_bitbucket",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Atlassian Bitbucket",
+  "description": "Google SecOps [ATLASSIAN_BITBUCKET] (JSON, SYSLOG) — Atlassian Bitbucket Data Center / Cloud structured audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002,
+    3005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T17:00:05.042Z\",\"action\":\"Repository created\",\"category\":\"Repositories\",\"author\":{\"id\":1020,\"name\":\"a.morgan\",\"email\":\"a.morgan@corp.example\"},\"sourceAddress\":\"192.0.2.27\",\"affectedObjects\":[{\"name\":\"payments-api\",\"type\":\"REPOSITORY\"}],\"node\":\"bb-node01.corp.internal\",\"coverageLevel\":\"FULL\",\"method\":\"POST\"}",
+    "{\"timestamp\":\"2026-11-16T17:07:18.179Z\",\"action\":\"Branch permissions updated\",\"category\":\"Permissions\",\"author\":{\"id\":1021,\"name\":\"b.patel\",\"email\":\"b.patel@corp.example\"},\"sourceAddress\":\"192.0.2.48\",\"affectedObjects\":[{\"name\":\"main branch protection\",\"type\":\"USER\"}],\"node\":\"bb-node01.corp.internal\",\"coverageLevel\":\"FULL\",\"method\":\"PUT\"}",
+    "{\"timestamp\":\"2026-11-17T17:14:31.316Z\",\"action\":\"SSH key added\",\"category\":\"Authentication\",\"author\":{\"id\":1022,\"name\":\"c.rivera\",\"email\":\"c.rivera@corp.example\"},\"sourceAddress\":\"192.0.2.63\",\"affectedObjects\":[{\"name\":\"user-ed25519-key\",\"type\":\"USER\"}],\"node\":\"bb-node01.corp.internal\",\"coverageLevel\":\"FULL\",\"method\":\"POST\"}",
+    "{\"timestamp\":\"2026-11-18T17:21:44.453Z\",\"action\":\"Project admin permission granted\",\"category\":\"Permissions\",\"author\":{\"id\":1023,\"name\":\"d.kim\",\"email\":\"d.kim@corp.example\"},\"sourceAddress\":\"192.0.2.77\",\"affectedObjects\":[{\"name\":\"FINOPS\",\"type\":\"USER\"}],\"node\":\"bb-node01.corp.internal\",\"coverageLevel\":\"FULL\",\"method\":\"PUT\"}",
+    "{\"timestamp\":\"2026-11-19T17:28:57.590Z\",\"action\":\"User login failed\",\"category\":\"Authentication\",\"author\":{\"id\":1024,\"name\":\"e.vance\",\"email\":\"e.vance@corp.example\"},\"sourceAddress\":\"192.0.2.91\",\"affectedObjects\":[{\"name\":\"Bitbucket Web\",\"type\":\"USER\"}],\"node\":\"bb-node01.corp.internal\",\"coverageLevel\":\"FULL\",\"method\":\"POST\"}",
+    "{\"timestamp\":\"2026-11-15T17:35:11.727Z\",\"action\":\"Webhook created\",\"category\":\"Repositories\",\"author\":{\"id\":1025,\"name\":\"f.okonkwo\",\"email\":\"f.okonkwo@corp.example\"},\"sourceAddress\":\"192.0.2.104\",\"affectedObjects\":[{\"name\":\"ci-trigger-hook\",\"type\":\"REPOSITORY\"}],\"node\":\"bb-node01.corp.internal\",\"coverageLevel\":\"FULL\",\"method\":\"POST\"}",
+    "{\"timestamp\":\"2026-11-16T17:42:24.864Z\",\"action\":\"Personal access token created\",\"category\":\"Authentication\",\"author\":{\"id\":1026,\"name\":\"g.chen\",\"email\":\"g.chen@corp.example\"},\"sourceAddress\":\"192.0.2.118\",\"affectedObjects\":[{\"name\":\"readonly-sync-token\",\"type\":\"USER\"}],\"node\":\"bb-node01.corp.internal\",\"coverageLevel\":\"FULL\",\"method\":\"POST\"}"
+  ]
+}

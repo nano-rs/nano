@@ -1,0 +1,22 @@
+{
+  "id": "vmware_esxi_syslog",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Vmware ESXi Syslog",
+  "description": "Enterprise endpoint os hypervisor telemetry (Syslog prose) for Vmware ESXi Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 esxi-01.corp.example.com Hostd[263192]: [Originator@6876 sub=Vimsvc.ha-eventmgr opID=esxui-b0e6-6aa3 sid=528237a6] Event 1436 : User root@10.20.1.5 logged in as Mozilla/5.0",
+    "<132>Nov 28 14:22:05 esxi-01.corp.example.com Hostd[263192]: [Originator@6876 sub=Vimsvc.ha-eventmgr opID=esxui-b0e6-6aa4] Event 1437 : Cannot login root@192.0.2.88",
+    "<134>Nov 28 14:22:10 esxi-01.corp.example.com shell[1798020]: [root]: esxcli system settings encryption set --require-exec-installed-only=1",
+    "<134>Nov 28 14:22:15 esxi-01.corp.example.com sshd[210412]: Accepted keyboard-interactive/pam for root from 10.20.1.5 port 54321 ssh2",
+    "<134>Nov 28 14:22:20 esxi-02.corp.example.com vobd[209811]: [esx.audit.ssh.enabled] SSH access has been enabled on host esxi-02.corp.example.com",
+    "<134>Nov 28 14:22:25 esxi-01.corp.example.com Hostd[263192]: [Originator@6876 sub=Vimsvc.ha-eventmgr opID=esxui-b0e6-6aa9 sid=528237a6] Event 1440 : User root@10.20.1.5 logged out (login time: Saturday, 28 November, 2026 14:22:01)"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "arcsight_cef_custom_ext",
+  "category": "cat1_syslog_network",
+  "vendor": "ArcSight CEF",
+  "description": "CEF:0 events with syslog prefixes, escaped header pipes (\\|), escaped extension equals (\\=), cs1Label/cs1 and cn1Label/cn1 custom extensions, duser/suser, and mixed allow/block outcomes.",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "src_endpoint.port",
+    "dst_endpoint.port"
+  ],
+  "samples": [
+    "<134>Nov 27 12:00:01 cef-gw-01 CEF:0|AcmeSec|EdgeWall\\|v2|7.4|100|Outbound Connection Blocked|8|src=10.20.1.15 spt=51422 dst=198.51.100.44 dpt=443 proto=TCP act=blocked duser=alice cs1Label=PolicyName cs1=Block High Risk cn1Label=RiskScore cn1=92 rt=1764244801000 msg=Blocked\\|suspicious\\=flow",
+    "<134>Nov 27 12:00:05 cef-gw-01 CEF:0|AcmeSec|EdgeWall\\|v2|7.4|101|Outbound Connection Allowed|3|src=10.20.1.16 spt=51499 dst=198.51.100.12 dpt=443 proto=TCP act=allowed suser=bob cs1Label=PolicyName cs1=Corp HTTPS Egress cn1Label=RiskScore cn1=10 rt=1764244805000 in=4820 out=1240",
+    "<132>Nov 27 12:00:10 cef-gw-01 CEF:0|AcmeSec|EdgeWall\\|v2|7.4|102|Inbound SSH Scan Denied|9|src=203.0.113.77 spt=44100 dst=10.20.2.10 dpt=22 proto=TCP act=denied duser=root cs1Label=PolicyName cs1=External SSH Deny cn1Label=RiskScore cn1=95 rt=1764244810000 msg=Matched rule\\=EXT-22",
+    "<134>Nov 27 12:00:15 cef-gw-02 CEF:0|AcmeSec|EdgeWall\\|v2|7.4|101|DNS Egress Allowed|2|src=10.20.1.18 spt=53011 dst=192.0.2.53 dpt=53 proto=UDP act=allowed suser=charlie cs1Label=PolicyName cs1=DNS Resolver cn1Label=RiskScore cn1=5 rt=1764244815000 in=192 out=96",
+    "<132>Nov 27 12:00:22 cef-gw-02 CEF:0|AcmeSec|EdgeWall\\|v2|7.4|103|Lateral SMB Blocked|7|src=10.20.5.33 spt=49880 dst=10.20.9.5 dpt=445 proto=TCP act=blocked suser=diana duser=svc-file cs1Label=PolicyName cs1=Zero Trust East-West cn1Label=RiskScore cn1=84 rt=1764244822000",
+    "<134>Nov 27 12:00:30 cef-gw-01 CEF:0|AcmeSec|EdgeWall\\|v2|7.4|101|API Egress Allowed|3|src=10.20.1.25 spt=55210 dst=198.51.100.88 dpt=8443 proto=TCP act=allowed suser=svc-deploy cs1Label=PolicyName cs1=CI API Allow cn1Label=RiskScore cn1=12 rt=1764244830000 in=8192 out=2048",
+    "<132>Nov 27 12:00:40 cef-gw-01 CEF:0|AcmeSec|EdgeWall\\|v2|7.4|104|C2 Beacon Blocked|10|src=10.20.8.41 spt=50100 dst=203.0.113.199 dpt=8080 proto=TCP act=blocked suser=eve cs1Label=PolicyName cs1=TI Sinkhole cn1Label=RiskScore cn1=99 rt=1764244840000 msg=IOC match\\=beacon\\|high"
+  ]
+}

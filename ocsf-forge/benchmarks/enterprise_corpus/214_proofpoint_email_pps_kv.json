@@ -1,0 +1,23 @@
+{
+  "id": "proofpoint_email_pps_kv",
+  "category": "identity_pam_email_devops",
+  "vendor": "Proofpoint Email Pps",
+  "description": "Enterprise identity pam email devops telemetry (KV) for Proofpoint Email Pps [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "<22>Nov 28 14:22:01 pps-gw-01 filter_instance1[4120]: r=1234567 s=abc001 m=1 x=msg001 ts=2026-11-28T14:22:01Z ip=203.0.113.25 host=mail.vendor.example.org env_from=\"billing@vendor.example.org\" env_rcpt=\"alice@corp.example.com\" hdr_from=\"billing@vendor.example.org\" subject=\"Q4 Invoice Attached\" route=default_inbound action=continue rule=clean virus=none spam_score=2 size=18420",
+    "<22>Nov 28 14:22:05 pps-gw-01 filter_instance1[4120]: r=1234568 s=abc002 m=1 x=msg002 ts=2026-11-28T14:22:05Z ip=192.0.2.66 host=unknown env_from=\"bounce@phish.example.org\" env_rcpt=\"bob@corp.example.com\" hdr_from=\"it-helpdesk@phish.example.org\" subject=\"URGENT Password Reset\" route=default_inbound action=quarantine rule=phish_url virus=none spam_score=98 size=6120",
+    "<22>Nov 28 14:22:10 pps-gw-01 filter_instance1[4120]: r=1234569 s=abc003 m=1 x=msg003 ts=2026-11-28T14:22:10Z ip=203.0.113.88 host=mx.malware.example.net env_from=\"orders@malware.example.net\" env_rcpt=\"charlie@corp.example.com\" hdr_from=\"orders@malware.example.net\" subject=\"Wire Receipt\" route=default_inbound action=discard rule=av_malware virus=\"Trojan.Win64.Agent\" spam_score=100 size=94208",
+    "<22>Nov 28 14:22:15 pps-gw-02 filter_instance1[4122]: r=1234570 s=abc004 m=1 x=msg004 ts=2026-11-28T14:22:15Z ip=10.20.3.10 host=exch-01.corp.example.com env_from=\"dave@corp.example.com\" env_rcpt=\"partner@vendor.example.org\" hdr_from=\"dave@corp.example.com\" subject=\"Design Review\" route=default_outbound action=continue rule=clean virus=none spam_score=0 size=12800",
+    "<22>Nov 28 14:22:20 pps-gw-02 filter_instance1[4122]: r=1234571 s=abc005 m=1 x=msg005 ts=2026-11-28T14:22:20Z ip=203.0.113.140 host=unknown env_from=\"cfo@spoof.example.net\" env_rcpt=\"finance@corp.example.com\" hdr_from=\"cfo@corp.example.com\" subject=\"Urgent Wire Transfer\" route=default_inbound action=reject rule=dmarc_reject virus=none spam_score=95 size=3400",
+    "<22>Nov 28 14:22:25 pps-gw-01 filter_instance1[4120]: r=1234572 s=abc006 m=1 x=msg006 ts=2026-11-28T14:22:25Z ip=198.51.100.77 host=promo.bulk.example.net env_from=\"news@bulk.example.net\" env_rcpt=\"eve@corp.example.com\" hdr_from=\"news@bulk.example.net\" subject=\"Weekly Offers\" route=default_inbound action=continue rule=bulk_tag virus=none spam_score=55 size=24100",
+    "<22>Nov 28 14:22:30 pps-gw-01 filter_instance1[4120]: r=1234573 s=abc007 m=1 x=msg007 ts=2026-11-28T14:22:30Z ip=198.51.100.80 host=mail.partner.example.org env_from=\"hr@partner.example.org\" env_rcpt=\"frank@corp.example.com\" hdr_from=\"hr@partner.example.org\" subject=\"Onboarding Checklist\" route=default_inbound action=continue rule=clean virus=none spam_score=1 size=8912"
+  ]
+}

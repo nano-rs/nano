@@ -1,0 +1,24 @@
+{
+  "id": "zscaler_deception",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "ZScaler Deception",
+  "description": "Google SecOps [ZSCALER_DECEPTION] (SYSLOG+JSON) — Zscaler Deception decoy engagement syslog+JSON events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 16 00:00:01 zdec-admin01.corp.internal zscaler_deception: {\"timestamp\": \"2026-11-16T00:00:01Z\", \"event_id\": \"zdec-81020\", \"decoy_name\": \"SAP-ERP-DECOY01\", \"decoy_ip\": \"10.14.99.25\", \"attacker_ip\": \"10.14.6.41\", \"attacker_port\": 52910, \"decoy_port\": 22, \"protocol\": \"TCP\", \"threat_name\": \"SSH Decoy Credential Probe\", \"severity\": \"CRITICAL\", \"mitre_tactic\": \"Lateral Movement\", \"username\": \"root\", \"action\": \"ALERT\"}",
+    "<134>Nov 16 00:00:29 zdec-admin01.corp.internal zscaler_deception: {\"timestamp\": \"2026-11-16T00:00:29Z\", \"event_id\": \"zdec-81021\", \"decoy_name\": \"FS-FIN-DECOY02\", \"decoy_ip\": \"10.14.99.26\", \"attacker_ip\": \"10.14.3.19\", \"attacker_port\": 54120, \"decoy_port\": 445, \"protocol\": \"TCP\", \"threat_name\": \"SMB Decoy Share Access\", \"severity\": \"CRITICAL\", \"mitre_tactic\": \"Lateral Movement\", \"username\": \"corp\\\\alvarez\", \"action\": \"ALERT\"}",
+    "<134>Nov 16 00:01:14 zdec-admin01.corp.internal zscaler_deception: {\"timestamp\": \"2026-11-16T00:01:14Z\", \"event_id\": \"zdec-81022\", \"decoy_name\": \"AD-DC-DECOY03\", \"decoy_ip\": \"10.14.99.27\", \"attacker_ip\": \"10.14.9.18\", \"attacker_port\": 59011, \"decoy_port\": 389, \"protocol\": \"TCP\", \"threat_name\": \"Active Directory Lure Query\", \"severity\": \"HIGH\", \"mitre_tactic\": \"Discovery\", \"username\": \"corp\\\\ekim\", \"action\": \"ALERT\"}",
+    "<134>Nov 16 00:01:48 zdec-admin01.corp.internal zscaler_deception: {\"timestamp\": \"2026-11-16T00:01:48Z\", \"event_id\": \"zdec-81023\", \"decoy_name\": \"WEB-ADMIN-DECOY04\", \"decoy_ip\": \"10.14.99.28\", \"attacker_ip\": \"10.14.5.31\", \"attacker_port\": 51400, \"decoy_port\": 443, \"protocol\": \"TCP\", \"threat_name\": \"Web Admin Honey-Token Login\", \"severity\": \"CRITICAL\", \"mitre_tactic\": \"Credential Access\", \"username\": \"admin_lure\", \"action\": \"ALERT\"}",
+    "<134>Nov 16 00:02:22 zdec-admin01.corp.internal zscaler_deception: {\"timestamp\": \"2026-11-16T00:02:22Z\", \"event_id\": \"zdec-81024\", \"decoy_name\": \"DB-PROD-DECOY05\", \"decoy_ip\": \"10.14.99.29\", \"attacker_ip\": \"10.14.4.18\", \"attacker_port\": 52811, \"decoy_port\": 3306, \"protocol\": \"TCP\", \"threat_name\": \"MySQL Decoy Connection\", \"severity\": \"HIGH\", \"mitre_tactic\": \"Collection\", \"username\": \"db_backup_lure\", \"action\": \"ALERT\"}",
+    "<134>Nov 16 00:03:08 zdec-admin01.corp.internal zscaler_deception: {\"timestamp\": \"2026-11-16T00:03:08Z\", \"event_id\": \"zdec-81025\", \"decoy_name\": \"RDP-JUMP-DECOY06\", \"decoy_ip\": \"10.14.99.30\", \"attacker_ip\": \"10.14.8.15\", \"attacker_port\": 60211, \"decoy_port\": 3389, \"protocol\": \"TCP\", \"threat_name\": \"RDP Decoy Session Attempt\", \"severity\": \"CRITICAL\", \"mitre_tactic\": \"Lateral Movement\", \"username\": \"jump_admin\", \"action\": \"ALERT\"}",
+    "<134>Nov 16 00:03:45 zdec-admin01.corp.internal zscaler_deception: {\"timestamp\": \"2026-11-16T00:03:45Z\", \"event_id\": \"zdec-81026\", \"decoy_name\": \"K8S-API-DECOY07\", \"decoy_ip\": \"10.14.99.31\", \"attacker_ip\": \"10.14.7.33\", \"attacker_port\": 55410, \"decoy_port\": 6443, \"protocol\": \"TCP\", \"threat_name\": \"Kubernetes Token Lure Used\", \"severity\": \"CRITICAL\", \"mitre_tactic\": \"Privilege Escalation\", \"username\": \"svc_k8s_lure\", \"action\": \"ALERT\"}"
+  ]
+}

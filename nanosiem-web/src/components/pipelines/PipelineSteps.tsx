@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -589,7 +589,7 @@ export function PipelineStepSettings({
           onChange={(event) =>
             onChange({ ...step, condition: event.target.value })
           }
-          placeholder={'.event.action == "deny"'}
+          placeholder={'.activity_name == "Logon"'}
         />
       </PipelineField>
       <div className="border-t border-border" />
@@ -676,7 +676,7 @@ export function PipelineStepSettings({
           {number('maxEvents', 'Maximum events per group')}
           {number('timeoutSec', 'Flush timeout (seconds)', 1, 5)}
           <PipelineNotice title="Stateful preview">
-            Preview starts with empty state and flushes partial groups at the end of the sample. Production flushes at the event limit or idle timeout, per Vector instance. Push and cloud pull inputs are grouped separately.
+            Preview starts with empty state and flushes partial groups at the end of the sample. Production flushes at the event limit or idle timeout, per ingest node. Push and cloud pull inputs are grouped separately.
           </PipelineNotice>
         </>
       )}
@@ -720,7 +720,7 @@ export function PipelineStepSettings({
         <>
           {fields('fields', 'Comparison fields')}
           {number('cacheEvents', 'Maximum cached events', 1, 5000)}
-          <p className="text-[10.5px] text-muted-foreground">Up to 5,000 cached signatures per Vector instance; clears on restart. Push and cloud pull inputs dedupe separately.</p>
+          <p className="text-[10.5px] text-muted-foreground">Up to 5,000 cached signatures per ingest node; clears on restart. Push and cloud pull inputs dedupe separately.</p>
           {'ttlSec' in config && <Button disabled={readOnly} className="h-7 text-[11px]" onClick={() => { const native = { ...config }; delete native.ttlSec; onChange({ ...step, config: native }); }}>Use native LRU cache and remove prototype TTL</Button>}
         </>
       )}
@@ -740,13 +740,13 @@ export function PipelineStepSettings({
         </>
       )}
       {step.kind !== 'vrl' && supported && (
-        <PipelineField label={['dedupe', 'combine', 'route', 'lookup'].includes(step.kind) ? 'Illustrative Vector configuration' : 'Illustrative VRL'} hint="The server compiles the exact program at publication.">
+        <PipelineField label={['dedupe', 'combine', 'route', 'lookup'].includes(step.kind) ? 'Illustrative pipeline configuration' : 'Illustrative VRL'} hint="The server compiles the exact program at publication.">
           <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all border border-border p-2 font-mono text-[10.5px]">{generated}</pre>
         </PipelineField>
       )}
       {step.kind === 'vrl' && (
         <PipelineField
-          label="Vector Remap Language"
+          label="VRL expression"
           hint="Compiled and validated by the server."
         >
           <VrlEditor
@@ -775,8 +775,19 @@ function JsonConfigField({
   disabled: boolean;
   onChange: (value: unknown) => void;
 }) {
-  const [text, setText] = useState(JSON.stringify(value ?? [], null, 2));
+  const serialized = JSON.stringify(value ?? [], null, 2);
+  const [text, setText] = useState(serialized);
   const [error, setError] = useState<string | null>(null);
+  const lastEmittedRef = useRef<string>(serialized);
+
+  useEffect(() => {
+    if (serialized !== lastEmittedRef.current) {
+      lastEmittedRef.current = serialized;
+      setText(serialized);
+      setError(null);
+    }
+  }, [serialized]);
+
   return (
     <PipelineField label={label} hint="JSON configuration">
       <Textarea
@@ -787,6 +798,7 @@ function JsonConfigField({
           setText(event.target.value);
           try {
             const parsed: unknown = JSON.parse(event.target.value);
+            lastEmittedRef.current = JSON.stringify(parsed ?? [], null, 2);
             onChange(parsed);
             setError(null);
           } catch {

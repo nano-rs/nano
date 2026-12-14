@@ -1,0 +1,26 @@
+{
+  "id": "soti_mobicontrol",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "SOTI MobiControl",
+  "description": "Google SecOps [SOTI_MOBICONTROL] (SYSLOG) — SOTI MobiControl enterprise mobile device management syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    5001,
+    5002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:00:05 soti01.corp.internal MobiControl: 2026-11-15T18:00:05Z Severity=Info Category=Device Action=\"Policy Applied\" DeviceName=\"WH-Scanner-019\" DeviceId=\"MC-88410\" Platform=Android User=a.morgan SrcIP=10.28.4.19 Result=Success",
+    "<134>Nov 16 18:13:18 soti01.corp.internal MobiControl: 2026-11-16T18:13:18Z Severity=Warning Category=Compliance Action=\"Root Detected\" DeviceName=\"Field-Tab-044\" DeviceId=\"MC-88411\" Platform=Android User=b.patel SrcIP=10.30.1.22 Result=Quarantined",
+    "<134>Nov 17 18:26:31 soti01.corp.internal MobiControl: 2026-11-17T18:26:31Z Severity=Info Category=Enrollment Action=\"Device Enrolled\" DeviceName=\"iPhone-Sales-12\" DeviceId=\"MC-88412\" Platform=iOS User=c.rivera SrcIP=10.34.2.55 Result=Success",
+    "<134>Nov 18 18:39:44 soti01.corp.internal MobiControl: 2026-11-18T18:39:44Z Severity=Info Category=RemoteControl Action=\"Session Started\" DeviceName=\"Kiosk-Store-08\" DeviceId=\"MC-88413\" Platform=Windows User=d.kim SrcIP=10.40.8.23 Result=Success",
+    "<134>Nov 19 18:52:57 soti01.corp.internal MobiControl: 2026-11-19T18:52:57Z Severity=Warning Category=Security Action=\"Passcode Failed 5x\" DeviceName=\"iPad-Exec-03\" DeviceId=\"MC-88414\" Platform=iOS User=e.vance SrcIP=10.44.2.18 Result=Locked",
+    "<134>Nov 15 18:06:11 soti01.corp.internal MobiControl: 2026-11-15T18:06:11Z Severity=Info Category=AppCatalog Action=\"App Installed\" DeviceName=\"WH-Scanner-022\" DeviceId=\"MC-88415\" Platform=Android User=f.okonkwo SrcIP=10.50.2.14 Result=Success",
+    "<134>Nov 16 18:19:24 soti01.corp.internal MobiControl: 2026-11-16T18:19:24Z Severity=Info Category=Device Action=\"Device Wiped\" DeviceName=\"Field-Tab-011\" DeviceId=\"MC-88416\" Platform=Android User=g.chen SrcIP=10.60.4.12 Result=Success"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "postfix_mail",
+  "category": "gsec_w7_email_sec",
+  "vendor": "PostFix Mail",
+  "description": "Google SecOps [POSTFIX_MAIL] (SYSLOG) — Postfix MTA RFC 3164 syslog SMTP receive, relay, delivery, and reject logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<22>Nov 15 09:55:00 mx01.corp.internal postfix/smtpd[4218]: connect from mail.vendor-co.example[203.0.113.10]",
+    "<22>Nov 15 09:56:00 mx01.corp.internal postfix/smtpd[4218]: 9A4B210041: client=mail.vendor-co.example[203.0.113.10]",
+    "<22>Nov 15 09:57:00 mx01.corp.internal postfix/qmgr[1104]: 9A4B210041: from=<partner@vendor-co.example>, size=24120, nrcpt=1 (queue active)",
+    "<22>Nov 15 09:58:00 mx01.corp.internal postfix/smtp[4290]: 9A4B210041: to=<alice@corp.example>, relay=exch01.corp.internal[10.10.5.10]:25, delay=0.42, dsn=2.0.0, status=sent (250 2.0.0 OK)",
+    "<22>Nov 15 10:00:00 mx01.corp.internal postfix/smtpd[4301]: NOQUEUE: reject: RCPT from bad-relay.example[203.0.113.24]: 554 5.7.1 <bob@corp.example>: Relay access denied; from=<ceo-urgent@spoof-mail.example> to=<bob@corp.example> proto=ESMTP",
+    "<22>Nov 15 10:02:00 mx01.corp.internal postfix/smtp[4315]: B7C1920088: to=<billing@invoice-portal.example>, relay=mx.invoice-portal.example[203.0.113.38]:25, delay=1.18, dsn=4.4.1, status=deferred (connection timed out)",
+    "<22>Nov 15 10:04:00 mx01.corp.internal postfix/smtpd[4320]: disconnect from mail.vendor-co.example[203.0.113.10] ehlo=2 starttls=1 mail=1 rcpt=1 data=1 quit=1 commands=7"
+  ]
+}

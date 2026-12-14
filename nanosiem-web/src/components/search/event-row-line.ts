@@ -122,6 +122,9 @@ export function eventDetailEntries(
 ): [string, unknown][] {
   const out: [string, unknown][] = [];
   for (const [k, v] of Object.entries(event)) {
+    // Engine plumbing (`_match_*`, `_nano_*`, `_first_seen`, `_last_seen`) is
+    // not an event field; the drawer surfaces the useful ones as summaries.
+    if (k.startsWith('_')) continue;
     if (isInternalHelperColumn(k)) continue;
     if ((v === null || typeof v !== 'object') && isRawRowDefault(v, k)) continue;
     if (isOcsf && isOcsfInapplicableDefault(k, v, event)) continue;

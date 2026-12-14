@@ -1,0 +1,22 @@
+{
+  "id": "keycloak_audit_syslog",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Keycloak Audit Syslog",
+  "description": "Enterprise identity sso pam directory telemetry (KV) for Keycloak Audit Syslog [wave3]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 sso-kc-01 keycloak[2401]: INFO  [org.keycloak.events] (executor-thread-10) type=LOGIN, realmId=corp, clientId=portal-oidc, userId=u-1001, ipAddress=203.0.113.15, auth_method=openid-connect, auth_type=code, username=alice",
+    "<132>Nov 28 14:22:05 sso-kc-01 keycloak[2401]: WARN  [org.keycloak.events] (executor-thread-12) type=LOGIN_ERROR, realmId=corp, clientId=vpn-oidc, userId=u-1002, ipAddress=203.0.113.77, error=invalid_user_credentials, auth_method=openid-connect, username=bob",
+    "<134>Nov 28 14:22:10 sso-kc-01 keycloak[2401]: INFO  [org.keycloak.events] (executor-thread-14) type=CODE_TO_TOKEN, realmId=corp, clientId=portal-oidc, userId=u-1001, ipAddress=203.0.113.15, token_id=tok-9901, grant_type=authorization_code",
+    "<132>Nov 28 14:22:15 sso-kc-01 keycloak[2401]: WARN  [org.keycloak.events] (executor-thread-15) type=LOGIN_ERROR, realmId=master, clientId=security-admin-console, userId=null, ipAddress=192.0.2.88, error=user_not_found, username=admin",
+    "<134>Nov 28 14:22:20 sso-kc-01 keycloak[2401]: INFO  [org.keycloak.events] (executor-thread-11) operationType=CREATE, realmId=corp, authRealmId=master, authClientId=admin-cli, authUserId=adm-01, authIpAddress=10.20.0.15, resourceType=CLIENT_ROLE_MAPPING, resourcePath=users/u-1003/role-mappings",
+    "<134>Nov 28 14:22:25 sso-kc-01 keycloak[2401]: INFO  [org.keycloak.events] (executor-thread-18) type=LOGOUT, realmId=corp, clientId=portal-oidc, userId=u-1004, ipAddress=10.20.1.25, session_id=sess-4120"
+  ]
+}

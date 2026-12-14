@@ -1,0 +1,22 @@
+{
+  "id": "wazuh_ossec_alert_json",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Wazuh Ossec Alert",
+  "description": "Enterprise endpoint os hypervisor telemetry (JSON) for Wazuh Ossec Alert [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-28T14:22:01.123+0000\", \"rule\": {\"level\": 10, \"description\": \"sshd: Multiple authentication failures.\", \"id\": \"5763\", \"mitre\": {\"id\": [\"T1110\"], \"tactic\": [\"Credential Access\"], \"technique\": [\"Brute Force\"]}, \"groups\": [\"syslog\", \"sshd\", \"authentication_failures\"]}, \"agent\": {\"id\": \"001\", \"name\": \"bastion-01.corp.example.com\", \"ip\": \"10.20.2.10\"}, \"manager\": {\"name\": \"wazuh-mgr-01\"}, \"data\": {\"srcip\": \"203.0.113.77\", \"srcport\": \"44100\", \"dstuser\": \"root\"}, \"decoder\": {\"name\": \"sshd\"}, \"location\": \"/var/log/auth.log\", \"full_log\": \"Nov 28 14:22:01 bastion-01 sshd[14205]: Failed password for root from 203.0.113.77 port 44100 ssh2\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:05.234+0000\", \"rule\": {\"level\": 12, \"description\": \"Integrity checksum changed on /etc/passwd\", \"id\": \"550\", \"mitre\": {\"id\": [\"T1565.001\"], \"tactic\": [\"Impact\"]}, \"groups\": [\"ossec\", \"syscheck\"]}, \"agent\": {\"id\": \"002\", \"name\": \"app-01.corp.example.com\", \"ip\": \"10.20.3.12\"}, \"manager\": {\"name\": \"wazuh-mgr-01\"}, \"syscheck\": {\"path\": \"/etc/passwd\", \"event\": \"modified\", \"sha256_after\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"decoder\": {\"name\": \"syscheck_integrity_changed\"}, \"location\": \"syscheck\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:10.345+0000\", \"rule\": {\"level\": 11, \"description\": \"Web server SQL injection attempt\", \"id\": \"31103\", \"mitre\": {\"id\": [\"T1190\"], \"tactic\": [\"Initial Access\"]}, \"groups\": [\"web\", \"accesslog\", \"attack\", \"sql_injection\"]}, \"agent\": {\"id\": \"003\", \"name\": \"web-01.corp.example.com\", \"ip\": \"198.51.100.10\"}, \"manager\": {\"name\": \"wazuh-mgr-01\"}, \"data\": {\"srcip\": \"192.0.2.88\", \"url\": \"/api/v1/login?user=admin' OR 1=1--\", \"id\": \"403\"}, \"decoder\": {\"name\": \"web-accesslog\"}, \"location\": \"/var/log/nginx/access.log\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:15.456+0000\", \"rule\": {\"level\": 9, \"description\": \"User executed sudo command as root\", \"id\": \"5402\", \"mitre\": {\"id\": [\"T1548.003\"], \"tactic\": [\"Privilege Escalation\"]}, \"groups\": [\"syslog\", \"sudo\"]}, \"agent\": {\"id\": \"001\", \"name\": \"bastion-01.corp.example.com\", \"ip\": \"10.20.2.10\"}, \"manager\": {\"name\": \"wazuh-mgr-01\"}, \"data\": {\"srcuser\": \"alice\", \"dstuser\": \"root\", \"command\": \"/usr/bin/systemctl restart nginx\"}, \"decoder\": {\"name\": \"sudo\"}, \"location\": \"/var/log/auth.log\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:20.567+0000\", \"rule\": {\"level\": 12, \"description\": \"Rootcheck: Trojaned version of file /usr/bin/ls detected\", \"id\": \"510\", \"mitre\": {\"id\": [\"T1014\"], \"tactic\": [\"Defense Evasion\"]}, \"groups\": [\"ossec\", \"rootcheck\"]}, \"agent\": {\"id\": \"004\", \"name\": \"db-01.corp.example.com\", \"ip\": \"10.20.9.20\"}, \"manager\": {\"name\": \"wazuh-mgr-01\"}, \"data\": {\"title\": \"Trojaned file detected\"}, \"decoder\": {\"name\": \"rootcheck\"}, \"location\": \"rootcheck\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:25.678+0000\", \"rule\": {\"level\": 8, \"description\": \"Windows Defender detected malware\", \"id\": \"62123\", \"mitre\": {\"id\": [\"T1204\"], \"tactic\": [\"Execution\"]}, \"groups\": [\"windows\", \"windows_defender\"]}, \"agent\": {\"id\": \"005\", \"name\": \"wks-bob.corp.example.com\", \"ip\": \"10.20.1.16\"}, \"manager\": {\"name\": \"wazuh-mgr-01\"}, \"data\": {\"win\": {\"system\": {\"eventID\": \"1116\"}, \"eventdata\": {\"threatName\": \"Trojan:Win32/Wacatac.B!ml\", \"path\": \"C:\\\\Users\\\\bob\\\\Downloads\\\\dropper.exe\"}}}, \"decoder\": {\"name\": \"windows_eventchannel\"}, \"location\": \"EventChannel\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "ibm_cics_mainframe_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "IBM CICS",
+  "description": "Google SecOps [IBM_CICS] (LEEF) — IBM CICS Transaction Server z/OS SMF 110 LEEF 2.0 audit events",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 zos-cics-01.corp.example.com LEEF:2.0|IBM|CICS|6.1|CICS_TXN_EXEC|0x09|devTime=Nov 28 2026 14:22:01\tusrName=FINOPS1\tsrc=10.20.3.14\tapplId=CICSPRD1\ttranId=CEMN\tprogram=DFHEMTP\tresource=PAYROLL.VSAM\taction=READ\tresult=SUCCESS\trespCode=0\tsystemId=LPAR2",
+    "<132>Nov 28 14:22:07 zos-cics-01.corp.example.com LEEF:2.0|IBM|CICS|6.1|CICS_SEC_VIOL|0x09|devTime=Nov 28 2026 14:22:07\tusrName=EVE05\tsrc=10.20.8.41\tapplId=CICSPRD1\ttranId=CEMT\tprogram=DFHEMTA\tresource=MASTER.TERM\taction=UPDATE\tresult=NOTAUTH\trespCode=70\tsystemId=LPAR2",
+    "<134>Nov 28 14:22:13 zos-cics-01.corp.example.com LEEF:2.0|IBM|CICS|6.1|CICS_FILE_UPD|0x09|devTime=Nov 28 2026 14:22:13\tusrName=ALICE01\tsrc=10.20.1.15\tapplId=CICSPRD1\ttranId=FIN1\tprogram=FINLEDGR\tresource=LEDGER.KSDS\taction=WRITE\tresult=SUCCESS\trespCode=0\tsystemId=LPAR2",
+    "<134>Nov 28 14:22:19 zos-cics-02.corp.example.com LEEF:2.0|IBM|CICS|6.1|CICS_RES_DEF|0x09|devTime=Nov 28 2026 14:22:19\tusrName=CICSADM\tsrc=10.20.0.40\tapplId=CICSPRD2\ttranId=CEDA\tprogram=DFHEDAP\tresource=CSD.GROUP.FIN\taction=INSTALL\tresult=SUCCESS\trespCode=0\tsystemId=LPAR3",
+    "<134>Nov 28 14:22:25 zos-cics-02.corp.example.com LEEF:2.0|IBM|CICS|6.1|CICS_TXN_EXEC|0x09|devTime=Nov 28 2026 14:22:25\tusrName=BOB02\tsrc=10.20.2.21\tapplId=CICSPRD2\ttranId=INQ2\tprogram=CUSTINFO\tresource=CUST.VSAM\taction=READ\tresult=SUCCESS\trespCode=0\tsystemId=LPAR3",
+    "<132>Nov 28 14:22:31 zos-cics-01.corp.example.com LEEF:2.0|IBM|CICS|6.1|CICS_SIGNON_FAIL|0x09|devTime=Nov 28 2026 14:22:31\tusrName=UNKNOWN1\tsrc=192.0.2.88\tapplId=CICSPRD1\ttranId=CESN\tprogram=DFHSNP\tresource=TERMINAL.T04\taction=SIGNON\tresult=FAILED\trespCode=70\tsystemId=LPAR2",
+    "<134>Nov 28 14:22:38 zos-cics-01.corp.example.com LEEF:2.0|IBM|CICS|6.1|CICS_TXN_EXEC|0x09|devTime=Nov 28 2026 14:22:38\tusrName=CAROL03\tsrc=10.20.1.18\tapplId=CICSPRD1\ttranId=PAY4\tprogram=PAYBATCH\tresource=SETTLE.VSAM\taction=DELETE\tresult=SUCCESS\trespCode=0\tsystemId=LPAR2"
+  ]
+}

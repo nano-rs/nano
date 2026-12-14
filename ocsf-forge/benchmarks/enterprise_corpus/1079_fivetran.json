@@ -1,0 +1,24 @@
+{
+  "id": "fivetran",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Fivetran",
+  "description": "Google SecOps [FIVETRAN] (JSON) — Fivetran Log Service ELT pipeline and administrative audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"created\":\"2026-11-15T20:00:05.042Z\",\"event\":\"INFO\",\"message_event\":\"sync_start\",\"connector_id\":\"conn_4410\",\"connector_type\":\"salesforce\",\"connector_name\":\"sf_prod_crm\",\"sync_id\":\"f3e6cdd2-9e29-48d5-ae31-4076b61c41fa\",\"actor_email\":\"a.morgan@corp.example\",\"source_ip\":\"192.0.2.48\",\"status\":\"SUCCESS\",\"message_data\":{\"details\":\"Scheduled incremental sync started\"}}",
+    "{\"created\":\"2026-11-16T20:07:18.179Z\",\"event\":\"INFO\",\"message_event\":\"sync_end\",\"connector_id\":\"conn_4411\",\"connector_type\":\"salesforce\",\"connector_name\":\"sf_prod_crm\",\"sync_id\":\"38d278e3-c4e4-4525-a473-0abe6cd130d3\",\"actor_email\":\"b.patel@corp.example\",\"source_ip\":\"192.0.2.63\",\"status\":\"SUCCESS\",\"message_data\":{\"details\":\"Synced 4820 rows across 14 tables\"}}",
+    "{\"created\":\"2026-11-17T20:14:31.316Z\",\"event\":\"INFO\",\"message_event\":\"edit_connector\",\"connector_id\":\"conn_4412\",\"connector_type\":\"postgres\",\"connector_name\":\"pg_orders_prod\",\"sync_id\":\"db0b063c-0636-4287-a1e2-2dbaeb0ec232\",\"actor_email\":\"c.rivera@corp.example\",\"source_ip\":\"192.0.2.77\",\"status\":\"SUCCESS\",\"message_data\":{\"details\":\"Updated sync frequency to 15 minutes\"}}",
+    "{\"created\":\"2026-11-18T20:21:44.453Z\",\"event\":\"INFO\",\"message_event\":\"create_user\",\"connector_id\":\"conn_4413\",\"connector_type\":\"account\",\"connector_name\":\"fivetran_console\",\"sync_id\":\"25960a4e-6af6-44ea-aa13-fc7affae3b45\",\"actor_email\":\"d.kim@corp.example\",\"source_ip\":\"192.0.2.91\",\"status\":\"SUCCESS\",\"message_data\":{\"details\":\"Invited analytics engineer to destination\"}}",
+    "{\"created\":\"2026-11-19T20:28:57.590Z\",\"event\":\"INFO\",\"message_event\":\"schema_change\",\"connector_id\":\"conn_4414\",\"connector_type\":\"snowflake\",\"connector_name\":\"dw_analytics\",\"sync_id\":\"ca67dd55-ae74-4582-ac1a-cd9f57d45217\",\"actor_email\":\"e.vance@corp.example\",\"source_ip\":\"192.0.2.104\",\"status\":\"SUCCESS\",\"message_data\":{\"details\":\"Added column customer_tier to dim_accounts\"}}",
+    "{\"created\":\"2026-11-15T20:35:11.727Z\",\"event\":\"WARNING\",\"message_event\":\"connection_failure\",\"connector_id\":\"conn_4415\",\"connector_type\":\"netsuite\",\"connector_name\":\"ns_finance\",\"sync_id\":\"d37441ed-82cb-4245-a3fb-be97769d1974\",\"actor_email\":\"f.okonkwo@corp.example\",\"source_ip\":\"192.0.2.118\",\"status\":\"FAILURE\",\"message_data\":{\"details\":\"OAuth token expired during extract\"}}",
+    "{\"created\":\"2026-11-16T20:42:24.864Z\",\"event\":\"INFO\",\"message_event\":\"delete_connector\",\"connector_id\":\"conn_4416\",\"connector_type\":\"s3\",\"connector_name\":\"s3_legacy_drops\",\"sync_id\":\"2366bb96-5538-4cd2-ae51-6f3508854e2b\",\"actor_email\":\"g.chen@corp.example\",\"source_ip\":\"192.0.2.131\",\"status\":\"SUCCESS\",\"message_data\":{\"details\":\"Removed deprecated S3 staging connector\"}}"
+  ]
+}

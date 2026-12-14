@@ -1,0 +1,26 @@
+{
+  "id": "sap_sast",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "SAP SAST Suite",
+  "description": "Google SecOps [SAP_SAST] (SYSLOG) — Pathlock / SAP SAST Suite syslog SAP security radar, hardening, and ABAP SAST alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2003,
+    2001,
+    3005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 16 16:00:11 sap-sast01.corp.internal SAP_SAST: timestamp=2026-11-16T16:00:11Z system=PRD client=100 module=SecurityRadar severity=HIGH rule_id=SAST-IAM-012 rule_name=\"Critical Authorization Profile SAP_ALL Assigned\" actor=BASIS_ADM target_user=DEV_CONTRACTOR1 src_ip=10.22.5.41 tcode=SU01 action=ALERT detail=\"Privileged profile SAP_ALL granted outside approved change window\"",
+    "<134>Nov 16 16:08:29 sap-sast01.corp.internal SAP_SAST: timestamp=2026-11-16T16:08:29Z system=PRD client=100 module=SecurityRadar severity=CRITICAL rule_id=SAST-RFC-004 rule_name=\"Unrestricted External RFC Callback Attempt\" actor=RFC_EXT_02 target_user=SYSTEM src_ip=10.35.9.88 tcode=SM59 action=BLOCKED detail=\"RFC destination attempted unapproved OS command invocation\"",
+    "<134>Nov 16 16:16:44 sap-sast01.corp.internal SAP_SAST: timestamp=2026-11-16T16:16:44Z system=PRD client=100 module=SystemHardening severity=HIGH rule_id=SAST-CFG-021 rule_name=\"Insecure Login Parameter login/no_automatic_user_sapstar\" actor=SAP_BASIS target_user=SAP* src_ip=10.10.2.15 tcode=RZ10 action=ALERT detail=\"Default SAP* emergency logon parameter disabled\"",
+    "<134>Nov 16 16:25:05 sap-sast01.corp.internal SAP_SAST: timestamp=2026-11-16T16:25:05Z system=ECC client=200 module=CodeScanning severity=HIGH rule_id=SAST-ABAP-088 rule_name=\"SQL Injection in Custom Z_FIN_REPORT Program\" actor=ABAP_DEV04 target_user=Z_FIN_REPORT src_ip=10.20.4.32 tcode=SE38 action=FINDING detail=\"Dynamic WHERE clause built from unsanitized user input\"",
+    "<134>Nov 16 16:33:19 sap-sast01.corp.internal SAP_SAST: timestamp=2026-11-16T16:33:19Z system=PRD client=100 module=SecurityRadar severity=CRITICAL rule_id=SAST-DBG-009 rule_name=\"Production ABAP Debugger Field Value Modification\" actor=SUP_ENG01 target_user=PAYROLL_RUN src_ip=10.24.3.18 tcode=SE80 action=ALERT detail=\"Variable value altered in production debugger session\"",
+    "<134>Nov 16 16:41:52 sap-sast01.corp.internal SAP_SAST: timestamp=2026-11-16T16:41:52Z system=PRD client=100 module=AuthorizationCheck severity=MEDIUM rule_id=SAST-SOD-033 rule_name=\"Segregation of Duties Conflict Create Vendor and Pay\" actor=FIN_MGR02 target_user=AP_CLERK07 src_ip=10.24.1.44 tcode=PFCG action=FINDING detail=\"User assigned conflicting FK01 and F110 authorizations\"",
+    "<134>Nov 16 16:50:08 sap-sast01.corp.internal SAP_SAST: timestamp=2026-11-16T16:50:08Z system=PRD client=100 module=SecurityRadar severity=HIGH rule_id=SAST-TBL-017 rule_name=\"Direct Table Edit on T000 Client Table\" actor=BASIS_ADM target_user=T000 src_ip=10.10.2.15 tcode=SE16N action=ALERT detail=\"Production client opened for direct repository changes\""
+  ]
+}

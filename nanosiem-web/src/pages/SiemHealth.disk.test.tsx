@@ -28,7 +28,7 @@ const report: DiskHealthReport = {
     { component: 'postgres', name: 'database', used_bytes: 10, level: 'unknown', detail: 'database 10 B' },
     {
       component: 'vector_buffer',
-      host: 'vector-0',
+      host: 'ingest-0',
       name: 'disk_buffers',
       total_bytes: 100,
       used_bytes: 10,
@@ -41,11 +41,37 @@ const report: DiskHealthReport = {
 };
 
 test('lists each volume with usage, level and the probe notes', () => {
-  render(<DiskPanel disk={report} />);
+  const { container } = render(<DiskPanel disk={report} />);
   expect(screen.getByText('1 volume at or above 80%')).toBeTruthy();
+  expect(screen.getByText('nano/spool')).toBeTruthy();
   expect(screen.getByText('93.0%')).toBeTruthy();
   expect(screen.getByText('unknown')).toBeTruthy();
   expect(screen.getByText('10.0%')).toBeTruthy();
-  expect(screen.getByText('Vector buffers')).toBeTruthy();
+  expect(screen.getByText('Ingest buffers')).toBeTruthy();
   expect(screen.getByText('PostgreSQL free space is not visible over SQL.')).toBeTruthy();
+  expect(container.textContent).not.toMatch(/ClickHouse|Vector/i);
+});
+
+test('renders nano/spool disk component volumes cleanly', () => {
+  const nsReport: DiskHealthReport = {
+    ...report,
+    status: 'ok',
+    notes: [],
+    volumes: [
+      {
+        component: 'nanostore',
+        name: 'nano/spool',
+        total_bytes: 1000,
+        used_bytes: 250,
+        free_bytes: 750,
+        usage_fraction: 0.25,
+        level: 'ok',
+        detail: '25.0% used (nano/spool: 250 B across 1 segments, WAL 0 B)',
+      },
+    ],
+  };
+  const { container } = render(<DiskPanel disk={nsReport} />);
+  expect(screen.getAllByText('nano/spool').length).toBeGreaterThanOrEqual(1);
+  expect(screen.getByText('25.0%')).toBeTruthy();
+  expect(container.textContent).not.toMatch(/ClickHouse|Vector|nanostore/i);
 });

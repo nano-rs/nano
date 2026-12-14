@@ -1,0 +1,25 @@
+{
+  "id": "proofpoint_web_browser_isolation",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Proofpoint Web Browser Isolation",
+  "description": "Google SecOps [PROOFPOINT_WEB_BROWSER_ISOLATION] (JSON) — Proofpoint Browser Isolation JSON remote web rendering and DLP control logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T11:10:00Z\",\"event_id\":\"wbi-8801\",\"user\":\"alice@corp.example\",\"client_ip\":\"198.51.100.11\",\"url\":\"https://docs-external.example/report.pdf\",\"domain\":\"docs-external.example\",\"category\":\"Business\",\"action\":\"ISOLATE_READ_ONLY\",\"file_action\":\"DOWNLOAD_BLOCKED\",\"risk_level\":\"medium\",\"session_id\":\"wbi-s-101\"}",
+    "{\"timestamp\":\"2026-11-15T11:14:00Z\",\"event_id\":\"wbi-8802\",\"user\":\"bob@corp.example\",\"client_ip\":\"198.51.100.12\",\"url\":\"https://login-check.example/sso\",\"domain\":\"login-check.example\",\"category\":\"Phishing\",\"action\":\"BLOCK\",\"file_action\":\"NONE\",\"risk_level\":\"high\",\"session_id\":\"wbi-s-102\"}",
+    "{\"timestamp\":\"2026-11-15T11:18:00Z\",\"event_id\":\"wbi-8803\",\"user\":\"carol@corp.example\",\"client_ip\":\"198.51.100.13\",\"url\":\"https://webmail-free.example/inbox\",\"domain\":\"webmail-free.example\",\"category\":\"Webmail\",\"action\":\"ISOLATE_NO_UPLOAD\",\"file_action\":\"UPLOAD_BLOCKED\",\"risk_level\":\"medium\",\"session_id\":\"wbi-s-103\"}",
+    "{\"timestamp\":\"2026-11-15T11:22:00Z\",\"event_id\":\"wbi-8804\",\"user\":\"dave@corp.example\",\"client_ip\":\"198.51.100.14\",\"url\":\"https://news-portal.example/tech\",\"domain\":\"news-portal.example\",\"category\":\"News\",\"action\":\"ISOLATE\",\"file_action\":\"ALLOW\",\"risk_level\":\"low\",\"session_id\":\"wbi-s-104\"}",
+    "{\"timestamp\":\"2026-11-15T11:26:00Z\",\"event_id\":\"wbi-8805\",\"user\":\"eve@corp.example\",\"client_ip\":\"198.51.100.15\",\"url\":\"https://file-drop.example/share\",\"domain\":\"file-drop.example\",\"category\":\"FileSharing\",\"action\":\"ISOLATE_SANITIZE\",\"file_action\":\"CDR_SANITIZED\",\"risk_level\":\"medium\",\"session_id\":\"wbi-s-105\"}",
+    "{\"timestamp\":\"2026-11-15T11:30:00Z\",\"event_id\":\"wbi-8806\",\"user\":\"frank@corp.example\",\"client_ip\":\"198.51.100.16\",\"url\":\"https://unclassified-site.example/app\",\"domain\":\"unclassified-site.example\",\"category\":\"Uncategorized\",\"action\":\"ISOLATE_READ_ONLY\",\"file_action\":\"CLIPBOARD_BLOCKED\",\"risk_level\":\"high\",\"session_id\":\"wbi-s-106\"}",
+    "{\"timestamp\":\"2026-11-15T11:34:00Z\",\"event_id\":\"wbi-8807\",\"user\":\"grace@corp.example\",\"client_ip\":\"198.51.100.17\",\"url\":\"https://partner-wiki.example/docs\",\"domain\":\"partner-wiki.example\",\"category\":\"Technology\",\"action\":\"ISOLATE\",\"file_action\":\"ALLOW\",\"risk_level\":\"low\",\"session_id\":\"wbi-s-107\"}"
+  ]
+}

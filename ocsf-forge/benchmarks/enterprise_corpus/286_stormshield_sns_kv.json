@@ -1,0 +1,22 @@
+{
+  "id": "stormshield_sns_kv",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Stormshield Sns KV",
+  "description": "Enterprise network firewall sase routing telemetry (KV) for Stormshield Sns KV [wave3]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 sns-hq-01 id=firewall time=\"2026-11-28 14:22:01\" fw=\"sns-hq-01\" tz=+0000 startime=\"2026-11-28 14:22:00\" pri=5 confid=01 slotlevel=2 ruleid=14 rulename=\"Allow_HTTPS\" srcif=\"Ethernet1\" srcifname=\"in\" ipproto=tcp dstif=\"Ethernet0\" dstifname=\"out\" proto=https src=10.20.1.15 srcport=51422 dst=198.51.100.44 dstport=443 sent=1840 rcvd=9200 duration=0.45 action=pass logtype=\"connection\"",
+    "<132>Nov 28 14:22:05 sns-hq-01 id=firewall time=\"2026-11-28 14:22:05\" fw=\"sns-hq-01\" tz=+0000 startime=\"2026-11-28 14:22:05\" pri=3 confid=01 slotlevel=2 ruleid=2 rulename=\"Drop_WAN_SSH\" srcif=\"Ethernet0\" srcifname=\"out\" ipproto=tcp dstif=\"Ethernet2\" dstifname=\"dmz\" proto=ssh src=203.0.113.77 srcport=48210 dst=198.51.100.12 dstport=22 sent=60 rcvd=0 duration=0.00 action=block logtype=\"filter\"",
+    "<134>Nov 28 14:22:10 sns-hq-01 id=firewall time=\"2026-11-28 14:22:10\" fw=\"sns-hq-01\" tz=+0000 startime=\"2026-11-28 14:22:09\" pri=5 confid=01 slotlevel=2 ruleid=22 rulename=\"Allow_DB\" srcif=\"Ethernet1\" srcifname=\"in\" ipproto=tcp dstif=\"Ethernet3\" dstifname=\"db\" proto=postgresql src=10.20.3.12 srcport=47210 dst=10.20.9.20 dstport=5432 sent=8192 rcvd=49152 duration=1.12 action=pass logtype=\"connection\"",
+    "<132>Nov 28 14:22:15 sns-hq-01 id=firewall time=\"2026-11-28 14:22:15\" fw=\"sns-hq-01\" tz=+0000 startime=\"2026-11-28 14:22:15\" pri=2 confid=01 slotlevel=2 ruleid=5 rulename=\"IPS_Block_C2\" srcif=\"Ethernet1\" srcifname=\"in\" ipproto=tcp dstif=\"Ethernet0\" dstifname=\"out\" proto=http src=10.20.5.33 srcport=50100 dst=203.0.113.199 dstport=8080 sent=120 rcvd=0 duration=0.00 action=block msg=\"HTTP C2 Beacon\" logtype=\"alarm\"",
+    "<134>Nov 28 14:22:20 sns-hq-01 id=firewall time=\"2026-11-28 14:22:20\" fw=\"sns-hq-01\" tz=+0000 startime=\"2026-11-28 14:22:20\" pri=5 confid=01 slotlevel=2 ruleid=10 rulename=\"Allow_DNS\" srcif=\"Ethernet1\" srcifname=\"in\" ipproto=udp dstif=\"Ethernet0\" dstifname=\"out\" proto=dns src=10.20.1.18 srcport=53011 dst=192.0.2.53 dstport=53 sent=76 rcvd=184 duration=0.02 action=pass logtype=\"connection\"",
+    "<132>Nov 28 14:22:25 sns-hq-01 id=firewall time=\"2026-11-28 14:22:25\" fw=\"sns-hq-01\" tz=+0000 startime=\"2026-11-28 14:22:25\" pri=3 confid=01 slotlevel=2 ruleid=3 rulename=\"Drop_SMB\" srcif=\"Ethernet1\" srcifname=\"in\" ipproto=tcp dstif=\"Ethernet3\" dstifname=\"db\" proto=smb src=10.20.5.33 srcport=49880 dst=10.20.9.5 dstport=445 sent=60 rcvd=0 duration=0.00 action=block logtype=\"filter\""
+  ]
+}

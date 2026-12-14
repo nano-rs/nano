@@ -3,8 +3,13 @@
 /**
  * First-Run Setup Page
  * 
- * Provides a setup wizard for initial system configuration.
- * Creates the first admin account and optionally configures OIDC.
+ * Creates the first admin account. Renders inside the shared
+ * `AuthSplitShell` so first run looks like `/login` in every theme.
+ *
+ * e2e contract (tests/e2e/ui/driver.mjs `first_run_setup`): field ids
+ * `#setupToken` (only when required), `#name`, `#email`, `#password`,
+ * `#confirmPassword`; submit button name "Create Admin Account"; success
+ * heading "Setup Complete!" then a redirect to /login.
  * 
  * Requirements: 13.1, 13.2, 13.3
  * - 13.1: Display setup wizard when no users exist
@@ -12,16 +17,22 @@
  * - 13.3: Optionally allow configuring an OIDC provider
  */
 
-import { useState, FormEvent, useEffect } from 'react';
+import { useState, FormEvent, useEffect, useRef, type ChangeEvent, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Mail, Lock, User, KeyRound, CircleAlert, CircleCheck, ChevronRight } from 'lucide-react';
+import { Check, CircleCheck, Eye, EyeOff } from 'lucide-react';
+import { AuthSplitShell } from '@/components/auth/AuthSplitShell';
+import {
+  AUTH_FOCUS,
+  AUTH_INPUT,
+  AUTH_LABEL,
+  AUTH_PRIMARY_BUTTON,
+  InlineError,
+  StepHeader,
+} from '@/components/auth/auth-ui';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Logo } from '@/components/ui/logo';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { PASSWORD_MAX_BYTES, PASSWORD_MIN_BYTES, unmetPasswordRequirements } from '@/lib/password';
+import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
@@ -33,8 +44,76 @@ interface SetupStatus {
   setup_token_required?: boolean;
 }
 
+const SHELL_PROPS = {
+  themeTestId: 'setup-theme',
+  contentClassName: 'max-w-[420px]',
+  footer: 'This account will have full administrative access to nano.',
+  heroTitle: 'Welcome to nano.',
+  heroSubtitle: 'Create your initial administrator account to secure this deployment.',
+} as const;
+
+function Field({
+  id,
+  label,
+  children,
+  hint,
+  hintId,
+}: {
+  id: string;
+  label: ReactNode;
+  children: ReactNode;
+  hint?: ReactNode;
+  /** When set, the hint is wrapped in an element with this id for `aria-describedby`. */
+  hintId?: string;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <label htmlFor={id} className={AUTH_LABEL}>
+        {label}
+      </label>
+      {children}
+      {hint && hintId ? <div id={hintId}>{hint}</div> : hint}
+    </div>
+  );
+}
+
+function RevealToggle({ shown, onToggle, what }: { shown: boolean; onToggle: () => void; what: string }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-label={shown ? `Hide ${what}` : `Show ${what}`}
+      aria-pressed={shown}
+      className={cn(
+        'absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-muted-foreground hover:text-foreground',
+        AUTH_FOCUS,
+      )}
+    >
+      {shown ? (
+        <EyeOff className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+      ) : (
+        <Eye className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+      )}
+    </button>
+  );
+}
+
+function Hint({ ok, children }: { ok: boolean; children: ReactNode }) {
+  return (
+    <p className={cn('flex items-center gap-1.5 text-[11.5px]', ok ? 'text-[var(--success)]' : 'text-destructive')}>
+      {ok ? (
+        <Check className="h-3 w-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+      ) : (
+        <span aria-hidden="true" className="h-1 w-1 shrink-0 rounded-full bg-destructive" />
+      )}
+      {children}
+    </p>
+  );
+}
+
 export function Setup() {
   const navigate = useNavigate();
+  useDocumentTitle('Setup');
   
   // Form state
   const [email, setEmail] = useState('');
@@ -49,17 +128,25 @@ export function Setup() {
   const [isCheckingStatus, setIsCheckingStatus] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   
   // Password validation state
   const [passwordErrors, setPasswordErrors] = useState<string[]>([]);
+  // Synchronous single-flight guard: two Enter presses in the same tick both
+  // see `isSubmitting === false` before React re-renders.
+  const submitInFlightRef = useRef(false);
 
   // Check setup status on mount
   useEffect(() => {
+    let cancelled = false;
     const checkStatus = async () => {
       try {
         const response = await fetch(`${API_BASE_URL}/api/setup/status`);
+        if (cancelled) return;
         if (response.ok) {
           const status: SetupStatus = await response.json();
+          if (cancelled) return;
           if (status.initialized || status.has_users) {
             // System already initialized, redirect to login
             navigate('/login', { replace: true });
@@ -69,12 +156,23 @@ export function Setup() {
       } catch {
         // If we can't check status, show the setup form anyway
       } finally {
-        setIsCheckingStatus(false);
+        if (!cancelled) setIsCheckingStatus(false);
       }
     };
 
-    checkStatus();
+    void checkStatus();
+    return () => {
+      cancelled = true;
+    };
   }, [navigate]);
+
+  // After a successful setup, redirect to sign in. The timer is cleared on
+  // unmount so a navigation away never fires a stale redirect.
+  useEffect(() => {
+    if (!success) return;
+    const id = window.setTimeout(() => navigate('/login', { replace: true }), 2000);
+    return () => window.clearTimeout(id);
+  }, [success, navigate]);
 
   // Validate password on change. NAN-2361 / NAN-4902: the shared mirror of
   // the server policy (auth/password.rs). The old hand-rolled checks used a
@@ -83,13 +181,15 @@ export function Setup() {
     setPasswordErrors(password.length > 0 ? unmetPasswordRequirements(password) : []);
   }, [password]);
 
-  // Clear error when inputs change
-  useEffect(() => {
+  // Editing any field clears a stale submit error.
+  const onFieldChange = (setter: (value: string) => void) => (e: ChangeEvent<HTMLInputElement>) => {
+    setter(e.target.value);
     if (error) setError(null);
-  }, [email, name, password, confirmPassword, setupToken]);
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || submitInFlightRef.current) return;
     setError(null);
 
     // Validate inputs
@@ -123,6 +223,7 @@ export function Setup() {
       return;
     }
 
+    submitInFlightRef.current = true;
     setIsSubmitting(true);
 
     try {
@@ -143,15 +244,12 @@ export function Setup() {
         throw new Error(errorBody.message || errorBody.error || 'Setup failed');
       }
 
+      // The success effect owns the delayed redirect to /login.
       setSuccess(true);
-      
-      // Redirect to login after a short delay
-      setTimeout(() => {
-        navigate('/login', { replace: true });
-      }, 2000);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'An unexpected error occurred');
     } finally {
+      submitInFlightRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -159,217 +257,194 @@ export function Setup() {
   // Show loading while checking status
   if (isCheckingStatus) {
     return (
-      <div className="min-h-screen bg-background flex items-center justify-center">
-        <LoadingIcon className="w-8 h-8 text-primary" />
-      </div>
+      <AuthSplitShell {...SHELL_PROPS}>
+        <div className="flex items-center gap-2 text-[12px] text-muted-foreground" role="status">
+          <LoadingIcon className="h-3.5 w-3.5" />
+          Checking setup status…
+        </div>
+      </AuthSplitShell>
     );
   }
 
   // Show success message
   if (success) {
     return (
-      <div className="min-h-screen bg-background flex flex-col items-center justify-center p-4">
-        <div className="w-full max-w-md text-center">
-          <div className="inline-flex items-center justify-center w-16 h-16 bg-green-600 rounded-2xl mb-4">
-            <CircleCheck className="w-10 h-10 text-foreground" />
-          </div>
-          <h1 className="text-2xl font-bold text-foreground mb-2">Setup Complete!</h1>
-          <p className="text-muted-foreground mb-4">
-            Your admin account has been created. Redirecting to login...
-          </p>
-          <LoadingIcon className="w-6 h-6 text-primary mx-auto" />
+      <AuthSplitShell {...SHELL_PROPS}>
+        <div className="flex flex-col items-start gap-4" role="status">
+          <span className="flex h-10 w-10 items-center justify-center rounded-full border border-border bg-[var(--card-2)] text-[var(--success)]">
+            <CircleCheck className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
+          </span>
+          <StepHeader
+            title="Setup Complete!"
+            subtitle="Your admin account has been created. Redirecting to sign in…"
+          />
+          <LoadingIcon className="h-4 w-4 text-primary" />
         </div>
-      </div>
+      </AuthSplitShell>
     );
   }
 
-  return (
-    <div className="min-h-screen bg-background flex flex-col items-center justify-center p-4">
-      <div className="w-full max-w-md">
-        {/* Logo and Title */}
-        <div className="text-center mb-8">
-          <Logo className="w-16 h-16 mx-auto mb-4" size="small" />
-          <h1 className="text-2xl text-foreground">Welcome to <span className="font-light" style={{ fontFamily: 'Comfortaa, sans-serif' }}>nano</span></h1>
-          <p className="text-muted-foreground mt-2">Let's set up your admin account</p>
-        </div>
+  const passwordsMatch = password === confirmPassword;
+  const passwordInvalid = password.length > 0 && passwordErrors.length > 0;
+  const confirmInvalid = confirmPassword.length > 0 && !passwordsMatch;
+  const showPasswordHint = password.length > 0;
+  const showConfirmHint = confirmPassword.length > 0 && (!passwordsMatch || password.length > 0);
 
-        {/* Error Alert */}
+  return (
+    <AuthSplitShell {...SHELL_PROPS}>
+      <form onSubmit={handleSubmit} className="flex flex-col gap-5">
+        <StepHeader title="Set up your admin account" subtitle="This is the first account on this deployment." />
+
         {error && (
-          <Alert className="mb-6 bg-red-500/10 border-red-500/20">
-            <CircleAlert className="h-4 w-4 text-red-500" />
-            <AlertDescription className="text-red-200">
-              {error}
-            </AlertDescription>
-          </Alert>
+          <InlineError>
+            <span>{error}</span>
+          </InlineError>
         )}
 
-        {/* Setup Card */}
-        <div className="bg-card rounded-2xl border border-border p-8">
-          <form onSubmit={handleSubmit} className="space-y-6">
-            {/* Setup token (NAN-5237): only when the server requires one */}
-            {setupTokenRequired && (
-              <div className="space-y-2">
-                <Label htmlFor="setupToken" className="text-foreground">
-                  Setup token
-                </Label>
-                <div className="relative">
-                  <KeyRound className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground" />
-                  <Input
-                    id="setupToken"
-                    type="password"
-                    value={setupToken}
-                    onChange={(e) => setSetupToken(e.target.value)}
-                    className="pl-10 font-mono bg-background border-border text-foreground placeholder:text-muted-foreground focus:border-blue-500"
-                    disabled={isSubmitting}
-                    autoComplete="off"
-                    spellCheck={false}
-                    autoFocus
-                  />
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  The installer printed this <Term id="setup-token">setup token</Term>. It is also saved as <span className="font-mono">NANO_SETUP_TOKEN</span> in the <span className="font-mono">.env</span> file in the install folder.
-                </p>
+        {/* Setup token (NAN-5237): only when the server requires one */}
+        {setupTokenRequired && (
+          <Field
+            id="setupToken"
+            label="Setup token"
+            hint={
+              <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+                The installer printed this <Term id="setup-token">setup token</Term>. It is also saved as{' '}
+                <span className="font-mono">NANO_SETUP_TOKEN</span> in the <span className="font-mono">.env</span>{' '}
+                file in the install folder.
+              </p>
+            }
+          >
+            <input
+              id="setupToken"
+              type="password"
+              value={setupToken}
+              onChange={onFieldChange(setSetupToken)}
+              className={cn(AUTH_INPUT, 'font-mono')}
+              disabled={isSubmitting}
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+            />
+          </Field>
+        )}
+
+        <Field id="name" label="Full Name">
+          <input
+            id="name"
+            type="text"
+            placeholder="Admin User"
+            value={name}
+            onChange={onFieldChange(setName)}
+            className={AUTH_INPUT}
+            disabled={isSubmitting}
+            autoComplete="name"
+            autoFocus={!setupTokenRequired}
+          />
+        </Field>
+
+        <Field id="email" label="Email Address">
+          <input
+            id="email"
+            type="email"
+            placeholder="admin@example.com"
+            value={email}
+            onChange={onFieldChange(setEmail)}
+            className={AUTH_INPUT}
+            disabled={isSubmitting}
+            autoComplete="email"
+            spellCheck={false}
+            autoCapitalize="off"
+          />
+        </Field>
+
+        <Field
+          id="password"
+          label="Password"
+          hintId="setup-password-hint"
+          hint={
+            password.length > 0 &&
+            (passwordErrors.length > 0 ? (
+              <div className="flex flex-col gap-1" data-testid="setup-password-requirements">
+                <p className="text-[11.5px] text-muted-foreground">Password requirements:</p>
+                {passwordErrors.map((err, i) => (
+                  <Hint key={i} ok={false}>
+                    {err}
+                  </Hint>
+                ))}
               </div>
-            )}
+            ) : (
+              <Hint ok>Password meets all requirements</Hint>
+            ))
+          }
+        >
+          <div className="relative">
+            <input
+              id="password"
+              type={showPassword ? 'text' : 'password'}
+              placeholder="••••••••••••"
+              value={password}
+              onChange={onFieldChange(setPassword)}
+              className={cn(AUTH_INPUT, 'pr-10')}
+              disabled={isSubmitting}
+              autoComplete="new-password"
+              aria-invalid={passwordInvalid}
+              aria-describedby={showPasswordHint ? 'setup-password-hint' : undefined}
+              minLength={PASSWORD_MIN_BYTES}
+              maxLength={PASSWORD_MAX_BYTES}
+            />
+            <RevealToggle shown={showPassword} onToggle={() => setShowPassword((v) => !v)} what="password" />
+          </div>
+        </Field>
 
-            {/* Name Field */}
-            <div className="space-y-2">
-              <Label htmlFor="name" className="text-foreground">
-                Full Name
-              </Label>
-              <div className="relative">
-                <User className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground" />
-                <Input
-                  id="name"
-                  type="text"
-                  placeholder="Admin User"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="pl-10 bg-background border-border text-foreground placeholder:text-muted-foreground focus:border-blue-500"
-                  disabled={isSubmitting}
-                  autoComplete="name"
-                  autoFocus={!setupTokenRequired}
-                />
-              </div>
-            </div>
+        <Field
+          id="confirmPassword"
+          label="Confirm Password"
+          hintId="setup-confirm-password-hint"
+          hint={
+            confirmPassword.length > 0 &&
+            (!passwordsMatch ? (
+              <Hint ok={false}>Passwords do not match</Hint>
+            ) : (
+              password.length > 0 && <Hint ok>Passwords match</Hint>
+            ))
+          }
+        >
+          <div className="relative">
+            <input
+              id="confirmPassword"
+              type={showConfirm ? 'text' : 'password'}
+              placeholder="••••••••••••"
+              value={confirmPassword}
+              onChange={onFieldChange(setConfirmPassword)}
+              className={cn(AUTH_INPUT, 'pr-10')}
+              disabled={isSubmitting}
+              autoComplete="new-password"
+              aria-invalid={confirmInvalid}
+              aria-describedby={showConfirmHint ? 'setup-confirm-password-hint' : undefined}
+            />
+            <RevealToggle
+              shown={showConfirm}
+              onToggle={() => setShowConfirm((v) => !v)}
+              what="confirm password"
+            />
+          </div>
+        </Field>
 
-            {/* Email Field */}
-            <div className="space-y-2">
-              <Label htmlFor="email" className="text-foreground">
-                Email Address
-              </Label>
-              <div className="relative">
-                <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground" />
-                <Input
-                  id="email"
-                  type="email"
-                  placeholder="admin@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className="pl-10 bg-background border-border text-foreground placeholder:text-muted-foreground focus:border-blue-500"
-                  disabled={isSubmitting}
-                  autoComplete="email"
-                />
-              </div>
-            </div>
-
-            {/* Password Field */}
-            <div className="space-y-2">
-              <Label htmlFor="password" className="text-foreground">
-                Password
-              </Label>
-              <div className="relative">
-                <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground" />
-                <Input
-                  id="password"
-                  type="password"
-                  placeholder="••••••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="pl-10 bg-background border-border text-foreground placeholder:text-muted-foreground focus:border-blue-500"
-                  disabled={isSubmitting}
-                  autoComplete="new-password"
-                  minLength={PASSWORD_MIN_BYTES}
-                  maxLength={PASSWORD_MAX_BYTES}
-                />
-              </div>
-              {/* Password Requirements */}
-              {password.length > 0 && passwordErrors.length > 0 && (
-                <div className="mt-2 space-y-1">
-                  <p className="text-xs text-muted-foreground">Password requirements:</p>
-                  {passwordErrors.map((err, i) => (
-                    <p key={i} className="text-xs text-red-400 flex items-center gap-1">
-                      <span className="w-1 h-1 bg-red-400 rounded-full" />
-                      {err}
-                    </p>
-                  ))}
-                </div>
-              )}
-              {password.length > 0 && passwordErrors.length === 0 && (
-                <p className="text-xs text-green-400 flex items-center gap-1 mt-2">
-                  <CircleCheck className="w-3 h-3" />
-                  Password meets all requirements
-                </p>
-              )}
-            </div>
-
-            {/* Confirm Password Field */}
-            <div className="space-y-2">
-              <Label htmlFor="confirmPassword" className="text-foreground">
-                Confirm Password
-              </Label>
-              <div className="relative">
-                <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground" />
-                <Input
-                  id="confirmPassword"
-                  type="password"
-                  placeholder="••••••••••••"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="pl-10 bg-background border-border text-foreground placeholder:text-muted-foreground focus:border-blue-500"
-                  disabled={isSubmitting}
-                  autoComplete="new-password"
-                />
-              </div>
-              {confirmPassword.length > 0 && password !== confirmPassword && (
-                <p className="text-xs text-red-400 flex items-center gap-1 mt-1">
-                  <span className="w-1 h-1 bg-red-400 rounded-full" />
-                  Passwords do not match
-                </p>
-              )}
-              {confirmPassword.length > 0 && password === confirmPassword && password.length > 0 && (
-                <p className="text-xs text-green-400 flex items-center gap-1 mt-1">
-                  <CircleCheck className="w-3 h-3" />
-                  Passwords match
-                </p>
-              )}
-            </div>
-
-            <Button
-              type="submit"
-              className="w-full bg-primary hover:bg-primary/90 text-foreground"
-              disabled={isSubmitting || passwordErrors.length > 0 || password !== confirmPassword}
-            >
-              {isSubmitting ? (
-                <>
-                  <LoadingIcon className="w-4 h-4" />
-                  Creating Account...
-                </>
-              ) : (
-                <>
-                  Create Admin Account
-                  <ChevronRight className="w-4 h-4 ml-2" />
-                </>
-              )}
-            </Button>
-          </form>
-        </div>
-
-        {/* Footer */}
-        <p className="text-center text-muted-foreground text-sm mt-6">
-          This account will have full administrative access to nano
-        </p>
-      </div>
-    </div>
+        <button
+          type="submit"
+          className={AUTH_PRIMARY_BUTTON}
+          disabled={isSubmitting || passwordErrors.length > 0 || !passwordsMatch}
+        >
+          {isSubmitting ? (
+            <>
+              <LoadingIcon className="h-3.5 w-3.5" />
+              Creating Account…
+            </>
+          ) : (
+            'Create Admin Account'
+          )}
+        </button>
+      </form>
+    </AuthSplitShell>
   );
 }

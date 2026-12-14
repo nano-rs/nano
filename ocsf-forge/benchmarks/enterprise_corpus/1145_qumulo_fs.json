@@ -1,0 +1,25 @@
+{
+  "id": "qumulo_fs",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Qumulo FS",
+  "description": "Google SecOps [QUMULO_FS] (SYSLOG) — Qumulo File System SMB/NFS CSV-style audit records over syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    4006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 qumulo01.corp.internal qumulo: 10.15.8.21, \"CORP\\a.morgan\", smb2, fs_read_data, ok, 10485762, \"/engineering/cad/assembly_v4.step\"",
+    "<134>Nov 16 22:10:18 qumulo01.corp.internal qumulo: 10.18.2.44, \"CORP\\b.patel\", smb2, fs_write_data, ok, 2048192, \"/media/renders/promo_cut.mov\"",
+    "<134>Nov 17 22:20:31 qumulo01.corp.internal qumulo: 10.22.5.14, \"CORP\\c.rivera\", nfs3, fs_delete, ok, 0, \"/scratch/temp_job_441.tmp\"",
+    "<134>Nov 18 22:30:44 qumulo01.corp.internal qumulo: 10.28.4.19, \"CORP\\d.kim\", smb2, fs_read_data, error_access_denied, 0, \"/finance/restricted/payroll.xlsx\"",
+    "<134>Nov 19 22:40:57 qumulo01.corp.internal qumulo: 10.30.1.22, \"CORP\\e.vance\", smb2, fs_set_acl, ok, 0, \"/engineering/cad\"",
+    "<134>Nov 15 22:50:11 qumulo01.corp.internal qumulo: 10.34.2.55, \"CORP\\f.okonkwo\", nfs3, fs_create_file, ok, 524288, \"/analytics/output/model_20261115.bin\"",
+    "<134>Nov 16 22:01:24 qumulo01.corp.internal qumulo: 10.40.8.23, \"CORP\\g.chen\", smb2, fs_rename, ok, 0, \"/shared/reports/draft_q4.pdf\""
+  ]
+}

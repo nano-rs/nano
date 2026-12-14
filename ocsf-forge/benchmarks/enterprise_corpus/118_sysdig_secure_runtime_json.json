@@ -1,0 +1,22 @@
+{
+  "id": "sysdig_secure_runtime_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Sysdig Secure Runtime",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Sysdig Secure Runtime [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"sysdig-evt-0001\",\"timestamp\":1795875721112000000,\"ruleName\":\"Unexpected outbound connection destination\",\"policyName\":\"Sysdig Runtime Threat Detection\",\"severity\":2,\"category\":\"runtime\",\"source\":\"syscall\",\"hostname\":\"eks-node-01.corp.example.com\",\"output\":\"Outbound connection to untrusted IP 203.0.113.199:4444 from container payments-api\",\"content\":{\"fields\":{\"proc.cmdline\":\"python3 -c import socket\",\"proc.name\":\"python3\",\"user.name\":\"svc_app\",\"fd.rip\":\"203.0.113.199\",\"fd.rport\":4444,\"fd.lip\":\"10.20.4.18\",\"k8s.cluster.name\":\"prod-eks-use1\",\"k8s.ns.name\":\"prod\",\"k8s.pod.name\":\"payments-api-7f9d4c\",\"container.name\":\"api\"}}}",
+    "{\"id\":\"sysdig-evt-0002\",\"timestamp\":1795875725224000000,\"ruleName\":\"Crypto Mining Binary Execution\",\"policyName\":\"Sysdig Crypto Mining\",\"severity\":1,\"category\":\"runtime\",\"source\":\"syscall\",\"hostname\":\"eks-node-02.corp.example.com\",\"output\":\"Detected xmrig binary execution in container worker\",\"content\":{\"fields\":{\"proc.cmdline\":\"/tmp/.cache/xmrig --donate-level 1 -o pool.example.net:3333\",\"proc.name\":\"xmrig\",\"user.name\":\"nobody\",\"k8s.cluster.name\":\"prod-eks-use1\",\"k8s.ns.name\":\"batch\",\"k8s.pod.name\":\"etl-job-8812\",\"container.name\":\"etl\"}}}",
+    "{\"id\":\"sysdig-evt-0003\",\"timestamp\":1795875730336000000,\"ruleName\":\"Kubernetes Secret Accessed\",\"policyName\":\"K8s Audit Security\",\"severity\":4,\"category\":\"k8s_audit\",\"source\":\"k8s_audit\",\"hostname\":\"eks-apiserver-01.corp.example.com\",\"output\":\"User eve@corp.example.com read secret db-master in namespace prod\",\"content\":{\"fields\":{\"ka.user.name\":\"eve@corp.example.com\",\"ka.verb\":\"get\",\"ka.target.resource\":\"secrets\",\"ka.target.name\":\"db-master\",\"ka.target.namespace\":\"prod\",\"ka.sourceips\":\"203.0.113.77\"}}}",
+    "{\"id\":\"sysdig-evt-0004\",\"timestamp\":1795875735448000000,\"ruleName\":\"Drift Control: Executed Binary Not in Base Image\",\"policyName\":\"Container Drift Prevention\",\"severity\":2,\"category\":\"runtime\",\"source\":\"syscall\",\"hostname\":\"eks-node-01.corp.example.com\",\"output\":\"Blocked execution of dropped binary /tmp/linpeas.sh\",\"content\":{\"fields\":{\"proc.cmdline\":\"/bin/sh /tmp/linpeas.sh\",\"proc.name\":\"sh\",\"user.name\":\"www-data\",\"k8s.cluster.name\":\"prod-eks-use1\",\"k8s.ns.name\":\"prod\",\"k8s.pod.name\":\"web-frontend-5b8c2a\",\"container.name\":\"web\"}}}",
+    "{\"id\":\"sysdig-evt-0005\",\"timestamp\":1795875740560000000,\"ruleName\":\"Modify Shell Configuration File\",\"policyName\":\"Sysdig Runtime Notable Events\",\"severity\":4,\"category\":\"runtime\",\"source\":\"syscall\",\"hostname\":\"eks-node-03.corp.example.com\",\"output\":\"File /root/.bashrc opened for writing by vi\",\"content\":{\"fields\":{\"proc.cmdline\":\"vi /root/.bashrc\",\"proc.name\":\"vi\",\"user.name\":\"root\",\"fd.name\":\"/root/.bashrc\",\"k8s.cluster.name\":\"prod-eks-use1\"}}}",
+    "{\"id\":\"sysdig-evt-0006\",\"timestamp\":1795875745672000000,\"ruleName\":\"AWS CloudTrail IAM Policy Escalation\",\"policyName\":\"AWS Best Practices\",\"severity\":2,\"category\":\"cloud\",\"source\":\"aws_cloudtrail\",\"hostname\":\"aws-use1\",\"output\":\"AttachUserPolicy AdministratorAccess by alice@corp.example.com\",\"content\":{\"fields\":{\"ct.user\":\"alice@corp.example.com\",\"ct.name\":\"AttachUserPolicy\",\"ct.srcip\":\"203.0.113.10\",\"ct.region\":\"us-east-1\"}}}"
+  ]
+}

@@ -1,0 +1,1068 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `POST /v1/direct-ocsf` (NAN-6137): finished OCSF events from a pipeline that already parsed
+//! them (Tenzir, Cribl Stream). No VRL parser and no parser forging runs here.
+//!
+//! The token decides everything: only a `direct_ocsf` token opens this door, and its stored policy
+//! says whether tenant pipelines and local enrichment run. Headers and event fields choose neither,
+//! nor the tenant. An internal control token adds no trust on this route. Accepted events then take
+//! the same path as every other event ([`finalize_batch`]: quota, WAL, detections, live store).
+
+use super::*;
+use axum::extract::{FromRequest, Request};
+use serde::de::IgnoredAny;
+
+pub(super) const PATH: &str = "/v1/direct-ocsf";
+
+/// Source of an event whose token, request and `metadata.log_source` all name none.
+const FALLBACK_SOURCE_TYPE: &str = "direct_ocsf";
+const SOURCE_TYPE_HEADER: &str = "x-nano-source-type";
+/// Longest source name taken from a header or an event. A longer one is ignored.
+const MAX_SOURCE_BYTES: usize = 128;
+/// Rejected events described in the response. `rejected` counts all of them.
+const MAX_REPORTED_ERRORS: usize = 20;
+
+/// Top-level names nano sets itself. Search rows and detection signals keep a value the event
+/// already carries, so a sender's `tenant_id` or `source_type` would be shown as nano's own. They
+/// are moved under `unmapped`, where nothing is lost and nothing trusts them.
+const RESERVED_KEYS: [&str; 9] = [
+    "id",
+    "_id",
+    "tenant_id",
+    "source_type",
+    "source_type_id",
+    "event_time_ms",
+    "ingest_time_ms",
+    "ocsf_version",
+    "_ocsf_json",
+];
+
+#[derive(Debug, Default)]
+pub(super) struct Metrics {
+    requests: AtomicU64,
+    accepted: AtomicU64,
+    rejected: AtomicU64,
+}
+
+impl Metrics {
+    pub(super) fn render_prometheus(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# HELP nano_ingest_direct_ocsf_requests_total Authorized requests to POST /v1/direct-ocsf.\n\
+             # TYPE nano_ingest_direct_ocsf_requests_total counter\n\
+             nano_ingest_direct_ocsf_requests_total {}\n\
+             # HELP nano_ingest_direct_ocsf_accepted_events_total Events stored through POST /v1/direct-ocsf.\n\
+             # TYPE nano_ingest_direct_ocsf_accepted_events_total counter\n\
+             nano_ingest_direct_ocsf_accepted_events_total {}\n\
+             # HELP nano_ingest_direct_ocsf_rejected_events_total Events refused by POST /v1/direct-ocsf because they are not valid OCSF or are too large.\n\
+             # TYPE nano_ingest_direct_ocsf_rejected_events_total counter\n\
+             nano_ingest_direct_ocsf_rejected_events_total {}",
+            self.requests.load(Ordering::Relaxed),
+            self.accepted.load(Ordering::Relaxed),
+            self.rejected.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// The usual ingest response plus what was refused.
+#[derive(Debug, Serialize)]
+struct DirectOcsfResponse {
+    #[serde(flatten)]
+    base: IngestResponse,
+    rejected: usize,
+    /// The first [`MAX_REPORTED_ERRORS`] refused events.
+    errors: Vec<EventError>,
+    /// Present (`"unknown_legacy_partial"`) ONLY when deduplicating against a legacy idempotency
+    /// record that predates bounded partial-outcome persistence (`P2-03`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disposition: Option<&'static str>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct EventError {
+    /// Position in the request, from 0. Blank NDJSON lines are not counted.
+    index: usize,
+    error: Reject,
+}
+
+/// Why one event was refused. Never carries event content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reject {
+    TooLarge,
+    InvalidJson,
+    NotAnObject,
+    InvalidClassUid,
+    InvalidTime,
+}
+
+impl Reject {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too_large",
+            Self::InvalidJson => "invalid_json",
+            Self::NotAnObject => "not_an_object",
+            Self::InvalidClassUid => "invalid_class_uid",
+            Self::InvalidTime => "invalid_time",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "too_large" => Some(Self::TooLarge),
+            "invalid_json" => Some(Self::InvalidJson),
+            "not_an_object" => Some(Self::NotAnObject),
+            "invalid_class_uid" => Some(Self::InvalidClassUid),
+            "invalid_time" => Some(Self::InvalidTime),
+            _ => None,
+        }
+    }
+}
+
+const DIRECT_OCSF_IDEM_KIND: &str = "direct_ocsf";
+
+fn settle_direct_ocsf_outcome(
+    batch: &BatchOutcome,
+) -> Option<(usize, Option<crate::ingest::shared_state::IdemOutcome>)> {
+    let BatchFinalOutcome::Response((status, json)) = &batch.outcome else {
+        return None;
+    };
+    if *status != StatusCode::OK {
+        return None;
+    }
+    let resp = &json.0;
+    let errors = batch
+        .errors
+        .iter()
+        .take(MAX_REPORTED_ERRORS)
+        .map(|e| crate::ingest::shared_state::IdemEventError {
+            index: e.index,
+            error: e.error.as_str().to_string(),
+        })
+        .collect();
+    let outcome = crate::ingest::shared_state::IdemOutcome {
+        version: crate::ingest::shared_state::IDEM_OUTCOME_VERSION,
+        kind: DIRECT_OCSF_IDEM_KIND.to_string(),
+        accepted: resp.accepted,
+        rejected: batch.rejected,
+        malformed_events: resp.malformed_events,
+        oversize_rejected_events: resp.oversize_rejected_events,
+        pipeline_dropped_events: resp.pipeline_dropped_events,
+        unknown_quarantined: resp.unknown_quarantined,
+        errors,
+        body_sha256: None,
+        claim_id: None,
+    };
+    Some((resp.accepted, Some(outcome)))
+}
+
+fn deduplicated_direct_ocsf_response(
+    original_accepted: usize,
+    outcome: Option<crate::ingest::shared_state::IdemOutcome>,
+    expected_body_sha256: &str,
+) -> axum::response::Response {
+    if let Some(out) = outcome.filter(|o| {
+        o.kind == DIRECT_OCSF_IDEM_KIND
+            && o.body_sha256.as_deref() == Some(expected_body_sha256)
+    }) {
+        let text = if out.rejected > 0 {
+            format!("PartialSuccess ({} events rejected)", out.rejected)
+        } else {
+            "Success".to_string()
+        };
+        let errors = out
+            .errors
+            .into_iter()
+            .take(MAX_REPORTED_ERRORS)
+            .filter_map(|e| {
+                Reject::parse(&e.error).map(|error| EventError {
+                    index: e.index,
+                    error,
+                })
+            })
+            .collect();
+        let body = DirectOcsfResponse {
+            base: IngestResponse {
+                text,
+                code: 0,
+                accepted: 0,
+                unknown_quarantined: out.unknown_quarantined,
+                malformed_events: out.malformed_events,
+                oversize_rejected_events: out.oversize_rejected_events,
+                pipeline_dropped_events: out.pipeline_dropped_events,
+                deduplicated: true,
+                original_accepted: Some(out.accepted),
+            },
+            rejected: out.rejected,
+            errors,
+            disposition: None,
+        };
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+    let body = DirectOcsfResponse {
+        base: IngestResponse {
+            text: "Success".to_string(),
+            code: 0,
+            accepted: 0,
+            unknown_quarantined: 0,
+            malformed_events: 0,
+            oversize_rejected_events: 0,
+            pipeline_dropped_events: 0,
+            deduplicated: true,
+            original_accepted: Some(original_accepted),
+        },
+        rejected: 0,
+        errors: Vec::new(),
+        disposition: Some("unknown_legacy_partial"),
+    };
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+fn plain_response(status: StatusCode, text: &str, code: u32) -> axum::response::Response {
+    (status, Json(IngestResponse::standard(text, code, 0, 0, 0, 0))).into_response()
+}
+
+pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> axum::response::Response {
+    // Authorize on the headers alone, before the body is read.
+    let headers = req.headers().clone();
+    let Some(auth) = state.authenticate_ingest(&headers) else {
+        return ingest_unauthorized_response().into_response();
+    };
+    let policy = match &auth.principal {
+        IngestPrincipal::DynamicToken { policy, .. } if policy.mode == IngestMode::DirectOcsf => *policy,
+        // Open test/dev mode has no token to carry the permission.
+        IngestPrincipal::Unauthenticated => return ingest_unauthorized_response().into_response(),
+        IngestPrincipal::DynamicToken { .. } | IngestPrincipal::StaticKey => {
+            return plain_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden: this token's ingest_mode is not direct_ocsf",
+                4,
+            );
+        }
+    };
+    if extract_replay_header(&headers) {
+        return replay_forbidden_response().into_response();
+    }
+    let Ok(tenant_id) = state.resolve_ingest_tenant(&headers, &auth, false) else {
+        return tenant_forbidden_response().into_response();
+    };
+    let idempotency_key = match extract_idempotency_key_header(&headers) {
+        Ok(k) => k,
+        Err(msg) => return bad_idempotency_header_response(msg),
+    };
+    let batch_dedup_prefix = match extract_batch_dedup_prefix_header(&headers) {
+        Ok(p) => p,
+        Err(msg) => return bad_idempotency_header_response(msg),
+    };
+    let content_encoding = match parse_http_content_encoding(&headers) {
+        Ok(enc) => enc,
+        Err(resp) => return resp.into_response(),
+    };
+    let body = match Bytes::from_request(req, &state).await {
+        Ok(b) => b,
+        Err(rejection) => return rejection.into_response(),
+    };
+    state.direct_ocsf_metrics.requests.fetch_add(1, Ordering::Relaxed);
+
+    // From here on, the same admission order as `/ingest`.
+    let body_sha256 = sha256_hex(&body);
+    let idem_ticket = match idem_start_detailed(
+        &state.idempotency_cache,
+        &tenant_id,
+        idempotency_key.as_deref(),
+        &body,
+    ) {
+        Ok(t) => t,
+        Err(IdemDetailedDecision::Duplicate { accepted, outcome }) => {
+            return deduplicated_direct_ocsf_response(accepted, outcome, &body_sha256);
+        }
+        Err(d) => {
+            return idempotency_conflict_response(matches!(d, IdemDetailedDecision::InFlight));
+        }
+    };
+    let quota_bytes = body.len();
+    if !state.tenant_quota.try_admit_bytes(&tenant_id, quota_bytes) {
+        return tenant_quota_exceeded_response();
+    }
+    if matches!(content_encoding, HttpContentEncoding::Identity)
+        && looks_like_ndjson(&body)
+        && !state.tenant_quota.events_could_fit(&tenant_id, bytecount_newlines(&body))
+    {
+        state.tenant_quota.refund_bytes(&tenant_id, quota_bytes);
+        return tenant_quota_exceeded_response();
+    }
+    let Some(guard) = state.acquire_for(&tenant_id, body.len()).await else {
+        state.tenant_quota.refund_bytes(&tenant_id, quota_bytes);
+        return backpressure_response().into_response();
+    };
+
+    let bound_source = auth.bound_source_type().map(str::to_owned);
+    let header_source = sanitize_untrusted_source_hint(
+        headers
+            .get(SOURCE_TYPE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| extract_source_hint_header(&headers))
+            .filter(|s| s.len() <= MAX_SOURCE_BYTES),
+        false,
+    );
+    let worker = state.clone();
+    let quota_tenant = tenant_id.clone();
+    let res = spawn_blocking_settling_with_outcome(
+        idem_ticket,
+        settle_direct_ocsf_outcome,
+        move || {
+            let guard = guard;
+            let body = match decode_http_ingest_body(content_encoding, body, Some(&guard)) {
+                Ok(b) => b,
+                Err(resp) => return BatchOutcome::refused(resp),
+            };
+            process_batch(
+                &worker,
+                &tenant_id,
+                bound_source.as_deref(),
+                header_source.as_deref(),
+                policy,
+                batch_dedup_prefix.as_deref(),
+                &body,
+            )
+        },
+    )
+    .await;
+
+    let batch = match res {
+        Ok(batch) => batch,
+        Err(e) => {
+            tracing::error!(error = %e, "direct-OCSF ingest worker failed");
+            return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Ingest worker failed", 8);
+        }
+    };
+    let (status, Json(base)) = match batch.outcome {
+        BatchFinalOutcome::Response(resp) => resp,
+        BatchFinalOutcome::TenantQuotaExceeded => {
+            state.tenant_quota.refund_bytes(&quota_tenant, quota_bytes);
+            return tenant_quota_exceeded_response();
+        }
+        BatchFinalOutcome::RefusedRefundBytes(resp) => {
+            state.tenant_quota.refund_bytes(&quota_tenant, quota_bytes);
+            resp
+        }
+    };
+    state.direct_ocsf_metrics.accepted.fetch_add(base.accepted as u64, Ordering::Relaxed);
+    state.direct_ocsf_metrics.rejected.fetch_add(batch.rejected as u64, Ordering::Relaxed);
+    let body = DirectOcsfResponse {
+        base,
+        rejected: batch.rejected,
+        errors: batch.errors,
+        disposition: None,
+    };
+    (status, Json(body)).into_response()
+}
+
+struct BatchOutcome {
+    outcome: BatchFinalOutcome,
+    rejected: usize,
+    errors: Vec<EventError>,
+}
+
+impl BatchOutcome {
+    /// The request as a whole was refused: no event was judged or stored.
+    fn refused(resp: (StatusCode, Json<IngestResponse>)) -> Self {
+        Self { outcome: BatchFinalOutcome::Response(resp), rejected: 0, errors: Vec::new() }
+    }
+}
+
+fn process_batch(
+    state: &ServerState,
+    tenant_id: &str,
+    bound_source: Option<&str>,
+    header_source: Option<&str>,
+    policy: IngestTokenPolicy,
+    batch_dedup_prefix: Option<&str>,
+    body: &[u8],
+) -> BatchOutcome {
+    let registry = state.registry.as_ref();
+    let events = match split_events(body, state.max_records_per_request) {
+        Ok(events) => events,
+        Err(SplitError::TooMany) => {
+            return BatchOutcome::refused(max_records_exceeded_response(state.max_records_per_request));
+        }
+        Err(SplitError::InvalidArray) => {
+            return BatchOutcome::refused((
+                StatusCode::BAD_REQUEST,
+                Json(IngestResponse::standard("Invalid JSON array; nothing was stored", 6, 0, 0, 0, 0)),
+            ));
+        }
+    };
+
+    let ingest_time_ms = now_ms();
+    let max_event_bytes = registry.dirty_data_policy().max_event_bytes;
+    let mut records = Vec::with_capacity(events.len());
+    let mut errors = Vec::new();
+    let (mut rejected, mut oversize, mut dropped, mut quarantined) = (0usize, 0usize, 0usize, 0usize);
+    for (index, raw) in events.into_iter().enumerate() {
+        let event = match parse_event(raw, max_event_bytes) {
+            Ok(event) => event,
+            Err(error) => {
+                rejected += 1;
+                if error == Reject::TooLarge {
+                    oversize += 1;
+                    registry.record_oversize_rejected();
+                }
+                if errors.len() < MAX_REPORTED_ERRORS {
+                    errors.push(EventError { index, error });
+                }
+                continue;
+            }
+        };
+        let source = resolve_source(bound_source, header_source, &event.payload);
+        let mut rec = registry.accept_direct_ocsf(
+            tenant_id,
+            source,
+            event.class_uid,
+            event.payload,
+            event.raw,
+            ingest_time_ms,
+            state.shard_id,
+        );
+        if !policy.skip_pipelines {
+            // The bound source must be final before it selects the pipeline.
+            if let Some(bound) = bound_source {
+                pin_records_to_bound_source(std::slice::from_mut(&mut rec), registry, bound);
+            }
+            rec = match registry.apply_tenant_pipeline_to_record(tenant_id, rec, state.shard_id) {
+                PipelineParseOutcome::Record(rec) => rec,
+                PipelineParseOutcome::Dropped => {
+                    dropped += 1;
+                    continue;
+                }
+            };
+            quarantined += usize::from(is_quarantined_record(&rec));
+        }
+        records.push(rec);
+    }
+
+    if rejected > 0 && records.is_empty() && dropped == 0 {
+        let status = if oversize == rejected { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
+        let resp = IngestResponse::standard(
+            format!("No valid OCSF events ({rejected} rejected)"),
+            6,
+            0,
+            0,
+            rejected - oversize,
+            oversize,
+        );
+        return BatchOutcome {
+            outcome: BatchFinalOutcome::Response((status, Json(resp))),
+            rejected,
+            errors,
+        };
+    }
+
+    let enricher = if policy.skip_enrichment { None } else { state.enricher.as_deref() };
+    let mut outcome = finalize_batch(
+        registry,
+        state.sink.as_ref(),
+        state.fallible_sink.as_ref(),
+        &state.sink_error_events,
+        enricher,
+        &state.enrichment_grant,
+        &state.tier0_engine,
+        &state.tier0_ring,
+        &state.tier0_breaker,
+        &state.tenant_quota,
+        tenant_id,
+        bound_source,
+        false,
+        false,
+        true,
+        batch_dedup_prefix,
+        &[],
+        state.shard_id,
+        records,
+        quarantined,
+        0,
+        0,
+    )
+    .with_pipeline_dropped(dropped);
+    match &mut outcome {
+        BatchFinalOutcome::Response((StatusCode::OK, Json(resp))) => {
+            resp.malformed_events = rejected - oversize;
+            resp.oversize_rejected_events = oversize;
+            if rejected > 0 {
+                resp.text = format!("PartialSuccess ({rejected} events rejected)");
+            }
+            BatchOutcome { outcome, rejected, errors }
+        }
+        // Nothing was stored and the sender retries the whole request, so report no per-event result.
+        _ => BatchOutcome { outcome, rejected: 0, errors: Vec::new() },
+    }
+}
+
+/// Token binding, then request header, then the event's own `metadata.log_source`.
+fn resolve_source(bound: Option<&str>, header: Option<&str>, payload: &JsonValue) -> String {
+    bound
+        .or(header)
+        .or_else(|| {
+            payload
+                .pointer("/metadata/log_source")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= MAX_SOURCE_BYTES)
+                .filter(|s| !is_privileged_internal_source_type(s))
+        })
+        .unwrap_or(FALLBACK_SOURCE_TYPE)
+        .to_string()
+}
+
+#[derive(Debug)]
+struct DirectEvent<'a> {
+    class_uid: u32,
+    payload: JsonValue,
+    raw: &'a str,
+}
+
+/// The structural check every event must pass: a JSON object within the size limit, with an OCSF
+/// `class_uid` and a usable `time`.
+fn parse_event(raw: &[u8], max_event_bytes: usize) -> Result<DirectEvent<'_>, Reject> {
+    if max_event_bytes > 0 && raw.len() > max_event_bytes {
+        return Err(Reject::TooLarge);
+    }
+    let raw = std::str::from_utf8(raw).map_err(|_| Reject::InvalidJson)?;
+    let mut payload: JsonValue = serde_json::from_str(raw).map_err(|_| Reject::InvalidJson)?;
+    let obj = payload.as_object_mut().ok_or(Reject::NotAnObject)?;
+    // `try_from`, not `as`: 4294969300 must not wrap around to 2004.
+    let class_uid = obj
+        .get("class_uid")
+        .and_then(JsonValue::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| is_ocsf_class(*n))
+        .ok_or(Reject::InvalidClassUid)?;
+    if !obj.get("time").is_some_and(is_valid_time) {
+        return Err(Reject::InvalidTime);
+    }
+    move_reserved_keys(obj);
+    Ok(DirectEvent { class_uid, payload, raw })
+}
+
+/// Every OCSF class has a category (1 to 8) and a number within it (1 to 99), in the core schema or
+/// the Windows extension (`2xxxxx`, e.g. 201001 Registry Key Activity). Each class and day becomes
+/// its own segment, so an id outside the schema's shape would let one sender create them at will.
+fn is_ocsf_class(class_uid: u32) -> bool {
+    matches!(class_uid / 100_000, 0 | 2)
+        && (1..=8).contains(&(class_uid % 100_000 / 1_000))
+        && (1..=99).contains(&(class_uid % 1_000))
+}
+
+/// Epoch seconds (2000 to 2100) or milliseconds (2000 to 2286), or RFC 3339 in the latter range.
+/// Microseconds, nanoseconds and stray numbers fall outside both. A timestamp string without an
+/// offset is refused: its zone would be a guess.
+fn is_valid_time(time: &JsonValue) -> bool {
+    const SECS: std::ops::RangeInclusive<f64> = 946_684_800.0..=4_102_444_800.0;
+    const MILLIS: std::ops::Range<f64> = 946_684_800_000.0..10_000_000_000_000.0;
+    match time {
+        JsonValue::Number(n) => {
+            n.as_f64().is_some_and(|t| SECS.contains(&t) || MILLIS.contains(&t))
+        }
+        JsonValue::String(s) => chrono::DateTime::parse_from_rfc3339(s.trim())
+            .is_ok_and(|t| MILLIS.contains(&(t.timestamp_millis() as f64))),
+        _ => false,
+    }
+}
+
+fn move_reserved_keys(obj: &mut serde_json::Map<String, JsonValue>) {
+    let reserved: Vec<String> = obj
+        .keys()
+        .filter(|k| RESERVED_KEYS.iter().any(|r| r.eq_ignore_ascii_case(k)))
+        .cloned()
+        .collect();
+    if reserved.is_empty() {
+        return;
+    }
+    if !matches!(obj.get("unmapped"), Some(JsonValue::Object(_))) {
+        let mut map = serde_json::Map::new();
+        if let Some(prev) = obj.remove("unmapped").filter(|v| !v.is_null()) {
+            map.insert("_raw_unmapped".to_string(), prev);
+        }
+        obj.insert("unmapped".to_string(), JsonValue::Object(map));
+    }
+    for key in reserved {
+        let value = obj.remove(&key);
+        if let (Some(value), Some(JsonValue::Object(unmapped))) = (value, obj.get_mut("unmapped")) {
+            unmapped.entry(key).or_insert(value);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SplitError {
+    TooMany,
+    /// Not one well-formed JSON array. Refused whole: a cut-off body is retried, and storing its
+    /// first half would duplicate those events.
+    InvalidArray,
+}
+
+/// The raw bytes of each event: the elements of a JSON array, else the non-blank lines. Events are
+/// located without being materialized, so the size and count limits apply before any is parsed.
+fn split_events(body: &[u8], max_events: usize) -> Result<Vec<&[u8]>, SplitError> {
+    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body).trim_ascii();
+    let mut events = Vec::new();
+    let mut push = |event| {
+        if events.len() >= max_events {
+            return Err(SplitError::TooMany);
+        }
+        events.push(event);
+        Ok(())
+    };
+    let Some(mut rest) = body.strip_prefix(b"[") else {
+        for line in body.split(|&b| b == b'\n').map(|l| l.trim_ascii()).filter(|l| !l.is_empty()) {
+            push(line)?;
+        }
+        return Ok(events);
+    };
+    rest = rest.trim_ascii_start();
+    if rest == b"]" {
+        return Ok(events);
+    }
+    loop {
+        let mut value = serde_json::Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
+        if !matches!(value.next(), Some(Ok(_))) {
+            return Err(SplitError::InvalidArray);
+        }
+        let (event, tail) = rest.split_at(value.byte_offset());
+        push(event.trim_ascii())?;
+        match tail.trim_ascii_start().split_first() {
+            Some((b',', tail)) => rest = tail,
+            Some((b']', [])) => return Ok(events),
+            _ => return Err(SplitError::InvalidArray),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "direct_ocsf_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod p2_03_tests {
+    use super::*;
+    use crate::ingest::shared_state::{IDEM_OUTCOME_VERSION, IdemEventError, IdemOutcome};
+
+    #[tokio::test]
+    async fn astra_r2_p2_03_mismatched_outcome_body_sha256_falls_back_to_unknown_legacy_partial() {
+        let stale = IdemOutcome {
+            version: IDEM_OUTCOME_VERSION,
+            kind: DIRECT_OCSF_IDEM_KIND.to_string(),
+            accepted: 7,
+            rejected: 3,
+            malformed_events: 0,
+            oversize_rejected_events: 0,
+            pipeline_dropped_events: 0,
+            unknown_quarantined: 0,
+            errors: vec![IdemEventError {
+                index: 1,
+                error: "invalid_json".to_string(),
+            }],
+            body_sha256: Some("aaaa".to_string()),
+            claim_id: Some("claim-1".to_string()),
+        };
+
+        // 1. Mismatched `body_sha256` MUST NOT replay stale `rejected=3`/`errors`, and must emit
+        //    `disposition = "unknown_legacy_partial"`!
+        let resp = deduplicated_direct_ocsf_response(2, Some(stale.clone()), "bbbb");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["deduplicated"], true);
+        assert_eq!(val["original_accepted"], 2);
+        assert_eq!(val["rejected"], 0);
+        assert_eq!(val["disposition"], "unknown_legacy_partial");
+
+        // 2. Missing `body_sha256` (legacy payload) MUST also emit `unknown_legacy_partial`.
+        let mut legacy = stale.clone();
+        legacy.body_sha256 = None;
+        let resp_leg = deduplicated_direct_ocsf_response(2, Some(legacy), "aaaa");
+        let bytes_leg = axum::body::to_bytes(resp_leg.into_body(), 1024 * 1024).await.unwrap();
+        let val_leg: serde_json::Value = serde_json::from_slice(&bytes_leg).unwrap();
+        assert_eq!(val_leg["disposition"], "unknown_legacy_partial");
+
+        // 3. Exact matching `body_sha256` replays exact partial outcome cleanly!
+        let resp_ok = deduplicated_direct_ocsf_response(2, Some(stale), "aaaa");
+        let bytes_ok = axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024).await.unwrap();
+        let val_ok: serde_json::Value = serde_json::from_slice(&bytes_ok).unwrap();
+        assert_eq!(val_ok["original_accepted"], 7);
+        assert_eq!(val_ok["rejected"], 3);
+        assert!(val_ok.get("disposition").is_none());
+    }
+}
+
+#[cfg(test)]
+mod idempotency_tests {
+    use super::*;
+    use serde_json::json;
+
+    const DIRECT_TOKEN: &str = "direct-idem-test-token";
+    const TENANT: &str = "acme";
+
+    fn direct_token() -> DynamicIngestToken {
+        DynamicIngestToken {
+            id: "direct-idem".to_string(),
+            token_hash: sha256_hex(DIRECT_TOKEN.as_bytes()),
+            tenant_id: Some(TENANT.to_string()),
+            enabled: true,
+            ingest_mode: IngestMode::DirectOcsf,
+            ..Default::default()
+        }
+    }
+
+    fn sample_event(marker: &str) -> String {
+        json!({
+            "class_uid": 4001,
+            "category_uid": 4,
+            "activity_id": 6,
+            "time": 1_795_000_000_000i64,
+            "metadata": { "version": "1.10.0", "log_source": "edge_fw" },
+            "message": marker,
+        })
+        .to_string()
+    }
+
+    async fn start_direct_server(sink: FallibleIngestSink) -> IngestServerHandle {
+        let tokens = Arc::new(DynamicIngestTokenStore::new());
+        tokens.replace_tokens(vec![direct_token()]).unwrap();
+        let config = IngestServerConfig {
+            allow_unauthenticated_ingest: false,
+            dynamic_tokens: Some(tokens),
+            fallible_sink: Some(sink),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        serve_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(ParserRegistry::new()),
+            None,
+            config,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_ocsf_idempotency_key_and_alt_header_deduplicate_without_double_writing() {
+        let written = Arc::new(AtomicUsize::new(0));
+        let written_sink = Arc::clone(&written);
+        let sink: FallibleIngestSink = Arc::new(move |batch| {
+            written_sink.fetch_add(batch.len(), Ordering::SeqCst);
+            Ok(())
+        });
+        let server = start_direct_server(sink).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}{PATH}", server.base_url());
+        let body = format!("{}\n{}\n", sample_event("ev-1"), sample_event("ev-2"));
+
+        // 1. Initial POST commits `Idempotency-Key` and writes both records once.
+        let r1 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "direct-key-1")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let j1: serde_json::Value = r1.json().await.unwrap();
+        assert_eq!(j1["accepted"], 2, "{j1}");
+        assert!(j1.get("deduplicated").is_none(), "{j1}");
+        assert_eq!(written.load(Ordering::SeqCst), 2);
+
+        // 2. Duplicate POST with same `Idempotency-Key` + same body deduplicates without writing.
+        let r2 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "direct-key-1")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j2: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(j2["deduplicated"], true, "{j2}");
+        assert_eq!(j2["accepted"], 0, "{j2}");
+        assert_eq!(j2["original_accepted"], 2, "{j2}");
+        assert_eq!(j2["rejected"], 0, "{j2}");
+        assert_eq!(written.load(Ordering::SeqCst), 2);
+
+        // 3. Replay via alternate `X-Nano-Idempotency-Key` header hits the same key space.
+        let r3 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("X-Nano-Idempotency-Key", "direct-key-1")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let j3: serde_json::Value = r3.json().await.unwrap();
+        assert_eq!(j3["deduplicated"], true, "{j3}");
+        assert_eq!(j3["original_accepted"], 2, "{j3}");
+        assert_eq!(written.load(Ordering::SeqCst), 2);
+
+        // 4. Fresh `X-Nano-Idempotency-Key` writes once, then deduplicates on retry.
+        let body2 = sample_event("ev-3");
+        let r4 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("X-Nano-Idempotency-Key", "direct-alt-key-2")
+            .body(body2.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        let j4: serde_json::Value = r4.json().await.unwrap();
+        assert_eq!(j4["accepted"], 1, "{j4}");
+        assert!(j4.get("deduplicated").is_none(), "{j4}");
+        assert_eq!(written.load(Ordering::SeqCst), 3);
+
+        let r5 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("X-Nano-Idempotency-Key", "direct-alt-key-2")
+            .body(body2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), StatusCode::OK);
+        let j5: serde_json::Value = r5.json().await.unwrap();
+        assert_eq!(j5["deduplicated"], true, "{j5}");
+        assert_eq!(j5["original_accepted"], 1, "{j5}");
+        assert_eq!(written.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_ocsf_idempotency_key_different_body_returns_409_without_writing() {
+        let written = Arc::new(AtomicUsize::new(0));
+        let written_sink = Arc::clone(&written);
+        let sink: FallibleIngestSink = Arc::new(move |batch| {
+            written_sink.fetch_add(batch.len(), Ordering::SeqCst);
+            Ok(())
+        });
+        let server = start_direct_server(sink).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}{PATH}", server.base_url());
+
+        let r1 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "conflict-key-1")
+            .body(sample_event("body-a"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+
+        // Same key with a different body MUST return 409 Conflict without writing.
+        let r2 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "conflict-key-1")
+            .body(sample_event("body-b"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CONFLICT);
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_ocsf_idempotency_key_inflight_returns_409_without_writing() {
+        let written = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(StdMutex::new(Some(release_rx)));
+        let written_sink = Arc::clone(&written);
+        let sink: FallibleIngestSink = Arc::new(move |batch| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            written_sink.fetch_add(batch.len(), Ordering::SeqCst);
+            Ok(())
+        });
+        let server = start_direct_server(sink).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}{PATH}", server.base_url());
+        let body = sample_event("inflight-ev");
+
+        let req1 = {
+            let client = client.clone();
+            let url = url.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                client
+                    .post(&url)
+                    .bearer_auth(DIRECT_TOKEN)
+                    .header("Idempotency-Key", "inflight-key-1")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+            })
+        };
+
+        // Wait until request 1 is actively inside the sink holding the in-flight claim.
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("request 1 must enter sink");
+        })
+        .await
+        .unwrap();
+
+        // Concurrent request with same key MUST return HTTP 409 Conflict without touching sink.
+        let r2 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "inflight-key-1")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CONFLICT);
+
+        // Release request 1 -> 200 OK, written once.
+        let _ = release_tx.send(());
+        let r1 = req1.await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+
+        // Subsequent retry after completion returns 200 OK deduplicated without writing again.
+        let r3 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "inflight-key-1")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let j3: serde_json::Value = r3.json().await.unwrap();
+        assert_eq!(j3["deduplicated"], true, "{j3}");
+        assert_eq!(j3["original_accepted"], 1, "{j3}");
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_ocsf_invalid_idempotency_key_returns_400_without_writing() {
+        let written = Arc::new(AtomicUsize::new(0));
+        let written_sink = Arc::clone(&written);
+        let sink: FallibleIngestSink = Arc::new(move |batch| {
+            written_sink.fetch_add(batch.len(), Ordering::SeqCst);
+            Ok(())
+        });
+        let server = start_direct_server(sink).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}{PATH}", server.base_url());
+        let body = sample_event("bad-hdr");
+
+        // 1. Over-length (>256 bytes) Idempotency-Key -> 400 Bad Request.
+        let r1 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "k".repeat(257))
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Embedded tab (outside printable ASCII 0x20..=0x7E) in X-Nano-Idempotency-Key -> 400.
+        let r2 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("X-Nano-Idempotency-Key", "bad\tkey")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Non-ASCII byte (HTTP obs-text 0xFF) in Idempotency-Key -> 400.
+        let non_ascii = reqwest::header::HeaderValue::from_bytes(b"bad\xffkey").unwrap();
+        let r3 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", non_ascii)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(written.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_ocsf_idempotency_key_released_on_sink_failure_allows_retry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let written = Arc::new(AtomicUsize::new(0));
+        let calls_sink = Arc::clone(&calls);
+        let written_sink = Arc::clone(&written);
+        let sink: FallibleIngestSink = Arc::new(move |batch| {
+            if calls_sink.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("simulated WAL backpressure");
+            }
+            written_sink.fetch_add(batch.len(), Ordering::SeqCst);
+            Ok(())
+        });
+        let server = start_direct_server(sink).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}{PATH}", server.base_url());
+        let body = sample_event("retry-after-fail");
+
+        // 1. Sink failure -> 503 and key NOT committed.
+        let r1 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "retry-key-1")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(written.load(Ordering::SeqCst), 0);
+
+        // 2. Retry with same key succeeds and writes once.
+        let r2 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "retry-key-1")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j2: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(j2["accepted"], 1, "{j2}");
+        assert!(j2.get("deduplicated").is_none(), "{j2}");
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+
+        // 3. Replay after success deduplicates without writing again.
+        let r3 = client
+            .post(&url)
+            .bearer_auth(DIRECT_TOKEN)
+            .header("Idempotency-Key", "retry-key-1")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let j3: serde_json::Value = r3.json().await.unwrap();
+        assert_eq!(j3["deduplicated"], true, "{j3}");
+        assert_eq!(j3["original_accepted"], 1, "{j3}");
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+    }
+}

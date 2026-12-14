@@ -1,0 +1,22 @@
+{
+  "id": "bitdefender_gravityzone_cef",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Bitdefender Gravityzone CEF",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (CEF) for Bitdefender Gravityzone CEF [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 gz-relay-01 CEF:0|Bitdefender|GravityZone|7.9|av|Malware Detected|8|rt=2026-11-28T14:22:01Z shost=wkstn-alice.corp.example.com src=10.20.1.15 suser=CORP\\alice fname=invoice.docm filePath=C:\\Users\\alice\\Downloads\\invoice.docm fileHash=aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa0001 act=quarantined msg=Trojan.GenericKD.46210",
+    "<130>Nov 28 14:22:05 gz-relay-01 CEF:0|Bitdefender|GravityZone|7.9|atc|Process Behavior Blocked|9|rt=2026-11-28T14:22:05Z shost=wkstn-charlie.corp.example.com src=10.20.1.18 suser=CORP\\charlie sproc=rundll32.exe act=terminated msg=ATC.LSASS.Dump.Blocked",
+    "<132>Nov 28 14:22:10 gz-relay-01 CEF:0|Bitdefender|GravityZone|7.9|network-monitor|C2 Connection Blocked|8|rt=2026-11-28T14:22:10Z shost=wkstn-bob.corp.example.com src=10.20.1.16 dst=203.0.113.199 dpt=443 proto=TCP act=blocked msg=Exploit.C2.Beacon.Blocked",
+    "<130>Nov 28 14:22:15 gz-relay-01 CEF:0|Bitdefender|GravityZone|7.9|antiexploit|Exploit Mitigated|9|rt=2026-11-28T14:22:15Z shost=srv-web-01.corp.example.com src=10.20.2.10 sproc=w3wp.exe act=blocked msg=Memory.Injection.Mitigated",
+    "<132>Nov 28 14:22:20 gz-relay-01 CEF:0|Bitdefender|GravityZone|7.9|aph|Phishing URL Blocked|7|rt=2026-11-28T14:22:20Z shost=wkstn-eve.corp.example.com src=10.20.5.33 suser=CORP\\eve request=https://phish.example.org/login act=blocked msg=Antiphishing blocked URL",
+    "<130>Nov 28 14:22:25 gz-relay-01 CEF:0|Bitdefender|GravityZone|7.9|ransomware|Ransomware Activity Mitigated|10|rt=2026-11-28T14:22:25Z shost=srv-file-01.corp.example.com src=10.20.9.5 sproc=crypt.exe act=restored msg=Ransomware mass encryption stopped and files restored"
+  ]
+}

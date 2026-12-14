@@ -7,6 +7,27 @@
 //! This enables independent deploy cycles, resource isolation, and
 //! cleaner failure domains.
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Configure prompt jemalloc dirty/muzzy page decay and cap arena count (`narenas:8`) so embedded
+/// `nano/spool` scans, detections, and ClickHouse backfill parity checks return freed Rust pages
+/// to the OS promptly instead of hoarding idle per-vCPU arenas against the container cgroup limit.
+#[cfg(target_os = "linux")]
+#[used]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8; 73] =
+    b"dirty_decay_ms:2000,muzzy_decay_ms:2000,background_thread:true,narenas:8\0";
+
+#[cfg(target_os = "macos")]
+#[used]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8; 50] =
+    b"dirty_decay_ms:2000,muzzy_decay_ms:2000,narenas:8\0";
+
 use anyhow::Result;
 use nanosiem_api::{ApiConfig, AppMetrics, AppState};
 use nanosiem_core::leader::{lock_ids, LeaderFence, LeaderHooks, LeaderTiming};
@@ -102,15 +123,56 @@ fn main() -> Result<()> {
             .map_err(|error| anyhow::anyhow!("{error}"));
     }
     nanosiem_core::parsers::test_sandbox::register_current_executable();
-    // NAN-4917: query parsing/compilation/evaluation walk the nPL AST
-    // recursively on runtime threads. Size worker + blocking stacks for the
-    // depth the query complexity budget admits, so a hostile query can never
-    // abort the process with a (uncatchable) stack overflow.
+    // NAN-4917 + cgroup-bounded Tokio runtime: preserve the 8 MiB AST stack while
+    // bounding worker + blocking thread pools to container CPU/RAM instead of
+    // Tokio's default 512 blocking threads.
+    build_bounded_tokio_runtime()?.block_on(async_main())
+}
+
+fn resolve_tokio_runtime_limits<F>(
+    lookup: F,
+    cpus: usize,
+    mem_mib: u64,
+) -> (usize, usize)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let parse_pos = |key: &str| -> Option<usize> {
+        lookup(key)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    };
+    let default_workers = if mem_mib <= 5_120 {
+        cpus.clamp(2, 4)
+    } else {
+        cpus.clamp(2, 8)
+    };
+    let worker_threads = parse_pos("NANO_JOBS_WORKER_THREADS")
+        .or_else(|| parse_pos("TOKIO_WORKER_THREADS"))
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(default_workers);
+
+    let default_blocking = if mem_mib <= 5_120 { 32 } else { 64 };
+    let max_blocking_threads = parse_pos("NANO_JOBS_MAX_BLOCKING_THREADS")
+        .map(|n| n.clamp(4, 256))
+        .unwrap_or(default_blocking);
+
+    (worker_threads, max_blocking_threads)
+}
+
+fn build_bounded_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let cpus = nano_spool::sizing::effective_container_cpus();
+    let mem_mib = nano_spool::sizing::effective_container_memory_mib();
+    let (worker_threads, max_blocking_threads) =
+        resolve_tokio_runtime_limits(|key| std::env::var(key).ok(), cpus, mem_mib);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(max_blocking_threads)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
         .thread_stack_size(nanosiem_core::query::complexity::RUNTIME_THREAD_STACK_SIZE)
-        .build()?
-        .block_on(async_main())
+        .thread_name("nanosiem-jobs-worker")
+        .build()
 }
 
 async fn async_main() -> Result<()> {
@@ -124,6 +186,8 @@ async fn async_main() -> Result<()> {
         return ingest_watchdog_cli(&args[1..]).await;
     }
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-jobs");
+    // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
+    let _sentry_guard = nanosiem_core::sentry_telemetry::init_from_env("nanosiem-jobs");
 
     tracing::info!("Starting NanoSIEM Jobs Service");
     // NAN-5892: background work that pins a pooled connection takes turns,

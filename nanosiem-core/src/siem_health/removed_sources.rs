@@ -4,18 +4,19 @@
 //!
 //! The report's per-source lists come from ClickHouse `source_type` values,
 //! and a deleted source's events stay in `logs`. Without this, a deleted
-//! source read as "silent" (data in the prior 24h, none since) for up to 48h
-//! after the delete, and lowered the ingestion score.
+//! source read as "silent" across the 15-day SIEM Health baseline window
+//! (24h current + 14d trailing baseline) after the delete, and lowered the
+//! ingestion score.
 //!
 //! Setting a `source_type` aside HIDES it from alerting, so every condition
 //! below must hold (NAN-5760 review P1: a create-then-delete of a draft must
 //! not be able to blind health to a live stream):
 //!
-//! 1. A tombstone exists (`log_source_tombstones`, migration 398). The trigger
-//!    only writes one for a source that had a live claim: deployed (now or
-//!    ever) or bound to an ingest token. A draft never deployed and never
-//!    token-bound leaves none.
-//! 2. The tombstone is inside the 48h health window ([`TOMBSTONE_WINDOW_HOURS`]).
+//! 1. A tombstone exists (`log_source_tombstones`, migration 398; retention
+//!    extended to 21 days in migration 428). The trigger only writes one for
+//!    a source that had a live claim: deployed (now or ever) or bound to an
+//!    ingest token. A draft never deployed and never token-bound leaves none.
+//! 2. The tombstone is inside the 15-day health baseline window ([`TOMBSTONE_WINDOW_HOURS`]).
 //! 3. The key is the source's exact route key (its literal match values, or
 //!    its safe name; never a pattern), a valid route-key identifier, and not a
 //!    platform or reserved lane.
@@ -36,9 +37,10 @@ use crate::auth::reserved_source_types::{classify, Reservation};
 use crate::log_sources::connect::validate_route_key;
 use crate::log_sources::health_series::route_keys_for;
 
-/// Tombstones older than this cannot touch a report (its windows are 48h);
-/// two hours of slack for clock skew between PostgreSQL and ClickHouse.
-pub const TOMBSTONE_WINDOW_HOURS: i64 = 50;
+/// Tombstones older than this cannot touch a report (its baseline window spans
+/// 15 days: 24h current + 14d prior); two hours of slack for clock skew
+/// between PostgreSQL and ClickHouse / `nano/spool`.
+pub const TOMBSTONE_WINDOW_HOURS: i64 = 15 * 24 + 2;
 
 /// Events stamped up to this long after a delete are in-flight buffers, not a
 /// sender that is still writing.
@@ -210,6 +212,53 @@ impl RemovedSourceKeys {
         Ok(keys)
     }
 
+    /// The removed keys, confirmed against caller-supplied per-key event
+    /// evidence instead of a ClickHouse query: the `nano/spool` backend keeps
+    /// events in nanostore and reads each source's oldest/newest event from
+    /// its segment headers. Degrades to "nothing removed" on a PostgreSQL
+    /// failure, like [`Self::load_or_empty`].
+    pub async fn load_with_evidence_or_empty(
+        pool: &PgPool,
+        evidence: &HashMap<String, KeyEvidence>,
+    ) -> Self {
+        match Self::load_candidates(pool).await {
+            Ok(mut keys) => {
+                keys.retain_evidenced(evidence);
+                keys
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read deleted log sources for SIEM health");
+                Self::default()
+            }
+        }
+    }
+
+    /// Per-key evidence from `(source_type, oldest ms, newest ms)` triples,
+    /// as nanostore segment headers report them. Keys are lowercased; a
+    /// source with no event times is skipped (nothing to set aside).
+    pub fn evidence_from_millis<'a>(
+        sources: impl IntoIterator<Item = (&'a str, Option<i64>, Option<i64>)>,
+    ) -> HashMap<String, KeyEvidence> {
+        let mut evidence: HashMap<String, KeyEvidence> = HashMap::new();
+        for (key, first_ms, last_ms) in sources {
+            let (Some(first_ms), Some(last_ms)) = (first_ms, last_ms) else {
+                continue;
+            };
+            let seen = KeyEvidence {
+                first_event: first_ms.div_euclid(1000),
+                last_event: last_ms.div_euclid(1000),
+            };
+            evidence
+                .entry(key.trim().to_lowercase())
+                .and_modify(|e| {
+                    e.first_event = e.first_event.min(seen.first_event);
+                    e.last_event = e.last_event.max(seen.last_event);
+                })
+                .or_insert(seen);
+        }
+        evidence
+    }
+
     /// [`Self::load`], degrading to "nothing removed" when it fails: a failed
     /// read must never hide a source, only leave the pre-NAN-5760 behavior.
     pub async fn load_or_empty(pool: &PgPool, ch: &ClickHouseClient, logs_table: &str) -> Self {
@@ -245,9 +294,9 @@ impl RemovedSourceKeys {
     }
 }
 
-/// Oldest and newest event per candidate key over the 48h window. Keys passed
-/// [`validate_route_key`] (a conservative identifier alphabet), and are quoted
-/// defensively anyway.
+/// Oldest and newest event per candidate key over the 15-day health baseline
+/// window. Keys passed [`validate_route_key`] (a conservative identifier
+/// alphabet), and are quoted defensively anyway.
 pub fn evidence_sql<'a>(logs_table: &str, keys: impl Iterator<Item = &'a str>) -> String {
     let list = keys
         .map(|key| format!("'{}'", key.replace('\\', "\\\\").replace('\'', "\\'")))
@@ -257,7 +306,7 @@ pub fn evidence_sql<'a>(logs_table: &str, keys: impl Iterator<Item = &'a str>) -
         "SELECT source_type, toInt64(toUnixTimestamp(min(timestamp))), \
          toInt64(toUnixTimestamp(max(timestamp))) \
          FROM {logs_table} \
-         WHERE timestamp >= now() - INTERVAL 48 HOUR AND source_type IN ({list}) \
+         WHERE timestamp >= now() - INTERVAL 15 DAY AND source_type IN ({list}) \
          GROUP BY source_type"
     )
 }

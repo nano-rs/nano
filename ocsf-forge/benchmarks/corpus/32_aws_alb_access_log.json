@@ -1,0 +1,24 @@
+{
+  "id": "aws_alb_access_log",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "AWS Application Load Balancer",
+  "description": "Space-delimited AWS ALB access logs combining http/https/h2 protocols, ip:port tokens, quoted HTTP request & User-Agent strings, '-' nulls, negative '-1' redirect timings, and target group ARNs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method",
+    "http_response.code"
+  ],
+  "samples": [
+    "https 2026-11-27T13:20:01.123456Z app/prod-alb/50dc6c495c0c9188 198.51.100.14:54321 10.0.1.10:8080 0.001 0.015 0.000 200 200 320 4096 \"GET https://api.example.com:443/v1/items?limit=10 HTTP/2.0\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:000011112222:targetgroup/api/73e2d6bc \"Root=1-67471001-000000000000000000000001\" \"api.example.com\" \"arn:aws:acm:us-east-1:000011112222:certificate/aaaa\" 0 2026-11-27T13:20:01.100000Z \"forward\" \"-\" \"-\"",
+    "https 2026-11-27T13:20:05.234567Z app/prod-alb/50dc6c495c0c9188 203.0.113.44:44321 10.0.2.9:443 0.002 0.023 0.000 503 503 512 1024 \"POST https://api.example.com:443/v1/orders?id=7 HTTP/2.0\" \"Mozilla/5.0 (X11; Linux x86_64)\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:000011112222:targetgroup/api/73e2d6bc \"Root=1-67471005-000000000000000000000002\" \"api.example.com\" \"arn:aws:acm:us-east-1:000011112222:certificate/aaaa\" 3 2026-11-27T13:20:05.200000Z \"waf,forward\" \"-\" \"-\"",
+    "h2 2026-11-27T13:20:10.000000Z app/prod-alb/50dc6c495c0c9188 198.51.100.7:60110 - -1 -1 -1 301 - 0 512 \"GET http://old.example.com:80/ HTTP/1.1\" \"-\" - - - \"Root=1-67471010-000000000000000000000003\" \"old.example.com\" \"-\" 1 2026-11-27T13:20:10.000000Z \"redirect\" \"https://new.example.com:443/\" \"-\"",
+    "https 2026-11-27T13:20:15.500000Z app/prod-alb/50dc6c495c0c9188 203.0.113.88:51112 - -1 -1 -1 403 - 420 680 \"POST https://api.example.com:443/v1/admin HTTP/2.0\" \"sqlmap/1.8\" TLS_AES_256_GCM_SHA384 TLSv1.3 - \"Root=1-67471015-000000000000000000000004\" \"api.example.com\" \"arn:aws:acm:us-east-1:000011112222:certificate/aaaa\" 0 2026-11-27T13:20:15.490000Z \"waf\" \"-\" \"WafBlocked\"",
+    "http 2026-11-27T13:20:20.600000Z app/internal-alb/60dc6c495c0c9199 10.20.4.12:41200 10.0.1.12:8080 0.000 0.004 0.000 200 200 96 64 \"GET http://internal.corp.example:80/health HTTP/1.1\" \"kube-probe/1.30\" - - arn:aws:elasticloadbalancing:us-east-1:000011112222:targetgroup/int/99e2d6bc \"Root=1-67471020-000000000000000000000005\" \"internal.corp.example\" \"-\" 0 2026-11-27T13:20:20.595000Z \"forward\" \"-\" \"-\"",
+    "https 2026-11-27T13:20:25.700000Z app/prod-alb/50dc6c495c0c9188 192.0.2.33:55200 10.0.1.11:8080 0.001 0.011 0.000 204 204 180 0 \"DELETE https://api.example.com:443/v1/sessions/99 HTTP/2.0\" \"axios/1.7.0\" TLS_AES_256_GCM_SHA384 TLSv1.3 arn:aws:elasticloadbalancing:us-east-1:000011112222:targetgroup/api/73e2d6bc \"Root=1-67471025-000000000000000000000006\" \"api.example.com\" \"arn:aws:acm:us-east-1:000011112222:certificate/aaaa\" 0 2026-11-27T13:20:25.680000Z \"forward\" \"-\" \"-\""
+  ]
+}

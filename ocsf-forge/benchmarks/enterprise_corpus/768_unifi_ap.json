@@ -1,0 +1,23 @@
+{
+  "id": "unifi_ap",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Unifi AP",
+  "description": "Google SecOps [UNIFI_AP] (SYSLOG + KV, SYSLOG + JSON) — Ubiquiti UniFi Access Point hostapd wireless syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 14:10:01 u6-pro-fl3,788a20445566,v6.6.77: hostapd[2104]: ath2: STA 00:50:56:dd:44:01 event=associated ip=10.35.2.44 ssid=Corp-WiFi vlan=350 user=lpatel status=success",
+    "<134>Nov 15 14:10:29 u6-pro-fl3,788a20445566,v6.6.77: hostapd[2104]: ath2: STA 00:50:56:dd:44:01 event=authenticated ip=10.35.2.44 ssid=Corp-WiFi vlan=350 user=lpatel status=success",
+    "<134>Nov 15 14:11:14 u6-pro-fl3,788a20445566,v6.6.77: hostapd[2104]: ath2: STA 00:50:56:dd:44:09 event=auth_failed ip=10.35.2.99 ssid=Corp-WiFi vlan=350 user=unknown status=failure",
+    "<134>Nov 15 14:11:48 u6-pro-fl3,788a20445566,v6.6.77: hostapd[2104]: ath2: STA 00:50:56:dd:44:02 event=roamed ip=10.35.2.51 ssid=Corp-WiFi vlan=350 user=jdoe status=success",
+    "<134>Nov 15 14:12:22 u6-pro-fl3,788a20445566,v6.6.77: hostapd[2104]: ath2: STA 00:50:56:dd:44:03 event=associated ip=10.35.99.12 ssid=Corp-Guest vlan=399 user=guest01 status=success",
+    "<134>Nov 15 14:13:08 u6-pro-fl3,788a20445566,v6.6.77: hostapd[2104]: ath2: STA 00:50:56:dd:44:01 event=disassociated ip=10.35.2.44 ssid=Corp-WiFi vlan=350 user=lpatel status=idle_timeout",
+    "<134>Nov 15 14:13:45 u6-pro-fl3,788a20445566,v6.6.77: hostapd[2104]: ath2: STA de:ad:be:ef:66:01 event=deauth_alert ip=10.35.2.1 ssid=Corp-WiFi vlan=350 user=system status=blocked"
+  ]
+}

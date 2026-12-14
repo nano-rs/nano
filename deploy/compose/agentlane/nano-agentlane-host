@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# nano Agent Lane: OPTIONAL outer host firewall (enterprise, NAN-5361,
+# NAN-5880). Since v2.0.36 Agent Lane needs no root step: the Agent Lane gate
+# enforces the switch, allowed networks and certificate from Settings > Agent
+# Lane. This helper adds a static nftables allow-list IN FRONT of the gate,
+# for defense in depth (docs/administration/agent-lane.md, "Advanced: extra
+# host firewall"). Render it first, without root:
+#   python3 deploy/compose/agentlane.py render-host-firewall --install-dir <install-dir> \
+#       --allow-cidrs "<broad agent networks>"
+# Hosts upgraded from v2.0.23-v2.0.35 still have the old one; `remove` takes
+# it off (Settings > Agent Lane then decides alone).
+#
+#   sudo deploy/compose/agentlane/nano-agentlane-host apply  <install-dir>
+#   sudo deploy/compose/agentlane/nano-agentlane-host check
+#   sudo deploy/compose/agentlane/nano-agentlane-host remove
+#        deploy/compose/agentlane/nano-agentlane-host status <install-dir>
+#
+# apply reads the files install.sh rendered for this host
+# (<install-dir>/.nano-agentlane on a single host,
+# <install-dir>/.nano-generated/agentlane on a role-split host) and:
+#   1. loads the nftables table `inet nano_agentlane`: the listener port admits
+#      only the allow-list, with a per-source rate and connection limit;
+#   2. installs nano-agentlane-firewall.service, which loads that table at boot
+#      after nftables/firewalld and before Docker, and which docker.service
+#      REQUIRES: if the table cannot load, Docker does not start, so the port
+#      is never published unfiltered;
+#   3. installs nano-agentlane-check.timer, which runs `check` every 30 s;
+#   4. only for a render that names one (v2.0.35 and earlier): copies the
+#      listener certificate and key to /var/lib/nano/agentlane/tls, root-only
+#      (a container that mounts it copies them to its own tmpfs:
+#      deploy/compose/agentlane/nano-agentlane-tls-entrypoint), and restages
+#      any running container that mounts them;
+#   5. records what it applied in /etc/nano/agentlane/applied.json.
+# check (root, also the timer) compares the LIVE table with what apply loaded,
+# reloads it if it is missing or different (an `nft flush ruleset`, a
+# nftables.service restart), restages the certificate when its source changed
+# (a Let's Encrypt renewal), and writes /run/nano-agentlane/status.json.
+# status (no root needed) prints `applied` only when the render matches the
+# applied record, the boot units are enabled (firewall unit required by
+# docker.service, check timer) AND the live table matched what was applied
+# within the last 2 minutes; run as root it checks the live table itself.
+# Without systemd, apply refuses: there would be no boot integration.
+# remove undoes everything.
+set -euo pipefail
+umask 022
+
+STATE_DIR=/etc/nano/agentlane
+RULES=$STATE_DIR/agentlane.nft
+APPLIED=$STATE_DIR/applied.json
+RUN_DIR=/run/nano-agentlane
+LIVE_STATUS=$RUN_DIR/status.json
+TLS_DIR=/var/lib/nano/agentlane/tls
+SOURCE_MOUNT=/etc/nano/agentlane-tls-source
+UNIT_DIR=/etc/systemd/system
+FIREWALL_UNIT=nano-agentlane-firewall.service
+CHECK_UNIT=nano-agentlane-check
+TABLE=nano_agentlane
+LIVE_MAX_AGE=120
+# TEST ONLY (a live test in a container without systemd): allow apply/status
+# without the boot units. Nothing nano ships sets it, and status then reports
+# `applied-test-no-boot` instead of `applied`.
+TEST_NO_BOOT=${NANO_AGENTLANE_TEST_ONLY_NO_BOOT_UNIT:-0}
+
+die() { printf 'nano-agentlane-host: %s\n' "$*" >&2; exit 1; }
+log() { printf 'nano-agentlane-host: %s\n' "$*"; }
+
+render_dir() {
+    local install_dir="$1"
+    if [[ -f "$install_dir/.nano-generated/agentlane/host.json" ]]; then
+        printf '%s\n' "$install_dir/.nano-generated/agentlane"
+    elif [[ -f "$install_dir/.nano-agentlane/host.json" ]]; then
+        printf '%s\n' "$install_dir/.nano-agentlane"
+    else
+        die "no Agent Lane render in $install_dir. Enable Agent Lane in .env (single host) or the inventory (role split) and run install.sh first."
+    fi
+}
+
+json_value() { # json_value <file> <key>
+    python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))[sys.argv[2]]; print(v if not isinstance(v,(list,dict)) else json.dumps(v))' "$1" "$2"
+}
+
+sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+
+require_root() { [[ "$(id -u)" == 0 ]] || die "$1 needs root: sudo $0 $1 ${2:-}"; }
+
+# A source may be a symlink (Let's Encrypt's live/ files are); the resolved
+# target must be a regular file.
+resolve_source() { # resolve_source <path> <label>
+    local resolved
+    resolved=$(readlink -f -- "$1") || die "$2 $1 does not resolve"
+    [[ -f "$resolved" ]] || die "$2 $1 is not a regular file"
+    printf '%s\n' "$resolved"
+}
+
+check_pair() { # check_pair <cert> <key>: key and certificate must match
+    command -v openssl >/dev/null || die "openssl is required"
+    local key_pub cert_pub
+    key_pub=$(openssl pkey -in "$2" -pubout 2>/dev/null | sha256sum | awk '{print $1}')
+    cert_pub=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ -n "$key_pub" && "$key_pub" == "$cert_pub" ]] || die "the key $2 does not match the certificate $1"
+}
+
+stage_file() { # stage_file <source> <target> <mode>
+    local temporary
+    temporary=$(mktemp "$(dirname "$2")/.stage.XXXXXX")
+    install -o 0 -g 0 -m "$3" "$1" "$temporary"
+    cmp -s "$1" "$temporary" || { rm -f "$temporary"; die "staged copy of $1 differs from its source"; }
+    mv -f "$temporary" "$2"
+}
+
+# Root-only on the host. Each ClickHouse container copies them to its own tmpfs.
+stage_tls() { # stage_tls <cert source> <key source>
+    local cert key
+    cert=$(resolve_source "$1" "certificate")
+    key=$(resolve_source "$2" "key")
+    check_pair "$cert" "$key"
+    install -d -o 0 -g 0 -m 0700 /var/lib/nano/agentlane "$TLS_DIR"
+    stage_file "$cert" "$TLS_DIR/server.crt" 0444
+    stage_file "$key" "$TLS_DIR/server.key" 0400
+    restage_containers
+}
+
+restage_containers() {
+    command -v docker >/dev/null || return 0
+    local id
+    for id in $(docker ps -q 2>/dev/null); do
+        docker inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$id" 2>/dev/null \
+            | grep -qx "$SOURCE_MOUNT" || continue
+        docker exec -u 0 "$id" /usr/local/bin/nano-agentlane-tls-entrypoint --restage \
+            || log "WARNING: could not restage the certificate in container $id (it takes effect at its next start)"
+    done
+}
+
+# Fingerprint of the live table's static parts (rules and allow-lists; not
+# counters or the dynamic rate/connection sets).
+live_fingerprint() {
+    {
+        nft -s list chain inet "$TABLE" prerouting
+        nft -s list chain inet "$TABLE" agentlane
+        nft -s list set inet "$TABLE" allow4
+        nft -s list set inet "$TABLE" allow6
+    } 2>/dev/null | sha256sum | awk '{print $1}'
+}
+
+table_present() { nft list table inet "$TABLE" >/dev/null 2>&1; }
+
+have_systemd() { command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; }
+
+# The boot integration status relies on: the firewall unit enabled and
+# required by docker.service, and the check timer enabled. No root needed.
+# Read from the unit links on disk, so it works without root or a D-Bus
+# session (systemctl is-enabled needs one as a normal user).
+boot_units_ok() {
+    have_systemd || return 1
+    [[ -f "$UNIT_DIR/$FIREWALL_UNIT" && -f "$UNIT_DIR/$CHECK_UNIT.timer" ]] || return 1
+    [[ -L "$UNIT_DIR/multi-user.target.wants/$FIREWALL_UNIT" ]] || return 1
+    [[ -L "$UNIT_DIR/docker.service.requires/$FIREWALL_UNIT" ]] || return 1
+    [[ -L "$UNIT_DIR/timers.target.wants/$CHECK_UNIT.timer" ]] || return 1
+}
+
+write_live_status() { # write_live_status <table state> <cert state>
+    install -d -m 0755 "$RUN_DIR"
+    python3 -I - "$LIVE_STATUS.tmp" "$1" "$2" <<'PY'
+import json, sys, time
+path, table, cert = sys.argv[1:4]
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump({"checked_at": int(time.time()), "table": table, "cert": cert}, handle, sort_keys=True)
+    handle.write("\n")
+PY
+    chmod 0644 "$LIVE_STATUS.tmp"
+    mv -f "$LIVE_STATUS.tmp" "$LIVE_STATUS"
+}
+
+install_units() {
+    local nft_bin
+    nft_bin=$(command -v nft)
+    cat > "$UNIT_DIR/$FIREWALL_UNIT.tmp" <<EOF
+[Unit]
+Description=nano Agent Lane listener firewall (NAN-5361)
+DefaultDependencies=no
+Wants=network-pre.target
+# After the distribution firewalls: Debian's /etc/nftables.conf starts with
+# 'flush ruleset', which would otherwise remove this table at boot.
+After=local-fs.target nftables.service firewalld.service
+Before=network-pre.target docker.service
+# A reload of nftables.service reloads this table too. (No PartOf: a restart
+# of this unit would restart Docker, which requires it.)
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$nft_bin -f $RULES
+ExecReload=$nft_bin -f $RULES
+
+[Install]
+WantedBy=multi-user.target
+# Docker does not start unless this table loaded: the listener port is never
+# published unfiltered.
+RequiredBy=docker.service
+EOF
+    mv -f "$UNIT_DIR/$FIREWALL_UNIT.tmp" "$UNIT_DIR/$FIREWALL_UNIT"
+    cat > "$UNIT_DIR/$CHECK_UNIT.service.tmp" <<EOF
+[Unit]
+Description=nano Agent Lane listener: verify the live firewall, restage a renewed certificate (NAN-5361)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash $STATE_DIR/nano-agentlane-host check
+EOF
+    mv -f "$UNIT_DIR/$CHECK_UNIT.service.tmp" "$UNIT_DIR/$CHECK_UNIT.service"
+    cat > "$UNIT_DIR/$CHECK_UNIT.timer.tmp" <<EOF
+[Unit]
+Description=nano Agent Lane listener check every 30 s (NAN-5361)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+    mv -f "$UNIT_DIR/$CHECK_UNIT.timer.tmp" "$UNIT_DIR/$CHECK_UNIT.timer"
+    systemctl daemon-reload
+    systemctl enable "$FIREWALL_UNIT" >/dev/null 2>&1
+    # Mark the oneshot active without re-running it (the table is loaded).
+    systemctl start "$FIREWALL_UNIT" >/dev/null 2>&1 || true
+    systemctl enable --now "$CHECK_UNIT.timer" >/dev/null 2>&1
+}
+
+cmd_apply() {
+    local install_dir="${1:?usage: $0 apply <install-dir>}"
+    require_root apply "$install_dir"
+    install_dir=$(cd "$install_dir" && pwd -P)
+    command -v nft >/dev/null || die "nft (nftables) is not installed. Install it (apt-get install nftables / dnf install nftables) and re-run."
+    command -v python3 >/dev/null || die "python3 is required"
+    if ! have_systemd; then
+        [[ "$TEST_NO_BOOT" == 1 ]] \
+            || die "no systemd: the listener firewall would not survive a reboot or a ruleset flush, so Agent Lane is refused on this host (nothing was changed). Agent Lane on Compose needs systemd."
+        log "TEST ONLY: no systemd; boot units skipped (NANO_AGENTLANE_TEST_ONLY_NO_BOOT_UNIT=1)"
+    fi
+    local dir manifest rules_src nft_sha cert key live
+    dir=$(render_dir "$install_dir")
+    manifest="$dir/host.json"
+    rules_src="$dir/agentlane.nft"
+    nft_sha=$(json_value "$manifest" nft_sha256)
+    [[ "$(sha256_of "$rules_src")" == "$nft_sha" ]] || die "$rules_src does not match $manifest; re-run install.sh"
+    cert=$(json_value "$manifest" tls_cert_source)
+    key=$(json_value "$manifest" tls_key_source)
+
+    nft -c -f "$rules_src" || die "nftables refused $rules_src"
+    install -d -m 0755 "$STATE_DIR"
+    install -m 0644 "$rules_src" "$RULES"
+    install -m 0755 "${BASH_SOURCE[0]}" "$STATE_DIR/nano-agentlane-host"
+    nft -f "$RULES"
+    live=$(live_fingerprint)
+    log "loaded nftables table inet $TABLE from $RULES"
+
+    if [[ -n "$cert" && -n "$key" ]]; then
+        stage_tls "$cert" "$key"
+        log "staged the listener certificate root-only in $TLS_DIR"
+    else
+        # NAN-5880 outer layer: the gate serves TLS; nothing to stage. Drop a
+        # copy an older apply left, so the gate does not keep importing it.
+        rm -rf "$TLS_DIR"
+    fi
+
+    python3 -I - "$APPLIED.tmp" "$nft_sha" "$live" "$(json_value "$manifest" port)" "$cert" "$key" <<'PY'
+import json, sys
+path, nft, live, port, cert, key = sys.argv[1:7]
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump({"version": 2, "nft_sha256": nft, "live_sha256": live, "port": int(port),
+               "tls_cert_source": cert, "tls_key_source": key}, handle, sort_keys=True)
+    handle.write("\n")
+PY
+    chmod 0644 "$APPLIED.tmp"
+    mv -f "$APPLIED.tmp" "$APPLIED"
+    write_live_status ok ok
+
+    if have_systemd; then
+        install_units
+        log "installed $FIREWALL_UNIT (required by docker.service) and $CHECK_UNIT.timer"
+    fi
+    log "applied. Settings > Agent Lane keeps deciding who may connect; this layer only narrows it."
+}
+
+cmd_check() {
+    require_root check
+    [[ -f "$APPLIED" ]] || { log "nothing applied"; exit 0; }
+    local table=ok cert_state=ok expected cert key staged
+    expected=$(json_value "$APPLIED" live_sha256)
+    if ! table_present || [[ "$(live_fingerprint)" != "$expected" ]]; then
+        if nft -f "$RULES" && [[ "$(live_fingerprint)" == "$expected" ]]; then
+            table=restored
+            log "the live table was missing or changed; reloaded $RULES"
+        else
+            table=missing
+            log "ERROR: the live table is missing or wrong and could not be reloaded"
+        fi
+    fi
+    cert=$(json_value "$APPLIED" tls_cert_source)
+    key=$(json_value "$APPLIED" tls_key_source)
+    staged="$TLS_DIR/server.crt"
+    if [[ -n "$cert" && -f "$staged" ]] && ! cmp -s "$(readlink -f -- "$cert")" "$staged" 2>/dev/null; then
+        if ( stage_tls "$cert" "$key" ) >/dev/null; then
+            cert_state=restaged
+            log "the certificate source changed; restaged it"
+        else
+            cert_state=error
+            log "ERROR: the certificate source changed but could not be restaged"
+        fi
+    fi
+    write_live_status "$table" "$cert_state"
+    [[ "$table" != missing && "$cert_state" != error ]]
+}
+
+cmd_remove() {
+    require_root remove
+    if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then
+        systemctl disable --now "$CHECK_UNIT.timer" >/dev/null 2>&1 || true
+        systemctl disable "$FIREWALL_UNIT" >/dev/null 2>&1 || true
+    fi
+    rm -f "$UNIT_DIR/$FIREWALL_UNIT" "$UNIT_DIR/$CHECK_UNIT.service" "$UNIT_DIR/$CHECK_UNIT.timer"
+    systemctl daemon-reload 2>/dev/null || true
+    if command -v nft >/dev/null && table_present; then
+        nft delete table inet "$TABLE"
+        log "deleted nftables table inet $TABLE"
+    fi
+    rm -rf "$STATE_DIR" /var/lib/nano/agentlane "$RUN_DIR"
+    log "removed the units, the staged certificate and the applied record"
+}
+
+cmd_status() {
+    local install_dir="${1:?usage: $0 status <install-dir>}" dir manifest
+    dir=$(render_dir "$install_dir")
+    manifest="$dir/host.json"
+    [[ -f "$APPLIED" ]] || { echo "not-applied"; exit 3; }
+    python3 -I - "$manifest" "$APPLIED" <<'PY'
+import json, sys
+render = json.load(open(sys.argv[1]))
+applied = json.load(open(sys.argv[2]))
+keys = ("nft_sha256", "port", "tls_cert_source", "tls_key_source")
+stale = [k for k in keys if render.get(k) != applied.get(k)]
+if stale:
+    print("stale:" + ",".join(stale))
+    raise SystemExit(4)
+PY
+    local verdict=applied
+    if ! boot_units_ok; then
+        if [[ "$TEST_NO_BOOT" == 1 ]]; then
+            verdict=applied-test-no-boot
+        else
+            echo "boot-units-missing"
+            exit 6
+        fi
+    fi
+    if [[ "$(id -u)" == 0 ]]; then
+        if table_present && [[ "$(live_fingerprint)" == "$(json_value "$APPLIED" live_sha256)" ]]; then
+            echo "$verdict"
+            return 0
+        fi
+        echo "live-table-missing"
+        exit 5
+    fi
+    VERDICT="$verdict" python3 -I - "$LIVE_STATUS" "$LIVE_MAX_AGE" <<'PY'
+import json, sys, time
+try:
+    status = json.load(open(sys.argv[1]))
+except OSError:
+    print("live-unverified")
+    raise SystemExit(5)
+if time.time() - status.get("checked_at", 0) > int(sys.argv[2]):
+    print("live-unverified")
+    raise SystemExit(5)
+if status.get("table") == "missing":
+    print("live-table-missing")
+    raise SystemExit(5)
+import os
+print(os.environ["VERDICT"])
+PY
+}
+
+case "${1:-}" in
+    apply) shift; cmd_apply "$@" ;;
+    check) shift; cmd_check "$@" ;;
+    remove) shift; cmd_remove "$@" ;;
+    status) shift; cmd_status "$@" ;;
+    *) sed -n '2,35p' "$0" >&2; exit 2 ;;
+esac

@@ -31,14 +31,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+from nano_e2e.client import Journal, Nano
 from nano_e2e.stack import Stack
 
 HOURS = 72
@@ -104,11 +107,11 @@ class SocData:
         return [self.auth, self.net, self.proc, self.dns]
 
     def where(self, *sources: str) -> str:
-        """The nPL filter selecting the seeded rows of the given source types."""
+        """The nPL filter selecting the seeded rows of the given log sources."""
         names = sources or tuple(self.sources)
         if len(names) == 1:
-            return f'source_type="{names[0]}"'
-        return "(" + " OR ".join(f'source_type="{s}"' for s in names) + ")"
+            return f'metadata.log_source="{names[0]}"'
+        return "(" + " OR ".join(f'metadata.log_source="{s}"' for s in names) + ")"
 
     def window(self) -> dict[str, str]:
         """A time range covering every seeded event (API `time_range`)."""
@@ -135,7 +138,7 @@ def _private(ip: str) -> bool:
 def build(tag: str, now: datetime | None = None, seed: int = 5684) -> tuple[SocData, list[dict[str, Any]]]:
     """(ground truth, ingest rows) for one dataset. Pure: no I/O."""
     rng = random.Random(seed)
-    now = (now or datetime.now(UTC)).replace(microsecond=0)
+    now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     prefix = f"deep_{tag}"
     auth_st, net_st, proc_st, dns_st = f"{prefix}_auth", f"{prefix}_net", f"{prefix}_proc", f"{prefix}_dns"
     proc_hash = {name: sha256(f"nano-e2e-deep:{name}") for name, _, _ in PROCESSES}
@@ -322,8 +325,95 @@ def build(tag: str, now: datetime | None = None, seed: int = 5684) -> tuple[SocD
     return truth, rows
 
 
+def _compose_env_value(run_dir: Path, key: str) -> str:
+    env_val = os.environ.get(key, "").strip()
+    if env_val:
+        return env_val
+    path = run_dir / "compose.env"
+    if not path.is_file():
+        return ""
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == key:
+            return v.strip().strip("'\"")
+    return ""
+
+
+def _parse_search_timestamp(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if num <= 0:
+            return None
+        # Heuristic: seconds (~1e9), ms (~1e12), us (~1e15), ns (~1e18).
+        if num > 1e17:
+            num = num / 1_000_000_000.0
+        elif num > 1e14:
+            num = num / 1_000_000.0
+        elif num > 1e11:
+            num = num / 1_000.0
+        return datetime.fromtimestamp(num, timezone.utc)
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return _parse_search_timestamp(int(text))
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _insert_spool(stack: Stack, rows: list[dict[str, Any]], batch: int = 500) -> None:
+    """Ingest finished OCSF NDJSON batches directly into nano/spool."""
+    ingest_base = (
+        os.environ.get("E2E_TARGET_NANOSTORE_INGEST_URL", "").strip()
+        or stack.hec_url
+        or stack.vector_http_url
+        or stack.ingest_url
+    ).rstrip("/")
+    if not ingest_base:
+        raise RuntimeError("spool seeding needs an ingest URL (NANOSIEM_HEC_URL / E2E_TARGET_NANOSTORE_INGEST_URL)")
+    platform_token = _compose_env_value(stack.run_dir, "NANO_PLATFORM_INGEST_TOKEN")
+    control_token = _compose_env_value(stack.run_dir, "VECTOR_AUTH_TOKEN")
+    auth_token = platform_token or control_token
+    if not auth_token:
+        raise RuntimeError("spool seeding needs NANO_PLATFORM_INGEST_TOKEN or VECTOR_AUTH_TOKEN")
+
+    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_source[str(row["source_type"])].append(row["event"])
+
+    url = f"{ingest_base}/ingest"
+    with httpx.Client(timeout=120) as http:
+        for source_type, events in by_source.items():
+            headers = {
+                "Authorization": f"Bearer {auth_token}",
+                "Content-Type": "application/x-ndjson",
+                "X-Source-Type": source_type,
+            }
+            if control_token:
+                headers["X-Nano-Internal-Token"] = control_token
+            for i in range(0, len(events), batch):
+                body = "\n".join(json.dumps(ev) for ev in events[i : i + batch])
+                resp = http.post(url, content=body.encode("utf-8"), headers=headers)
+                if resp.status_code not in (200, 202):
+                    raise RuntimeError(
+                        f"spool seeding insert failed for {source_type}: HTTP {resp.status_code}: {resp.text[:500]}"
+                    )
+
+
 def insert(stack: Stack, rows: list[dict[str, Any]], batch: int = 2000) -> None:
-    """Write the rows into the ingest view (what Vector writes), synchronously."""
+    """Write the rows into the active log store (nano/spool ingest or ClickHouse), synchronously."""
+    if stack.backend == "spool":
+        _insert_spool(stack, rows, batch=min(batch, 500))
+        return
     if not stack.ch_url:
         raise RuntimeError("seeding needs the stack's ClickHouse (a throwaway stack, not --target existing)")
     for i in range(0, len(rows), batch):
@@ -342,10 +432,50 @@ def insert(stack: Stack, rows: list[dict[str, Any]], batch: int = 2000) -> None:
             raise RuntimeError(f"seeding insert failed: HTTP {resp.status_code}: {resp.text[:500]}")
 
 
+def _existing_anchor_spool(stack: Stack, tag: str) -> datetime | None:
+    """Ask the Search API whether `deep_<tag>_auth` already exists on this spool stack."""
+    nano = Nano(stack.api_url, stack.search_url, {"X-API-Key": stack.api_key}, Journal(None))
+    try:
+        now = datetime.now(timezone.utc)
+        wide = {
+            "start": (now - timedelta(days=30)).isoformat(),
+            "end": (now + timedelta(minutes=15)).isoformat(),
+        }
+        rows = nano.rows(
+            f'metadata.log_source="deep_{tag}_auth" | stats max(timestamp), count',
+            limit=10,
+            time_range=wide,
+        )
+        if not rows:
+            return None
+        row = rows[0] if isinstance(rows[0], dict) else {}
+        count_val = 0
+        max_ts_val: Any = None
+        for k, v in row.items():
+            kl = str(k).lower()
+            if kl == "count" or kl.startswith("count("):
+                try:
+                    count_val = int(float(v or 0))
+                except (TypeError, ValueError):
+                    count_val = 0
+            elif "max" in kl and "timestamp" in kl:
+                max_ts_val = v
+        if count_val == 0:
+            return None
+        dt = _parse_search_timestamp(max_ts_val)
+        if dt is None:
+            return None
+        return dt + timedelta(seconds=30)
+    finally:
+        nano.close()
+
+
 def existing_anchor(stack: Stack, tag: str) -> datetime | None:
     """The `now` an earlier seed of this tag was built with (a kept stack that
     is re-run), so the same rows are not written twice and the ground truth's
     window still covers them. The dense tail's last auth event is now - 30 s."""
+    if stack.backend == "spool":
+        return _existing_anchor_spool(stack, tag)
     resp = httpx.post(
         stack.ch_url,
         content=(f"SELECT toUnixTimestamp64Milli(max(timestamp)), count() FROM nanosiem.ocsf_logs "
@@ -358,4 +488,4 @@ def existing_anchor(stack: Stack, tag: str) -> datetime | None:
     ms, n = resp.text.split()
     if int(n) == 0:
         return None
-    return datetime.fromtimestamp(int(ms) / 1000, UTC) + timedelta(seconds=30)
+    return datetime.fromtimestamp(int(ms) / 1000, timezone.utc) + timedelta(seconds=30)

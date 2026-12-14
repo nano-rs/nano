@@ -53,7 +53,7 @@ DEFAULT_INSTALL_DIR = SCRIPT_DIR.parent
 
 # The first release whose installer honours NANO_CONVERT_EDITION. Convert also
 # checks the package's own install.sh for it (older packages cannot convert).
-MIN_CONVERT_VERSION = (2, 0, 32)
+MIN_CONVERT_VERSION = (2, 0, 32, 1, 0)
 OPEN_IMAGE_PREFIX = "ghcr.io/nano-rs/nano"
 CUSTOMER_LOCK = "images.enterprise.customer.lock"
 JOURNAL_NAME = ".nano-convert.json"
@@ -84,7 +84,7 @@ LICENSE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9.
 LICENSE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,255}$")
 DEPLOYMENT_ID_RE = re.compile(r"^deploy_[0-9a-hjkmnp-tv-z]{26}$")
 OFFLINE_LICENSE_MAX_BYTES = 262144
-SEMVER_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SEMVER_RE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?$")
 BINDING_RE = re.compile(r"install|bound|binding|another", re.IGNORECASE)
 # Never extracted over an install, never taken from a package.
 HOST_STATE_FILES = frozenset({".env", ".nano-role.env", JOURNAL_NAME, LOCK_NAME, PREVIOUS_JOURNAL_NAME,
@@ -115,19 +115,34 @@ class Check:
     warning: bool = False
 
 
+def is_nanostore_env(env: dict[str, str]) -> bool:
+    raw = (env.get("NANO_STORAGE_ENGINE") or "").strip().lower()
+    if raw in ("nanostore", "spool", "nano/spool", "nano-spool", "ocsf", "nano-ocsf"):
+        return True
+    if raw in ("clickhouse", "ch", "legacy"):
+        return False
+    return env.get("NANO_STORAGE_INPLACE") == "1" or bool((env.get("NANO_OCSF_DATA_DIR") or "").strip())
+
+
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def semver(value: str) -> tuple[int, int, int]:
+def semver(value: str) -> tuple[int, int, int, int, int]:
     match = SEMVER_RE.fullmatch((value or "").strip())
     if not match:
-        raise ConvertError(f"invalid release version {value!r}; expected X.Y.Z")
-    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+        raise ConvertError(f"invalid release version {value!r}; expected X.Y.Z[-rc.N]")
+    major, minor, patch, rc = match.groups()
+    if rc is not None:
+        return (int(major), int(minor), int(patch), 0, int(rc))
+    return (int(major), int(minor), int(patch), 1, 0)
 
 
 def version_text(parts: Sequence[int]) -> str:
-    return ".".join(str(part) for part in parts)
+    base = ".".join(str(part) for part in parts[:3])
+    if len(parts) >= 5 and parts[3] == 0:
+        return f"{base}-rc.{parts[4]}"
+    return base
 
 
 def print_checks(checks: Sequence[Check], title: str = "Preflight") -> None:
@@ -350,7 +365,7 @@ def inspect_package(path: pathlib.Path) -> PackageInfo:
                     raise ConvertError(f"{path.name} has an unsafe path: {member.name!r}")
                 head, _, rest = name.partition("/")
                 top = top or head
-                if head != top or not re.fullmatch(r"nano-[0-9]+\.[0-9]+\.[0-9]+", head):
+                if head != top or not re.fullmatch(r"nano-[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?", head):
                     raise ConvertError(f"{path.name} is not one nano-<version>/ tree (found {head!r})")
                 if not rest:
                     continue
@@ -599,7 +614,16 @@ class System:
     def compose_identity(self) -> dict[str, Any]:
         """The Compose project and the named volumes the databases run on."""
         identity: dict[str, Any] = {"project": "", "volumes": {}}
-        for container in ("nano-postgres", "nano-clickhouse"):
+        if is_nanostore_env(self.env()):
+            # nano/spool has no ClickHouse container; check Postgres (and ingest if present).
+            targets = ["nano-postgres"]
+            for candidate in ("nano-spool", "nano-ocsf-poc", "nano-ingest", "nanosiem-ingest"):
+                if self.inspect(candidate) is not None:
+                    targets.append(candidate)
+                    break
+        else:
+            targets = ["nano-postgres", "nano-clickhouse"]
+        for container in targets:
             info = self.inspect(container)
             if info is None:
                 raise ConvertError(f"container {container} not found")
@@ -609,7 +633,7 @@ class System:
             labels = (info.get("Config") or {}).get("Labels") or {}
             project = labels.get("com.docker.compose.project", "")
             if identity["project"] and project != identity["project"]:
-                raise ConvertError("nano-postgres and nano-clickhouse belong to different Compose projects")
+                raise ConvertError(f"{targets[0]} and {container} belong to different Compose projects")
             identity["project"] = project
             identity["volumes"][container] = sorted(
                 f"{mount.get('Name')}:{mount.get('Destination')}"
@@ -655,6 +679,8 @@ class System:
         return {"status": status, "valid": valid == "t", "locked_reason": reason, "token_rejected": rejected == "true"}
 
     def ch_event_snapshot(self) -> dict[str, dict[str, Any]]:
+        if is_nanostore_env(self.env()):
+            return {}
         present = set(self.ch(
             "SELECT name FROM system.tables WHERE database = 'nanosiem' "
             f"AND name IN ({','.join(repr(t) for t in EVENT_TABLES)}) ORDER BY name"
@@ -676,12 +702,16 @@ class System:
         ) or 0)
 
     def ch_enterprise_migrations(self) -> int:
+        if is_nanostore_env(self.env()):
+            return 0
         return int(self.ch(
             "SELECT count() FROM nanosiem._migrations "
             f"WHERE toUInt64OrZero(version) > {ENTERPRISE_MIGRATION_FLOOR}"
         ) or 0)
 
     def ch_enterprise_objects(self) -> list[str]:
+        if is_nanostore_env(self.env()):
+            return []
         out = self.ch(
             "SELECT name FROM system.tables WHERE database = 'nanosiem' AND (name LIKE 'logs_per_source_1h%' "
             "OR name LIKE 'sovereign_license_%') ORDER BY name"

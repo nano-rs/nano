@@ -1,0 +1,24 @@
+{
+  "id": "duo_context",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Duo Entity context data",
+  "description": "Google SecOps [DUO_CONTEXT] (JSON) — Duo Entity Context JSON managed endpoint security posture records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"endpoint_id\":\"EP1001\",\"timestamp\":\"2026-11-15T09:50:00Z\",\"last_updated\":1794736200,\"email\":\"alice@corp.example\",\"username\":\"alice\",\"device_name\":\"alice-endpoint-01\",\"ip_address\":\"10.14.2.11\",\"os_family\":\"macOS\",\"os_version\":\"15.1\",\"model\":\"MacBook Pro\",\"disk_encryption_status\":\"Encrypted\",\"firewall_status\":\"Enabled\",\"status\":\"active\"}",
+    "{\"endpoint_id\":\"EP1002\",\"timestamp\":\"2026-11-15T09:52:00Z\",\"last_updated\":1794736320,\"email\":\"bob@corp.example\",\"username\":\"bob\",\"device_name\":\"bob-endpoint-02\",\"ip_address\":\"10.14.2.12\",\"os_family\":\"Windows\",\"os_version\":\"11 24H2\",\"model\":\"ThinkPad X1\",\"disk_encryption_status\":\"Encrypted\",\"firewall_status\":\"Enabled\",\"status\":\"active\"}",
+    "{\"endpoint_id\":\"EP1003\",\"timestamp\":\"2026-11-15T09:54:00Z\",\"last_updated\":1794736440,\"email\":\"carol@corp.example\",\"username\":\"carol\",\"device_name\":\"carol-endpoint-03\",\"ip_address\":\"10.14.2.13\",\"os_family\":\"iOS\",\"os_version\":\"18.1\",\"model\":\"iPhone 16 Pro\",\"disk_encryption_status\":\"Encrypted\",\"firewall_status\":\"Enabled\",\"status\":\"active\"}",
+    "{\"endpoint_id\":\"EP1004\",\"timestamp\":\"2026-11-15T09:56:00Z\",\"last_updated\":1794736560,\"email\":\"dave@corp.example\",\"username\":\"dave\",\"device_name\":\"dave-endpoint-04\",\"ip_address\":\"10.14.2.14\",\"os_family\":\"macOS\",\"os_version\":\"15.0\",\"model\":\"MacBook Air\",\"disk_encryption_status\":\"Encrypted\",\"firewall_status\":\"Enabled\",\"status\":\"active\"}",
+    "{\"endpoint_id\":\"EP1005\",\"timestamp\":\"2026-11-15T09:58:00Z\",\"last_updated\":1794736680,\"email\":\"eve@corp.example\",\"username\":\"eve\",\"device_name\":\"eve-endpoint-05\",\"ip_address\":\"10.14.2.15\",\"os_family\":\"Windows\",\"os_version\":\"11 23H2\",\"model\":\"Latitude 7450\",\"disk_encryption_status\":\"Not Encrypted\",\"firewall_status\":\"Enabled\",\"status\":\"active\"}",
+    "{\"endpoint_id\":\"EP1006\",\"timestamp\":\"2026-11-15T10:00:00Z\",\"last_updated\":1794736800,\"email\":\"frank@corp.example\",\"username\":\"frank\",\"device_name\":\"frank-endpoint-06\",\"ip_address\":\"10.14.2.16\",\"os_family\":\"Android\",\"os_version\":\"15\",\"model\":\"Pixel 9\",\"disk_encryption_status\":\"Encrypted\",\"firewall_status\":\"Enabled\",\"status\":\"active\"}",
+    "{\"endpoint_id\":\"EP1007\",\"timestamp\":\"2026-11-15T10:02:00Z\",\"last_updated\":1794736920,\"email\":\"grace@corp.example\",\"username\":\"grace\",\"device_name\":\"grace-endpoint-07\",\"ip_address\":\"10.14.2.17\",\"os_family\":\"macOS\",\"os_version\":\"15.1\",\"model\":\"Mac Studio\",\"disk_encryption_status\":\"Encrypted\",\"firewall_status\":\"Disabled\",\"status\":\"active\"}"
+  ]
+}

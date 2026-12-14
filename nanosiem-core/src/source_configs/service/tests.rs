@@ -3386,3 +3386,33 @@ fn s3_visibility_timeout_is_emitted_only_when_set() {
     let parsed: toml::Value = toml::from_str(&set).unwrap();
     assert_eq!(parsed["sources"]["test"]["sqs"]["visibility_timeout_secs"].as_integer(), Some(60));
 }
+
+#[test]
+fn ensure_rule_belongs_to_config_rejects_cross_config_rule() {
+    let owner_config = Uuid::new_v4();
+    let other_config = Uuid::new_v4();
+    let rule = RoutingRule {
+        id: Uuid::new_v4(),
+        source_configuration_id: owner_config,
+        priority: 10,
+        match_field: "bucket".to_string(),
+        match_type: "exact".to_string(),
+        match_value: Some("my-bucket".to_string()),
+        target_source_type: "aws_cloudtrail".to_string(),
+        created_at: Utc::now(),
+        fires_24h: None,
+        last_fired_at: None,
+    };
+
+    assert!(SourceConfigService::ensure_rule_belongs_to_config(owner_config, &rule).is_ok());
+
+    let err = SourceConfigService::ensure_rule_belongs_to_config(other_config, &rule)
+        .expect_err("rule belonging to another config must return RuleNotFound");
+    assert!(
+        matches!(
+            err,
+            SourceConfigServiceError::RepositoryError(SourceConfigRepositoryError::RuleNotFound(_))
+        ),
+        "expected RuleNotFound, got {err:?}"
+    );
+}

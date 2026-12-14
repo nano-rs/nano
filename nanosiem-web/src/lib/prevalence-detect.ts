@@ -9,6 +9,7 @@
  */
 
 import type { PrevalenceArtifactType } from './api/types';
+import { normalizeProcessBasename } from './prevalence/artifactFields';
 
 /** Detected artifact, ready to feed the lookup endpoints. */
 export interface DetectedArtifact {
@@ -35,6 +36,25 @@ export function detectArtifact(input: string): DetectedArtifact | null {
     return { value: lower, kind: lower.length === 32 ? 'hash_md5' : 'hash_sha256' };
   }
 
+  // Parent->child process pair (`parent->child`, e.g. `winword.exe->powershell.exe`,
+  // `cmd.exe -> powershell.exe`, or `C:\Windows\System32\cmd.exe -> /usr/bin/curl`).
+  const arrowIdx = lower.indexOf('->');
+  if (arrowIdx > 0 && arrowIdx === lower.lastIndexOf('->')) {
+    const rawParent = trimmed.slice(0, arrowIdx).trim();
+    const rawChild = trimmed.slice(arrowIdx + 2).trim();
+    const looksLikeToken = (s: string) =>
+      s.length > 0 &&
+      !s.includes('://') &&
+      (!/\s/.test(s) || s.includes('/') || s.includes('\\'));
+    if (looksLikeToken(rawParent) && looksLikeToken(rawChild)) {
+      const parent = normalizeProcessBasename(rawParent);
+      const child = normalizeProcessBasename(rawChild);
+      if (parent && child && !/\s/.test(parent) && !/\s/.test(child)) {
+        return { value: `${parent}->${child}`, kind: 'parent_child_process' };
+      }
+    }
+  }
+
   // IP: covers v4 + v6. Private ranges flagged for the chip label. IPv6 is
   // lowercased to match the server's canonical storage form; IPv4 is
   // case-insensitive (decimal octets) so we preserve the user's input.
@@ -42,6 +62,16 @@ export function detectArtifact(input: string): DetectedArtifact | null {
   if (ipKind) {
     const isIpv6 = trimmed.includes(':');
     return { value: isIpv6 ? trimmed.toLowerCase() : trimmed, kind: ipKind };
+  }
+
+  // Unambiguous executable/script basename (e.g. `powershell.exe`, `dropper.dll`,
+  // `evil.ps1`) or explicit Unix/Windows executable path (e.g. `/bin/sh`,
+  // `/usr/bin/python3`, `C:\Users\alice\foo.py`). Checked before domain detection
+  // while deliberately excluding real IANA ccTLDs (`.sh`, `.py`, `.so`) so bare
+  // domains like `transfer.sh`, `example.py`, and `nic.so` stay classified as domains.
+  const processName = detectExecutableProcessName(trimmed);
+  if (processName) {
+    return { value: processName, kind: 'process_name' };
   }
 
   // Domain: per the server's `is_valid_domain` rules.
@@ -78,7 +108,7 @@ export function detectBulkArtifacts(text: string): DetectedArtifact[] {
 
 /**
  * Short human-facing label for the type chip. Matches the analyst lexicon
- * (`SHA256`, `MD5`, `IP`, `IP (private)`, `Domain`, `Subdomain`).
+ * across all 8 tracked prevalence kinds.
  */
 export function artifactKindLabel(kind: PrevalenceArtifactType): string {
   switch (kind) {
@@ -89,13 +119,23 @@ export function artifactKindLabel(kind: PrevalenceArtifactType): string {
     case 'hash_unknown':
       return 'Hash';
     case 'ip_address':
-      return 'IP';
+      return 'Dest IP';
     case 'ip_address_private':
       return 'IP (private)';
+    case 'src_ip':
+      return 'Src IP';
+    case 'web_src_ip':
+      return 'Web IP';
     case 'domain':
       return 'Domain';
     case 'subdomain':
       return 'Subdomain';
+    case 'registered_domain':
+      return 'eTLD+1';
+    case 'process_name':
+      return 'Process';
+    case 'parent_child_process':
+      return 'Parent→Child';
   }
 }
 
@@ -155,6 +195,108 @@ function isPrivateIpv6(value: string): boolean {
   return /^fc[0-9a-f]{2}:/.test(lower) || /^fd[0-9a-f]{2}:/.test(lower) || /^fe[89ab][0-9a-f]:/.test(lower);
 }
 
+/**
+ * Unambiguous executable, library, script, and package extensions that are NOT
+ * valid IANA TLDs, excluded from domain detection so searching `powershell.exe`,
+ * `dropper.dll`, `evil.ps1`, etc. classifies as `process_name` rather than a
+ * domain TLD. Real IANA ccTLDs (`.sh`, `.py`, `.so`, etc.) are deliberately
+ * excluded so `transfer.sh`, `example.py`, and `nic.so` remain `domain`.
+ */
+const EXECUTABLE_EXTENSIONS = new Set([
+  'exe',
+  'dll',
+  'sys',
+  'bat',
+  'cmd',
+  'ps1',
+  'vbs',
+  'msi',
+  'scr',
+  'jar',
+  'bin',
+  'elf',
+  'dylib',
+  'apk',
+  'dmg',
+  'pkg',
+  'deb',
+  'rpm',
+  'appimage',
+]);
+
+function detectExecutablePath(value: string): string | null {
+  if (
+    !value ||
+    value.includes('->') ||
+    value.includes('://') ||
+    value.endsWith('/') ||
+    value.endsWith('\\')
+  ) {
+    return null;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return null;
+  }
+
+  const hasSlash = value.includes('/');
+  const hasBackslash = value.includes('\\');
+  if (!hasSlash && !hasBackslash) return null;
+
+  const isDriveBackslash = /^[a-zA-Z]:\\/.test(value);
+  const isDriveSlash = /^[a-zA-Z]:\//.test(value);
+  const isUnc = value.startsWith('\\\\') && value.slice(2).includes('\\');
+
+  // Reject colons outside a leading Windows drive prefix (`C:\...` / `C:/...`).
+  const colonStart = isDriveBackslash || isDriveSlash ? 2 : 0;
+  if (value.slice(colonStart).includes(':')) return null;
+
+  if (/\s/.test(value)) {
+    // Allow whitespace only inside canonical Windows backslash directory names
+    // (`C:\Program Files\...\python.exe`, `\\server\My Share\tool.exe`); reject
+    // command lines like `/bin/sh -c id` or `C:\Windows\cmd.exe /c`.
+    if ((!isDriveBackslash && !isUnc) || hasSlash) return null;
+    const segments = value.split('\\');
+    const rawBase = segments[segments.length - 1] ?? '';
+    if (!rawBase || /\s/.test(rawBase)) return null;
+    if (!segments.every((seg) => seg.trim() === seg)) return null;
+  } else {
+    // No whitespace: require an explicit filesystem path shape so scheme-less
+    // URLs (`example.com/path`), CIDRs (`10.0.0.0/24`), dates (`2026/12/13`),
+    // and prose (`and/or`) do not classify as `process_name`.
+    const looksLikePath =
+      value.startsWith('/') ||
+      value.startsWith('./') ||
+      value.startsWith('../') ||
+      value.startsWith('~/') ||
+      isDriveSlash ||
+      isDriveBackslash ||
+      isUnc ||
+      (hasBackslash && !value.startsWith('\\\\'));
+    if (!looksLikePath) return null;
+  }
+
+  const norm = normalizeProcessBasename(value);
+  if (!norm || /\s/.test(norm) || !/[a-z0-9]/.test(norm)) return null;
+  return norm;
+}
+
+function detectExecutableProcessName(value: string): string | null {
+  if (value.includes('/') || value.includes('\\')) {
+    return detectExecutablePath(value);
+  }
+  if (/\s/.test(value)) return null;
+  const norm = normalizeProcessBasename(value);
+  if (!norm) return null;
+  const dotIdx = norm.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const ext = norm.slice(dotIdx + 1);
+  if (!EXECUTABLE_EXTENSIONS.has(ext)) return null;
+  const stem = norm.slice(0, dotIdx);
+  if (!/[a-z0-9]/.test(stem)) return null;
+  return norm;
+}
+
 function isValidDomain(value: string): boolean {
   if (!value.includes('.')) return false;
   if (value.length > 253) return false;
@@ -169,6 +311,7 @@ function isValidDomain(value: string): boolean {
   const tld = parts[parts.length - 1];
   if (!tld || tld.length < 2) return false;
   if (/^\d+$/.test(tld)) return false;
+  if (EXECUTABLE_EXTENSIONS.has(tld)) return false;
 
   for (const label of parts) {
     if (!label) return false;

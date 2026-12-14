@@ -1,0 +1,22 @@
+{
+  "id": "mysql_mariadb_audit_json",
+  "category": "databases_storage_ot",
+  "vendor": "Mysql Mariadb Audit",
+  "description": "Enterprise databases storage ot telemetry (JSON) for Mysql Mariadb Audit [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"audit_record\": {\"name\": \"Connect\", \"record\": \"1001_2026-11-28T14:22:01\", \"timestamp\": \"2026-11-28T14:22:01Z\", \"connection_id\": \"4101\", \"status\": 0, \"user\": \"svc_app[svc_app] @ [10.20.3.12]\", \"priv_user\": \"svc_app\", \"os_login\": \"\", \"proxy_user\": \"\", \"host\": \"app-01.corp.example.com\", \"ip\": \"10.20.3.12\", \"db\": \"billing_prod\"}}",
+    "{\"audit_record\": {\"name\": \"Query\", \"record\": \"1002_2026-11-28T14:22:05\", \"timestamp\": \"2026-11-28T14:22:05Z\", \"command_class\": \"select\", \"connection_id\": \"4101\", \"status\": 0, \"sqltext\": \"SELECT id, amount FROM invoices WHERE status = 'open'\", \"user\": \"svc_app[svc_app] @ [10.20.3.12]\", \"host\": \"app-01.corp.example.com\", \"ip\": \"10.20.3.12\", \"db\": \"billing_prod\"}}",
+    "{\"audit_record\": {\"name\": \"Connect\", \"record\": \"1003_2026-11-28T14:22:10\", \"timestamp\": \"2026-11-28T14:22:10Z\", \"connection_id\": \"4102\", \"status\": 1045, \"user\": \"root[root] @ [192.0.2.88]\", \"priv_user\": \"\", \"host\": \"\", \"ip\": \"192.0.2.88\", \"db\": \"\"}}",
+    "{\"audit_record\": {\"name\": \"Query\", \"record\": \"1004_2026-11-28T14:22:15\", \"timestamp\": \"2026-11-28T14:22:15Z\", \"command_class\": \"grant\", \"connection_id\": \"4103\", \"status\": 0, \"sqltext\": \"GRANT SELECT ON billing_prod.* TO 'analyst'@'10.20.1.15'\", \"user\": \"dba_alice[dba_alice] @ [10.20.1.15]\", \"host\": \"wks-alice.corp.example.com\", \"ip\": \"10.20.1.15\", \"db\": \"billing_prod\"}}",
+    "{\"audit_record\": {\"name\": \"Query\", \"record\": \"1005_2026-11-28T14:22:20\", \"timestamp\": \"2026-11-28T14:22:20Z\", \"command_class\": \"update\", \"connection_id\": \"4101\", \"status\": 0, \"sqltext\": \"UPDATE invoices SET status = 'paid' WHERE id = 8821\", \"user\": \"svc_app[svc_app] @ [10.20.3.12]\", \"host\": \"app-01.corp.example.com\", \"ip\": \"10.20.3.12\", \"db\": \"billing_prod\"}}",
+    "{\"audit_record\": {\"name\": \"Quit\", \"record\": \"1006_2026-11-28T14:22:25\", \"timestamp\": \"2026-11-28T14:22:25Z\", \"connection_id\": \"4101\", \"status\": 0, \"user\": \"svc_app[svc_app] @ [10.20.3.12]\", \"host\": \"app-01.corp.example.com\", \"ip\": \"10.20.3.12\", \"db\": \"billing_prod\"}}"
+  ]
+}

@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Start one Patroni member of nano's PostgreSQL HA tier (NAN-5214).
+
+Runs as root, prepares the member, then execs Patroni as `postgres`:
+
+1. Copies the cluster certificate and key into a private tmpfs that the
+   `postgres` user owns (PostgreSQL refuses a group-readable key).
+2. Fills the sizing placeholders in the rendered patroni.yml.
+3. Refuses a data directory from a different PostgreSQL major version: a major
+   upgrade is a documented offline procedure, never an accident of an image
+   bump.
+4. A member that is not the bootstrap member (the first postgres host in the
+   inventory) waits until the cluster's initialize key exists in etcd, so it
+   can only clone from the leader and never runs initdb. That is what makes
+   converting an existing single-postgres install safe: the original host
+   adopts its data directory and nothing else can win the bootstrap race.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import pwd
+import shutil
+import ssl
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+TLS_SOURCE = Path("/etc/nano/tls")
+TLS_RUNTIME = Path("/run/nano-tls")
+CONFIG_TEMPLATE = Path("/etc/nano/patroni/patroni.yml")
+CONFIG_RUNTIME = Path("/run/patroni/patroni.yml")
+STEER = "/usr/local/bin/nano-etcd-leader-steer"
+DATA_DIR = Path("/var/lib/postgresql/data")
+# NAN-5214: survives the data volume. The callback records the cluster's
+# system identifier here once PostgreSQL runs (see cluster_marker()).
+STATE_DIR = Path("/var/lib/nano-ha-state")
+MARKER = STATE_DIR / "cluster.json"
+RUNBOOK = (
+    "see 'PostgreSQL and Valkey failover -> Recovering after losing the bootstrap host and etcd' "
+    "in the multi-node guide: restore from backup, or re-seed from a surviving member "
+    "(NANO_PATRONI_ADOPT_EXISTING=true on that member)"
+)
+IMAGE_MAJOR = os.environ.get("PG_MAJOR", "17")
+PLACEHOLDERS = (
+    "POSTGRES_MAX_CONNECTIONS",
+    "POSTGRES_SHARED_BUFFERS",
+    "POSTGRES_EFFECTIVE_CACHE_SIZE",
+    "POSTGRES_WORK_MEM",
+)
+
+
+def log(message: str) -> None:
+    print(f"nano-patroni: {message}", file=sys.stderr, flush=True)
+
+
+def fail(message: str) -> None:
+    log(f"error: {message}")
+    sys.exit(78)
+
+
+def stage_tls(uid: int, gid: int) -> None:
+    TLS_RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    os.chown(TLS_RUNTIME, uid, gid)
+    for name, mode in (("server.crt", 0o644), ("server.key", 0o600), ("ca.crt", 0o644)):
+        source = TLS_SOURCE / name
+        if not source.is_file() or source.stat().st_size == 0:
+            fail(f"{source} is missing or empty; PostgreSQL HA requires the cluster TLS material")
+        target = TLS_RUNTIME / name
+        shutil.copyfile(source, target)
+        os.chown(target, uid, gid)
+        target.chmod(mode)
+
+
+def render_config(uid: int, gid: int) -> None:
+    text = CONFIG_TEMPLATE.read_text(encoding="utf-8")
+    for key in PLACEHOLDERS:
+        value = os.environ.get(key, "")
+        if not value:
+            fail(f"{key} is not set")
+        # Values land inside JSON strings; refuse anything that could escape one.
+        if any(ch in value for ch in '"\\\n'):
+            fail(f"{key} contains an unsupported character")
+        text = text.replace(f"@@{key}@@", value)
+    if "@@" in text:
+        fail("patroni.yml still has an unfilled placeholder")
+    config = json.loads(text)
+    # Ints where PostgreSQL wants them (JSON from the renderer keeps strings).
+    params = config["bootstrap"]["dcs"]["postgresql"]["parameters"]
+    params["max_connections"] = int(params["max_connections"])
+    CONFIG_RUNTIME.parent.mkdir(mode=0o700, exist_ok=True)
+    os.chown(CONFIG_RUNTIME.parent, uid, gid)
+    CONFIG_RUNTIME.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    os.chown(CONFIG_RUNTIME, uid, gid)
+    CONFIG_RUNTIME.chmod(0o600)
+    return config
+
+
+def prepare_data_dir(uid: int, gid: int) -> bool:
+    """Ownership/mode fixes. Returns True when the directory holds a cluster."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(DATA_DIR, uid, gid)
+    DATA_DIR.chmod(0o700)
+    version_file = DATA_DIR / "PG_VERSION"
+    if not version_file.exists():
+        return False
+    data_major = version_file.read_text(encoding="utf-8").strip()
+    if data_major != IMAGE_MAJOR:
+        fail(
+            f"the data directory is PostgreSQL {data_major} but this image runs PostgreSQL {IMAGE_MAJOR}. "
+            "A major-version upgrade is an offline procedure (see the self-run HA guide); "
+            "roll back to the previous nano release to start this member."
+        )
+    return True
+
+
+def _etcd_context() -> ssl.SSLContext:
+    context = ssl.create_default_context(cafile=str(TLS_RUNTIME / "ca.crt"))
+    # Chain-verified mutual TLS. Patroni itself verifies the host name.
+    context.check_hostname = False
+    # Same acceptance as Go/OpenSSL peers (etcd, HAProxy): no RFC 5280
+    # strictness beyond chain verification.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    context.load_cert_chain(str(TLS_RUNTIME / "server.crt"), str(TLS_RUNTIME / "server.key"))
+    return context
+
+
+def initialize_key_exists(endpoints: list[str], scope: str) -> bool | None:
+    key = base64.b64encode(f"/nano/{scope}/initialize".encode()).decode()
+    body = json.dumps({"key": key}).encode()
+    context = _etcd_context()
+    for endpoint in endpoints:
+        request = urllib.request.Request(
+            f"https://{endpoint}/v3/kv/range",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5, context=context) as response:
+                payload = json.loads(response.read() or b"{}")
+        except Exception as error:  # noqa: BLE001 - try the next member
+            log(f"etcd {endpoint} not ready: {error}")
+            continue
+        return bool(payload.get("kvs"))
+    return None
+
+
+def recorded_system_identifiers() -> list[str]:
+    """Every place this member can see that says the cluster was initialised."""
+    found: list[str] = []
+    try:
+        marker = json.loads(MARKER.read_text(encoding="utf-8"))
+        if marker.get("system_identifier"):
+            found.append(f"marker:{marker['system_identifier']}")
+    except (OSError, ValueError):
+        pass
+    if os.environ.get("NANO_PG_HA_SYSTEM_ID"):
+        found.append(f"env:{os.environ['NANO_PG_HA_SYSTEM_ID']}")
+    return found
+
+
+def peer_system_identifiers() -> list[str]:
+    """System identifiers the other members' Patroni REST APIs report."""
+    me = os.environ.get("NANO_HOST_ID", "")
+    context = ssl.create_default_context(cafile=str(TLS_RUNTIME / "ca.crt"))
+    context.check_hostname = False
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    found: list[str] = []
+    for entry in filter(None, os.environ.get("NANO_POSTGRES_HA_MEMBERS", "").split(",")):
+        member, _, rest = entry.partition("=")
+        address, _, ports = rest.partition("@")
+        _, _, api_port = ports.partition("@")
+        if member == me or not address or not api_port:
+            continue
+        try:
+            with urllib.request.urlopen(f"https://{address}:{api_port}/patroni", timeout=3, context=context) as response:
+                payload = json.loads(response.read() or b"{}")
+        except Exception:  # noqa: BLE001 - an unreachable peer proves nothing
+            continue
+        if payload.get("database_system_identifier"):
+            found.append(f"{member}:{payload['database_system_identifier']}")
+    return found
+
+
+def data_system_identifier() -> str | None:
+    """The system identifier of the data directory on this member, if any."""
+    import subprocess
+
+    try:
+        output = subprocess.run(
+            ["pg_controldata", "-D", str(DATA_DIR)], capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in output.splitlines():
+        if line.startswith("Database system identifier"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def foreign_data_refusal(recorded: str, actual: str | None) -> str | None:
+    """Refuse a data directory from another cluster than the shared .env records (pure)."""
+    if not recorded or not actual or recorded == actual:
+        return None
+    return (
+        f"this member's data directory is cluster {actual}, but the shared .env records "
+        f"NANO_PG_HA_SYSTEM_ID={recorded}. Refusing to start a foreign database. " + RUNBOOK
+    )
+
+
+def initdb_refusal(evidence: list[str], allow_reinit: bool) -> str | None:
+    """Why a bootstrap member must NOT initdb, or None when it may (pure)."""
+    if not evidence or allow_reinit:
+        return None
+    return (
+        "refusing to initialise a NEW PostgreSQL cluster: this install was already initialised "
+        f"({', '.join(evidence)}) but the data directory is empty and etcd has no cluster. "
+        "Starting empty would silently replace the database. " + RUNBOOK
+        + ". Set NANO_PATRONI_ALLOW_REINIT=true only to deliberately start an empty cluster."
+    )
+
+
+def wait_for_cluster(scope: str) -> None:
+    endpoints = [item for item in os.environ.get("NANO_ETCD_ENDPOINTS", "").split(",") if item]
+    if not endpoints:
+        fail("NANO_ETCD_ENDPOINTS is empty")
+    logged = False
+    while True:
+        state = initialize_key_exists(endpoints, scope)
+        if state:
+            return
+        if not logged:
+            log("waiting for the bootstrap member to initialise the cluster (this member only clones)")
+            logged = True
+        time.sleep(3)
+
+
+def start_etcd_leader_steer(uid: int, gid: int) -> None:
+    """NAN-5241: on a postgres host that also runs an etcd member, keep etcd
+    leadership off this host while it is the PostgreSQL primary (see
+    nano-etcd-leader-steer). Forked before Patroni replaces this process; it
+    runs as `postgres` and Patroni (PID 1) reaps it."""
+    if not os.environ.get("NANO_ETCD_LOCAL_ENDPOINT"):
+        return
+    if os.fork() == 0:
+        try:
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+            os.execv(STEER, [STEER])
+        finally:
+            os._exit(1)
+
+
+def main() -> None:
+    postgres = pwd.getpwnam("postgres")
+    uid, gid = postgres.pw_uid, postgres.pw_gid
+    for key in ("PATRONI_SUPERUSER_PASSWORD", "PATRONI_REPLICATION_PASSWORD", "PATRONI_RESTAPI_PASSWORD"):
+        if not os.environ.get(key):
+            fail(f"{key} is not set; copy the updated shared .env from the first app host")
+    scope = os.environ.get("NANO_POSTGRES_HA_SCOPE", "")
+    if not scope:
+        fail("NANO_POSTGRES_HA_SCOPE is not set")
+    stage_tls(uid, gid)
+    render_config(uid, gid)
+    has_data = prepare_data_dir(uid, gid)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(STATE_DIR, uid, gid)
+    bootstrap = os.environ.get("NANO_PATRONI_BOOTSTRAP") == "true"
+    if has_data:
+        refusal = foreign_data_refusal(os.environ.get("NANO_PG_HA_SYSTEM_ID", ""), data_system_identifier())
+        if refusal:
+            fail(refusal)
+    adopt = os.environ.get("NANO_PATRONI_ADOPT_EXISTING") == "true" and has_data
+    if bootstrap and not has_data:
+        endpoints = [item for item in os.environ.get("NANO_ETCD_ENDPOINTS", "").split(",") if item]
+        initialized = initialize_key_exists(endpoints, scope)
+        while initialized is None:
+            log("waiting for etcd before deciding whether this member may initialise the cluster")
+            time.sleep(3)
+            initialized = initialize_key_exists(endpoints, scope)
+        if not initialized:
+            # No cluster in etcd: initdb only for a genuinely new install.
+            refusal = initdb_refusal(
+                recorded_system_identifiers() + peer_system_identifiers(),
+                os.environ.get("NANO_PATRONI_ALLOW_REINIT") == "true",
+            )
+            if refusal:
+                fail(refusal)
+    if adopt:
+        log("NANO_PATRONI_ADOPT_EXISTING: this member adopts its data directory as the cluster (no initdb)")
+    elif not bootstrap:
+        # Even a member with an old data directory waits: Patroni compares
+        # system identifiers and refuses a foreign cluster, but only once the
+        # leader's initialize key exists.
+        wait_for_cluster(scope)
+    elif has_data:
+        log("bootstrap member with an existing data directory: Patroni adopts it (no initdb)")
+    Path("/var/run/postgresql").mkdir(exist_ok=True)
+    os.chown("/var/run/postgresql", uid, gid)
+    start_etcd_leader_steer(uid, gid)
+    os.execvp("gosu", ["gosu", "postgres", "patroni", str(CONFIG_RUNTIME)])
+
+
+if __name__ == "__main__":
+    main()

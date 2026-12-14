@@ -6,7 +6,7 @@
  * underline on the active tab.
  *
  * Tabs are filtered against the user's permissions so e.g. Sessions hides
- * for someone without `users:view`.
+ * for someone without `sessions:admin`.
  */
 
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -29,7 +29,7 @@ const TABS: TabDef[] = [
   { id: 'groups', label: 'Groups', icon: UserCog, permissions: ['groups:view'] },
   { id: 'roles', label: 'Roles', icon: KeyRound, permissions: ['roles:view'] },
   { id: 'api-keys', label: 'API Keys', icon: Bolt, permissions: ['apikeys:view'] },
-  { id: 'sessions', label: 'Sessions', icon: Clock, permissions: ['users:view'] },
+  { id: 'sessions', label: 'Sessions', icon: Clock, permissions: ['sessions:admin'] },
 ];
 
 interface AccessSubnavProps {

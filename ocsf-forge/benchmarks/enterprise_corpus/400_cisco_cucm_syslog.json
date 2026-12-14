@@ -1,0 +1,23 @@
+{
+  "id": "cisco_cucm_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Cisco Call Manager",
+  "description": "Google SecOps [CISCO_CALL_MANAGER] (SYSLOG) — Cisco Unified Communications Manager %UC_AUDITLOG-6-AdministrativeEvent syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cucm-pub-01.corp.example.com local7 6 : 441: cucm-pub-01.corp.example.com: Nov 28 2026 14:22:01.120 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=adm_alice][ClientAddress=10.20.0.40][Severity=6][EventType=UserLogging][ResourceAccessed=CUCM Admin][EventStatus=Success][AuditDetails=User adm_alice logged in successfully]",
+    "<132>Nov 28 14:22:07 cucm-pub-01.corp.example.com local7 4 : 442: cucm-pub-01.corp.example.com: Nov 28 2026 14:22:07.410 UTC : %UC_AUDITLOG-4-AdministrativeEvent: %[UserID=bob][ClientAddress=203.0.113.77][Severity=4][EventType=UserLogging][ResourceAccessed=CUCM Admin][EventStatus=Failure][AuditDetails=Invalid username or password]",
+    "<134>Nov 28 14:22:13 cucm-pub-01.corp.example.com local7 6 : 443: cucm-pub-01.corp.example.com: Nov 28 2026 14:22:13.805 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=adm_carol][ClientAddress=10.20.0.45][Severity=6][EventType=GeneralConfigurationUpdate][ResourceAccessed=SIPTrunk][EventStatus=Success][AuditDetails=Updated SIP trunk route pattern]",
+    "<134>Nov 28 14:22:19 cucm-sub-02.corp.example.com local7 6 : 444: cucm-sub-02.corp.example.com: Nov 28 2026 14:22:19.220 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=adm_dave][ClientAddress=10.20.0.42][Severity=6][EventType=UserRoleMembershipUpdate][ResourceAccessed=EndUser][EventStatus=Success][AuditDetails=Added Standard CCM Admin role]",
+    "<132>Nov 28 14:22:25 cucm-sub-02.corp.example.com local7 4 : 445: cucm-sub-02.corp.example.com: Nov 28 2026 14:22:25.619 UTC : %UC_AUDITLOG-4-AdministrativeEvent: %[UserID=eve][ClientAddress=192.0.2.88][Severity=4][EventType=UserLogging][ResourceAccessed=CUCM CLI][EventStatus=Failure][AuditDetails=SSH authentication failed]",
+    "<134>Nov 28 14:22:31 cucm-pub-01.corp.example.com local7 6 : 446: cucm-pub-01.corp.example.com: Nov 28 2026 14:22:31.044 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=adm_alice][ClientAddress=10.20.0.40][Severity=6][EventType=PasswordChange][ResourceAccessed=AppUser][EventStatus=Success][AuditDetails=Rotated application user credential]",
+    "<134>Nov 28 14:22:38 cucm-pub-01.corp.example.com local7 6 : 447: cucm-pub-01.corp.example.com: Nov 28 2026 14:22:38.912 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=adm_alice][ClientAddress=10.20.0.40][Severity=6][EventType=UserLogging][ResourceAccessed=CUCM Admin][EventStatus=Success][AuditDetails=User adm_alice logged out]"
+  ]
+}

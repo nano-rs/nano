@@ -412,3 +412,94 @@ fn human_hours_reads_naturally() {
     assert_eq!(human_hours(7.4), "7 hours");
     assert_eq!(human_hours(72.0), "3 days");
 }
+
+#[test]
+fn nanostore_component_labels_thresholds_and_shared_postgres_copy() {
+    let band = EvictorBand::DEFAULT;
+    assert_eq!(DiskComponent::Nanostore.as_str(), "nanostore");
+    assert_eq!(DiskComponent::Nanostore.label(), "nano/spool disk");
+    assert_eq!(
+        warn_fraction_for(DiskComponent::Nanostore, &band),
+        band.clickhouse_warn_fraction()
+    );
+
+    let mut ns = measured(0.55, 100 * GIB);
+    ns.component = DiskComponent::Nanostore;
+    ns.name = "nano/spool".into();
+    assert_eq!(ns.key(), "nanostore:-:nano/spool");
+    assert_eq!(ns.display_name(), "nano/spool disk");
+
+    let mut legacy_ns = ns.clone();
+    legacy_ns.name = "nanostore".into();
+    assert_eq!(legacy_ns.display_name(), "nano/spool disk");
+    assert_eq!(legacy_ns.legacy_keys(), &["clickhouse:-:nanostore"]);
+
+    let mut hosted_ns = ns.clone();
+    hosted_ns.host = Some("ingest-0".into());
+    assert!(hosted_ns.legacy_keys().is_empty());
+
+    let mut hosted_legacy = legacy_ns.clone();
+    hosted_legacy.host = Some("ingest-0".into());
+    assert!(hosted_legacy.legacy_keys().is_empty());
+
+    let pg = postgres_volume(GIB, Some(GIB / 2), &PostgresCapacity::SharesClickHouseDisk, Some(&ns));
+    assert_eq!(pg.shared_with.as_deref(), Some("nanostore:-:nano/spool"));
+    assert!(pg.detail.contains("shares the nano/spool filesystem"), "got: {}", pg.detail);
+
+    let pg_unreadable = postgres_volume(GIB, None, &PostgresCapacity::SharesClickHouseDisk, None);
+    assert!(
+        !pg_unreadable.detail.contains("ClickHouse"),
+        "unreadable shared fs copy must be engine-neutral: {}",
+        pg_unreadable.detail
+    );
+}
+
+#[test]
+fn nanostore_forecast_targets_evictor_pause_and_merges_legacy_samples() {
+    let band = EvictorBand::DEFAULT; // high=0.80, pause=0.92
+    let now = Utc::now();
+
+    let mut ns = measured(0.84, 100 * GIB);
+    ns.component = DiskComponent::Nanostore;
+    ns.name = "nano/spool".into();
+    ns.level = classify_usage_from(0.84, warn_fraction_for(DiskComponent::Nanostore, &band));
+
+    // Mixed pre-upgrade ("clickhouse:-:nanostore"), rc.11 ("nanostore:-:nanostore"), and
+    // current ("nanostore:-:nano/spool") samples growing at 1 GiB/h (8 GiB headroom to 92%
+    // pause -> ~8h, below 24h escalation window, above 80% high floor), including an
+    // overlapping timestamp to exercise sort + dedup merge.
+    let t_minus_2h = now - chrono::Duration::hours(2);
+    let t_minus_1h = now - chrono::Duration::hours(1);
+    let mut samples = std::collections::HashMap::new();
+    samples.insert(
+        "clickhouse:-:nanostore".to_string(),
+        vec![(t_minus_2h, 82 * GIB)],
+    );
+    samples.insert(
+        "nanostore:-:nanostore".to_string(),
+        vec![(t_minus_1h, 83 * GIB)],
+    );
+    samples.insert(
+        "nanostore:-:nano/spool".to_string(),
+        vec![(t_minus_1h, 83 * GIB)],
+    );
+
+    let mut report = DiskHealthReport::new(vec![ns], vec![]);
+    report.checked_at = now;
+    apply_forecasts(&mut report, &samples, &band);
+
+    let vol = &report.volumes[0];
+    assert_eq!(
+        vol.legacy_keys(),
+        &["nanostore:-:nanostore", "clickhouse:-:nanostore"]
+    );
+    let fc = vol
+        .forecast
+        .as_ref()
+        .expect("legacy clickhouse:-:nanostore and nanostore:-:nanostore samples must preserve forecast continuity");
+    assert_eq!(fc.full_fraction, band.pause);
+    assert_eq!(fc.samples, 3);
+    assert!(fc.escalated, "above band.high with <24h to pause must escalate");
+    assert_eq!(vol.level, DiskLevel::Critical);
+    assert!((fc.hours_to_full.unwrap() - 8.0).abs() < 0.2);
+}

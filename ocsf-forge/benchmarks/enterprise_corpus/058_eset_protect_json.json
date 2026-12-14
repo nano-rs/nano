@@ -1,0 +1,23 @@
+{
+  "id": "eset_protect_json",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Eset Protect JSON",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (JSON) for Eset Protect JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.120Z eset-srv-01 ERAServer - - - {\"event_type\":\"Threat_Event\",\"ipv4\":\"10.20.1.15\",\"hostname\":\"wkstn-alice.corp.example.com\",\"occured\":\"28-Nov-2026 14:22:01\",\"severity\":\"Warning\",\"threat_type\":\"trojan\",\"threat_name\":\"Win64/Agent.ABQ\",\"scanner_id\":\"Real-time file system protection\",\"object_uri\":\"file:///C:/Users/alice/Downloads/invoice.exe\",\"action_taken\":\"cleaned by deleting\",\"username\":\"CORP\\\\alice\",\"processname\":\"C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe\",\"hash\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001\"}",
+    "<134>1 2026-11-28T14:22:06.230Z eset-srv-01 ERAServer - - - {\"event_type\":\"Threat_Event\",\"ipv4\":\"10.20.1.16\",\"hostname\":\"wkstn-bob.corp.example.com\",\"occured\":\"28-Nov-2026 14:22:06\",\"severity\":\"Critical\",\"threat_type\":\"trojan\",\"threat_name\":\"PowerShell/TrojanDownloader.Agent.B\",\"scanner_id\":\"AMSI scanner\",\"object_uri\":\"file:///C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe\",\"action_taken\":\"blocked\",\"username\":\"CORP\\\\bob\",\"processname\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\",\"hash\":\"2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002\"}",
+    "<134>1 2026-11-28T14:22:11.340Z eset-srv-01 ERAServer - - - {\"event_type\":\"FirewallAggregated_Event\",\"ipv4\":\"10.20.8.41\",\"hostname\":\"wkstn-eve.corp.example.com\",\"occured\":\"28-Nov-2026 14:22:11\",\"severity\":\"Warning\",\"event\":\"Detected covert C2 traffic\",\"source_address\":\"10.20.8.41\",\"source_port\":50100,\"target_address\":\"203.0.113.199\",\"target_port\":443,\"protocol\":\"TCP\",\"action_taken\":\"blocked\",\"username\":\"CORP\\\\eve\",\"processname\":\"C:\\\\Users\\\\Public\\\\beacon.exe\"}",
+    "<134>1 2026-11-28T14:22:16.450Z eset-srv-01 ERAServer - - - {\"event_type\":\"HipsAggregated_Event\",\"ipv4\":\"10.20.1.18\",\"hostname\":\"wkstn-charlie.corp.example.com\",\"occured\":\"28-Nov-2026 14:22:16\",\"severity\":\"Critical\",\"rule_name\":\"Block LSASS Memory Access\",\"target\":\"C:\\\\Windows\\\\System32\\\\lsass.exe\",\"action_taken\":\"blocked\",\"username\":\"CORP\\\\charlie\",\"processname\":\"C:\\\\Windows\\\\System32\\\\rundll32.exe\"}",
+    "<134>1 2026-11-28T14:22:21.560Z eset-srv-01 ERAServer - - - {\"event_type\":\"Threat_Event\",\"ipv4\":\"10.20.2.25\",\"hostname\":\"wkstn-dave.corp.example.com\",\"occured\":\"28-Nov-2026 14:22:21\",\"severity\":\"Critical\",\"threat_type\":\"ransomware\",\"threat_name\":\"Win32/Filecoder.LockBit\",\"scanner_id\":\"Ransomware Shield\",\"object_uri\":\"file:///C:/Users/dave/AppData/Local/Temp/enc.exe\",\"action_taken\":\"terminated and quarantined\",\"username\":\"CORP\\\\dave\",\"processname\":\"C:\\\\Users\\\\dave\\\\AppData\\\\Local\\\\Temp\\\\enc.exe\",\"hash\":\"6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006\"}",
+    "<134>1 2026-11-28T14:22:26.670Z eset-srv-01 ERAServer - - - {\"event_type\":\"Threat_Event\",\"ipv4\":\"10.20.3.12\",\"hostname\":\"srv-app-02.corp.example.com\",\"occured\":\"28-Nov-2026 14:22:26\",\"severity\":\"Warning\",\"threat_type\":\"potentially unwanted application\",\"threat_name\":\"Linux/CoinMiner.XMRig\",\"scanner_id\":\"On-access scanner\",\"object_uri\":\"file:///tmp/.cache/xmrig\",\"action_taken\":\"deleted\",\"username\":\"root\",\"processname\":\"/tmp/.cache/xmrig\",\"hash\":\"3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003\"}",
+    "<134>1 2026-11-28T14:22:31.780Z eset-srv-01 ERAServer - - - {\"event_type\":\"FilteredWebsites_Event\",\"ipv4\":\"10.20.1.40\",\"hostname\":\"wkstn-frank.corp.example.com\",\"occured\":\"28-Nov-2026 14:22:31\",\"severity\":\"Warning\",\"object_uri\":\"https://phish.example.org/oauth/login\",\"action_taken\":\"blocked\",\"rule_name\":\"Anti-Phishing\",\"username\":\"CORP\\\\frank\",\"processname\":\"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\"}"
+  ]
+}

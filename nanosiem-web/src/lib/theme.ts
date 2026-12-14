@@ -18,6 +18,7 @@
 export const THEMES = [
   'light',
   'paper',
+  'catppuccin-latte',
   'dark',
   'matte',
   'mono',
@@ -25,6 +26,7 @@ export const THEMES = [
   'dark-violet',
   'dark-emerald',
   'dark-amber',
+  'catppuccin-mocha',
 ] as const;
 
 export type Theme = (typeof THEMES)[number];
@@ -38,6 +40,7 @@ const DARK_APPEARANCE = new Set<string>([
   'dark-violet',
   'dark-emerald',
   'dark-amber',
+  'catppuccin-mocha',
 ]);
 
 /**
@@ -67,6 +70,8 @@ export function sonnerAppearance(resolvedTheme: string | undefined): 'light' | '
 /** Human labels for the theme picker. */
 export const THEME_LABELS: Record<Theme, string> = {
   light: 'Light',
+  paper: 'Matte White',
+  'catppuccin-latte': 'Catppuccin Latte',
   dark: 'Dark',
   matte: 'Matte Black',
   mono: 'Matte Mono',
@@ -74,7 +79,7 @@ export const THEME_LABELS: Record<Theme, string> = {
   'dark-violet': 'Dark · Violet',
   'dark-emerald': 'Dark · Emerald',
   'dark-amber': 'Dark · Amber',
-  paper: 'Matte White',
+  'catppuccin-mocha': 'Catppuccin Mocha',
 };
 
 /**
@@ -86,6 +91,8 @@ export const THEME_LABELS: Record<Theme, string> = {
  */
 export const THEME_SWATCH: Record<Theme, { surface: string; accent: string }> = {
   light: { surface: '#F1F5F9', accent: '#0891B2' },
+  paper: { surface: '#FFFFFF', accent: '#111111' },
+  'catppuccin-latte': { surface: '#EFF1F5', accent: '#8839EF' },
   dark: { surface: '#0B0E12', accent: '#5EE7F0' },
   matte: { surface: '#121212', accent: '#E68E0D' },
   mono: { surface: '#121212', accent: '#EAEAEA' },
@@ -93,5 +100,5 @@ export const THEME_SWATCH: Record<Theme, { surface: string; accent: string }> = 
   'dark-violet': { surface: '#0B0E12', accent: '#B58CFF' },
   'dark-emerald': { surface: '#0B0E12', accent: '#4FD6A0' },
   'dark-amber': { surface: '#0B0E12', accent: '#FFB454' },
-  paper: { surface: '#FFFFFF', accent: '#111111' },
+  'catppuccin-mocha': { surface: '#1E1E2E', accent: '#CBA6F7' },
 };

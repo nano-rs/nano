@@ -1,0 +1,24 @@
+{
+  "id": "zscaler_nss_feeds",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Zscaler NSS Feeds for Alerts",
+  "description": "Google SecOps [ZSCALER_NSS_FEEDS] (JSON) — Zscaler NSS Alerts Feed threat detection JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"datetime\": \"2026-11-15 20:15:01\", \"alertid\": \"z-alrt-88120\", \"severity\": \"CRITICAL\", \"category\": \"Malware Protection\", \"user\": \"mchen@corp.example\", \"clientip\": \"10.14.22.14\", \"serverip\": \"198.51.100.120\", \"url\": \"http://dl.bad-drop.example/payload.bin\", \"threatname\": \"Trojan.GenericKD\", \"action\": \"Blocked\", \"department\": \"Engineering\", \"location\": \"HQ-SF\"}",
+    "{\"datetime\": \"2026-11-15 20:15:29\", \"alertid\": \"z-alrt-88121\", \"severity\": \"HIGH\", \"category\": \"Advanced Threat Protection\", \"user\": \"rjohnson@corp.example\", \"clientip\": \"10.14.22.18\", \"serverip\": \"192.0.2.144\", \"url\": \"https://c2-panel.bad.example/gate\", \"threatname\": \"Botnet.CobaltStrike\", \"action\": \"Blocked\", \"department\": \"Sales\", \"location\": \"HQ-SF\"}",
+    "{\"datetime\": \"2026-11-15 20:16:14\", \"alertid\": \"z-alrt-88122\", \"severity\": \"HIGH\", \"category\": \"Phishing Protection\", \"user\": \"alvarez@corp.example\", \"clientip\": \"10.14.22.22\", \"serverip\": \"198.51.100.91\", \"url\": \"https://sso-verify.bad.example/login\", \"threatname\": \"Phish.CredentialHarvest\", \"action\": \"Blocked\", \"department\": \"Finance\", \"location\": \"HQ-SF\"}",
+    "{\"datetime\": \"2026-11-15 20:16:48\", \"alertid\": \"z-alrt-88123\", \"severity\": \"CRITICAL\", \"category\": \"Cloud Sandbox\", \"user\": \"jdoe@corp.example\", \"clientip\": \"10.14.22.25\", \"serverip\": \"198.51.100.125\", \"url\": \"https://files.bad.example/invoice.docm\", \"threatname\": \"Sandbox.Ransomware.Dropper\", \"action\": \"Quarantined\", \"department\": \"Operations\", \"location\": \"HQ-SF\"}",
+    "{\"datetime\": \"2026-11-15 20:17:22\", \"alertid\": \"z-alrt-88124\", \"severity\": \"MEDIUM\", \"category\": \"DLP Alert\", \"user\": \"mgarcia@corp.example\", \"clientip\": \"10.14.22.30\", \"serverip\": \"198.51.100.80\", \"url\": \"https://upload.personal.example/put\", \"threatname\": \"DLP.HR.Confidential\", \"action\": \"Blocked\", \"department\": \"HR\", \"location\": \"HQ-SF\"}",
+    "{\"datetime\": \"2026-11-15 20:18:08\", \"alertid\": \"z-alrt-88125\", \"severity\": \"HIGH\", \"category\": \"Browser Isolation\", \"user\": \"ekim@corp.example\", \"clientip\": \"10.14.22.35\", \"serverip\": \"203.0.113.88\", \"url\": \"https://newly-reg.unknown.example/promo\", \"threatname\": \"Suspicious.NRD\", \"action\": \"Isolated\", \"department\": \"Marketing\", \"location\": \"HQ-SF\"}",
+    "{\"datetime\": \"2026-11-15 20:18:45\", \"alertid\": \"z-alrt-88126\", \"severity\": \"MEDIUM\", \"category\": \"Firewall Alert\", \"user\": \"lpatel@corp.example\", \"clientip\": \"10.14.22.40\", \"serverip\": \"198.51.100.190\", \"url\": \"tcp://198.51.100.190:9001\", \"threatname\": \"Anonymizer.Tor\", \"action\": \"Dropped\", \"department\": \"Product\", \"location\": \"HQ-SF\"}"
+  ]
+}

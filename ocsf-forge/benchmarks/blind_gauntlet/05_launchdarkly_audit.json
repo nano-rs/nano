@@ -1,0 +1,31 @@
+{
+  "id": "05_launchdarkly_audit",
+  "vendor": "LaunchDarkly",
+  "source_hint": "launchdarkly_blind",
+  "description": "LaunchDarkly Audit Log Stream — non-GCP project.id + environment + dotted action verbs + member/token actors.",
+  "semantic_assertions": {
+    "expected_classes": [6003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["member", "token"],
+      "metadata.original_event_uid": ["proj_ld_checkout", "env_prod"]
+    },
+    "expected_activities": [
+      {"raw_contains": "flag.created", "activity_id": 1},
+      {"raw_contains": "flag.updated", "activity_id": 3},
+      {"raw_contains": "token.revoked", "activity_id": 4}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.60,
+    "min_coverage_live": 0.70,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"id\":\"ld_evt_01\",\"timestamp\":\"2026-11-30T20:30:01.000Z\",\"type\":\"flag.created\",\"project\":{\"id\":\"proj_ld_checkout\",\"name\":\"checkout\"},\"config\":{\"id\":\"env_prod\",\"environment\":\"production\"},\"actor\":{\"id\":\"mem_01\",\"type\":\"member\",\"email\":\"alice@acme.example\",\"name\":\"Alice Chen\"},\"source\":{\"ip\":\"203.0.113.51\",\"user_agent\":\"Mozilla/5.0\"},\"description\":\"Created feature flag enable-passkeys\"}",
+    "{\"id\":\"ld_evt_02\",\"timestamp\":\"2026-11-30T20:30:02.000Z\",\"type\":\"flag.updated\",\"project\":{\"id\":\"proj_ld_checkout\",\"name\":\"checkout\"},\"config\":{\"id\":\"env_prod\",\"environment\":\"production\"},\"actor\":{\"id\":\"mem_01\",\"type\":\"member\",\"email\":\"alice@acme.example\",\"name\":\"Alice Chen\"},\"source\":{\"ip\":\"203.0.113.51\",\"user_agent\":\"Mozilla/5.0\"},\"description\":\"Turned on targeting rule for 10% rollout\"}",
+    "{\"id\":\"ld_evt_03\",\"timestamp\":\"2026-11-30T20:30:03.000Z\",\"type\":\"flag.updated\",\"project\":{\"id\":\"proj_ld_checkout\",\"name\":\"checkout\"},\"config\":{\"id\":\"env_prod\",\"environment\":\"production\"},\"actor\":{\"id\":\"tok_ci_02\",\"type\":\"token\",\"email\":\"ci@acme.example\",\"name\":\"github-release\"},\"source\":{\"ip\":\"198.51.100.33\",\"user_agent\":\"launchdarkly-terraform/2.18\"},\"description\":\"Updated fallback variation to true\"}",
+    "{\"id\":\"ld_evt_04\",\"timestamp\":\"2026-11-30T20:30:04.000Z\",\"type\":\"flag.read\",\"project\":{\"id\":\"proj_ld_checkout\",\"name\":\"checkout\"},\"config\":{\"id\":\"env_prod\",\"environment\":\"production\"},\"actor\":{\"id\":\"mem_02\",\"type\":\"member\",\"email\":\"bob@acme.example\",\"name\":\"Bob Park\"},\"source\":{\"ip\":\"192.0.2.44\",\"user_agent\":\"Mozilla/5.0\"},\"description\":\"Exported feature flag evaluation metrics\"}",
+    "{\"id\":\"ld_evt_05\",\"timestamp\":\"2026-11-30T20:30:05.000Z\",\"type\":\"token.revoked\",\"project\":{\"id\":\"proj_ld_checkout\",\"name\":\"checkout\"},\"config\":{\"id\":\"env_prod\",\"environment\":\"production\"},\"actor\":{\"id\":\"mem_02\",\"type\":\"member\",\"email\":\"bob@acme.example\",\"name\":\"Bob Park\"},\"source\":{\"ip\":\"192.0.2.44\",\"user_agent\":\"Mozilla/5.0\"},\"description\":\"Revoked legacy SDK key sdk-old-99\"}",
+    "{\"id\":\"ld_evt_06\",\"timestamp\":\"2026-11-30T20:30:06.000Z\",\"type\":\"flag.deleted\",\"project\":{\"id\":\"proj_ld_checkout\",\"name\":\"checkout\"},\"config\":{\"id\":\"env_prod\",\"environment\":\"production\"},\"actor\":{\"id\":\"mem_01\",\"type\":\"member\",\"email\":\"alice@acme.example\",\"name\":\"Alice Chen\"},\"source\":{\"ip\":\"203.0.113.51\",\"user_agent\":\"Mozilla/5.0\"},\"description\":\"Deleted deprecated flag old-banner\"}"
+  ]
+}

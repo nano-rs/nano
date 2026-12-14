@@ -1,0 +1,25 @@
+{
+  "id": "microsoft_defender_identity",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Microsoft Defender for Identity",
+  "description": "Google SecOps [MICROSOFT_DEFENDER_IDENTITY] (JSON) — Microsoft Defender for Identity JSON Active Directory authentication and directory telemetry",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"Timestamp\":\"2026-11-15T11:00:00Z\",\"ActionType\":\"LogonSuccess\",\"Application\":\"Kerberos\",\"LogonType\":\"Kerberos\",\"Protocol\":\"Kerberos\",\"AccountUpn\":\"alice@corp.example\",\"AccountName\":\"alice\",\"AccountDomain\":\"corp.internal\",\"DeviceName\":\"wkst-011.corp.internal\",\"IPAddress\":\"10.14.2.11\",\"DestinationDeviceName\":\"dc01.corp.internal\",\"DestinationIPAddress\":\"10.10.0.10\",\"Port\":88,\"FailureReason\":\"\"}",
+    "{\"Timestamp\":\"2026-11-15T11:03:00Z\",\"ActionType\":\"LogonFailed\",\"Application\":\"NTLM\",\"LogonType\":\"NTLM\",\"Protocol\":\"NTLM\",\"AccountUpn\":\"bob@corp.example\",\"AccountName\":\"bob\",\"AccountDomain\":\"corp.internal\",\"DeviceName\":\"wkst-012.corp.internal\",\"IPAddress\":\"10.14.2.12\",\"DestinationDeviceName\":\"dc01.corp.internal\",\"DestinationIPAddress\":\"10.10.0.10\",\"Port\":445,\"FailureReason\":\"WrongPassword\"}",
+    "{\"Timestamp\":\"2026-11-15T11:06:00Z\",\"ActionType\":\"LdapQuery\",\"Application\":\"LDAP\",\"LogonType\":\"LDAP\",\"Protocol\":\"LDAP\",\"AccountUpn\":\"carol@corp.example\",\"AccountName\":\"carol\",\"AccountDomain\":\"corp.internal\",\"DeviceName\":\"wkst-013.corp.internal\",\"IPAddress\":\"10.14.2.13\",\"DestinationDeviceName\":\"dc01.corp.internal\",\"DestinationIPAddress\":\"10.10.0.10\",\"Port\":389,\"FailureReason\":\"\"}",
+    "{\"Timestamp\":\"2026-11-15T11:09:00Z\",\"ActionType\":\"AccountModified\",\"Application\":\"Active Directory\",\"LogonType\":\"LDAP\",\"Protocol\":\"LDAP\",\"AccountUpn\":\"dave@corp.example\",\"AccountName\":\"dave\",\"AccountDomain\":\"corp.internal\",\"DeviceName\":\"wkst-014.corp.internal\",\"IPAddress\":\"10.14.2.14\",\"DestinationDeviceName\":\"dc01.corp.internal\",\"DestinationIPAddress\":\"10.10.0.10\",\"Port\":636,\"FailureReason\":\"\"}",
+    "{\"Timestamp\":\"2026-11-15T11:12:00Z\",\"ActionType\":\"GroupMembershipChanged\",\"Application\":\"Active Directory\",\"LogonType\":\"LDAP\",\"Protocol\":\"LDAP\",\"AccountUpn\":\"eve@corp.example\",\"AccountName\":\"eve\",\"AccountDomain\":\"corp.internal\",\"DeviceName\":\"wkst-015.corp.internal\",\"IPAddress\":\"10.14.2.15\",\"DestinationDeviceName\":\"dc01.corp.internal\",\"DestinationIPAddress\":\"10.10.0.10\",\"Port\":636,\"FailureReason\":\"\"}",
+    "{\"Timestamp\":\"2026-11-15T11:15:00Z\",\"ActionType\":\"LogonSuccess\",\"Application\":\"Kerberos\",\"LogonType\":\"Kerberos\",\"Protocol\":\"Kerberos\",\"AccountUpn\":\"frank@corp.example\",\"AccountName\":\"frank\",\"AccountDomain\":\"corp.internal\",\"DeviceName\":\"wkst-016.corp.internal\",\"IPAddress\":\"10.14.2.16\",\"DestinationDeviceName\":\"dc01.corp.internal\",\"DestinationIPAddress\":\"10.10.0.10\",\"Port\":88,\"FailureReason\":\"\"}",
+    "{\"Timestamp\":\"2026-11-15T11:18:00Z\",\"ActionType\":\"SuspiciousAuthentication\",\"Application\":\"Kerberos\",\"LogonType\":\"Kerberos\",\"Protocol\":\"Kerberos\",\"AccountUpn\":\"grace@corp.example\",\"AccountName\":\"grace\",\"AccountDomain\":\"corp.internal\",\"DeviceName\":\"wkst-017.corp.internal\",\"IPAddress\":\"10.14.2.17\",\"DestinationDeviceName\":\"dc01.corp.internal\",\"DestinationIPAddress\":\"10.10.0.10\",\"Port\":88,\"FailureReason\":\"AnomalousTicketRequest\"}"
+  ]
+}

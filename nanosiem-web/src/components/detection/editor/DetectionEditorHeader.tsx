@@ -83,17 +83,17 @@ export function DetectionEditorHeader({
         </Button>
         <FileCode className="w-4 h-4 text-primary shrink-0 hidden md:block" />
         <div className="flex flex-col min-w-0">
-          <span className={`font-medium truncate ${title ? (titleValid ? 'text-foreground' : 'text-red-400') : 'text-muted-foreground italic'}`}>
+          <span className={`font-medium truncate ${title ? (titleValid ? 'text-foreground' : 'text-red-600 dark:text-red-400') : 'text-muted-foreground italic'}`}>
             {title || 'Enter rule name'}
           </span>
           {titleError && (
-            <span className="text-xs text-red-400 mt-0.5">{titleError}</span>
+            <span className="text-xs text-red-600 dark:text-red-400 mt-0.5">{titleError}</span>
           )}
         </div>
-        {mode && <Badge variant="outline" className={`text-xs border-gray-700 hidden md:inline-flex ${mode === 'paused' ? 'text-amber-400 border-amber-700/50' : 'text-muted-foreground'}`}>{mode}</Badge>}
-        {isDraft && <Badge variant="outline" className="text-xs text-muted-foreground border-gray-700 hidden md:inline-flex">Draft</Badge>}
+        {mode && <Badge variant="outline" className={`text-xs border-border hidden md:inline-flex ${mode === 'paused' ? 'text-amber-700 dark:text-amber-400 border-amber-500/40' : 'text-muted-foreground'}`}>{mode}</Badge>}
+        {isDraft && <Badge variant="outline" className="text-xs text-muted-foreground border-border hidden md:inline-flex">Draft</Badge>}
         {aiGenerated && (
-          <Badge className="text-xs bg-purple-500/20 text-purple-400 border-0 hidden md:inline-flex">
+          <Badge className="text-xs bg-purple-500/20 text-purple-700 dark:text-purple-400 border-0 hidden md:inline-flex">
             <PivtIcon className="w-3 h-3 mr-1" />
             AI Generated
           </Badge>
@@ -165,7 +165,7 @@ export function DetectionEditorHeader({
             {onDelete && (
               <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={onDelete} className="text-red-400 focus:text-red-400">
+                <DropdownMenuItem onClick={onDelete} className="text-red-700 dark:text-red-400 focus:text-red-700 dark:focus:text-red-400">
                   <Trash2 className="w-4 h-4 mr-2" />
                   Delete Rule
                 </DropdownMenuItem>

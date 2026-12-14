@@ -1,0 +1,23 @@
+{
+  "id": "netiq_edirectory_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "NetIQ eDirectory",
+  "description": "Google SecOps [NETIQ_EDIRECTORY] (CEF) — NetIQ eDirectory LDAP authentication and directory audit bare CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "CEF:0|NetIQ|eDirectory|9.2.8|300001|Bind Success|3|rt=Nov 28 2026 14:22:01 src=10.20.1.15 dst=10.20.0.15 dpt=636 suser=cn=alice,ou=users,o=corp act=LDAP_BIND outcome=Success msg=Simple bind succeeded over LDAPS",
+    "CEF:0|NetIQ|eDirectory|9.2.8|300002|Bind Failure|7|rt=Nov 28 2026 14:22:07 src=203.0.113.77 dst=10.20.0.15 dpt=636 suser=cn=bob,ou=users,o=corp act=LDAP_BIND outcome=Failure msg=Invalid credentials error -669",
+    "CEF:0|NetIQ|eDirectory|9.2.8|300003|Intruder Lockout|8|rt=Nov 28 2026 14:22:13 src=192.0.2.88 dst=10.20.0.15 dpt=636 suser=cn=eve,ou=users,o=corp act=LOCKOUT outcome=Locked msg=Account locked by intruder detection",
+    "CEF:0|NetIQ|eDirectory|9.2.8|300004|Password Modified|5|rt=Nov 28 2026 14:22:19 src=10.20.0.40 dst=10.20.0.15 dpt=636 suser=cn=adm_alice,ou=admins,o=corp duser=cn=carol,ou=users,o=corp act=SET_PASSWORD outcome=Success msg=Administrative password reset",
+    "CEF:0|NetIQ|eDirectory|9.2.8|300005|Group Membership Modified|6|rt=Nov 28 2026 14:22:25 src=10.20.0.42 dst=10.20.0.16 dpt=636 suser=cn=adm_dave,ou=admins,o=corp duser=cn=frank,ou=users,o=corp act=ADD_VALUE outcome=Success msg=Added user to cn=VPN_Users,o=corp",
+    "CEF:0|NetIQ|eDirectory|9.2.8|300001|Bind Success|3|rt=Nov 28 2026 14:22:31 src=10.20.3.12 dst=10.20.0.16 dpt=636 suser=cn=svc_sso,ou=services,o=corp act=LDAP_BIND outcome=Success msg=SASL EXTERNAL bind succeeded",
+    "CEF:0|NetIQ|eDirectory|9.2.8|300006|Unbind|2|rt=Nov 28 2026 14:22:38 src=10.20.1.15 dst=10.20.0.15 dpt=636 suser=cn=alice,ou=users,o=corp act=LDAP_UNBIND outcome=Success msg=Directory session closed"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "ibm_maas360",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "IBM MaaS360",
+  "description": "Google SecOps [IBM_MAAS360] (JSON) — IBM Security MaaS360 MDM compliance and administrative audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    2003,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"1c7ba771-7749-45e0-a739-5c0fce249fb5\",\"eventTime\":\"2026-11-15T19:00:05Z\",\"category\":\"DeviceCompliance\",\"eventType\":\"DEVICE_NON_COMPLIANT\",\"adminUsername\":\"a.morgan@corp.example\",\"userEmail\":\"b.patel@corp.example\",\"deviceId\":\"M360-55010\",\"deviceName\":\"iPhone-Exec-01\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"ipAddress\":\"192.0.2.48\",\"complianceStatus\":\"Non-Compliant\",\"action\":\"COMPLIANCE_ALERT\",\"details\":\"Jailbreak indicator detected\"}",
+    "{\"eventId\":\"7690d866-d5b0-4351-a8d0-5a60249446c0\",\"eventTime\":\"2026-11-16T19:07:18Z\",\"category\":\"AdminAudit\",\"eventType\":\"ADMIN_LOGIN\",\"adminUsername\":\"b.patel@corp.example\",\"userEmail\":\"c.rivera@corp.example\",\"deviceId\":\"M360-55011\",\"deviceName\":\"MaaS360Portal\",\"osPlatform\":\"Web\",\"osVersion\":\"N/A\",\"ipAddress\":\"192.0.2.63\",\"complianceStatus\":\"Compliant\",\"action\":\"LOGIN\",\"details\":\"Administrator signed into portal\"}",
+    "{\"eventId\":\"466c9d75-ce1a-42cb-a6c0-fc4f3fa65bea\",\"eventTime\":\"2026-11-17T19:14:31Z\",\"category\":\"DeviceAction\",\"eventType\":\"REMOTE_WIPE_SENT\",\"adminUsername\":\"c.rivera@corp.example\",\"userEmail\":\"d.kim@corp.example\",\"deviceId\":\"M360-55012\",\"deviceName\":\"iPad-Field-14\",\"osPlatform\":\"iPadOS\",\"osVersion\":\"18.1\",\"ipAddress\":\"192.0.2.77\",\"complianceStatus\":\"Non-Compliant\",\"action\":\"WIPE\",\"details\":\"Selective corporate wipe dispatched\"}",
+    "{\"eventId\":\"147f1a9c-18b5-4ef5-ad78-3ef2633f0275\",\"eventTime\":\"2026-11-18T19:21:44Z\",\"category\":\"PolicyChange\",\"eventType\":\"POLICY_PUBLISHED\",\"adminUsername\":\"d.kim@corp.example\",\"userEmail\":\"e.vance@corp.example\",\"deviceId\":\"M360-55013\",\"deviceName\":\"Corp_iOS_Baseline\",\"osPlatform\":\"iOS\",\"osVersion\":\"18.1\",\"ipAddress\":\"192.0.2.91\",\"complianceStatus\":\"Compliant\",\"action\":\"UPDATE\",\"details\":\"Enforced 6-digit alphanumeric passcode\"}",
+    "{\"eventId\":\"171242ae-39b7-46e1-aad5-d9b0f8418f6a\",\"eventTime\":\"2026-11-19T19:28:57Z\",\"category\":\"AppManagement\",\"eventType\":\"APP_DISTRIBUTED\",\"adminUsername\":\"e.vance@corp.example\",\"userEmail\":\"f.okonkwo@corp.example\",\"deviceId\":\"M360-55014\",\"deviceName\":\"Pixel-Ops-09\",\"osPlatform\":\"Android\",\"osVersion\":\"15\",\"ipAddress\":\"192.0.2.104\",\"complianceStatus\":\"Compliant\",\"action\":\"INSTALL\",\"details\":\"Pushed Corporate Authenticator app\"}",
+    "{\"eventId\":\"7944014e-7d35-452e-abf7-b24bdef03f69\",\"eventTime\":\"2026-11-15T19:35:11Z\",\"category\":\"DeviceEnrollment\",\"eventType\":\"DEVICE_ENROLLED\",\"adminUsername\":\"f.okonkwo@corp.example\",\"userEmail\":\"g.chen@corp.example\",\"deviceId\":\"M360-55015\",\"deviceName\":\"MacBook-Sales-22\",\"osPlatform\":\"macOS\",\"osVersion\":\"15.1\",\"ipAddress\":\"192.0.2.118\",\"complianceStatus\":\"Compliant\",\"action\":\"ENROLL\",\"details\":\"Completed Automated Device Enrollment\"}",
+    "{\"eventId\":\"4587da3a-74c0-4b6e-a986-11573c8a16e0\",\"eventTime\":\"2026-11-16T19:42:24Z\",\"category\":\"DeviceCompliance\",\"eventType\":\"OS_OUT_OF_DATE\",\"adminUsername\":\"g.chen@corp.example\",\"userEmail\":\"a.morgan@corp.example\",\"deviceId\":\"M360-55016\",\"deviceName\":\"Galaxy-S24-07\",\"osPlatform\":\"Android\",\"osVersion\":\"13\",\"ipAddress\":\"192.0.2.131\",\"complianceStatus\":\"Non-Compliant\",\"action\":\"COMPLIANCE_ALERT\",\"details\":\"Security patch level behind policy minimum\"}"
+  ]
+}

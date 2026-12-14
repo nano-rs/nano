@@ -88,3 +88,23 @@ describe('StatsView', () => {
   });
 });
 
+
+describe('StatsView cell formatting (NAN-6140)', () => {
+  it('renders time columns as UTC date-times without bars, joins arrays, hides _time_bucket_ms', () => {
+    const first = Date.UTC(2026, 11, 1, 8, 0, 0);
+    const results = [
+      { fields: { 'device.hostname': 'ws-1', count: 5, first_seen: first, users: ['alice', 'bob'], _time_bucket_ms: first } },
+      { fields: { 'device.hostname': 'ws-2', count: 2, first_seen: first + 1000, users: ['carol'], _time_bucket_ms: first } },
+    ];
+    const { container } = render(
+      <StatsView results={results} query="* | stats count, min(_time) as first_seen, values(actor.user.name) as users by device.hostname" />,
+    );
+    const headers = screen.getAllByRole('columnheader').map((th) => th.textContent?.trim());
+    expect(headers).not.toContain('_time_bucket_ms');
+    expect(screen.getByText('2026-12-01 08:00:00 UTC')).toBeTruthy();
+    expect(screen.getByText('alice, bob')).toBeTruthy();
+    expect(container.textContent).not.toContain('["alice","bob"]');
+    // The epoch number is not shown as a locale number.
+    expect(container.textContent).not.toContain(first.toLocaleString());
+  });
+});

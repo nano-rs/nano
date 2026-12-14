@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_webmin_logs",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Webmin (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (andreasbrett/webmin-logs): Parse webmin logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/andreasbrett/webmin-logs.yaml",
+  "samples": [
+    "1690898804.2161960.0 [1/Aug/2023 16:06:44] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\"",
+    "1690466804.2161960.0 [27/Jul/2023 16:06:44] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\"",
+    "1690898806.2161960.0 [1/Aug/2023 16:06:46] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\"",
+    "1690466806.2161960.0 [27/Jul/2023 16:06:46] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\"",
+    "1690898812.2161960.0 [1/Aug/2023 16:06:52] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\"",
+    "1690466812.2161960.0 [27/Jul/2023 16:06:52] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\"",
+    "1690898818.2161960.0 [1/Aug/2023 16:06:58] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\"",
+    "1690466818.2161960.0 [27/Jul/2023 16:06:58] admin - 192.168.0.100 global miniserv.pl \"failed\" \"-\" \"wrongpass\""
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "double_encoded_json_in_json",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Enterprise Event Bus (Double-Encoded JSON)",
+  "description": "Double-encoded JSON: outer envelope carries sibling metadata fields plus an escaped JSON string inside `payload` (not bare single-key `message`), mixing HTTP access and auth events.",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"collector\": \"edge-01\", \"env\": \"prod\", \"received_at\": \"2026-11-27T13:05:01Z\", \"schema_ver\": \"1.0\", \"payload\": \"{\\\"ts\\\": \\\"2026-11-27T13:05:00Z\\\", \\\"event_kind\\\": \\\"http_access\\\", \\\"client_ip\\\": \\\"198.51.100.31\\\", \\\"method\\\": \\\"POST\\\", \\\"host\\\": \\\"api.example.com\\\", \\\"path\\\": \\\"/v2/tokens\\\", \\\"status\\\": 401, \\\"user\\\": \\\"alice\\\", \\\"bytes_out\\\": 512}\"}",
+    "{\"collector\": \"edge-01\", \"env\": \"prod\", \"received_at\": \"2026-11-27T13:05:05Z\", \"schema_ver\": \"1.0\", \"payload\": \"{\\\"ts\\\": \\\"2026-11-27T13:05:04Z\\\", \\\"event_kind\\\": \\\"http_access\\\", \\\"client_ip\\\": \\\"198.51.100.32\\\", \\\"method\\\": \\\"GET\\\", \\\"host\\\": \\\"api.example.com\\\", \\\"path\\\": \\\"/v2/health\\\", \\\"status\\\": 200, \\\"user\\\": \\\"svc-probe\\\", \\\"bytes_out\\\": 128}\"}",
+    "{\"collector\": \"edge-02\", \"env\": \"prod\", \"received_at\": \"2026-11-27T13:05:10Z\", \"schema_ver\": \"1.0\", \"payload\": \"{\\\"ts\\\": \\\"2026-11-27T13:05:09Z\\\", \\\"event_kind\\\": \\\"http_access\\\", \\\"client_ip\\\": \\\"203.0.113.55\\\", \\\"method\\\": \\\"DELETE\\\", \\\"host\\\": \\\"api.example.com\\\", \\\"path\\\": \\\"/v2/users/9\\\", \\\"status\\\": 403, \\\"user\\\": \\\"eve\\\", \\\"bytes_out\\\": 240}\"}",
+    "{\"collector\": \"edge-02\", \"env\": \"prod\", \"received_at\": \"2026-11-27T13:05:15Z\", \"schema_ver\": \"1.0\", \"payload\": \"{\\\"ts\\\": \\\"2026-11-27T13:05:14Z\\\", \\\"event_kind\\\": \\\"http_access\\\", \\\"client_ip\\\": \\\"192.0.2.44\\\", \\\"method\\\": \\\"PUT\\\", \\\"host\\\": \\\"api.example.com\\\", \\\"path\\\": \\\"/v2/settings\\\", \\\"status\\\": 200, \\\"user\\\": \\\"diana\\\", \\\"bytes_out\\\": 1024}\"}",
+    "{\"collector\": \"auth-01\", \"env\": \"prod\", \"received_at\": \"2026-11-27T13:05:20Z\", \"schema_ver\": \"1.0\", \"payload\": \"{\\\"ts\\\": \\\"2026-11-27T13:05:19Z\\\", \\\"event_kind\\\": \\\"user_auth\\\", \\\"client_ip\\\": \\\"198.51.100.14\\\", \\\"user\\\": \\\"alice\\\", \\\"auth_method\\\": \\\"oidc\\\", \\\"outcome\\\": \\\"success\\\"}\"}",
+    "{\"collector\": \"auth-01\", \"env\": \"prod\", \"received_at\": \"2026-11-27T13:05:25Z\", \"schema_ver\": \"1.0\", \"payload\": \"{\\\"ts\\\": \\\"2026-11-27T13:05:24Z\\\", \\\"event_kind\\\": \\\"user_auth\\\", \\\"client_ip\\\": \\\"203.0.113.99\\\", \\\"user\\\": \\\"bob\\\", \\\"auth_method\\\": \\\"password\\\", \\\"outcome\\\": \\\"failure\\\"}\"}",
+    "{\"collector\": \"auth-02\", \"env\": \"prod\", \"received_at\": \"2026-11-27T13:05:30Z\", \"schema_ver\": \"1.0\", \"payload\": \"{\\\"ts\\\": \\\"2026-11-27T13:05:29Z\\\", \\\"event_kind\\\": \\\"user_auth\\\", \\\"client_ip\\\": \\\"192.0.2.15\\\", \\\"user\\\": \\\"ops-admin\\\", \\\"auth_method\\\": \\\"webauthn\\\", \\\"outcome\\\": \\\"success\\\"}\"}"
+  ]
+}

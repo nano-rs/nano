@@ -463,21 +463,37 @@ impl SsrfValidator {
     fn validate_ipv4(&self, ip: Ipv4Addr) -> Result<(), SsrfError> {
         let octets = ip.octets();
 
-        // Cloud metadata endpoint — ALWAYS blocked, even with allow_private_networks.
-        // (169.254.169.254 is a subset of link-local but is never a legitimate target.)
-        if octets == [169, 254, 169, 254] {
+        // Cloud metadata & platform control-plane endpoints — ALWAYS blocked, even with
+        // allow_private_networks (Carbon-23/27/28/29):
+        // - 169.254.169.254: AWS/GCP/Azure/DO IMDS
+        // - 169.254.170.2 / 169.254.170.23: AWS ECS task & EKS Pod Identity metadata
+        // - 100.100.100.200: Alibaba Cloud IMDS
+        // - 168.63.129.16: Azure WireServer
+        // - 192.0.0.192 (192.0.0.0/24 IETF protocol assignments): Oracle Cloud IMDS
+        if matches!(
+            octets,
+            [169, 254, 169, 254]
+                | [169, 254, 170, 2]
+                | [169, 254, 170, 23]
+                | [100, 100, 100, 200]
+                | [168, 63, 129, 16]
+                | [192, 0, 0, _]
+        ) {
             return Err(SsrfError::MetadataEndpointBlocked(ip.to_string()));
         }
 
-        // Unspecified (0.0.0.0) / broadcast — never a valid target, blocked always.
-        if ip == Ipv4Addr::UNSPECIFIED || ip == Ipv4Addr::BROADCAST {
+        // Unspecified network (0.0.0.0/8) / broadcast — never a valid target, blocked always.
+        if octets[0] == 0 || ip == Ipv4Addr::BROADCAST {
             return Err(SsrfError::PrivateIpBlocked(IpAddr::V4(ip)));
         }
 
-        // Multicast (224.0.0.0/4) and documentation / TEST-NET ranges
-        // (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) — never a valid
-        // outbound target, blocked always (even under allow_private_networks).
-        if ip.is_multicast() || ip.is_documentation() {
+        // Multicast (224.0.0.0/4), reserved (240.0.0.0/4), benchmarking (198.18.0.0/15), and
+        // documentation / TEST-NET ranges — never a valid outbound target, blocked always.
+        if ip.is_multicast()
+            || ip.is_documentation()
+            || octets[0] >= 240
+            || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        {
             return Err(SsrfError::PrivateIpBlocked(IpAddr::V4(ip)));
         }
 
@@ -530,10 +546,74 @@ impl SsrfValidator {
 
     /// Validate an IPv6 address
     fn validate_ipv6(&self, ip: Ipv6Addr) -> Result<(), SsrfError> {
+        let segments = ip.segments();
+
         // IPv4-mapped addresses (::ffff:x.x.x.x) — defer to the IPv4 rules so
         // metadata + allow_private_networks are handled in one place.
         if let Some(ipv4) = ip.to_ipv4_mapped() {
             return self.validate_ipv4(ipv4);
+        }
+
+        // AWS EC2 IPv6 IMDS (fd00:ec2::254) — ALWAYS blocked, even with allow_private_networks.
+        if segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+            return Err(SsrfError::MetadataEndpointBlocked(ip.to_string()));
+        }
+
+        // Carbon-23/27/28/29: Unwrap IPv6 transition/embedded-IPv4 prefixes BEFORE the
+        // allow_private_networks shortcut so NAT64 / SIIT / 6to4 / Teredo / IPv4-compatible
+        // cannot bypass IPv4 metadata or private-network blocks.
+        let embedded_v4_from_tail = || {
+            Ipv4Addr::new(
+                (segments[6] >> 8) as u8,
+                (segments[6] & 0xff) as u8,
+                (segments[7] >> 8) as u8,
+                (segments[7] & 0xff) as u8,
+            )
+        };
+        // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+        if segments[0] == 0x0064
+            && segments[1] == 0xff9b
+            && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
+                || segments[2] == 0x0001)
+        {
+            self.validate_ipv4(embedded_v4_from_tail())?;
+            if !self.config.allow_private_networks {
+                return Err(SsrfError::PrivateIpBlocked(IpAddr::V6(ip)));
+            }
+        }
+        // SIIT IPv4-translated (::ffff:0:0/96)
+        if segments[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+            return self.validate_ipv4(embedded_v4_from_tail());
+        }
+        // Deprecated IPv4-compatible (::/96, excluding :: and ::1)
+        if segments[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_unspecified() && !ip.is_loopback() {
+            return self.validate_ipv4(embedded_v4_from_tail());
+        }
+        // 6to4 (2002::/16) — embeds IPv4 in segments[1..3]
+        if segments[0] == 0x2002 {
+            let v4 = Ipv4Addr::new(
+                (segments[1] >> 8) as u8,
+                (segments[1] & 0xff) as u8,
+                (segments[2] >> 8) as u8,
+                (segments[2] & 0xff) as u8,
+            );
+            self.validate_ipv4(v4)?;
+            if !self.config.allow_private_networks {
+                return Err(SsrfError::PrivateIpBlocked(IpAddr::V6(ip)));
+            }
+        }
+        // Teredo (2001:0000::/32) — obfuscated embedded IPv4 in !segments[6..8]
+        if segments[0] == 0x2001 && segments[1] == 0x0000 {
+            let v4 = Ipv4Addr::new(
+                (!(segments[6] >> 8)) as u8,
+                (!(segments[6] & 0xff)) as u8,
+                (!(segments[7] >> 8)) as u8,
+                (!(segments[7] & 0xff)) as u8,
+            );
+            self.validate_ipv4(v4)?;
+            if !self.config.allow_private_networks {
+                return Err(SsrfError::PrivateIpBlocked(IpAddr::V6(ip)));
+            }
         }
 
         // Unspecified (::) / multicast (ff00::/8) — never a valid target, blocked always.
@@ -557,9 +637,8 @@ impl SsrfValidator {
             return Err(SsrfError::LocalhostBlocked);
         }
 
-        let segments = ip.segments();
-        // Link-local (fe80::/10) — never allowlist-rescued.
-        if (segments[0] & 0xffc0) == 0xfe80 {
+        // Link-local (fe80::/10) and deprecated site-local (fec0::/10) — never allowlist-rescued.
+        if (segments[0] & 0xffc0) == 0xfe80 || (segments[0] & 0xffc0) == 0xfec0 {
             return Err(SsrfError::LinkLocalBlocked(IpAddr::V6(ip)));
         }
         // Unique local addresses (fc00::/7) — similar to private IPv4; rescuable
@@ -615,8 +694,11 @@ impl SsrfValidator {
             return Err(SsrfError::MetadataEndpointBlocked(host.to_string()));
         }
 
-        // Kubernetes metadata
-        if host_lower == "kubernetes.default.svc" || host_lower.ends_with(".kubernetes.default.svc")
+        // Kubernetes metadata / in-cluster API service
+        if host_lower == "kubernetes.default"
+            || host_lower == "kubernetes.default.svc"
+            || host_lower.ends_with(".kubernetes.default")
+            || host_lower.ends_with(".kubernetes.default.svc")
         {
             return Err(SsrfError::MetadataEndpointBlocked(host.to_string()));
         }
@@ -734,34 +816,128 @@ mod ai_hint_tests;
 #[path = "ssrf_pin_no_proxy_tests.rs"]
 mod pin_no_proxy_tests;
 
-/// Shared redirect policy for outbound clients (NAN-1369): follow at most a few
-/// hops, and refuse to follow a redirect to a non-https target or to a
-/// private/metadata IP literal — the common SSRF-via-redirect bypass of a
-/// pre-request URL check. Hostname redirects are still followed (not re-resolved
-/// here; documented residual). IP-literal checks reuse `SsrfValidator`. Used by
-/// identity-sync and OIDC discovery/JWKS clients, which legitimately redirect by
-/// hostname (so `Policy::none` would be too strict).
-pub fn restricted_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 4 {
-            return attempt.stop();
-        }
-        let url = attempt.url();
-        if url.scheme() != "https" {
-            return attempt.error("SSRF guard: refusing redirect to non-https target");
-        }
-        if let Some(host) = url.host_str() {
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                if SsrfValidator::default_secure()
-                    .validate_ip_address(ip)
-                    .is_err()
-                {
-                    return attempt.error("SSRF guard: refusing redirect to disallowed IP literal");
+/// Error returned by [`SsrfValidator::get_with_pinned_redirects`].
+#[derive(Debug, Error)]
+pub enum PinnedFetchError {
+    #[error(transparent)]
+    Ssrf(#[from] SsrfError),
+    #[error("Too many redirects (max {max_redirects})")]
+    TooManyRedirects { max_redirects: usize },
+    #[error("Invalid redirect Location header")]
+    InvalidRedirectLocation,
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+}
+
+impl SsrfValidator {
+    /// Perform an HTTP `GET` request following up to `max_redirects` redirects,
+    /// SSRF-validating and DNS-pinning EVERY hop (`Policy::none()` per hop).
+    ///
+    /// Security properties:
+    /// - Every hop (initial URL and every `Location` target) goes through
+    ///   [`Self::validate_and_resolve`] + [`pin_resolved_addrs`], closing both
+    ///   DNS-rebinding TOCTOU and SSRF via hostname redirects to internal IPs.
+    /// - Never downgrades `https` to a non-`https` scheme on redirect (even when
+    ///   `allow_http` is enabled for the initial URL).
+    /// - Custom `headers` (e.g. `X-API-Key`, `Authorization`, custom tokens) are
+    ///   attached ONLY while the hop's `(scheme, host, port)` origin matches the
+    ///   initial URL's origin — cross-origin redirects strip all custom headers.
+    pub async fn get_with_pinned_redirects(
+        &self,
+        initial_url: &str,
+        timeout: std::time::Duration,
+        proxy: ProxyPolicy,
+        max_redirects: usize,
+        headers: Option<&[(String, String)]>,
+    ) -> Result<reqwest::Response, PinnedFetchError> {
+        let (validated_initial, initial_addrs) = self.validate_and_resolve(initial_url).await?;
+        self.get_with_pinned_redirects_from_initial(
+            validated_initial,
+            initial_addrs,
+            timeout,
+            proxy,
+            max_redirects,
+            headers,
+        )
+        .await
+    }
+
+    /// Internal driver split out so unit tests can inject a pinned initial hop
+    /// aimed at a local test server while exercising the full production
+    /// `validate_and_resolve` + origin-header-stripping redirect loop on hop 1+.
+    pub(crate) async fn get_with_pinned_redirects_from_initial(
+        &self,
+        mut current_url: Url,
+        mut current_addrs: Vec<SocketAddr>,
+        timeout: std::time::Duration,
+        proxy: ProxyPolicy,
+        max_redirects: usize,
+        headers: Option<&[(String, String)]>,
+    ) -> Result<reqwest::Response, PinnedFetchError> {
+        let initial_origin = current_url.origin();
+
+        for hop in 0..=max_redirects {
+            let builder = reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none());
+            let client = pin_resolved_addrs(builder, &current_url, &current_addrs, proxy)?
+                .build()
+                .map_err(|e| SsrfError::ClientBuildFailed(e.to_string()))?;
+
+            let mut req = client.get(current_url.clone());
+            if let Some(hdrs) = headers {
+                if current_url.origin() == initial_origin {
+                    for (k, v) in hdrs {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
                 }
             }
+
+            let response = req.send().await?;
+
+            if response.status().is_redirection() {
+                if let Some(loc_hdr) = response.headers().get(reqwest::header::LOCATION) {
+                    if hop >= max_redirects {
+                        return Err(PinnedFetchError::TooManyRedirects { max_redirects });
+                    }
+                    let loc_str = loc_hdr
+                        .to_str()
+                        .map_err(|_| PinnedFetchError::InvalidRedirectLocation)?;
+                    let next_url = current_url
+                        .join(loc_str)
+                        .map_err(|e| SsrfError::InvalidUrl(e.to_string()))?;
+                    if current_url.scheme() == "https" && next_url.scheme() != "https" {
+                        return Err(
+                            SsrfError::InvalidScheme(next_url.scheme().to_string()).into()
+                        );
+                    }
+                    let (validated_next, next_addrs) =
+                        self.validate_and_resolve(next_url.as_str()).await?;
+                    current_url = validated_next;
+                    current_addrs = next_addrs;
+                    continue;
+                }
+            }
+
+            return Ok(response);
         }
-        attempt.follow()
-    })
+
+        Err(PinnedFetchError::TooManyRedirects { max_redirects })
+    }
+}
+
+/// Fail-closed redirect policy for outbound clients (`Policy::none()`).
+///
+/// `reqwest`'s synchronous redirect hook cannot perform async DNS resolution,
+/// resolved-IP validation, DNS pinning (`resolve_to_addrs`), or cross-origin
+/// custom-header stripping (`X-API-Key`, etc.). Allowing `Host::Domain` redirects
+/// inside a reqwest policy therefore enabled SSRF via hostname redirect to
+/// loopback/private/metadata IPs and cross-origin secret forwarding.
+///
+/// Callers that genuinely require redirect following MUST use the async manual
+/// hop-by-hop loop [`SsrfValidator::get_with_pinned_redirects`] instead.
+pub fn restricted_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::none()
 }
 
 /// Pin an outbound `reqwest` client builder to the SSRF-validated `addrs` for
@@ -1480,5 +1656,257 @@ mod tests {
             .build_pinned_client("https://127.0.0.1/", reqwest::Client::builder(), ProxyPolicy::Direct)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn kubernetes_default_metadata_hostnames_are_blocked() {
+        let v = validator_with_http();
+        for host in [
+            "kubernetes.default",
+            "kubernetes.default.",
+            "api.kubernetes.default",
+            "kubernetes.default.svc",
+            "kubernetes.default.svc.",
+            "api.kubernetes.default.svc",
+        ] {
+            assert!(
+                matches!(
+                    v.validate_url(&format!("https://{host}/api")),
+                    Err(SsrfError::MetadataEndpointBlocked(_))
+                ),
+                "expected `{host}` to be blocked as metadata endpoint"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_redirect_policy_never_follows_redirects() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = target_listener.accept().await {
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/secret\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    target_addr.port()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(restricted_redirect_policy())
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("http://{redir_addr}/start"))
+            .send()
+            .await
+            .expect("302 response must be returned without following");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "restricted_redirect_policy must never follow hostname redirects"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_redirect_loop_blocks_hostname_redirect_to_loopback_and_private_targets() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let internal_hits = Arc::new(AtomicUsize::new(0));
+        let internal_hits_bg = Arc::clone(&internal_hits);
+        let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal_addr = internal_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = internal_listener.accept().await {
+                internal_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nsecret")
+                    .await;
+            }
+        });
+
+        // First hop returns a 302 redirect to a hostname (`localhost`) that resolves to 127.0.0.1,
+        // and on another path redirects to `kubernetes.default` and `10.0.0.1`.
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let internal_port = internal_addr.port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = redir_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let location = if req.contains("GET /to-localhost ") {
+                        format!("http://localhost:{internal_port}/internal")
+                    } else if req.contains("GET /to-k8s ") {
+                        "https://kubernetes.default/api".to_string()
+                    } else {
+                        "http://10.0.0.1/admin".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let v = SsrfValidator::http_allowed_validator();
+        for path in ["/to-localhost", "/to-k8s", "/to-private"] {
+            let initial_url =
+                Url::parse(&format!("http://public-hop.invalid:{}{path}", redir_addr.port()))
+                    .unwrap();
+            let err = v
+                .get_with_pinned_redirects_from_initial(
+                    initial_url,
+                    vec![redir_addr],
+                    std::time::Duration::from_secs(5),
+                    ProxyPolicy::Direct,
+                    4,
+                    None,
+                )
+                .await
+                .expect_err("redirect to loopback/private/k8s must be blocked");
+            assert!(
+                matches!(err, PinnedFetchError::Ssrf(_)),
+                "expected PinnedFetchError::Ssrf for {path}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            internal_hits.load(Ordering::SeqCst),
+            0,
+            "blocked redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_redirect_loop_strips_custom_auth_headers_cross_origin_and_preserves_same_origin()
+    {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cross_seen_req = Arc::new(Mutex::new(String::new()));
+        let cross_seen_bg = Arc::clone(&cross_seen_req);
+        let cross_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cross_addr = cross_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = cross_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                *cross_seen_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\ncross")
+                    .await;
+            }
+        });
+
+        let origin_seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let origin_seen_bg = Arc::clone(&origin_seen_reqs);
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = origin_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let resp = if req.starts_with("GET /same-start ") {
+                        "HTTP/1.1 302 Found\r\nLocation: /same-end\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                    } else if req.starts_with("GET /same-end ") {
+                        "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nsame".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{cross_addr}/leak\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        )
+                    };
+                    origin_seen_bg.lock().unwrap().push(req);
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let v = validator_allow_private();
+        let hdrs = vec![
+            ("X-API-Key".to_string(), "super-secret-token".to_string()),
+            ("Authorization".to_string(), "Bearer top-secret".to_string()),
+        ];
+
+        // 1. Same-origin redirect preserves custom auth headers.
+        let same_resp = v
+            .get_with_pinned_redirects(
+                &format!("http://{origin_addr}/same-start"),
+                std::time::Duration::from_secs(5),
+                ProxyPolicy::Direct,
+                4,
+                Some(&hdrs),
+            )
+            .await
+            .expect("same-origin redirect succeeds");
+        assert_eq!(same_resp.text().await.unwrap(), "same");
+
+        // 2. Cross-origin redirect (different port = different origin) MUST strip custom auth headers.
+        let cross_resp = v
+            .get_with_pinned_redirects(
+                &format!("http://{origin_addr}/cross-start"),
+                std::time::Duration::from_secs(5),
+                ProxyPolicy::Direct,
+                4,
+                Some(&hdrs),
+            )
+            .await
+            .expect("cross-origin redirect succeeds");
+        assert_eq!(cross_resp.text().await.unwrap(), "cross");
+
+        let origin_reqs = origin_seen_reqs.lock().unwrap();
+        let same_end_req = origin_reqs
+            .iter()
+            .find(|r| r.starts_with("GET /same-end "))
+            .expect("same-end must have been fetched");
+        assert!(
+            same_end_req.to_ascii_lowercase().contains("x-api-key: super-secret-token"),
+            "same-origin hop should retain X-API-Key: {same_end_req}"
+        );
+
+        let cross_req = cross_seen_req.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            !cross_req.contains("x-api-key") && !cross_req.contains("super-secret-token"),
+            "cross-origin redirect MUST strip X-API-Key: {cross_req}"
+        );
+        assert!(
+            !cross_req.contains("authorization") && !cross_req.contains("top-secret"),
+            "cross-origin redirect MUST strip Authorization: {cross_req}"
+        );
     }
 }

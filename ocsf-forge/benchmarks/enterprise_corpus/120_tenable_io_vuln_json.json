@@ -1,0 +1,22 @@
+{
+  "id": "tenable_io_vuln_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Tenable Io Vuln",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Tenable Io Vuln [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "severity_id"
+  ],
+  "samples": [
+    "{\"asset\":{\"uuid\":\"ten-asset-001\",\"hostname\":\"srv-web-01.corp.example.com\",\"ipv4\":\"10.20.2.10\",\"operating_system\":[\"Ubuntu 22.04\"]},\"plugin\":{\"id\":201305,\"name\":\"OpenSSH regreSSHion RCE\",\"family\":\"Ubuntu Local Security Checks\",\"cve\":[\"CVE-2024-6387\"],\"cvss3_base_score\":8.1,\"vpr\":{\"score\":8.9}},\"port\":{\"port\":22,\"protocol\":\"TCP\"},\"severity\":\"high\",\"severity_id\":3,\"state\":\"OPEN\",\"first_found\":\"2026-11-21T10:00:00Z\",\"last_found\":\"2026-11-28T14:22:01Z\",\"output\":\"Installed package: openssh-server 1:8.9p1-3ubuntu0.6\"}",
+    "{\"asset\":{\"uuid\":\"ten-asset-002\",\"hostname\":\"srv-dc-01.corp.example.com\",\"ipv4\":\"10.20.0.10\",\"operating_system\":[\"Windows Server 2022\"]},\"plugin\":{\"id\":210442,\"name\":\"KB5046617: Windows Kerberos RCE\",\"family\":\"Windows : Microsoft Bulletins\",\"cve\":[\"CVE-2024-43639\"],\"cvss3_base_score\":9.8,\"vpr\":{\"score\":9.5}},\"port\":{\"port\":88,\"protocol\":\"TCP\"},\"severity\":\"critical\",\"severity_id\":4,\"state\":\"OPEN\",\"first_found\":\"2026-11-25T10:00:00Z\",\"last_found\":\"2026-11-28T14:22:05Z\",\"output\":\"Missing security rollup KB5046617\"}",
+    "{\"asset\":{\"uuid\":\"ten-asset-003\",\"hostname\":\"pg-prod-01.corp.example.com\",\"ipv4\":\"10.20.9.20\",\"operating_system\":[\"RHEL 9.4\"]},\"plugin\":{\"id\":209811,\"name\":\"PostgreSQL 16.x < 16.5 Multiple Vulnerabilities\",\"family\":\"Databases\",\"cve\":[\"CVE-2024-10979\"],\"cvss3_base_score\":8.8,\"vpr\":{\"score\":7.8}},\"port\":{\"port\":5432,\"protocol\":\"TCP\"},\"severity\":\"high\",\"severity_id\":3,\"state\":\"OPEN\",\"first_found\":\"2026-11-22T10:00:00Z\",\"last_found\":\"2026-11-28T14:22:10Z\",\"output\":\"Installed version: 16.4, Fixed version: 16.5\"}",
+    "{\"asset\":{\"uuid\":\"ten-asset-004\",\"hostname\":\"edge-lb-01.corp.example.com\",\"ipv4\":\"198.51.100.12\",\"operating_system\":[\"BIG-IP 17.1\"]},\"plugin\":{\"id\":204112,\"name\":\"TLS Version 1.1 Protocol Deprecated\",\"family\":\"General\",\"cve\":[],\"cvss3_base_score\":5.3,\"vpr\":{\"score\":4.1}},\"port\":{\"port\":443,\"protocol\":\"TCP\"},\"severity\":\"medium\",\"severity_id\":2,\"state\":\"OPEN\",\"first_found\":\"2026-11-10T10:00:00Z\",\"last_found\":\"2026-11-28T14:22:15Z\",\"output\":\"TLSv1.1 is enabled on port 443\"}",
+    "{\"asset\":{\"uuid\":\"ten-asset-005\",\"hostname\":\"wkstn-bob.corp.example.com\",\"ipv4\":\"10.20.1.16\",\"operating_system\":[\"Windows 11\"]},\"plugin\":{\"id\":208910,\"name\":\"Microsoft Edge < 130.0.2849.80 Security Update\",\"family\":\"Windows\",\"cve\":[\"CVE-2024-10826\"],\"cvss3_base_score\":8.8,\"vpr\":{\"score\":8.2}},\"port\":{\"port\":0,\"protocol\":\"TCP\"},\"severity\":\"high\",\"severity_id\":3,\"state\":\"REOPENED\",\"first_found\":\"2026-11-26T10:00:00Z\",\"last_found\":\"2026-11-28T14:22:20Z\",\"output\":\"Installed version: 129.0.2792.89\"}",
+    "{\"asset\":{\"uuid\":\"ten-asset-006\",\"hostname\":\"vpn-gw-01.corp.example.com\",\"ipv4\":\"198.51.100.20\",\"operating_system\":[\"Linux 6.1\"]},\"plugin\":{\"id\":211002,\"name\":\"SSL Self-Signed Certificate\",\"family\":\"General\",\"cve\":[],\"cvss3_base_score\":6.5,\"vpr\":{\"score\":5.0}},\"port\":{\"port\":8443,\"protocol\":\"TCP\"},\"severity\":\"medium\",\"severity_id\":2,\"state\":\"FIXED\",\"first_found\":\"2026-11-01T10:00:00Z\",\"last_found\":\"2026-11-28T14:22:25Z\",\"output\":\"Certificate chain verified\"}"
+  ]
+}

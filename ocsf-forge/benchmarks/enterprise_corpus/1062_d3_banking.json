@@ -1,0 +1,25 @@
+{
+  "id": "d3_banking",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "D3 Banking",
+  "description": "Google SecOps [D3_BANKING] (JSON) — D3 Digital Banking session, auth, and transaction audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"eab1fc28-10f0-49dd-a247-7af0a66ab2b8\",\"timestamp\":\"2026-11-15T20:00:05.042Z\",\"eventType\":\"AUTH_LOGIN_SUCCESS\",\"userId\":\"CUST-880100\",\"username\":\"a.morgan\",\"sessionId\":\"sess-d3-4400\",\"sourceIp\":\"192.0.2.104\",\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"channel\":\"WEB\",\"accountNumberMasked\":\"****4120\",\"result\":\"SUCCESS\",\"riskScore\":12,\"mfaMethod\":\"FIDO2\",\"details\":\"User signed into commercial banking portal\"}",
+    "{\"eventId\":\"3376e060-fb47-4725-a6ea-7487135f2e38\",\"timestamp\":\"2026-11-16T20:11:18.179Z\",\"eventType\":\"WIRE_TRANSFER_INITIATED\",\"userId\":\"CUST-880101\",\"username\":\"b.patel\",\"sessionId\":\"sess-d3-4401\",\"sourceIp\":\"192.0.2.118\",\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"channel\":\"WEB\",\"accountNumberMasked\":\"****4121\",\"result\":\"SUCCESS\",\"riskScore\":34,\"mfaMethod\":\"PUSH_OTP\",\"details\":\"Initiated domestic wire $42,500.00\"}",
+    "{\"eventId\":\"9661f8ca-37a4-4aa9-a6e1-661336a4c4aa\",\"timestamp\":\"2026-11-17T20:22:31.316Z\",\"eventType\":\"AUTH_LOGIN_FAILURE\",\"userId\":\"CUST-880102\",\"username\":\"c.rivera\",\"sessionId\":\"sess-d3-4402\",\"sourceIp\":\"192.0.2.131\",\"userAgent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"channel\":\"MOBILE\",\"accountNumberMasked\":\"****4122\",\"result\":\"FAILURE\",\"riskScore\":78,\"mfaMethod\":\"SMS_OTP\",\"details\":\"Invalid credentials from unrecognized device\"}",
+    "{\"eventId\":\"fca5d1bb-d439-4172-a5f5-f18898dbfb36\",\"timestamp\":\"2026-11-18T20:33:44.453Z\",\"eventType\":\"ACH_BATCH_APPROVED\",\"userId\":\"CUST-880103\",\"username\":\"d.kim\",\"sessionId\":\"sess-d3-4403\",\"sourceIp\":\"192.0.2.149\",\"userAgent\":\"curl/8.9.1\",\"channel\":\"WEB\",\"accountNumberMasked\":\"****4123\",\"result\":\"SUCCESS\",\"riskScore\":18,\"mfaMethod\":\"HARD_TOKEN\",\"details\":\"Dual-control approval for payroll ACH batch\"}",
+    "{\"eventId\":\"96359f2b-5cb9-47b6-a2bd-2c597a349d4a\",\"timestamp\":\"2026-11-19T20:44:57.590Z\",\"eventType\":\"PASSWORD_RESET\",\"userId\":\"CUST-880104\",\"username\":\"e.vance\",\"sessionId\":\"sess-d3-4404\",\"sourceIp\":\"192.0.2.162\",\"userAgent\":\"Python-urllib/3.12\",\"channel\":\"MOBILE\",\"accountNumberMasked\":\"****4124\",\"result\":\"SUCCESS\",\"riskScore\":41,\"mfaMethod\":\"EMAIL_LINK\",\"details\":\"Self-service password reset completed\"}",
+    "{\"eventId\":\"a5875858-d5b7-4c42-a3e1-db4c5c575042\",\"timestamp\":\"2026-11-15T20:55:11.727Z\",\"eventType\":\"BENEFICIARY_ADDED\",\"userId\":\"CUST-880105\",\"username\":\"f.okonkwo\",\"sessionId\":\"sess-d3-4405\",\"sourceIp\":\"192.0.2.188\",\"userAgent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"channel\":\"WEB\",\"accountNumberMasked\":\"****4125\",\"result\":\"CHALLENGED\",\"riskScore\":65,\"mfaMethod\":\"PUSH_OTP\",\"details\":\"Added external beneficiary routing 021000021\"}",
+    "{\"eventId\":\"faed63a1-3f90-4513-a969-cf3a0738b674\",\"timestamp\":\"2026-11-16T20:07:24.864Z\",\"eventType\":\"SESSION_LOCKED\",\"userId\":\"CUST-880106\",\"username\":\"g.chen\",\"sessionId\":\"sess-d3-4406\",\"sourceIp\":\"192.0.2.201\",\"userAgent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"channel\":\"API\",\"accountNumberMasked\":\"****4126\",\"result\":\"BLOCKED\",\"riskScore\":92,\"mfaMethod\":\"NONE\",\"details\":\"Velocity rule exceeded on balance inquiry\"}"
+  ]
+}

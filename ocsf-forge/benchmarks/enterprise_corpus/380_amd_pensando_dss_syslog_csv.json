@@ -1,0 +1,23 @@
+{
+  "id": "amd_pensando_dss_syslog_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "AMD Pensando DSS Firewall",
+  "description": "Google SecOps [AMD_DSS_FIREWALL] (SYSLOG + CSV) — AMD Pensando Distributed Services Switch stateful firewall syslog+CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 pensando-dss-01 PSM: 2026-11-28T14:22:01.112Z,dss-leaf-01,default,allow,TCP,10.20.1.15,51422,198.51.100.44,443,vrf-prod,rule-allow-https,14820,4210,12,8,flow_create",
+    "<132>Nov 28 14:22:07 pensando-dss-01 PSM: 2026-11-28T14:22:07.405Z,dss-leaf-01,default,deny,TCP,203.0.113.77,49102,10.20.2.10,22,vrf-dmz,rule-deny-ssh,60,0,1,0,flow_deny",
+    "<134>Nov 28 14:22:13 pensando-dss-02 PSM: 2026-11-28T14:22:13.819Z,dss-leaf-02,default,allow,UDP,10.20.1.18,53011,10.20.0.10,53,vrf-prod,rule-allow-dns,96,248,1,1,flow_delete",
+    "<132>Nov 28 14:22:19 pensando-dss-02 PSM: 2026-11-28T14:22:19.224Z,dss-leaf-02,default,reject,TCP,10.20.8.41,54812,10.20.9.10,5432,vrf-prod,rule-isolate-db,60,0,1,0,flow_deny",
+    "<134>Nov 28 14:22:25 pensando-dss-01 PSM: 2026-11-28T14:22:25.630Z,dss-leaf-01,default,allow,TCP,10.20.3.12,47210,10.20.9.10,1433,vrf-prod,rule-app-to-sql,8420,92100,24,62,flow_delete",
+    "<132>Nov 28 14:22:31 pensando-dss-01 PSM: 2026-11-28T14:22:31.015Z,dss-leaf-01,default,deny,TCP,192.0.2.88,51990,10.20.2.10,3389,vrf-dmz,rule-deny-rdp,52,0,1,0,flow_deny",
+    "<134>Nov 28 14:22:37 pensando-dss-02 PSM: 2026-11-28T14:22:37.901Z,dss-leaf-02,default,allow,ICMP,10.20.0.40,0,10.20.2.10,0,vrf-mgmt,rule-allow-icmp,84,84,1,1,flow_create"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "checkpoint_harmony_endpoint_json",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Checkpoint Harmony Endpoint",
+  "description": "Enterprise firewalls ngfw network telemetry (JSON) for Checkpoint Harmony Endpoint [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"event_time\":\"2026-11-28T14:22:01.100Z\",\"event_id\":\"he-90001\",\"blade\":\"Anti-Ransomware\",\"severity\":\"Critical\",\"action\":\"Prevent\",\"host_name\":\"wkstn-dave.corp.example.com\",\"host_ip\":\"10.20.2.25\",\"user_name\":\"CORP\\\\dave\",\"process_name\":\"enc.exe\",\"command_line\":\"C:\\\\Users\\\\dave\\\\AppData\\\\Local\\\\Temp\\\\enc.exe --encrypt\",\"file_path\":\"C:\\\\Users\\\\dave\\\\Documents\\\\budget.xlsx\",\"file_sha256\":\"6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006\",\"malware_family\":\"LockBit\",\"mitre_techniques\":[\"T1486\"]}",
+    "{\"event_time\":\"2026-11-28T14:22:06.200Z\",\"event_id\":\"he-90002\",\"blade\":\"Behavioral Guard\",\"severity\":\"High\",\"action\":\"Prevent\",\"host_name\":\"wkstn-alice.corp.example.com\",\"host_ip\":\"10.20.1.15\",\"user_name\":\"CORP\\\\alice\",\"process_name\":\"powershell.exe\",\"command_line\":\"powershell.exe -NoP -W Hidden -Enc SQBFAFgA\",\"file_path\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\",\"file_sha256\":\"1111111111111111111111111111111111111111111111111111111111110001\",\"malware_family\":\"PowerShell.Dropper\",\"mitre_techniques\":[\"T1059.001\"]}",
+    "{\"event_time\":\"2026-11-28T14:22:11.300Z\",\"event_id\":\"he-90003\",\"blade\":\"Anti-Bot\",\"severity\":\"High\",\"action\":\"Block\",\"host_name\":\"wkstn-eve.corp.example.com\",\"host_ip\":\"10.20.8.41\",\"user_name\":\"CORP\\\\eve\",\"process_name\":\"beacon.exe\",\"command_line\":\"C:\\\\Users\\\\Public\\\\beacon.exe\",\"dest_ip\":\"203.0.113.199\",\"dest_port\":443,\"dest_domain\":\"c2.example.net\",\"malware_family\":\"CobaltStrike\",\"mitre_techniques\":[\"T1071.001\"]}",
+    "{\"event_time\":\"2026-11-28T14:22:16.400Z\",\"event_id\":\"he-90004\",\"blade\":\"Forensics\",\"severity\":\"Critical\",\"action\":\"Terminate\",\"host_name\":\"wkstn-charlie.corp.example.com\",\"host_ip\":\"10.20.1.18\",\"user_name\":\"CORP\\\\charlie\",\"process_name\":\"rundll32.exe\",\"command_line\":\"rundll32.exe comsvcs.dll, MiniDump 612 C:\\\\Temp\\\\lsass.dmp full\",\"file_path\":\"C:\\\\Temp\\\\lsass.dmp\",\"file_sha256\":\"cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc0003\",\"malware_family\":\"CredentialDump\",\"mitre_techniques\":[\"T1003.001\"]}",
+    "{\"event_time\":\"2026-11-28T14:22:21.500Z\",\"event_id\":\"he-90005\",\"blade\":\"Anti-Malware\",\"severity\":\"High\",\"action\":\"Quarantine\",\"host_name\":\"wkstn-bob.corp.example.com\",\"host_ip\":\"10.20.1.16\",\"user_name\":\"CORP\\\\bob\",\"process_name\":\"msedge.exe\",\"command_line\":\"msedge.exe\",\"file_path\":\"C:\\\\Users\\\\bob\\\\Downloads\\\\invoice.exe\",\"file_sha256\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001\",\"malware_family\":\"AgentTesla\",\"mitre_techniques\":[\"T1204.002\"]}",
+    "{\"event_time\":\"2026-11-28T14:22:26.600Z\",\"event_id\":\"he-90006\",\"blade\":\"Anti-Exploit\",\"severity\":\"High\",\"action\":\"Prevent\",\"host_name\":\"srv-web-01.corp.example.com\",\"host_ip\":\"10.20.2.10\",\"user_name\":\"IIS APPPOOL\\\\DefaultAppPool\",\"process_name\":\"w3wp.exe\",\"command_line\":\"cmd.exe /c whoami\",\"file_path\":\"C:\\\\Windows\\\\System32\\\\cmd.exe\",\"file_sha256\":\"2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002\",\"malware_family\":\"WebShell.Exec\",\"mitre_techniques\":[\"T1505.003\"]}",
+    "{\"event_time\":\"2026-11-28T14:22:31.700Z\",\"event_id\":\"he-90007\",\"blade\":\"Zero Phishing\",\"severity\":\"Medium\",\"action\":\"Block\",\"host_name\":\"wkstn-frank.corp.example.com\",\"host_ip\":\"10.20.1.40\",\"user_name\":\"CORP\\\\frank\",\"process_name\":\"chrome.exe\",\"command_line\":\"chrome.exe\",\"dest_ip\":\"192.0.2.66\",\"dest_port\":443,\"dest_domain\":\"phish.example.org\",\"malware_family\":\"CredentialPhish\",\"mitre_techniques\":[\"T1566.002\"]}"
+  ]
+}

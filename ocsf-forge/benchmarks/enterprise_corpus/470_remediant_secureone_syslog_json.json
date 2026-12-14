@@ -1,0 +1,23 @@
+{
+  "id": "remediant_secureone_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "Remediant SecureONE",
+  "description": "Google SecOps [REMEDIANT_SECUREONE] (SYSLOG + JSON) — Netwrix / Remediant SecureONE JIT privileged access RFC 5424 syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.000Z secureone-01.corp.example.com secureone - - - {\"timestamp\":\"2026-11-28T14:22:01.000Z\",\"event_type\":\"JIT_ACCESS_GRANTED\",\"user\":\"CORP\\\\adm_alice\",\"target_host\":\"srv-sql-01.corp.example.com\",\"target_ip\":\"10.20.9.10\",\"src_ip\":\"10.20.0.40\",\"role\":\"Local Administrator\",\"duration_minutes\":60,\"status\":\"Success\",\"mfa_verified\":true}",
+    "<132>1 2026-11-28T14:22:07.000Z secureone-01.corp.example.com secureone - - - {\"timestamp\":\"2026-11-28T14:22:07.000Z\",\"event_type\":\"JIT_ACCESS_DENIED\",\"user\":\"CORP\\\\eve\",\"target_host\":\"dc01.corp.example.com\",\"target_ip\":\"10.20.0.10\",\"src_ip\":\"10.20.8.41\",\"role\":\"Domain Admin\",\"duration_minutes\":0,\"status\":\"Denied\",\"mfa_verified\":false}",
+    "<134>1 2026-11-28T14:22:13.000Z secureone-01.corp.example.com secureone - - - {\"timestamp\":\"2026-11-28T14:22:13.000Z\",\"event_type\":\"JIT_ACCESS_EXPIRED\",\"user\":\"CORP\\\\adm_carol\",\"target_host\":\"srv-app-02.corp.example.com\",\"target_ip\":\"10.20.3.12\",\"src_ip\":\"10.20.0.45\",\"role\":\"Local Administrator\",\"duration_minutes\":30,\"status\":\"Revoked\",\"mfa_verified\":true}",
+    "<132>1 2026-11-28T14:22:19.000Z secureone-01.corp.example.com secureone - - - {\"timestamp\":\"2026-11-28T14:22:19.000Z\",\"event_type\":\"PROTECT_MODE_REMOVAL\",\"user\":\"CORP\\\\bob\",\"target_host\":\"wkstn-bob02.corp.example.com\",\"target_ip\":\"10.20.2.21\",\"src_ip\":\"10.20.0.20\",\"role\":\"Unauthorized Local Admin\",\"duration_minutes\":0,\"status\":\"Removed\",\"mfa_verified\":false}",
+    "<134>1 2026-11-28T14:22:25.000Z secureone-01.corp.example.com secureone - - - {\"timestamp\":\"2026-11-28T14:22:25.000Z\",\"event_type\":\"UI_LOGIN_SUCCESS\",\"user\":\"CORP\\\\adm_dave\",\"target_host\":\"secureone-01.corp.example.com\",\"target_ip\":\"10.20.0.20\",\"src_ip\":\"10.20.0.42\",\"role\":\"SecureONE Admin\",\"duration_minutes\":0,\"status\":\"Success\",\"mfa_verified\":true}",
+    "<132>1 2026-11-28T14:22:31.000Z secureone-01.corp.example.com secureone - - - {\"timestamp\":\"2026-11-28T14:22:31.000Z\",\"event_type\":\"UI_LOGIN_FAILURE\",\"user\":\"CORP\\\\frank\",\"target_host\":\"secureone-01.corp.example.com\",\"target_ip\":\"10.20.0.20\",\"src_ip\":\"203.0.113.77\",\"role\":\"Operator\",\"duration_minutes\":0,\"status\":\"Failure\",\"mfa_verified\":false}",
+    "<134>1 2026-11-28T14:22:38.000Z secureone-01.corp.example.com secureone - - - {\"timestamp\":\"2026-11-28T14:22:38.000Z\",\"event_type\":\"JIT_ACCESS_GRANTED\",\"user\":\"CORP\\\\adm_grace\",\"target_host\":\"linux-db-01.corp.example.com\",\"target_ip\":\"10.20.9.12\",\"src_ip\":\"10.20.0.46\",\"role\":\"sudoers\",\"duration_minutes\":45,\"status\":\"Success\",\"mfa_verified\":true}"
+  ]
+}

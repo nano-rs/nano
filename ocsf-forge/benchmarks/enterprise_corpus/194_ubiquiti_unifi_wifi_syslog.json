@@ -1,0 +1,23 @@
+{
+  "id": "ubiquiti_unifi_wifi_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Ubiquiti Unifi Wifi",
+  "description": "Enterprise firewalls ngfw network telemetry (Syslog prose) for Ubiquiti Unifi Wifi [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<30>Nov 28 14:22:01 u7-pro-hq-01 hostapd: ath2: STA 00:11:22:33:44:55 IEEE 802.11: associated (aid 1)",
+    "<30>Nov 28 14:22:02 u7-pro-hq-01 hostapd: ath2: STA 00:11:22:33:44:55 RADIUS: starting accounting session 67487D39-00000011 for user alice@corp.example.com",
+    "<30>Nov 28 14:22:03 u7-pro-hq-01 hostapd: ath2: STA 00:11:22:33:44:55 WPA: pairwise key handshake completed (RSN)",
+    "<28>Nov 28 14:22:08 u7-pro-hq-01 hostapd: ath2: STA 00:11:22:33:44:66 IEEE 802.1X: authentication failed - EAP type: 25 (PEAP) user=bob@corp.example.com",
+    "<30>Nov 28 14:22:14 u7-pro-hq-02 hostapd: ath3: STA 00:11:22:33:44:55 IEEE 802.11: roamed from 00:11:22:33:00:01 via 802.11r FT",
+    "<30>Nov 28 14:22:20 u7-pro-hq-01 hostapd: ath2: STA 00:11:22:33:44:77 IEEE 802.11: deauthenticated due to local deauth request (reason=3)",
+    "<28>Nov 28 14:22:26 u7-pro-hq-02 hostapd: ath4: STA 00:11:22:33:44:99 WPA: PTK handshake timeout, deauthenticating"
+  ]
+}

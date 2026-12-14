@@ -1,0 +1,22 @@
+{
+  "id": "mongodb_audit_json",
+  "category": "databases_storage_ot",
+  "vendor": "Mongodb Audit JSON",
+  "description": "Enterprise databases storage ot telemetry (JSON) for Mongodb Audit JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"atype\": \"authenticate\", \"ts\": {\"$date\": \"2026-11-28T14:22:01.123+00:00\"}, \"local\": {\"ip\": \"10.20.9.30\", \"port\": 27017}, \"remote\": {\"ip\": \"10.20.3.12\", \"port\": 47210}, \"users\": [], \"roles\": [], \"param\": {\"user\": \"svc_app\", \"db\": \"catalog\", \"mechanism\": \"SCRAM-SHA-256\"}, \"result\": 0}",
+    "{\"atype\": \"authenticate\", \"ts\": {\"$date\": \"2026-11-28T14:22:05.234+00:00\"}, \"local\": {\"ip\": \"10.20.9.30\", \"port\": 27017}, \"remote\": {\"ip\": \"192.0.2.88\", \"port\": 48811}, \"users\": [], \"roles\": [], \"param\": {\"user\": \"admin\", \"db\": \"admin\", \"mechanism\": \"SCRAM-SHA-256\"}, \"result\": 18}",
+    "{\"atype\": \"authCheck\", \"ts\": {\"$date\": \"2026-11-28T14:22:10.345+00:00\"}, \"local\": {\"ip\": \"10.20.9.30\", \"port\": 27017}, \"remote\": {\"ip\": \"10.20.3.12\", \"port\": 47210}, \"users\": [{\"user\": \"svc_app\", \"db\": \"catalog\"}], \"roles\": [{\"role\": \"readWrite\", \"db\": \"catalog\"}], \"param\": {\"command\": \"find\", \"ns\": \"catalog.products\", \"args\": {\"find\": \"products\"}}, \"result\": 0}",
+    "{\"atype\": \"createUser\", \"ts\": {\"$date\": \"2026-11-28T14:22:15.456+00:00\"}, \"local\": {\"ip\": \"10.20.9.30\", \"port\": 27017}, \"remote\": {\"ip\": \"10.20.1.5\", \"port\": 52100}, \"users\": [{\"user\": \"dba_alice\", \"db\": \"admin\"}], \"roles\": [{\"role\": \"userAdminAnyDatabase\", \"db\": \"admin\"}], \"param\": {\"user\": \"svc_analytics\", \"db\": \"catalog\", \"roles\": [{\"role\": \"read\", \"db\": \"catalog\"}]}, \"result\": 0}",
+    "{\"atype\": \"dropCollection\", \"ts\": {\"$date\": \"2026-11-28T14:22:20.567+00:00\"}, \"local\": {\"ip\": \"10.20.9.30\", \"port\": 27017}, \"remote\": {\"ip\": \"10.20.1.5\", \"port\": 52100}, \"users\": [{\"user\": \"dba_alice\", \"db\": \"admin\"}], \"roles\": [{\"role\": \"dbAdminAnyDatabase\", \"db\": \"admin\"}], \"param\": {\"ns\": \"catalog.temp_import\"}, \"result\": 0}",
+    "{\"atype\": \"authCheck\", \"ts\": {\"$date\": \"2026-11-28T14:22:25.678+00:00\"}, \"local\": {\"ip\": \"10.20.9.30\", \"port\": 27017}, \"remote\": {\"ip\": \"10.20.8.41\", \"port\": 50100}, \"users\": [{\"user\": \"readonly_eve\", \"db\": \"catalog\"}], \"roles\": [{\"role\": \"read\", \"db\": \"catalog\"}], \"param\": {\"command\": \"dropDatabase\", \"ns\": \"catalog\"}, \"result\": 13}"
+  ]
+}

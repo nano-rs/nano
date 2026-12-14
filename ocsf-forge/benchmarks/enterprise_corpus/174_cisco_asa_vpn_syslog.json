@@ -1,0 +1,23 @@
+{
+  "id": "cisco_asa_vpn_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Cisco ASA VPN",
+  "description": "Enterprise firewalls ngfw network telemetry (Syslog prose) for Cisco ASA VPN [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4014
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "class_uid"
+  ],
+  "samples": [
+    "<166>Nov 28 14:22:01 asa-vpn-01 : %ASA-6-113039: Group <Corp-AnyConnect> User <alice> IP <203.0.113.10> AnyConnect parent session started.",
+    "<166>Nov 28 14:22:04 asa-vpn-01 : %ASA-6-722022: Group <Corp-AnyConnect> User <alice> IP <203.0.113.10> TCP SVC connection established with compression",
+    "<166>Nov 28 14:22:08 asa-vpn-01 : %ASA-6-722051: Group <Corp-AnyConnect> User <alice> IP <203.0.113.10> IPv4 Address <10.20.99.14> IPv6 address <::> assigned to session",
+    "<164>Nov 28 14:22:14 asa-vpn-01 : %ASA-4-113019: Group = Corp-AnyConnect, Username = bob, IP = 203.0.113.44, Session disconnected. Session Type: SSL, Duration: 0h:42m:18s, Bytes xmt: 4812090, Bytes rcv: 1290440, Reason: User Requested",
+    "<166>Nov 28 14:22:19 asa-vpn-01 : %ASA-6-113039: Group <Eng-AnyConnect> User <charlie> IP <192.0.2.55> AnyConnect parent session started.",
+    "<165>Nov 28 14:22:24 asa-vpn-01 : %ASA-5-722033: Group <Eng-AnyConnect> User <charlie> IP <192.0.2.55> First UDP SVC connection established for SVC session.",
+    "<164>Nov 28 14:22:30 asa-vpn-01 : %ASA-4-113019: Group = Corp-AnyConnect, Username = dave, IP = 203.0.113.88, Session disconnected. Session Type: SSL, Duration: 0h:00m:12s, Bytes xmt: 1420, Bytes rcv: 840, Reason: Idle Timeout"
+  ]
+}

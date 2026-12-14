@@ -30,4 +30,13 @@ describe('completeColumnOrder (NAN-5702)', () => {
   it('never repeats a column', () => {
     expect(completeColumnOrder(['a', 'a', 'b'], [{ a: 1, b: 2 }])).toEqual(['a', 'b']);
   });
+
+  it('keeps timestamp in its declared position when columnOrder uses internal event_time_ms', () => {
+    const rows = [
+      { activity_name: 'Login', status: 'Success', 'user.name': 'alice', timestamp: '2026-12-04T00:00:00Z' },
+    ];
+    expect(
+      completeColumnOrder(['event_time_ms', 'activity_name', 'status', 'user.name'], rows),
+    ).toEqual(['timestamp', 'activity_name', 'status', 'user.name']);
+  });
 });

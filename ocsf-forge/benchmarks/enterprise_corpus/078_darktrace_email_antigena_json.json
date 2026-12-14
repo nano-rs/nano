@@ -1,0 +1,22 @@
+{
+  "id": "darktrace_email_antigena_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Darktrace Email Antigena",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Darktrace Email Antigena [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"uuid\":\"dt-eml-0001\",\"timestamp\":\"2026-11-28T14:22:01Z\",\"sender\":\"ceo.spoof@lookalike.example.org\",\"sender_domain\":\"lookalike.example.org\",\"recipient\":\"alice@corp.example.com\",\"subject\":\"Urgent Vendor Wire\",\"sender_ip\":\"192.0.2.66\",\"action\":\"Hold Message\",\"tags\":[\"Solicitation of Payment\",\"New External Sender\",\"Executive Spoofing\"],\"anomaly_score\":0.98,\"direction\":\"inbound\",\"released\":false}",
+    "{\"uuid\":\"dt-eml-0002\",\"timestamp\":\"2026-11-28T14:22:05Z\",\"sender\":\"notify@phish.example.org\",\"sender_domain\":\"phish.example.org\",\"recipient\":\"bob@corp.example.com\",\"subject\":\"Shared Voicemail Recording\",\"sender_ip\":\"203.0.113.199\",\"action\":\"Lock Link\",\"tags\":[\"Suspicious Link\",\"Credential Harvest\"],\"links\":[\"https://phish.example.org/voice/listen\"],\"anomaly_score\":0.94,\"direction\":\"inbound\",\"released\":false}",
+    "{\"uuid\":\"dt-eml-0003\",\"timestamp\":\"2026-11-28T14:22:10Z\",\"sender\":\"orders@drop.example.net\",\"sender_domain\":\"drop.example.net\",\"recipient\":\"charlie@corp.example.com\",\"subject\":\"PO #44120 Attached\",\"sender_ip\":\"203.0.113.77\",\"action\":\"Strip Attachment\",\"tags\":[\"Malicious Macro\",\"Anomalous Attachment\"],\"attachments\":[\"PO_44120.xlsm\"],\"anomaly_score\":0.96,\"direction\":\"inbound\",\"released\":false}",
+    "{\"uuid\":\"dt-eml-0004\",\"timestamp\":\"2026-11-28T14:22:15Z\",\"sender\":\"eve@corp.example.com\",\"sender_domain\":\"corp.example.com\",\"recipient\":\"external@drop.example.net\",\"subject\":\"Backup Export\",\"sender_ip\":\"10.20.5.33\",\"action\":\"Hold Message\",\"tags\":[\"Anomalous Outbound Data Loss\",\"First Time Recipient\"],\"attachments\":[\"customers_full.zip\"],\"anomaly_score\":0.91,\"direction\":\"outbound\",\"released\":false}",
+    "{\"uuid\":\"dt-eml-0005\",\"timestamp\":\"2026-11-28T14:22:20Z\",\"sender\":\"partner@partner.example.com\",\"sender_domain\":\"partner.example.com\",\"recipient\":\"dave@corp.example.com\",\"subject\":\"Quarterly Review Agenda\",\"sender_ip\":\"198.51.100.44\",\"action\":\"Deliver\",\"tags\":[\"Normal Communication\"],\"anomaly_score\":0.08,\"direction\":\"inbound\",\"released\":true}",
+    "{\"uuid\":\"dt-eml-0006\",\"timestamp\":\"2026-11-28T14:22:25Z\",\"sender\":\"admin@helpdesk.example.org\",\"sender_domain\":\"helpdesk.example.org\",\"recipient\":\"frank@corp.example.com\",\"subject\":\"MFA Token Sync\",\"sender_ip\":\"192.0.2.88\",\"action\":\"Move to Junk\",\"tags\":[\"Brand Impersonation\",\"Auth Bypass Link\"],\"anomaly_score\":0.89,\"direction\":\"inbound\",\"released\":false}"
+  ]
+}

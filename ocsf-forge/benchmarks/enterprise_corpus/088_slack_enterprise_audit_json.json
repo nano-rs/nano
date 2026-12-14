@@ -1,0 +1,22 @@
+{
+  "id": "slack_enterprise_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Slack Enterprise Audit",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Slack Enterprise Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"id\":\"slk-aud-0001\",\"date_create\":1795875721,\"action\":\"user_login\",\"actor\":{\"type\":\"user\",\"user\":{\"id\":\"U0001\",\"name\":\"alice\",\"email\":\"alice@corp.example.com\"}},\"entity\":{\"type\":\"user\",\"user\":{\"id\":\"U0001\",\"name\":\"alice\",\"email\":\"alice@corp.example.com\"}},\"context\":{\"location\":{\"type\":\"enterprise\",\"id\":\"E0001\",\"name\":\"Example Corp\"},\"ua\":\"Mozilla/5.0\",\"ip_address\":\"203.0.113.15\",\"session_id\":99001}}",
+    "{\"id\":\"slk-aud-0002\",\"date_create\":1795875725,\"action\":\"file_downloaded\",\"actor\":{\"type\":\"user\",\"user\":{\"id\":\"U0005\",\"name\":\"eve\",\"email\":\"eve@corp.example.com\"}},\"entity\":{\"type\":\"file\",\"file\":{\"id\":\"F0009\",\"name\":\"Q4_Board_Deck.pdf\",\"filetype\":\"pdf\"}},\"context\":{\"location\":{\"type\":\"workspace\",\"id\":\"T0001\",\"name\":\"Corp HQ\"},\"ua\":\"SlackDesktop/4.40\",\"ip_address\":\"203.0.113.77\"}}",
+    "{\"id\":\"slk-aud-0003\",\"date_create\":1795875730,\"action\":\"app_installed\",\"actor\":{\"type\":\"user\",\"user\":{\"id\":\"U0002\",\"name\":\"bob\",\"email\":\"bob@corp.example.com\"}},\"entity\":{\"type\":\"app\",\"app\":{\"id\":\"A0042\",\"name\":\"Unverified Export Bot\",\"scopes\":[\"channels:history\",\"files:read\"]}},\"context\":{\"location\":{\"type\":\"workspace\",\"id\":\"T0001\",\"name\":\"Corp HQ\"},\"ip_address\":\"10.20.1.16\"}}",
+    "{\"id\":\"slk-aud-0004\",\"date_create\":1795875735,\"action\":\"role_change_to_admin\",\"actor\":{\"type\":\"user\",\"user\":{\"id\":\"U0001\",\"name\":\"alice\",\"email\":\"alice@corp.example.com\"}},\"entity\":{\"type\":\"user\",\"user\":{\"id\":\"U0003\",\"name\":\"charlie\",\"email\":\"charlie@corp.example.com\"}},\"context\":{\"location\":{\"type\":\"enterprise\",\"id\":\"E0001\",\"name\":\"Example Corp\"},\"ip_address\":\"203.0.113.10\"}}",
+    "{\"id\":\"slk-aud-0005\",\"date_create\":1795875740,\"action\":\"org_export_started\",\"actor\":{\"type\":\"user\",\"user\":{\"id\":\"U0001\",\"name\":\"alice\",\"email\":\"alice@corp.example.com\"}},\"entity\":{\"type\":\"enterprise\",\"enterprise\":{\"id\":\"E0001\",\"name\":\"Example Corp\"}},\"context\":{\"ip_address\":\"203.0.113.10\"},\"details\":{\"export_type\":\"STANDARD_CSV\"}}",
+    "{\"id\":\"slk-aud-0006\",\"date_create\":1795875745,\"action\":\"external_shared_channel_invite_sent\",\"actor\":{\"type\":\"user\",\"user\":{\"id\":\"U0004\",\"name\":\"dave\",\"email\":\"dave@corp.example.com\"}},\"entity\":{\"type\":\"channel\",\"channel\":{\"id\":\"C0088\",\"name\":\"proj-partner\",\"privacy\":\"private\"}},\"context\":{\"ip_address\":\"10.20.1.25\"},\"details\":{\"target_domain\":\"partner.example.org\"}}"
+  ]
+}

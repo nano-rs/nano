@@ -1,0 +1,25 @@
+{
+  "id": "cisco_secure_access",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Cisco Secure Access",
+  "description": "Google SecOps [CISCO_SECURE_ACCESS] (CSV) — Cisco Secure Access ZTNA and remote access CSV logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001,
+    4014
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "Timestamp,Identity,Source IP,Destination IP,Destination Port,Protocol,Action,Access Type,Application Name,Rule Name,Bytes Sent,Bytes Received",
+    "2026-11-15T14:40:01Z,alvarez@corp.example,198.51.100.22,10.20.1.15,443,TCP,Allowed,ZTNA,Internal-ERP,Allow-Finance-ERP,2410,18420",
+    "2026-11-15T14:40:29Z,mchen@corp.example,198.51.100.34,10.20.2.20,22,TCP,Allowed,ZTNA,Git-SSH-Prod,Allow-Eng-SSH,4120,28900",
+    "2026-11-15T14:41:14Z,rjohnson@corp.example,198.51.100.48,10.20.5.10,5432,TCP,Blocked,ZTNA,Prod-Postgres,Deny-NonAdmin-DB,120,0",
+    "2026-11-15T14:41:48Z,ekim@corp.example,203.0.113.55,10.20.4.12,443,TCP,Allowed,VPN,Jira-Internal,Allow-Corp-VPN,1840,14200",
+    "2026-11-15T14:42:22Z,kpatel@corp.example,192.0.2.61,10.20.8.10,3389,TCP,Blocked,ZTNA,Finance-VDI,Posture-Check-Failed,60,0",
+    "2026-11-15T14:43:08Z,lpatel@corp.example,198.51.100.77,10.20.1.18,443,TCP,Allowed,ZTNA,Confluence-Wiki,Allow-All-Staff,1420,9840"
+  ]
+}

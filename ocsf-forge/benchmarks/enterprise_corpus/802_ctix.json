@@ -1,0 +1,23 @@
+{
+  "id": "ctix",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Cyware Threat Intelligence Exchange",
+  "description": "Google SecOps [CTIX] (JSON) — Cyware Threat Intelligence Exchange JSON indicator and sighting feeds",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\":\"ctix-ind-7001\",\"created\":\"2026-11-15T08:42:00Z\",\"modified\":\"2026-11-15T08:42:00Z\",\"type\":\"indicator\",\"ioc_type\":\"ipv4-addr\",\"value\":\"203.0.113.10\",\"confidence\":85,\"tlp\":\"AMBER\",\"severity\":\"HIGH\",\"source\":\"Corp-ISAC-Feed\",\"tags\":[\"phishing\"],\"status\":\"ACTIVE\",\"description\":\"Observed phishing indicator in threat feed\"}",
+    "{\"id\":\"ctix-ind-7002\",\"created\":\"2026-11-15T08:45:00Z\",\"modified\":\"2026-11-15T08:45:00Z\",\"type\":\"indicator\",\"ioc_type\":\"domain-name\",\"value\":\"login-verify.example\",\"confidence\":90,\"tlp\":\"AMBER\",\"severity\":\"HIGH\",\"source\":\"Corp-ISAC-Feed\",\"tags\":[\"credential-harvest\"],\"status\":\"ACTIVE\",\"description\":\"Observed credential-harvest indicator in threat feed\"}",
+    "{\"id\":\"ctix-ind-7003\",\"created\":\"2026-11-15T08:48:00Z\",\"modified\":\"2026-11-15T08:48:00Z\",\"type\":\"indicator\",\"ioc_type\":\"url\",\"value\":\"https://bad-drop.example/pkg.zip\",\"confidence\":80,\"tlp\":\"GREEN\",\"severity\":\"MEDIUM\",\"source\":\"Corp-ISAC-Feed\",\"tags\":[\"malware-delivery\"],\"status\":\"ACTIVE\",\"description\":\"Observed malware-delivery indicator in threat feed\"}",
+    "{\"id\":\"ctix-ind-7004\",\"created\":\"2026-11-15T08:51:00Z\",\"modified\":\"2026-11-15T08:51:00Z\",\"type\":\"indicator\",\"ioc_type\":\"ipv4-addr\",\"value\":\"203.0.113.52\",\"confidence\":92,\"tlp\":\"RED\",\"severity\":\"CRITICAL\",\"source\":\"Corp-ISAC-Feed\",\"tags\":[\"c2-infrastructure\"],\"status\":\"ACTIVE\",\"description\":\"Observed c2-infrastructure indicator in threat feed\"}",
+    "{\"id\":\"ctix-ind-7005\",\"created\":\"2026-11-15T08:54:00Z\",\"modified\":\"2026-11-15T08:54:00Z\",\"type\":\"indicator\",\"ioc_type\":\"domain-name\",\"value\":\"spoof-payroll.example\",\"confidence\":78,\"tlp\":\"AMBER\",\"severity\":\"HIGH\",\"source\":\"Corp-ISAC-Feed\",\"tags\":[\"bec\"],\"status\":\"ACTIVE\",\"description\":\"Observed bec indicator in threat feed\"}",
+    "{\"id\":\"ctix-ind-7006\",\"created\":\"2026-11-15T08:57:00Z\",\"modified\":\"2026-11-15T08:57:00Z\",\"type\":\"indicator\",\"ioc_type\":\"file-hash\",\"value\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"confidence\":88,\"tlp\":\"AMBER\",\"severity\":\"HIGH\",\"source\":\"Corp-ISAC-Feed\",\"tags\":[\"suspicious-binary\"],\"status\":\"ACTIVE\",\"description\":\"Observed suspicious-binary indicator in threat feed\"}",
+    "{\"id\":\"ctix-ind-7007\",\"created\":\"2026-11-15T09:00:00Z\",\"modified\":\"2026-11-15T09:00:00Z\",\"type\":\"indicator\",\"ioc_type\":\"ipv4-addr\",\"value\":\"192.0.2.44\",\"confidence\":70,\"tlp\":\"GREEN\",\"severity\":\"MEDIUM\",\"source\":\"Corp-ISAC-Feed\",\"tags\":[\"scanner\"],\"status\":\"ACTIVE\",\"description\":\"Observed scanner indicator in threat feed\"}"
+  ]
+}

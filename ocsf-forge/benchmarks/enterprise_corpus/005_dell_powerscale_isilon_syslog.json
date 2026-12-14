@@ -1,0 +1,23 @@
+{
+  "id": "dell_powerscale_isilon_syslog",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Dell Powerscale Isilon",
+  "description": "Enterprise databases storage mainframe ot telemetry (KV) for Dell Powerscale Isilon [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 isilon-node-01 isi_audit_d[2150]: timestamp=2026-11-28T14:22:01Z protocol=SMB2 client_ip=10.20.1.15 server_ip=10.20.9.50 user=\"CORP\\alice\" uid=10421 event=create_file path=\"/ifs/data/finance/Q4_report.xlsx\" status=STATUS_SUCCESS share=\"finance\"",
+    "<132>Nov 28 14:22:05 isilon-node-01 isi_audit_d[2150]: timestamp=2026-11-28T14:22:05Z protocol=SMB2 client_ip=10.20.8.41 server_ip=10.20.9.50 user=\"CORP\\eve\" uid=10425 event=read_file path=\"/ifs/data/hr/payroll_2026.csv\" status=STATUS_ACCESS_DENIED share=\"hr\"",
+    "<134>Nov 28 14:22:10 isilon-node-01 isi_audit_d[2150]: timestamp=2026-11-28T14:22:10Z protocol=SMB2 client_ip=10.20.2.25 server_ip=10.20.9.50 user=\"CORP\\dave\" uid=10424 event=rename_file path=\"/ifs/data/finance/Q4_report.xlsx.locked\" old_path=\"/ifs/data/finance/Q4_report.xlsx\" status=STATUS_SUCCESS share=\"finance\"",
+    "<134>Nov 28 14:22:15 isilon-node-02 isi_audit_d[2151]: timestamp=2026-11-28T14:22:15Z protocol=NFSv4 client_ip=10.20.3.12 server_ip=10.20.9.51 user=\"svc_app\" uid=1002 event=write_file path=\"/ifs/data/app/uploads/export_20261128.json\" status=STATUS_SUCCESS share=\"/ifs/data/app\"",
+    "<132>Nov 28 14:22:20 isilon-node-01 isi_audit_d[2150]: timestamp=2026-11-28T14:22:20Z protocol=SMB2 client_ip=10.20.5.33 server_ip=10.20.9.50 user=\"CORP\\diana\" uid=10428 event=delete_file path=\"/ifs/data/backups/sql_full.bak\" status=STATUS_ACCESS_DENIED share=\"backups\"",
+    "<134>Nov 28 14:22:25 isilon-node-02 isi_audit_d[2151]: timestamp=2026-11-28T14:22:25Z protocol=SMB2 client_ip=10.20.1.40 server_ip=10.20.9.51 user=\"CORP\\frank\" uid=10426 event=set_security path=\"/ifs/data/legal/MSA_2026.pdf\" status=STATUS_SUCCESS share=\"legal\"",
+    "<134>Nov 28 14:22:30 isilon-node-01 isi_audit_d[2150]: timestamp=2026-11-28T14:22:30Z protocol=SMB2 client_ip=10.20.1.18 server_ip=10.20.9.50 user=\"CORP\\charlie\" uid=10423 event=read_file path=\"/ifs/data/eng/architecture.pdf\" status=STATUS_SUCCESS share=\"eng\""
+  ]
+}

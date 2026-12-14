@@ -7,9 +7,12 @@
 
 import { Term } from '@/components/ui/term';
 import { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, ChevronLeft } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, ChevronLeft, Copy, History } from 'lucide-react';
 import { cn, isClickHouseDefault } from '@/lib/utils';
-import { extractEventTime, eventLatency, resolveEventPath } from './helpers';
+import { useToast } from '@/hooks/use-toast';
+import {
+  epochToDate, eventWindowLabel, extractEventTime, eventLatency, isAggregateRow, parseStringOrEpochTimestamp, resolveEventPath, topUpPreviewPairs,
+} from './helpers';
 import { LatencyPill } from './LatencyPill';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { schemaFieldCandidates, type SchemaProfileId, type SemanticField } from '@/lib/schema-fields';
@@ -82,17 +85,24 @@ function fieldCategory(name: string): number {
 
 function fieldKeyColor(name: string): string {
   const c = fieldCategory(name);
-  if (c === 0) return 'text-amber-500/90 dark:text-amber-300/90';
-  if (c === 1) return 'text-emerald-400/90';
-  if (name === 'risk_score' || name === 'risk_entity' || name === 'risk_factors') return 'text-orange-400/90';
-  if (c === 2) return 'text-purple-400/90';
-  if (c === 3) return 'text-cyan-400/90';
+  if (c === 0) return 'text-amber-700 dark:text-amber-300/90';
+  if (c === 1) return 'text-emerald-700 dark:text-emerald-400/90';
+  if (name === 'risk_score' || name === 'risk_entity' || name === 'risk_factors') return 'text-orange-700 dark:text-orange-400/90';
+  if (c === 2) return 'text-purple-700 dark:text-purple-400/90';
+  if (c === 3) return 'text-cyan-700 dark:text-cyan-400/90';
   return 'text-muted-foreground';
+}
+
+// Engine / envelope plumbing (`_match_kind`, `_nano_window_start_ms`, …).
+// Hidden from the analyst grid; the Raw JSON toggle still shows every key.
+function isInternalField(key: string): boolean {
+  return key.startsWith('_match_') || key.startsWith('_nano_');
 }
 
 function visibleFields(event: Record<string, unknown>): string[] {
   return flattenObject(event)
     .filter(({ key, value }) => {
+      if (isInternalField(key)) return false;
       const isPrevalence = key.startsWith('_prevalence.') || key === '_prevalence' ||
         key === 'host_count' || key === 'is_rare' || key === 'prevalence_score' ||
         key === 'prevalence_type' || key === 'total_occurrences';
@@ -112,14 +122,114 @@ function visibleFields(event: Record<string, unknown>): string[] {
 // in the Raw JSON toggle below.
 const FIELD_PREVIEW_MAX = 500;
 
+// Time columns that may hold a numeric epoch (OCSF epoch-ms `time`,
+// `event_time_ms`, or `min(time) as first_seen`); shown as UTC instead of a
+// bare integer.
+const EPOCH_DISPLAY_FIELDS = new Set([
+  'first_seen', 'last_seen', '_first_seen', '_last_seen',
+  'timestamp', 'time', 'time_dt', 'event_time_ms', 'event_time', 'eventTime', 'ingest_time', '_time',
+  'window_start', 'window_end', '_window_start', '_window_end',
+]);
+
+function timeOf(v: unknown): Date | undefined {
+  if (typeof v === 'string') {
+    return parseStringOrEpochTimestamp(v);
+  }
+  return epochToDate(v);
+}
+
+/** `first_seen → last_seen UTC` for an aggregate row that carries both. */
+function rowWindow(e: Record<string, unknown>): string | undefined {
+  const first = timeOf(e.first_seen) ?? timeOf(e._first_seen);
+  const last = timeOf(e.last_seen) ?? timeOf(e._last_seen);
+  if (!first || !last) return undefined;
+  return eventWindowLabel(first, last);
+}
+
+/** One-click copy of a field value; the check confirms. */
+function CopyValueButton({ field, value }: { field: string; value: string }) {
+  const { toast } = useToast();
+  const [copied, setCopied] = useState(false);
+  const copy = async (ev: React.MouseEvent) => {
+    ev.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+      toast({ title: 'Copied', description: field });
+    } catch {
+      toast({ title: 'Copy failed', description: 'Clipboard unavailable.', variant: 'destructive' });
+    }
+  };
+  return (
+    <button
+      type="button"
+      onClick={copy}
+      aria-label={`Copy ${field}`}
+      title={`Copy ${field}`}
+      className={cn(
+        'ml-auto shrink-0 h-4 w-4 rounded-sm flex items-center justify-center text-muted-foreground',
+        'hover:text-foreground hover:bg-foreground/[0.06] transition-opacity',
+        copied ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
+      )}
+    >
+      {copied
+        ? <Check className="w-3 h-3 text-[var(--success)]" strokeWidth={1.5} />
+        : <Copy className="w-3 h-3" strokeWidth={1.5} />}
+    </button>
+  );
+}
+
+function BackcheckBadge() {
+  return (
+    <span
+      className="inline-flex items-center gap-1 h-[16px] leading-none px-1.5 rounded-sm font-mono text-[10px] text-muted-foreground border border-border"
+      title="Found by the late-arrival backcheck: the events arrived after the scheduled run, so detection latency is not meaningful."
+    >
+      <History className="w-3 h-3 shrink-0" strokeWidth={1.5} />
+      Backcheck
+    </span>
+  );
+}
+
+function isPrimitive(x: unknown): x is string | number | boolean {
+  return typeof x === 'string' || typeof x === 'number' || typeof x === 'boolean';
+}
+
+function formatFieldValue(v: unknown, field: string): string {
+  if (Array.isArray(v)) {
+    if (v.length === 0) return '';
+    const present = v.filter((x) => x !== null && x !== undefined);
+    if (!present.every(isPrimitive)) return JSON.stringify(v);
+    return present.map((x) => String(x).trim()).filter(Boolean).join(', ');
+  }
+  if (EPOCH_DISPLAY_FIELDS.has(field)) {
+    const num = typeof v === 'number'
+      ? v
+      : (typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v.trim()) : undefined);
+    if (num !== undefined) {
+      const d = epochToDate(num);
+      if (d) return `${d.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+    }
+  }
+  return typeof v === 'object' ? JSON.stringify(v) : String(v);
+}
+
 function getFieldValue(event: Record<string, unknown>, field: string): string {
   // NAN-5300: matched events carry OCSF columns as FLAT dotted keys
   // (`"process.name"`); a pure nested walk dropped every one of them.
   const v = resolveEventPath(event, field);
   if (v === undefined) return '';
   if (isClickHouseDefault(v, field)) return '';
-  const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+  const s = formatFieldValue(v, field);
   return s.length > FIELD_PREVIEW_MAX ? `${s.slice(0, FIELD_PREVIEW_MAX)}… (${s.length} chars)` : s;
+}
+
+// Untruncated value for the copy button (the grid shows a bounded preview).
+function fullFieldValue(event: Record<string, unknown>, field: string): string {
+  const v = resolveEventPath(event, field);
+  if (v === undefined || isClickHouseDefault(v, field)) return '';
+  return formatFieldValue(v, field);
 }
 
 interface EventViewerProps {
@@ -128,10 +238,31 @@ interface EventViewerProps {
   hoveredId: string | null;
   onHover: (id: string | null) => void;
   pageSize?: number;
+  /** The match is a stats aggregate: a single row is its summary, not an event. */
+  isAggregate?: boolean;
+  /** True matched-event count (`event_count`); `events` may hold fewer. */
+  totalEventCount?: number;
+  /** The stored row holds fewer events than matched. */
+  eventsTruncated?: boolean;
+  /** Open the only row when there is exactly one (default on). */
+  defaultExpandedSingle?: boolean;
 }
 
-export function EventViewer({ events, matchDetectedAt, hoveredId, onHover, pageSize = 10 }: EventViewerProps) {
-  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+export function EventViewer({
+  events,
+  matchDetectedAt,
+  hoveredId,
+  onHover,
+  pageSize = 10,
+  isAggregate = false,
+  totalEventCount,
+  eventsTruncated = false,
+  defaultExpandedSingle = true,
+}: EventViewerProps) {
+  // Callers key the viewer by match id, so this re-initializes per match.
+  const [expanded, setExpanded] = useState<Set<number>>(
+    () => (defaultExpandedSingle && events.length === 1 ? new Set([0]) : new Set()),
+  );
   const [page, setPage] = useState(0);
   const { profile } = useSchemaFieldMap();
   const previewKeyList = useMemo(() => previewKeys(profile), [profile]);
@@ -140,6 +271,14 @@ export function EventViewer({ events, matchDetectedAt, hoveredId, onHover, pageS
   const start = page * pageSize;
   const end = Math.min(start + pageSize, events.length);
   const slice = events.slice(start, end);
+  const hasAnyEventTime = useMemo(
+    () => events.some((e) => extractEventTime(e) !== undefined),
+    [events],
+  );
+  const hasAnyLatencyOrBackcheck = useMemo(
+    () => events.some((e) => e._nano_late_arrival_backcheck === true || eventLatency(e, matchDetectedAt) !== null),
+    [events, matchDetectedAt],
+  );
 
   const toggle = (localIdx: number) => {
     const actualIdx = start + localIdx;
@@ -151,15 +290,29 @@ export function EventViewer({ events, matchDetectedAt, hoveredId, onHover, pageS
     });
   };
 
+  const aggregateSummary = isAggregate && events.length === 1;
+  const truncated = eventsTruncated
+    || (typeof totalEventCount === 'number' && totalEventCount > events.length);
+  const rangeLabel = events.length === 0
+    ? '0'
+    : truncated
+      ? `${start + 1}–${end} of ${events.length} stored${
+        typeof totalEventCount === 'number' && totalEventCount > events.length
+          ? ` (${totalEventCount.toLocaleString()} matched · truncated)`
+          : ' (truncated)'}`
+      : `${start + 1}–${end} of ${events.length}`;
+
   return (
     <div className="rounded-md border border-border/70 overflow-hidden bg-card">
       <div className="px-2.5 py-1.5 flex items-center gap-2 border-b border-border/60">
         <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-          <Term id="contributing-events">Contributing events</Term>
+          {aggregateSummary
+            ? <Term id="aggregate-match">Aggregate summary</Term>
+            : <Term id="contributing-events">Contributing events</Term>}
         </span>
-        <span className="font-mono text-[10px] text-muted-foreground">
-          {events.length === 0 ? '0' : `${start + 1}–${end} of ${events.length}`}
-        </span>
+        {!aggregateSummary && (
+          <span className="font-mono text-[10px] text-muted-foreground">{rangeLabel}</span>
+        )}
         <div className="flex-1" />
         {totalPages > 1 && (
           <div className="flex items-center gap-1">
@@ -197,15 +350,21 @@ export function EventViewer({ events, matchDetectedAt, hoveredId, onHover, pageS
             const t = extractEventTime(e);
             const lat = eventLatency(e, matchDetectedAt);
             const isExpanded = expanded.has(actualIdx);
+            const backcheck = raw._nano_late_arrival_backcheck === true;
+            const rowSpan = isAggregateRow(raw) ? rowWindow(raw) : undefined;
+            const latencyCell = backcheck ? <BackcheckBadge /> : <LatencyPill latency={lat} />;
             const fields = isExpanded ? visibleFields(e) : [];
             const messageField = getFieldValue(e, 'message');
 
-            const previewPairs: Array<[string, string]> = [];
+            const standardPairs: Array<[string, string]> = [];
             for (const k of previewKeyList) {
-              if (previewPairs.length >= PREVIEW_MAX) break;
+              if (standardPairs.length >= PREVIEW_MAX) break;
               const v = getFieldValue(e, k);
-              if (v) previewPairs.push([k, v]);
+              if (v) standardPairs.push([k, v]);
             }
+            // Aggregates carry mostly aliased columns (`probe_hits`, …): fill
+            // the empty slots with those instead of stopping at the group key.
+            const previewPairs = topUpPreviewPairs(e, standardPairs, PREVIEW_MAX);
 
             return (
               <div key={id}>
@@ -219,18 +378,32 @@ export function EventViewer({ events, matchDetectedAt, hoveredId, onHover, pageS
                     hoveredId === id ? 'bg-destructive/[0.08]' : 'hover:bg-foreground/[0.03]',
                   )}
                 >
-                  {isExpanded
-                    ? <ChevronDown className="w-3 h-3 text-muted-foreground mt-[3px] shrink-0" strokeWidth={2} />
-                    : <ChevronRight className="w-3 h-3 text-muted-foreground mt-[3px] shrink-0" strokeWidth={2} />}
-                  <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums w-[30px] shrink-0 pt-[2px]">
-                    #{actualIdx + 1}
+                  <span className="h-[16px] flex items-center shrink-0">
+                    {isExpanded
+                      ? <ChevronDown className="w-3 h-3 text-muted-foreground" strokeWidth={2} />
+                      : <ChevronRight className="w-3 h-3 text-muted-foreground" strokeWidth={2} />}
                   </span>
-                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums w-[200px] shrink-0 pt-[1px]">
-                    {t ? t.toISOString() : '—'}
-                  </span>
-                  <div className="shrink-0 pt-[1px]"><LatencyPill latency={lat} /></div>
+                  {!aggregateSummary && (
+                    <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10px] text-muted-foreground/70 tabular-nums w-[30px] shrink-0">
+                      #{actualIdx + 1}
+                    </span>
+                  )}
+                  {aggregateSummary ? (
+                    rowSpan && (
+                      <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0">
+                        {rowSpan}
+                      </span>
+                    )
+                  ) : hasAnyEventTime ? (
+                    <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10.5px] text-muted-foreground tabular-nums w-[200px] shrink-0">
+                      {t ? t.toISOString() : '—'}
+                    </span>
+                  ) : null}
+                  {(backcheck || lat || (!aggregateSummary && hasAnyLatencyOrBackcheck)) && (
+                    <div className="shrink-0 h-[16px] flex items-center">{latencyCell}</div>
+                  )}
                   <div className="flex-1 min-w-0 flex flex-col gap-0.5">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] leading-[1.4]">
+                    <div className="min-h-[16px] flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] leading-[16px]">
                       {previewPairs.length === 0 ? (
                         <span className="text-muted-foreground/60">no key fields</span>
                       ) : (
@@ -253,20 +426,26 @@ export function EventViewer({ events, matchDetectedAt, hoveredId, onHover, pageS
                 {isExpanded && (
                   <div className="border-t border-border/40 bg-muted/[0.15] px-3 py-2.5">
                     {/* Event/detection time strip */}
-                    <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px]">
-                      <div>
-                        <span className="uppercase tracking-[0.12em] text-muted-foreground">Event</span>
-                        <span className="ml-1.5 text-foreground tabular-nums">
-                          {t ? t.toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : '—'}
-                        </span>
-                      </div>
-                      <div>
+                    <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] leading-[16px]">
+                      {(rowSpan || t) && (
+                        <div className="h-[16px] flex items-center">
+                          <span className="uppercase tracking-[0.12em] text-muted-foreground">{rowSpan ? 'Window' : 'Event'}</span>
+                          <span className="ml-1.5 text-foreground tabular-nums">
+                            {rowSpan ?? (t ? t.toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : '')}
+                          </span>
+                        </div>
+                      )}
+                      <div className="h-[16px] flex items-center">
                         <span className="uppercase tracking-[0.12em] text-muted-foreground">Detected</span>
                         <span className="ml-1.5 text-foreground tabular-nums">
                           {matchDetectedAt.toISOString().replace('T', ' ').slice(0, 19)} UTC
                         </span>
                       </div>
-                      <LatencyPill latency={lat} label />
+                      {(backcheck || lat) && (
+                        <div className="h-[16px] flex items-center">
+                          {backcheck ? <BackcheckBadge /> : <LatencyPill latency={lat} label />}
+                        </div>
+                      )}
                     </div>
 
                     {/* Full field grid */}
@@ -275,13 +454,14 @@ export function EventViewer({ events, matchDetectedAt, hoveredId, onHover, pageS
                         const v = getFieldValue(e, f);
                         if (!v) return null;
                         return (
-                          <div key={f} className="flex gap-2 border-b border-border/20 py-[3px]">
+                          <div key={f} className="group flex items-start gap-2 border-b border-border/20 py-[3px]">
                             <span className={cn('min-w-[130px] shrink-0 text-[10.5px] font-mono', fieldKeyColor(f))}>
                               {f}:
                             </span>
                             <span className="text-[10.5px] font-mono text-foreground/90 break-all leading-[1.5]">
                               {v}
                             </span>
+                            <CopyValueButton field={f} value={fullFieldValue(e, f)} />
                           </div>
                         );
                       })}

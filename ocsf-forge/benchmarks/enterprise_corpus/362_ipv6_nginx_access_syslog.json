@@ -1,0 +1,23 @@
+{
+  "id": "ipv6_nginx_access_syslog",
+  "category": "wire_format_edge_cases",
+  "vendor": "IPv6 Nginx Access",
+  "description": "Enterprise wire format edge cases telemetry (Syslog prose) for IPv6 Nginx Access [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 web-edge-01 nginx: 2001:db8:10::15 - alice [28/Nov/2026:14:22:01 +0000] \"GET /api/v2/accounts?filter=active&sort=desc HTTP/2.0\" 200 4182 \"https://portal.example.com/dashboard\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7)\" upstream=\"[2001:db8:20::10]:8443\" rt=0.018",
+    "<134>Nov 28 14:22:05 web-edge-01 nginx: [2001:db8:dead:beef::77]:54321 - - [28/Nov/2026:14:22:05 +0000] \"POST /auth/login HTTP/1.1\" 401 312 \"https://portal.example.com/login\" \"python-requests/2.32.3\" upstream=\"[2001:db8:20::11]:8443\" rt=0.041",
+    "<134>Nov 28 14:22:10 web-edge-01 nginx: 2001:db8:cafe::88 - - [28/Nov/2026:14:22:10 +0000] \"GET /../../etc/passwd?x=%27OR%201=1 HTTP/1.1\" 403 162 \"-\" \"curl/8.7.1\" upstream=\"-\" rt=0.001",
+    "<134>Nov 28 14:22:14 web-edge-01 nginx: 203.0.113.44 - bob [28/Nov/2026:14:22:14 +0000] \"PUT /api/v2/webhooks/91 HTTP/2.0\" 204 0 \"https://admin.example.com/\" \"Go-http-client/2.0\" upstream=\"10.20.4.15:8080\" rt=0.025",
+    "<134>Nov 28 14:22:19 web-edge-01 nginx: [2001:db8:10::25]:61042 - svc_sync [28/Nov/2026:14:22:19 +0000] \"POST /graphql HTTP/2.0\" 200 19840 \"-\" \"ApolloClient/3.11\" upstream=\"[2001:db8:20::12]:8443\" rt=0.089",
+    "<134>Nov 28 14:22:24 web-edge-01 nginx: 198.51.100.22 - - [28/Nov/2026:14:22:24 +0000] \"GET /healthz HTTP/1.1\" 200 18 \"-\" \"kube-probe/1.31\" upstream=\"127.0.0.1:8080\" rt=0.002",
+    "<134>Nov 28 14:22:29 web-edge-01 nginx: [2001:db8:bad::99]:44812 - - [28/Nov/2026:14:22:29 +0000] \"POST /wp-login.php HTTP/1.1\" 502 552 \"-\" \"Mozilla/5.0 (compatible; Scanner/1.0)\" upstream=\"[2001:db8:20::10]:8443\" rt=5.002"
+  ]
+}

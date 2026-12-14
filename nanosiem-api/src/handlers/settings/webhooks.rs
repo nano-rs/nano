@@ -109,6 +109,7 @@ pub async fn list_webhook_event_types(
 pub async fn create_webhook(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(client): Extension<ClientContext>,
     Json(mut request): Json<nanosiem_core::webhooks::CreateWebhookRequest>,
 ) -> Result<Json<nanosiem_core::webhooks::WebhookResponse>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_WEBHOOKS)?;
@@ -138,6 +139,7 @@ pub async fn create_webhook(
         .actor(Some(auth.user_id()), None)
         .api_key(auth.api_key_id, auth.api_key_name.clone())
         .resource("webhook", Some(webhook.id), Some(webhook.name.clone()))
+        .client_context(&client)
         .build(),
     );
 
@@ -197,6 +199,7 @@ pub async fn get_webhook(
 pub async fn update_webhook(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
     Json(mut request): Json<nanosiem_core::webhooks::UpdateWebhookRequest>,
 ) -> Result<Json<nanosiem_core::webhooks::WebhookResponse>, ApiError> {
@@ -268,6 +271,7 @@ pub async fn update_webhook(
         .details(serde_json::json!({
             "destination_origin_changed": destination.origin_changed,
         }))
+        .client_context(&client)
         .build(),
     );
 
@@ -292,6 +296,7 @@ pub async fn update_webhook(
 pub async fn delete_webhook(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Extension(client): Extension<ClientContext>,
     Path(id): Path<TypeIdParam>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::SETTINGS_WEBHOOKS)?;
@@ -315,6 +320,7 @@ pub async fn delete_webhook(
         .actor(Some(auth.user_id()), None)
         .api_key(auth.api_key_id, auth.api_key_name.clone())
         .resource("webhook", Some(*id), webhook_name)
+        .client_context(&client)
         .build(),
     );
 

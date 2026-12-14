@@ -1,0 +1,26 @@
+{
+  "id": "ca_access_control",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "CA Access Control",
+  "description": "Google SecOps [CA_ACCESS_CONTROL] (JSON+SYSLOG, SYSLOG) — CA Access Control (Broadcom PAM Server Control / seosd) audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    3003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:05 linux-db01.corp.internal seosd[1840]: 2026-11-15T17:00:05Z class=FILE user=a.morgan access=Read resource=/etc/shadow program=/bin/cat src_ip=10.12.4.28 result=Denied",
+    "<134>Nov 16 17:14:18 linux-db01.corp.internal seosd[1841]: 2026-11-16T17:14:18Z class=LOGIN user=b.patel access=Login resource=ssh program=/usr/sbin/sshd src_ip=10.15.8.21 result=Permitted",
+    "<134>Nov 17 17:28:31 linux-db01.corp.internal seosd[1842]: 2026-11-17T17:28:31Z class=SUDO user=c.rivera access=Exec resource=/usr/bin/systemctl program=/usr/bin/sudo src_ip=10.18.2.44 result=Permitted",
+    "<134>Nov 18 17:42:44 linux-db01.corp.internal seosd[1843]: 2026-11-18T17:42:44Z class=FILE user=d.kim access=Write resource=/etc/sudoers program=/usr/bin/vi src_ip=10.22.5.14 result=Denied",
+    "<134>Nov 19 17:56:57 linux-db01.corp.internal seosd[1844]: 2026-11-19T17:56:57Z class=PROCESS user=e.vance access=Kill resource=auditd program=/usr/bin/kill src_ip=10.28.4.19 result=Denied",
+    "<134>Nov 15 17:11:11 linux-db01.corp.internal seosd[1845]: 2026-11-15T17:11:11Z class=LOGIN user=f.okonkwo access=Login resource=console program=/bin/login src_ip=10.30.1.22 result=Denied",
+    "<134>Nov 16 17:25:24 linux-db01.corp.internal seosd[1846]: 2026-11-16T17:25:24Z class=FILE user=g.chen access=Chmod resource=/opt/app/config.yaml program=/usr/bin/chmod src_ip=10.34.2.55 result=Permitted"
+  ]
+}

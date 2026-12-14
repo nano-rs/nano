@@ -29,6 +29,27 @@
 /// Provider key for Anthropic in the `ai_provider_credentials` table.
 pub const ANTHROPIC_PROVIDER: &str = "anthropic";
 
+/// Provider key for the internal CLI-harness enclave bridge (`nano-agent-worker`).
+///
+/// Speaks OpenAI-compatible `/v1/chat/completions` and `/v1/models` over an
+/// internal ClusterIP / loopback bridge URL (`NANO_AGENT_WORKER_URL` or explicit
+/// `config.base_url`).
+pub const CLI_HARNESS_PROVIDER: &str = "cli_harness";
+
+/// Environment variable holding the default `nano-agent-worker` bridge base URL
+/// (e.g. `http://nano-agent-worker:8090/v1`), allowing Helm/Compose deployments
+/// to auto-wire `cli_harness` with zero manual UI URL entry.
+pub const CLI_HARNESS_URL_ENV: &str = "NANO_AGENT_WORKER_URL";
+
+/// Environment variable holding the bearer token for the `nano-agent-worker`
+/// bridge. When unset/blank, [`cli_harness_default_token`] falls back to reading
+/// the file named by [`CLI_HARNESS_TOKEN_FILE_ENV`].
+pub const CLI_HARNESS_TOKEN_ENV: &str = "NANO_AGENT_WORKER_BRIDGE_TOKEN";
+
+/// Environment variable naming a file (e.g. Kubernetes Secret mount) that
+/// contains the `nano-agent-worker` bridge bearer token.
+pub const CLI_HARNESS_TOKEN_FILE_ENV: &str = "NANO_AGENT_WORKER_BRIDGE_TOKEN_FILE";
+
 /// Anthropic's public API host. A direct endpoint here speaks the native
 /// Messages API, so it is the one case where the wire format can be inferred
 /// rather than configured.
@@ -51,6 +72,9 @@ pub enum DirectApiStyle {
     /// strict tool schemas) rather than the compat layer's lossy subset.
     Anthropic,
 }
+
+/// Alias for [`DirectApiStyle`] used across bridge/provider resolution sites.
+pub type ApiStyle = DirectApiStyle;
 
 impl DirectApiStyle {
     /// Parse an explicit operator choice from `config.api_style`.
@@ -111,6 +135,11 @@ impl DirectEndpoint {
             DirectApiStyle::Anthropic => format!("{}/messages", self.base_url),
             DirectApiStyle::OpenAi => format!("{}/chat/completions", self.base_url),
         }
+    }
+
+    /// The OpenAI-compatible model-listing endpoint (`GET {base_url}/models`).
+    pub fn models_url(&self) -> String {
+        openai_models_url(&self.base_url)
     }
 }
 
@@ -175,13 +204,27 @@ pub fn has_direct_base_url(config: &serde_json::Value) -> bool {
 pub fn direct_endpoint(provider: &str, config: &serde_json::Value) -> Option<DirectEndpoint> {
     let base_url = direct_base_url(config)?;
     Some(DirectEndpoint {
-        style: resolve_style(provider, config, &base_url),
+        style: resolve_api_style(provider, config, &base_url),
         base_url,
         source: EndpointSource::Configured,
     })
 }
 
-fn resolve_style(provider: &str, config: &serde_json::Value, base_url: &str) -> DirectApiStyle {
+/// Resolve the wire format spoken by a direct endpoint.
+///
+/// `cli_harness` always speaks [`DirectApiStyle::OpenAi`] (OpenAI-compatible
+/// `/v1/chat/completions` and `/v1/models` to the internal `nano-agent-worker`
+/// enclave bridge). For all other providers, an explicit `config.api_style`
+/// wins, otherwise Anthropic's own host infers [`DirectApiStyle::Anthropic`]
+/// and everything else defaults to [`DirectApiStyle::OpenAi`].
+pub fn resolve_api_style(
+    provider: &str,
+    config: &serde_json::Value,
+    base_url: &str,
+) -> DirectApiStyle {
+    if is_cli_harness_provider(provider) {
+        return DirectApiStyle::OpenAi;
+    }
     config
         .get("api_style")
         .and_then(|v| v.as_str())
@@ -193,6 +236,53 @@ fn resolve_style(provider: &str, config: &serde_json::Value, base_url: &str) -> 
                 DirectApiStyle::OpenAi
             }
         })
+}
+
+/// Whether `provider` is the internal CLI-harness enclave bridge provider.
+pub fn is_cli_harness_provider(provider: &str) -> bool {
+    provider.eq_ignore_ascii_case(CLI_HARNESS_PROVIDER)
+}
+
+/// Default base URL for the `cli_harness` provider, read from
+/// `NANO_AGENT_WORKER_URL` and normalized (trimmed, trailing slash removed).
+///
+/// Allows Helm/Compose deployments to auto-wire `nanosiem-api` to
+/// `nano-agent-worker` without manual UI configuration.
+pub fn cli_harness_default_url() -> Option<String> {
+    std::env::var(CLI_HARNESS_URL_ENV)
+        .ok()
+        .and_then(|v| normalize_base_url(&v))
+}
+
+/// Default bearer token for the `cli_harness` bridge (`nano-agent-worker`).
+///
+/// Reads `NANO_AGENT_WORKER_BRIDGE_TOKEN` first; when unset or blank, reads the
+/// file path named by `NANO_AGENT_WORKER_BRIDGE_TOKEN_FILE` (e.g. a mounted
+/// Kubernetes Secret).
+pub fn cli_harness_default_token() -> Option<String> {
+    cli_harness_default_token_from(
+        |key| std::env::var(key).ok(),
+        |path| std::fs::read_to_string(path).ok(),
+    )
+}
+
+fn cli_harness_default_token_from<E, F>(env_lookup: E, read_file: F) -> Option<String>
+where
+    E: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(token) = env_lookup(CLI_HARNESS_TOKEN_ENV)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Some(token);
+    }
+    let path = env_lookup(CLI_HARNESS_TOKEN_FILE_ENV)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    read_file(&path)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 // ============================================================================
@@ -256,28 +346,64 @@ pub fn airgap_mode_enabled() -> bool {
 }
 
 /// Resolve where a provider's requests go, with the vendor default
-/// (NAN-6108). One rule for every caller:
+/// (NAN-6108) and internal `cli_harness` bridge auto-wiring. One rule for
+/// every caller:
 ///
 /// 1. An explicit `config.base_url` always wins ([`direct_endpoint`]).
-/// 2. Else, when [`vendor_default_allowed`], a vendor in
+/// 2. Else, for [`CLI_HARNESS_PROVIDER`], fall back to
+///    [`cli_harness_default_url`] (`NANO_AGENT_WORKER_URL`), speaking
+///    [`DirectApiStyle::OpenAi`] — even in air-gap mode and even when a
+///    managed gateway is configured.
+/// 3. Else, when [`vendor_default_allowed`], a vendor in
 ///    [`VENDOR_DEFAULT_PROVIDERS`] goes to [`vendor_default_base_url`].
 ///    `config.api_style` still applies, as it would to a typed URL.
-/// 3. Else `None`: the managed gateway path.
+/// 4. Else `None`: the managed gateway path.
 pub fn resolve_endpoint(
     provider: &str,
     config: &serde_json::Value,
     gateway_configured: bool,
     airgap: bool,
 ) -> Option<DirectEndpoint> {
+    let default_cli_url = if is_cli_harness_provider(provider) {
+        cli_harness_default_url()
+    } else {
+        None
+    };
+    resolve_endpoint_with_cli_harness_url(
+        provider,
+        config,
+        gateway_configured,
+        airgap,
+        default_cli_url.as_deref(),
+    )
+}
+
+/// Pure variant of [`resolve_endpoint`] with an explicit optional `cli_harness`
+/// default URL (for callers/tests that already resolved `NANO_AGENT_WORKER_URL`).
+pub fn resolve_endpoint_with_cli_harness_url(
+    provider: &str,
+    config: &serde_json::Value,
+    gateway_configured: bool,
+    airgap: bool,
+    cli_harness_url: Option<&str>,
+) -> Option<DirectEndpoint> {
     if let Some(endpoint) = direct_endpoint(provider, config) {
         return Some(endpoint);
+    }
+    if is_cli_harness_provider(provider) {
+        let base_url = cli_harness_url.and_then(normalize_base_url)?;
+        return Some(DirectEndpoint {
+            style: resolve_api_style(provider, config, &base_url),
+            base_url,
+            source: EndpointSource::Configured,
+        });
     }
     if !vendor_default_allowed(gateway_configured, airgap) {
         return None;
     }
     let base_url = vendor_default_base_url(provider)?.to_string();
     Some(DirectEndpoint {
-        style: resolve_style(provider, config, &base_url),
+        style: resolve_api_style(provider, config, &base_url),
         base_url,
         source: EndpointSource::VendorDefault,
     })
@@ -313,16 +439,35 @@ pub fn vendor_default_servable_sql() -> String {
 /// and the enterprise model catalog (NAN-6110 active provider), so they can
 /// never disagree about which provider is usable.
 pub fn servable_provider_sql(gateway_param: &str, airgap: bool) -> String {
+    servable_provider_sql_with_cli_harness(
+        gateway_param,
+        airgap,
+        cli_harness_default_url().is_some(),
+    )
+}
+
+/// Pure variant of [`servable_provider_sql`] accepting whether the internal
+/// `cli_harness` bridge URL is configured via environment (`NANO_AGENT_WORKER_URL`).
+pub fn servable_provider_sql_with_cli_harness(
+    gateway_param: &str,
+    airgap: bool,
+    cli_harness_env_configured: bool,
+) -> String {
     let vendor_default = if airgap {
         String::new()
     } else {
         format!(" OR (NOT {gateway_param} AND {})", vendor_default_servable_sql())
     };
+    let cli_harness_default = if cli_harness_env_configured {
+        format!(" OR p.provider = '{CLI_HARNESS_PROVIDER}'")
+    } else {
+        String::new()
+    };
     format!(
         "p.enabled = true AND ( \
             (COALESCE(p.config->>'base_url', '') <> '' \
-             AND (p.credentials_encrypted IS NOT NULL OR p.provider IN ('self-hosted', 'workers-ai'))) \
-            OR ({gateway_param} AND (p.credentials_encrypted IS NOT NULL OR p.provider = 'workers-ai')){vendor_default} \
+             AND (p.credentials_encrypted IS NOT NULL OR p.provider IN ('self-hosted', 'workers-ai', '{CLI_HARNESS_PROVIDER}'))) \
+            OR ({gateway_param} AND (p.credentials_encrypted IS NOT NULL OR p.provider = 'workers-ai')){vendor_default}{cli_harness_default} \
         )"
     )
 }
@@ -362,6 +507,26 @@ pub fn is_self_hosted_model(model_id: &str) -> bool {
     model_id
         .split_once('/')
         .is_some_and(|(prefix, rest)| prefix == SELF_HOSTED_PROVIDER && !rest.is_empty())
+}
+
+/// Whether a model id belongs to the internal CLI-harness bridge provider
+/// (`cli_harness/<id>`, e.g. `cli_harness/claude-sonnet-4-6`).
+pub fn is_cli_harness_model(model_id: &str) -> bool {
+    model_id
+        .split_once('/')
+        .is_some_and(|(prefix, rest)| prefix == CLI_HARNESS_PROVIDER && !rest.is_empty())
+}
+
+/// Whether a model id belongs to a bring-your-own local/bridge provider
+/// (`self-hosted/*` or `cli_harness/*`).
+pub fn is_byo_model(model_id: &str) -> bool {
+    is_self_hosted_model(model_id) || is_cli_harness_model(model_id)
+}
+
+/// Whether a direct provider row may serve without a stored encrypted key in
+/// `provider_credentials` (`self-hosted`, `workers-ai`, or `cli_harness`).
+pub fn is_keyless_direct_provider(provider: &str) -> bool {
+    matches!(provider, SELF_HOSTED_PROVIDER | "workers-ai" | CLI_HARNESS_PROVIDER)
 }
 
 /// `GET {base_url}/models`: the OpenAI-compatible model list. Every server in
@@ -697,5 +862,123 @@ mod tests {
         assert!(!vendor_default_allowed(true, false));
         assert!(!vendor_default_allowed(false, true));
         assert!(!vendor_default_allowed(true, true));
+    }
+
+    // ---- Pillar 4: cli_harness internal enclave bridge ---------------------
+
+    #[test]
+    fn cli_harness_resolves_to_openai_style_and_preserves_bridge_urls() {
+        let ep = direct_endpoint(
+            CLI_HARNESS_PROVIDER,
+            &json!({ "base_url": "http://nano-agent-worker:8090/v1/" }),
+        )
+        .expect("cli_harness direct endpoint");
+        assert_eq!(ep.base_url, "http://nano-agent-worker:8090/v1");
+        assert_eq!(ep.style, ApiStyle::OpenAi);
+        assert_eq!(ep.source, EndpointSource::Configured);
+        assert_eq!(
+            ep.chat_url(),
+            "http://nano-agent-worker:8090/v1/chat/completions"
+        );
+        assert_eq!(ep.models_url(), "http://nano-agent-worker:8090/v1/models");
+        assert_eq!(
+            openai_models_url(&ep.base_url),
+            "http://nano-agent-worker:8090/v1/models"
+        );
+        // Even if config carries an anthropic api_style, cli_harness speaks OpenAI-compatible.
+        assert_eq!(
+            resolve_api_style(
+                CLI_HARNESS_PROVIDER,
+                &json!({ "api_style": "anthropic" }),
+                "http://nano-agent-worker:8090/v1"
+            ),
+            DirectApiStyle::OpenAi
+        );
+    }
+
+    #[test]
+    fn cli_harness_falls_back_to_env_url_even_in_airgap_and_with_gateway() {
+        for (gateway, airgap) in [(false, false), (true, false), (false, true), (true, true)] {
+            let ep = resolve_endpoint_with_cli_harness_url(
+                CLI_HARNESS_PROVIDER,
+                &json!({}),
+                gateway,
+                airgap,
+                Some("http://nano-agent-worker:8090/v1/"),
+            )
+            .expect("env fallback must resolve");
+            assert_eq!(ep.base_url, "http://nano-agent-worker:8090/v1");
+            assert_eq!(ep.style, DirectApiStyle::OpenAi);
+            assert_eq!(ep.source, EndpointSource::Configured);
+            assert_eq!(
+                ep.chat_url(),
+                "http://nano-agent-worker:8090/v1/chat/completions"
+            );
+            assert_eq!(ep.models_url(), "http://nano-agent-worker:8090/v1/models");
+        }
+        // Explicit config.base_url still wins over env default.
+        let explicit = resolve_endpoint_with_cli_harness_url(
+            CLI_HARNESS_PROVIDER,
+            &json!({ "base_url": "http://custom-enclave:9000/v1" }),
+            true,
+            true,
+            Some("http://nano-agent-worker:8090/v1"),
+        )
+        .expect("explicit url");
+        assert_eq!(explicit.base_url, "http://custom-enclave:9000/v1");
+        // Without config.base_url and without env URL, returns None.
+        assert!(resolve_endpoint_with_cli_harness_url(
+            CLI_HARNESS_PROVIDER,
+            &json!({}),
+            false,
+            false,
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn cli_harness_default_token_prefers_env_then_file() {
+        let from_env = cli_harness_default_token_from(
+            |k| match k {
+                CLI_HARNESS_TOKEN_ENV => Some("  secret-bridge-tok \n".into()),
+                CLI_HARNESS_TOKEN_FILE_ENV => Some("/run/secrets/token".into()),
+                _ => None,
+            },
+            |_| Some("file-tok".into()),
+        );
+        assert_eq!(from_env.as_deref(), Some("secret-bridge-tok"));
+
+        let from_file = cli_harness_default_token_from(
+            |k| match k {
+                CLI_HARNESS_TOKEN_ENV => Some("   ".into()),
+                CLI_HARNESS_TOKEN_FILE_ENV => Some("/run/secrets/token".into()),
+                _ => None,
+            },
+            |p| (p == "/run/secrets/token").then(|| "  file-bridge-tok\n".into()),
+        );
+        assert_eq!(from_file.as_deref(), Some("file-bridge-tok"));
+
+        let missing = cli_harness_default_token_from(|_| None, |_| None);
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn cli_harness_model_and_servable_sql_helpers() {
+        assert!(is_cli_harness_model("cli_harness/claude-sonnet-4-6"));
+        assert!(is_byo_model("cli_harness/claude-sonnet-4-6"));
+        assert!(is_byo_model("self-hosted/qwen2.5:7b"));
+        assert!(!is_cli_harness_model("cli_harness/"));
+        assert!(!is_cli_harness_model("anthropic/claude-sonnet-4-6"));
+        assert!(!is_byo_model("anthropic/claude-sonnet-4-6"));
+        assert!(is_keyless_direct_provider(CLI_HARNESS_PROVIDER));
+
+        let with_env = servable_provider_sql_with_cli_harness("$1", true, true);
+        assert!(with_env.contains("'cli_harness'"));
+        assert!(with_env.contains("OR p.provider = 'cli_harness'"));
+
+        let without_env = servable_provider_sql_with_cli_harness("$1", true, false);
+        assert!(without_env.contains("'cli_harness'"));
+        assert!(!without_env.contains("OR p.provider = 'cli_harness'"));
     }
 }

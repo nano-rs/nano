@@ -1,0 +1,26 @@
+{
+  "id": "kolide",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Kolide Endpoint Security",
+  "description": "Google SecOps [KOLIDE] (JSON) — Kolide K2 Endpoint Security device posture check and compliance issue JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2003,
+    2001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"evt_01JCH901\",\"timestamp\":\"2026-11-15T07:05:22Z\",\"event_type\":\"issue.opened\",\"severity\":\"high\",\"actor\":{\"email\":\"j.wilson@corp.example\",\"name\":\"Jamie Wilson\"},\"device\":{\"id\":\"dev_4420\",\"name\":\"macbook-jwilson-01\",\"platform\":\"darwin\",\"os_version\":\"macOS 15.6\",\"serial\":\"C02ZK910MD6R\",\"remote_ip\":\"198.51.100.81\"},\"check\":{\"id\":\"chk_disk_enc\",\"name\":\"macOS FileVault Encryption Enabled\",\"status\":\"FAIL\",\"description\":\"macOS FileVault Encryption Enabled: FileVault Disabled\"},\"issue\":{\"id\":\"iss_8810\",\"title\":\"FileVault Disabled\",\"blocking_status\":\"will_block\",\"resolved\":false}}",
+    "{\"id\":\"evt_01JCH902\",\"timestamp\":\"2026-11-15T07:14:10Z\",\"event_type\":\"issue.opened\",\"severity\":\"medium\",\"actor\":{\"email\":\"m.chen@corp.example\",\"name\":\"Maya Chen\"},\"device\":{\"id\":\"dev_4421\",\"name\":\"thinkpad-mchen-02\",\"platform\":\"linux\",\"os_version\":\"Ubuntu 24.04\",\"serial\":\"C02ZK911MD6R\",\"remote_ip\":\"198.51.100.82\"},\"check\":{\"id\":\"chk_ssh_key\",\"name\":\"SSH Private Key Passphrase Protection\",\"status\":\"FAIL\",\"description\":\"SSH Private Key Passphrase Protection: Unencrypted SSH Private Key\"},\"issue\":{\"id\":\"iss_8811\",\"title\":\"Unencrypted SSH Private Key\",\"blocking_status\":\"warning\",\"resolved\":false}}",
+    "{\"id\":\"evt_01JCH903\",\"timestamp\":\"2026-11-15T07:22:48Z\",\"event_type\":\"issue.resolved\",\"severity\":\"high\",\"actor\":{\"email\":\"d.park@corp.example\",\"name\":\"Daniel Park\"},\"device\":{\"id\":\"dev_4422\",\"name\":\"macbook-dpark-03\",\"platform\":\"darwin\",\"os_version\":\"macOS 15.6\",\"serial\":\"C02ZK912MD6R\",\"remote_ip\":\"198.51.100.83\"},\"check\":{\"id\":\"chk_os_ver\",\"name\":\"macOS Security Update Current\",\"status\":\"PASS\",\"description\":\"macOS Security Update Current: Outdated macOS Security Patch\"},\"issue\":{\"id\":\"iss_8812\",\"title\":\"Outdated macOS Security Patch\",\"blocking_status\":\"resolved\",\"resolved\":true}}",
+    "{\"id\":\"evt_01JCH904\",\"timestamp\":\"2026-11-15T07:31:15Z\",\"event_type\":\"issue.opened\",\"severity\":\"critical\",\"actor\":{\"email\":\"a.scott@corp.example\",\"name\":\"Alex Scott\"},\"device\":{\"id\":\"dev_4423\",\"name\":\"surface-ascott-04\",\"platform\":\"windows\",\"os_version\":\"Windows 11 24H2\",\"serial\":\"C02ZK913MD6R\",\"remote_ip\":\"198.51.100.84\"},\"check\":{\"id\":\"chk_bitlocker\",\"name\":\"Windows BitLocker Volume Encryption\",\"status\":\"FAIL\",\"description\":\"Windows BitLocker Volume Encryption: BitLocker Suspended on C:\"},\"issue\":{\"id\":\"iss_8813\",\"title\":\"BitLocker Suspended on C:\",\"blocking_status\":\"blocked\",\"resolved\":false}}",
+    "{\"id\":\"evt_01JCH905\",\"timestamp\":\"2026-11-15T07:40:02Z\",\"event_type\":\"issue.opened\",\"severity\":\"high\",\"actor\":{\"email\":\"s.patel@corp.example\",\"name\":\"Sonia Patel\"},\"device\":{\"id\":\"dev_4424\",\"name\":\"macbook-spatel-05\",\"platform\":\"darwin\",\"os_version\":\"macOS 15.6\",\"serial\":\"C02ZK914MD6R\",\"remote_ip\":\"198.51.100.85\"},\"check\":{\"id\":\"chk_firewall\",\"name\":\"macOS Application Firewall Enabled\",\"status\":\"FAIL\",\"description\":\"macOS Application Firewall Enabled: Host Firewall Disabled\"},\"issue\":{\"id\":\"iss_8814\",\"title\":\"Host Firewall Disabled\",\"blocking_status\":\"will_block\",\"resolved\":false}}",
+    "{\"id\":\"evt_01JCH906\",\"timestamp\":\"2026-11-15T07:48:39Z\",\"event_type\":\"issue.opened\",\"severity\":\"high\",\"actor\":{\"email\":\"k.brooks@corp.example\",\"name\":\"Kevin Brooks\"},\"device\":{\"id\":\"dev_4425\",\"name\":\"latitude-kbrooks-06\",\"platform\":\"windows\",\"os_version\":\"Windows 11 24H2\",\"serial\":\"C02ZK915MD6R\",\"remote_ip\":\"198.51.100.86\"},\"check\":{\"id\":\"chk_chrome_ext\",\"name\":\"Prohibited Browser Extensions Absent\",\"status\":\"FAIL\",\"description\":\"Prohibited Browser Extensions Absent: High-Risk Browser Extension Found\"},\"issue\":{\"id\":\"iss_8815\",\"title\":\"High-Risk Browser Extension Found\",\"blocking_status\":\"warning\",\"resolved\":false}}",
+    "{\"id\":\"evt_01JCH907\",\"timestamp\":\"2026-11-15T07:57:18Z\",\"event_type\":\"issue.opened\",\"severity\":\"medium\",\"actor\":{\"email\":\"r.diaz@corp.example\",\"name\":\"Rosa Diaz\"},\"device\":{\"id\":\"dev_4426\",\"name\":\"macbook-rdiaz-07\",\"platform\":\"darwin\",\"os_version\":\"macOS 15.6\",\"serial\":\"C02ZK916MD6R\",\"remote_ip\":\"198.51.100.87\"},\"check\":{\"id\":\"chk_screenlock\",\"name\":\"Screen Lock Timeout <= 5 Minutes\",\"status\":\"FAIL\",\"description\":\"Screen Lock Timeout <= 5 Minutes: Screen Lock Timeout Exceeded\"},\"issue\":{\"id\":\"iss_8816\",\"title\":\"Screen Lock Timeout Exceeded\",\"blocking_status\":\"warning\",\"resolved\":false}}"
+  ]
+}

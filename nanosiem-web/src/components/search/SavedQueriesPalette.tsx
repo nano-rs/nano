@@ -19,6 +19,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Search, Bookmark, User, Users, Clock, Play, Edit3, Share2, CalendarClock, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { formatUTCDate } from '@/lib/date-utils';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { SavedSearch, SavedSearchTimeRange } from '@/lib/api';
 import { extractLogSource } from './saved-query-log-source';
@@ -88,7 +89,7 @@ function formatRelative(iso: string): string {
   if (days < 7) return `${days}d ago`;
   const weeks = Math.floor(days / 7);
   if (weeks < 4) return `${weeks}w ago`;
-  return new Date(iso).toLocaleDateString();
+  return formatUTCDate(iso);
 }
 
 interface EnrichedQuery {
@@ -266,7 +267,7 @@ function QueryRow({
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onDelete(); }}
-              className="p-1 rounded hover:bg-red-500/10 text-muted-foreground hover:text-red-400"
+              className="p-1 rounded hover:bg-red-500/10 text-muted-foreground hover:text-red-700 dark:hover:text-red-400"
               title="Delete"
               aria-label="Delete query"
             >
@@ -379,7 +380,7 @@ function QueryEditForm({
           className={cn(EDIT_FIELD_CLS, 'py-1.5 resize-none')}
         />
       </div>
-      {error && <div role="alert" className="text-[11px] text-red-400">{error}</div>}
+      {error && <div role="alert" className="text-[11px] text-red-700 dark:text-red-400">{error}</div>}
       <div className="flex items-center justify-end gap-1.5">
         <button
           type="button"
@@ -627,9 +628,9 @@ export function SavedQueriesPalette({
           </div>
 
           {deleteError && (
-            <div role="alert" className="mx-2 mt-2 px-2.5 py-1.5 rounded-sm border border-red-500/30 bg-red-500/5 text-[11px] text-red-400 flex items-center gap-2">
+            <div role="alert" className="mx-2 mt-2 px-2.5 py-1.5 rounded-sm border border-red-500/30 bg-red-500/5 text-[11px] text-red-700 dark:text-red-400 flex items-center gap-2">
               <span className="flex-1 min-w-0 truncate">{deleteError}</span>
-              <button type="button" onClick={() => setDeleteError(null)} aria-label="Dismiss" className="shrink-0 hover:text-red-300">
+              <button type="button" onClick={() => setDeleteError(null)} aria-label="Dismiss" className="shrink-0 hover:text-red-700 dark:hover:text-red-300">
                 <X className="w-3 h-3" />
               </button>
             </div>

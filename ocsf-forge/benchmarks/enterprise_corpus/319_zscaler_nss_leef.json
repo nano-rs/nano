@@ -1,0 +1,22 @@
+{
+  "id": "zscaler_nss_leef",
+  "category": "proxies_swg_waf",
+  "vendor": "Zscaler Nss LEEF",
+  "description": "Enterprise proxies swg waf telemetry (LEEF) for Zscaler Nss LEEF [wave1]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 zscaler-nss-01 LEEF:1.0|Zscaler|NSS|5.0|Allowed|cat=Business\tdevTime=Nov 28 2026 14:22:01\tsrc=10.20.1.15\tdst=198.51.100.44\tdstPort=443\tusrName=alice@corp.example.com\turl=https://api.example.com/v1/users\taction=Allowed\trespcode=200\treqmethod=GET\treqsize=512\trespsize=4821\tuseragent=Mozilla/5.0",
+    "<132>Nov 28 14:22:05 zscaler-nss-01 LEEF:1.0|Zscaler|NSS|5.0|Blocked|cat=Malware\tdevTime=Nov 28 2026 14:22:05\tsrc=10.20.1.16\tdst=203.0.113.88\tdstPort=443\tusrName=bob@corp.example.com\turl=https://malware.example.net/dropper.exe\taction=Blocked\trespcode=403\treqmethod=GET\treqsize=310\trespsize=0\tuseragent=curl/8.7.1",
+    "<134>Nov 28 14:22:10 zscaler-nss-01 LEEF:1.0|Zscaler|NSS|5.0|Allowed|cat=Information Technology\tdevTime=Nov 28 2026 14:22:10\tsrc=10.20.1.18\tdst=198.51.100.12\tdstPort=443\tusrName=charlie@corp.example.com\turl=https://portal.example.com/api/upload\taction=Allowed\trespcode=201\treqmethod=POST\treqsize=1024\trespsize=18420\tuseragent=Mozilla/5.0",
+    "<132>Nov 28 14:22:15 zscaler-nss-02 LEEF:1.0|Zscaler|NSS|5.0|Blocked|cat=Phishing\tdevTime=Nov 28 2026 14:22:15\tsrc=10.20.2.25\tdst=192.0.2.66\tdstPort=80\tusrName=dave@corp.example.com\turl=http://phish.example.org/signin\taction=Blocked\trespcode=403\treqmethod=GET\treqsize=280\trespsize=0\tuseragent=Mozilla/5.0",
+    "<134>Nov 28 14:22:20 zscaler-nss-02 LEEF:1.0|Zscaler|NSS|5.0|Allowed|cat=Business\tdevTime=Nov 28 2026 14:22:20\tsrc=10.20.1.40\tdst=198.51.100.90\tdstPort=443\tusrName=frank@corp.example.com\turl=https://docs.example.com/handbook.pdf\taction=Allowed\trespcode=200\treqmethod=GET\treqsize=420\trespsize=88200\tuseragent=Mozilla/5.0",
+    "<132>Nov 28 14:22:25 zscaler-nss-01 LEEF:1.0|Zscaler|NSS|5.0|Blocked|cat=Command and Control\tdevTime=Nov 28 2026 14:22:25\tsrc=10.20.8.41\tdst=203.0.113.199\tdstPort=8080\tusrName=eve@corp.example.com\turl=http://c2.example.net/beacon\taction=Blocked\trespcode=403\treqmethod=POST\treqsize=210\trespsize=0\tuseragent=Python-urllib/3.11"
+  ]
+}

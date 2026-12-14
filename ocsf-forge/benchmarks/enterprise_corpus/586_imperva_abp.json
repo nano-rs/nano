@@ -1,0 +1,25 @@
+{
+  "id": "imperva_abp",
+  "category": "gsec_w5_cdn_edge",
+  "vendor": "Imperva Advanced Bot Protection",
+  "description": "Google SecOps [IMPERVA_ABP] (JSON) — Imperva Advanced Bot Protection request classification JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-12T08:14:22.142Z\",\"event_id\":\"a1b2c3d4-1111-4a2b-8c3d-000000000101\",\"account_id\":\"imp-acct-149281\",\"website_id\":\"site-acme-prod\",\"host\":\"shop.acme.example\",\"uri\":\"/v2/auth/login\",\"method\":\"POST\",\"status_code\":403,\"client_ip\":\"198.51.100.14\",\"asn\":64512,\"country\":\"US\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,0\",\"action\":\"BLOCK\",\"condition_name\":\"Block High-Velocity Login Bots\",\"classification\":\"CREDENTIAL_STUFFING\",\"mitigation_type\":\"block\",\"request_id\":\"abp-req-00001\"}",
+    "{\"timestamp\":\"2026-11-14T11:37:05.819Z\",\"event_id\":\"b2c3d4e5-2222-4b3c-9d4e-000000000202\",\"account_id\":\"imp-acct-149281\",\"website_id\":\"site-acme-prod\",\"host\":\"shop.acme.example\",\"uri\":\"/products/pricing\",\"method\":\"GET\",\"status_code\":403,\"client_ip\":\"203.0.113.27\",\"asn\":64513,\"country\":\"DE\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,1\",\"action\":\"CAPTCHA\",\"condition_name\":\"Challenge Headless Price Scrapers\",\"classification\":\"SCRAPER\",\"mitigation_type\":\"captcha\",\"request_id\":\"abp-req-00002\"}",
+    "{\"timestamp\":\"2026-11-15T14:22:41.304Z\",\"event_id\":\"c3d4e5f6-3333-4c4d-ae5f-000000000303\",\"account_id\":\"imp-acct-149281\",\"website_id\":\"site-acme-prod\",\"host\":\"shop.acme.example\",\"uri\":\"/v2/checkout/giftcard\",\"method\":\"POST\",\"status_code\":403,\"client_ip\":\"192.0.2.45\",\"asn\":64514,\"country\":\"NL\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,2\",\"action\":\"BLOCK\",\"condition_name\":\"Block Gift Card Enumeration\",\"classification\":\"AUTOMATED_BROWSER\",\"mitigation_type\":\"block\",\"request_id\":\"abp-req-00003\"}",
+    "{\"timestamp\":\"2026-11-17T16:48:19.651Z\",\"event_id\":\"d4e5f6a7-4444-4d5e-bf6a-000000000404\",\"account_id\":\"imp-acct-149281\",\"website_id\":\"site-acme-prod\",\"host\":\"shop.acme.example\",\"uri\":\"/v2/catalog\",\"method\":\"GET\",\"status_code\":200,\"client_ip\":\"198.51.100.88\",\"asn\":64515,\"country\":\"GB\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,3\",\"action\":\"ALLOW\",\"condition_name\":\"Allow Verified Browser Session\",\"classification\":\"HUMAN\",\"mitigation_type\":\"allow\",\"request_id\":\"abp-req-00004\"}",
+    "{\"timestamp\":\"2026-11-19T09:05:33.092Z\",\"event_id\":\"e5f6a7b8-5555-4e6f-8a7b-000000000505\",\"account_id\":\"imp-acct-149281\",\"website_id\":\"site-acme-prod\",\"host\":\"shop.acme.example\",\"uri\":\"/v2/signup\",\"method\":\"POST\",\"status_code\":429,\"client_ip\":\"203.0.113.104\",\"asn\":64516,\"country\":\"SG\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,4\",\"action\":\"TARPIT\",\"condition_name\":\"Tarpit Automated Account Creation\",\"classification\":\"BAD_BOT\",\"mitigation_type\":\"tarpit\",\"request_id\":\"abp-req-00005\"}",
+    "{\"timestamp\":\"2026-11-21T19:51:12.488Z\",\"event_id\":\"f6a7b8c9-6666-4f7a-9b8c-000000000606\",\"account_id\":\"imp-acct-149281\",\"website_id\":\"site-acme-prod\",\"host\":\"shop.acme.example\",\"uri\":\"/api/inventory\",\"method\":\"GET\",\"status_code\":403,\"client_ip\":\"192.0.2.163\",\"asn\":64517,\"country\":\"FR\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,5\",\"action\":\"BLOCK\",\"condition_name\":\"Block Missing TLS Fingerprint Match\",\"classification\":\"SCRAPER\",\"mitigation_type\":\"block\",\"request_id\":\"abp-req-00006\"}",
+    "{\"timestamp\":\"2026-11-24T22:18:47.915Z\",\"event_id\":\"07b8c9da-7777-408b-ac9d-000000000707\",\"account_id\":\"imp-acct-149281\",\"website_id\":\"site-acme-prod\",\"host\":\"shop.acme.example\",\"uri\":\"/v2/auth/reset\",\"method\":\"POST\",\"status_code\":403,\"client_ip\":\"198.51.100.219\",\"asn\":64518,\"country\":\"CA\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0\",\"ja3\":\"771,4865-4866-4867,0-23-65281,29-23-24,6\",\"action\":\"BLOCK\",\"condition_name\":\"Block Password Reset Abuse\",\"classification\":\"CREDENTIAL_STUFFING\",\"mitigation_type\":\"block\",\"request_id\":\"abp-req-00007\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_fortimail_kv",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Fortinet Fortimail KV",
+  "description": "Enterprise firewalls ngfw network telemetry (KV) for Fortinet Fortimail KV [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "<22>date=2026-11-28 time=14:22:01.120 device_id=FEVM010000123456 log_id=0200001001 type=statistics pri=information session_id=\"4ASDM001\" client_name=\"mail.vendor.example.org\" client_ip=\"203.0.113.25\" dst_ip=\"198.51.100.25\" endpoint=\"\" from=\"billing@vendor.example.org\" hfrom=\"billing@vendor.example.org\" to=\"alice@corp.example.com\" polid=\"0:1:2\" domain=\"corp.example.com\" mailer=\"mta\" resolved=\"OK\" direction=\"in\" virus=\"\" disposition=\"Accept\" classifier=\"Not Spam\" message_length=\"18420\" subject=\"Q4 Invoice Attached\" message_id=\"<inv001@vendor.example.org>\"",
+    "<22>date=2026-11-28 time=14:22:05.230 device_id=FEVM010000123456 log_id=0300002001 type=spam pri=notice session_id=\"4ASDM002\" client_name=\"unknown\" client_ip=\"192.0.2.66\" dst_ip=\"198.51.100.25\" endpoint=\"\" from=\"bounce@phish.example.org\" hfrom=\"it-helpdesk@phish.example.org\" to=\"bob@corp.example.com\" polid=\"0:1:2\" domain=\"corp.example.com\" mailer=\"mta\" resolved=\"FAIL\" direction=\"in\" virus=\"\" disposition=\"Quarantine\" classifier=\"FortiGuard URI Phishing\" message_length=\"6120\" subject=\"URGENT Password Reset\" message_id=\"<ph002@phish.example.org>\"",
+    "<22>date=2026-11-28 time=14:22:10.340 device_id=FEVM010000123456 log_id=0100003001 type=virus pri=warning session_id=\"4ASDM003\" client_name=\"mx.malware.example.net\" client_ip=\"203.0.113.88\" dst_ip=\"198.51.100.25\" endpoint=\"\" from=\"orders@malware.example.net\" hfrom=\"orders@malware.example.net\" to=\"charlie@corp.example.com\" polid=\"0:1:2\" domain=\"corp.example.com\" mailer=\"mta\" resolved=\"OK\" direction=\"in\" virus=\"W32/Agent.DROP!tr\" disposition=\"Reject\" classifier=\"AntiVirus\" message_length=\"94208\" subject=\"Wire Receipt\" message_id=\"<mal003@malware.example.net>\"",
+    "<22>date=2026-11-28 time=14:22:15.450 device_id=FEVM010000123456 log_id=0200001001 type=statistics pri=information session_id=\"4ASDM004\" client_name=\"exch-01.corp.example.com\" client_ip=\"10.20.3.10\" dst_ip=\"203.0.113.25\" endpoint=\"\" from=\"dave@corp.example.com\" hfrom=\"dave@corp.example.com\" to=\"partner@vendor.example.org\" polid=\"0:2:1\" domain=\"corp.example.com\" mailer=\"mta\" resolved=\"OK\" direction=\"out\" virus=\"\" disposition=\"Accept\" classifier=\"Not Spam\" message_length=\"12800\" subject=\"Design Doc\" message_id=\"<out004@corp.example.com>\"",
+    "<22>date=2026-11-28 time=14:22:20.560 device_id=FEVM010000123456 log_id=0300002002 type=spam pri=notice session_id=\"4ASDM005\" client_name=\"promo.bulk.example.net\" client_ip=\"198.51.100.77\" dst_ip=\"198.51.100.25\" endpoint=\"\" from=\"news@bulk.example.net\" hfrom=\"news@bulk.example.net\" to=\"eve@corp.example.com\" polid=\"0:1:2\" domain=\"corp.example.com\" mailer=\"mta\" resolved=\"OK\" direction=\"in\" virus=\"\" disposition=\"Tag\" classifier=\"Newsletter\" message_length=\"24100\" subject=\"Weekly Deals\" message_id=\"<blk005@bulk.example.net>\"",
+    "<22>date=2026-11-28 time=14:22:25.670 device_id=FEVM010000123456 log_id=0300002003 type=spam pri=warning session_id=\"4ASDM006\" client_name=\"unknown\" client_ip=\"203.0.113.140\" dst_ip=\"198.51.100.25\" endpoint=\"\" from=\"cfo@spoof.example.net\" hfrom=\"cfo@corp.example.com\" to=\"finance@corp.example.com\" polid=\"0:1:2\" domain=\"corp.example.com\" mailer=\"mta\" resolved=\"FAIL\" direction=\"in\" virus=\"\" disposition=\"Reject\" classifier=\"DMARC Fail\" message_length=\"3400\" subject=\"Urgent Wire Transfer\" message_id=\"<spf006@spoof.example.net>\"",
+    "<22>date=2026-11-28 time=14:22:30.780 device_id=FEVM010000123456 log_id=0200001001 type=statistics pri=information session_id=\"4ASDM007\" client_name=\"mail.partner.example.org\" client_ip=\"198.51.100.80\" dst_ip=\"198.51.100.25\" endpoint=\"\" from=\"hr@partner.example.org\" hfrom=\"hr@partner.example.org\" to=\"frank@corp.example.com\" polid=\"0:1:2\" domain=\"corp.example.com\" mailer=\"mta\" resolved=\"OK\" direction=\"in\" virus=\"\" disposition=\"Accept\" classifier=\"Not Spam\" message_length=\"8912\" subject=\"Onboarding Checklist\" message_id=\"<hr007@partner.example.org>\""
+  ]
+}

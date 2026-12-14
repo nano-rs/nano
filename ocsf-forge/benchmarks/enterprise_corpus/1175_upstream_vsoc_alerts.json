@@ -1,0 +1,25 @@
+{
+  "id": "upstream_vsoc_alerts",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Upstream Vehicle SOC Alerts",
+  "description": "Google SecOps [UPSTREAM_VSOC_ALERTS] (JSON) — Upstream AutoDetect Vehicle SOC (vSOC) connected vehicle alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"alert_id\":\"VSOC-2026-44100\",\"created_at\":\"2026-11-15T17:00:05Z\",\"severity\":\"CRITICAL\",\"category\":\"Telematics\",\"title\":\"Unauthorized CAN Bus Frame Injection Detected\",\"vin_masked\":\"1HGCM82633A***01\",\"fleet_id\":\"FLEET-NA-EV-01\",\"ecu_component\":\"TCU-Gateway\",\"src_ip\":\"192.0.2.63\",\"country\":\"US\",\"attack_vector\":\"Cellular-API\",\"mitre_automotive_id\":\"ATM-T0855\",\"status\":\"OPEN\",\"description\":\"Unauthorized CAN Bus Frame Injection Detected on TCU-Gateway\"}",
+    "{\"alert_id\":\"VSOC-2026-44101\",\"created_at\":\"2026-11-16T17:11:18Z\",\"severity\":\"HIGH\",\"category\":\"API\",\"title\":\"Repeated Remote Door Unlock Commands from Anomalous IP\",\"vin_masked\":\"1HGCM82633A***02\",\"fleet_id\":\"FLEET-NA-EV-01\",\"ecu_component\":\"BCM-Access\",\"src_ip\":\"192.0.2.77\",\"country\":\"US\",\"attack_vector\":\"Mobile-Backend\",\"mitre_automotive_id\":\"ATM-T0810\",\"status\":\"INVESTIGATING\",\"description\":\"Repeated Remote Door Unlock Commands from Anomalous IP on BCM-Access\"}",
+    "{\"alert_id\":\"VSOC-2026-44102\",\"created_at\":\"2026-11-17T17:22:31Z\",\"severity\":\"MEDIUM\",\"category\":\"GPS\",\"title\":\"Vehicle GPS Spoofing Velocity Jump Detected\",\"vin_masked\":\"1HGCM82633A***03\",\"fleet_id\":\"FLEET-NA-EV-01\",\"ecu_component\":\"GNSS-Module\",\"src_ip\":\"192.0.2.91\",\"country\":\"US\",\"attack_vector\":\"RF-Spoofing\",\"mitre_automotive_id\":\"ATM-T0830\",\"status\":\"OPEN\",\"description\":\"Vehicle GPS Spoofing Velocity Jump Detected on GNSS-Module\"}",
+    "{\"alert_id\":\"VSOC-2026-44103\",\"created_at\":\"2026-11-18T17:33:44Z\",\"severity\":\"HIGH\",\"category\":\"OTA\",\"title\":\"Firmware Signature Verification Failure During OTA Update\",\"vin_masked\":\"1HGCM82633A***04\",\"fleet_id\":\"FLEET-NA-EV-01\",\"ecu_component\":\"IVI-HeadUnit\",\"src_ip\":\"192.0.2.104\",\"country\":\"US\",\"attack_vector\":\"OTA-Server\",\"mitre_automotive_id\":\"ATM-T0800\",\"status\":\"MITIGATED\",\"description\":\"Firmware Signature Verification Failure During OTA Update on IVI-HeadUnit\"}",
+    "{\"alert_id\":\"VSOC-2026-44104\",\"created_at\":\"2026-11-19T17:44:57Z\",\"severity\":\"CRITICAL\",\"category\":\"OBD\",\"title\":\"Diagnostic Session Opened While Vehicle In Motion\",\"vin_masked\":\"1HGCM82633A***05\",\"fleet_id\":\"FLEET-NA-EV-01\",\"ecu_component\":\"OBD2-Port\",\"src_ip\":\"192.0.2.118\",\"country\":\"US\",\"attack_vector\":\"Physical-Bus\",\"mitre_automotive_id\":\"ATM-T0821\",\"status\":\"OPEN\",\"description\":\"Diagnostic Session Opened While Vehicle In Motion on OBD2-Port\"}",
+    "{\"alert_id\":\"VSOC-2026-44105\",\"created_at\":\"2026-11-15T17:55:11Z\",\"severity\":\"MEDIUM\",\"category\":\"Auth\",\"title\":\"Multiple Failed Connected-Car App Token Refreshes\",\"vin_masked\":\"1HGCM82633A***06\",\"fleet_id\":\"FLEET-NA-EV-01\",\"ecu_component\":\"Cloud-IAM\",\"src_ip\":\"192.0.2.131\",\"country\":\"US\",\"attack_vector\":\"External-Web\",\"mitre_automotive_id\":\"ATM-T0812\",\"status\":\"RESOLVED\",\"description\":\"Multiple Failed Connected-Car App Token Refreshes on Cloud-IAM\"}",
+    "{\"alert_id\":\"VSOC-2026-44106\",\"created_at\":\"2026-11-16T17:07:24Z\",\"severity\":\"HIGH\",\"category\":\"Telematics\",\"title\":\"Unusual Outbound Connection from TCU to Unknown C2 IP\",\"vin_masked\":\"1HGCM82633A***07\",\"fleet_id\":\"FLEET-NA-EV-01\",\"ecu_component\":\"TCU-Modem\",\"src_ip\":\"192.0.2.149\",\"country\":\"US\",\"attack_vector\":\"Cellular-Data\",\"mitre_automotive_id\":\"ATM-T0869\",\"status\":\"OPEN\",\"description\":\"Unusual Outbound Connection from TCU to Unknown C2 IP on TCU-Modem\"}"
+  ]
+}

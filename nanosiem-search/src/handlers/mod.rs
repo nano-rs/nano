@@ -7,6 +7,8 @@
 //!
 //! Requirements: 3.1, 3.2, 3.3
 
+#[cfg(feature = "enterprise")]
+pub mod agentlane;
 mod asset_dossier;
 mod assets;
 pub(crate) mod background_jobs;
@@ -88,6 +90,26 @@ pub(crate) fn require_dataset_access(
     Ok(())
 }
 
+/// Like [`require_dataset_access`] using a pre-parsed nPL AST (`CP-12`).
+pub(crate) fn require_dataset_access_parsed(
+    auth: &crate::AuthContext,
+    dataset: Option<&str>,
+    query: &str,
+    parsed: Option<&nanosiem_core::query::Query>,
+) -> Result<(), crate::error::SearchError> {
+    if nanosiem_core::search::touches_signals_dataset_parsed(dataset, query, parsed)
+        && !auth
+            .claims
+            .has_permission(nanosiem_core::auth::permissions::DETECTIONS_VIEW)
+    {
+        return Err(crate::error::SearchError::Forbidden(
+            "Searching dataset=signals (detections that fired) requires the detections:view permission"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn require_search_execute(
     auth: &crate::AuthContext,
 ) -> Result<(), crate::error::SearchError> {
@@ -104,6 +126,8 @@ pub(crate) fn require_search_execute(
 }
 
 // Re-export all handler functions
+#[cfg(feature = "enterprise")]
+pub use agentlane::{agentlane_npl, agentlane_schema, agentlane_sql};
 pub use asset_dossier::get_asset_dossier;
 pub use assets::{
     get_asset_artifacts, get_asset_events, get_asset_true_time_range, get_cloud_entity_pivot,

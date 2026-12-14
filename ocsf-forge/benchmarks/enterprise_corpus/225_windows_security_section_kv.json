@@ -1,0 +1,22 @@
+{
+  "id": "windows_security_section_kv",
+  "category": "identity_pam_vault",
+  "vendor": "Windows Security Section",
+  "description": "Enterprise identity pam vault telemetry (KV) for Windows Security Section [wave1]",
+  "expected_format": "section_kv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "11/28/2026 02:22:01 PM\nLogName=Security\nSourceName=Microsoft Windows security auditing.\nEventCode=4624\nEventType=0\nType=Information\nComputerName=DC01.corp.example.com\nTaskCategory=Logon\nKeywords=Audit Success\nMessage=An account was successfully logged on.\n\nSubject:\n\tSecurity ID:\t\tS-1-5-18\n\tAccount Name:\t\tDC01$\n\tAccount Domain:\t\tCORP\n\nLogon Information:\n\tLogon Type:\t\t3\n\nNew Logon:\n\tSecurity ID:\t\tS-1-5-21-1000-2000-3000-1101\n\tAccount Name:\t\talice\n\tAccount Domain:\t\tCORP\n\nNetwork Information:\n\tWorkstation Name:\tLAPTOP-ALICE\n\tSource Network Address:\t10.20.1.15\n\tSource Port:\t\t51422",
+    "11/28/2026 02:22:05 PM\nLogName=Security\nSourceName=Microsoft Windows security auditing.\nEventCode=4625\nEventType=0\nType=Information\nComputerName=DC01.corp.example.com\nTaskCategory=Logon\nKeywords=Audit Failure\nMessage=An account failed to log on.\n\nLogon Type:\t\t10\n\nAccount For Which Logon Failed:\n\tAccount Name:\t\tbob\n\tAccount Domain:\t\tCORP\n\nFailure Information:\n\tFailure Reason:\t\tUnknown user name or bad password.\n\tStatus:\t\t\t0xC000006D\n\nNetwork Information:\n\tWorkstation Name:\tWKSTN-BOB\n\tSource Network Address:\t192.0.2.88\n\tSource Port:\t\t48811",
+    "11/28/2026 02:22:10 PM\nLogName=Security\nSourceName=Microsoft Windows security auditing.\nEventCode=4688\nEventType=0\nType=Information\nComputerName=WKSTN-DIANA.corp.example.com\nTaskCategory=Process Creation\nKeywords=Audit Success\nMessage=A new process has been created.\n\nCreator Subject:\n\tSecurity ID:\t\tS-1-5-21-1000-2000-3000-1104\n\tAccount Name:\t\tdiana\n\tAccount Domain:\t\tCORP\n\nProcess Information:\n\tNew Process ID:\t\t0x1a44\n\tNew Process Name:\tC:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\n\tProcess Command Line:\tpowershell.exe -NoP -c whoami",
+    "11/28/2026 02:22:15 PM\nLogName=Security\nSourceName=Microsoft Windows security auditing.\nEventCode=4768\nEventType=0\nType=Information\nComputerName=DC01.corp.example.com\nTaskCategory=Kerberos Authentication Service\nKeywords=Audit Success\nMessage=A Kerberos authentication ticket (TGT) was requested.\n\nAccount Information:\n\tAccount Name:\t\tcharlie\n\tSupplied Realm Name:\tCORP.EXAMPLE.COM\n\nService Information:\n\tService Name:\t\tkrbtgt\n\nNetwork Information:\n\tClient Address:\t\t10.20.1.18\n\tClient Port:\t\t53011\n\nAdditional Information:\n\tResult Code:\t\t0x0\n\tTicket Encryption Type:\t0x12",
+    "11/28/2026 02:22:20 PM\nLogName=Security\nSourceName=Microsoft Windows security auditing.\nEventCode=4769\nEventType=0\nType=Information\nComputerName=DC01.corp.example.com\nTaskCategory=Kerberos Service Ticket Operations\nKeywords=Audit Success\nMessage=A Kerberos service ticket was requested.\n\nAccount Information:\n\tAccount Name:\t\tdiana@CORP.EXAMPLE.COM\n\tAccount Domain:\t\tCORP.EXAMPLE.COM\n\nService Information:\n\tService Name:\t\tMSSQLSvc/db-prod-01.corp.example.com:1433\n\nNetwork Information:\n\tClient Address:\t\t10.20.5.33\n\tClient Port:\t\t52110\n\nAdditional Information:\n\tTicket Encryption Type:\t0x17\n\tFailure Code:\t\t0x0",
+    "11/28/2026 02:22:25 PM\nLogName=Security\nSourceName=Microsoft Windows security auditing.\nEventCode=4740\nEventType=0\nType=Information\nComputerName=DC01.corp.example.com\nTaskCategory=User Account Management\nKeywords=Audit Success\nMessage=A user account was locked out.\n\nSubject:\n\tAccount Name:\t\tDC01$\n\tAccount Domain:\t\tCORP\n\nAccount That Was Locked Out:\n\tAccount Name:\t\tbob\n\tSecurity ID:\t\tS-1-5-21-1000-2000-3000-1102\n\nAdditional Information:\n\tCaller Computer Name:\tWKSTN-BOB"
+  ]
+}

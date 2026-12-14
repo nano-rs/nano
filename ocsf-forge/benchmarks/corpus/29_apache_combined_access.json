@@ -1,0 +1,25 @@
+{
+  "id": "apache_combined_access",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "Apache HTTP Server",
+  "description": "Apache Combined Log Format with unsplit HTTP request lines, query strings, IPv4 & IPv6 clients, '-' sentinel nulls, and 2xx/3xx/4xx/5xx responses across GET/POST/PUT/DELETE/HEAD.",
+  "expected_format": "apache_combined",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method",
+    "http_response.code"
+  ],
+  "samples": [
+    "198.51.100.14 - alice [27/Nov/2026:13:10:01 +0000] \"GET /api/v1/users?id=1 HTTP/1.1\" 200 2326 \"https://portal.example.com/home\" \"Mozilla/5.0 (X11; Linux x86_64)\"",
+    "203.0.113.55 - - [27/Nov/2026:13:10:05 +0000] \"POST /wp-login.php HTTP/1.1\" 403 412 \"-\" \"python-requests/2.32.0\"",
+    "2001:db8::99 - bob [27/Nov/2026:13:10:12 +0000] \"PUT /api/v1/profile/bob HTTP/1.1\" 200 845 \"https://portal.example.com/settings\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\"",
+    "192.0.2.44 - - [27/Nov/2026:13:10:20 +0000] \"DELETE /api/v1/sessions/8821 HTTP/1.1\" 204 - \"-\" \"curl/8.5.0\"",
+    "198.51.100.33 - diana [27/Nov/2026:13:10:28 +0000] \"HEAD /assets/app.min.js HTTP/1.1\" 304 0 \"https://portal.example.com/\" \"Mozilla/5.0\"",
+    "203.0.113.99 - - [27/Nov/2026:13:10:35 +0000] \"GET /api/v1/export?format=csv&all=true HTTP/1.1\" 500 129 \"-\" \"-\"",
+    "10.20.4.12 - svc-probe [27/Nov/2026:13:10:42 +0000] \"GET /healthz HTTP/1.1\" 200 16 \"-\" \"kube-probe/1.30\""
+  ]
+}

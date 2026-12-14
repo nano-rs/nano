@@ -1,0 +1,25 @@
+{
+  "id": "trendmicro_apex_central",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "TrendMicro Apex Central",
+  "description": "Google SecOps [TRENDMICRO_APEX_CENTRAL] (CEF) — Trend Micro Apex Central CEF malware, behavior monitoring, C&C callback, and web reputation alerts",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "CEF:0|Trend Micro|Apex Central|2019|AV:File cleaned|Virus/Malware|7|rt=Nov 15 2026 15:05:11 GMT+00:00 shost=WKS-ENG-077 src=10.20.7.77 duser=CORP\\k.patel fname=invoice_macro.docm filePath=C:\\Users\\k.patel\\Downloads\\ fileHash=cff53d9d660ebc3747b29537d57a591455484a655213727f745b42cc040578e5 act=File cleaned cs1=Trojan.W97M.EMOTET.SM cs1Label=VirusName cs2=Real-time Scan cs2Label=ScanType dvchost=apex-central01.corp.internal",
+    "CEF:0|Trend Micro|Apex Central|2019|AV:File quarantined|Virus/Malware|9|rt=Nov 15 2026 15:13:24 GMT+00:00 shost=SRV-FILE-01 src=10.40.1.11 duser=NT AUTHORITY\\SYSTEM fname=lock_svc.exe filePath=C:\\ProgramData\\ fileHash=588c672cd9f01a02b60d3e5eeebd9ae311d743dae240299c9e19c3addd835d14 act=File quarantined cs1=Ransom.Win64.LOCKBIT.THG cs1Label=VirusName cs2=Real-time Scan cs2Label=ScanType dvchost=apex-central01.corp.internal",
+    "CEF:0|Trend Micro|Apex Central|2019|BM:Process terminated|Behavior Monitoring|8|rt=Nov 15 2026 15:21:40 GMT+00:00 shost=WKS-FIN-041 src=10.24.4.41 duser=CORP\\j.miller fname=powershell.exe filePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\ fileHash=926a9fa252ab44e6b70641e05a99db5fdd8ff779e2d8023f9b6965285ff31139 act=Process terminated cs1=AEGIS_LSASS_ACCESS cs1Label=VirusName cs2=Behavior Monitoring cs2Label=ScanType dvchost=apex-central01.corp.internal",
+    "CEF:0|Trend Micro|Apex Central|2019|WR:Blocked|Web Reputation|7|rt=Nov 15 2026 15:30:05 GMT+00:00 shost=WKS-HR-019 src=10.22.1.19 duser=CORP\\s.davis fname=chrome.exe filePath=https://sso-verify.phish-test.example/ fileHash=40bae10e79c185c2d5902446bf58ee6fee02f0534eec9d7bdab7e22876cfcd09 act=Blocked cs1=Phishing-HighRisk cs1Label=VirusName cs2=Web Reputation cs2Label=ScanType dvchost=apex-central01.corp.internal",
+    "CEF:0|Trend Micro|Apex Central|2019|AV:File deleted|Spyware/Grayware|5|rt=Nov 15 2026 15:38:52 GMT+00:00 shost=WKS-SALES-012 src=10.26.1.12 duser=CORP\\h.clark fname=toolbar_setup.exe filePath=C:\\Users\\h.clark\\Downloads\\ fileHash=4f8eba54dda00ce1676e1c3f239c30a62836c8553080283e88ffadf8966c6bb5 act=File deleted cs1=PUA.Win32.InstallCore.A cs1Label=VirusName cs2=Scheduled Scan cs2Label=ScanType dvchost=apex-central01.corp.internal",
+    "CEF:0|Trend Micro|Apex Central|2019|C&C:Blocked|C&C Callback|9|rt=Nov 15 2026 15:47:19 GMT+00:00 shost=WKS-OPS-034 src=10.21.3.34 duser=CORP\\v.ramirez fname=rundll32.exe filePath=198.51.100.144 fileHash=f215670298f53244b090fffe1ae526cba64d4295be963e83d569752d41729651 act=Blocked cs1=CobaltStrike-C2 cs1Label=VirusName cs2=Predictive Machine Learning cs2Label=ScanType dvchost=apex-central01.corp.internal",
+    "CEF:0|Trend Micro|Apex Central|2019|DC:Blocked|Device Control|4|rt=Nov 15 2026 15:55:44 GMT+00:00 shost=WKS-ENG-089 src=10.20.8.89 duser=CORP\\m.chen fname=usb_drive filePath=E:\\ fileHash=5f0eabeebb63340ec6fbff35814c6870acfb0ef8e09a4572b536bb607298218d act=Blocked cs1=Unauthorized-USB-Write cs1Label=VirusName cs2=Device Control cs2Label=ScanType dvchost=apex-central01.corp.internal"
+  ]
+}

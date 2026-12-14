@@ -1,0 +1,26 @@
+{
+  "id": "dell_openmanage",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Dell OpenManage",
+  "description": "Google SecOps [DELL_OPENMANAGE] (SYSLOG + KV) — Dell OpenManage Enterprise / iDRAC hardware and audit syslog KV",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    3002,
+    5002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:00:05 ome01.corp.internal OpenManage: timestamp=2026-11-15T18:00:05Z device=esxi-node03.corp.internal src_ip=10.18.2.44 user=a.morgan category=Audit message_id=USR0030 severity=Normal action=LOGIN_SUCCESS msg=\"Successfully logged in using GUI\"",
+    "<134>Nov 16 18:07:18 ome01.corp.internal OpenManage: timestamp=2026-11-16T18:07:18Z device=esxi-node04.corp.internal src_ip=10.22.5.14 user=b.patel category=Audit message_id=USR0031 severity=Warning action=LOGIN_FAILED msg=\"Invalid username or password via Redfish API\"",
+    "<134>Nov 17 18:14:31 ome01.corp.internal OpenManage: timestamp=2026-11-17T18:14:31Z device=db-baremetal01.corp.internal src_ip=10.28.4.19 user=c.rivera category=System message_id=FIRMWARE01 severity=Normal action=FIRMWARE_UPDATED msg=\"Updated iDRAC9 firmware to 7.10.50.00\"",
+    "<134>Nov 18 18:21:44 ome01.corp.internal OpenManage: timestamp=2026-11-18T18:21:44Z device=esxi-node01.corp.internal src_ip=10.30.1.22 user=d.kim category=Audit message_id=USR0042 severity=Normal action=USER_CREATED msg=\"Created local iDRAC operator account\"",
+    "<134>Nov 19 18:28:57 ome01.corp.internal OpenManage: timestamp=2026-11-19T18:28:57Z device=stor-node02.corp.internal src_ip=10.34.2.55 user=e.vance category=Hardware message_id=PSU0001 severity=Critical action=POWER_SUPPLY_LOST msg=\"Power supply 2 lost AC input\"",
+    "<134>Nov 15 18:35:11 ome01.corp.internal OpenManage: timestamp=2026-11-15T18:35:11Z device=esxi-node02.corp.internal src_ip=10.40.8.23 user=f.okonkwo category=Audit message_id=CFG0012 severity=Normal action=CONFIG_CHANGED msg=\"Enabled syslog TLS forwarding\"",
+    "<134>Nov 16 18:42:24 ome01.corp.internal OpenManage: timestamp=2026-11-16T18:42:24Z device=esxi-node03.corp.internal src_ip=10.44.2.18 user=g.chen category=Audit message_id=SYS1003 severity=Warning action=SERVER_REBOOT msg=\"Initiated graceful host restart\""
+  ]
+}

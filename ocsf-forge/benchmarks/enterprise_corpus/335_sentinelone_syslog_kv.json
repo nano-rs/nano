@@ -1,0 +1,23 @@
+{
+  "id": "sentinelone_syslog_kv",
+  "category": "sentinelone",
+  "vendor": "Sentinelone Syslog KV",
+  "description": "Enterprise sentinelone telemetry (KV) for Sentinelone Syslog KV [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 s1-console-01 SentinelOne: |activityType=4108|osFamily=windows|eventTime=2026-11-28T14:22:01.120Z|siteName=Corp-HQ|computerName=wkstn-alice.corp.example.com|agentIp=10.20.1.15|externalIp=198.51.100.10|userName=CORP\\alice|threatName=Trojan.GenericKD.44120|classification=Trojan|filePath=C:\\Users\\alice\\Downloads\\invoice.exe|fileSha256=1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001|sourceProcessName=msedge.exe|mitigationStatus=mitigated|action=quarantine|confidenceLevel=malicious",
+    "<134>Nov 28 14:22:05 s1-console-01 SentinelOne: |activityType=4108|osFamily=windows|eventTime=2026-11-28T14:22:05.230Z|siteName=Corp-HQ|computerName=wkstn-bob.corp.example.com|agentIp=10.20.1.16|externalIp=198.51.100.10|userName=CORP\\bob|threatName=PowerShell.Suspicious.Encoded|classification=Exploit|filePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe|fileSha256=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002|sourceProcessName=WINWORD.EXE|mitigationStatus=mitigated|action=kill|confidenceLevel=malicious",
+    "<134>Nov 28 14:22:10 s1-console-01 SentinelOne: |activityType=4109|osFamily=linux|eventTime=2026-11-28T14:22:10.340Z|siteName=Prod-Cloud|computerName=srv-app-02.corp.example.com|agentIp=10.20.3.12|externalIp=198.51.100.22|userName=root|threatName=Linux.CoinMiner.XMRig|classification=Cryptominer|filePath=/tmp/.x/xmrig|fileSha256=3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003|sourceProcessName=bash|mitigationStatus=mitigated|action=quarantine|confidenceLevel=malicious",
+    "<134>Nov 28 14:22:15 s1-console-01 SentinelOne: |activityType=4108|osFamily=macos|eventTime=2026-11-28T14:22:15.450Z|siteName=Corp-HQ|computerName=macbook-charlie.corp.example.com|agentIp=10.20.1.18|externalIp=198.51.100.10|userName=charlie|threatName=OSX.Stealer.Atomic|classification=Infostealer|filePath=/Users/charlie/Downloads/Installer.dmg|fileSha256=4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd44440004|sourceProcessName=Finder|mitigationStatus=mitigated|action=quarantine|confidenceLevel=suspicious",
+    "<134>Nov 28 14:22:20 s1-console-01 SentinelOne: |activityType=4108|osFamily=windows|eventTime=2026-11-28T14:22:20.560Z|siteName=Corp-HQ|computerName=srv-dc-01.corp.example.com|agentIp=10.20.0.10|externalIp=198.51.100.1|userName=CORP\\svc_ad_admin|threatName=HackTool.Mimikatz.Gen|classification=Hacktool|filePath=C:\\Temp\\mimi.exe|fileSha256=5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee55550005|sourceProcessName=cmd.exe|mitigationStatus=mitigated|action=kill|confidenceLevel=malicious",
+    "<134>Nov 28 14:22:25 s1-console-01 SentinelOne: |activityType=4108|osFamily=windows|eventTime=2026-11-28T14:22:25.670Z|siteName=Branch-West|computerName=wkstn-dave.corp.example.com|agentIp=10.20.2.25|externalIp=198.51.100.55|userName=CORP\\dave|threatName=Ransom.LockBit.Behavior|classification=Ransomware|filePath=C:\\Users\\dave\\AppData\\Local\\Temp\\enc.exe|fileSha256=6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006|sourceProcessName=explorer.exe|mitigationStatus=mitigated|action=rollback|confidenceLevel=malicious",
+    "<134>Nov 28 14:22:30 s1-console-01 SentinelOne: |activityType=4108|osFamily=windows|eventTime=2026-11-28T14:22:30.780Z|siteName=Corp-HQ|computerName=wkstn-eve.corp.example.com|agentIp=10.20.8.41|externalIp=198.51.100.10|userName=CORP\\eve|threatName=PUA.Adware.Bundle|classification=PUA|filePath=C:\\Users\\eve\\Downloads\\setup_free.exe|fileSha256=7777000077770000777700007777000077770000777700007777000077770007|sourceProcessName=chrome.exe|mitigationStatus=marked_as_benign|action=detect|confidenceLevel=suspicious"
+  ]
+}

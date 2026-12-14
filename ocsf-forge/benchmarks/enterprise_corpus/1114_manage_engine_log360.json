@@ -1,0 +1,25 @@
+{
+  "id": "manage_engine_log360",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "ManageEngine Log360",
+  "description": "Google SecOps [MANAGE_ENGINE_LOG360] (SYSLOG+KV) — ManageEngine Log360 SIEM correlation alert key-value syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<132>Nov 15 21:00:05 log360.corp.internal ManageEngineLog360: ALERT_NAME=\"Multiple Failed Logins\" SEVERITY=High HOST=dc01.corp.internal SRC_IP=192.0.2.48 USER=a.morgan EVENT_ID=4625 COUNT=14 TIME=\"2026-11-15 21:00:05\" CATEGORY=\"Logon Failure\"",
+    "<132>Nov 16 21:08:18 log360.corp.internal ManageEngineLog360: ALERT_NAME=\"Domain Admin Group Modified\" SEVERITY=Critical HOST=dc01.corp.internal SRC_IP=192.0.2.63 USER=b.patel EVENT_ID=4728 COUNT=1 TIME=\"2026-11-16 21:08:18\" CATEGORY=\"Privilege Escalation\"",
+    "<132>Nov 17 21:16:31 log360.corp.internal ManageEngineLog360: ALERT_NAME=\"Security Audit Log Cleared\" SEVERITY=Critical HOST=win-srv08.corp.internal SRC_IP=192.0.2.77 USER=c.rivera EVENT_ID=1102 COUNT=1 TIME=\"2026-11-17 21:16:31\" CATEGORY=\"Defense Evasion\"",
+    "<132>Nov 18 21:24:44 log360.corp.internal ManageEngineLog360: ALERT_NAME=\"Account Lockout Detected\" SEVERITY=Medium HOST=dc02.corp.internal SRC_IP=192.0.2.91 USER=d.kim EVENT_ID=4740 COUNT=1 TIME=\"2026-11-18 21:24:44\" CATEGORY=\"Account Management\"",
+    "<132>Nov 19 21:32:57 log360.corp.internal ManageEngineLog360: ALERT_NAME=\"Suspicious Service Installed\" SEVERITY=High HOST=app-erp02.corp.internal SRC_IP=192.0.2.104 USER=e.vance EVENT_ID=7045 COUNT=1 TIME=\"2026-11-19 21:32:57\" CATEGORY=\"Persistence\"",
+    "<132>Nov 15 21:40:11 log360.corp.internal ManageEngineLog360: ALERT_NAME=\"Kerberoasting TGS Burst\" SEVERITY=High HOST=dc01.corp.internal SRC_IP=192.0.2.118 USER=f.okonkwo EVENT_ID=4769 COUNT=28 TIME=\"2026-11-15 21:40:11\" CATEGORY=\"Credential Access\"",
+    "<132>Nov 16 21:48:24 log360.corp.internal ManageEngineLog360: ALERT_NAME=\"Scheduled Task Created\" SEVERITY=Medium HOST=wkstn-fin-04.corp.internal SRC_IP=192.0.2.131 USER=g.chen EVENT_ID=4698 COUNT=1 TIME=\"2026-11-16 21:48:24\" CATEGORY=\"Execution\""
+  ]
+}

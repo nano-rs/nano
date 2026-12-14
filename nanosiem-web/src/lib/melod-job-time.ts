@@ -23,6 +23,12 @@ export interface PollMelodJobOptions extends StartMelodJobOptions {
   onProgress?: (message: string | undefined, elapsedMs: number) => void;
   /** Called once the server has accepted the job. */
   onJobId?: (jobId: string) => void;
+  /**
+   * When true, aborting `signal` also calls `POST /api/melod/jobs/{id}/cancel`
+   * on the server (including if the start POST finishes after the abort), so
+   * stopped jobs do not keep spending tokens or occupying concurrency slots.
+   */
+  cancelOnAbort?: boolean;
 }
 
 export function jobTimeoutMessage(maxWaitMs: number): string {

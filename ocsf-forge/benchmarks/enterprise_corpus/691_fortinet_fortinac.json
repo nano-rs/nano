@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_fortinac",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Fortinet FortiNAC",
+  "description": "Google SecOps [FORTINET_FORTINAC] (SYSLOG,CSV) — Fortinet FortiNAC endpoint connection and VLAN isolation syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 15:20:01 fnac01.corp.internal FortiNAC[3402]: 2026-11-15 15:20:01 UTC event=\"Host Connected\" mac=\"00:50:56:99:11:01\" ip=\"10.29.3.14\" host=\"laptop-eng-14\" user=\"schoi\" switch=\"10.29.0.1\" port=\"Gi2/0/18\" vlan=\"290\" status=\"Registered\" action=\"Allow\"",
+    "<134>Nov 15 15:20:29 fnac01.corp.internal FortiNAC[3402]: 2026-11-15 15:20:29 UTC event=\"Rogue Host Detected\" mac=\"de:ad:be:ef:99:09\" ip=\"10.29.99.50\" host=\"unknown-host\" user=\"unknown\" switch=\"10.29.0.1\" port=\"Gi2/0/22\" vlan=\"999\" status=\"Rogue\" action=\"Isolate\"",
+    "<134>Nov 15 15:21:14 fnac01.corp.internal FortiNAC[3402]: 2026-11-15 15:21:14 UTC event=\"Host Compliance Failed\" mac=\"00:50:56:99:11:03\" ip=\"10.29.99.51\" host=\"laptop-fin-08\" user=\"alvarez\" switch=\"10.29.0.2\" port=\"Gi1/0/10\" vlan=\"998\" status=\"At-Risk\" action=\"Quarantine\"",
+    "<134>Nov 15 15:21:48 fnac01.corp.internal FortiNAC[3402]: 2026-11-15 15:21:48 UTC event=\"Host Disconnected\" mac=\"00:50:56:99:11:01\" ip=\"10.29.3.14\" host=\"laptop-eng-14\" user=\"schoi\" switch=\"10.29.0.1\" port=\"Gi2/0/18\" vlan=\"290\" status=\"Registered\" action=\"Disconnect\"",
+    "<134>Nov 15 15:22:22 fnac01.corp.internal FortiNAC[3402]: 2026-11-15 15:22:22 UTC event=\"VLAN Changed\" mac=\"00:50:56:99:11:03\" ip=\"10.29.3.28\" host=\"laptop-fin-08\" user=\"alvarez\" switch=\"10.29.0.2\" port=\"Gi1/0/10\" vlan=\"290\" status=\"Registered\" action=\"Allow\"",
+    "<134>Nov 15 15:23:08 fnac01.corp.internal FortiNAC[3402]: 2026-11-15 15:23:08 UTC event=\"Port Disabled\" mac=\"de:ad:be:ef:99:09\" ip=\"10.29.99.50\" host=\"unknown-host\" user=\"system\" switch=\"10.29.0.1\" port=\"Gi2/0/22\" vlan=\"999\" status=\"Disabled\" action=\"Block\"",
+    "<134>Nov 15 15:23:45 fnac01.corp.internal FortiNAC[3402]: 2026-11-15 15:23:45 UTC event=\"Host Connected\" mac=\"00:50:56:99:11:05\" ip=\"10.29.4.19\" host=\"wkstn-ops-05\" user=\"kpatel\" switch=\"10.29.0.3\" port=\"Gi1/0/4\" vlan=\"290\" status=\"Registered\" action=\"Allow\""
+  ]
+}

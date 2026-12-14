@@ -25,6 +25,11 @@ export async function authenticatedFetch(
   assertCurrent: () => void = () => {},
 ): Promise<Response> {
   const anonymous = allowsAnonymousRequest(endpoint);
+  // Carbon-38 P1-4: PUT /api/auth/password returns 401 when the current password is wrong;
+  // never treat that as an expired session (which double-submits and logs the user out).
+  const isPasswordChange =
+    endpoint === '/api/auth/password' &&
+    (options.method ?? 'GET').toUpperCase() === 'PUT';
   const token = anonymous ? getAccessToken() : await sessionCredentials.credential();
   const send = (credential: string | null) => {
     assertCurrent();
@@ -35,7 +40,7 @@ export async function authenticatedFetch(
   };
   let response = await send(token);
   assertCurrent();
-  if (response.status === 401 && !anonymous) {
+  if (response.status === 401 && !anonymous && !isPasswordChange) {
     await response.body?.cancel();
     const fresh = await sessionCredentials.credential(token ?? undefined);
     response = await send(fresh);

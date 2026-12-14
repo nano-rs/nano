@@ -27,6 +27,7 @@ import { AlertTriangle, Bell, CircleCheck, Eye, Search as SearchIcon } from 'luc
 import { useAlertCounts, useAlerts } from '@/hooks/use-api';
 import type { Alert } from '@/lib/api/types';
 import { cn } from '@/lib/utils';
+import { formatUTC } from '@/lib/date-utils';
 import { api } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
@@ -122,10 +123,20 @@ function ageOf(iso?: string): string {
 }
 
 /** Breach figures off a parsed monitor payload. */
-function breachFigures(m: MonitorAlertView): { primary: string; secondary: string } {
+export function breachFigures(m: MonitorAlertView): { primary: string; secondary: string } {
   if (m.kind === 'synthetic') {
+    if (m.status === 'recovered') {
+      return { primary: 'recovered', secondary: `exp ${m.expectedStatus ?? '—'}` };
+    }
     const observed = m.observedStatus && m.observedStatus > 0 ? String(m.observedStatus) : 'down';
     return { primary: observed, secondary: `exp ${m.expectedStatus ?? '—'}` };
+  }
+  if (m.kind === 'slo' && (m.current != null || m.target != null || m.burnRate != null)) {
+    const primary = m.current != null ? `${(m.current * 100).toFixed(2)}%` : '—';
+    const parts: string[] = [];
+    if (m.target != null) parts.push(`target ${(m.target * 100).toFixed(2)}%`);
+    if (m.burnRate != null) parts.push(`${m.burnRate.toFixed(1)}×`);
+    return { primary, secondary: parts.join(' · ') };
   }
   return {
     primary: formatMetricValue(m.value),
@@ -222,12 +233,13 @@ export function AlertsMonitors() {
   const [closeDialog, setCloseDialog] = useState<{ id: string; name?: string } | null>(null);
   const [closeDisposition, setCloseDisposition] = useState<Disposition>('true_positive');
 
-  const { data: counts, refetch: refetchCounts } = useAlertCounts(MONITOR_KINDS);
+  const { data: counts, error: countsError, refetch: refetchCounts } = useAlertCounts(MONITOR_KINDS);
   // The table re-queries when the status filter changes; 'all' fetches the
   // recent slice unfiltered. Bounded by the backend default limit.
   const {
     data: alerts,
     loading,
+    error: alertsError,
     refetch: refetchAlerts,
   } = useAlerts(
     filter === 'all'
@@ -238,7 +250,7 @@ export function AlertsMonitors() {
   const monitors = useMemo(() => (alerts ?? []).map(toMonitor), [alerts]);
   // Active = unhandled, high-urgency alerts. Pulled separately so the banner is
   // stable regardless of the table filter.
-  const { data: activeAlerts, refetch: refetchActive } = useAlerts({
+  const { data: activeAlerts, error: activeError, refetch: refetchActive } = useAlerts({
     status: 'new',
     kinds: MONITOR_KINDS,
     limit: 50,
@@ -317,6 +329,9 @@ export function AlertsMonitors() {
     );
   }, [closeDialog, closeDisposition, runAction]);
 
+  // A failed load is said out loud: never a silent 0 or "No alerts yet".
+  const loadError = alertsError ?? countsError ?? activeError;
+
   const summary = SUMMARY.map((s) => ({
     ...s,
     v:
@@ -347,6 +362,25 @@ export function AlertsMonitors() {
 
   return (
     <div className="flex flex-col gap-3.5">
+      {loadError && (
+        <div
+          role="alert"
+          data-testid="monitor-alerts-error"
+          className="rounded-md border border-destructive/30 bg-destructive/[0.05] px-3 py-2 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 text-destructive shrink-0" strokeWidth={1.5} />
+          <span className="text-[12px] text-foreground">Could not load monitor alerts.</span>
+          <span className="font-mono text-[10.5px] text-muted-foreground truncate">{loadError.message}</span>
+          <div className="flex-1" />
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            className="h-6 px-2 rounded-sm border border-border text-[11px] text-foreground hover:bg-foreground/5"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {/* summary cards */}
       <div className="grid grid-cols-4 gap-2.5">
         {summary.map((s) => {
@@ -382,7 +416,7 @@ export function AlertsMonitors() {
                     : 'text-fg',
                 )}
               >
-                {s.v}
+                {countsError ? '—' : s.v}
               </span>
             </button>
           );
@@ -436,7 +470,7 @@ export function AlertsMonitors() {
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] text-fg font-medium leading-tight truncate">{m.name}</div>
                     {m.labels && <div className="font-mono text-[10.5px] text-fg-2 truncate mt-1" title={m.labels}>{m.labels}</div>}
-                    {m.evaluatedAt && <div className="font-mono text-[10px] text-fg-3 mt-1">Last seen {new Date(m.evaluatedAt).toLocaleString()}</div>}
+                    {m.evaluatedAt && <div className="font-mono text-[10px] text-fg-3 mt-1">Last seen {formatUTC(m.evaluatedAt)}</div>}
                     <div className="flex items-center gap-2 mt-1 text-[10.5px] text-fg-3">
                       <span className={cn('font-mono uppercase tracking-wider', SEV_TONE[m.sev])}>{m.sev}</span>
                       <span className="text-fg-4">·</span>
@@ -495,9 +529,11 @@ export function AlertsMonitors() {
         )}
         {!loading && visibleMonitors.length === 0 && (
           <div className="px-3.5 py-8 text-center text-[12px] text-fg-3">
-            {monitors.length === 0
-              ? `No alerts ${filter === 'all' ? 'yet' : `with status “${filter}”`}.`
-              : 'No monitors match your search.'}
+            {alertsError
+              ? 'Could not load alerts.'
+              : monitors.length === 0
+                ? `No alerts ${filter === 'all' ? 'yet' : `with status “${filter}”`}.`
+                : 'No monitors match your search.'}
           </div>
         )}
 

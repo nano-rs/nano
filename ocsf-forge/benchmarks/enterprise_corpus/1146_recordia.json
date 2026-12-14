@@ -1,0 +1,25 @@
+{
+  "id": "recordia",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Recordia",
+  "description": "Google SecOps [RECORDIA] (JSON) — Recordia compliance call and communications recording audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"ba8b1766-9b8c-469f-a2c8-63a1dbe45155\",\"timestamp\":\"2026-11-15T23:00:05Z\",\"event_type\":\"RECORDING_PLAYBACK\",\"actor_email\":\"a.morgan@corp.example\",\"source_ip\":\"192.0.2.48\",\"channel\":\"Voice\",\"call_id\":\"CALL-88120\",\"action\":\"PLAYBACK\",\"retention_policy\":\"7Yr_MiFID\",\"status\":\"SUCCESS\",\"details\":\"Compliance officer reviewed recorded trading call\"}",
+    "{\"event_id\":\"60ff7931-1fe5-4112-aa59-7963eb7320ea\",\"timestamp\":\"2026-11-16T23:05:18Z\",\"event_type\":\"RECORDING_EXPORT\",\"actor_email\":\"b.patel@corp.example\",\"source_ip\":\"192.0.2.63\",\"channel\":\"Voice\",\"call_id\":\"CALL-88125\",\"action\":\"EXPORT\",\"retention_policy\":\"7Yr_MiFID\",\"status\":\"SUCCESS\",\"details\":\"Exported encrypted WAV for regulatory inquiry\"}",
+    "{\"event_id\":\"5f330579-0d08-42c3-ae94-2b13e126bafe\",\"timestamp\":\"2026-11-17T23:10:31Z\",\"event_type\":\"USER_LOGIN\",\"actor_email\":\"c.rivera@corp.example\",\"source_ip\":\"192.0.2.77\",\"channel\":\"Portal\",\"call_id\":\"NONE\",\"action\":\"LOGIN\",\"retention_policy\":\"N/A\",\"status\":\"SUCCESS\",\"details\":\"SSO authentication succeeded\"}",
+    "{\"event_id\":\"78c57003-1100-4e28-a4b1-671c26395e4e\",\"timestamp\":\"2026-11-18T23:15:44Z\",\"event_type\":\"LEGAL_HOLD_APPLIED\",\"actor_email\":\"d.kim@corp.example\",\"source_ip\":\"192.0.2.91\",\"channel\":\"SMS\",\"call_id\":\"MSG-44019\",\"action\":\"HOLD\",\"retention_policy\":\"LegalHold_2026\",\"status\":\"SUCCESS\",\"details\":\"Applied litigation hold on communications thread\"}",
+    "{\"event_id\":\"29d4d39a-42a7-4d29-a624-6722548275bd\",\"timestamp\":\"2026-11-19T23:20:57Z\",\"event_type\":\"RETENTION_MODIFIED\",\"actor_email\":\"e.vance@corp.example\",\"source_ip\":\"192.0.2.104\",\"channel\":\"Admin\",\"call_id\":\"NONE\",\"action\":\"CONFIG_UPDATE\",\"retention_policy\":\"7Yr_MiFID\",\"status\":\"SUCCESS\",\"details\":\"Verified WORM archive lock status\"}",
+    "{\"event_id\":\"5204eeed-6b21-4b99-a6ea-4c9c7f7c829b\",\"timestamp\":\"2026-11-15T23:25:11Z\",\"event_type\":\"ACCESS_DENIED\",\"actor_email\":\"f.okonkwo@corp.example\",\"source_ip\":\"192.0.2.118\",\"channel\":\"Voice\",\"call_id\":\"CALL-88190\",\"action\":\"PLAYBACK\",\"retention_policy\":\"7Yr_MiFID\",\"status\":\"DENIED\",\"details\":\"User lacks Desk_FixedIncome playback permission\"}",
+    "{\"event_id\":\"c28939b1-68f0-4f47-a73a-ba50b845a3eb\",\"timestamp\":\"2026-11-16T23:30:24Z\",\"event_type\":\"USER_LOGIN_FAILED\",\"actor_email\":\"g.chen@corp.example\",\"source_ip\":\"192.0.2.131\",\"channel\":\"Portal\",\"call_id\":\"NONE\",\"action\":\"LOGIN\",\"retention_policy\":\"N/A\",\"status\":\"FAILURE\",\"details\":\"Invalid MFA verification token\"}"
+  ]
+}

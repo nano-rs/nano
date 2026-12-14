@@ -9,7 +9,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    is_push_capable, route_key, BindableSource, IngestToken, IngestTokenSettings,
+    is_push_capable, route_key, BindableSource, IngestToken, IngestTokenPolicy, IngestTokenSettings,
     InstallTokenMode, TokenFileEntry, MULTIPLEX_ROUTE,
 };
 
@@ -32,9 +32,17 @@ pub struct IngestTokenRepository {
     pool: PgPool,
 }
 
+impl IngestTokenRepository {
+    /// Borrow the underlying PostgreSQL connection pool.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
 /// Token columns plus the bound source (joined by id).
 const TOKEN_SELECT: &str = "SELECT t.id, t.name, t.token_prefix, t.created_at, t.created_by, t.last_used_at,
         t.revoked_at, t.revoked_by, t.source_id, t.source_bound_at, t.request_count, t.rotated_from,
+        t.ingest_mode, t.skip_enrichment, t.skip_pipelines,
         ls.name AS source_name, ls.source_type AS source_transport, ls.match_values AS source_match_values
    FROM ingest_tokens t
    LEFT JOIN log_sources ls ON ls.id = t.source_id";
@@ -77,6 +85,15 @@ fn joined_route(row: &sqlx::postgres::PgRow) -> Result<Option<(String, String)>,
     })
 }
 
+fn row_to_policy(row: &sqlx::postgres::PgRow) -> Result<IngestTokenPolicy, sqlx::Error> {
+    let ingest_mode: String = row.try_get("ingest_mode")?;
+    Ok(IngestTokenPolicy::from_stored(
+        &ingest_mode,
+        row.try_get("skip_enrichment")?,
+        row.try_get("skip_pipelines")?,
+    ))
+}
+
 fn row_to_token(row: &sqlx::postgres::PgRow) -> Result<IngestToken, sqlx::Error> {
     let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at")?;
     let source = joined_route(row)?;
@@ -88,6 +105,7 @@ fn row_to_token(row: &sqlx::postgres::PgRow) -> Result<IngestToken, sqlx::Error>
         "active"
     };
     let (source_name, route_key) = source.unzip();
+    let policy = row_to_policy(row)?;
     Ok(IngestToken {
         credential_id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -105,6 +123,9 @@ fn row_to_token(row: &sqlx::postgres::PgRow) -> Result<IngestToken, sqlx::Error>
         revoked_at,
         revoked_by: row.try_get("revoked_by")?,
         revocable: revoked_at.is_none(),
+        ingest_mode: policy.ingest_mode(),
+        skip_enrichment: policy.skip_enrichment(),
+        skip_pipelines: policy.skip_pipelines(),
     })
 }
 
@@ -188,10 +209,21 @@ impl IngestTokenRepository {
         &self,
         source_id: Uuid,
     ) -> Result<Option<BindableSource>, IngestTokenRepositoryError> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SOURCE_COLUMNS} FROM log_sources WHERE id = $1")))
-            .bind(source_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let mut conn = self.pool.acquire().await?;
+        self.bindable_source_on_conn(&mut conn, source_id).await
+    }
+
+    pub async fn bindable_source_on_conn(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        source_id: Uuid,
+    ) -> Result<Option<BindableSource>, IngestTokenRepositoryError> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SOURCE_COLUMNS} FROM log_sources WHERE id = $1"
+        )))
+        .bind(source_id)
+        .fetch_optional(&mut *conn)
+        .await?;
         Ok(row.as_ref().map(row_to_source).transpose()?.and_then(bindable))
     }
 
@@ -203,12 +235,14 @@ impl IngestTokenRepository {
         token_prefix: &str,
         sha256_hex: &str,
         source_id: Uuid,
+        policy: IngestTokenPolicy,
         created_by: Option<Uuid>,
     ) -> Result<IngestToken, IngestTokenRepositoryError> {
         let id: Uuid = sqlx::query_scalar(
             "INSERT INTO ingest_tokens
-                (name, token_prefix, token_sha256, created_by, source_id, source_bound_at, source_bound_by)
-             VALUES ($1, $2, $3, $4, $5, NOW(), $4)
+                (name, token_prefix, token_sha256, created_by, source_id, source_bound_at, source_bound_by,
+                 ingest_mode, skip_enrichment, skip_pipelines)
+             VALUES ($1, $2, $3, $4, $5, NOW(), $4, $6, $7, $8)
              RETURNING id",
         )
         .bind(name)
@@ -216,6 +250,9 @@ impl IngestTokenRepository {
         .bind(sha256_hex)
         .bind(created_by)
         .bind(source_id)
+        .bind(policy.ingest_mode().as_str())
+        .bind(policy.skip_enrichment())
+        .bind(policy.skip_pipelines())
         .fetch_one(&self.pool)
         .await
         .map_err(|error| duplicate_name(error, name))?;
@@ -224,8 +261,8 @@ impl IngestTokenRepository {
             .ok_or(IngestTokenRepositoryError::Database(sqlx::Error::RowNotFound))
     }
 
-    /// Rotation phase 1: inserts a pending replacement with the same name
-    /// and source (`rotated_from` = `id`). The old token stays active. `None`
+    /// Rotation phase 1: inserts a pending replacement with the same name,
+    /// source and ingest policy (`rotated_from` = `id`). The old token stays active. `None`
     /// when the token is not active and bound, or a rotation is already pending.
     pub async fn rotate_begin(
         &self,
@@ -237,8 +274,10 @@ impl IngestTokenRepository {
         let new_id: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO ingest_tokens
                 (name, token_prefix, token_sha256, created_by, source_id, source_bound_at,
-                 source_bound_by, rotated_from, rotation_pending)
-             SELECT t.name, $2, $3, $4, t.source_id, NOW(), $4, t.id, TRUE
+                 source_bound_by, rotated_from, rotation_pending,
+                 ingest_mode, skip_enrichment, skip_pipelines)
+             SELECT t.name, $2, $3, $4, t.source_id, NOW(), $4, t.id, TRUE,
+                    t.ingest_mode, t.skip_enrichment, t.skip_pipelines
                FROM ingest_tokens t
               WHERE t.id = $1 AND t.revoked_at IS NULL AND NOT t.rotation_pending
                 AND t.source_id IS NOT NULL
@@ -267,14 +306,19 @@ impl IngestTokenRepository {
         actor: Option<Uuid>,
     ) -> Result<Option<(IngestToken, IngestToken)>, IngestTokenRepositoryError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let old_revoked = sqlx::query(
             "UPDATE ingest_tokens SET revoked_at = NOW(), revoked_by = $2
-              WHERE id = $1 AND revoked_at IS NULL",
+              WHERE id = $1 AND revoked_at IS NULL AND NOT rotation_pending",
         )
         .bind(old_id)
         .bind(actor)
         .execute(&mut *tx)
         .await?;
+        // Carbon-34 P1-1: if the old token was concurrently revoked before commit, abort
+        // instead of activating the pending replacement and resurrecting access.
+        if old_revoked.rows_affected() == 0 {
+            return Ok(None);
+        }
         let activated = sqlx::query(
             "UPDATE ingest_tokens SET rotation_pending = FALSE
               WHERE id = $1 AND rotated_from = $2 AND rotation_pending AND revoked_at IS NULL",
@@ -353,17 +397,27 @@ impl IngestTokenRepository {
         id: Uuid,
         revoked_by: Option<Uuid>,
     ) -> Result<Option<IngestToken>, IngestTokenRepositoryError> {
+        let mut tx = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE ingest_tokens SET revoked_at = NOW(), revoked_by = $2
              WHERE id = $1 AND revoked_at IS NULL AND NOT rotation_pending",
         )
         .bind(id)
         .bind(revoked_by)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {
             return Ok(None);
         }
+        // Carbon-34 P1-1: remove any in-flight pending rotation row atomically so a concurrent
+        // rotate_commit cannot outlive a revoke.
+        sqlx::query(
+            "DELETE FROM ingest_tokens WHERE rotated_from = $1 AND rotation_pending",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         self.get(id).await
     }
 
@@ -396,15 +450,24 @@ impl IngestTokenRepository {
     /// still receive pushed events, each with that source's route key. An
     /// unbound token is not listed, so Vector refuses it.
     pub async fn active_entries(&self) -> Result<Vec<TokenFileEntry>, IngestTokenRepositoryError> {
+        let mut conn = self.pool.acquire().await?;
+        self.active_entries_on_conn(&mut conn).await
+    }
+
+    pub async fn active_entries_on_conn(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Vec<TokenFileEntry>, IngestTokenRepositoryError> {
         let rows = sqlx::query(
-            "SELECT t.id, t.token_sha256, ls.name AS source_name, ls.source_type AS source_transport,
+            "SELECT t.id, t.token_sha256, t.ingest_mode, t.skip_enrichment, t.skip_pipelines,
+                    ls.name AS source_name, ls.source_type AS source_transport,
                     ls.match_values AS source_match_values
                FROM ingest_tokens t
                JOIN log_sources ls ON ls.id = t.source_id
               WHERE t.revoked_at IS NULL
               ORDER BY t.id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         let mut entries = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -413,6 +476,7 @@ impl IngestTokenRepository {
                     id: row.try_get("id")?,
                     sha256: row.try_get("token_sha256")?,
                     route,
+                    policy: row_to_policy(row)?,
                 });
             }
         }
@@ -420,10 +484,18 @@ impl IngestTokenRepository {
     }
 
     pub async fn settings(&self) -> Result<IngestTokenSettings, IngestTokenRepositoryError> {
+        let mut conn = self.pool.acquire().await?;
+        self.settings_on_conn(&mut conn).await
+    }
+
+    pub async fn settings_on_conn(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<IngestTokenSettings, IngestTokenRepositoryError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {SETTINGS_COLUMNS} FROM ingest_token_settings WHERE singleton"
         )))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
         Ok(match row {
             Some(row) => row_to_settings(&row)?,

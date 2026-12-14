@@ -1,0 +1,22 @@
+{
+  "id": "nozomi_guardian_cef",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Nozomi Guardian CEF",
+  "description": "Enterprise databases storage mainframe ot telemetry (CEF) for Nozomi Guardian CEF [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 nozomi-g-01 CEF:0|Nozomi Networks|N2OS|24.1|SIGN:MODBUS-FC06|Modbus Single Register Write Anomaly|8|rt=Nov 28 2026 14:22:01 src=10.30.2.15 spt=52110 dst=10.30.50.10 dpt=502 proto=TCP app=modbus act=Alert cs1Label=Zone cs1=OT-Level1 cs2Label=MitreAttack cs2=T0855 msg=Unscheduled register write to turbine PLC",
+    "<131>Nov 28 14:22:06 nozomi-g-01 CEF:0|Nozomi Networks|N2OS|24.1|SIGN:S7-STOP-CPU|S7comm Stop PLC CPU Command|10|rt=Nov 28 2026 14:22:06 src=10.20.8.41 spt=50100 dst=10.30.50.12 dpt=102 proto=TCP app=s7comm act=Alert cs1Label=Zone cs1=OT-Level1 cs2Label=MitreAttack cs2=T0816 msg=CPU stop command sent from IT workstation",
+    "<132>Nov 28 14:22:11 nozomi-g-01 CEF:0|Nozomi Networks|N2OS|24.1|VI:NEW-NODE|New OT Asset Discovered|6|rt=Nov 28 2026 14:22:11 src=10.30.50.99 dst=10.30.50.10 proto=ARP app=arp act=Alert cs1Label=Zone cs1=OT-Level1 cs2Label=MitreAttack cs2=T0846 msg=Unapproved laptop connected to substation switch",
+    "<131>Nov 28 14:22:16 nozomi-g-01 CEF:0|Nozomi Networks|N2OS|24.1|SIGN:IEC104-INTERROGATION|IEC 60870-5-104 Unauthorized Control Command|9|rt=Nov 28 2026 14:22:16 src=10.30.2.20 spt=54120 dst=10.30.50.18 dpt=2404 proto=TCP app=iec104 act=Alert cs1Label=Zone cs1=OT-Substation cs2Label=MitreAttack cs2=T0831 msg=Breaker open command outside maintenance window",
+    "<132>Nov 28 14:22:21 nozomi-g-01 CEF:0|Nozomi Networks|N2OS|24.1|SIGN:BACNET-REINIT|BACnet Reinitialize Device Command|8|rt=Nov 28 2026 14:22:21 src=10.30.2.25 spt=47808 dst=10.30.50.30 dpt=47808 proto=UDP app=bacnet act=Alert cs1Label=Zone cs1=BMS-HVAC cs2Label=MitreAttack cs2=T0816 msg=HVAC controller warmstart issued",
+    "<132>Nov 28 14:22:26 nozomi-g-01 CEF:0|Nozomi Networks|N2OS|24.1|SIGN:ARP-SPOOF|ARP Spoofing Detected on OT VLAN|9|rt=Nov 28 2026 14:22:26 src=10.30.50.99 dst=10.30.50.1 proto=ARP app=arp act=Alert cs1Label=Zone cs1=OT-Level1 cs2Label=MitreAttack cs2=T0830 msg=MAC conflict detected for gateway IP 10.30.50.1"
+  ]
+}

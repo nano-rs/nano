@@ -1,0 +1,26 @@
+{
+  "id": "ibm_security_verify",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "IBM Security Verify",
+  "description": "Google SecOps [IBM_SECURITY_VERIFY] (SYSLOG,SYSLOG+XML) — IBM Security Verify syslog-wrapped CommonBaseEvent XML authentication and access audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 04:05:10 verify-gw01.corp.internal IBMSecurityVerify: <CommonBaseEvent creationTime=\"2026-11-15T04:05:10.412Z\" severity=\"30\" msg=\"Authentication succeeded\"><sourceComponentId component=\"VerifyAccess\" location=\"verify-gw01.corp.internal\"/><extendedDataElements name=\"eventType\" value=\"authentication\"/><extendedDataElements name=\"username\" value=\"d.kim@corp.example\"/><extendedDataElements name=\"srcIp\" value=\"198.51.100.22\"/><extendedDataElements name=\"result\" value=\"success\"/><extendedDataElements name=\"authMethod\" value=\"FIDO2\"/><extendedDataElements name=\"application\" value=\"Workday-SSO\"/></CommonBaseEvent>",
+    "<134>Nov 15 04:12:41 verify-gw01.corp.internal IBMSecurityVerify: <CommonBaseEvent creationTime=\"2026-11-15T04:12:41.108Z\" severity=\"50\" msg=\"Authentication failed - invalid MFA token\"><sourceComponentId component=\"VerifyAccess\" location=\"verify-gw01.corp.internal\"/><extendedDataElements name=\"eventType\" value=\"authentication\"/><extendedDataElements name=\"username\" value=\"j.miller@corp.example\"/><extendedDataElements name=\"srcIp\" value=\"203.0.113.94\"/><extendedDataElements name=\"result\" value=\"failure\"/><extendedDataElements name=\"authMethod\" value=\"TOTP\"/><extendedDataElements name=\"application\" value=\"VPN-Gateway\"/></CommonBaseEvent>",
+    "<134>Nov 15 04:20:19 verify-gw01.corp.internal IBMSecurityVerify: <CommonBaseEvent creationTime=\"2026-11-15T04:20:19.882Z\" severity=\"60\" msg=\"Adaptive risk policy blocked high-risk login\"><sourceComponentId component=\"VerifyAccess\" location=\"verify-gw01.corp.internal\"/><extendedDataElements name=\"eventType\" value=\"risk_assessment\"/><extendedDataElements name=\"username\" value=\"a.patel@corp.example\"/><extendedDataElements name=\"srcIp\" value=\"198.51.100.188\"/><extendedDataElements name=\"result\" value=\"denied\"/><extendedDataElements name=\"authMethod\" value=\"Password+Push\"/><extendedDataElements name=\"application\" value=\"SAP-Fiori\"/></CommonBaseEvent>",
+    "<134>Nov 15 04:28:05 verify-gw01.corp.internal IBMSecurityVerify: <CommonBaseEvent creationTime=\"2026-11-15T04:28:05.319Z\" severity=\"40\" msg=\"Privileged group membership modified\"><sourceComponentId component=\"VerifyAccess\" location=\"verify-gw01.corp.internal\"/><extendedDataElements name=\"eventType\" value=\"user_management\"/><extendedDataElements name=\"username\" value=\"sec.admin@corp.example\"/><extendedDataElements name=\"srcIp\" value=\"10.10.2.14\"/><extendedDataElements name=\"result\" value=\"success\"/><extendedDataElements name=\"authMethod\" value=\"OIDC\"/><extendedDataElements name=\"application\" value=\"VerifyAdminConsole\"/></CommonBaseEvent>",
+    "<134>Nov 15 04:36:44 verify-gw01.corp.internal IBMSecurityVerify: <CommonBaseEvent creationTime=\"2026-11-15T04:36:44.602Z\" severity=\"30\" msg=\"Password reset completed via self-service\"><sourceComponentId component=\"VerifyAccess\" location=\"verify-gw01.corp.internal\"/><extendedDataElements name=\"eventType\" value=\"password_change\"/><extendedDataElements name=\"username\" value=\"k.brooks@corp.example\"/><extendedDataElements name=\"srcIp\" value=\"198.51.100.39\"/><extendedDataElements name=\"result\" value=\"success\"/><extendedDataElements name=\"authMethod\" value=\"SMS-OTP\"/><extendedDataElements name=\"application\" value=\"SelfServicePortal\"/></CommonBaseEvent>",
+    "<134>Nov 15 04:45:12 verify-gw01.corp.internal IBMSecurityVerify: <CommonBaseEvent creationTime=\"2026-11-15T04:45:12.011Z\" severity=\"50\" msg=\"Endpoint device posture check non-compliant\"><sourceComponentId component=\"VerifyAccess\" location=\"verify-gw01.corp.internal\"/><extendedDataElements name=\"eventType\" value=\"device_trust\"/><extendedDataElements name=\"username\" value=\"m.chen@corp.example\"/><extendedDataElements name=\"srcIp\" value=\"198.51.100.74\"/><extendedDataElements name=\"result\" value=\"denied\"/><extendedDataElements name=\"authMethod\" value=\"DeviceCert\"/><extendedDataElements name=\"application\" value=\"GitLab-Enterprise\"/></CommonBaseEvent>",
+    "<134>Nov 15 04:53:29 verify-gw01.corp.internal IBMSecurityVerify: <CommonBaseEvent creationTime=\"2026-11-15T04:53:29.740Z\" severity=\"30\" msg=\"OAuth2 access token issued\"><sourceComponentId component=\"VerifyAccess\" location=\"verify-gw01.corp.internal\"/><extendedDataElements name=\"eventType\" value=\"sso_token\"/><extendedDataElements name=\"username\" value=\"svc.ci@corp.example\"/><extendedDataElements name=\"srcIp\" value=\"10.31.4.20\"/><extendedDataElements name=\"result\" value=\"success\"/><extendedDataElements name=\"authMethod\" value=\"ClientCredentials\"/><extendedDataElements name=\"application\" value=\"ArtifactAPI\"/></CommonBaseEvent>"
+  ]
+}

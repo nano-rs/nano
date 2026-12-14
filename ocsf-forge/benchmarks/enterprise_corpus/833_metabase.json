@@ -1,0 +1,25 @@
+{
+  "id": "metabase",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Metabase",
+  "description": "Google SecOps [METABASE] (JSON) — Metabase Enterprise JSON query execution, export, and audit events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T09:42:00Z\",\"event\":\"query_executed\",\"user_email\":\"alice@corp.example\",\"user_id\":40,\"source_ip\":\"10.14.2.11\",\"database_name\":\"prod_analytics\",\"card_id\":810,\"card_name\":\"Customer Billing Summary\",\"rows_returned\":1450,\"duration_ms\":312,\"context\":\"question\",\"status\":\"success\"}",
+    "{\"timestamp\":\"2026-11-15T09:46:00Z\",\"event\":\"export_csv\",\"user_email\":\"bob@corp.example\",\"user_id\":41,\"source_ip\":\"10.14.2.12\",\"database_name\":\"prod_analytics\",\"card_id\":811,\"card_name\":\"Q4 Revenue Breakdown\",\"rows_returned\":8200,\"duration_ms\":940,\"context\":\"csv-download\",\"status\":\"success\"}",
+    "{\"timestamp\":\"2026-11-15T09:50:00Z\",\"event\":\"dashboard_viewed\",\"user_email\":\"carol@corp.example\",\"user_id\":42,\"source_ip\":\"10.14.2.13\",\"database_name\":\"prod_analytics\",\"card_id\":812,\"card_name\":\"Executive KPIs\",\"rows_returned\":120,\"duration_ms\":88,\"context\":\"dashboard\",\"status\":\"success\"}",
+    "{\"timestamp\":\"2026-11-15T09:54:00Z\",\"event\":\"query_executed\",\"user_email\":\"dave@corp.example\",\"user_id\":43,\"source_ip\":\"10.14.2.14\",\"database_name\":\"hr_warehouse\",\"card_id\":813,\"card_name\":\"Headcount by Dept\",\"rows_returned\":410,\"duration_ms\":145,\"context\":\"ad-hoc\",\"status\":\"success\"}",
+    "{\"timestamp\":\"2026-11-15T09:58:00Z\",\"event\":\"permission_updated\",\"user_email\":\"eve@corp.example\",\"user_id\":44,\"source_ip\":\"10.14.2.15\",\"database_name\":\"prod_analytics\",\"card_id\":814,\"card_name\":\"Finance Group Access\",\"rows_returned\":0,\"duration_ms\":22,\"context\":\"admin\",\"status\":\"success\"}",
+    "{\"timestamp\":\"2026-11-15T10:02:00Z\",\"event\":\"login_failed\",\"user_email\":\"frank@corp.example\",\"user_id\":45,\"source_ip\":\"10.14.2.16\",\"database_name\":\"metabase_app\",\"card_id\":815,\"card_name\":\"Web Login\",\"rows_returned\":0,\"duration_ms\":14,\"context\":\"auth\",\"status\":\"failure\"}",
+    "{\"timestamp\":\"2026-11-15T10:06:00Z\",\"event\":\"export_xlsx\",\"user_email\":\"grace@corp.example\",\"user_id\":46,\"source_ip\":\"10.14.2.17\",\"database_name\":\"finance_db\",\"card_id\":816,\"card_name\":\"Vendor Payments\",\"rows_returned\":3200,\"duration_ms\":610,\"context\":\"xlsx-download\",\"status\":\"success\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "cybereason_edr_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Cybereason EDR",
+  "description": "Google SecOps [CYBEREASON_EDR] (JSON) — Cybereason EDR MalOp detection and endpoint threat JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"malopGuid\":\"11.44101001\",\"creationTime\":1795875721000,\"displayName\":\"Credential Dumping via LSASS Access\",\"severity\":\"HIGH\",\"malopDetectionType\":\"MALOP\",\"rootCauseElementName\":\"powershell.exe\",\"src_ip\":\"10.20.2.25\",\"hostname\":\"WKSTN-DAVE04\",\"user\":\"CORP\\\\dave\",\"decisionFeature\":\"Malicious.LsassMemoryRead\",\"status\":\"ACTIVE\"}",
+    "{\"malopGuid\":\"11.44101002\",\"creationTime\":1795875727000,\"displayName\":\"Ransomware Mass File Encryption\",\"severity\":\"CRITICAL\",\"malopDetectionType\":\"MALOP\",\"rootCauseElementName\":\"encryptor.exe\",\"src_ip\":\"10.20.8.41\",\"hostname\":\"WKSTN-EVE05\",\"user\":\"CORP\\\\eve\",\"decisionFeature\":\"Malicious.RansomwareBehavior\",\"status\":\"SUSPENDED\"}",
+    "{\"malopGuid\":\"11.44101003\",\"creationTime\":1795875733000,\"displayName\":\"Suspicious PowerShell Download Cradle\",\"severity\":\"HIGH\",\"malopDetectionType\":\"MALOP\",\"rootCauseElementName\":\"powershell.exe\",\"src_ip\":\"10.20.2.21\",\"hostname\":\"WKSTN-BOB02\",\"user\":\"CORP\\\\bob\",\"decisionFeature\":\"Malicious.EncodedPowerShell\",\"status\":\"ACTIVE\"}",
+    "{\"malopGuid\":\"11.44101004\",\"creationTime\":1795875739000,\"displayName\":\"Cobalt Strike Beacon Process Injection\",\"severity\":\"CRITICAL\",\"malopDetectionType\":\"MALOP\",\"rootCauseElementName\":\"rundll32.exe\",\"src_ip\":\"10.20.3.12\",\"hostname\":\"SRV-APP-02\",\"user\":\"CORP\\\\svc_web\",\"decisionFeature\":\"Malicious.RemoteThreadInjection\",\"status\":\"ACTIVE\"}",
+    "{\"malopGuid\":\"11.44101005\",\"creationTime\":1795875745000,\"displayName\":\"Lateral Movement via WMI Execution\",\"severity\":\"HIGH\",\"malopDetectionType\":\"MALOP\",\"rootCauseElementName\":\"wmiprvse.exe\",\"src_ip\":\"10.20.8.41\",\"hostname\":\"SRV-DB-01\",\"user\":\"CORP\\\\adm_eve\",\"decisionFeature\":\"Malicious.WmiRemoteExec\",\"status\":\"ACTIVE\"}",
+    "{\"malopGuid\":\"11.44101006\",\"creationTime\":1795875751000,\"displayName\":\"Scheduled Task Persistence Created\",\"severity\":\"MEDIUM\",\"malopDetectionType\":\"MALOP\",\"rootCauseElementName\":\"schtasks.exe\",\"src_ip\":\"10.20.1.18\",\"hostname\":\"WKSTN-CAROL03\",\"user\":\"CORP\\\\carol\",\"decisionFeature\":\"Suspicious.ScheduledTask\",\"status\":\"OPEN\"}",
+    "{\"malopGuid\":\"11.44101007\",\"creationTime\":1795875758000,\"displayName\":\"Linux Cryptominer Execution\",\"severity\":\"HIGH\",\"malopDetectionType\":\"MALOP\",\"rootCauseElementName\":\"xmrig\",\"src_ip\":\"10.20.30.14\",\"hostname\":\"K8S-NODE-04\",\"user\":\"root\",\"decisionFeature\":\"Malicious.CryptoMiner\",\"status\":\"PREVENTED\"}"
+  ]
+}

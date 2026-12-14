@@ -1,0 +1,24 @@
+{
+  "id": "tanium_patch",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Tanium Patch",
+  "description": "Google SecOps [TANIUM_PATCH] (JSON) — Tanium Patch applicability, missing security updates, and deployment state JSON records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5004,
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"Computer Name\":\"WKS-ENG-082.corp.internal\",\"IP Address\":\"10.20.8.82\",\"Operating System\":\"Windows 11 Enterprise\",\"Patch Title\":\"2026-11 Cumulative Update for Windows 11 24H2 (KB5046617)\",\"KB Article\":\"KB5046617\",\"Severity\":\"Critical\",\"Category\":\"Security Updates\",\"Install Status\":\"Missing\",\"Deployment Name\":\"Corp-Nov2026-Ring1\",\"Release Date\":\"2026-11-10T18:00:00Z\",\"Scan Timestamp\":\"2026-11-17T21:00:00Z\",\"CVEs\":[\"CVE-2026-21504\",\"CVE-2026-21509\"],\"Reboot Required\":true}",
+    "{\"Computer Name\":\"SRV-APP-04.corp.internal\",\"IP Address\":\"10.30.4.14\",\"Operating System\":\"Windows Server 2022\",\"Patch Title\":\"2026-11 Cumulative Update for Windows Server 2022 (KB5046616)\",\"KB Article\":\"KB5046616\",\"Severity\":\"Critical\",\"Category\":\"Security Updates\",\"Install Status\":\"Installed\",\"Deployment Name\":\"Corp-Nov2026-Ring1\",\"Release Date\":\"2026-11-10T18:00:00Z\",\"Scan Timestamp\":\"2026-11-17T21:05:00Z\",\"CVEs\":[\"CVE-2026-21501\"],\"Reboot Required\":false}",
+    "{\"Computer Name\":\"prod-web-01.corp.internal\",\"IP Address\":\"10.31.1.11\",\"Operating System\":\"Ubuntu 24.04.1 LTS\",\"Patch Title\":\"USN-7120-1: OpenSSL Security Update 3.0.16\",\"KB Article\":\"USN-7120-1\",\"Severity\":\"Critical\",\"Category\":\"Security Updates\",\"Install Status\":\"Missing\",\"Deployment Name\":\"Corp-Nov2026-Ring1\",\"Release Date\":\"2026-11-10T18:00:00Z\",\"Scan Timestamp\":\"2026-11-17T21:10:00Z\",\"CVEs\":[\"CVE-2026-21890\"],\"Reboot Required\":true}",
+    "{\"Computer Name\":\"SRV-DB-02.corp.internal\",\"IP Address\":\"10.32.2.12\",\"Operating System\":\"Red Hat Enterprise Linux 9.4\",\"Patch Title\":\"RHSA-2026:9841: kernel security update\",\"KB Article\":\"RHSA-2026:9841\",\"Severity\":\"Important\",\"Category\":\"Security Updates\",\"Install Status\":\"Pending Reboot\",\"Deployment Name\":\"Corp-Nov2026-Ring1\",\"Release Date\":\"2026-11-10T18:00:00Z\",\"Scan Timestamp\":\"2026-11-17T21:15:00Z\",\"CVEs\":[\"CVE-2026-21422\"],\"Reboot Required\":true}",
+    "{\"Computer Name\":\"DC01.corp.internal\",\"IP Address\":\"10.10.1.10\",\"Operating System\":\"Windows Server 2022\",\"Patch Title\":\"2026-11 Servicing Stack Update (KB5046616)\",\"KB Article\":\"KB5046616\",\"Severity\":\"Critical\",\"Category\":\"Security Updates\",\"Install Status\":\"Installed\",\"Deployment Name\":\"Corp-Nov2026-Ring1\",\"Release Date\":\"2026-11-10T18:00:00Z\",\"Scan Timestamp\":\"2026-11-17T21:20:00Z\",\"CVEs\":[\"CVE-2026-21504\"],\"Reboot Required\":false}",
+    "{\"Computer Name\":\"WKS-FIN-019.corp.internal\",\"IP Address\":\"10.24.1.19\",\"Operating System\":\"Windows 11 Enterprise\",\"Patch Title\":\"Microsoft Edge Security Update 131.0.2903.51\",\"KB Article\":\"EDGE-131.0.2903\",\"Severity\":\"Important\",\"Category\":\"Security Updates\",\"Install Status\":\"Missing\",\"Deployment Name\":\"Corp-Nov2026-Ring1\",\"Release Date\":\"2026-11-10T18:00:00Z\",\"Scan Timestamp\":\"2026-11-17T21:25:00Z\",\"CVEs\":[\"CVE-2026-22211\"],\"Reboot Required\":false}",
+    "{\"Computer Name\":\"prod-bastion-01.corp.internal\",\"IP Address\":\"10.10.9.11\",\"Operating System\":\"Red Hat Enterprise Linux 9.4\",\"Patch Title\":\"RHSA-2026:9902: openssh security update\",\"KB Article\":\"RHSA-2026:9902\",\"Severity\":\"Critical\",\"Category\":\"Security Updates\",\"Install Status\":\"Missing\",\"Deployment Name\":\"Corp-Nov2026-Ring1\",\"Release Date\":\"2026-11-10T18:00:00Z\",\"Scan Timestamp\":\"2026-11-17T21:30:00Z\",\"CVEs\":[\"CVE-2026-20612\"],\"Reboot Required\":false}"
+  ]
+}

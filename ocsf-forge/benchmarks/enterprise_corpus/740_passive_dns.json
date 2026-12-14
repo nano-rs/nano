@@ -1,0 +1,23 @@
+{
+  "id": "passive_dns",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Passive DNS",
+  "description": "Google SecOps [PASSIVE_DNS] (JSON) — Passive DNS Common Output Format (COF) JSON RRset observations",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "{\"rrname\": \"login.cloud-cdn.example.\", \"rrtype\": \"A\", \"rdata\": [\"198.51.100.77\"], \"bailiwick\": \"cloud-cdn.example.\", \"count\": 142, \"time_first\": 1794732901, \"time_last\": 1794733501, \"sensor_ip\": \"10.10.0.25\", \"client_ip\": \"10.10.4.88\", \"rcode\": \"NOERROR\"}",
+    "{\"rrname\": \"api.analytics.example.\", \"rrtype\": \"AAAA\", \"rdata\": [\"2001:db8:5::20\"], \"bailiwick\": \"analytics.example.\", \"count\": 58, \"time_first\": 1794732924, \"time_last\": 1794733524, \"sensor_ip\": \"10.10.0.25\", \"client_ip\": \"10.10.4.91\", \"rcode\": \"NOERROR\"}",
+    "{\"rrname\": \"stage-drop.bad.example.\", \"rrtype\": \"A\", \"rdata\": [\"192.0.2.144\"], \"bailiwick\": \"bad.example.\", \"count\": 7, \"time_first\": 1794732972, \"time_last\": 1794733572, \"sensor_ip\": \"10.10.0.25\", \"client_ip\": \"10.10.5.12\", \"rcode\": \"NOERROR\"}",
+    "{\"rrname\": \"mx.partner.example.\", \"rrtype\": \"MX\", \"rdata\": [\"10 mail1.partner.example.\"], \"bailiwick\": \"partner.example.\", \"count\": 312, \"time_first\": 1794733008, \"time_last\": 1794733608, \"sensor_ip\": \"10.10.0.25\", \"client_ip\": \"10.10.2.15\", \"rcode\": \"NOERROR\"}",
+    "{\"rrname\": \"verify.saas-app.example.\", \"rrtype\": \"TXT\", \"rdata\": [\"v=spf1 ip4:203.0.113.0/24 -all\"], \"bailiwick\": \"saas-app.example.\", \"count\": 25, \"time_first\": 1794733039, \"time_last\": 1794733639, \"sensor_ip\": \"10.10.0.25\", \"client_ip\": \"10.10.6.40\", \"rcode\": \"NOERROR\"}",
+    "{\"rrname\": \"ghost-node.unknown.example.\", \"rrtype\": \"A\", \"rdata\": [], \"bailiwick\": \"unknown.example.\", \"count\": 4, \"time_first\": 1794733083, \"time_last\": 1794733683, \"sensor_ip\": \"10.10.0.25\", \"client_ip\": \"10.10.7.19\", \"rcode\": \"NXDOMAIN\"}",
+    "{\"rrname\": \"cdn-eu.assets.example.\", \"rrtype\": \"CNAME\", \"rdata\": [\"edge-eu.cdn-host.example.\"], \"bailiwick\": \"assets.example.\", \"count\": 890, \"time_first\": 1794733121, \"time_last\": 1794733721, \"sensor_ip\": \"10.10.0.25\", \"client_ip\": \"10.10.3.22\", \"rcode\": \"NOERROR\"}"
+  ]
+}

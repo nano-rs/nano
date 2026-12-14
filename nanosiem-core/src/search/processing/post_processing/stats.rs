@@ -32,17 +32,78 @@ const PREVALENCE_FIELDS_TO_PRESERVE: &[(&str, AggFunc)] = &[
 ];
 
 /// Default cap on post-processing group count to prevent OOM from high-cardinality GROUP BY
+#[allow(dead_code)]
 const DEFAULT_MAX_POST_PROCESSING_GROUPS: usize = 1_000_000;
+/// Default maximum items per group for `values()` and `list()` (matches `SearchQueryLimitsConfig`).
+pub const DEFAULT_MAX_GROUP_ARRAY_SIZE: usize = 100;
+/// Maximum byte length of a single `values()` / `list()` cell (`16 KiB`).
+pub const MAX_VALUES_LIST_CELL_BYTES: usize = 16 * 1024;
+/// Maximum cumulative byte budget for `values()` / `list()` outputs across a single stage (`64 MiB`).
+pub const MAX_VALUES_LIST_STAGE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Apply stats aggregation with a configurable group limit
+#[inline]
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Apply stats aggregation with a configurable group limit and default array cap (`100`).
+#[allow(dead_code)]
 pub fn apply_stats_post_processing_with_limit(
     results: &[serde_json::Value],
     aggregations: &[Aggregation],
     group_by: Option<&Vec<String>>,
     max_groups: usize,
 ) -> Result<(Vec<serde_json::Value>, bool), SearchError> {
+    apply_stats_post_processing_with_limits(
+        results,
+        aggregations,
+        group_by,
+        max_groups,
+        DEFAULT_MAX_GROUP_ARRAY_SIZE,
+    )
+}
+
+/// Apply stats aggregation with configurable group and `values()`/`list()` array limits plus
+/// `16 KiB`/cell and `64 MiB`/stage byte caps.
+pub fn apply_stats_post_processing_with_limits(
+    results: &[serde_json::Value],
+    aggregations: &[Aggregation],
+    group_by: Option<&Vec<String>>,
+    max_groups: usize,
+    max_group_array_size: usize,
+) -> Result<(Vec<serde_json::Value>, bool), SearchError> {
+    apply_stats_post_processing_with_budgets(
+        results,
+        aggregations,
+        group_by,
+        max_groups,
+        max_group_array_size,
+        MAX_VALUES_LIST_CELL_BYTES,
+        MAX_VALUES_LIST_STAGE_BYTES,
+    )
+}
+
+fn apply_stats_post_processing_with_budgets(
+    results: &[serde_json::Value],
+    aggregations: &[Aggregation],
+    group_by: Option<&Vec<String>>,
+    max_groups: usize,
+    max_group_array_size: usize,
+    max_cell_bytes: usize,
+    max_stage_bytes: usize,
+) -> Result<(Vec<serde_json::Value>, bool), SearchError> {
     use std::collections::HashMap;
     use std::collections::HashSet;
+
+    let max_groups = max_groups.max(1);
+    let max_group_array_size = max_group_array_size.max(1);
 
     // Check which prevalence fields exist in the input data
     let prevalence_fields_present: HashSet<&str> = if let Some(first_row) = results.first() {
@@ -144,7 +205,8 @@ pub fn apply_stats_post_processing_with_limit(
     }
 
     // Compute aggregations for each group
-    let mut output = Vec::new();
+    let mut stage_bytes_remaining = max_stage_bytes;
+    let mut output = Vec::with_capacity(groups.len());
     for (_key, (field_values, rows)) in groups {
         let mut result_obj = serde_json::Map::new();
 
@@ -159,13 +221,27 @@ pub fn apply_stats_post_processing_with_limit(
 
         // Compute each explicit aggregation
         for agg in aggregations {
-            let agg_value = compute_aggregation(&rows, agg);
+            let agg_value = compute_aggregation_with_budgets(
+                &rows,
+                agg,
+                max_group_array_size,
+                max_cell_bytes,
+                &mut stage_bytes_remaining,
+                max_stage_bytes,
+            )?;
             result_obj.insert(agg.output_alias(), agg_value);
         }
 
         // Compute auto-added prevalence aggregations
         for agg in &auto_prevalence_aggs {
-            let agg_value = compute_aggregation(&rows, agg);
+            let agg_value = compute_aggregation_with_budgets(
+                &rows,
+                agg,
+                max_group_array_size,
+                max_cell_bytes,
+                &mut stage_bytes_remaining,
+                max_stage_bytes,
+            )?;
             if let Some(output_name) = &agg.alias {
                 result_obj.insert(output_name.clone(), agg_value);
             }
@@ -185,7 +261,29 @@ pub fn apply_stats_post_processing_with_limit(
 ///
 /// # Returns
 /// * `serde_json::Value` - The aggregated value
+#[allow(dead_code)]
 pub fn compute_aggregation(rows: &[&serde_json::Value], agg: &Aggregation) -> serde_json::Value {
+    let mut stage_remaining = MAX_VALUES_LIST_STAGE_BYTES;
+    compute_aggregation_with_budgets(
+        rows,
+        agg,
+        DEFAULT_MAX_GROUP_ARRAY_SIZE,
+        MAX_VALUES_LIST_CELL_BYTES,
+        &mut stage_remaining,
+        MAX_VALUES_LIST_STAGE_BYTES,
+    )
+    .unwrap_or(serde_json::Value::Null)
+}
+
+fn compute_aggregation_with_budgets(
+    rows: &[&serde_json::Value],
+    agg: &Aggregation,
+    max_group_array_size: usize,
+    max_cell_bytes: usize,
+    stage_bytes_remaining: &mut usize,
+    max_stage_bytes: usize,
+) -> Result<serde_json::Value, SearchError> {
+    let max_group_array_size = max_group_array_size.max(1);
     // NAN-2361: honour CONDITIONAL aggregation (`func(eval(<predicate>))`).
     //
     // The parser builds these as `Aggregation.condition` and the ClickHouse
@@ -240,7 +338,7 @@ pub fn compute_aggregation(rows: &[&serde_json::Value], agg: &Aggregation) -> se
             &filtered
         }
     };
-    match &agg.func {
+    let value = match &agg.func {
         AggFunc::Count => serde_json::Value::Number(serde_json::Number::from(rows.len())),
         // NAN-2361: a CONDITIONAL aggregate with no field aggregates the
         // constant 1 per matching row, exactly as the ClickHouse generator
@@ -307,21 +405,44 @@ pub fn compute_aggregation(rows: &[&serde_json::Value], agg: &Aggregation) -> se
             serde_json::Value::Number(serde_json::Number::from(unique.len()))
         }
         AggFunc::Values => {
-            // Return comma-separated unique values as a string (matching ClickHouse behavior)
+            // Return comma-separated unique values bounded by item count (`max_group_array_size`),
+            // per-cell byte cap (`16 KiB`), and cumulative per-stage output byte budget (`64 MiB`).
             let mut seen = std::collections::HashSet::new();
-            let values: Vec<String> = rows
-                .iter()
-                .filter_map(|r| agg.field.as_ref().and_then(|f| r.get(f)))
-                .filter_map(|v| {
-                    let s = json_value_to_raw_string(v);
-                    if !s.is_empty() && seen.insert(s.clone()) {
-                        Some(s)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            serde_json::Value::String(values.join(", "))
+            let mut joined = String::new();
+            for r in rows {
+                if seen.len() >= max_group_array_size {
+                    break;
+                }
+                let Some(v) = agg.field.as_ref().and_then(|f| r.get(f)) else {
+                    continue;
+                };
+                let s = json_value_to_raw_string(v);
+                if s.is_empty() || seen.contains(&s) {
+                    continue;
+                }
+                let sep = if joined.is_empty() { 0 } else { 2 };
+                if joined.is_empty() && s.len() > max_cell_bytes {
+                    let truncated = truncate_utf8_bytes(&s, max_cell_bytes);
+                    joined.push_str(truncated);
+                    break;
+                }
+                if joined.len().saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
+                    break;
+                }
+                if sep > 0 {
+                    joined.push_str(", ");
+                }
+                joined.push_str(&s);
+                seen.insert(s);
+            }
+            if joined.len() > *stage_bytes_remaining {
+                return Err(SearchError::ResourceLimit(format!(
+                    "values() cumulative output exceeded stage memory budget of {} bytes",
+                    max_stage_bytes
+                )));
+            }
+            *stage_bytes_remaining -= joined.len();
+            serde_json::Value::String(joined)
         }
         AggFunc::First => rows
             .first()
@@ -332,39 +453,80 @@ pub fn compute_aggregation(rows: &[&serde_json::Value], agg: &Aggregation) -> se
             .and_then(|r| agg.field.as_ref().and_then(|f| r.get(f).cloned()))
             .unwrap_or(serde_json::Value::Null),
         AggFunc::List => {
-            // Return comma-separated values as a string (matching ClickHouse behavior)
-            // Unlike values(), this includes duplicates
-            let values: Vec<String> = rows
-                .iter()
-                .filter_map(|r| agg.field.as_ref().and_then(|f| r.get(f)))
-                .map(|v| json_value_to_raw_string(v))
-                .filter(|s| !s.is_empty())
-                .collect();
-            serde_json::Value::String(values.join(", "))
+            // Return comma-separated values (including duplicates), bounded by item count,
+            // per-cell byte cap (`16 KiB`), and cumulative per-stage output byte budget (`64 MiB`).
+            let mut count = 0usize;
+            let mut joined = String::new();
+            for r in rows {
+                if count >= max_group_array_size {
+                    break;
+                }
+                let Some(v) = agg.field.as_ref().and_then(|f| r.get(f)) else {
+                    continue;
+                };
+                let s = json_value_to_raw_string(v);
+                if s.is_empty() {
+                    continue;
+                }
+                let sep = if joined.is_empty() { 0 } else { 2 };
+                if joined.is_empty() && s.len() > max_cell_bytes {
+                    let truncated = truncate_utf8_bytes(&s, max_cell_bytes);
+                    joined.push_str(truncated);
+                    break;
+                }
+                if joined.len().saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
+                    break;
+                }
+                if sep > 0 {
+                    joined.push_str(", ");
+                }
+                joined.push_str(&s);
+                count += 1;
+            }
+            if joined.len() > *stage_bytes_remaining {
+                return Err(SearchError::ResourceLimit(format!(
+                    "list() cumulative output exceeded stage memory budget of {} bytes",
+                    max_stage_bytes
+                )));
+            }
+            *stage_bytes_remaining -= joined.len();
+            serde_json::Value::String(joined)
         }
         _ => serde_json::Value::Null,
-    }
+    };
+    Ok(value)
 }
 
 // ============================================================================
 // Top/Rare Analysis
 // ============================================================================
 
-/// Apply top/rare command as post-processing
-///
-/// # Arguments
-/// * `results` - The results to analyze
-/// * `field` - The field to count occurrences of
-/// * `limit` - Maximum number of results to return
-/// * `_by_fields` - Fields to partition by (not yet implemented)
-/// * `show_count` - Whether to include count in output
-/// * `show_percent` - Whether to include percentage in output
-/// * `is_rare` - True for rare (ascending), false for top (descending)
-///
-/// # Returns
-/// * `Ok(Vec<serde_json::Value>)` - The top/rare results
-/// * `Err(SearchError)` - If processing fails
+/// Apply top/rare command as post-processing with the default group cap (`1_000_000`).
+#[allow(dead_code)]
 pub fn apply_top_rare_post_processing(
+    results: &[serde_json::Value],
+    field: &str,
+    limit: usize,
+    by_fields: &[String],
+    show_count: bool,
+    show_percent: bool,
+    is_rare: bool,
+) -> Result<(Vec<serde_json::Value>, bool), SearchError> {
+    apply_top_rare_post_processing_with_limit(
+        results,
+        field,
+        limit,
+        by_fields,
+        show_count,
+        show_percent,
+        is_rare,
+        DEFAULT_MAX_POST_PROCESSING_GROUPS,
+    )
+}
+
+/// Apply top/rare command as post-processing honoring `max_groups`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_top_rare_post_processing_with_limit(
     results: &[serde_json::Value],
     field: &str,
     limit: usize,
@@ -372,16 +534,19 @@ pub fn apply_top_rare_post_processing(
     show_count: bool,
     show_percent: bool,
     is_rare: bool,
+    max_groups: usize,
 ) -> Result<(Vec<serde_json::Value>, bool), SearchError> {
     use std::collections::HashMap;
 
-    // Count occurrences (cap at 1M unique values to prevent OOM)
+    let max_groups = max_groups.max(1);
+
+    // Count occurrences (cap at `max_groups` unique values to prevent OOM)
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut counts_capped = false;
     for row in results {
         if let Some(val) = row.get(field) {
             let key = val.to_string();
-            if !counts.contains_key(&key) && counts.len() >= DEFAULT_MAX_POST_PROCESSING_GROUPS {
+            if !counts.contains_key(&key) && counts.len() >= max_groups {
                 counts_capped = true;
                 continue;
             }
@@ -391,7 +556,7 @@ pub fn apply_top_rare_post_processing(
     if counts_capped {
         tracing::warn!(
             "Post-processing top/rare: unique value count capped at {} for field '{}'",
-            DEFAULT_MAX_POST_PROCESSING_GROUPS,
+            max_groups,
             field
         );
     }
@@ -435,23 +600,35 @@ pub fn apply_top_rare_post_processing(
 // Timechart Aggregation
 // ============================================================================
 
-/// Apply timechart command as post-processing
-///
-/// # Arguments
-/// * `results` - The results to aggregate over time
-/// * `span` - The time bucket duration
-/// * `aggregations` - The aggregation functions to apply
-/// * `split_by` - Fields to split by
-///
-/// # Returns
-/// * `Ok(Vec<serde_json::Value>)` - The timechart results
-/// * `Err(SearchError)` - If processing fails
+/// Apply timechart command as post-processing with default group/array limits.
+#[allow(dead_code)]
 pub fn apply_timechart_post_processing(
     results: &[serde_json::Value],
     span: std::time::Duration,
     aggregations: &[Aggregation],
     split_by: &[String],
 ) -> Result<Vec<serde_json::Value>, SearchError> {
+    let (out, _capped) = apply_timechart_post_processing_with_limit(
+        results,
+        span,
+        aggregations,
+        split_by,
+        DEFAULT_MAX_POST_PROCESSING_GROUPS,
+        DEFAULT_MAX_GROUP_ARRAY_SIZE,
+    )?;
+    Ok(out)
+}
+
+/// Apply timechart command as post-processing with configurable group cap, `values()`/`list()`
+/// item cap, `16 KiB` cell cap, and `64 MiB` cumulative stage byte budget.
+pub fn apply_timechart_post_processing_with_limit(
+    results: &[serde_json::Value],
+    span: std::time::Duration,
+    aggregations: &[Aggregation],
+    split_by: &[String],
+    max_groups: usize,
+    max_group_array_size: usize,
+) -> Result<(Vec<serde_json::Value>, bool), SearchError> {
     use std::collections::HashMap;
 
     // NAN-2010 (F28): a zero span (`timechart span=0s count`) would
@@ -462,8 +639,12 @@ pub fn apply_timechart_post_processing(
         ));
     }
 
-    // Group results by time bucket (and optionally by split field)
+    let max_groups = max_groups.max(1);
+    let max_group_array_size = max_group_array_size.max(1);
+
+    // Group results by time bucket (and optionally by split field), bounded by `max_groups`.
     let mut groups: HashMap<(String, Option<String>), Vec<&serde_json::Value>> = HashMap::new();
+    let mut groups_capped = false;
 
     for row in results {
         // Extract timestamp
@@ -490,14 +671,24 @@ pub fn apply_timechart_post_processing(
                 .map(|s| s.to_string())
         });
 
-        groups
-            .entry((bucket_str, split_value))
-            .or_default()
-            .push(row);
+        let key = (bucket_str, split_value);
+        if !groups.contains_key(&key) && groups.len() >= max_groups {
+            groups_capped = true;
+            continue;
+        }
+        groups.entry(key).or_default().push(row);
+    }
+
+    if groups_capped {
+        tracing::warn!(
+            "Post-processing timechart: group count capped at {} (some buckets dropped)",
+            max_groups
+        );
     }
 
     // Compute aggregations for each group
-    let mut output = Vec::new();
+    let mut stage_bytes_remaining = MAX_VALUES_LIST_STAGE_BYTES;
+    let mut output = Vec::with_capacity(groups.len());
     for ((bucket, split_value), rows) in groups {
         let mut result_obj = serde_json::Map::new();
 
@@ -513,7 +704,14 @@ pub fn apply_timechart_post_processing(
 
         // Compute each aggregation
         for agg in aggregations {
-            let agg_value = compute_aggregation(&rows, agg);
+            let agg_value = compute_aggregation_with_budgets(
+                &rows,
+                agg,
+                max_group_array_size,
+                MAX_VALUES_LIST_CELL_BYTES,
+                &mut stage_bytes_remaining,
+                MAX_VALUES_LIST_STAGE_BYTES,
+            )?;
             let output_name = agg
                 .alias
                 .as_ref()
@@ -533,7 +731,7 @@ pub fn apply_timechart_post_processing(
         a_time.cmp(b_time)
     });
 
-    Ok(output)
+    Ok((output, groups_capped))
 }
 
 /// Round a datetime down to the nearest time bucket
@@ -696,5 +894,107 @@ mod tests {
     fn round_to_bucket_zero_span_returns_input() {
         let dt = Utc.with_ymd_and_hms(2024, 1, 1, 12, 34, 56).unwrap();
         assert_eq!(round_to_bucket(dt, std::time::Duration::from_secs(0)), dt);
+    }
+
+    #[test]
+    fn stats_values_list_and_top_timechart_enforce_caps_and_byte_budgets() {
+        // 1. `values()` and `list()` enforce max_group_array_size AND 16 KiB per-cell cap
+        let big_rows: Vec<serde_json::Value> = (0..50)
+            .map(|i| serde_json::json!({ "g": "k", "msg": format!("v{i:03}_{}", "X".repeat(1024)) }))
+            .collect();
+        let vals_agg = Aggregation {
+            func: AggFunc::Values,
+            field: Some("msg".to_string()),
+            alias: Some("msgs".to_string()),
+            condition: None,
+            field_expr: None,
+        };
+        let list_agg = Aggregation {
+            func: AggFunc::List,
+            field: Some("msg".to_string()),
+            alias: Some("all_msgs".to_string()),
+            condition: None,
+            field_expr: None,
+        };
+        let (out, capped) = apply_stats_post_processing_with_limits(
+            &big_rows,
+            &[vals_agg.clone(), list_agg.clone()],
+            Some(&vec!["g".to_string()]),
+            100,
+            5,
+        )
+        .expect("stats with item cap succeeds");
+        assert!(!capped);
+        assert_eq!(out.len(), 1);
+        let vals_str = out[0]["msgs"].as_str().unwrap();
+        let list_str = out[0]["all_msgs"].as_str().unwrap();
+        assert_eq!(vals_str.split(", ").count(), 5);
+        assert_eq!(list_str.split(", ").count(), 5);
+
+        // With large max_group_array_size=100, 50 x 1 KiB strings must be capped at <= 16 KiB/cell
+        let (out_cell, _) = apply_stats_post_processing_with_limits(
+            &big_rows,
+            &[vals_agg.clone(), list_agg.clone()],
+            Some(&vec!["g".to_string()]),
+            100,
+            100,
+        )
+        .expect("stats with 16 KiB cell cap succeeds");
+        assert!(out_cell[0]["msgs"].as_str().unwrap().len() <= MAX_VALUES_LIST_CELL_BYTES);
+        assert!(out_cell[0]["all_msgs"].as_str().unwrap().len() <= MAX_VALUES_LIST_CELL_BYTES);
+
+        // 2. Cumulative stage byte budget rejects multi-group values() blowup
+        let multi_group_rows: Vec<serde_json::Value> = (0..20)
+            .map(|i| serde_json::json!({ "g": format!("g{i}"), "msg": "Y".repeat(2048) }))
+            .collect();
+        let err = apply_stats_post_processing_with_budgets(
+            &multi_group_rows,
+            &[vals_agg.clone()],
+            Some(&vec!["g".to_string()]),
+            100,
+            100,
+            MAX_VALUES_LIST_CELL_BYTES,
+            8 * 1024,
+        )
+        .expect_err("cumulative values() stage byte budget must reject");
+        assert!(matches!(err, SearchError::ResourceLimit(_)), "{err:?}");
+
+        // 3. `top` / `rare` honor `max_post_processing_groups`
+        let top_rows: Vec<serde_json::Value> = (0..10)
+            .map(|i| serde_json::json!({ "host": format!("h{i}") }))
+            .collect();
+        let (top_out, top_capped) =
+            apply_top_rare_post_processing_with_limit(&top_rows, "host", 20, &[], true, false, false, 4)
+                .expect("top with max_groups=4 succeeds");
+        assert!(top_capped);
+        assert_eq!(top_out.len(), 4);
+
+        // 4. `timechart` honors `max_post_processing_groups`
+        let tc_rows: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                serde_json::json!({
+                    "timestamp": format!("2026-01-01T00:{:02}:00Z", i),
+                    "msg": "ok"
+                })
+            })
+            .collect();
+        let count_agg = Aggregation {
+            func: AggFunc::Count,
+            field: None,
+            alias: Some("count".to_string()),
+            condition: None,
+            field_expr: None,
+        };
+        let (tc_out, tc_capped) = apply_timechart_post_processing_with_limit(
+            &tc_rows,
+            std::time::Duration::from_secs(60),
+            &[count_agg],
+            &[],
+            3,
+            10,
+        )
+        .expect("timechart with max_groups=3 succeeds");
+        assert!(tc_capped);
+        assert_eq!(tc_out.len(), 3);
     }
 }

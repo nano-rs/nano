@@ -172,7 +172,7 @@ pub async fn pipe_tap(
     ensure_permission(&auth, LOG_SOURCES_VIEW)?;
     ensure_permission(&auth, SEARCH_EXECUTE)?;
     let source = super::pipelines::visible_source(&state, &auth, *id).await?;
-    if !tap_enabled() {
+    if state.nano_ocsf.is_none() && !tap_enabled() {
         return Err(ApiError::ServiceUnavailable(
             "Live tap is not configured on this deployment".into(),
         ));
@@ -206,19 +206,31 @@ pub async fn pipe_tap(
             "max_events": tap_request.max_events,
         }),
     );
-    let (mut capture, relay_failures) = call_relays(&tap_request).await?;
+    let (mut capture, relay_failures, response_component) = if let Some(ref nano) = state.nano_ocsf
+    {
+        let route_keys = nanosiem_core::log_sources::pipe_route_keys(&source);
+        let scope = auth.effective_viewer_scope();
+        // Carbon-34 P0-1: scope live NanoStore tap to caller's tenant.
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        let cap = capture_nanostore_tap(&scoped_nano, &route_keys, &scope, &tap_request).await?;
+        let comp = format!("nano/spool:{}", route_keys.join(","));
+        (cap, 0usize, comp)
+    } else {
+        let (cap, failures) = call_relays(&tap_request).await?;
+        (cap, failures, tap_request.component.clone())
+    };
     tap::redact(&mut capture).map_err(ApiError::InternalError)?;
     audit(
         PIPE_TAP_READ,
         serde_json::json!({
-            "component": tap_request.component,
+            "component": response_component,
             "events": capture.events.len(),
             "ended": capture.ended,
             "relay_failures": relay_failures,
         }),
     );
     Ok(Json(PipeTapResponse {
-        component: tap_request.component,
+        component: response_component,
         seconds: tap_request.seconds,
         events: capture.events,
         dropped_oversize: capture.dropped_oversize,
@@ -226,6 +238,108 @@ pub async fn pipe_tap(
         relay_failures,
     })
     .into_response())
+}
+
+/// Normalize an ingested `nano/spool` OCSF row for pipeline tap preview:
+/// when `raw_data` is preserved, surface `{ "message": raw_data }` so previewing
+/// the tap replays pre-parse input cleanly; otherwise return the ingested event.
+fn tap_event_from_nanostore_row(row: serde_json::Value) -> serde_json::Value {
+    if let Some(raw) = row
+        .get("raw_data")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return serde_json::json!({ "message": raw });
+    }
+    row
+}
+
+async fn capture_nanostore_tap(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    route_keys: &[String],
+    scope: &nanosiem_core::auth::ScopeSet,
+    request: &TapRequest,
+) -> Result<TapCapture, ApiError> {
+    let key_refs: Vec<&str> = route_keys.iter().map(String::as_str).collect();
+    let query = super::log_sources::nanostore_samples_query(&key_refs);
+    if query.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Log source has no route keys to tap".into(),
+        ));
+    }
+    let capture_start = chrono::Utc::now() - chrono::Duration::seconds(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(request.seconds.clamp(1, 60));
+    let input_tag = format!("nano/spool:{}", route_keys.join(","));
+
+    let mut merger = RelayCaptureMerger::default();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    loop {
+        let now = chrono::Utc::now();
+        let search_req = nanosiem_core::search::SearchRequest {
+            query: query.clone(),
+            time_range: nanosiem_core::search::TimeRangeInput::new(capture_start, now),
+            limit: Some(request.max_events.min(1_000)),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+
+        let response = nano.execute_search(&search_req, scope).await.map_err(|e| {
+            tracing::warn!(error = %e, route_keys = ?route_keys, "nano/spool pipe-tap query failed");
+            ApiError::ServiceUnavailable(format!("Live tap failed: nano/spool query error: {e}"))
+        })?;
+
+        let mut batch = Vec::new();
+        for row in response.results {
+            let dedup_key = row
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string(&row).unwrap_or_default());
+            if !seen_ids.insert(dedup_key) {
+                continue;
+            }
+            batch.push(TapEvent {
+                event: tap_event_from_nanostore_row(row),
+                input: Some(input_tag.clone()),
+            });
+        }
+
+        if !batch.is_empty() {
+            merger.push(
+                TapCapture {
+                    events: batch,
+                    dropped_oversize: 0,
+                    ended: String::new(),
+                },
+                request.max_events,
+            );
+        }
+
+        if merger.hit_event_bound
+            || merger.hit_byte_bound
+            || merger.merged.events.len() >= request.max_events
+        {
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(500))).await;
+    }
+
+    Ok(merger.finish(0, request.max_events))
 }
 
 async fn call_one_relay(
@@ -439,5 +553,29 @@ mod multi_relay_tests {
         assert!(bytes <= MAX_CAPTURE_BYTES);
         assert!(merged.events.len() < total_events);
         assert_eq!(merged.ended, "max_bytes");
+    }
+
+    #[test]
+    fn nanostore_tap_extracts_raw_data_when_present_and_preserves_ingested_event_otherwise() {
+        let with_raw = serde_json::json!({
+            "class_uid": 3002,
+            "metadata": { "log_source": "okta" },
+            "raw_data": "{\"actor\":\"alice\",\"outcome\":\"SUCCESS\"}",
+            "message": "parsed summary"
+        });
+        assert_eq!(
+            tap_event_from_nanostore_row(with_raw),
+            serde_json::json!({ "message": "{\"actor\":\"alice\",\"outcome\":\"SUCCESS\"}" })
+        );
+
+        let without_raw = serde_json::json!({
+            "class_uid": 3002,
+            "metadata": { "log_source": "okta" },
+            "message": "direct ocsf event"
+        });
+        assert_eq!(
+            tap_event_from_nanostore_row(without_raw.clone()),
+            without_raw
+        );
     }
 }

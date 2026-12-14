@@ -89,7 +89,12 @@ export const SEMANTIC_FIELDS = {
 
   // --- Identity ---
   /** The acting user: actor on endpoint/API events, subject on auth events. */
-  user: { udm: ['user'], ocsf: ['actor.user.name', 'user.name'] },
+  user: {
+    udm: ['user'],
+    // Name first (display + single-column use); email / uid are fallbacks for
+    // sources that only populate those (Okta, cloud audit, M365).
+    ocsf: ['actor.user.name', 'user.name', 'actor.user.email_addr', 'user.email_addr', 'actor.user.uid', 'user.uid'],
+  },
   srcUser: { udm: ['src_user'], ocsf: ['actor.user.name'] },
   destUser: { udm: ['dest_user'], ocsf: ['user.name'] },
   userId: { udm: ['user_id'], ocsf: ['user.uid', 'actor.user.uid'] },
@@ -111,7 +116,11 @@ export const SEMANTIC_FIELDS = {
   // --- File / registry ---
   fileName: { udm: ['file_name'], ocsf: ['file.name'] },
   filePath: { udm: ['file_path'], ocsf: ['file.path'] },
-  fileHash: { udm: ['file_hash'], ocsf: ['file.hashes.value'] },
+  /** Any file hash: the file acted on, else the process image / actor image. */
+  fileHash: {
+    udm: ['file_hash'],
+    ocsf: ['file.hashes.value', 'process.file.hashes.value', 'actor.process.file.hashes.value'],
+  },
   registryPath: { udm: ['registry_path'], ocsf: ['reg_key.path'] },
   registryValueName: { udm: ['registry_value_name'], ocsf: ['reg_value.name'] },
   registryValueData: { udm: ['registry_value_data'], ocsf: ['reg_value.data'] },

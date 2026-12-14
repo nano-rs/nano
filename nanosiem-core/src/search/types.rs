@@ -895,6 +895,22 @@ pub struct SearchResponse {
     /// Column order for table display (from | table command)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column_order: Option<Vec<String>>,
+    /// Whether the result set was truncated by a row/byte/scan cap or degraded
+    /// by a partial backend failure (`*_TRUNCATED` or `PARTIAL_RESULTS_DEGRADED`).
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Returns `true` when any query warning indicates truncation (`*_TRUNCATED`)
+/// or partial/degraded results (`PARTIAL_RESULTS_DEGRADED`).
+pub fn compute_truncated_from_warnings(warnings: Option<&[QueryWarningOutput]>) -> bool {
+    let Some(warnings) = warnings else {
+        return false;
+    };
+    warnings.iter().any(|w| {
+        let code = w.code.trim().to_ascii_uppercase();
+        code.ends_with("_TRUNCATED") || code == "PARTIAL_RESULTS_DEGRADED"
+    })
 }
 
 /// Query warning output for API responses
@@ -930,6 +946,7 @@ impl SearchResponse {
             cost_score: None,
             display_type: None,
             column_order: None,
+            truncated: false,
         }
     }
 }
@@ -1230,6 +1247,34 @@ mod tests {
             parse_clickhouse_error("Code: 999. DB::Exception: something else entirely"),
             SearchError::DatabaseError(_)
         ));
+    }
+
+    #[test]
+    fn test_compute_truncated_from_warnings() {
+        let warn = |code: &str| QueryWarningOutput {
+            severity: "warning".into(),
+            code: code.into(),
+            message: "msg".into(),
+            suggestion: None,
+            impact: None,
+        };
+        assert!(!compute_truncated_from_warnings(None));
+        assert!(!compute_truncated_from_warnings(Some(&[])));
+        assert!(!compute_truncated_from_warnings(Some(&[warn("AUTO_SORT_APPLIED")])));
+        assert!(compute_truncated_from_warnings(Some(&[warn("RESULT_LIMIT_TRUNCATED")])));
+        assert!(compute_truncated_from_warnings(Some(&[warn("sql_scan_truncated")])));
+        assert!(compute_truncated_from_warnings(Some(&[warn("PARTIAL_RESULTS_DEGRADED")])));
+        assert!(!SearchResponse::empty().truncated);
+        // Backwards-compatible serde default: JSON without `truncated` deserializes as false.
+        let legacy: SearchResponse = serde_json::from_value(json!({
+            "results": [],
+            "total_count": 0,
+            "execution_time_ms": 0,
+            "fields": [],
+            "generated_sql": null
+        }))
+        .expect("legacy SearchResponse deserializes");
+        assert!(!legacy.truncated);
     }
 }
 

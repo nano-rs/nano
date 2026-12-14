@@ -6,7 +6,12 @@ import * as RechartsPrimitive from 'recharts';
 import { cn } from '@/lib/utils';
 
 // Format: { THEME_NAME: CSS_SELECTOR }
-const THEMES = { light: '', dark: '.dark' } as const;
+// Cover all 3 light themes (:root, .paper, .catppuccin-latte) and all 8 dark-appearance themes so
+// theme-keyed ChartConfig series colors resolve consistently across all 11 themes.
+const THEMES = {
+  light: ':is(:root, .paper, .catppuccin-latte)',
+  dark: ':is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha)',
+} as const;
 
 /**
  * Validates that a color value is a safe CSS color format.

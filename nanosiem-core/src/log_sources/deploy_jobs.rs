@@ -279,12 +279,27 @@ pub enum JobOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeployJobError {
+    #[error("log source not found")]
+    LogSourceNotFound,
     #[error("deploy job store error: {0}")]
     Store(String),
 }
 
+/// PostgreSQL FK constraint linking `log_source_deploy_jobs.log_source_id` -> `log_sources.id`.
+const LOG_SOURCE_FK_CONSTRAINT: &str = "log_source_deploy_jobs_log_source_id_fkey";
+
+fn is_missing_log_source_fk(db_err: &dyn sqlx::error::DatabaseError) -> bool {
+    db_err.code().as_deref() == Some("23503")
+        && db_err.constraint() == Some(LOG_SOURCE_FK_CONSTRAINT)
+}
+
 impl From<sqlx::Error> for DeployJobError {
     fn from(e: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(ref db_err) = e {
+            if is_missing_log_source_fk(db_err.as_ref()) {
+                return Self::LogSourceNotFound;
+            }
+        }
         Self::Store(e.to_string())
     }
 }

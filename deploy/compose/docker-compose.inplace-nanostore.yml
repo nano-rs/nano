@@ -1,0 +1,279 @@
+# In-place ClickHouse -> nanostore storage switch (R2 E1, round 3 #1).
+#
+# Layered over the installed docker-compose.opensource.yml in the SAME compose project
+# (same COMPOSE_PROJECT_NAME, .env, Postgres / Dragonfly volumes and TLS certs). It never
+# starts a second stack. install.sh drives it:
+#
+#   ./install.sh --cutover-to-nanostore     preflight -> start_nanostore -> switch -> commit
+#   ./install.sh --rollback-to-clickhouse   back to ClickHouse + Vector; nanostore_data kept
+#
+# What it changes while it is applied:
+#   - adds nano-spool (the nanostore engine) on its own volume `nanostore_data`;
+#     the ClickHouse volume `nano-clickhouse-data` is left untouched.
+#   - puts Vector and ClickHouse (and their helpers) behind the `clickhouse-engine` profile, so
+#     a plain `up -d` no longer starts them, and drops them from the other services' depends_on.
+#   - adds nanostore-edge: a TCP forwarder in Vector's network namespace (vector-netns), so the
+#     host ingest ports (8080 HTTP, 8088 HEC, 4318 OTLP/HTTP) and the in-network name `vector`
+#     keep working and now reach nanostore. Senders change nothing on those ports.
+#   - points nano-api / nano-search / nano-jobs at nanostore.
+#
+# Senders keep their tokens: nanostore accepts VECTOR_AUTH_TOKEN (Bearer / Splunk) next to its
+# own NANO_INGEST_TOKEN, plus the per-credential tokens it already resolves from Postgres.
+# Not forwarded: Vector native (6000), the Vector enrichment lane (8090) and OTLP/gRPC (4317);
+# install.sh warns. Remote OTLP through the nginx front door arrives with a signed identity
+# assertion instead of a token; nanostore verifies it with NANO_OTLP_EDGE_KEY.
+# On commit the cutover copies this file to the install dir and records it in
+# NANO_COMPOSE_OVERLAYS, so scripts/nano restart and upgrades keep it.
+
+x-nanostore-engine-env: &nanostore-engine-env
+  MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+  NANO_STORAGE_ENGINE: nanostore
+  NANO_OCSF_DATA_DIR: /var/lib/nanostore
+  NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
+  NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+  NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+  NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+  NANO_OCSF_IPINFO_MMDB: ${NANO_OCSF_IPINFO_MMDB:-/var/lib/nanosiem/enrichment_feeds/ipinfo.mmdb}
+  NANO_OCSF_IOC_JSON: ${NANO_OCSF_IOC_JSON:-/var/lib/nanosiem/enrichment_feeds/ioc.json}
+  NANO_OCSF_INGEST_URL: http://nano-spool:18080
+  NANO_OCSF_INGEST_URLS: http://nano-spool:18080
+  NANO_INTERNAL_CONTROL_TOKEN: ${NANO_INTERNAL_CONTROL_TOKEN:?set an internal control token}
+  NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set an ingest token}
+  NANO_ETCH_AUTO_HEAL_ENABLED: ${NANO_ETCH_AUTO_HEAL_ENABLED:-}
+  NANO_DEPLOYMENT_ID: ${NANO_DEPLOYMENT_ID:-}
+  # Opt-in Sentry error tracking (inert unless NANO_SENTRY_DSN is set in .env).
+  NANO_SENTRY_DSN: ${NANO_SENTRY_DSN:-}
+  NANO_SENTRY_ENVIRONMENT: ${NANO_SENTRY_ENVIRONMENT:-}
+  NANO_SENTRY_RELEASE: ${NANO_SENTRY_RELEASE:-nano@${NANO_VERSION}}
+  NANO_SENTRY_TRACES_SAMPLE_RATE: ${NANO_SENTRY_TRACES_SAMPLE_RATE:-}
+  NANO_SENTRY_LOG_LEVEL: ${NANO_SENTRY_LOG_LEVEL:-}
+  NANO_SENTRY_IGNORE: ${NANO_SENTRY_IGNORE:-}
+
+services:
+  nano-spool:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-ocsf:${NANO_VERSION:?NANO_VERSION is required}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      default:
+        aliases:
+          - nano-ocsf-poc
+    command:
+      - serve
+      - --role
+      - all
+      - --addr
+      - 0.0.0.0:18080
+      - --out-dir
+      - /var/lib/nanostore
+      - --wal
+      - "true"
+      - --flush-rows
+      - "${NANO_OCSF_FLUSH_ROWS:-65536}"
+      - --flush-secs
+      - "${NANO_OCSF_FLUSH_SECS:-5}"
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      RUST_LOG: ${RUST_LOG:-info}
+      NANO_ROLE: all
+      NANO_OCSF_DATA_DIR: /var/lib/nanostore
+      NANO_INTERNAL_CONTROL_TOKEN: ${NANO_INTERNAL_CONTROL_TOKEN:?set an internal control token}
+      NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set an ingest token}
+      # Wave 6B (R3-a3-10): GDPR erasures need this admin-scope token (nano-api / nano-jobs too).
+      NANO_INTERNAL_ADMIN_TOKEN: ${NANO_INTERNAL_ADMIN_TOKEN:-}
+      # Existing senders authenticate with Vector's static token.
+      NANO_INGEST_TOKENS: ${VECTOR_AUTH_TOKEN:-}
+      # R3-a1-1: verifies the nginx front door's OTLP identity assertion (same key nano-api signs with).
+      NANO_OTLP_EDGE_KEY: ${NANO_OTLP_EDGE_KEY:-}
+      NANO_OCSF_FLUSH_SECS: ${NANO_OCSF_FLUSH_SECS:-5}
+      NANO_OCSF_RETENTION_DAYS: ${NANO_OCSF_RETENTION_DAYS:-${NANO_RETENTION_DAYS:-90}}
+      # 60s = 2x MIN_LIVE_GC_GRACE_SECS (30s): protects concurrent lazy-reader scans across
+      # segments while keeping steady-state pending_delete tombstones ~5x smaller than 300s.
+      NANO_OCSF_GC_GRACE_SECS: ${NANO_OCSF_GC_GRACE_SECS:-60}
+      NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
+      NANO_OCSF_IPINFO_MMDB: ${NANO_OCSF_IPINFO_MMDB:-/var/lib/nanosiem/enrichment_feeds/ipinfo.mmdb}
+      NANO_OCSF_IOC_JSON: ${NANO_OCSF_IOC_JSON:-/var/lib/nanosiem/enrichment_feeds/ioc.json}
+      # Optional compaction memory-cap overrides (empty falls back to safe built-in defaults).
+      NANO_OCSF_COMPACTION_MAX_BATCH_ROWS: ${NANO_OCSF_COMPACTION_MAX_BATCH_ROWS:-}
+      NANO_OCSF_COMPACTION_MAX_BATCH_FILE_BYTES: ${NANO_OCSF_COMPACTION_MAX_BATCH_FILE_BYTES:-}
+      NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES: ${NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES:-}
+      NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES: ${NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES:-}
+      NANO_OCSF_COMPACTION_WORKERS: ${NANO_OCSF_COMPACTION_WORKERS:-}
+      NANO_DEPLOYMENT_ID: ${NANO_DEPLOYMENT_ID:-}
+      # Opt-in Sentry Envelope v7 telemetry for nano-spool (inert unless SENTRY_DSN / NANO_SENTRY_DSN is set).
+      SENTRY_DSN: ${SENTRY_DSN:-${NANO_SENTRY_DSN:-}}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-${NANO_SENTRY_ENVIRONMENT:-}}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-${NANO_SENTRY_RELEASE:-nano@${NANO_VERSION}}}
+    stop_grace_period: 30s
+    volumes:
+      - nanostore_data:/var/lib/nanostore
+      - nanostore_enrichment_feeds:/var/lib/nanosiem/enrichment_feeds
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_OCSF_MEM_LIMIT:-4G}
+
+  nanostore-edge:
+    image: nginx:alpine@sha256:1bb9390209f866c8c0bf76ba89d3f33a3f6cd6a0e6c1b457af7ee763b9579f41
+    restart: unless-stopped
+    network_mode: "service:vector-netns"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+    volumes:
+      - ./deploy/compose/config/nanostore-edge/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      nano-spool:
+        condition: service_healthy
+
+  nano-api:
+    environment:
+      <<: *nanostore-engine-env
+      NANO_OCSF_SEARCH_URL: ${NANO_OCSF_SEARCH_URL:-http://nano-search:3002}
+      SEARCH_SERVICE_URL: ${SEARCH_SERVICE_URL:-http://nano-search:3002/health}
+      NANO_INTERNAL_ADMIN_TOKEN: ${NANO_INTERNAL_ADMIN_TOKEN:-}
+      # Carbon-20 P0-5: writable C05 license witness directory (nanostore_data is mounted :ro).
+      NANO_LICENSE_WITNESS_DIR: /var/lib/nano-license
+      # Empty defaults trigger cgroup-aware auto-sizing in rc.8+ while remaining rollback-safe with rc.7.
+      NANO_OCSF_MAX_CACHED_SEGMENT_READERS: ${NANO_API_OCSF_MAX_CACHED_SEGMENT_READERS:-}
+      NANO_OCSF_DUCKDB_THREADS: ${NANO_API_OCSF_DUCKDB_THREADS:-}
+      NANO_OCSF_MAX_CONCURRENT_DUCKDB: ${NANO_API_OCSF_MAX_CONCURRENT_DUCKDB:-}
+      NANO_OCSF_MAX_HEAVY_DUCKDB: ${NANO_API_OCSF_MAX_HEAVY_DUCKDB:-}
+      NANO_OCSF_DUCKDB_MEMORY_LIMIT: ${NANO_API_OCSF_DUCKDB_MEMORY_LIMIT:-}
+      NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT: ${NANO_API_OCSF_BG_DUCKDB_MEMORY_LIMIT:-}
+    volumes:
+      - nanostore_data:/var/lib/nanostore:ro
+      - nanostore_license_witness:/var/lib/nano-license
+      - nanostore_enrichment_feeds:/var/lib/nanosiem/enrichment_feeds
+      - nanostore_api_scratch:/var/tmp/nanostore-scratch:rw
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      dragonfly:
+        condition: service_started
+      nano-spool:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          # Override ClickHouse-era NANO_API_{MEM,CPU}_LIMIT in .env while preserving .env for rollback.
+          memory: ${NANO_SPOOL_API_MEM_LIMIT:-2G}
+          cpus: ${NANO_SPOOL_API_CPU_LIMIT:-2}
+
+  nano-search:
+    environment: *nanostore-engine-env
+    volumes:
+      - nanostore_data:/var/lib/nanostore:ro
+      - nanostore_enrichment_feeds:/var/lib/nanosiem/enrichment_feeds:ro
+      - nanostore_search_scratch:/var/tmp/nanostore-scratch:rw
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      dragonfly:
+        condition: service_started
+      nano-spool:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          # Embedded nano/spool query engine runs in-process (ClickHouse-era 512M-719M / 0.4 vCPU starves/OOMs).
+          memory: ${NANO_SPOOL_SEARCH_MEM_LIMIT:-4G}
+          cpus: ${NANO_SPOOL_SEARCH_CPU_LIMIT:-4}
+
+  nano-jobs:
+    environment:
+      <<: *nanostore-engine-env
+      NANO_OCSF_SEARCH_URL: ${NANO_OCSF_SEARCH_URL:-http://nano-search:3002}
+      SEARCH_SERVICE_URL: ${SEARCH_SERVICE_URL:-http://nano-search:3002/health}
+      NANO_INTERNAL_ADMIN_TOKEN: ${NANO_INTERNAL_ADMIN_TOKEN:-}
+      NANO_LICENSE_WITNESS_DIR: /var/lib/nano-license
+      # Empty defaults trigger cgroup-aware auto-sizing in rc.8+ while remaining rollback-safe with rc.7.
+      NANO_OCSF_CPU_THREADS: ${NANO_JOBS_OCSF_CPU_THREADS:-}
+      NANO_OCSF_MAX_CACHED_SEGMENT_READERS: ${NANO_JOBS_OCSF_MAX_CACHED_SEGMENT_READERS:-}
+      NANO_OCSF_DUCKDB_THREADS: ${NANO_JOBS_OCSF_DUCKDB_THREADS:-}
+      NANO_OCSF_MAX_CONCURRENT_DUCKDB: ${NANO_JOBS_OCSF_MAX_CONCURRENT_DUCKDB:-}
+      NANO_OCSF_MAX_HEAVY_DUCKDB: ${NANO_JOBS_OCSF_MAX_HEAVY_DUCKDB:-}
+      NANO_OCSF_DUCKDB_MEMORY_LIMIT: ${NANO_JOBS_OCSF_DUCKDB_MEMORY_LIMIT:-}
+      NANO_OCSF_BG_DUCKDB_MEMORY_LIMIT: ${NANO_JOBS_OCSF_BG_DUCKDB_MEMORY_LIMIT:-}
+    volumes:
+      - nanostore_data:/var/lib/nanostore:ro
+      - nanostore_license_witness:/var/lib/nano-license
+      - nanostore_enrichment_feeds:/var/lib/nanosiem/enrichment_feeds
+      - nanostore_jobs_scratch:/var/tmp/nanostore-scratch:rw
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      dragonfly:
+        condition: service_started
+      nano-spool:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          # Embedded nano/spool detections, SIEM Health, SOAR, and ClickHouse backfill run in-process
+          # (ClickHouse-era 431M / 0.24 vCPU starves the SQLx pool and OOM-loops on catch-up + backfill).
+          memory: ${NANO_SPOOL_JOBS_MEM_LIMIT:-4G}
+          cpus: ${NANO_SPOOL_JOBS_CPU_LIMIT:-3}
+
+  nginx:
+    environment:
+      NANO_OTLP_ACCEPT_JSON: "1"
+    depends_on: !override
+      nano-api:
+        condition: service_started
+      nano-web:
+        condition: service_started
+
+  connector-runner:
+    environment:
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      NANO_OCSF_INGEST_URLS: http://nano-spool:18080
+      CONNECTOR_HEC_URL: ""
+      CLICKHOUSE_URL: ""
+      CONNECTOR_HEC_REQUIRE_ACK: "0"
+      NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set NANO_INGEST_TOKEN for nanostore ingest}
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      nano-spool:
+        condition: service_healthy
+      nano-api:
+        condition: service_started
+
+  nano-backup:
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+
+  # Retired while nanostore serves; kept defined so rollback can bring them straight back.
+  clickhouse:
+    profiles: ["clickhouse-engine"]
+  clickhouse-preflight:
+    profiles: ["clickhouse-engine"]
+  clickhouse-netns:
+    profiles: ["clickhouse-engine"]
+  clickhouse-migrate:
+    profiles: ["clickhouse-engine"]
+  vector:
+    profiles: ["clickhouse-engine"]
+  vector-tap:
+    profiles: ["clickhouse-engine"]
+
+volumes:
+  nanostore_data:
+  nanostore_license_witness:
+  nanostore_enrichment_feeds:
+  nanostore_api_scratch:
+  nanostore_search_scratch:
+  nanostore_jobs_scratch:

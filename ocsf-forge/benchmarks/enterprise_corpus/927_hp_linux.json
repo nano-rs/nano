@@ -1,0 +1,25 @@
+{
+  "id": "hp_linux",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "HP Linux",
+  "description": "Google SecOps [HP_LINUX] (SYSLOG) — HPE Linux OS RFC 3164 syslog SSH, sudo, PAM, user management, and systemd audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3001,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "<86>Nov 17 09:05:18 hpe-dl380-01.corp.internal sshd[18422]: Accepted publickey for ops_admin from 10.10.2.44 port 52910 ssh2: RSA SHA256:9f8e7d6c5b4a3210fedcba9876543210abcdef12345",
+    "<85>Nov 17 09:12:41 hpe-dl380-01.corp.internal sudo[18504]: ops_admin : TTY=pts/0 ; PWD=/home/ops_admin ; USER=root ; COMMAND=/usr/sbin/ssacli ctrl all show config",
+    "<86>Nov 17 09:20:09 hpe-dl380-02.corp.internal sshd[21904]: Failed password for invalid user root_maint from 198.51.100.141 port 49182 ssh2",
+    "<86>Nov 17 09:28:33 hpe-synergy-04.corp.internal useradd[22410]: new user: name=svc_hpe_mon, UID=1042, GID=1042, home=/home/svc_hpe_mon, shell=/sbin/nologin",
+    "<86>Nov 17 09:36:50 hpe-dl380-03.corp.internal su[23102]: (to root) j.ops on pts/1",
+    "<30>Nov 17 09:45:12 hpe-dl380-01.corp.internal systemd[1]: Started HPE System Management Homepage Daemon (hp-amsd.service).",
+    "<86>Nov 17 09:53:44 hpe-dl380-02.corp.internal sshd[24019]: Disconnected from authenticating user admin 198.51.100.141 port 49210 [preauth]"
+  ]
+}

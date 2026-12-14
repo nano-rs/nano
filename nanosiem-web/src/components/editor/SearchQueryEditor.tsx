@@ -5,9 +5,9 @@
  * Designed to replace the textarea+overlay in SearchQueryInput
  * with CodeMirror syntax highlighting while maintaining visual parity
  */
-import React, { useRef, useEffect, useImperativeHandle, useCallback, useLayoutEffect } from 'react';
+import React, { useRef, useEffect, useImperativeHandle, useCallback, useLayoutEffect, useState } from 'react';
 import { EditorState, Extension, Compartment, Prec } from '@codemirror/state';
-import { EditorView, keymap, placeholder as placeholderExt } from '@codemirror/view';
+import { EditorView, keymap, lineNumbers, highlightActiveLineGutter, placeholder as placeholderExt } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, insertNewlineAndIndent } from '@codemirror/commands';
 import { bracketMatching } from '@codemirror/language';
 import { closeBrackets, closeBracketsKeymap, completionStatus, startCompletion, acceptCompletion } from '@codemirror/autocomplete';
@@ -86,8 +86,21 @@ export interface SearchQueryEditorProps {
   onTabPress?: () => void;
   /** Enable CodeMirror-native autocomplete. 'auto' = as-you-type, 'manual' = Ctrl+Space only, false = off */
   autocomplete?: 'auto' | 'manual' | false;
+  /** Show code-editor line numbers in the left gutter (with resize-aware ghost rows). */
+  showLineNumbers?: boolean;
   /** Extra caller extensions (e.g. decorations); reconfigured when the array identity changes. */
   extensions?: Extension[];
+}
+
+const EDITOR_LINE_HEIGHT = 19;
+const EDITOR_CONTENT_PAD_TOP = 7;
+const EDITOR_CONTENT_PAD_BOTTOM = 5;
+
+interface GhostGutterState {
+  startLine: number;
+  count: number;
+  topPx: number;
+  widthPx: number;
 }
 
 /** CodeMirror's cross-platform search-submit shortcut. */
@@ -115,6 +128,7 @@ export function SearchQueryEditor({
   onSubmit,
   onTabPress,
   autocomplete: autocompleteProp = false,
+  showLineNumbers = false,
   extensions: extraExtensions,
   ref,
 }: SearchQueryEditorProps & { ref?: React.Ref<SearchQueryEditorRef> }) {
@@ -125,9 +139,60 @@ export function SearchQueryEditor({
     const languageCompartment = useRef(new Compartment());
     const keymapCompartment = useRef(new Compartment());
     const autocompleteCompartment = useRef(new Compartment());
+    const lineNumbersCompartment = useRef(new Compartment());
     const extraCompartment = useRef(new Compartment());
     const extraRef = useRef(extraExtensions);
     extraRef.current = extraExtensions;
+    const showLineNumbersRef = useRef(showLineNumbers);
+    showLineNumbersRef.current = showLineNumbers;
+    const [ghostGutter, setGhostGutter] = useState<GhostGutterState>({
+      startLine: 2,
+      count: 0,
+      topPx: 26,
+      widthPx: 32,
+    });
+
+    const syncGhostGutter = useCallback(() => {
+      if (!showLineNumbersRef.current) {
+        setGhostGutter((prev) => (prev.count === 0 ? prev : { ...prev, count: 0 }));
+        return;
+      }
+      const container = containerRef.current;
+      const view = viewRef.current;
+      if (!container || !view) return;
+      const hostHeight = container.clientHeight;
+      if (hostHeight <= 0) return;
+
+      let realLinesBottom = EDITOR_CONTENT_PAD_TOP + view.state.doc.lines * EDITOR_LINE_HEIGHT;
+      try {
+        const lastBlock = view.lineBlockAt(view.state.doc.length);
+        if (lastBlock.bottom > 0) {
+          realLinesBottom = EDITOR_CONTENT_PAD_TOP + lastBlock.bottom;
+        }
+      } catch {
+        // Fallback to line-count estimate in headless/jsdom environments
+      }
+
+      const scrollTop = view.scrollDOM?.scrollTop ?? 0;
+      const available = hostHeight - realLinesBottom - EDITOR_CONTENT_PAD_BOTTOM;
+      const count = scrollTop === 0 && available >= EDITOR_LINE_HEIGHT
+        ? Math.floor(available / EDITOR_LINE_HEIGHT)
+        : 0;
+      const gutterEl = view.dom.querySelector<HTMLElement>('.cm-gutters');
+      // Subtract 1px for the right border so ghost digits sit flush with CodeMirror digits
+      const widthPx = gutterEl && gutterEl.offsetWidth > 1 ? gutterEl.offsetWidth - 1 : 32;
+      const startLine = view.state.doc.lines + 1;
+      const topPx = Math.round(realLinesBottom);
+
+      setGhostGutter((prev) =>
+        prev.startLine === startLine &&
+        prev.count === count &&
+        prev.topPx === topPx &&
+        prev.widthPx === widthPx
+          ? prev
+          : { startLine, count, topPx, widthPx },
+      );
+    }, []);
 
     // Store callbacks in refs - updated synchronously via useLayoutEffect
     const callbacksRef = useRef({
@@ -184,8 +249,11 @@ export function SearchQueryEditor({
           const coords = getCursorCoords();
           callbacksRef.current.onCursorChange?.(pos, coords);
         }
+        if (update.docChanged || update.geometryChanged) {
+          syncGhostGutter();
+        }
       });
-    }, [getCursorCoords]);
+    }, [getCursorCoords, syncGhostGutter]);
 
     // Create focus/blur handlers
     const createFocusHandlers = useCallback(() => {
@@ -325,6 +393,11 @@ export function SearchQueryEditor({
           autocompleteProp ? searchAutocomplete(autocompleteProp === 'auto') : []
         ),
 
+        // Line numbers gutter compartment (enabled in Search bar query mode)
+        lineNumbersCompartment.current.of(
+          showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []
+        ),
+
         // Allow line wrapping for multi-line queries
         EditorView.lineWrapping,
 
@@ -348,12 +421,35 @@ export function SearchQueryEditor({
       });
 
       viewRef.current = view;
+      const scrollDom = view.scrollDOM;
+      scrollDom.addEventListener('scroll', syncGhostGutter, { passive: true });
+
+      let ro: ResizeObserver | null = null;
+      if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+        ro = new ResizeObserver(() => syncGhostGutter());
+        ro.observe(containerRef.current);
+      }
+      requestAnimationFrame(() => syncGhostGutter());
 
       return () => {
+        ro?.disconnect();
+        scrollDom.removeEventListener('scroll', syncGhostGutter);
         view.destroy();
         viewRef.current = null;
       };
     }, []); // Only on mount
+
+    // Handle showLineNumbers changes (e.g. toggling Natural Language mode)
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: lineNumbersCompartment.current.reconfigure(
+          showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []
+        ),
+      });
+      requestAnimationFrame(() => syncGhostGutter());
+    }, [showLineNumbers, syncGhostGutter]);
 
     // Reconfigure caller extensions when they change
     useEffect(() => {
@@ -443,10 +539,35 @@ export function SearchQueryEditor({
 
   return (
     <div
-      ref={containerRef}
-      className="w-full h-full"
+      className="relative w-full flex-1 min-h-0 flex flex-col"
       data-ai-mode={aiMode}
-    />
+      data-line-numbers={showLineNumbers ? 'true' : undefined}
+    >
+      <div
+        ref={containerRef}
+        className="w-full flex-1 min-h-0 flex flex-col"
+      />
+      {showLineNumbers && ghostGutter.count > 0 && (
+        <div
+          aria-hidden="true"
+          data-testid="editor-ghost-lines"
+          className="pointer-events-none select-none absolute left-0 z-[1]"
+          style={{
+            top: `${ghostGutter.topPx}px`,
+            width: `${ghostGutter.widthPx}px`,
+          }}
+        >
+          {Array.from({ length: ghostGutter.count }, (_, idx) => {
+            const lineNum = ghostGutter.startLine + idx;
+            return (
+              <div key={lineNum} className="search-editor-ghost-num">
+                {lineNum}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -1,0 +1,23 @@
+{
+  "id": "trendmicro_deep_security_v2_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "Trend Micro Deep Security",
+  "description": "Google SecOps [TRENDMICRO_DEEP_SECURITY] (LEEF) — Trend Micro Deep Security Manager LEEF 2.0 with custom caret (^) delimiter",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 dsm-prod-01.corp.example.com LEEF:2.0|Trend Micro|Deep Security Manager|20.0.912|1005924|^|devTime=Nov 28 2026 14:22:01^cat=Intrusion Prevention^sev=8^src=203.0.113.77^srcPort=51422^dst=10.20.2.10^dstPort=443^proto=TCP^identHostName=srv-web-01.corp.example.com^act=Reset^msg=HTTP SQL Injection Vulnerability",
+    "<132>Nov 28 14:22:07 dsm-prod-01.corp.example.com LEEF:2.0|Trend Micro|Deep Security Manager|20.0.912|1011241|^|devTime=Nov 28 2026 14:22:07^cat=Intrusion Prevention^sev=10^src=192.0.2.88^srcPort=48811^dst=10.20.3.12^dstPort=8080^proto=TCP^identHostName=srv-app-02.corp.example.com^act=Drop^msg=Apache Log4j JNDI Remote Code Execution",
+    "<134>Nov 28 14:22:13 dsm-prod-01.corp.example.com LEEF:2.0|Trend Micro|Deep Security Manager|20.0.912|3000015|^|devTime=Nov 28 2026 14:22:13^cat=Integrity Monitoring^sev=7^src=10.20.0.10^srcPort=0^dst=10.20.0.10^dstPort=0^proto=NONE^identHostName=dc01.corp.example.com^act=Alert^msg=Critical System Binary Modified",
+    "<132>Nov 28 14:22:19 dsm-prod-01.corp.example.com LEEF:2.0|Trend Micro|Deep Security Manager|20.0.912|4000001|^|devTime=Nov 28 2026 14:22:19^cat=Anti-Malware^sev=9^src=10.20.1.15^srcPort=0^dst=10.20.1.15^dstPort=0^proto=NONE^identHostName=wkstn-alice.corp.example.com^act=Quarantine^msg=Trojan.Win64.COBALT.A Detected",
+    "<134>Nov 28 14:22:25 dsm-prod-01.corp.example.com LEEF:2.0|Trend Micro|Deep Security Manager|20.0.912|2000018|^|devTime=Nov 28 2026 14:22:25^cat=Firewall^sev=6^src=10.20.8.41^srcPort=54812^dst=10.20.9.10^dstPort=445^proto=TCP^identHostName=db-prod-01.corp.example.com^act=Deny^msg=Unauthorized SMB Lateral Movement Blocked",
+    "<132>Nov 28 14:22:31 dsm-prod-01.corp.example.com LEEF:2.0|Trend Micro|Deep Security Manager|20.0.912|5000022|^|devTime=Nov 28 2026 14:22:31^cat=Log Inspection^sev=8^src=203.0.113.199^srcPort=52110^dst=10.20.2.12^dstPort=22^proto=TCP^identHostName=bastion-01.corp.example.com^act=Alert^msg=SSH Brute Force Authentication Failures",
+    "<134>Nov 28 14:22:38 dsm-prod-01.corp.example.com LEEF:2.0|Trend Micro|Deep Security Manager|20.0.912|6000010|^|devTime=Nov 28 2026 14:22:38^cat=Application Control^sev=7^src=10.20.3.14^srcPort=0^dst=10.20.3.14^dstPort=0^proto=NONE^identHostName=srv-app-03.corp.example.com^act=Block^msg=Execution of Unrecognized Binary Blocked"
+  ]
+}

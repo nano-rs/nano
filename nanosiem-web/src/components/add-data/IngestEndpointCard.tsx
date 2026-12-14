@@ -31,7 +31,7 @@ export function IngestEndpointCard({
 }) {
   const rows: Array<{ key: string; protocol?: string; label: string; value: string; title?: string }> = [
     { key: 'host', label: 'host', value: endpoint.hostname },
-    { key: 'hec', protocol: 'hec', label: 'HEC', value: endpoint.hec_event_url, title: 'Vector HEC listener (authenticates the token itself)' },
+    { key: 'hec', protocol: 'hec', label: 'HEC', value: endpoint.hec_event_url, title: 'Native nanostore HEC listener (authenticates the token itself)' },
     { key: 'nano_https', protocol: 'nano_https', label: 'HTTP JSON', value: endpoint.nano_https_url },
     {
       key: 'otlp_http',

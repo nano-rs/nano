@@ -53,6 +53,65 @@ pub enum VersionManagerError {
     TuningLogNotRevertible(Uuid),
 }
 
+/// Attempt threshold at which a failing runtime-sync job escalates to a slow
+/// 15-minute capped retry cadence and emits a `Critical` system-health alert.
+///
+/// Transient storage/infrastructure outages NEVER stop automatic claiming so
+/// rules recover automatically as soon as storage returns. Only rows carrying
+/// an explicit `[poison]` deterministic-failure marker stop automatic claims
+/// once they reach [`MAX_RUNTIME_SYNC_ATTEMPTS`].
+pub const MAX_RUNTIME_SYNC_ATTEMPTS: i32 = 10;
+
+/// Prefix stamped onto `last_error` when a runtime-sync failure is proven to be
+/// a deterministic poison error (e.g. permanently invalid rule syntax) rather
+/// than a transient infrastructure outage.
+pub const RUNTIME_SYNC_POISON_PREFIX: &str = "[poison] ";
+
+/// Returns `true` once a runtime-sync job has reached the escalation threshold.
+pub const fn is_runtime_sync_dead_letter(attempts: i32) -> bool {
+    attempts >= MAX_RUNTIME_SYNC_ATTEMPTS
+}
+
+/// Returns `true` when a runtime-sync error is deterministic/unrecoverable without
+/// an operator editing the rule (syntax/schema error), as opposed to a transient
+/// storage outage that must keep retrying at capped slow backoff.
+pub fn is_deterministic_runtime_sync_poison(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timeout")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("memory_limit_exceeded")
+        || lower.contains("503")
+        || lower.contains("502")
+        || lower.contains("504")
+    {
+        return false;
+    }
+    lower.starts_with("[poison]")
+        || lower.contains("syntax_error")
+        || lower.contains("unknown_identifier")
+        || lower.contains("type_mismatch")
+        || lower.contains("invalid rule query")
+}
+
+const CLAIM_PENDING_RUNTIME_SYNC_SQL: &str = r#"
+SELECT rule_id, desired_version_id
+FROM detection_rule_runtime_sync_jobs
+WHERE NOT (attempts >= $1 AND COALESCE(last_error, '') LIKE '[poison]%')
+  AND (status = 'pending'
+       OR updated_at <= NOW() - (
+           CASE
+               WHEN attempts >= $1 THEN INTERVAL '15 minutes'
+               ELSE INTERVAL '5 seconds' * LEAST(attempts, 60)
+           END
+       ))
+  AND (claimed_by IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes')
+ORDER BY updated_at
+FOR UPDATE SKIP LOCKED
+LIMIT 1
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionRevertResult {
     pub version_id: i32,
@@ -98,6 +157,31 @@ fn rule_row_matches_target(
         && severity == target.severity
 }
 
+/// Compact snapshot of a rule's pre-mutation state used to backfill `v1`
+/// (`initial_creation`) inside an already-locked version-write transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct RuleVersionBaseline {
+    pub query: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub severity: String,
+    pub enabled: bool,
+    pub created_at: chrono::DateTime<Utc>,
+}
+
+impl RuleVersionBaseline {
+    pub(crate) fn from_version(version: &RuleVersion) -> Self {
+        Self {
+            query: version.query.clone(),
+            name: version.name.clone(),
+            description: version.description.clone(),
+            severity: version.severity.clone(),
+            enabled: version.enabled,
+            created_at: version.created_at,
+        }
+    }
+}
+
 /// Rule version manager service
 #[derive(Clone)]
 pub struct RuleVersionManager {
@@ -108,6 +192,97 @@ impl RuleVersionManager {
     /// Create a new rule version manager
     pub fn new(pg_pool: PgPool) -> Self {
         Self { pg_pool }
+    }
+
+    /// Insert a new version inside a caller-owned transaction that already holds
+    /// `FOR UPDATE` on `detection_rules` for `version.rule_id`.
+    ///
+    /// When the rule has zero rows in `detection_rule_versions` and `baseline` is
+    /// provided, first backfills `v1` (`initial_creation`) preserving
+    /// `baseline.created_at` (marking `v1` active only when `version.is_active` is
+    /// false so the rule can never enter a 0-active state), then inserts `version`
+    /// as `v2`.
+    pub(crate) async fn insert_version_with_baseline_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        baseline: Option<&RuleVersionBaseline>,
+        version: &RuleVersion,
+    ) -> Result<i32, sqlx::Error> {
+        let current_max: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version_number), 0)
+             FROM detection_rule_versions
+             WHERE rule_id = $1",
+        )
+        .bind(version.rule_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        let next_version_number = if current_max == 0 {
+            if let Some(base) = baseline {
+                // Keep the backfilled v1 active if the incoming version is non-active
+                // so a rule can never end up with zero active version rows.
+                let baseline_active = !version.is_active;
+                sqlx::query(
+                    "INSERT INTO detection_rule_versions (
+                        rule_id, version_number, query, name, description, severity,
+                        enabled, is_active, created_at, created_by, change_reason,
+                        tuning_proposal_id, reverted_from_version
+                    ) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, NULL, NULL)",
+                )
+                .bind(version.rule_id)
+                .bind(&base.query)
+                .bind(&base.name)
+                .bind(&base.description)
+                .bind(&base.severity)
+                .bind(base.enabled)
+                .bind(baseline_active)
+                .bind(base.created_at)
+                .bind(VersionChangeReason::InitialCreation.to_string())
+                .execute(&mut **tx)
+                .await?;
+                2
+            } else {
+                1
+            }
+        } else {
+            current_max + 1
+        };
+
+        // The rule-row lock serializes all version writers. Deactivate and
+        // insert in the same transaction so an insert failure rolls back the
+        // deactivation instead of committing a zero-active state.
+        if version.is_active {
+            sqlx::query(
+                "UPDATE detection_rule_versions
+                 SET is_active = false
+                 WHERE rule_id = $1",
+            )
+            .bind(version.rule_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+
+        sqlx::query_scalar(
+            "INSERT INTO detection_rule_versions (
+                rule_id, version_number, query, name, description, severity,
+                enabled, is_active, created_by, change_reason,
+                tuning_proposal_id, reverted_from_version
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            RETURNING id",
+        )
+        .bind(version.rule_id)
+        .bind(next_version_number)
+        .bind(&version.query)
+        .bind(&version.name)
+        .bind(&version.description)
+        .bind(&version.severity)
+        .bind(version.enabled)
+        .bind(version.is_active)
+        .bind(version.created_by)
+        .bind(&version.change_reason)
+        .bind(version.tuning_proposal_id)
+        .bind(version.reverted_from_version)
+        .fetch_one(&mut **tx)
+        .await
     }
 
     /// Create a new version for a detection rule
@@ -125,6 +300,21 @@ impl RuleVersionManager {
     /// * `RuleNotFound` - If the rule doesn't exist
     /// * `DatabaseError` - If the database operation fails
     pub async fn create_version(&self, version: RuleVersion) -> Result<i32, VersionManagerError> {
+        self.create_version_with_baseline(None, version).await
+    }
+
+    /// Create a new version for a detection rule, atomically snapshotting an
+    /// inactive `v1` (`initial_creation`) baseline first if the rule currently
+    /// has zero rows in `detection_rule_versions`.
+    ///
+    /// Preserves the pre-mutation state (and `baseline.created_at`) on
+    /// legacy/imported rules that lacked a `v1` snapshot so the first edit
+    /// becomes `v2` and remains revertible.
+    pub async fn create_version_with_baseline(
+        &self,
+        baseline: Option<RuleVersion>,
+        version: RuleVersion,
+    ) -> Result<i32, VersionManagerError> {
         let mut tx = self.pg_pool.begin().await?;
 
         // Every rule-version writer takes the same parent-row lock. This makes
@@ -139,55 +329,74 @@ impl RuleVersionManager {
             return Err(VersionManagerError::RuleNotFound(version.rule_id));
         }
 
-        // Get the next version number
-        let next_version_number: i32 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(version_number), 0) + 1 
-             FROM detection_rule_versions 
-             WHERE rule_id = $1",
+        let baseline_snapshot = baseline.as_ref().map(RuleVersionBaseline::from_version);
+        let version_id = Self::insert_version_with_baseline_in_tx(
+            &mut tx,
+            baseline_snapshot.as_ref(),
+            &version,
         )
-        .bind(version.rule_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        // If this version is being marked as active, deactivate all other versions for this rule
-        if version.is_active {
-            sqlx::query(
-                "UPDATE detection_rule_versions 
-                 SET is_active = false 
-                 WHERE rule_id = $1",
-            )
-            .bind(version.rule_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Insert the new version
-        let version_id: i32 = sqlx::query_scalar(
-            "INSERT INTO detection_rule_versions (
-                rule_id, version_number, query, name, description, severity,
-                enabled, is_active, created_by, change_reason, 
-                tuning_proposal_id, reverted_from_version
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            RETURNING id",
-        )
-        .bind(version.rule_id)
-        .bind(next_version_number)
-        .bind(&version.query)
-        .bind(&version.name)
-        .bind(&version.description)
-        .bind(&version.severity)
-        .bind(version.enabled)
-        .bind(version.is_active)
-        .bind(version.created_by)
-        .bind(&version.change_reason)
-        .bind(version.tuning_proposal_id)
-        .bind(version.reverted_from_version)
-        .fetch_one(&mut *tx)
         .await?;
 
         tx.commit().await?;
 
         Ok(version_id)
+    }
+
+    /// Seed an active `v1` (`initial_creation`) snapshot if and only if the rule
+    /// currently has zero rows in `detection_rule_versions`. Returns `Some(id)`
+    /// when seeded, or `None` when version history already exists.
+    pub async fn ensure_initial_version(
+        &self,
+        initial: RuleVersion,
+    ) -> Result<Option<i32>, VersionManagerError> {
+        let mut tx = self.pg_pool.begin().await?;
+
+        let locked_rule: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM detection_rules WHERE id = $1 FOR UPDATE")
+                .bind(initial.rule_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        if locked_rule.is_none() {
+            return Err(VersionManagerError::RuleNotFound(initial.rule_id));
+        }
+
+        let current_max: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version_number), 0)
+             FROM detection_rule_versions
+             WHERE rule_id = $1",
+        )
+        .bind(initial.rule_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if current_max > 0 {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let version_id: i32 = sqlx::query_scalar(
+            "INSERT INTO detection_rule_versions (
+                rule_id, version_number, query, name, description, severity,
+                enabled, is_active, created_at, created_by, change_reason,
+                tuning_proposal_id, reverted_from_version
+            ) VALUES ($1, 1, $2, $3, $4, $5, $6, true, $7, $8, $9, NULL, NULL)
+            RETURNING id",
+        )
+        .bind(initial.rule_id)
+        .bind(&initial.query)
+        .bind(&initial.name)
+        .bind(&initial.description)
+        .bind(&initial.severity)
+        .bind(initial.enabled)
+        .bind(initial.created_at)
+        .bind(initial.created_by)
+        .bind(VersionChangeReason::InitialCreation.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(version_id))
     }
 
     /// Get the active version for a detection rule
@@ -674,21 +883,25 @@ impl RuleVersionManager {
             .await?;
         }
 
-        // Disable auto-tuning for 7 days
-        let disabled_until = Utc::now() + Duration::days(7);
-        sqlx::query(
-            "UPDATE detection_rules
-             SET auto_tuning_disabled_until = CASE
-                    WHEN auto_tuning_disabled_until IS NULL
-                         OR auto_tuning_disabled_until < $1 THEN $1
-                    ELSE auto_tuning_disabled_until
-                 END
-             WHERE id = $2",
-        )
-        .bind(disabled_until)
-        .bind(rule_id)
-        .execute(&mut *tx)
-        .await?;
+        // Disable auto-tuning for 7 days only when the revert actually changed
+        // the rule (no-op reverts such as reverting across a hints/pause-only
+        // version must not silently suppress auto-tuning).
+        if changed {
+            let disabled_until = Utc::now() + Duration::days(7);
+            sqlx::query(
+                "UPDATE detection_rules
+                 SET auto_tuning_disabled_until = CASE
+                        WHEN auto_tuning_disabled_until IS NULL
+                             OR auto_tuning_disabled_until < $1 THEN $1
+                        ELSE auto_tuning_disabled_until
+                     END
+                 WHERE id = $2",
+            )
+            .bind(disabled_until)
+            .bind(rule_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         if detection_mode == "real-time" && changed {
             sqlx::query(
@@ -767,25 +980,18 @@ impl RuleVersionManager {
     }
 
     /// Claim one pending real-time reconciliation job using a stale-safe lease.
+    ///
+    /// Rows that have reached [`MAX_RUNTIME_SYNC_ATTEMPTS`] are excluded
+    /// (dead-lettered) so a poison DDL failure cannot spin forever.
     pub async fn claim_pending_runtime_sync(
         &self,
         owner: &str,
     ) -> Result<Option<PendingRuntimeSync>, VersionManagerError> {
         let mut tx = self.pg_pool.begin().await?;
-        let row = sqlx::query(
-            r#"
-            SELECT rule_id, desired_version_id
-            FROM detection_rule_runtime_sync_jobs
-            WHERE (status = 'pending'
-                   OR updated_at <= NOW() - (INTERVAL '5 seconds' * LEAST(attempts, 60)))
-              AND (claimed_by IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes')
-            ORDER BY updated_at
-            FOR UPDATE SKIP LOCKED
-            LIMIT 1
-            "#,
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row = sqlx::query(CLAIM_PENDING_RUNTIME_SYNC_SQL)
+            .bind(MAX_RUNTIME_SYNC_ATTEMPTS)
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(row) = row else {
             tx.commit().await?;
             return Ok(None);
@@ -875,7 +1081,7 @@ impl RuleVersionManager {
         owner: &str,
         expected_rule_revision: chrono::DateTime<Utc>,
     ) -> Result<bool, VersionManagerError> {
-        Ok(sqlx::query(
+        let completed = sqlx::query(
             "DELETE FROM detection_rule_runtime_sync_jobs job
              USING detection_rules rule
              WHERE job.rule_id = $1
@@ -891,7 +1097,17 @@ impl RuleVersionManager {
         .execute(&self.pg_pool)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        if completed {
+            let health = crate::system_health::SystemHealthRepository::new(self.pg_pool.clone());
+            let _ = health
+                .resolve_by_dedup_key(&format!(
+                    "detection:runtime_sync:dead_letter:{}",
+                    pending.rule_id
+                ))
+                .await;
+        }
+        Ok(completed)
     }
 
     /// Complete an orphan-view cleanup after the PostgreSQL rule was deleted.
@@ -900,7 +1116,7 @@ impl RuleVersionManager {
         pending: &PendingRuntimeSync,
         owner: &str,
     ) -> Result<bool, VersionManagerError> {
-        Ok(sqlx::query(
+        let completed = sqlx::query(
             "DELETE FROM detection_rule_runtime_sync_jobs
              WHERE rule_id = $1 AND desired_version_id = $2 AND claimed_by = $3
                AND NOT EXISTS (SELECT 1 FROM detection_rules WHERE id = $1)",
@@ -911,33 +1127,133 @@ impl RuleVersionManager {
         .execute(&self.pg_pool)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        if completed {
+            let health = crate::system_health::SystemHealthRepository::new(self.pg_pool.clone());
+            let _ = health
+                .resolve_by_dedup_key(&format!(
+                    "detection:runtime_sync:dead_letter:{}",
+                    pending.rule_id
+                ))
+                .await;
+        }
+        Ok(completed)
     }
 
     /// Record a failed reconciliation and release it for distributed retry.
+    ///
+    /// Transient infrastructure/storage failures ALWAYS continue retrying at a
+    /// slow 15-minute capped backoff once `attempts` reaches
+    /// [`MAX_RUNTIME_SYNC_ATTEMPTS`] while raising a deduplicated `Critical`
+    /// system-health alert (auto-resolved on completion). Only deterministic
+    /// poison errors (`[poison]`) halt automatic retries at the attempt cap.
     pub async fn fail_runtime_sync(
         &self,
         pending: &PendingRuntimeSync,
         owner: &str,
         error: &str,
     ) -> Result<bool, VersionManagerError> {
-        Ok(sqlx::query(
+        let is_poison = is_deterministic_runtime_sync_poison(error);
+        let stored_error = if is_poison && !error.starts_with(RUNTIME_SYNC_POISON_PREFIX) {
+            format!("{RUNTIME_SYNC_POISON_PREFIX}{error}")
+        } else {
+            error.to_string()
+        };
+        let attempts: Option<i32> = sqlx::query_scalar(
             r#"
             UPDATE detection_rule_runtime_sync_jobs
             SET status = 'failed', attempts = attempts + 1,
                 claimed_by = NULL, claimed_at = NULL,
                 last_error = LEFT($4, 2000), updated_at = NOW()
             WHERE rule_id = $1 AND desired_version_id = $2 AND claimed_by = $3
+            RETURNING attempts
             "#,
         )
         .bind(pending.rule_id)
         .bind(pending.desired_version_id)
         .bind(owner)
-        .bind(error)
-        .execute(&self.pg_pool)
-        .await?
-        .rows_affected()
-            == 1)
+        .bind(&stored_error)
+        .fetch_optional(&self.pg_pool)
+        .await?;
+
+        let Some(attempts) = attempts else {
+            return Ok(false);
+        };
+
+        if is_runtime_sync_dead_letter(attempts) {
+            if is_poison {
+                tracing::error!(
+                    rule_id = %pending.rule_id,
+                    desired_version_id = pending.desired_version_id,
+                    attempts,
+                    max_attempts = MAX_RUNTIME_SYNC_ATTEMPTS,
+                    "Detection rule runtime sync job quarantined after deterministic poison error; update or revert rule to re-trigger"
+                );
+                metrics::counter!(
+                    "nano_poison_batch_dead_letter_total",
+                    "queue" => "rule_runtime_sync",
+                )
+                .increment(1);
+            } else {
+                tracing::error!(
+                    rule_id = %pending.rule_id,
+                    desired_version_id = pending.desired_version_id,
+                    attempts,
+                    "Detection rule runtime sync failing repeatedly on transient error; continuing at 15m capped backoff until storage recovers"
+                );
+            }
+            let health = crate::system_health::SystemHealthRepository::new(self.pg_pool.clone());
+            let (title, summary) = if is_poison {
+                (
+                    "Detection rule runtime sync quarantined after repeated poison failures",
+                    format!(
+                        "Real-time detection rule {} (version {}) hit a deterministic runtime error {} time(s) \
+                         and was quarantined at the {} attempt cap. Last error: {}",
+                        pending.rule_id,
+                        pending.desired_version_id,
+                        attempts,
+                        MAX_RUNTIME_SYNC_ATTEMPTS,
+                        crate::db::pg_text::pg_safe_error_text(&stored_error),
+                    ),
+                )
+            } else {
+                (
+                    "Detection rule runtime sync stalled on repeated transient failures",
+                    format!(
+                        "Real-time detection rule {} (version {}) has failed runtime reconciliation {} time(s) \
+                         and is retrying at 15-minute capped backoff until storage recovers. Last error: {}",
+                        pending.rule_id,
+                        pending.desired_version_id,
+                        attempts,
+                        crate::db::pg_text::pg_safe_error_text(&stored_error),
+                    ),
+                )
+            };
+            let mut event = crate::system_health::PublishHealthEvent::new(
+                format!("detection:runtime_sync:dead_letter:{}", pending.rule_id),
+                crate::system_health::HealthCategory::Integration,
+                crate::system_health::HealthSeverity::Critical,
+                title,
+                summary,
+                "rule_runtime_sync",
+                "rule_version_manager",
+            );
+            event.resource_type = "detection_rule".to_string();
+            event.resource_id = Some(pending.rule_id.to_string());
+            event.remediation = Some(
+                "Inspect the rule query and storage runtime logs. Transient outages recover automatically; for deterministic syntax errors, edit or revert the rule to reset attempts."
+                    .to_string(),
+            );
+            if let Err(err) = health.publish(&event).await {
+                tracing::debug!(
+                    rule_id = %pending.rule_id,
+                    error = %err,
+                    "Best-effort system health publish for stalled/quarantined runtime sync failed"
+                );
+            }
+        }
+
+        Ok(true)
     }
 
     /// Get a specific version by ID
@@ -1037,6 +1353,22 @@ mod tests {
             &base.severity,
             &base,
         ));
+    }
+
+    #[test]
+    fn runtime_sync_dead_letter_cap_is_enforced_in_claim_query() {
+        assert!(MAX_RUNTIME_SYNC_ATTEMPTS >= 3);
+        assert!(!is_runtime_sync_dead_letter(0));
+        assert!(!is_runtime_sync_dead_letter(MAX_RUNTIME_SYNC_ATTEMPTS - 1));
+        assert!(is_runtime_sync_dead_letter(MAX_RUNTIME_SYNC_ATTEMPTS));
+        assert!(is_runtime_sync_dead_letter(MAX_RUNTIME_SYNC_ATTEMPTS + 5));
+        assert!(
+            CLAIM_PENDING_RUNTIME_SYNC_SQL.contains("LIKE '[poison]%'")
+                && CLAIM_PENDING_RUNTIME_SYNC_SQL.contains("INTERVAL '15 minutes'"),
+            "claim query must quarantine deterministic poison rows while continuing slow-backoff retries on transient outages"
+        );
+        assert!(is_deterministic_runtime_sync_poison("Code: 62. SYNTAX_ERROR: bad query"));
+        assert!(!is_deterministic_runtime_sync_poison("HTTP 503 connection refused timeout"));
     }
 
     // `revert_migration_persists_results_and_runtime_reconciliation` used to live

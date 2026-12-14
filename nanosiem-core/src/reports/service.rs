@@ -54,11 +54,66 @@ use super::{
     ReportExecutionAuthorization,
 };
 
-/// Max result rows fetched for a SEARCH report. Bounds ClickHouse work and
-/// artifact size; the byte cap bounds the rest. A search returning exactly this
-/// many rows with more matching flags the run `truncated`. The CSV artifact is
-/// the consumer of this depth (the HTML table shows far fewer).
+/// Max result rows fetched for a SEARCH report on large (>5 GiB) hosts.
+/// Bounds ClickHouse/NanoStore work and artifact size; the byte cap bounds the
+/// rest. A search returning exactly this many rows with more matching flags the
+/// run `truncated`. The CSV artifact is the consumer of this depth (the HTML
+/// table shows far fewer).
 const REPORT_RESULT_ROW_CAP: usize = 50_000;
+
+/// Reduced search-report row cap for constrained (`<= 5_120 MiB`) containers so
+/// in-memory `serde_json::Value` result vectors + rendered CSV/HTML artifacts
+/// stay safely inside 4 GiB cgroup limits.
+const REPORT_RESULT_ROW_CAP_SMALL: usize = 20_000;
+
+fn detect_effective_container_memory_mib() -> Option<u64> {
+    const MIB: u64 = 1024 * 1024;
+    let cgroup_bytes = crate::system_health::read_local_process_memory().cgroup_limit_bytes;
+    let host_bytes = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|raw| {
+            raw.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                Some(kb.saturating_mul(1024))
+            })
+        });
+    let effective = match (cgroup_bytes, host_bytes) {
+        (Some(cg), Some(host)) => Some(cg.min(host)),
+        (Some(cg), None) => Some(cg),
+        (None, Some(host)) => Some(host),
+        (None, None) => None,
+    }?;
+    Some((effective / MIB).max(1))
+}
+
+fn effective_container_memory_mib() -> Option<u64> {
+    static EFFECTIVE_MEM_MIB: OnceLock<Option<u64>> = OnceLock::new();
+    *EFFECTIVE_MEM_MIB.get_or_init(detect_effective_container_memory_mib)
+}
+
+fn default_max_concurrent_runs_for_mem_mib(mem_mib: Option<u64>) -> usize {
+    match mem_mib {
+        Some(mib) if mib <= 5_120 => 1,
+        _ => 2,
+    }
+}
+
+fn default_result_row_cap_for_mem_mib(mem_mib: Option<u64>) -> usize {
+    match mem_mib {
+        Some(mib) if mib <= 5_120 => REPORT_RESULT_ROW_CAP_SMALL,
+        _ => REPORT_RESULT_ROW_CAP,
+    }
+}
+
+fn report_result_row_cap() -> usize {
+    std::env::var("REPORT_RESULT_ROW_CAP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(REPORT_RESULT_ROW_CAP))
+        .unwrap_or_else(|| default_result_row_cap_for_mem_mib(effective_container_memory_mib()))
+}
 
 /// Max result rows fetched PER DASHBOARD PANEL — deliberately far lower than the
 /// search cap. A dashboard report executes up to `MAX_DASHBOARD_PANELS` panels
@@ -150,10 +205,12 @@ impl From<ReportAuthorizationError> for ReportError {
 fn exec_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| {
+        let default_permits =
+            default_max_concurrent_runs_for_mem_mib(effective_container_memory_mib());
         let permits = std::env::var("REPORT_MAX_CONCURRENT_RUNS")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(default_permits)
             .max(1);
         Arc::new(Semaphore::new(permits))
     })
@@ -325,11 +382,12 @@ impl ReportService {
         update: UpdateReportDefinition,
         restricted_editor: Option<Uuid>,
     ) -> Result<ReportDefinition, ReportError> {
+        let existing = self.get_definition(id).await?;
+
         // Query edits mirror validate_source: only a search report has a query,
         // and it can never be blanked — an empty query would make every future
         // run fail. Fails closed on whitespace-only input.
         if let Some(ref query) = update.source_query {
-            let existing = self.get_definition(id).await?;
             match existing.source_type {
                 ReportSourceType::Search => {
                     if query.trim().is_empty() {
@@ -346,14 +404,9 @@ impl ReportService {
             }
         }
 
-        // Recompute next_run_at only when the cron changed.
-        let next_run_at = if let Some(ref cron) = update.cron_expression {
-            validate_cron(cron).map_err(|e| ReportError::InvalidCron(e.to_string()))?;
-            validate_cron_interval(cron)?;
-            calculate_next_run(cron).map_err(|e| ReportError::InvalidCron(e.to_string()))?
-        } else {
-            None
-        };
+        // Recompute next_run_at when the cron changed OR when a report is
+        // enabled from disabled (or enabled with next_run_at IS NULL).
+        let next_run_at = resolve_update_next_run(&existing, &update)?;
         self.repository
             .update_definition(id, &update, next_run_at, restricted_editor)
             .await
@@ -575,43 +628,53 @@ impl ReportService {
             }
             Ok(authorization) => match self.owner_scope(def).await {
                 Err(e) => Err(e),
-                Ok(scope) => {
-                    // NAN-5612: an owner without detections:view cannot run a
-                    // dataset=signals report (the search service refuses it).
-                    let scope = scope.with_signals_denied(authorization.signals_denied());
-                    // NAN-3222: the run executes as its owner, so an owner
-                    // query naming a hidden source is audited like a member
-                    // search (rate limited; the run is unchanged).
-                    let audit_scope = self.denied_source_audit.as_ref().and_then(|sink| {
-                        crate::search::denied_source_audit::DeniedSourceAuditScope::new(
-                            def.owner_id,
-                            None,
-                            scope.deny_set(),
-                            "reports/run",
-                            None,
-                            crate::audit::ClientContext::default(),
-                            sink.clone(),
-                        )
-                    });
-                    let produce = self.produce(def, &scope, &authorization);
-                    let produced = match audit_scope {
-                        Some(audit_scope) => {
-                            tokio::time::timeout(
-                                timeout,
-                                crate::search::denied_source_audit::with_scope(
-                                    Arc::new(audit_scope),
-                                    produce,
-                                ),
+                Ok(scope) => match self.owner_tenant(def).await {
+                    Err(e) => Err(e),
+                    Ok(tenant_id) => {
+                        // NAN-5612: an owner without detections:view cannot run a
+                        // dataset=signals report (the search service refuses it).
+                        let scope = scope.with_signals_denied(authorization.signals_denied());
+                        // NAN-3222: the run executes as its owner, so an owner
+                        // query naming a hidden source is audited like a member
+                        // search (rate limited; the run is unchanged).
+                        let audit_scope = self.denied_source_audit.as_ref().and_then(|sink| {
+                            crate::search::denied_source_audit::DeniedSourceAuditScope::new(
+                                def.owner_id,
+                                None,
+                                scope.deny_set(),
+                                "reports/run",
+                                None,
+                                crate::audit::ClientContext::default(),
+                                sink.clone(),
                             )
-                            .await
+                        });
+                        // Bind the report's authoritative tenant task-locally across every
+                        // SearchService call (search, companion provenance, dashboard panels)
+                        // so nanostore segment isolation and GDPR Art. 17 redaction hold
+                        // even inside spawned manual & scheduled report worker tasks.
+                        let produce = crate::search::external_executor::with_gdpr_tenant(
+                            tenant_id,
+                            self.produce(def, &scope, &authorization),
+                        );
+                        let produced = match audit_scope {
+                            Some(audit_scope) => {
+                                tokio::time::timeout(
+                                    timeout,
+                                    crate::search::denied_source_audit::with_scope(
+                                        Arc::new(audit_scope),
+                                        produce,
+                                    ),
+                                )
+                                .await
+                            }
+                            None => tokio::time::timeout(timeout, produce).await,
+                        };
+                        match produced {
+                            Ok(res) => res,
+                            Err(_) => Err(ReportError::Timeout),
                         }
-                        None => tokio::time::timeout(timeout, produce).await,
-                    };
-                    match produced {
-                        Ok(res) => res,
-                        Err(_) => Err(ReportError::Timeout),
                     }
-                }
+                },
             },
         };
 
@@ -716,6 +779,37 @@ impl ReportService {
         Ok(ScopeSet::from_denied(deny))
     }
 
+    /// Resolve the execution tenant for a report run (fail-closed).
+    ///
+    /// Always re-verifies the owner's current `tenant:<id>` role claims from PostgreSQL
+    /// (failing closed on DB error, conflicting/malformed tenant claims, or when the owner
+    /// has moved out of the tenant captured in `def.tenant_id` at creation time so scheduled
+    /// reports never continue executing against a former tenant's data).
+    async fn owner_tenant(&self, def: &ReportDefinition) -> Result<String, ReportError> {
+        let roles = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT DISTINCT r.name
+              FROM user_groups ug
+              JOIN group_roles gr ON gr.group_id = ug.group_id
+              JOIN roles r ON r.id = gr.role_id
+             WHERE ug.user_id = $1
+               AND lower(btrim(r.name)) LIKE 'tenant:%'
+            "#,
+        )
+        .bind(def.owner_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            ReportError::Execution(format!(
+                "could not resolve the report owner's tenant scope ({e}); \
+                 failing closed — the report was not run"
+            ))
+        })?;
+        let default_tenant =
+            crate::search::external_executor::resolve_default_gdpr_tenant_id();
+        resolve_authorized_report_tenant(def.tenant_id.as_deref(), &roles, &default_tenant)
+    }
+
     /// F-31: snapshot the global restricted-`source_type` registry (best-effort,
     /// normalized). Used as the fail-closed stamp when a run's manifest cannot be
     /// trusted (`source_types_complete = false`). An error/empty registry yields
@@ -776,7 +870,16 @@ impl ReportService {
         // in the query. A query with a scan no companion can express (lateral,
         // asset/cloud/retro pivots, subsearch filters) or a non-nPL result set
         // is incomplete, so the gate denies every restricted requester.
-        let bases = match companion_query.and_then(report_companion_queries) {
+        let group_field = if self.search_service.has_external_executor()
+            || self.search_service.active_profile_id() == crate::schema::SchemaId::Ocsf
+        {
+            "metadata.log_source"
+        } else {
+            "source_type"
+        };
+        let bases = match companion_query
+            .and_then(|q| report_companion_queries_for_field(q, group_field))
+        {
             Some(bases) => bases,
             None => return (direct, false),
         };
@@ -870,7 +973,7 @@ impl ReportService {
         let req = SearchRequest {
             query: safe_query,
             time_range: TimeRangeInput::new(start, now),
-            limit: Some(REPORT_RESULT_ROW_CAP),
+            limit: Some(report_result_row_cap()),
             offset: None,
             include_sql: Some(false),
             skip_histogram: true,
@@ -879,7 +982,11 @@ impl ReportService {
             table_view: false,
             request_id: None,
             async_mode: false,
-            priority: None,
+            // Run report exports in the analytics/background lane so `nano/spool`
+            // routes them to `SearchLane::HeavyLongHaul` (up to REPORT_RESULT_ROW_CAP
+            // = 50,000 rows instead of the 10,000-row interactive cap) and keeps
+            // ClickHouse interactive traffic isolated.
+            priority: Some("analytics".to_string()),
             dataset: None,
         };
 
@@ -895,7 +1002,7 @@ impl ReportService {
         let rows = resp.results;
         let columns = resp.column_order.unwrap_or_default();
         let result_truncated =
-            rows.len() == REPORT_RESULT_ROW_CAP && resp.total_count > rows.len() as u64;
+            is_search_report_truncated(rows.len(), resp.total_count, resp.warnings.as_deref());
 
         let (csv_bytes, csv_trunc) =
             render::render_csv(&rows, &columns, REPORT_ARTIFACT_BYTE_CAP);
@@ -1079,7 +1186,13 @@ impl ReportService {
             // (`RawSqlAuditAccess::Hidden`), independent of the owner's audit:view,
             // so the ClickHouse `source_type!='audit'` row policy strips audit
             // rows. The retired handler-side inject_audit_filter is gone.
-            let expanded = crate::sql_hygiene::expand_sql_time_macros(&query, &start, &end);
+            let expanded = if self.search_service.has_external_executor() {
+                let with_time =
+                    crate::sql_hygiene::expand_sql_time_macros_rfc3339(&query, &start, &end);
+                crate::sql_hygiene::rewrite_legacy_ocsf_table_refs(&with_time)
+            } else {
+                crate::sql_hygiene::expand_sql_time_macros(&query, &start, &end)
+            };
             self.search_service
                 .search_sql(
                     RawSqlRequest {
@@ -1333,6 +1446,79 @@ impl ReportService {
     }
 }
 
+/// Resolve a single authoritative tenant identifier from `tenant:<id>` role
+/// names, failing closed to [`crate::auth::INVALID_TENANT_SENTINEL`] when any
+/// `tenant:` role is malformed or multiple distinct tenants conflict.
+pub(crate) fn resolve_single_tenant_from_roles(roles: &[String]) -> Option<String> {
+    let mut tenants = BTreeSet::new();
+    let mut saw_any = false;
+    for role in roles {
+        let trimmed = role.trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
+        {
+            continue;
+        }
+        saw_any = true;
+        let raw = trimmed[7..].trim();
+        if raw.is_empty()
+            || raw == "."
+            || raw == ".."
+            || raw.len() > 64
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Some(crate::auth::INVALID_TENANT_SENTINEL.to_string());
+        }
+        tenants.insert(raw.to_string());
+    }
+    if !saw_any {
+        None
+    } else if tenants.len() == 1 {
+        tenants.into_iter().next()
+    } else {
+        Some(crate::auth::INVALID_TENANT_SENTINEL.to_string())
+    }
+}
+
+/// Fail-closed authorization of a report's execution tenant against the owner's current
+/// PostgreSQL `tenant:<id>` role claims.
+///
+/// - Conflicting or malformed owner tenant claims always fail closed with `AuthorizationDenied`.
+/// - When `captured_tenant` was persisted on the report definition at creation time, the owner's
+///   current effective tenant MUST still match `captured_tenant`; if the owner changed tenants or
+///   had their tenant role revoked, execution fails closed instead of continuing to query their
+///   former tenant's data or silently drifting into another tenant.
+/// - For legacy pre-migration-422 definitions (`captured_tenant == None`), uses the owner's
+///   resolved current tenant (falling back to `default_tenant` only when unscoped).
+pub(crate) fn resolve_authorized_report_tenant(
+    captured_tenant: Option<&str>,
+    owner_roles: &[String],
+    default_tenant: &str,
+) -> Result<String, ReportError> {
+    let resolved = resolve_single_tenant_from_roles(owner_roles);
+    if resolved.as_deref() == Some(crate::auth::INVALID_TENANT_SENTINEL) {
+        return Err(ReportError::AuthorizationDenied(
+            "report owner has conflicting or malformed tenant claims; run skipped".to_string(),
+        ));
+    }
+    let current_tenant = resolved.unwrap_or_else(|| {
+        crate::search::external_executor::normalize_gdpr_tenant_id(default_tenant)
+    });
+    if let Some(captured) = captured_tenant.map(str::trim).filter(|s| !s.is_empty()) {
+        if captured != current_tenant {
+            return Err(ReportError::AuthorizationDenied(
+                "report owner's current tenant no longer matches the report's tenant boundary; run skipped"
+                    .to_string(),
+            ));
+        }
+        return Ok(captured.to_string());
+    }
+    Ok(current_tenant)
+}
+
 /// Per-run execution timeout (env-overridable, floored at 30s).
 fn run_timeout_secs() -> u64 {
     std::env::var("REPORT_RUN_TIMEOUT_SECS")
@@ -1353,8 +1539,67 @@ fn stale_timeout_secs() -> i64 {
         .max(floor)
 }
 
-/// F-31: DISTINCT normalized `source_type` values across a slice of event rows,
-/// reading both the per-event `source_type` column and the aggregate
+/// Recompute `next_run_at` when updating a report definition:
+/// - Always validate & recompute when `cron_expression` changes.
+/// - Also recompute whenever `enabled` transitions to `true` (from `false`) OR
+///   `enabled == Some(true)` while `existing.next_run_at.is_none()`, so a report
+///   created disabled and later enabled actually runs on schedule.
+pub(crate) fn resolve_update_next_run(
+    existing: &ReportDefinition,
+    update: &UpdateReportDefinition,
+) -> Result<Option<DateTime<Utc>>, ReportError> {
+    if let Some(ref cron) = update.cron_expression {
+        validate_cron(cron).map_err(|e| ReportError::InvalidCron(e.to_string()))?;
+        validate_cron_interval(cron)?;
+        return calculate_next_run(cron).map_err(|e| ReportError::InvalidCron(e.to_string()));
+    }
+    let effective_enabled = update.enabled.unwrap_or(existing.enabled);
+    if effective_enabled && (!existing.enabled || existing.next_run_at.is_none()) {
+        validate_cron(&existing.cron_expression)
+            .map_err(|e| ReportError::InvalidCron(e.to_string()))?;
+        validate_cron_interval(&existing.cron_expression)?;
+        return calculate_next_run(&existing.cron_expression)
+            .map_err(|e| ReportError::InvalidCron(e.to_string()));
+    }
+    Ok(None)
+}
+
+/// Accurate truncation indicator for search report outputs regardless of the
+/// underlying engine's active row cap (10k interactive, 50k HeavyLongHaul, or
+/// post-pipeline scan truncation warnings).
+pub(crate) fn is_search_report_truncated(
+    returned_rows: usize,
+    total_count: u64,
+    warnings: Option<&[crate::search::QueryWarningOutput]>,
+) -> bool {
+    let has_truncation_warning = warnings.is_some_and(|ws| {
+        ws.iter().any(|w| {
+            matches!(
+                w.code.as_str(),
+                "RESULT_LIMIT_TRUNCATED" | "POST_PIPELINE_SCAN_TRUNCATED" | "SQL_SCAN_TRUNCATED"
+            )
+        })
+    });
+    total_count > returned_rows as u64 || has_truncation_warning
+}
+
+/// Extract a row's log source identifier from canonical OCSF `metadata.log_source`
+/// (flat dotted or nested object) with fallback to legacy `source_type`.
+fn row_log_source(event: &Value) -> Option<&str> {
+    event
+        .get("metadata.log_source")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            event
+                .get("metadata")
+                .and_then(|m| m.get("log_source"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| event.get("source_type").and_then(|v| v.as_str()))
+}
+
+/// F-31: DISTINCT normalized `metadata.log_source` / `source_type` values across a slice of event rows,
+/// reading both the per-event log source column and the aggregate
 /// `_nano_source_types` stamp — the same two forms as
 /// [`crate::db::repository::alerts::distinct_source_types`], but over a `&[Value]`
 /// so a 50k-row search result is not deep-cloned into a `Value::Array` just to
@@ -1369,17 +1614,15 @@ fn distinct_source_types_over(rows: &[Value]) -> BTreeSet<String> {
     }
     let mut set = BTreeSet::new();
     for event in rows {
-        // NAN-2155 (codex round 5): the per-event `source_type` is
+        // NAN-2155 (codex round 5): the per-event log source is
         // ingest-controlled. Letting a forged reserved marker into a report's
         // manifest would make `report_artifact_download_allowed` deny EVERY
         // source-restricted requester — including the report's own owner — so a
         // single crafted event could take a scheduled report offline. Only the
         // engine's `_nano_source_types` stamp below may carry the sentinel,
         // where it legitimately means "provenance unresolved".
-        if let Some(st) = event
-            .get("source_type")
-            .and_then(|v| v.as_str())
-            .filter(|st| !crate::auth::is_reserved_source_type(st))
+        if let Some(st) =
+            row_log_source(event).filter(|st| !crate::auth::is_reserved_source_type(st))
         {
             insert_normalized(st, &mut set);
         }
@@ -1402,7 +1645,7 @@ fn distinct_source_types_over(rows: &[Value]) -> BTreeSet<String> {
 /// Returns `(types, trustworthy)`:
 ///
 /// * `trustworthy == false` — the companion returned nothing, or at least ONE
-///   group had a blank / missing / non-string `source_type`, i.e. a slice of the
+///   group had a blank / missing / non-string log source, i.e. a slice of the
 ///   window whose source is unknown. **Partial attribution loses to nothing**
 ///   (codex round 7): a non-empty set of *other* groups must not certify the
 ///   result, or a restricted requester could download an artifact containing
@@ -1417,15 +1660,13 @@ pub(crate) fn companion_provenance(rows: &[Value]) -> (BTreeSet<String>, bool) {
     let mut types: BTreeSet<String> = BTreeSet::new();
     let mut any_unattributed = false;
     for event in rows {
-        match event
-            .get("source_type")
-            .and_then(|v| v.as_str())
+        match row_log_source(event)
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
         {
             Some(source_type) => {
                 // Reserved markers are dropped, never honoured — the companion
-                // reads the ingest-controlled `source_type` column.
+                // reads the ingest-controlled log source column.
                 if !crate::auth::is_reserved_source_type(&source_type) {
                     types.insert(source_type);
                 }
@@ -1441,7 +1682,7 @@ pub(crate) fn companion_provenance(rows: &[Value]) -> (BTreeSet<String>, bool) {
     (types, true)
 }
 
-/// NAN-5039: the companion `<scan> | stats count by source_type` for EVERY
+/// NAN-5039: the companion `<scan> | stats count by metadata.log_source` for EVERY
 /// scan in `query` — the leading search and each `join` / `append`
 /// subsearch — or `None` when any scan cannot be expressed that way, which
 /// makes the manifest incomplete (fail closed):
@@ -1453,21 +1694,29 @@ pub(crate) fn companion_provenance(rows: &[Value]) -> (BTreeSet<String>, bool) {
 ///   transforming the piped rows: `lateral`, `asset`, `cloud`, `retro`,
 ///   `baseline`, `tree`, `resolve_identity`, `risk`, and the OTLP page
 ///   commands.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn report_companion_queries(query: &str) -> Option<Vec<String>> {
-    fn collect(node: &Query, out: &mut Vec<String>) -> Option<()> {
+    report_companion_queries_for_field(query, "metadata.log_source")
+}
+
+pub(crate) fn report_companion_queries_for_field(
+    query: &str,
+    group_field: &str,
+) -> Option<Vec<String>> {
+    fn collect(node: &Query, group_field: &str, out: &mut Vec<String>) -> Option<()> {
         match node {
             Query::Search(expr) => {
                 if crate::search::query_processing::query_manipulation::search_expr_has_subsearch(expr) {
                     return None;
                 }
-                out.push(format!("{} | stats count by source_type", expr.pretty_print()));
+                out.push(format!("{} | stats count by {group_field}", expr.pretty_print()));
                 Some(())
             }
             Query::Piped { source, command } => {
-                collect(source, out)?;
+                collect(source, group_field, out)?;
                 match command {
                     Command::Join { subsearch, .. } | Command::Append { subsearch, .. } => {
-                        collect(subsearch, out)
+                        collect(subsearch, group_field, out)
                     }
                     Command::Lateral { .. }
                     | Command::Asset { .. }
@@ -1489,7 +1738,7 @@ pub(crate) fn report_companion_queries(query: &str) -> Option<Vec<String>> {
     }
     let parsed = parse_query(query).ok()?;
     let mut out = Vec::new();
-    collect(&parsed, &mut out)?;
+    collect(&parsed, group_field, &mut out)?;
     Some(out)
 }
 
@@ -1515,3 +1764,21 @@ fn artifact_basename(name: &str, at: DateTime<Utc>) -> String {
 #[cfg(test)]
 #[path = "manifest_plan_tests.rs"]
 mod manifest_plan_tests;
+
+#[cfg(test)]
+mod memory_scaling_tests {
+    use super::*;
+
+    #[test]
+    fn report_concurrency_and_row_cap_scale_for_4gib_containers() {
+        assert_eq!(default_max_concurrent_runs_for_mem_mib(Some(4_096)), 1);
+        assert_eq!(default_max_concurrent_runs_for_mem_mib(Some(5_120)), 1);
+        assert_eq!(default_max_concurrent_runs_for_mem_mib(Some(8_192)), 2);
+        assert_eq!(default_max_concurrent_runs_for_mem_mib(None), 2);
+
+        assert_eq!(default_result_row_cap_for_mem_mib(Some(4_096)), 20_000);
+        assert_eq!(default_result_row_cap_for_mem_mib(Some(5_120)), 20_000);
+        assert_eq!(default_result_row_cap_for_mem_mib(Some(8_192)), 50_000);
+        assert_eq!(default_result_row_cap_for_mem_mib(None), 50_000);
+    }
+}

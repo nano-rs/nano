@@ -56,10 +56,11 @@ fn user_aliased_aggregate_works() {
     }));
     assert_eq!(field(&v, MATCH_KIND), "aggregate");
     assert_eq!(field(&v, MATCH_EVENT_TIME), "2026-05-16T18:00:14.000000Z");
-    // actions_attempted wins over count-based derivation
+    // Headline measure + the descriptive summary (Pass 3A): the count says
+    // how much, actions_attempted says what.
     assert_eq!(
         field(&v, MATCH_EVENT_LABEL),
-        "getsecretvalue, deletesecurity, ..."
+        "1,000,000 denied count · getsecretvalue, deletesecurity, ..."
     );
 }
 
@@ -609,4 +610,273 @@ fn summary_udm_dns_query_column_does_not_go_blank() {
     // A nested OCSF `query` object is not read as a string.
     let nested = json!({ "query": { "hostname": "y.example" } });
     assert_eq!(event_summary(&nested).as_deref(), Some("dns y.example"));
+}
+
+// ------------------------------------------- numeric epoch aggregates (OCSF `time`)
+
+/// Shape of the kestrel aggregate match: `min(time) as first_seen,
+/// max(time) as last_seen by actor.user.email_addr` over OCSF epoch-ms `time`.
+fn ocsf_epoch_aggregate() -> Value {
+    json!({
+        "first_seen": 1796499015613_i64,
+        "last_seen": 1796499871607_i64,
+        "_nano_detected_at": "2026-12-05T20:41:53.093009348+00:00",
+        "_nano_entity_key": "actor.user.email_addr=",
+        "_nano_window_end_ms": 1796499899999_i64,
+        "_nano_window_start_ms": 1796499000000_i64,
+        "countries": ["US"],
+        "denied_ops": 170,
+        "operations": ["Docker-GetManifest", "Docker-HeadBlob", "Docker-HeadManifest"],
+        "source_ips": ["2604:4500:9:3d:1c00:f6ff:fe00:433", "32.216.10.126"],
+    })
+}
+
+#[test]
+fn numeric_epoch_ms_first_last_seen_is_an_aggregate_with_rfc3339_time() {
+    let v = normalize(ocsf_epoch_aggregate());
+    assert_eq!(field(&v, MATCH_KIND), "aggregate");
+    let t = field(&v, MATCH_EVENT_TIME);
+    assert_eq!(t, "2026-12-05T19:44:31.607Z");
+    let parsed = chrono::DateTime::parse_from_rfc3339(t).expect("valid RFC 3339");
+    assert_eq!(parsed.timestamp_millis(), 1796499871607);
+    assert_eq!(
+        field(&v, MATCH_EVENT_LABEL),
+        "170 denied ops · Docker-GetManifest, Docker-HeadBlob, Docker-HeadManifest"
+    );
+    // The original numeric columns stay untouched for the detail view.
+    assert_eq!(v["first_seen"], json!(1796499015613_i64));
+    assert_eq!(v["last_seen"], json!(1796499871607_i64));
+}
+
+#[test]
+fn numeric_epoch_seconds_and_underscore_markers_are_accepted() {
+    let v = normalize(json!({ "_last_seen": 1796499871, "count": 3 }));
+    assert_eq!(field(&v, MATCH_KIND), "aggregate");
+    assert_eq!(field(&v, MATCH_EVENT_TIME), "2026-12-05T19:44:31.000Z");
+
+    // Float-typed whole epochs (some JSON paths widen integers) still count.
+    let v = normalize(json!({ "first_seen": 1796499015613.0, "last_seen": 1796499871607.0 }));
+    assert_eq!(field(&v, MATCH_KIND), "aggregate");
+    assert_eq!(field(&v, MATCH_EVENT_TIME), "2026-12-05T19:44:31.607Z");
+}
+
+#[test]
+fn small_integers_do_not_masquerade_as_timestamps() {
+    // `denied_ops` makes this an aggregate row (Pass 3A `*_ops` measure),
+    // but the small integers in first/last_seen still never become a time.
+    let v = normalize(json!({ "first_seen": 170, "last_seen": 0, "denied_ops": 170 }));
+    assert_eq!(field(&v, MATCH_KIND), "aggregate");
+    assert!(v.get(MATCH_EVENT_TIME).is_none());
+
+    for bad in [json!(-1), json!(1.5e12 + 0.5), json!(f64::MAX), json!(5_000_000_000_000_i64), json!(true)] {
+        let v = normalize(json!({ "timestamp": bad, "eventName": "x" }));
+        assert!(v.get(MATCH_EVENT_TIME).is_none(), "{bad} became a time");
+    }
+}
+
+#[test]
+fn aggregate_without_time_column_falls_back_to_window_end() {
+    let v = normalize(json!({
+        "denied_count": 170,
+        "_nano_detected_at": "2026-12-05T20:41:53.093009348+00:00",
+        "_nano_window_end_ms": 1796499899999_i64,
+    }));
+    assert_eq!(field(&v, MATCH_KIND), "aggregate");
+    assert_eq!(field(&v, MATCH_EVENT_TIME), "2026-12-05T19:44:59.999Z");
+
+    // A raw row never borrows the window end (nor `_nano_detected_at`).
+    let v = normalize(json!({ "eventName": "S3Read", "_nano_window_end_ms": 1796499899999_i64 }));
+    assert_eq!(field(&v, MATCH_KIND), "raw");
+    assert!(v.get(MATCH_EVENT_TIME).is_none());
+}
+
+#[test]
+fn explicit_time_beats_window_end() {
+    let mut row = ocsf_epoch_aggregate();
+    row["last_seen"] = json!("2026-12-05T20:30:00Z");
+    row["first_seen"] = json!("2026-12-05T20:29:00Z");
+    let v = normalize(row);
+    assert_eq!(field(&v, MATCH_EVENT_TIME), "2026-12-05T20:30:00Z");
+}
+
+#[test]
+fn ocsf_email_resolves_the_user_entity_and_empty_stays_absent() {
+    let v = normalize(json!({ "actor.user.email_addr": "dev@example.org", "denied_ops": 3 }));
+    assert_eq!(field(&v, MATCH_ENTITY), "dev@example.org");
+    assert_eq!(field(&v, MATCH_ENTITY_TYPE), "user");
+
+    let v = normalize(json!({ "user": { "email_addr": "auth@example.org" } }));
+    assert_eq!(field(&v, MATCH_ENTITY), "auth@example.org");
+
+    // The name still wins over the email when both are present.
+    let v = normalize(json!({ "actor.user.name": "dev", "actor.user.email_addr": "dev@example.org" }));
+    assert_eq!(field(&v, MATCH_ENTITY), "dev");
+
+    // The kestrel row grouped by an EMPTY email: no subject, not `""`.
+    let mut row = ocsf_epoch_aggregate();
+    row["actor.user.email_addr"] = json!("");
+    let v = normalize(row);
+    assert!(v.get(MATCH_ENTITY).is_none());
+    assert!(v.get(MATCH_ENTITY_TYPE).is_none());
+}
+
+#[test]
+fn ocsf_uid_is_the_last_identity_fallback_before_network() {
+    let v = normalize(json!({ "actor.user.uid": "AIDA123", "src_endpoint.ip": "10.0.0.1" }));
+    assert_eq!(field(&v, MATCH_ENTITY), "AIDA123");
+    assert_eq!(field(&v, MATCH_ENTITY_TYPE), "user");
+}
+
+// ------------------------------------------- aggregate labels: measure · summary
+
+#[test]
+fn edge_web_exploit_probe_label_is_measure_and_sample_path() {
+    // nano_edge_web_exploit_and_path_traversal_probe
+    let v = normalize(json!({
+        "probe_hits": 4,
+        "unique_paths": 1,
+        "sample_paths": ["/.git/config"],
+        "countries": ["NL"],
+        "asns": ["BestDC Limited"],
+        "first_seen": 1796496112000_i64,
+        "last_seen": 1796496114000_i64,
+        "src_endpoint.ip": "193.47.62.31",
+    }));
+    assert_eq!(field(&v, MATCH_KIND), "aggregate");
+    assert_eq!(field(&v, MATCH_EVENT_LABEL), "4 probe hits · /.git/config");
+    assert_eq!(field(&v, MATCH_EVENT_TIME), "2026-12-05T18:41:54.000Z");
+    assert_eq!(field(&v, MATCH_ENTITY), "193.47.62.31");
+}
+
+#[test]
+fn gcp_permission_denied_recon_burst_label() {
+    // nano_gcp_permission_denied_recon_burst
+    let v = normalize(json!({
+        "denied_ops": 170,
+        "operations": ["Docker-GetManifest", "Docker-HeadBlob", "Docker-HeadManifest"],
+        "source_ips": ["2604:4500:9:3d:1c00:f6ff:fe00:433", "32.216.10.126"],
+        "countries": ["US"],
+        "first_seen": 1796499015613_i64,
+        "last_seen": 1796499871607_i64,
+    }));
+    assert_eq!(field(&v, MATCH_KIND), "aggregate");
+    assert_eq!(
+        field(&v, MATCH_EVENT_LABEL),
+        "170 denied ops · Docker-GetManifest, Docker-HeadBlob, Docker-HeadManifest"
+    );
+}
+
+#[test]
+fn primary_volume_measure_beats_larger_cardinality_measure() {
+    let v = normalize(json!({ "blocked_hits": 3, "unique_paths": 40 }));
+    assert_eq!(field(&v, MATCH_EVENT_LABEL), "3 blocked hits");
+    // Cardinality alone still labels the row, singular when it is one.
+    let v = normalize(json!({ "unique_paths": 1, "first_seen": "2026-05-16 14:20:28", "last_seen": "2026-05-16 14:35:10" }));
+    assert_eq!(field(&v, MATCH_EVENT_LABEL), "1 unique path");
+}
+
+#[test]
+fn new_measure_suffixes_mark_rows_as_aggregates() {
+    for key in [
+        "probe_hits",
+        "not_found_hits",
+        "failed_ops",
+        "auth_events",
+        "web_requests",
+        "login_attempts",
+        "requests",
+        "attempts",
+        "events",
+        "ops",
+    ] {
+        let v = normalize(json!({ key: 7, "src_endpoint.ip": "10.0.0.1" }));
+        assert_eq!(field(&v, MATCH_KIND), "aggregate", "{key}");
+        assert_eq!(
+            field(&v, MATCH_EVENT_LABEL),
+            format!("7 {}", key.replace('_', " ")),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn singular_grammar_for_a_count_of_one() {
+    for (key, want) in [
+        ("hits", "1 hit"),
+        ("denied_ops", "1 denied op"),
+        ("queries", "1 query"),
+        ("unique_ips", "1 unique ip"),
+        ("unique_hosts", "1 unique host"),
+        ("recon_commands", "1 recon command"),
+        ("events", "1 event"),
+        ("unique_status", "1 unique status"),
+        ("unique_access", "1 unique access"),
+        ("unique_analysis", "1 unique analysis"),
+        ("unique_addresses", "1 unique address"),
+        ("count", "1 count"),
+    ] {
+        let v = normalize(json!({ key: 1, "first_seen": "2026-05-16 14:20:28", "last_seen": "2026-05-16 14:35:10" }));
+        assert_eq!(field(&v, MATCH_EVENT_LABEL), want, "{key}");
+    }
+    // Plurals stay plural for any other count.
+    let v = normalize(json!({ "unique_paths": 2, "first_seen": "2026-05-16 14:20:28", "last_seen": "2026-05-16 14:35:10" }));
+    assert_eq!(field(&v, MATCH_EVENT_LABEL), "2 unique paths");
+}
+
+#[test]
+fn summary_key_order_and_measure_tie_break_are_stable() {
+    let v = normalize(json!({
+        "a_hits": 5,
+        "b_hits": 5,
+        "hosts": ["h1"],
+        "sample_paths": ["/admin"],
+    }));
+    assert_eq!(field(&v, MATCH_EVENT_LABEL), "5 a hits · /admin");
+}
+
+// Fable rc15 P2-7: the parse-once split is equivalent to the one-shot helper.
+#[test]
+fn risk_entity_field_for_query_matches_normalize_for_query() {
+    assert_eq!(
+        risk_entity_field_for_query("* | risk score=10 entity=target.uid").as_deref(),
+        Some("target.uid")
+    );
+    assert_eq!(risk_entity_field_for_query("* | stats count by x"), None);
+    assert_eq!(risk_entity_field_for_query("((( not nPL"), None);
+    let row = json!({"target": {"uid": "u-1"}, "actor.user.uid": "automation"});
+    let mut a = vec![row.clone()];
+    let mut b = vec![row];
+    normalize_match_events_for_query(&mut a, "* | risk score=10 entity=target.uid");
+    normalize_match_events_with_entity_field(&mut b, Some("target.uid"));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn ocsf_numeric_and_string_time_fields_populate_match_event_time() {
+    // Exact OCSF contributing event shape emitted by nano/spool rules (epoch-ms `time`).
+    let v = normalize(json!({
+        "actor.process.name": "explorer.exe",
+        "actor.user.name": "aperez",
+        "device.hostname": "ws-fin-110.corp.local",
+        "process.name": "svchost.exe",
+        "risk_score": 80,
+        "time": 1796684982016_i64,
+    }));
+    assert_eq!(field(&v, MATCH_EVENT_TIME), "2026-12-07T23:09:42.016Z");
+
+    // `event_time_ms` and stringified epoch-ms `time` also normalize to RFC 3339 UTC.
+    let v_ms = normalize(json!({ "event_time_ms": 1796684982016_i64, "process.name": "cmd.exe" }));
+    assert_eq!(field(&v_ms, MATCH_EVENT_TIME), "2026-12-07T23:09:42.016Z");
+
+    let v_str = normalize(json!({ "time": "1796684982016", "process.name": "cmd.exe" }));
+    assert_eq!(field(&v_str, MATCH_EVENT_TIME), "2026-12-07T23:09:42.016Z");
+
+    let v_dt = normalize(json!({ "time_dt": "2026-12-07T23:09:42.016Z" }));
+    assert_eq!(field(&v_dt, MATCH_EVENT_TIME), "2026-12-07T23:09:42.016Z");
+
+    // Non-timestamp counts/zeros in `time` are rejected fail-closed.
+    for bad in [json!(0), json!(42), json!("0"), json!("42")] {
+        let v_bad = normalize(json!({ "time": bad }));
+        assert!(v_bad.get(MATCH_EVENT_TIME).is_none(), "unexpected time for {bad}");
+    }
 }

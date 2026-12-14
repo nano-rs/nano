@@ -225,6 +225,59 @@ export function formatTimestampHMS(iso: string | null | undefined): string {
   return d.toISOString().slice(11, 19) + ' UTC';
 }
 
+/**
+ * NAN-6140: an event time with an explicit date and zone,
+ * `YYYY-MM-DD HH:MM:SS UTC`. A bare `HH:MM:SS` (the dossier's recent-logon /
+ * recent-file rows carry only the time of day) gets the `UTC` suffix so it is
+ * never read as local time.
+ */
+export function formatUtcDateTimeFull(value: string | null | undefined): string {
+  if (!value) return '';
+  const trimmed = value.trim();
+  if (/^\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(trimmed)) return `${trimmed.slice(0, 8)} UTC`;
+  const d = parseAsUTC(trimmed);
+  if (!d) return value;
+  return `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 19)} UTC`;
+}
+
+/**
+ * NAN-6140: the user an asset-stream event belongs to, for the USER facet.
+ * OCSF columns first (the actor on endpoint/API events, the account on auth
+ * events, then email / uid), the legacy flat `user` key last.
+ */
+const STREAM_USER_KEYS = [
+  'actor.user.name',
+  'user.name',
+  'actor.user.email_addr',
+  'user.email_addr',
+  'actor.user.uid',
+  'user.uid',
+  'user',
+] as const;
+
+export function streamEventUser(details: Record<string, unknown>): string | undefined {
+  for (const k of STREAM_USER_KEYS) {
+    const v = details[k];
+    if (typeof v === 'string' && v.trim() !== '' && v !== '-') return v;
+  }
+  return undefined;
+}
+
+/**
+ * NAN-6140: collapse runs of consecutive identical events (same `key`) into
+ * one entry carrying the run length, for the asset stream's Group toggle.
+ */
+export function groupConsecutiveRepeats<T>(items: readonly T[], key: (item: T) => string): { item: T; count: number }[] {
+  const out: { item: T; count: number; k: string }[] = [];
+  for (const item of items) {
+    const k = key(item);
+    const last = out[out.length - 1];
+    if (last && last.k === k) last.count += 1;
+    else out.push({ item, count: 1, k });
+  }
+  return out.map(({ item, count }) => ({ item, count }));
+}
+
 export function formatDate(iso: string | null | undefined): string {
   const d = parseAsUTC(iso);
   if (!d) return iso ?? '';

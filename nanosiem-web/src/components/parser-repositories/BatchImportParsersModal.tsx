@@ -52,7 +52,13 @@ export function BatchImportParsersModal({
 
   const [configs, setConfigs] = useState<Record<string, ParserImportConfig>>({});
   const [importing, setImporting] = useState(false);
-  const [importProgress, setImportProgress] = useState({ imported: 0, skipped: 0, failed: 0, total: 0 });
+  const [importProgress, setImportProgress] = useState<{
+    imported: number;
+    skipped: number;
+    failed: number;
+    total: number;
+    failedItems: { path: string; error: string }[];
+  }>({ imported: 0, skipped: 0, failed: 0, total: 0, failedItems: [] });
 
   // Initialize configs when modal opens
   useEffect(() => {
@@ -67,7 +73,7 @@ export function BatchImportParsersModal({
     }
     setConfigs(initial);
     setImporting(false);
-    setImportProgress({ imported: 0, skipped: 0, failed: 0, total: 0 });
+    setImportProgress({ imported: 0, skipped: 0, failed: 0, total: 0, failedItems: [] });
   }, [open, parsers]);
 
   const selectedCount = useMemo(
@@ -144,7 +150,7 @@ export function BatchImportParsersModal({
 
     setImporting(true);
 
-    setImportProgress({ imported: 0, skipped: 0, failed: 0, total: plannedItems.length });
+    setImportProgress({ imported: 0, skipped: 0, failed: 0, total: plannedItems.length, failedItems: [] });
 
     try {
       const result = await api.parserRepositories.batchImport(repositoryId, plannedItems);
@@ -154,6 +160,7 @@ export function BatchImportParsersModal({
         skipped: result.skipped,
         failed: result.failed.length,
         total: plannedItems.length,
+        failedItems: result.failed,
       });
 
       toast({
@@ -274,7 +281,7 @@ export function BatchImportParsersModal({
               <CircleAlert className="w-3.5 h-3.5" /> {importProgress.skipped} skipped
             </span>
             {importProgress.failed > 0 && (
-              <span className="flex items-center gap-1 text-red-500">
+              <span className="flex items-center gap-1 text-red-600 dark:text-red-400">
                 <XCircle className="w-3.5 h-3.5" /> {importProgress.failed} failed
               </span>
             )}
@@ -282,6 +289,25 @@ export function BatchImportParsersModal({
               {importProgress.imported + importProgress.skipped + importProgress.failed} / {importProgress.total}
             </span>
           </div>
+          {importProgress.failedItems.length > 0 && (
+            <div
+              role="alert"
+              data-testid="batch-import-errors"
+              className="rounded-md border border-destructive/40 bg-destructive/[0.06] p-3 space-y-1.5 max-h-60 overflow-y-auto"
+            >
+              <div className="text-[11px] font-medium text-destructive">
+                Failed parsers ({importProgress.failedItems.length})
+              </div>
+              <ul className="space-y-1 text-[11px]">
+                {importProgress.failedItems.map((item) => (
+                  <li key={item.path} className="font-mono text-foreground/90 break-words">
+                    <span className="font-semibold">{item.path}</span>:{' '}
+                    <span className="text-destructive">{item.error}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
 

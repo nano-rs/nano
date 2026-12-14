@@ -5,7 +5,7 @@
 // rewrote OCSF fields to UDM `src_host`, a `device.uid` value was opened as a
 // hostname, and the identity clause dropped the FQDN the asset was opened on.
 import { describe, expect, it } from 'vitest';
-import { assetPivotField, primaryIdentityKind, profileEntityFilter } from './asset-pivot';
+import { assetPivotField, isOcsfUserIdentityField, primaryIdentityKind, profileEntityFilter } from './asset-pivot';
 import { assetConceptDrill } from './schema-fields';
 import { withAssetIdentity } from '@/components/search/asset/helpers';
 
@@ -75,5 +75,22 @@ describe('withAssetIdentity', () => {
     expect(primaryIdentityKind('src_ip')).toBe('ip');
     expect(primaryIdentityKind('user.name')).toBe('user');
     expect(primaryIdentityKind('device.uid')).toBeNull();
+  });
+});
+
+describe('OCSF identity fields beyond the seed columns (NAN-6140)', () => {
+  it('buckets device.ip, user ids and emails', () => {
+    expect(primaryIdentityKind('device.ip')).toBe('ip');
+    for (const f of ['user.uid', 'actor.user.uid', 'user.email_addr', 'actor.user.email_addr']) {
+      expect(primaryIdentityKind(f), f).toBe('user');
+      expect(isOcsfUserIdentityField(f), f).toBe(true);
+    }
+    expect(isOcsfUserIdentityField('device.hostname')).toBe(false);
+  });
+
+  it('never offers an `| asset` seed the backend cannot resolve', () => {
+    for (const f of ['device.ip', 'user.uid', 'actor.user.email_addr']) {
+      expect(assetPivotField(f, undefined, 'ocsf'), f).toBeNull();
+    }
   });
 });

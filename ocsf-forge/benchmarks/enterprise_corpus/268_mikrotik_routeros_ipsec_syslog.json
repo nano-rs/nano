@@ -1,0 +1,23 @@
+{
+  "id": "mikrotik_routeros_ipsec_syslog",
+  "category": "mikrotik_routeros",
+  "vendor": "Mikrotik Routeros IPsec",
+  "description": "Enterprise mikrotik routeros telemetry (Syslog prose) for Mikrotik Routeros IPsec [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4014
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "class_uid"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 rb5009-edge-01 ipsec,info initiate new phase 1 (Identity Protection): 198.51.100.1[500]<=>203.0.113.99[500]",
+    "<134>Nov 28 14:22:04 rb5009-edge-01 ipsec,info ISAKMP-SA established 198.51.100.1[500]-203.0.113.99[500] spi:a1b2c3d4e5f60708:1122334455667788",
+    "<134>Nov 28 14:22:06 rb5009-edge-01 ipsec,info IPsec-SA established: ESP/Tunnel 203.0.113.99[500]->198.51.100.1[500] spi=0x0a1b2c3d",
+    "<134>Nov 28 14:22:12 rb5009-edge-01 ipsec,info new ike2 SA (I): branch-west 198.51.100.1[4500]-203.0.113.105[4500] spi:9988776655443322:aabbccddeeff0011",
+    "<131>Nov 28 14:22:18 rb5009-edge-01 ipsec,error phase1 negotiation failed due to time up 198.51.100.1[500]<=>192.0.2.77[500]",
+    "<134>Nov 28 14:22:24 rb5009-edge-01 ipsec,info killing ike2 SA: branch-west 198.51.100.1[4500]-203.0.113.105[4500] spi:9988776655443322:aabbccddeeff0011",
+    "<134>Nov 28 14:22:30 rb5009-edge-01 ipsec,info purging ISAKMP-SA proto_id=ISAKMP spi=a1b2c3d4e5f60708:1122334455667788"
+  ]
+}

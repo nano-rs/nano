@@ -1,0 +1,23 @@
+{
+  "id": "workspace_privileges",
+  "category": "gsec_w5_gcp",
+  "vendor": "Workspace Privileges",
+  "description": "Google SecOps [WORKSPACE_PRIVILEGES] (JSON) — Google Workspace Admin SDK role assignments and privileges context JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5003,
+    3005
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"kind\":\"admin#directory#roleAssignment\",\"roleAssignmentId\":\"90817263540001\",\"roleId\":\"1000000000001\",\"roleName\":\"Super Admin\",\"assignedTo\":\"10495867382910001\",\"assignedToEmail\":\"alice.chen@acme.example\",\"scopeType\":\"CUSTOMER\",\"privilegeName\":\"ORGANIZATION_MANAGEMENT\",\"serviceName\":\"admin\",\"isSuperAdminRole\":true,\"updateTime\":\"2026-11-12T08:14:22Z\"}",
+    "{\"kind\":\"admin#directory#roleAssignment\",\"roleAssignmentId\":\"90817263540002\",\"roleId\":\"1000000000002\",\"roleName\":\"Groups Admin\",\"assignedTo\":\"10495867382910002\",\"assignedToEmail\":\"bob.patel@acme.example\",\"scopeType\":\"CUSTOMER\",\"privilegeName\":\"GROUPS_ALL\",\"serviceName\":\"admin\",\"isSuperAdminRole\":false,\"updateTime\":\"2026-11-14T11:37:05Z\"}",
+    "{\"kind\":\"admin#directory#roleAssignment\",\"roleAssignmentId\":\"90817263540003\",\"roleId\":\"1000000000003\",\"roleName\":\"User Management Admin\",\"assignedTo\":\"10495867382910003\",\"assignedToEmail\":\"carol.kim@acme.example\",\"scopeType\":\"CUSTOMER\",\"privilegeName\":\"USERS_ALL\",\"serviceName\":\"admin\",\"isSuperAdminRole\":false,\"updateTime\":\"2026-11-15T14:22:41Z\"}",
+    "{\"kind\":\"admin#directory#roleAssignment\",\"roleAssignmentId\":\"90817263540004\",\"roleId\":\"1000000000004\",\"roleName\":\"Security Center Admin\",\"assignedTo\":\"10495867382910004\",\"assignedToEmail\":\"dave.okafor@acme.example\",\"scopeType\":\"CUSTOMER\",\"privilegeName\":\"SECURITY_CENTER_INVESTIGATION\",\"serviceName\":\"securitycenter\",\"isSuperAdminRole\":false,\"updateTime\":\"2026-11-17T16:48:19Z\"}",
+    "{\"kind\":\"admin#directory#roleAssignment\",\"roleAssignmentId\":\"90817263540005\",\"roleId\":\"1000000000005\",\"roleName\":\"Help Desk Admin\",\"assignedTo\":\"10495867382910005\",\"assignedToEmail\":\"elena.rossi@acme.example\",\"scopeType\":\"CUSTOMER\",\"privilegeName\":\"USERS_RESET_PASSWORD\",\"serviceName\":\"admin\",\"isSuperAdminRole\":false,\"updateTime\":\"2026-11-19T09:05:33Z\"}",
+    "{\"kind\":\"admin#directory#roleAssignment\",\"roleAssignmentId\":\"90817263540006\",\"roleId\":\"1000000000006\",\"roleName\":\"Mobile Admin\",\"assignedTo\":\"10495867382910006\",\"assignedToEmail\":\"frank.silva@acme.example\",\"scopeType\":\"CUSTOMER\",\"privilegeName\":\"MOBILE_DEVICE_MANAGEMENT\",\"serviceName\":\"mobile\",\"isSuperAdminRole\":false,\"updateTime\":\"2026-11-21T19:51:12Z\"}",
+    "{\"kind\":\"admin#directory#roleAssignment\",\"roleAssignmentId\":\"90817263540007\",\"roleId\":\"1000000000007\",\"roleName\":\"Services Admin\",\"assignedTo\":\"10495867382910007\",\"assignedToEmail\":\"grace.wu@acme.example\",\"scopeType\":\"CUSTOMER\",\"privilegeName\":\"GMAIL_SETTINGS_MANAGEMENT\",\"serviceName\":\"gmail\",\"isSuperAdminRole\":false,\"updateTime\":\"2026-11-24T22:18:47Z\"}"
+  ]
+}

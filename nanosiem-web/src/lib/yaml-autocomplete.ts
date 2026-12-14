@@ -87,7 +87,8 @@ const STATIC_FIELD_OPTIONS: Record<string, AutocompleteOption[]> = {
     { value: 'critical', label: 'Critical', description: 'Immediate action required' },
     { value: 'high', label: 'High', description: 'Urgent attention needed' },
     { value: 'medium', label: 'Medium', description: 'Standard priority' },
-    { value: 'low', label: 'Low', description: 'Informational' },
+    { value: 'low', label: 'Low', description: 'Low priority' },
+    { value: 'informational', label: 'Informational', description: 'Context only, no action needed' },
   ],
   mode: [
     { value: 'staging', label: 'Staging', description: 'Development/testing - not executed' },

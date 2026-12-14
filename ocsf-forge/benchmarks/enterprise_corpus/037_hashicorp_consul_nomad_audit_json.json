@@ -1,0 +1,22 @@
+{
+  "id": "hashicorp_consul_nomad_audit_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Hashicorp Consul Nomad",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Hashicorp Consul Nomad [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"id\":\"csl-aud-0001\",\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"type\":\"HTTPEvent\",\"product\":\"consul\",\"auth\":{\"accessor_id\":\"acc-0001\",\"display_name\":\"alice@corp.example.com\",\"policies\":[\"global-management\"]},\"request\":{\"operation\":\"PUT\",\"endpoint\":\"/v1/kv/prod/payments/db_url\",\"remote_address\":\"10.20.0.15:54321\",\"namespace\":\"prod\"},\"response\":{\"status_code\":200}}",
+    "{\"id\":\"csl-aud-0002\",\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"type\":\"HTTPEvent\",\"product\":\"consul\",\"auth\":{\"accessor_id\":\"anonymous\",\"display_name\":\"anonymous\"},\"request\":{\"operation\":\"GET\",\"endpoint\":\"/v1/acl/tokens\",\"remote_address\":\"10.20.5.33:49880\",\"namespace\":\"default\"},\"response\":{\"status_code\":403}}",
+    "{\"id\":\"nmd-aud-0003\",\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"type\":\"HTTPEvent\",\"product\":\"nomad\",\"auth\":{\"accessor_id\":\"nmd-acc-02\",\"display_name\":\"bob@corp.example.com\",\"policies\":[\"ops-deploy\"]},\"request\":{\"operation\":\"POST\",\"endpoint\":\"/v1/jobs\",\"remote_address\":\"10.20.1.16:52104\",\"namespace\":\"prod\"},\"response\":{\"status_code\":200}}",
+    "{\"id\":\"nmd-aud-0004\",\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"type\":\"HTTPEvent\",\"product\":\"nomad\",\"auth\":{\"accessor_id\":\"nmd-acc-05\",\"display_name\":\"eve@corp.example.com\",\"policies\":[\"read-only\"]},\"request\":{\"operation\":\"POST\",\"endpoint\":\"/v1/client/allocation/alloc-991/exec\",\"remote_address\":\"203.0.113.77:48210\",\"namespace\":\"prod\"},\"response\":{\"status_code\":403}}",
+    "{\"id\":\"csl-aud-0005\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"type\":\"HTTPEvent\",\"product\":\"consul\",\"auth\":{\"accessor_id\":\"acc-0001\",\"display_name\":\"alice@corp.example.com\",\"policies\":[\"global-management\"]},\"request\":{\"operation\":\"PUT\",\"endpoint\":\"/v1/connect/intentions/exact\",\"remote_address\":\"10.20.0.15:54325\",\"namespace\":\"prod\"},\"response\":{\"status_code\":200}}",
+    "{\"id\":\"nmd-aud-0006\",\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"type\":\"HTTPEvent\",\"product\":\"nomad\",\"auth\":{\"accessor_id\":\"nmd-acc-03\",\"display_name\":\"svc_ci\",\"policies\":[\"ci-runner\"]},\"request\":{\"operation\":\"PUT\",\"endpoint\":\"/v1/var/nomad/jobs/payments-api\",\"remote_address\":\"10.20.4.40:51204\",\"namespace\":\"prod\"},\"response\":{\"status_code\":200}}"
+  ]
+}

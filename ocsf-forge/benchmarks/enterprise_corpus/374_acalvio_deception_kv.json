@@ -1,0 +1,23 @@
+{
+  "id": "acalvio_deception_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Acalvio",
+  "description": "Google SecOps [ACALVIO] (SYSLOG + KV) — Acalvio ShadowPlex active deception decoy engagement syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 acalvio-adc-01 ShadowPlex: timestamp=\"2026-11-28T14:22:01Z\" alert_id=\"ACV-77101\" severity=\"High\" threat_type=\"SMB_Decoy_Recon\" src_ip=\"10.20.8.41\" src_port=\"52110\" dst_ip=\"10.20.99.5\" dst_port=\"445\" decoy_name=\"FIN-BACKUP-DECOY01\" user=\"CORP\\eve\" action=\"Alert\" msg=\"Attacker enumerated SMB shares on deception decoy\"",
+    "<130>Nov 28 14:22:07 acalvio-adc-01 ShadowPlex: timestamp=\"2026-11-28T14:22:07Z\" alert_id=\"ACV-77102\" severity=\"Critical\" threat_type=\"SSH_Decoy_Login\" src_ip=\"10.20.8.41\" src_port=\"53112\" dst_ip=\"10.20.99.6\" dst_port=\"22\" decoy_name=\"DB-PROD-DECOY02\" user=\"root\" action=\"Alert\" msg=\"Interactive SSH login attempted on Linux decoy\"",
+    "<130>Nov 28 14:22:13 acalvio-adc-01 ShadowPlex: timestamp=\"2026-11-28T14:22:13Z\" alert_id=\"ACV-77103\" severity=\"Critical\" threat_type=\"HoneyToken_Usage\" src_ip=\"10.20.2.21\" src_port=\"51422\" dst_ip=\"10.20.0.10\" dst_port=\"88\" decoy_name=\"AD-HONEY-USER\" user=\"CORP\\svc_decoy_sql\" action=\"Alert\" msg=\"Deception credential used against Domain Controller\"",
+    "<132>Nov 28 14:22:19 acalvio-adc-01 ShadowPlex: timestamp=\"2026-11-28T14:22:19Z\" alert_id=\"ACV-77104\" severity=\"High\" threat_type=\"RDP_Decoy_Connect\" src_ip=\"10.20.8.41\" src_port=\"54812\" dst_ip=\"10.20.99.7\" dst_port=\"3389\" decoy_name=\"JUMP-DECOY03\" user=\"CORP\\adm_decoy\" action=\"Alert\" msg=\"RDP session initiated to Windows jumpbox decoy\"",
+    "<132>Nov 28 14:22:25 acalvio-adc-01 ShadowPlex: timestamp=\"2026-11-28T14:22:25Z\" alert_id=\"ACV-77105\" severity=\"Medium\" threat_type=\"Port_Scan_Decoy\" src_ip=\"10.20.4.88\" src_port=\"49200\" dst_ip=\"10.20.99.8\" dst_port=\"3306\" decoy_name=\"MYSQL-DECOY04\" user=\"unknown\" action=\"Alert\" msg=\"Internal host scanned database decoy ports\"",
+    "<130>Nov 28 14:22:31 acalvio-adc-01 ShadowPlex: timestamp=\"2026-11-28T14:22:31Z\" alert_id=\"ACV-77106\" severity=\"Critical\" threat_type=\"Ransomware_Bait_Modified\" src_ip=\"10.20.2.25\" src_port=\"51990\" dst_ip=\"10.20.99.5\" dst_port=\"445\" decoy_name=\"FIN-BACKUP-DECOY01\" user=\"CORP\\dave\" action=\"Isolate\" msg=\"Decoy canary file encrypted over SMB share\"",
+    "<132>Nov 28 14:22:38 acalvio-adc-01 ShadowPlex: timestamp=\"2026-11-28T14:22:38Z\" alert_id=\"ACV-77107\" severity=\"High\" threat_type=\"HTTP_Admin_Decoy\" src_ip=\"203.0.113.77\" src_port=\"50214\" dst_ip=\"10.20.99.9\" dst_port=\"8443\" decoy_name=\"JENKINS-DECOY05\" user=\"admin\" action=\"Alert\" msg=\"Exploit probe sent to decoy CI server\""
+  ]
+}

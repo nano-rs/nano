@@ -1,0 +1,23 @@
+{
+  "id": "gcp_cloud_ids_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Cloud Intrusion Detection System",
+  "description": "Google SecOps [GCP_IDS] (JSON) — Google Cloud IDS network intrusion threat alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"insertId\":\"gcp-ids-0001\",\"timestamp\":\"2026-11-28T14:22:01.210Z\",\"severity\":\"CRITICAL\",\"logName\":\"projects/corp-prod-example/logs/ids.googleapis.com%2Fthreat\",\"jsonPayload\":{\"alert_time\":\"2026-11-28T14:22:01Z\",\"name\":\"Apache Log4j Remote Code Execution Vulnerability\",\"threat_id\":\"91991\",\"type\":\"vulnerability\",\"category\":\"code-execution\",\"alert_severity\":\"CRITICAL\",\"source_ip_address\":\"203.0.113.77\",\"source_port\":54120,\"destination_ip_address\":\"10.20.2.10\",\"destination_port\":8080,\"ip_protocol\":\"tcp\",\"application\":\"web-browsing\",\"cves\":[\"CVE-2021-44228\"]}}",
+    "{\"insertId\":\"gcp-ids-0002\",\"timestamp\":\"2026-11-28T14:22:07.405Z\",\"severity\":\"HIGH\",\"logName\":\"projects/corp-prod-example/logs/ids.googleapis.com%2Fthreat\",\"jsonPayload\":{\"alert_time\":\"2026-11-28T14:22:07Z\",\"name\":\"Cobalt Strike HTTP C2 Traffic Detected\",\"threat_id\":\"86420\",\"type\":\"spyware\",\"category\":\"command-and-control\",\"alert_severity\":\"HIGH\",\"source_ip_address\":\"10.20.8.41\",\"source_port\":54812,\"destination_ip_address\":\"203.0.113.199\",\"destination_port\":443,\"ip_protocol\":\"tcp\",\"application\":\"ssl\"}}",
+    "{\"insertId\":\"gcp-ids-0003\",\"timestamp\":\"2026-11-28T14:22:13.819Z\",\"severity\":\"HIGH\",\"logName\":\"projects/corp-prod-example/logs/ids.googleapis.com%2Fthreat\",\"jsonPayload\":{\"alert_time\":\"2026-11-28T14:22:13Z\",\"name\":\"SQL Injection Authentication Bypass Attempt\",\"threat_id\":\"34102\",\"type\":\"vulnerability\",\"category\":\"sql-injection\",\"alert_severity\":\"HIGH\",\"source_ip_address\":\"192.0.2.88\",\"source_port\":49102,\"destination_ip_address\":\"10.20.2.11\",\"destination_port\":443,\"ip_protocol\":\"tcp\",\"application\":\"ssl\"}}",
+    "{\"insertId\":\"gcp-ids-0004\",\"timestamp\":\"2026-11-28T14:22:19.224Z\",\"severity\":\"CRITICAL\",\"logName\":\"projects/corp-prod-example/logs/ids.googleapis.com%2Fthreat\",\"jsonPayload\":{\"alert_time\":\"2026-11-28T14:22:19Z\",\"name\":\"SMBv1 EternalBlue Exploit Attempt\",\"threat_id\":\"40014\",\"type\":\"vulnerability\",\"category\":\"code-execution\",\"alert_severity\":\"CRITICAL\",\"source_ip_address\":\"10.20.8.41\",\"source_port\":52104,\"destination_ip_address\":\"10.20.3.12\",\"destination_port\":445,\"ip_protocol\":\"tcp\",\"application\":\"ms-ds-smb\",\"cves\":[\"CVE-2017-0144\"]}}",
+    "{\"insertId\":\"gcp-ids-0005\",\"timestamp\":\"2026-11-28T14:22:25.630Z\",\"severity\":\"MEDIUM\",\"logName\":\"projects/corp-prod-example/logs/ids.googleapis.com%2Fthreat\",\"jsonPayload\":{\"alert_time\":\"2026-11-28T14:22:25Z\",\"name\":\"SSH Brute Force Login Detection\",\"threat_id\":\"40001\",\"type\":\"vulnerability\",\"category\":\"brute-force\",\"alert_severity\":\"MEDIUM\",\"source_ip_address\":\"203.0.113.77\",\"source_port\":55812,\"destination_ip_address\":\"10.20.2.12\",\"destination_port\":22,\"ip_protocol\":\"tcp\",\"application\":\"ssh\"}}",
+    "{\"insertId\":\"gcp-ids-0006\",\"timestamp\":\"2026-11-28T14:22:31.015Z\",\"severity\":\"HIGH\",\"logName\":\"projects/corp-prod-example/logs/ids.googleapis.com%2Fthreat\",\"jsonPayload\":{\"alert_time\":\"2026-11-28T14:22:31Z\",\"name\":\"DNS Tunneling Data Exfiltration Detected\",\"threat_id\":\"51029\",\"type\":\"spyware\",\"category\":\"dns-c2\",\"alert_severity\":\"HIGH\",\"source_ip_address\":\"10.20.2.21\",\"source_port\":53011,\"destination_ip_address\":\"192.0.2.53\",\"destination_port\":53,\"ip_protocol\":\"udp\",\"application\":\"dns\"}}",
+    "{\"insertId\":\"gcp-ids-0007\",\"timestamp\":\"2026-11-28T14:22:38.901Z\",\"severity\":\"MEDIUM\",\"logName\":\"projects/corp-prod-example/logs/ids.googleapis.com%2Fthreat\",\"jsonPayload\":{\"alert_time\":\"2026-11-28T14:22:38Z\",\"name\":\"OpenSSH RegreSSHion Probe Detected\",\"threat_id\":\"95112\",\"type\":\"vulnerability\",\"category\":\"code-execution\",\"alert_severity\":\"MEDIUM\",\"source_ip_address\":\"192.0.2.66\",\"source_port\":50214,\"destination_ip_address\":\"10.20.2.12\",\"destination_port\":22,\"ip_protocol\":\"tcp\",\"application\":\"ssh\",\"cves\":[\"CVE-2024-6387\"]}}"
+  ]
+}

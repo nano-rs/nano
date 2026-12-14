@@ -484,6 +484,104 @@ mod tests {
     }
 }
 
+/// Whether `NANO_OCSF_DATA_DIR` is configured in the process environment.
+pub fn is_nano_ocsf_env_set() -> bool {
+    env::var("NANO_OCSF_DATA_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Resolve the effective lookup row-data storage backend (`LOOKUP_STORAGE_BACKEND`).
+///
+/// When `NANO_OCSF_DATA_DIR` is active (`nano_ocsf_mode = true`) and
+/// `LOOKUP_STORAGE_BACKEND` is unset/blank, defaults to PostgreSQL instead of
+/// ClickHouse so stateless nanostore deployments never stall on ClickHouse
+/// backfill or generation cleanup at boot.
+pub fn effective_lookup_storage_backend(
+    nano_ocsf_mode: bool,
+) -> nanosiem_core::lookup::LookupStorageBackend {
+    let raw = env::var("LOOKUP_STORAGE_BACKEND").ok();
+    resolve_lookup_storage_backend(raw.as_deref(), nano_ocsf_mode)
+}
+
+fn resolve_lookup_storage_backend(
+    env_value: Option<&str>,
+    nano_ocsf_mode: bool,
+) -> nanosiem_core::lookup::LookupStorageBackend {
+    use nanosiem_core::lookup::LookupStorageBackend;
+
+    let default_backend = if nano_ocsf_mode {
+        LookupStorageBackend::Postgres
+    } else {
+        LookupStorageBackend::ClickHouse
+    };
+
+    match env_value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => default_backend,
+        Some(v) if v.eq_ignore_ascii_case("postgres") || v.eq_ignore_ascii_case("pg") => {
+            LookupStorageBackend::Postgres
+        }
+        Some(v) if v.eq_ignore_ascii_case("clickhouse") || v.eq_ignore_ascii_case("ch") => {
+            LookupStorageBackend::ClickHouse
+        }
+        Some(other) => {
+            tracing::warn!(
+                value = %other,
+                nano_ocsf_mode,
+                ?default_backend,
+                "Unrecognized LOOKUP_STORAGE_BACKEND value; falling back to mode default"
+            );
+            default_backend
+        }
+    }
+}
+
+#[cfg(test)]
+mod lookup_backend_tests {
+    use super::resolve_lookup_storage_backend;
+    use nanosiem_core::lookup::LookupStorageBackend;
+
+    #[test]
+    fn nanostore_mode_defaults_lookup_storage_backend_to_postgres() {
+        assert_eq!(
+            resolve_lookup_storage_backend(None, true),
+            LookupStorageBackend::Postgres
+        );
+        assert_eq!(
+            resolve_lookup_storage_backend(Some("   "), true),
+            LookupStorageBackend::Postgres
+        );
+    }
+
+    #[test]
+    fn dual_mode_defaults_lookup_storage_backend_to_clickhouse() {
+        assert_eq!(
+            resolve_lookup_storage_backend(None, false),
+            LookupStorageBackend::ClickHouse
+        );
+        assert_eq!(
+            resolve_lookup_storage_backend(Some(""), false),
+            LookupStorageBackend::ClickHouse
+        );
+    }
+
+    #[test]
+    fn explicit_lookup_storage_backend_env_overrides_mode_default() {
+        assert_eq!(
+            resolve_lookup_storage_backend(Some("clickhouse"), true),
+            LookupStorageBackend::ClickHouse
+        );
+        assert_eq!(
+            resolve_lookup_storage_backend(Some("postgres"), false),
+            LookupStorageBackend::Postgres
+        );
+        assert_eq!(
+            resolve_lookup_storage_backend(Some("pg"), false),
+            LookupStorageBackend::Postgres
+        );
+    }
+}
+
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {

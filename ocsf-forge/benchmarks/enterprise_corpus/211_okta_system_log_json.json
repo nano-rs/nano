@@ -1,0 +1,22 @@
+{
+  "id": "okta_system_log_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Okta System Log",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Okta System Log [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"uuid\":\"okta-0001\",\"published\":\"2026-11-28T14:22:01.120Z\",\"eventType\":\"user.session.start\",\"displayMessage\":\"User login to Okta\",\"severity\":\"INFO\",\"actor\":{\"id\":\"00u001\",\"type\":\"User\",\"alternateId\":\"alice@corp.example.com\",\"displayName\":\"Alice Smith\"},\"client\":{\"ipAddress\":\"203.0.113.10\",\"userAgent\":{\"rawUserAgent\":\"Mozilla/5.0\",\"os\":\"Mac OS X\",\"browser\":\"CHROME\"},\"geographicalContext\":{\"city\":\"Ashburn\",\"state\":\"Virginia\",\"country\":\"United States\"}},\"outcome\":{\"result\":\"SUCCESS\",\"reason\":null},\"authenticationContext\":{\"authenticationProvider\":\"OKTA_AUTHENTICATION_PROVIDER\",\"credentialType\":\"PASSWORD\"}}",
+    "{\"uuid\":\"okta-0002\",\"published\":\"2026-11-28T14:22:05.230Z\",\"eventType\":\"user.session.start\",\"displayMessage\":\"User login to Okta\",\"severity\":\"WARN\",\"actor\":{\"id\":\"00u002\",\"type\":\"User\",\"alternateId\":\"bob@corp.example.com\",\"displayName\":\"Bob Jones\"},\"client\":{\"ipAddress\":\"192.0.2.88\",\"userAgent\":{\"rawUserAgent\":\"Mozilla/5.0\",\"os\":\"Windows 10\",\"browser\":\"CHROME\"},\"geographicalContext\":{\"city\":\"Frankfurt\",\"state\":\"Hesse\",\"country\":\"Germany\"}},\"outcome\":{\"result\":\"FAILURE\",\"reason\":\"INVALID_CREDENTIALS\"},\"authenticationContext\":{\"authenticationProvider\":\"OKTA_AUTHENTICATION_PROVIDER\",\"credentialType\":\"PASSWORD\"}}",
+    "{\"uuid\":\"okta-0003\",\"published\":\"2026-11-28T14:22:10.340Z\",\"eventType\":\"user.authentication.auth_via_mfa\",\"displayMessage\":\"Authentication of user via MFA\",\"severity\":\"INFO\",\"actor\":{\"id\":\"00u001\",\"type\":\"User\",\"alternateId\":\"alice@corp.example.com\",\"displayName\":\"Alice Smith\"},\"client\":{\"ipAddress\":\"203.0.113.10\",\"userAgent\":{\"rawUserAgent\":\"Mozilla/5.0\",\"os\":\"Mac OS X\",\"browser\":\"CHROME\"},\"geographicalContext\":{\"city\":\"Ashburn\",\"state\":\"Virginia\",\"country\":\"United States\"}},\"outcome\":{\"result\":\"SUCCESS\",\"reason\":null},\"authenticationContext\":{\"authenticationProvider\":\"FACTOR_PROVIDER\",\"credentialType\":\"FIDO2\"}}",
+    "{\"uuid\":\"okta-0004\",\"published\":\"2026-11-28T14:22:15.450Z\",\"eventType\":\"user.authentication.auth_via_mfa\",\"displayMessage\":\"Authentication of user via MFA\",\"severity\":\"WARN\",\"actor\":{\"id\":\"00u005\",\"type\":\"User\",\"alternateId\":\"eve@corp.example.com\",\"displayName\":\"Eve Adams\"},\"client\":{\"ipAddress\":\"203.0.113.77\",\"userAgent\":{\"rawUserAgent\":\"Python-urllib/3.11\",\"os\":\"Linux\",\"browser\":\"UNKNOWN\"},\"geographicalContext\":{\"city\":\"Amsterdam\",\"state\":\"North Holland\",\"country\":\"Netherlands\"}},\"outcome\":{\"result\":\"FAILURE\",\"reason\":\"MFA_PUSH_REJECTED\"},\"authenticationContext\":{\"authenticationProvider\":\"FACTOR_PROVIDER\",\"credentialType\":\"OKTA_VERIFY\"}}",
+    "{\"uuid\":\"okta-0005\",\"published\":\"2026-11-28T14:22:20.560Z\",\"eventType\":\"user.authentication.sso\",\"displayMessage\":\"User single sign on to app\",\"severity\":\"INFO\",\"actor\":{\"id\":\"00u003\",\"type\":\"User\",\"alternateId\":\"charlie@corp.example.com\",\"displayName\":\"Charlie Lee\"},\"client\":{\"ipAddress\":\"203.0.113.44\",\"userAgent\":{\"rawUserAgent\":\"Mozilla/5.0\",\"os\":\"Windows 11\",\"browser\":\"EDGE\"},\"geographicalContext\":{\"city\":\"New York\",\"state\":\"New York\",\"country\":\"United States\"}},\"outcome\":{\"result\":\"SUCCESS\",\"reason\":null},\"target\":[{\"id\":\"0oa001\",\"type\":\"AppInstance\",\"displayName\":\"AWS Production SSO\"}]}",
+    "{\"uuid\":\"okta-0006\",\"published\":\"2026-11-28T14:22:25.670Z\",\"eventType\":\"user.session.end\",\"displayMessage\":\"User logout from Okta\",\"severity\":\"INFO\",\"actor\":{\"id\":\"00u001\",\"type\":\"User\",\"alternateId\":\"alice@corp.example.com\",\"displayName\":\"Alice Smith\"},\"client\":{\"ipAddress\":\"203.0.113.10\",\"userAgent\":{\"rawUserAgent\":\"Mozilla/5.0\",\"os\":\"Mac OS X\",\"browser\":\"CHROME\"},\"geographicalContext\":{\"city\":\"Ashburn\",\"state\":\"Virginia\",\"country\":\"United States\"}},\"outcome\":{\"result\":\"SUCCESS\",\"reason\":null}}"
+  ]
+}

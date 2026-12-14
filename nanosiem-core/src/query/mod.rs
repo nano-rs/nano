@@ -85,7 +85,11 @@ pub use clickhouse_sql_gen::otel::{
     metric_scalar_sql, metric_tag_keys_sql, metric_tag_values_sql, metric_timeseries_v2_sql,
     valid_tag_key, MetricAgg, MetricQuery, MetricTagFilter,
 };
-pub use parser::{parse_query, ParseError};
+pub use parser::{
+    compiled_query_cache_stats, global_compiled_query_cache, parse_query, parse_query_cached,
+    CompiledQueryCache, CompiledQueryCacheStats, ParseError, COMPILED_QUERY_CACHE_CAPACITY,
+    COMPILED_QUERY_CACHE_MAX_INPUT_BYTES, COMPILED_QUERY_CACHE_SHARDS,
+};
 // NAN-5583: hunts (enterprise) case pivots quote values with the same rules.
 #[cfg(feature = "enterprise")]
 pub(crate) use pretty_print::npl_quoted_literal;

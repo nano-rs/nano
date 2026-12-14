@@ -1,0 +1,24 @@
+{
+  "id": "hypr_mfa_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "HYPR MFA",
+  "description": "Google SecOps [HYPR_MFA] (CSV) — HYPR Passwordless FIDO2 MFA audit trail CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "eventTimeUtc,eventName,userName,deviceName,ipAddress,applicationId,authMethod,status,failureReason,rpAppId",
+    "2026-11-28T14:22:01Z,AUTH_COMPLETED,alice@example.com,iPhone16-Alice,198.51.100.44,corp-workstation-login,FIDO2_Biometric,SUCCESS,,HYPR-Prod-Web",
+    "2026-11-28T14:22:07Z,AUTH_FAILED,bob@example.com,Pixel9-Bob,203.0.113.77,corp-vpn-sso,FIDO2_Push,FAILURE,UserDeniedPrompt,HYPR-Prod-VPN",
+    "2026-11-28T14:22:13Z,DEVICE_PAIRED,carol@example.com,iPhone16-Carol,10.20.1.18,corp-workstation-login,FIDO2_PIN,SUCCESS,,HYPR-Prod-Workstation",
+    "2026-11-28T14:22:19Z,AUTH_COMPLETED,dave@example.com,YubiKey5-Dave,10.20.2.25,corp-admin-console,FIDO2_SecurityKey,SUCCESS,,HYPR-Prod-Admin",
+    "2026-11-28T14:22:25Z,AUTH_FAILED,eve@example.com,Unknown-Device,192.0.2.88,corp-sso-portal,FIDO2_Biometric,FAILURE,DeviceNotRegistered,HYPR-Prod-Web",
+    "2026-11-28T14:22:31Z,RECOVERY_PIN_USED,frank@example.com,MacBook-Frank,10.20.4.12,corp-workstation-login,OfflinePIN,SUCCESS,,HYPR-Prod-Workstation",
+    "2026-11-28T14:22:38Z,DEVICE_UNPAIRED,adm_grace@example.com,iPhone14-Old,10.20.0.45,hypr-control-center,AdminAction,SUCCESS,,HYPR-Control-Center"
+  ]
+}

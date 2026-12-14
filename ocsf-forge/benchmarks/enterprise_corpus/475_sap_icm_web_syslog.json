@@ -1,0 +1,23 @@
+{
+  "id": "sap_icm_web_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "SAP Internet Communication Manager",
+  "description": "Google SecOps [SAP_ICM] (SYSLOG) — SAP Internet Communication Manager HTTP access syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 sap-icm-01.corp.example.com sapicm[3410]: 10.20.1.15 - alice [28/Nov/2026:14:22:01 +0000] \"GET /sap/bc/gui/sap/its/webgui HTTP/1.1\" 200 18420 142ms \"Mozilla/5.0\"",
+    "<132>Nov 28 14:22:07 sap-icm-01.corp.example.com sapicm[3410]: 203.0.113.77 - - [28/Nov/2026:14:22:07 +0000] \"POST /sap/bc/soap/rfc HTTP/1.1\" 401 412 18ms \"curl/8.7.1\"",
+    "<134>Nov 28 14:22:13 sap-icm-01.corp.example.com sapicm[3410]: 10.20.1.18 - carol [28/Nov/2026:14:22:13 +0000] \"POST /sap/opu/odata/sap/API_SALES_ORDER_SRV/A_SalesOrder HTTP/1.1\" 201 2410 85ms \"SAP-Fiori/2.0\"",
+    "<132>Nov 28 14:22:19 sap-icm-02.corp.example.com sapicm[3412]: 192.0.2.88 - - [28/Nov/2026:14:22:19 +0000] \"GET /sap/admin/public/default.html HTTP/1.1\" 403 310 5ms \"python-requests/2.31\"",
+    "<134>Nov 28 14:22:25 sap-icm-02.corp.example.com sapicm[3412]: 10.20.2.25 - dave [28/Nov/2026:14:22:25 +0000] \"GET /sap/bc/ui5_ui5/sap/fin_gl_ovp/index.html HTTP/1.1\" 200 42800 64ms \"Mozilla/5.0\"",
+    "<134>Nov 28 14:22:31 sap-icm-01.corp.example.com sapicm[3410]: 10.20.3.12 - svc_erp [28/Nov/2026:14:22:31 +0000] \"PUT /sap/opu/odata/sap/API_INVOICE/Items(100) HTTP/1.1\" 204 0 32ms \"SAP-CPI/1.0\"",
+    "<132>Nov 28 14:22:38 sap-icm-02.corp.example.com sapicm[3412]: 10.20.8.41 - eve [28/Nov/2026:14:22:38 +0000] \"DELETE /sap/bc/rest/audit/logs HTTP/1.1\" 403 290 9ms \"Mozilla/5.0\""
+  ]
+}

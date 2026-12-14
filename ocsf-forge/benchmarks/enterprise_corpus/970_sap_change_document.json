@@ -1,0 +1,26 @@
+{
+  "id": "sap_change_document",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "SAP Change Document",
+  "description": "Google SecOps [SAP_CHANGE_DOCUMENT] (JSON) — SAP Change Document (CDHDR/CDPOS) JSON user, role, vendor bank, and PO modification events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    3005,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"CHANGENR\":\"0001482910\",\"OBJECTCLAS\":\"IDENTITY\",\"OBJECTID\":\"JSMITH\",\"USERNAME\":\"SEC_ADMIN01\",\"UDATE\":\"2026-11-19\",\"UTIME\":\"13:05:12\",\"TIMESTAMP\":\"2026-11-19T13:05:12Z\",\"TCODE\":\"SU01\",\"CHANGE_IND\":\"U\",\"TABNAME\":\"AGR_USERS\",\"FNAME\":\"AGR_NAME\",\"VALUE_OLD\":\"Z_FIN_READ\",\"VALUE_NEW\":\"SAP_ALL\",\"MANDANT\":\"100\",\"SYSID\":\"S4P\",\"HOST\":\"sap-s4p-01.corp.internal\",\"CLIENT_IP\":\"10.35.2.14\"}",
+    "{\"CHANGENR\":\"0001482911\",\"OBJECTCLAS\":\"KRED\",\"OBJECTID\":\"VENDOR_8812\",\"USERNAME\":\"AP_CLERK04\",\"UDATE\":\"2026-11-19\",\"UTIME\":\"13:13:29\",\"TIMESTAMP\":\"2026-11-19T13:13:29Z\",\"TCODE\":\"FK02\",\"CHANGE_IND\":\"U\",\"TABNAME\":\"LFBK\",\"FNAME\":\"BANKN\",\"VALUE_OLD\":\"0001482910\",\"VALUE_NEW\":\"0009941288\",\"MANDANT\":\"100\",\"SYSID\":\"S4P\",\"HOST\":\"sap-s4p-01.corp.internal\",\"CLIENT_IP\":\"10.24.2.41\"}",
+    "{\"CHANGENR\":\"0001482912\",\"OBJECTCLAS\":\"IDENTITY\",\"OBJECTID\":\"TEMP_DEV02\",\"USERNAME\":\"BASIS_ADM\",\"UDATE\":\"2026-11-19\",\"UTIME\":\"13:22:04\",\"TIMESTAMP\":\"2026-11-19T13:22:04Z\",\"TCODE\":\"SU01\",\"CHANGE_IND\":\"I\",\"TABNAME\":\"USR02\",\"FNAME\":\"USTYP\",\"VALUE_OLD\":\"\",\"VALUE_NEW\":\"A\",\"MANDANT\":\"100\",\"SYSID\":\"S4P\",\"HOST\":\"sap-s4p-01.corp.internal\",\"CLIENT_IP\":\"10.10.2.15\"}",
+    "{\"CHANGENR\":\"0001482913\",\"OBJECTCLAS\":\"PFCG\",\"OBJECTID\":\"Z_AP_PAY_APPROVER\",\"USERNAME\":\"SEC_ADMIN01\",\"UDATE\":\"2026-11-19\",\"UTIME\":\"13:30:41\",\"TIMESTAMP\":\"2026-11-19T13:30:41Z\",\"TCODE\":\"PFCG\",\"CHANGE_IND\":\"U\",\"TABNAME\":\"AGR_1251\",\"FNAME\":\"LOW\",\"VALUE_OLD\":\"F_BKPF_BUK\",\"VALUE_NEW\":\"*\",\"MANDANT\":\"100\",\"SYSID\":\"S4P\",\"HOST\":\"sap-s4p-01.corp.internal\",\"CLIENT_IP\":\"10.35.2.14\"}",
+    "{\"CHANGENR\":\"0001482914\",\"OBJECTCLAS\":\"EINKBELEG\",\"OBJECTID\":\"PO_450008812\",\"USERNAME\":\"BUYER_02\",\"UDATE\":\"2026-11-19\",\"UTIME\":\"13:39:18\",\"TIMESTAMP\":\"2026-11-19T13:39:18Z\",\"TCODE\":\"ME22N\",\"CHANGE_IND\":\"U\",\"TABNAME\":\"EKPO\",\"FNAME\":\"NETPR\",\"VALUE_OLD\":\"12500.00\",\"VALUE_NEW\":\"125000.00\",\"MANDANT\":\"100\",\"SYSID\":\"S4P\",\"HOST\":\"sap-s4p-01.corp.internal\",\"CLIENT_IP\":\"10.24.4.19\"}",
+    "{\"CHANGENR\":\"0001482915\",\"OBJECTCLAS\":\"IDENTITY\",\"OBJECTID\":\"SVC_RFC_EXT\",\"USERNAME\":\"BASIS_ADM\",\"UDATE\":\"2026-11-19\",\"UTIME\":\"13:47:55\",\"TIMESTAMP\":\"2026-11-19T13:47:55Z\",\"TCODE\":\"SU01\",\"CHANGE_IND\":\"U\",\"TABNAME\":\"USR02\",\"FNAME\":\"UFLAG\",\"VALUE_OLD\":\"64\",\"VALUE_NEW\":\"0\",\"MANDANT\":\"100\",\"SYSID\":\"S4P\",\"HOST\":\"sap-s4p-01.corp.internal\",\"CLIENT_IP\":\"10.10.2.15\"}",
+    "{\"CHANGENR\":\"0001482916\",\"OBJECTCLAS\":\"BELEG\",\"OBJECTID\":\"DOC_190004412\",\"USERNAME\":\"FIN_CTRL01\",\"UDATE\":\"2026-11-19\",\"UTIME\":\"13:56:32\",\"TIMESTAMP\":\"2026-11-19T13:56:32Z\",\"TCODE\":\"FB02\",\"CHANGE_IND\":\"U\",\"TABNAME\":\"BSEG\",\"FNAME\":\"ZLSPR\",\"VALUE_OLD\":\"A\",\"VALUE_NEW\":\"\",\"MANDANT\":\"100\",\"SYSID\":\"S4P\",\"HOST\":\"sap-s4p-01.corp.internal\",\"CLIENT_IP\":\"10.24.1.22\"}"
+  ]
+}

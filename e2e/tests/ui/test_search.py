@@ -120,6 +120,7 @@ def test_raw_tab_prefers_ocsf_raw_data_and_shows_request_timing(
         shown = " ".join(page.texts({"testid": testid}))
         assert re.fullmatch(rf"{label} (?:\d+ms|\d+\.\d{{2}}s)", shown), shown
 
+    page.click({"role": "button", "name": "Panel", "exact": True})
     page.click({"role": "button", "name": "Open event in inspector", "nth": 0})
     page.wait_text("Event Inspector", exact=True)
     page.click({"role": "button", "name": "Raw", "exact": True})

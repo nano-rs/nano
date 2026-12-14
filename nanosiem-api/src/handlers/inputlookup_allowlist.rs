@@ -23,8 +23,17 @@ use nanosiem_core::inputlookup::allowlist::{
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::handlers::AuditExt;
-use crate::middleware::{ensure_permission, AuthContext};
+use crate::middleware::{check_any_permission, ensure_permission, AuthContext};
 use crate::state::AppState;
+
+/// Read access matches the route/nav gate (`settings:view` OR `settings:system`).
+pub(crate) fn ensure_lookup_allowlist_read_permission(auth: &AuthContext) -> Result<(), ApiError> {
+    check_any_permission(
+        auth,
+        &[permissions::SETTINGS_VIEW, permissions::SETTINGS_SYSTEM],
+    )
+    .map_err(|(_, j)| ApiError::Forbidden(j.message.clone()))
+}
 
 /// How the effective list restricts lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -89,7 +98,7 @@ pub struct UpdateLookupAllowlistRequest {
 /// Get the lookup URL allowlist
 ///
 /// The hosts `inputlookup url=...` may fetch from: the admin list, the
-/// deployment list and the effective result. Requires `settings:view`.
+/// deployment list and the effective result. Requires `settings:view` or `settings:system`.
 #[utoipa::path(
     get,
     path = "/api/settings/inputlookup-allowed-domains",
@@ -105,7 +114,7 @@ pub async fn get_inputlookup_allowed_domains(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<LookupAllowlistSettings>, ApiError> {
-    ensure_permission(&auth, permissions::SETTINGS_VIEW)?;
+    ensure_lookup_allowlist_read_permission(&auth)?;
     let domains = allowlist::load_admin_domains(&state.pool)
         .await
         .map_err(|error| ApiError::DatabaseError(format!("read lookup URL allowlist: {error}")))?;
@@ -190,3 +199,34 @@ pub async fn update_inputlookup_allowed_domains(
     ))
 )]
 pub struct InputLookupAllowlistApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_lookup_allowlist_read_permission;
+    use crate::middleware::AuthContext;
+    use nanosiem_core::auth::TokenClaims;
+    use uuid::Uuid;
+
+    fn auth_with(perms: &[&str]) -> AuthContext {
+        AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: "t".into(),
+            aud: "t".into(),
+            sub: Uuid::now_v7(),
+            exp: 0,
+            iat: 0,
+            roles: vec![],
+            permissions: perms.iter().map(|p| p.to_string()).collect(),
+            jti: Uuid::now_v7(),
+            purpose: "access".into(),
+        })
+    }
+
+    #[test]
+    fn read_permission_allows_settings_view_or_settings_system() {
+        assert!(ensure_lookup_allowlist_read_permission(&auth_with(&["settings:view"])).is_ok());
+        assert!(ensure_lookup_allowlist_read_permission(&auth_with(&["settings:system"])).is_ok());
+        assert!(ensure_lookup_allowlist_read_permission(&auth_with(&["search:execute"])).is_err());
+        assert!(ensure_lookup_allowlist_read_permission(&auth_with(&[])).is_err());
+    }
+}

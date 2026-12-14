@@ -1,0 +1,23 @@
+{
+  "id": "fireeye_nx_ndr_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "FireEye NX",
+  "description": "Google SecOps [FIREEYE_NX] (SYSLOG + JSON) — Trellix / FireEye NX Network Security fenotify alert syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 fenx-01.corp.example.com fenotify-44101.alert: {\"product\":\"Web MPS\",\"appliance\":\"fenx-01.corp.example.com\",\"version\":\"9.1.2\",\"alert\":{\"id\":44101,\"name\":\"malware-callback\",\"severity\":\"crit\",\"occurred\":\"2026-11-28T14:22:01Z\",\"action\":\"notified\",\"src\":{\"ip\":\"10.20.8.41\",\"port\":53112},\"dst\":{\"ip\":\"203.0.113.199\",\"port\":443},\"explanation\":{\"protocol\":\"tcp\",\"malwareDetected\":{\"malware\":[{\"name\":\"Backdoor.APT.Beacon\",\"stype\":\"bot-command\"}]}}}}",
+    "<132>Nov 28 14:22:07 fenx-01.corp.example.com fenotify-44102.alert: {\"product\":\"Web MPS\",\"appliance\":\"fenx-01.corp.example.com\",\"version\":\"9.1.2\",\"alert\":{\"id\":44102,\"name\":\"malware-object\",\"severity\":\"majr\",\"occurred\":\"2026-11-28T14:22:07Z\",\"action\":\"blocked\",\"src\":{\"ip\":\"198.51.100.88\",\"port\":443},\"dst\":{\"ip\":\"10.20.2.21\",\"port\":51422},\"explanation\":{\"protocol\":\"tcp\",\"malwareDetected\":{\"malware\":[{\"name\":\"Trojan.Dropper.QakBot\",\"stype\":\"malware-object\"}]}}}}",
+    "<130>Nov 28 14:22:13 fenx-01.corp.example.com fenotify-44103.alert: {\"product\":\"Web MPS\",\"appliance\":\"fenx-01.corp.example.com\",\"version\":\"9.1.2\",\"alert\":{\"id\":44103,\"name\":\"web-infection\",\"severity\":\"crit\",\"occurred\":\"2026-11-28T14:22:13Z\",\"action\":\"blocked\",\"src\":{\"ip\":\"10.20.1.18\",\"port\":52401},\"dst\":{\"ip\":\"192.0.2.66\",\"port\":80},\"explanation\":{\"protocol\":\"tcp\",\"malwareDetected\":{\"malware\":[{\"name\":\"Exploit.Kit.Redirect\",\"stype\":\"web-infection\"}]}}}}",
+    "<132>Nov 28 14:22:19 fenx-01.corp.example.com fenotify-44104.alert: {\"product\":\"Web MPS\",\"appliance\":\"fenx-01.corp.example.com\",\"version\":\"9.1.2\",\"alert\":{\"id\":44104,\"name\":\"domain-match\",\"severity\":\"majr\",\"occurred\":\"2026-11-28T14:22:19Z\",\"action\":\"notified\",\"src\":{\"ip\":\"10.20.2.25\",\"port\":53011},\"dst\":{\"ip\":\"192.0.2.53\",\"port\":53},\"explanation\":{\"protocol\":\"udp\",\"malwareDetected\":{\"malware\":[{\"name\":\"DNS.C2.CobaltStrike\",\"stype\":\"domain-match\"}]}}}}",
+    "<130>Nov 28 14:22:25 fenx-01.corp.example.com fenotify-44105.alert: {\"product\":\"Web MPS\",\"appliance\":\"fenx-01.corp.example.com\",\"version\":\"9.1.2\",\"alert\":{\"id\":44105,\"name\":\"ips-event\",\"severity\":\"crit\",\"occurred\":\"2026-11-28T14:22:25Z\",\"action\":\"blocked\",\"src\":{\"ip\":\"203.0.113.77\",\"port\":49102},\"dst\":{\"ip\":\"10.20.2.10\",\"port\":8080},\"explanation\":{\"protocol\":\"tcp\",\"malwareDetected\":{\"malware\":[{\"name\":\"CVE-2021-44228.Log4Shell\",\"stype\":\"ips-event\"}]}}}}",
+    "<132>Nov 28 14:22:31 fenx-01.corp.example.com fenotify-44106.alert: {\"product\":\"Web MPS\",\"appliance\":\"fenx-01.corp.example.com\",\"version\":\"9.1.2\",\"alert\":{\"id\":44106,\"name\":\"infection-match\",\"severity\":\"majr\",\"occurred\":\"2026-11-28T14:22:31Z\",\"action\":\"notified\",\"src\":{\"ip\":\"10.20.4.12\",\"port\":50214},\"dst\":{\"ip\":\"198.51.100.99\",\"port\":8443},\"explanation\":{\"protocol\":\"tcp\",\"malwareDetected\":{\"malware\":[{\"name\":\"Trojan.Stealer.Lumma\",\"stype\":\"infection-match\"}]}}}}",
+    "<132>Nov 28 14:22:38 fenx-01.corp.example.com fenotify-44107.alert: {\"product\":\"Web MPS\",\"appliance\":\"fenx-01.corp.example.com\",\"version\":\"9.1.2\",\"alert\":{\"id\":44107,\"name\":\"riskware-callback\",\"severity\":\"minr\",\"occurred\":\"2026-11-28T14:22:38Z\",\"action\":\"notified\",\"src\":{\"ip\":\"10.20.1.32\",\"port\":55102},\"dst\":{\"ip\":\"198.51.100.55\",\"port\":443},\"explanation\":{\"protocol\":\"tcp\",\"malwareDetected\":{\"malware\":[{\"name\":\"Riskware.RemoteAdmin.AnyDesk\",\"stype\":\"riskware\"}]}}}}"
+  ]
+}

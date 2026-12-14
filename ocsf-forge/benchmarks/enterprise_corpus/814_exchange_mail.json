@@ -1,0 +1,24 @@
+{
+  "id": "exchange_mail",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Microsoft Exchange",
+  "description": "Google SecOps [EXCHANGE_MAIL] (SYSLOG) — Microsoft Exchange Server syslog message tracking events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:35:00 exch-edge01.corp.internal ExchangeMail: date-time=2026-11-15T08:35:00.125Z client-ip=203.0.113.10 server-ip=10.10.5.10 source=SMTP event-id=RECEIVE message-id=<ex-4401@vendor-co.example> sender=partner@vendor-co.example recipient=alice@corp.example total-bytes=48210 message-subject=\"Q4 Financial Review\" directionality=Incoming",
+    "<134>Nov 15 08:38:00 exch-edge01.corp.internal ExchangeMail: date-time=2026-11-15T08:38:00.125Z client-ip=203.0.113.24 server-ip=10.10.5.10 source=STOREDRIVER event-id=DELIVER message-id=<ex-4402@vendor-co.example> sender=ceo-urgent@spoof-mail.example recipient=bob@corp.example total-bytes=48210 message-subject=\"Urgent Wire Transfer Request\" directionality=Incoming",
+    "<134>Nov 15 08:41:00 exch-edge01.corp.internal ExchangeMail: date-time=2026-11-15T08:41:00.125Z client-ip=203.0.113.38 server-ip=10.10.5.10 source=SMTP event-id=SEND message-id=<ex-4403@vendor-co.example> sender=billing@invoice-portal.example recipient=carol@corp.example total-bytes=19400 message-subject=\"Invoice #44210 Overdue\" directionality=Outgoing",
+    "<134>Nov 15 08:44:00 exch-edge01.corp.internal ExchangeMail: date-time=2026-11-15T08:44:00.125Z client-ip=203.0.113.52 server-ip=10.10.5.10 source=SMTP event-id=FAIL message-id=<ex-4404@vendor-co.example> sender=hr-alerts@benefits-hub.example recipient=dave@corp.example total-bytes=12050 message-subject=\"Updated Benefits Enrollment\" directionality=Incoming",
+    "<134>Nov 15 08:47:00 exch-edge01.corp.internal ExchangeMail: date-time=2026-11-15T08:47:00.125Z client-ip=192.0.2.15 server-ip=10.10.5.10 source=SMTP event-id=RECEIVE message-id=<ex-4405@vendor-co.example> sender=pm@client-org.example recipient=eve@corp.example total-bytes=8420 message-subject=\"Project Roadmap Sync\" directionality=Intra-org",
+    "<134>Nov 15 08:50:00 exch-edge01.corp.internal ExchangeMail: date-time=2026-11-15T08:50:00.125Z client-ip=192.0.2.44 server-ip=10.10.5.10 source=STOREDRIVER event-id=DELIVER message-id=<ex-4406@vendor-co.example> sender=updates@saas-notify.example recipient=frank@corp.example total-bytes=8420 message-subject=\"Security Patch Notice\" directionality=Intra-org",
+    "<134>Nov 15 08:53:00 exch-edge01.corp.internal ExchangeMail: date-time=2026-11-15T08:53:00.125Z client-ip=198.51.100.88 server-ip=10.10.5.10 source=SMTP event-id=BADMAIL message-id=<ex-4407@vendor-co.example> sender=counsel@law-firm.example recipient=grace@corp.example total-bytes=61020 message-subject=\"Signed Vendor NDA\" directionality=Incoming"
+  ]
+}

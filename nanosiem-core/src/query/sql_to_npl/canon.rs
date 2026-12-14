@@ -1699,6 +1699,12 @@ impl Walk {
 /// Read a SQL query (the converter's preprocessed original, or the
 /// generator's output) into its signature.
 pub(super) fn signature_of_sql(sql: &str, ctx: &ConvertContext) -> Result<Signature, String> {
+    // f045: the walk below recurses over the whole AST (thousands of levels for
+    // a 16 KiB left-deep chain); run it, and the AST's drop, on a grown stack.
+    super::convert::with_sql_stack(|| signature_of_sql_on_stack(sql, ctx))
+}
+
+fn signature_of_sql_on_stack(sql: &str, ctx: &ConvertContext) -> Result<Signature, String> {
     // `json.^"key"` (a JSON column's sub-object) is ClickHouse-only syntax
     // sqlparser does not read; as a plain subcolumn it canonicalizes the same.
     let sql = sql.replace(".^\"", ".\"");

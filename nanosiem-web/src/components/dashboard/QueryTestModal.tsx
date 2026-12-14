@@ -89,6 +89,7 @@ export function QueryTestModal({
     results: Record<string, unknown>[];
     totalCount: number;
     executionTime: number;
+    columnOrder?: string[];
   } | null>(null);
 
   // Get time range from preset
@@ -126,10 +127,13 @@ export function QueryTestModal({
         time_range: timeRange,
       });
 
+      const meta = response as typeof response & { column_order?: string[] };
+
       setTestData({
         results: response.results,
         totalCount: response.total_count,
         executionTime: response.execution_time_ms,
+        columnOrder: meta.column_order,
       });
 
       onTestResult?.({
@@ -214,7 +218,7 @@ export function QueryTestModal({
                 <Clock className="w-[12px] h-[12px]" />
                 {testData.executionTime}ms
               </span>
-              <CircleCheck className="w-[12px] h-[12px] text-emerald-400" />
+              <CircleCheck className="w-[12px] h-[12px] text-emerald-700 dark:text-emerald-400" />
             </div>
           )}
         </div>
@@ -222,8 +226,8 @@ export function QueryTestModal({
         <div className="flex-1 min-h-[400px] overflow-auto">
           {testError && (
             <div className="m-3 rounded-md bg-rose-500/10 border border-rose-500/30 px-3 py-2 flex items-start gap-2">
-              <AlertTriangle className="w-[13px] h-[13px] text-rose-400 shrink-0 mt-0.5" />
-              <p className="text-[11.5px] text-rose-400 break-all">{testError}</p>
+              <AlertTriangle className="w-[13px] h-[13px] text-rose-700 dark:text-rose-400 shrink-0 mt-0.5" />
+              <p className="text-[11.5px] text-rose-700 dark:text-rose-400 break-all">{testError}</p>
             </div>
           )}
 
@@ -242,6 +246,7 @@ export function QueryTestModal({
                 type={visualizationType}
                 data={vizData}
                 config={visualizationConfig || {}}
+                columnOrder={testData.columnOrder}
               />
             </div>
           )}
@@ -249,8 +254,8 @@ export function QueryTestModal({
           {testData && testData.results.length === 0 && !testing && (
             <div className="h-full flex items-center justify-center">
               <div className="rounded-md bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-center max-w-md flex flex-col items-center gap-2">
-                <AlertTriangle className="w-6 h-6 text-amber-400" />
-                <p className="text-[12px] text-amber-400">
+                <AlertTriangle className="w-6 h-6 text-amber-700 dark:text-amber-400" />
+                <p className="text-[12px] text-amber-700 dark:text-amber-400">
                   No results. Widen the time range or adjust the query.
                 </p>
               </div>

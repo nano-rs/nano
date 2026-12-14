@@ -6,6 +6,14 @@ import test from 'node:test';
 
 import {
   artifactCandidates,
+  canonicalPublicIp,
+  extendedArtifactCandidates,
+  extractParentChildPair,
+  extractRegisteredDomain,
+  extractWebSrcIp,
+  isPublicIpv4OrV6,
+  isWebEventRow,
+  normalizeProcessBasename,
   OCSF_DOMAIN_FIELDS,
   OCSF_HASH_FIELDS,
   readField,
@@ -96,4 +104,107 @@ test('the same hostname under several OCSF fields is one candidate value', () =>
   // normalize to a single artifact.
   const c = artifactCandidates(CONDUIT_ROW);
   assert.equal(new Set(c.domains.map((d) => String(d).toLowerCase())).size, 1);
+});
+
+test('extended OCSF prevalence helpers normalize processes, parent->child, web vs src IPs, and public IPs', () => {
+  assert.equal(normalizeProcessBasename('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE'), 'powershell.exe');
+  assert.equal(normalizeProcessBasename('/usr/bin/curl'), 'curl');
+  assert.equal(normalizeProcessBasename('12345'), null);
+
+  assert.equal(
+    extractParentChildPair({
+      'process.parent_process.name': 'C:\\Program Files\\Microsoft Office\\WINWORD.EXE',
+      'process.name': 'powershell.exe',
+    }),
+    'winword.exe->powershell.exe',
+  );
+  assert.equal(
+    extractParentChildPair({
+      'actor.process.file.path': '/usr/sbin/sshd',
+      'process.file.path': '/bin/bash',
+    }),
+    'sshd->bash',
+  );
+
+  assert.equal(isPublicIpv4OrV6('8.8.8.8'), true);
+  assert.equal(isPublicIpv4OrV6('10.1.2.3'), false);
+  assert.equal(isPublicIpv4OrV6('100.64.0.1'), false);
+  assert.equal(isPublicIpv4OrV6('172.16.5.1'), false);
+  assert.equal(isPublicIpv4OrV6('192.168.1.1'), false);
+  assert.equal(canonicalPublicIp('::ffff:8.8.8.8'), '8.8.8.8');
+  assert.equal(canonicalPublicIp('::ffff:10.0.0.1'), null);
+  assert.equal(isPublicIpv4OrV6('2606:4700:4700::1111'), true);
+  assert.equal(isPublicIpv4OrV6('fe80::1'), false);
+  assert.equal(isPublicIpv4OrV6('2001:db8::1'), false);
+
+  assert.equal(isWebEventRow(CONDUIT_ROW), true);
+  assert.equal(isWebEventRow({ class_uid: 3002, 'src_endpoint.ip': '198.51.100.1' }), false);
+
+  const webExt = extendedArtifactCandidates({
+    class_uid: 4002,
+    'http_request.x_forwarded_for': '10.0.0.1, 203.0.113.5',
+    'src_endpoint.ip': '10.0.0.2',
+    'dst_endpoint.ip': '72.153.18.145',
+  });
+  assert.deepEqual(webExt.webSrcIps, ['203.0.113.5']);
+  assert.deepEqual(webExt.srcIps, []);
+  assert.deepEqual(webExt.dstIps, ['72.153.18.145']);
+
+  const nonWebExt = extendedArtifactCandidates({
+    class_uid: 3002,
+    'src_endpoint.ip': '198.51.100.9',
+  });
+  assert.deepEqual(nonWebExt.srcIps, ['198.51.100.9']);
+  assert.deepEqual(nonWebExt.webSrcIps, []);
+
+  assert.equal(extractRegisteredDomain('sub.api.example.co.uk'), 'example.co.uk');
+  assert.equal(extractRegisteredDomain('displaycatalog.mp.microsoft.com'), 'microsoft.com');
+});
+
+test('extractWebSrcIp unwraps JSON-array-stringified XFF headers and quoted/bracketed hops', () => {
+  assert.equal(
+    extractWebSrcIp({ 'http_request.x_forwarded_for': '["192.0.2.88", "10.0.0.5"]' }),
+    '192.0.2.88',
+  );
+  assert.equal(
+    extractWebSrcIp({ 'http_request.x_forwarded_for': '["10.0.0.1", "198.51.100.7"]' }),
+    '198.51.100.7',
+  );
+  assert.equal(
+    extractWebSrcIp({
+      'http_request.x_forwarded_for': '["10.0.0.1", "192.168.1.2"]',
+      'src_endpoint.ip': '203.0.113.9',
+    }),
+    '203.0.113.9',
+  );
+  assert.equal(
+    extractWebSrcIp({ 'http_request.x_forwarded_for': '[10.0.0.1, "203.0.113.42"]' }),
+    '203.0.113.42',
+  );
+  assert.equal(
+    extractWebSrcIp({ 'http_request.x_forwarded_for': "'198.51.100.5', '10.0.0.1'" }),
+    '198.51.100.5',
+  );
+  assert.equal(
+    extractWebSrcIp({ 'http_request.x_forwarded_for': '["10.0.0.1, 203.0.113.55"]' }),
+    '203.0.113.55',
+  );
+  assert.equal(
+    extractWebSrcIp({ 'http_request.x_forwarded_for': '["2606:4700:4700::1111"]' }),
+    '2606:4700:4700::1111',
+  );
+});
+
+test('isWebEventRow rejects empty http_request objects and matches populated web rows', () => {
+  assert.equal(isWebEventRow({ class_uid: 3002, http_request: {} }), false);
+  assert.equal(isWebEventRow({ class_uid: 4001, http_request: {} }), false);
+  assert.equal(
+    isWebEventRow({ class_uid: 4001, http_request: { http_method: 'GET' } }),
+    true,
+  );
+  assert.equal(
+    isWebEventRow({ class_uid: 4001, 'http_request.x_forwarded_for': '198.51.100.2' }),
+    true,
+  );
+  assert.equal(isWebEventRow({ class_uid: 4002 }), true);
 });

@@ -1,0 +1,23 @@
+{
+  "id": "recorded_future_ioc_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Recorded Future",
+  "description": "Google SecOps [RECORDED_FUTURE_IOC] (JSON) — Recorded Future threat intelligence IOC risk alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"rf-alert-0001\",\"triggered\":\"2026-11-28T14:22:01Z\",\"title\":\"High Risk C2 IP Observed in Corporate Perimeter\",\"rule\":{\"id\":\"rf-rule-101\",\"name\":\"Malicious C2 Communication\"},\"risk\":{\"score\":94,\"level\":4,\"criticalityLabel\":\"Very Malicious\"},\"entity\":{\"id\":\"ip:203.0.113.199\",\"name\":\"203.0.113.199\",\"type\":\"IpAddress\"},\"status\":\"New\",\"src_ip\":\"10.20.8.41\",\"dst_ip\":\"203.0.113.199\"}",
+    "{\"id\":\"rf-alert-0002\",\"triggered\":\"2026-11-28T14:22:07Z\",\"title\":\"Brand Impersonation Phishing Domain Registered\",\"rule\":{\"id\":\"rf-rule-102\",\"name\":\"Typosquat Domain Monitor\"},\"risk\":{\"score\":82,\"level\":3,\"criticalityLabel\":\"Malicious\"},\"entity\":{\"id\":\"idn:login-example.net\",\"name\":\"login-example.net\",\"type\":\"InternetDomainName\"},\"status\":\"New\",\"src_ip\":\"10.20.2.21\",\"dst_ip\":\"192.0.2.66\"}",
+    "{\"id\":\"rf-alert-0003\",\"triggered\":\"2026-11-28T14:22:13Z\",\"title\":\"Ransomware Payload Hash Detected in Threat Feed\",\"rule\":{\"id\":\"rf-rule-103\",\"name\":\"Ransomware IOC Match\"},\"risk\":{\"score\":99,\"level\":4,\"criticalityLabel\":\"Very Malicious\"},\"entity\":{\"id\":\"hash:7777aaaa7777aaaa7777aaaa7777aaaa7777aaaa7777aaaa7777aaaa77770003\",\"name\":\"LockBit3.exe\",\"type\":\"Hash\"},\"status\":\"New\",\"src_ip\":\"10.20.8.41\",\"dst_ip\":\"10.20.9.20\"}",
+    "{\"id\":\"rf-alert-0004\",\"triggered\":\"2026-11-28T14:22:19Z\",\"title\":\"Active Exploitation of Perimeter CVE\",\"rule\":{\"id\":\"rf-rule-104\",\"name\":\"Exploited Vulnerability Alert\"},\"risk\":{\"score\":91,\"level\":4,\"criticalityLabel\":\"Very Malicious\"},\"entity\":{\"id\":\"cve:CVE-2024-3400\",\"name\":\"CVE-2024-3400\",\"type\":\"CyberVulnerability\"},\"status\":\"New\",\"src_ip\":\"203.0.113.77\",\"dst_ip\":\"198.51.100.10\"}",
+    "{\"id\":\"rf-alert-0005\",\"triggered\":\"2026-11-28T14:22:25Z\",\"title\":\"Corporate Credentials Listed on Darknet Forum\",\"rule\":{\"id\":\"rf-rule-105\",\"name\":\"Leaked Credential Alert\"},\"risk\":{\"score\":85,\"level\":3,\"criticalityLabel\":\"Malicious\"},\"entity\":{\"id\":\"domain:example.com\",\"name\":\"example.com\",\"type\":\"InternetDomainName\"},\"status\":\"New\",\"src_ip\":\"198.51.100.77\",\"dst_ip\":\"198.51.100.10\"}",
+    "{\"id\":\"rf-alert-0006\",\"triggered\":\"2026-11-28T14:22:31Z\",\"title\":\"Malicious Botnet Scanner Probing Edge\",\"rule\":{\"id\":\"rf-rule-106\",\"name\":\"Botnet Reconnaissance\"},\"risk\":{\"score\":76,\"level\":3,\"criticalityLabel\":\"Malicious\"},\"entity\":{\"id\":\"ip:192.0.2.88\",\"name\":\"192.0.2.88\",\"type\":\"IpAddress\"},\"status\":\"New\",\"src_ip\":\"192.0.2.88\",\"dst_ip\":\"10.20.2.10\"}",
+    "{\"id\":\"rf-alert-0007\",\"triggered\":\"2026-11-28T14:22:38Z\",\"title\":\"Malware Staging URL Observed in Proxy Logs\",\"rule\":{\"id\":\"rf-rule-107\",\"name\":\"Malicious URL Sighting\"},\"risk\":{\"score\":88,\"level\":3,\"criticalityLabel\":\"Malicious\"},\"entity\":{\"id\":\"url:https://dl.example.net/payload.zip\",\"name\":\"https://dl.example.net/payload.zip\",\"type\":\"URL\"},\"status\":\"New\",\"src_ip\":\"10.20.1.18\",\"dst_ip\":\"198.51.100.88\"}"
+  ]
+}

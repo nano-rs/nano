@@ -1,0 +1,23 @@
+{
+  "id": "twingate_ztna_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Twingate",
+  "description": "Google SecOps [TWINGATE] (JSON) — Twingate Zero Trust Network Access connector flow JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"tg-evt-0001\",\"timestamp\":\"2026-11-28T14:22:01Z\",\"event_type\":\"network_connection\",\"action\":\"ALLOW\",\"user\":{\"email\":\"alice@example.com\"},\"device\":{\"name\":\"MacBook-Alice\",\"client_ip\":\"198.51.100.44\"},\"connector\":{\"name\":\"conn-us-east-01\",\"ip\":\"10.20.0.20\"},\"resource\":{\"name\":\"Prod Postgres\",\"address\":\"10.20.9.10\",\"port\":5432},\"connection\":{\"protocol\":\"TCP\",\"bytes_received\":18420,\"bytes_transmitted\":2410}}",
+    "{\"id\":\"tg-evt-0002\",\"timestamp\":\"2026-11-28T14:22:07Z\",\"event_type\":\"network_connection\",\"action\":\"DENY\",\"user\":{\"email\":\"eve@example.com\"},\"device\":{\"name\":\"Unmanaged-Win\",\"client_ip\":\"203.0.113.77\"},\"connector\":{\"name\":\"conn-us-east-01\",\"ip\":\"10.20.0.20\"},\"resource\":{\"name\":\"Domain Controller\",\"address\":\"10.20.0.10\",\"port\":3389},\"connection\":{\"protocol\":\"TCP\",\"bytes_received\":0,\"bytes_transmitted\":60}}",
+    "{\"id\":\"tg-evt-0003\",\"timestamp\":\"2026-11-28T14:22:13Z\",\"event_type\":\"network_connection\",\"action\":\"ALLOW\",\"user\":{\"email\":\"carol@example.com\"},\"device\":{\"name\":\"MacBook-Carol\",\"client_ip\":\"198.51.100.18\"},\"connector\":{\"name\":\"conn-us-west-01\",\"ip\":\"10.20.10.20\"},\"resource\":{\"name\":\"Internal GitLab\",\"address\":\"10.20.3.15\",\"port\":443},\"connection\":{\"protocol\":\"TCP\",\"bytes_received\":92160,\"bytes_transmitted\":4820}}",
+    "{\"id\":\"tg-evt-0004\",\"timestamp\":\"2026-11-28T14:22:19Z\",\"event_type\":\"network_connection\",\"action\":\"ALLOW\",\"user\":{\"email\":\"dave@example.com\"},\"device\":{\"name\":\"Laptop-Dave\",\"client_ip\":\"198.51.100.25\"},\"connector\":{\"name\":\"conn-us-east-01\",\"ip\":\"10.20.0.20\"},\"resource\":{\"name\":\"Prod Bastion\",\"address\":\"10.20.2.12\",\"port\":22},\"connection\":{\"protocol\":\"TCP\",\"bytes_received\":6410,\"bytes_transmitted\":2840}}",
+    "{\"id\":\"tg-evt-0005\",\"timestamp\":\"2026-11-28T14:22:25Z\",\"event_type\":\"network_connection\",\"action\":\"DENY\",\"user\":{\"email\":\"bob@example.com\"},\"device\":{\"name\":\"Laptop-Bob\",\"client_ip\":\"192.0.2.88\"},\"connector\":{\"name\":\"conn-eu-west-01\",\"ip\":\"10.20.30.20\"},\"resource\":{\"name\":\"Finance ERP\",\"address\":\"10.20.5.10\",\"port\":443},\"connection\":{\"protocol\":\"TCP\",\"bytes_received\":0,\"bytes_transmitted\":52}}",
+    "{\"id\":\"tg-evt-0006\",\"timestamp\":\"2026-11-28T14:22:31Z\",\"event_type\":\"network_connection\",\"action\":\"ALLOW\",\"user\":{\"email\":\"frank@example.com\"},\"device\":{\"name\":\"Linux-Frank\",\"client_ip\":\"198.51.100.61\"},\"connector\":{\"name\":\"conn-us-west-01\",\"ip\":\"10.20.10.20\"},\"resource\":{\"name\":\"Internal DNS\",\"address\":\"10.20.0.10\",\"port\":53},\"connection\":{\"protocol\":\"UDP\",\"bytes_received\":248,\"bytes_transmitted\":84}}",
+    "{\"id\":\"tg-evt-0007\",\"timestamp\":\"2026-11-28T14:22:38Z\",\"event_type\":\"network_connection\",\"action\":\"ALLOW\",\"user\":{\"email\":\"grace@example.com\"},\"device\":{\"name\":\"MacBook-Grace\",\"client_ip\":\"198.51.100.62\"},\"connector\":{\"name\":\"conn-us-east-01\",\"ip\":\"10.20.0.20\"},\"resource\":{\"name\":\"Grafana Monitoring\",\"address\":\"10.20.3.25\",\"port\":443},\"connection\":{\"protocol\":\"TCP\",\"bytes_received\":42800,\"bytes_transmitted\":1420}}"
+  ]
+}

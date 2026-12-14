@@ -6,10 +6,10 @@
 // against the live detection-matches API. The old visuals lived at
 // DetectionMatches.tsx (kept importable for the sunset PR).
 
-import { useMemo, useState, useCallback } from 'react';
+import { useEffect, useMemo, useState, useCallback } from 'react';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { searchPivotAction } from './alerts/alertsPivt';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AlertTriangle } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
@@ -28,6 +28,8 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
+import { api } from '@/lib/api';
+import type { DetectionMatch } from '@/lib/api/types';
 
 import { MatchesHero } from '@/components/matches/MatchesHero';
 import { MatchesList } from '@/components/matches/MatchesList';
@@ -40,6 +42,14 @@ import { ruleMatchSearchQuery } from '@/components/matches/search-query';
 
 type TabId = 'matches' | 'logic';
 
+const PAGE_SIZE = 100;
+// Fallback alert ↔ match correlation when the backend sent no `alert_id`.
+const ALERT_PROXIMITY_MS = 60_000;
+
+function alertMillis(createdAt: string): number {
+  return new Date(createdAt.endsWith('Z') ? createdAt : `${createdAt}Z`).getTime();
+}
+
 export function Matches() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -49,7 +59,12 @@ export function Matches() {
   const canManageLifecycle = hasPermission('detections:promote');
 
   const { data: apiRule, loading: ruleLoading, error: ruleError, refetch: refetchRule } = useDetection(id);
-  const { data: matchesData, loading: matchesLoading } = useDetectionMatches(id, { limit: 100 });
+  const {
+    data: matchesData,
+    loading: matchesLoading,
+    error: matchesError,
+    refetch: refetchMatches,
+  } = useDetectionMatches(id, { limit: PAGE_SIZE });
   const { data: apiAlerts } = useAlerts({ rule_id: id });
   const { data: statsData } = useDetectionStats(28);
   const { data: todayCounts } = useTodayCounts();
@@ -61,49 +76,103 @@ export function Matches() {
 
   useDocumentTitle(apiRule ? `${apiRule.name} Matches` : 'Matches', [apiRule?.id]);
 
-  const [activeTab, setActiveTab] = useState<TabId>('matches');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Deep links: `?tab=logic` and `?match=<id>` (replace, not push).
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab: TabId = searchParams.get('tab') === 'logic' ? 'logic' : 'matches';
+  const selectedId = searchParams.get('match');
+  const setParam = useCallback((key: string, value: string | null) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
+  const setActiveTab = useCallback((t: TabId) => setParam('tab', t === 'matches' ? null : t), [setParam]);
+  const setSelectedId = useCallback((m: string | null) => setParam('match', m), [setParam]);
+
   const [filter, setFilter] = useState<'all' | 'alerts'>('all');
+  const [entityFilter, setEntityFilter] = useState<string | null>(null);
+
+  // "Load more": pages after the first, fetched by offset and appended.
+  const [extraMatches, setExtraMatches] = useState<DetectionMatch[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  useEffect(() => { setExtraMatches([]); }, [id]);
+  // Review / disposition changes, applied on top of every loaded page.
+  const [overrides, setOverrides] = useState<Record<string, Partial<DetectionMatch>>>({});
+  const [dispositionRefreshKey, setDispositionRefreshKey] = useState(0);
 
   // NAN-1296: schema-aware entity classification for match entities, so any
   // promoted entity field (UDM or OCSF) resolves without a hardcoded list.
   const { resolveEntityType, schema } = useSchemaEntityMap();
   const views: MatchView[] = useMemo(() => {
-    return (matchesData?.matches || []).map((m) => buildMatchView(m, resolveEntityType));
-  }, [matchesData, resolveEntityType]);
+    const seen = new Set<string>();
+    const out: MatchView[] = [];
+    for (const m of [...(matchesData?.matches || []), ...extraMatches]) {
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      const patched = overrides[m.id] ? { ...m, ...overrides[m.id] } : m;
+      out.push(buildMatchView(patched, resolveEntityType));
+    }
+    return out;
+  }, [matchesData, extraMatches, overrides, resolveEntityType]);
+  const totalMatches = matchesData?.total ?? views.length;
+  const hasMore = views.length < totalMatches;
 
-  // Set of match ids that generated alerts. The /api/alerts response doesn't
-  // carry a `match_id` today, so we can't do an exact join — we correlate by
-  // timestamp proximity (<60s between `alert.created_at` and `match.detected_at`).
-  // Edge case: if a rule fires twice in the same minute, both matches can pick
-  // up the badge. Acceptable for visual linking; fix properly when the backend
-  // exposes match_id on alerts.
+  const handleLoadMore = useCallback(async () => {
+    if (!id || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const offset = (matchesData?.matches?.length ?? 0) + extraMatches.length;
+      const page = await api.getDetectionMatches(id, { limit: PAGE_SIZE, offset });
+      setExtraMatches((prev) => [...prev, ...(page.matches || [])]);
+    } catch {
+      toast({ title: 'Could not load more matches', variant: 'destructive' });
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [id, loadingMore, matchesData, extraMatches.length, toast]);
+
+  const handleMatchMutated = useCallback((matchId: string, patch: Partial<DetectionMatch>) => {
+    setOverrides((prev) => ({ ...prev, [matchId]: { ...prev[matchId], ...patch } }));
+    if (patch.disposition !== undefined) setDispositionRefreshKey((k) => k + 1);
+    void refetchMatches?.();
+  }, [refetchMatches]);
+
+  // Match ids that generated alerts: the backend's exact `alert_id` join
+  // first; for matches without one, timestamp proximity (<60s between
+  // `alert.created_at` and `match.detected_at`) as a visual fallback.
   const alertedMatchIds = useMemo(() => {
     const out = new Set<string>();
-    if (!apiAlerts || apiAlerts.length === 0) return out;
     for (const v of views) {
-      const near = apiAlerts.find((a) => {
-        const at = new Date(a.created_at.endsWith('Z') ? a.created_at : a.created_at + 'Z').getTime();
-        return Math.abs(at - v.detectedAt.getTime()) < 60_000;
-      });
+      if (v.alertId) {
+        out.add(v.id);
+        continue;
+      }
+      const near = apiAlerts?.some((a) => Math.abs(alertMillis(a.created_at) - v.detectedAt.getTime()) < ALERT_PROXIMITY_MS);
       if (near) out.add(v.id);
     }
     return out;
   }, [views, apiAlerts]);
+  const alertsGenerated = matchesData?.alerts_total ?? apiAlerts?.length ?? 0;
 
-  // Selected view defaults to the first one once loaded.
-  const effectiveSelectedId = selectedId ?? views[0]?.id ?? null;
+  // The list the analyst can see (entity + Alerts filters): the selection
+  // always comes from it, defaulting to its first row.
+  const visibleViews = useMemo(() => views.filter((v) =>
+    (!entityFilter || v.entity.id === entityFilter)
+    && (filter !== 'alerts' || alertedMatchIds.has(v.id))), [views, entityFilter, filter, alertedMatchIds]);
   const selected = useMemo(
-    () => views.find((v) => v.id === effectiveSelectedId) || null,
-    [views, effectiveSelectedId],
+    () => (selectedId ? visibleViews.find((v) => v.id === selectedId) : undefined) ?? visibleViews[0] ?? null,
+    [visibleViews, selectedId],
   );
+  const effectiveSelectedId = selected?.id ?? null;
 
   const linkedAlert = useMemo(() => {
-    if (!selected || !apiAlerts) return undefined;
-    return apiAlerts.find((a) => {
-      const at = new Date(a.created_at.endsWith('Z') ? a.created_at : a.created_at + 'Z').getTime();
-      return Math.abs(at - selected.detectedAt.getTime()) < 60_000;
-    });
+    if (!selected) return undefined;
+    if (selected.alertId) {
+      return apiAlerts?.find((a) => a.id === selected.alertId) ?? { id: selected.alertId, rule_name: undefined };
+    }
+    return apiAlerts?.find((a) => Math.abs(alertMillis(a.created_at) - selected.detectedAt.getTime()) < ALERT_PROXIMITY_MS);
   }, [selected, apiAlerts]);
 
   const activity28d = useMemo(() => {
@@ -150,7 +219,7 @@ export function Matches() {
 
   const handleOpenInSearch = useCallback((view: MatchView) => {
     if (!apiRule) return;
-    const q = ruleMatchSearchQuery(apiRule.query, view.events, view.entity, schema === 'ocsf');
+    const q = ruleMatchSearchQuery(apiRule.query, view.events, view.entity, schema === 'ocsf', apiRule.dataset);
     navigate(matchSearchUrl(q, view, apiRule.lookback_minutes));
   }, [apiRule, navigate, schema]);
 
@@ -168,7 +237,7 @@ export function Matches() {
             { label: 'mode', value: apiRule.mode },
             { label: 'severity', value: apiRule.severity },
             { label: 'matches', value: String(views.length) },
-            { label: 'alerts', value: String(apiAlerts?.length ?? 0) },
+            { label: 'alerts', value: String(alertsGenerated) },
           ]
         : [],
       selection: effectiveSelectedId ? { kind: 'match', ids: [effectiveSelectedId] } : undefined,
@@ -223,7 +292,7 @@ export function Matches() {
   }
 
   const tabs: Array<{ id: TabId; label: string; count?: number }> = [
-    { id: 'matches', label: 'Matches', count: views.length },
+    { id: 'matches', label: 'Matches', count: totalMatches },
     { id: 'logic',   label: 'Rule logic' },
   ];
 
@@ -236,8 +305,12 @@ export function Matches() {
         <MatchesHero
           rule={apiRule}
           views={views}
-          totalMatches={matchesData?.total ?? views.length}
-          alertsGenerated={apiAlerts?.length ?? 0}
+          totalMatches={totalMatches}
+          alertsGenerated={alertsGenerated}
+          hourlyToday={matchesData?.hourly_today}
+          onSelectEntity={(entityId) => setEntityFilter((cur) => (cur === entityId ? null : entityId))}
+          activeEntityId={entityFilter}
+          dispositionRefreshKey={dispositionRefreshKey}
           activity28d={activity28d}
           onTogglePause={handleTogglePause}
           onToggleAlerting={handleToggleAlerting}
@@ -297,6 +370,13 @@ export function Matches() {
               onFilterChange={setFilter}
               alertedMatchIds={alertedMatchIds}
               loading={matchesLoading}
+              entityFilter={entityFilter}
+              onClearEntityFilter={() => setEntityFilter(null)}
+              hasMore={hasMore}
+              loadingMore={loadingMore}
+              onLoadMore={handleLoadMore}
+              totalMatches={totalMatches}
+              error={matchesError ? (matchesError.message || 'The matches request failed.') : null}
             />
             <MatchesDetail
               view={selected}
@@ -304,13 +384,16 @@ export function Matches() {
               linkedAlertId={linkedAlert?.id}
               linkedAlertTitle={linkedAlert?.rule_name}
               onOpenInSearch={handleOpenInSearch}
-              onRunRuleQuery={(view) => navigate(matchSearchUrl(apiRule.query, view, apiRule.lookback_minutes))}
+              onRunRuleQuery={(view) => navigate(matchSearchUrl(apiRule.query, view, apiRule.lookback_minutes, apiRule.dataset))}
               ruleId={apiRule?.id}
               ruleName={apiRule.name}
+              canEdit={canEdit}
+              onMatchMutated={handleMatchMutated}
+              resolveEntityType={resolveEntityType}
             />
           </div>
         ) : (
-          <LogicTab rule={apiRule} match={selected} />
+          <LogicTab rule={apiRule} match={selected} canEdit={canEdit} />
         )}
       </div>
     </div>

@@ -54,6 +54,8 @@ import { api } from '@/lib/api';
 import type { MelodApiResponse } from '@/lib/api';
 import { useMelodJob } from '@/enterprise/hooks/use-melod-job';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { useAuth } from '@/contexts/AuthContext';
+import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { QueryTestModal } from './QueryTestModal';
 import { type TimeRangeValue } from '@/hooks/use-api';
@@ -111,7 +113,24 @@ function hydratePanelCustomRange(cr: TimeRange | undefined): TimeRangeValue {
   return { type: 'custom', start: new Date(cr.start), end: new Date(cr.end) };
 }
 
+/** Example queries / tree fields in the active schema profile's names. */
+function panelEditorPlaceholders(isOcsf: boolean) {
+  return isOcsf
+    ? {
+        sql: 'SELECT "http_response.code" AS code, COUNT(*) AS count FROM ocsf_logs WHERE $__timeFilter(timestamp) GROUP BY code',
+        treeParent: 'process.parent_process.pid',
+        treeChild: 'process.pid',
+      }
+    : {
+        sql: 'SELECT "http_response.code" AS code, COUNT(*) AS count FROM ocsf_logs WHERE $__timeFilter(timestamp) GROUP BY code',
+        treeParent: 'parent_process_id',
+        treeChild: 'process_id',
+      };
+}
+
 export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorProps) {
+  const { isOcsf } = useSchemaFieldMap();
+  const placeholders = panelEditorPlaceholders(isOcsf);
   const [title, setTitle] = useState(panel?.title || '');
   const [query, setQuery] = useState(panel?.query || '');
   const [queryMode, setQueryMode] = useState<'piped' | 'sql'>(panel?.queryMode || 'piped');
@@ -147,10 +166,12 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
   const queryJob = useMelodJob<MelodApiResponse>();
 
   // NAN-2356: `useMelodJob` resolves to a no-op stub in open builds — its
-  // `start()` returns a rejected promise. Gate the affordance instead of
-  // letting the operator click a button that cannot work.
+  // `start()` returns a rejected promise. Gate the affordance on both the
+  // enterprise capability and the `melod:query` permission so unprivileged
+  // roles don't hit 403s.
   const { capabilities } = useCapabilities();
-  const canAskAi = capabilities.melod;
+  const { hasPermission } = useAuth();
+  const canAskAi = capabilities.melod && hasPermission('melod:query');
 
   const isValid = useMemo(() => title.trim().length > 0 && query.trim().length > 0, [title, query]);
 
@@ -434,7 +455,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                   onChange={setQuery}
                   placeholder={queryMode === 'piped'
                     ? 'metadata.log_source="apache_access" | stats count by http_response.code'
-                    : 'SELECT status_code, COUNT(*) as count FROM logs GROUP BY status_code'
+                    : placeholders.sql
                   }
                   minHeight={120}
                   maxHeight={300}
@@ -455,7 +476,9 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                     <code className="font-mono text-[10.5px] text-foreground">
                       $__timeTo
                     </code>
-                    ).
+                    ).{' '}
+                    Raw SQL panels run on ClickHouse only: on a nano/spool
+                    deployment they return an error, so use piped <Term id="npl">nPL</Term> there.
                   </p>
                 )}
               </div>
@@ -527,6 +550,7 @@ export function PanelEditor({ panel, onSave, onCancel, variables }: PanelEditorP
                 type={visualizationType}
                 config={visualizationConfig}
                 onChange={updateVisualizationConfig}
+                treePlaceholders={{ parent: placeholders.treeParent, child: placeholders.treeChild }}
               />
             </TabsContent>
 
@@ -624,6 +648,8 @@ interface VisualizationConfigEditorProps {
   type: VisualizationType;
   config: VisualizationConfig;
   onChange: (key: string, value: unknown) => void;
+  /** Tree parent/child field examples in the active schema's names. */
+  treePlaceholders: { parent: string; child: string };
 }
 
 // Shared row chrome for the per-viz config: label + control on one line
@@ -650,7 +676,7 @@ function ConfigField({ label, children, hint }: { label: string; children: React
   );
 }
 
-function VisualizationConfigEditor({ type, config, onChange }: VisualizationConfigEditorProps) {
+function VisualizationConfigEditor({ type, config, onChange, treePlaceholders }: VisualizationConfigEditorProps) {
   switch (type) {
     case 'bar':
       return (
@@ -765,7 +791,7 @@ function VisualizationConfigEditor({ type, config, onChange }: VisualizationConf
             <Input
               value={config.parentField || ''}
               onChange={e => onChange('parentField', e.target.value)}
-              placeholder="e.g., parent_process_id"
+              placeholder={`e.g., ${treePlaceholders.parent}`}
               className="h-[28px] text-[12px] font-mono"
             />
           </ConfigField>
@@ -773,7 +799,7 @@ function VisualizationConfigEditor({ type, config, onChange }: VisualizationConf
             <Input
               value={config.childField || ''}
               onChange={e => onChange('childField', e.target.value)}
-              placeholder="e.g., process_id"
+              placeholder={`e.g., ${treePlaceholders.child}`}
               className="h-[28px] text-[12px] font-mono"
             />
           </ConfigField>

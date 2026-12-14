@@ -1,0 +1,24 @@
+{
+  "id": "cisco_ace",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Cisco Application Control Engine",
+  "description": "Google SecOps [CISCO_ACE] (SYSLOG) — Cisco Application Control Engine (ACE) ADC connection and ACL syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<166>Nov 15 16:40:01 ace-lb01.corp.internal : %ACE-6-302022: Built TCP connection id 901824 for vlan100:198.51.100.19/54120 to vlan200:10.20.1.15/443",
+    "<166>Nov 15 16:40:29 ace-lb01.corp.internal : %ACE-6-302023: Teardown TCP connection id 901824 for vlan100:198.51.100.19/54120 to vlan200:10.20.1.15/443 duration 0:00:28 bytes 18420 TCP FINs",
+    "<164>Nov 15 16:41:14 ace-lb01.corp.internal : %ACE-4-106023: Deny tcp src vlan100:198.51.100.88/49102 dst vlan200:10.20.1.15/22 by access-group \"EXT-IN\"",
+    "<166>Nov 15 16:41:48 ace-lb01.corp.internal : %ACE-6-302022: Built TCP connection id 901829 for vlan100:203.0.113.42/52811 to vlan200:10.20.1.16/443",
+    "<164>Nov 15 16:42:22 ace-lb01.corp.internal : %ACE-4-419001: Dropping TCP packet from vlan100:192.0.2.74/60114 to vlan200:10.20.1.15/443, reason: MSS exceeded",
+    "<166>Nov 15 16:43:08 ace-lb01.corp.internal : %ACE-6-302024: Built UDP connection id 901835 for vlan100:198.51.100.51/51920 to vlan200:10.20.1.53/53",
+    "<166>Nov 15 16:43:45 ace-lb01.corp.internal : %ACE-6-302023: Teardown TCP connection id 901829 for vlan100:203.0.113.42/52811 to vlan200:10.20.1.16/443 duration 0:01:57 bytes 48210 TCP FINs"
+  ]
+}

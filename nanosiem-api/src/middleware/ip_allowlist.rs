@@ -100,6 +100,16 @@ pub async fn ip_allowlist_middleware(
         return next.run(request).await;
     }
 
+    // Automated ClickHouse -> nanostore cutover backfill handoff: called by
+    // install.sh over the internal compose network; a UI/API allowlist must not
+    // block the automatic handoff. The handler carries its own
+    // NANO_INTERNAL_CONTROL_TOKEN gate (404 when unset), and nginx 404s /api/internal/*.
+    if path == "/api/internal/storage-migration/start"
+        || path == "/api/internal/storage-migration/pause"
+    {
+        return next.run(request).await;
+    }
+
     // Extract ConnectInfo from request extensions (set by into_make_service_with_connect_info)
     let connect_info = request
         .extensions()

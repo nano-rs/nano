@@ -82,7 +82,7 @@ describe('QuickEntitySearch', () => {
 
   it('a bare name searches both OCSF user columns and hosts', () => {
     expect(buildEntitySearchQuery('ocsf', 'alice')).toBe(
-      '(actor.user.name="alice" OR user.name="alice" OR src_endpoint.hostname="alice" OR dst_endpoint.hostname="alice")',
+      '(actor.user.name="alice" OR user.name="alice" OR actor.user.email_addr="alice" OR user.email_addr="alice" OR actor.user.uid="alice" OR user.uid="alice" OR src_endpoint.hostname="alice" OR dst_endpoint.hostname="alice")',
     );
     expect(buildEntitySearchQuery('udm', 'alice')).toBe('(user="alice" OR src_host="alice" OR dest_host="alice")');
   });
@@ -96,8 +96,12 @@ describe('QuickPivotIntake buildQuery', () => {
 
   it('hash and user pivots per profile', () => {
     const h = 'a'.repeat(64);
-    expect(buildQuery('sha256', h, 'ocsf')).toBe(`process.file.hashes.value="${h}" OR file.hashes.value="${h}"`);
+    expect(buildQuery('sha256', h, 'ocsf')).toBe(
+      `(process.file.hashes.value="${h}" OR file.hashes.value="${h}" OR actor.process.file.hashes.value="${h}")`,
+    );
     expect(buildQuery('email', 'bob@x.io', 'udm')).toBe('user="bob@x.io"');
-    expect(buildQuery('email', 'bob@x.io', 'ocsf')).toBe('(actor.user.name="bob@x.io" OR user.name="bob@x.io")');
+    expect(buildQuery('email', 'bob@x.io', 'ocsf')).toBe(
+      '(actor.user.name="bob@x.io" OR user.name="bob@x.io" OR actor.user.email_addr="bob@x.io" OR user.email_addr="bob@x.io" OR actor.user.uid="bob@x.io" OR user.uid="bob@x.io")',
+    );
   });
 });

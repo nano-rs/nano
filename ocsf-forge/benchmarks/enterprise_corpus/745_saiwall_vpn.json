@@ -1,0 +1,24 @@
+{
+  "id": "saiwall_vpn",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Saiwall VPN",
+  "description": "Google SecOps [SAIWALL_VPN] (KV) — Saiwall VPN gateway login and tunnel bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4014,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp=\"2026-11-15T15:45:01Z\" device=\"saiwall-vpn01\" event=\"VPN_LOGIN\" user=\"kpatel\" src_ip=\"198.51.100.73\" dst_ip=\"203.0.113.30\" assigned_ip=\"10.252.1.14\" proto=\"IPSec\" action=\"ALLOW\" status=\"SUCCESS\" bytes_in=\"14200\" bytes_out=\"48100\"",
+    "timestamp=\"2026-11-15T15:45:29Z\" device=\"saiwall-vpn01\" event=\"VPN_LOGIN_FAIL\" user=\"unknown\" src_ip=\"198.51.100.91\" dst_ip=\"203.0.113.30\" assigned_ip=\"0.0.0.0\" proto=\"IPSec\" action=\"DENY\" status=\"FAILED\" bytes_in=\"0\" bytes_out=\"0\"",
+    "timestamp=\"2026-11-15T15:46:14Z\" device=\"saiwall-vpn01\" event=\"VPN_TUNNEL_UP\" user=\"jdoe\" src_ip=\"203.0.113.44\" dst_ip=\"203.0.113.30\" assigned_ip=\"10.252.1.18\" proto=\"SSLVPN\" action=\"ALLOW\" status=\"ESTABLISHED\" bytes_in=\"8420\" bytes_out=\"29400\"",
+    "timestamp=\"2026-11-15T15:46:48Z\" device=\"saiwall-vpn01\" event=\"VPN_TRAFFIC\" user=\"kpatel\" src_ip=\"10.252.1.14\" dst_ip=\"10.20.4.12\" assigned_ip=\"10.252.1.14\" proto=\"TCP\" action=\"ALLOW\" status=\"ACTIVE\" bytes_in=\"4120\" bytes_out=\"18900\"",
+    "timestamp=\"2026-11-15T15:47:22Z\" device=\"saiwall-vpn01\" event=\"VPN_TRAFFIC_DENY\" user=\"jdoe\" src_ip=\"10.252.1.18\" dst_ip=\"10.20.5.10\" assigned_ip=\"10.252.1.18\" proto=\"TCP\" action=\"DENY\" status=\"BLOCKED\" bytes_in=\"60\" bytes_out=\"0\"",
+    "timestamp=\"2026-11-15T15:48:08Z\" device=\"saiwall-vpn01\" event=\"VPN_TUNNEL_DOWN\" user=\"kpatel\" src_ip=\"198.51.100.73\" dst_ip=\"203.0.113.30\" assigned_ip=\"10.252.1.14\" proto=\"IPSec\" action=\"ALLOW\" status=\"CLOSED\" bytes_in=\"142000\" bytes_out=\"481000\"",
+    "timestamp=\"2026-11-15T15:48:45Z\" device=\"saiwall-vpn01\" event=\"VPN_LOGIN\" user=\"lpatel\" src_ip=\"192.0.2.58\" dst_ip=\"203.0.113.30\" assigned_ip=\"10.252.1.22\" proto=\"SSLVPN\" action=\"ALLOW\" status=\"SUCCESS\" bytes_in=\"2100\" bytes_out=\"9420\""
+  ]
+}

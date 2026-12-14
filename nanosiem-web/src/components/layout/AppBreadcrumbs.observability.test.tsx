@@ -12,6 +12,7 @@ import { AppBreadcrumbs, useCurrentPageTitle } from './AppBreadcrumbs';
 import { ObservabilityConsole } from '@/pages/observability/ObservabilityConsole';
 
 vi.mock('@/hooks/use-capabilities', () => ({ useCapabilities: () => ({ capabilities: {} }) }));
+vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ hasPermission: () => true }) }));
 // Stub the console's data hooks and tab bodies; only the header is under test.
 vi.mock('@/hooks/use-telemetry-availability', () => ({
   useTelemetryAvailability: () => ({ loading: true, telemetry: null, unavailable: false }),

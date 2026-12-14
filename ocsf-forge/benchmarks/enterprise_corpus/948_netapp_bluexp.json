@@ -1,0 +1,26 @@
+{
+  "id": "netapp_bluexp",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "NetApp BlueXP",
+  "description": "Google SecOps [NETAPP_BLUEXP] (JSON) — NetApp BlueXP ransomware protection, data classification, and storage audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    6005,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"bxp-ev-881201\",\"timestamp\":\"2026-11-18T17:05:11.000Z\",\"accountId\":\"acc-corp-01\",\"service\":\"BlueXP Ransomware Protection\",\"eventType\":\"ANOMALOUS_ENCRYPTION_DETECTED\",\"severity\":\"CRITICAL\",\"workingEnvironment\":\"prod-ontap-east\",\"svmName\":\"svm_finance\",\"volumeName\":\"vol_fin_shares\",\"actorEmail\":\"CORP\\\\t.walker\",\"clientIp\":\"10.24.4.88\",\"filesAffected\":1842,\"actionTaken\":\"SNAPSHOT_CREATED_AND_USER_BLOCKED\",\"status\":\"ACTIVE\",\"description\":\"Mass file renaming and high entropy writes detected on vol_fin_shares\"}",
+    "{\"id\":\"bxp-ev-881202\",\"timestamp\":\"2026-11-18T17:14:28.000Z\",\"accountId\":\"acc-corp-01\",\"service\":\"BlueXP Classification\",\"eventType\":\"SENSITIVE_DATA_EXPOSED\",\"severity\":\"HIGH\",\"workingEnvironment\":\"prod-ontap-east\",\"svmName\":\"svm_corp\",\"volumeName\":\"vol_public_drop\",\"actorEmail\":\"CORP\\\\k.wright\",\"clientIp\":\"10.22.1.7\",\"filesAffected\":42,\"actionTaken\":\"ALERT_OPENED\",\"status\":\"ACTIVE\",\"description\":\"42 files containing US SSN PII detected in open-permissions share\"}",
+    "{\"id\":\"bxp-ev-881203\",\"timestamp\":\"2026-11-18T17:23:05.000Z\",\"accountId\":\"acc-corp-01\",\"service\":\"BlueXP Audit\",\"eventType\":\"SNAPSHOT_POLICY_MODIFIED\",\"severity\":\"MEDIUM\",\"workingEnvironment\":\"prod-ontap-west\",\"svmName\":\"svm_db\",\"volumeName\":\"vol_pg_data\",\"actorEmail\":\"st.admin@corp.example\",\"clientIp\":\"10.10.3.14\",\"filesAffected\":0,\"actionTaken\":\"COMPLETED\",\"status\":\"ACTIVE\",\"description\":\"Enabled Tamperproof Snapshot Locking on vol_pg_data\"}",
+    "{\"id\":\"bxp-ev-881204\",\"timestamp\":\"2026-11-18T17:31:48.000Z\",\"accountId\":\"acc-corp-01\",\"service\":\"BlueXP Ransomware Protection\",\"eventType\":\"SUSPICIOUS_EXTENSION_SPIKE\",\"severity\":\"CRITICAL\",\"workingEnvironment\":\"prod-ontap-east\",\"svmName\":\"svm_eng\",\"volumeName\":\"vol_eng_cad\",\"actorEmail\":\"CORP\\\\g.hall\",\"clientIp\":\"10.20.6.62\",\"filesAffected\":615,\"actionTaken\":\"USER_BLOCKED\",\"status\":\"ACTIVE\",\"description\":\"Rapid creation of .lockbit file extensions detected on SMB share\"}",
+    "{\"id\":\"bxp-ev-881205\",\"timestamp\":\"2026-11-18T17:40:19.000Z\",\"accountId\":\"acc-corp-01\",\"service\":\"BlueXP IAM\",\"eventType\":\"ROLE_ASSIGNED\",\"severity\":\"MEDIUM\",\"workingEnvironment\":\"corp-bluexp-org\",\"svmName\":\"N/A\",\"volumeName\":\"N/A\",\"actorEmail\":\"cloud.admin@corp.example\",\"clientIp\":\"10.10.2.18\",\"filesAffected\":0,\"actionTaken\":\"COMPLETED\",\"status\":\"ACTIVE\",\"description\":\"Assigned Organization Admin role to sec.ops@corp.example\"}",
+    "{\"id\":\"bxp-ev-881206\",\"timestamp\":\"2026-11-18T17:49:02.000Z\",\"accountId\":\"acc-corp-01\",\"service\":\"BlueXP Backup and Recovery\",\"eventType\":\"BACKUP_JOB_COMPLETED\",\"severity\":\"LOW\",\"workingEnvironment\":\"prod-ontap-east\",\"svmName\":\"svm_finance\",\"volumeName\":\"vol_fin_shares\",\"actorEmail\":\"svc_bluexp\",\"clientIp\":\"10.40.1.10\",\"filesAffected\":0,\"actionTaken\":\"COMPLETED\",\"status\":\"ACTIVE\",\"description\":\"Immutable object-lock backup completed to S3 vault\"}",
+    "{\"id\":\"bxp-ev-881207\",\"timestamp\":\"2026-11-18T17:57:33.000Z\",\"accountId\":\"acc-corp-01\",\"service\":\"BlueXP Audit\",\"eventType\":\"VOLUME_EXPORT_POLICY_CHANGED\",\"severity\":\"HIGH\",\"workingEnvironment\":\"prod-ontap-west\",\"svmName\":\"svm_db\",\"volumeName\":\"vol_ora_arch\",\"actorEmail\":\"st.admin@corp.example\",\"clientIp\":\"10.10.3.14\",\"filesAffected\":0,\"actionTaken\":\"COMPLETED\",\"status\":\"ACTIVE\",\"description\":\"Restricted NFS export rule to 10.32.0.0/24 subnet\"}"
+  ]
+}

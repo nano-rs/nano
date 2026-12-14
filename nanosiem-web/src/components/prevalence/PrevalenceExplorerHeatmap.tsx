@@ -16,16 +16,20 @@ interface PrevalenceExplorerHeatmapProps {
   onArtifactClick?: (artifact: ArtifactExplorerItem) => void;
 }
 
-/** Build 30 date columns for the heatmap — always shows last 30 days */
-function buildDateColumns(): { iso: string; label: string }[] {
+/**
+ * Build 30 date columns for the heatmap — always shows last 30 days.
+ * NAN-6140: UTC days throughout; the `iso` key is a UTC date, so the label and
+ * the day stepping must be UTC too (local getters put the wrong label on the
+ * column for viewers off UTC).
+ */
+function buildDateColumns(now: Date = new Date()): { iso: string; label: string }[] {
   const days: { iso: string; label: string }[] = [];
-  const now = new Date();
 
   for (let i = 29; i >= 0; i--) {
     const d = new Date(now);
-    d.setDate(d.getDate() - i);
+    d.setUTCDate(d.getUTCDate() - i);
     const iso = d.toISOString().slice(0, 10);
-    const label = `${d.getMonth() + 1}/${d.getDate()}`;
+    const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
     days.push({ iso, label });
   }
   return days;
@@ -84,7 +88,7 @@ export function PrevalenceExplorerHeatmap({
           <div className="space-y-[2px]">
             {grid.map((row, rowIdx) => (
               <div
-                key={row.artifact.artifact}
+                key={`${row.artifact.artifact_type}:${row.artifact.artifact}`}
                 className="flex items-center gap-1 group cursor-pointer hover:bg-accent/30 rounded-lg transition-colors"
                 onClick={() => onArtifactClick?.(row.artifact)}
               >

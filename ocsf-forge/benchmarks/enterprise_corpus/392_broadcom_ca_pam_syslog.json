@@ -1,0 +1,23 @@
+{
+  "id": "broadcom_ca_pam_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "CA Privileged Access Manager",
+  "description": "Google SecOps [BROADCOM_CA_PAM] (SYSLOG) — Broadcom CA Privileged Access Manager authentication and session syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 capam-01.corp.example.com capam[2190]: PAM-CMN-0001: User adm_alice authenticated from 10.20.0.40 via LDAP to device db-prod-01.corp.example.com (10.20.9.10) target account root result SUCCESS",
+    "<132>Nov 28 14:22:07 capam-01.corp.example.com capam[2190]: PAM-AU-0014: User bob failed authentication from 203.0.113.77 via RADIUS to appliance capam-01.corp.example.com (10.20.0.25) result FAILURE",
+    "<134>Nov 28 14:22:13 capam-01.corp.example.com capam[2190]: PAM-PA-0102: User adm_carol checked out password from 10.20.0.45 for device dc01.corp.example.com (10.20.0.10) target account Administrator result SUCCESS",
+    "<134>Nov 28 14:22:19 capam-01.corp.example.com capam[2190]: PAM-SS-0201: User adm_dave started RDP session from 10.20.0.42 to device sql-prod-01.corp.example.com (10.20.9.11) target account sa result SUCCESS",
+    "<132>Nov 28 14:22:25 capam-01.corp.example.com capam[2190]: PAM-PA-0109: User eve denied password view from 10.20.8.41 for device vault-prod-01.corp.example.com (10.20.0.20) target account root result DENIED",
+    "<134>Nov 28 14:22:31 capam-01.corp.example.com capam[2190]: PAM-SS-0202: User adm_dave ended RDP session from 10.20.0.42 to device sql-prod-01.corp.example.com (10.20.9.11) target account sa result SUCCESS",
+    "<134>Nov 28 14:22:38 capam-01.corp.example.com capam[2190]: PAM-CMN-0008: User adm_alice logged out from 10.20.0.40 on appliance capam-01.corp.example.com (10.20.0.25) result SUCCESS"
+  ]
+}

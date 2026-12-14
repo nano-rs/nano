@@ -1,0 +1,22 @@
+{
+  "id": "grafana_prometheus_audit_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Grafana Prometheus Audit",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Grafana Prometheus Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"t\":\"2026-11-28T14:22:01.112Z\",\"logger\":\"auditing\",\"lvl\":\"info\",\"msg\":\"Request Completed\",\"uname\":\"alice@corp.example.com\",\"userId\":101,\"orgId\":1,\"remote_addr\":\"10.20.1.15\",\"method\":\"POST\",\"path\":\"/api/datasources\",\"status\":200,\"datasource\":\"clickhouse-prod\"}",
+    "{\"t\":\"2026-11-28T14:22:05.224Z\",\"logger\":\"auditing\",\"lvl\":\"warn\",\"msg\":\"Login Failed\",\"uname\":\"admin\",\"userId\":0,\"orgId\":1,\"remote_addr\":\"203.0.113.77\",\"method\":\"POST\",\"path\":\"/login\",\"status\":401,\"error\":\"invalid username or password\"}",
+    "{\"t\":\"2026-11-28T14:22:10.336Z\",\"logger\":\"auditing\",\"lvl\":\"info\",\"msg\":\"Service Account Token Created\",\"uname\":\"bob@corp.example.com\",\"userId\":102,\"orgId\":1,\"remote_addr\":\"10.20.0.15\",\"method\":\"POST\",\"path\":\"/api/serviceaccounts/4/tokens\",\"status\":200}",
+    "{\"t\":\"2026-11-28T14:22:15.448Z\",\"logger\":\"alerting\",\"lvl\":\"warn\",\"msg\":\"Alert Rule Firing\",\"alertname\":\"HighAuthFailureRate\",\"rule_uid\":\"prom-rule-412\",\"severity\":\"critical\",\"instance\":\"auth-svc-01.corp.example.com:9090\",\"value\":482.0}",
+    "{\"t\":\"2026-11-28T14:22:20.560Z\",\"logger\":\"auditing\",\"lvl\":\"info\",\"msg\":\"Dashboard Deleted\",\"uname\":\"eve@corp.example.com\",\"userId\":105,\"orgId\":1,\"remote_addr\":\"10.20.5.33\",\"method\":\"DELETE\",\"path\":\"/api/dashboards/uid/sec-overview\",\"status\":403,\"dashboard_uid\":\"sec-overview\"}",
+    "{\"t\":\"2026-11-28T14:22:25.672Z\",\"logger\":\"alertmanager\",\"lvl\":\"info\",\"msg\":\"Silence Created\",\"uname\":\"charlie@corp.example.com\",\"remote_addr\":\"10.20.1.18\",\"method\":\"POST\",\"path\":\"/api/v2/silences\",\"status\":200,\"alertname\":\"DiskPressureNode03\"}"
+  ]
+}

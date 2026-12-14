@@ -1,0 +1,23 @@
+{
+  "id": "symantec_wss",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Symantec Web Security Service",
+  "description": "Google SecOps [SYMANTEC_WSS] (JSON) — Broadcom Symantec Web Security Service (WSS) Cloud SWG JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"x_bluecoat_request_tenant_id\": \"corp-001\", \"date\": \"2026-11-15\", \"time\": \"19:10:01\", \"time_taken\": 42, \"c_ip\": \"10.14.17.21\", \"cs_username\": \"jdoe@corp.example\", \"sc_filter_result\": \"OBSERVED\", \"cs_categories\": \"Technology/Internet\", \"cs_method\": \"GET\", \"cs_uri_scheme\": \"https\", \"cs_host\": \"api.github.example\", \"cs_uri_port\": 443, \"cs_uri_path\": \"/repos/corp/app\", \"sc_status\": 200, \"s_action\": \"TCP_TUNNELED\", \"s_ip\": \"198.51.100.75\", \"sc_bytes\": 14820, \"cs_bytes\": 1024}",
+    "{\"x_bluecoat_request_tenant_id\": \"corp-001\", \"date\": \"2026-11-15\", \"time\": \"19:10:29\", \"time_taken\": 14, \"c_ip\": \"10.14.17.25\", \"cs_username\": \"rjohnson@corp.example\", \"sc_filter_result\": \"DENIED\", \"cs_categories\": \"Phishing\", \"cs_method\": \"GET\", \"cs_uri_scheme\": \"https\", \"cs_host\": \"verify-sso.bad.example\", \"cs_uri_port\": 443, \"cs_uri_path\": \"/signin\", \"sc_status\": 403, \"s_action\": \"TCP_DENIED\", \"s_ip\": \"198.51.100.91\", \"sc_bytes\": 512, \"cs_bytes\": 620}",
+    "{\"x_bluecoat_request_tenant_id\": \"corp-001\", \"date\": \"2026-11-15\", \"time\": \"19:11:14\", \"time_taken\": 61, \"c_ip\": \"10.14.17.30\", \"cs_username\": \"alvarez@corp.example\", \"sc_filter_result\": \"OBSERVED\", \"cs_categories\": \"Finance\", \"cs_method\": \"POST\", \"cs_uri_scheme\": \"https\", \"cs_host\": \"erp.vendor.example\", \"cs_uri_port\": 443, \"cs_uri_path\": \"/v2/ledger\", \"sc_status\": 200, \"s_action\": \"TCP_NC_MISS\", \"s_ip\": \"198.51.100.61\", \"sc_bytes\": 28410, \"cs_bytes\": 4120}",
+    "{\"x_bluecoat_request_tenant_id\": \"corp-001\", \"date\": \"2026-11-15\", \"time\": \"19:11:48\", \"time_taken\": 19, \"c_ip\": \"10.14.17.34\", \"cs_username\": \"mchen@corp.example\", \"sc_filter_result\": \"DENIED\", \"cs_categories\": \"Malicious Sources\", \"cs_method\": \"GET\", \"cs_uri_scheme\": \"http\", \"cs_host\": \"drop.malware.example\", \"cs_uri_port\": 80, \"cs_uri_path\": \"/bin/agent.exe\", \"sc_status\": 403, \"s_action\": \"TCP_DENIED\", \"s_ip\": \"192.0.2.144\", \"sc_bytes\": 0, \"cs_bytes\": 480}",
+    "{\"x_bluecoat_request_tenant_id\": \"corp-001\", \"date\": \"2026-11-15\", \"time\": \"19:12:22\", \"time_taken\": 33, \"c_ip\": \"10.14.17.41\", \"cs_username\": \"kpatel@corp.example\", \"sc_filter_result\": \"OBSERVED\", \"cs_categories\": \"Computer/Information Security\", \"cs_method\": \"GET\", \"cs_uri_scheme\": \"https\", \"cs_host\": \"advisory.security.example\", \"cs_uri_port\": 443, \"cs_uri_path\": \"/cve/2026\", \"sc_status\": 200, \"s_action\": \"TCP_MISS\", \"s_ip\": \"198.51.100.40\", \"sc_bytes\": 18940, \"cs_bytes\": 840}",
+    "{\"x_bluecoat_request_tenant_id\": \"corp-001\", \"date\": \"2026-11-15\", \"time\": \"19:13:08\", \"time_taken\": 12, \"c_ip\": \"10.14.17.48\", \"cs_username\": \"lpatel@corp.example\", \"sc_filter_result\": \"DENIED\", \"cs_categories\": \"Proxy Avoidance\", \"cs_method\": \"GET\", \"cs_uri_scheme\": \"https\", \"cs_host\": \"tunnel.anon.example\", \"cs_uri_port\": 443, \"cs_uri_path\": \"/connect\", \"sc_status\": 403, \"s_action\": \"TCP_DENIED\", \"s_ip\": \"203.0.113.88\", \"sc_bytes\": 480, \"cs_bytes\": 512}",
+    "{\"x_bluecoat_request_tenant_id\": \"corp-001\", \"date\": \"2026-11-15\", \"time\": \"19:13:45\", \"time_taken\": 28, \"c_ip\": \"10.14.17.52\", \"cs_username\": \"ekim@corp.example\", \"sc_filter_result\": \"OBSERVED\", \"cs_categories\": \"Business/Economy\", \"cs_method\": \"GET\", \"cs_uri_scheme\": \"https\", \"cs_host\": \"docs.partner.example\", \"cs_uri_port\": 443, \"cs_uri_path\": \"/roadmap\", \"sc_status\": 200, \"s_action\": \"TCP_MISS\", \"s_ip\": \"198.51.100.32\", \"sc_bytes\": 9420, \"cs_bytes\": 720}"
+  ]
+}

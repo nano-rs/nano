@@ -1,0 +1,26 @@
+{
+  "id": "zeek_rdp_tsv",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Zeek Rdp TSV",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (TSV/CSV/Pipe/ELFF) for Zeek Rdp TSV [wave2]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "class_uid"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tcookie\tresult\tsecurity_protocol\tclient_channels\tkeyboard_layout\tclient_build\tclient_name\tcert_type\tcert_count\tcert_permanent\tencryption_level\tencryption_method",
+    "#types\ttime\tstring\taddr\tport\taddr\tport\tstring\tstring\tstring\tvector[string]\tstring\tstring\tstring\tstring\tcount\tbool\tstring\tstring",
+    "1795875721.123456\tCrdp000001\t10.20.0.5\t54120\t10.20.2.10\t3389\tsvc_deploy\tencrypted\tHYBRID\tcliprdr,rdpdr,rdpsnd\tEnglish - United States\t22631\tJUMP-01\tRSA\t1\tT\t-\t-",
+    "1795875725.234567\tCrdp000002\t203.0.113.77\t44100\t198.51.100.10\t3389\tadministrator\tcredssp_required\tSSL\t-\tEnglish - United States\t19045\tSCANNER-01\t-\t0\tF\t-\t-",
+    "1795875730.345678\tCrdp000003\t10.20.5.33\t49880\t10.20.0.10\t3389\tdiana\tencrypted\tHYBRID\tcliprdr,rdpdr\tEnglish - United States\t22631\tWKSTN-DIANA\tRSA\t1\tT\t-\t-",
+    "1795875735.456789\tCrdp000004\t10.20.0.8\t55110\t10.20.9.20\t3389\tnetops\tencrypted\tHYBRID\tcliprdr,rdpsnd\tEnglish - United States\t26100\tADMIN-WS-01\tRSA\t1\tT\t-\t-",
+    "1795875740.567890\tCrdp000005\t192.0.2.88\t60112\t198.51.100.12\t3389\tadmin\tfailed\tRDP\t-\tEnglish - United States\t9600\tUNKNOWN\t-\t0\tF\t128bit\tRC4",
+    "1795875745.678901\tCrdp000006\t10.20.99.14\t51220\t10.20.2.10\t3389\talice\tencrypted\tHYBRID\tcliprdr,rdpdr,rdpsnd\tEnglish - United States\t26100\tLAPTOP-ALICE\tRSA\t1\tT\t-\t-",
+    "1795875750.789012\tCrdp000007\t10.20.1.16\t52104\t10.20.3.10\t3389\tbob\tencrypted\tSSL\tcliprdr\tEnglish - United States\t22631\tWKSTN-BOB\tRSA\t1\tT\t-\t-"
+  ]
+}

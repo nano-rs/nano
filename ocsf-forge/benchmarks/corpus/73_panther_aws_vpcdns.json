@@ -1,0 +1,29 @@
+{
+  "id": "panther_aws_vpcdns",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "AWS VPCDns (Panther Analysis)",
+  "description": "Sanitized authentic AWS.VPCDns JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/aws_vpc_flow_rules",
+  "samples": [
+    "{\"account_id\":\"0123456789\",\"answers\":{\"Class\":\"IN\",\"Rdata\":\"192.0.2.149\",\"Type\":\"A\"},\"query_class\":\"IN\",\"query_name\":\"dynamodb.us-west-2.amazonaws.com.\",\"query_timestamp\":\"2022-06-25 00:27:53\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-west-2\",\"srcaddr\":\"198.51.100.42\",\"srcids\":{\"instance\":\"i-0abc234\"},\"srcport\":\"8888\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-abc123\"}",
+    "{\"account_id\":\"123456789012\",\"query_class\":\"IN\",\"query_name\":\"c2VydmljZXPkuK1pZGVudGlmaWVy.serviceregistry.internal\",\"query_timestamp\":\"2024-01-01 00:00:00\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-east-1\",\"srcaddr\":\"10.0.0.1\",\"version\":\"1.000000\",\"vpc_id\":\"vpc-12345678\"}",
+    "{\"account_id\":\"0123456789\",\"answers\":{\"Class\":\"IN\",\"Rdata\":\"192.0.2.149\",\"Type\":\"A\"},\"query_class\":\"IN\",\"query_name\":\"host-ff3740.example.net\",\"query_timestamp\":\"2022-06-25 00:27:53\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-west-2\",\"srcaddr\":\"198.51.100.42\",\"srcids\":{\"instance\":\"i-0abc234\"},\"srcport\":\"8888\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-abc123\"}",
+    "{\"account_id\":\"123456789012\",\"query_class\":\"IN\",\"query_name\":\"host-d62a8c.example.net\",\"query_timestamp\":\"2024-01-01 00:00:00\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-east-1\",\"srcaddr\":\"10.0.0.1\",\"version\":\"1.000000\",\"vpc_id\":\"vpc-12345678\"}",
+    "{\"account_id\":\"0123456789\",\"answers\":{\"Class\":\"IN\",\"Rdata\":\"192.0.2.149\",\"Type\":\"A\"},\"query_class\":\"IN\",\"query_name\":\"host-5f3680.example.net\",\"query_timestamp\":\"2022-06-25 00:27:53\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-west-2\",\"srcaddr\":\"198.51.100.42\",\"srcids\":{\"instance\":\"i-0abc234\"},\"srcport\":\"8888\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-abc123\"}",
+    "{\"account_id\":\"0123456789\",\"answers\":{\"Class\":\"IN\",\"Rdata\":\"192.0.2.149\",\"Type\":\"A\"},\"query_class\":\"IN\",\"query_name\":\"host-ff3740.example.net.\",\"query_timestamp\":\"2022-06-25 00:27:53\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-west-2\",\"srcaddr\":\"198.51.100.42\",\"srcids\":{\"instance\":\"i-0abc234\"},\"srcport\":\"8888\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-abc123\"}",
+    "{\"account_id\":\"0123456789\",\"answers\":{\"Class\":\"IN\",\"Rdata\":\"192.0.2.149\",\"Type\":\"A\"},\"query_class\":\"IN\",\"query_name\":\"host-5f3680.example.net.\",\"query_timestamp\":\"2022-06-25 00:27:53\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-west-2\",\"srcaddr\":\"198.51.100.42\",\"srcids\":{\"instance\":\"i-0abc234\"},\"srcport\":\"8888\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-abc123\"}",
+    "{\"account_id\":\"0123456789\",\"answers\":{\"Class\":\"IN\",\"Rdata\":\"192.0.2.149\",\"Type\":\"A\"},\"query_class\":\"IN\",\"query_name\":\"host-356384.example.net\",\"query_timestamp\":\"2022-06-25 00:27:53\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-west-2\",\"srcaddr\":\"198.51.100.42\",\"srcids\":{\"instance\":\"i-0abc234\"},\"srcport\":\"8888\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-abc123\"}"
+  ]
+}

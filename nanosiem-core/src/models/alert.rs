@@ -49,6 +49,13 @@ pub struct Alert {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_name: Option<String>,
+    /// The source rule's nPL query, joined on read (`detection_rules.query`).
+    /// The API uses it to normalize `matched_events` (the declared risk
+    /// subject) and the UI to open the rule query in Search. None for a
+    /// deleted rule and for non-detection alerts.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_query: Option<String>,
     pub severity: Severity,
     pub status: AlertStatus,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -10,8 +10,9 @@
 // ?service= query param so it's deep-linkable and survives refresh. The dense
 // in-area tab bar mirrors the design handoff's ObsTabs.
 
-import { lazy, Suspense, useMemo, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useMemo, useState, type ReactNode } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import {
   Box,
   GitBranch,
@@ -28,10 +29,9 @@ import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { cn } from '@/lib/utils';
-import type { GlossaryId } from '@/lib/glossary';
+import { useAuth } from '@/contexts/AuthContext';
 import type { ObservabilityTab, ObservabilityTabProps } from './types';
 import { ServiceDetail } from './ServiceDetail';
-import { Term } from '@/components/ui/term';
 
 // Lazy tab bodies — surface agents fill these; the shell only wires them.
 const ServicesTab = lazy(() => import('./tabs/ServicesTab'));
@@ -43,15 +43,15 @@ const SyntheticsTab = lazy(() => import('./tabs/SyntheticsTab'));
 const AlertsTab = lazy(() => import('./tabs/AlertsTab'));
 const SlosTab = lazy(() => import('./tabs/SlosTab'));
 
-const TABS: Array<{ id: ObservabilityTab; label: string; icon: typeof Box; term?: GlossaryId }> = [
+const TABS: Array<{ id: ObservabilityTab; label: string; icon: typeof Box }> = [
   { id: 'services', label: 'Services', icon: Box },
-  { id: 'traces', label: 'Traces', icon: GitBranch, term: 'trace' },
+  { id: 'traces', label: 'Traces', icon: GitBranch },
   { id: 'metrics', label: 'Metrics', icon: LineChart },
   { id: 'infrastructure', label: 'Infrastructure', icon: Server },
-  { id: 'rum', label: 'RUM', icon: MonitorSmartphone, term: 'rum' },
-  { id: 'synthetics', label: 'Synthetics', icon: Radar, term: 'synthetic-check' },
+  { id: 'rum', label: 'RUM', icon: MonitorSmartphone },
+  { id: 'synthetics', label: 'Synthetics', icon: Radar },
   { id: 'alerts', label: 'Alerts', icon: Bell },
-  { id: 'slos', label: 'SLOs', icon: Target, term: 'slo' },
+  { id: 'slos', label: 'SLOs', icon: Target },
 ];
 
 const VALID_TABS = new Set<string>(TABS.map((t) => t.id));
@@ -68,6 +68,12 @@ export function ObservabilityConsole() {
   const { tab: tabParam } = useParams<{ tab?: string }>();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const { hasPermission } = useAuth();
+  const canViewAlerts = hasPermission('alerts:view');
+  const visibleTabs = useMemo(
+    () => (canViewAlerts ? TABS : TABS.filter((t) => t.id !== 'alerts')),
+    [canViewAlerts]
+  );
 
   const tab: ObservabilityTab =
     tabParam && VALID_TABS.has(tabParam) ? (tabParam as ObservabilityTab) : 'services';
@@ -83,19 +89,69 @@ export function ObservabilityConsole() {
   const [timeRange, setTimeRange] = useState<TimeRangeValue>({ type: 'preset', preset: 'Last 15 minutes' });
   const apiTimeRange = useMemo(() => toApiTimeRange(timeRange), [timeRange]);
 
-  const goTab = (next: ObservabilityTab) => {
-    // O30 (NAN-1721): presets must track "now". `apiTimeRange` is memoized on
-    // `timeRange`, so a preset resolved at mount stays frozen at that absolute
-    // window forever. Bump `refreshedAt` on tab switch so the resolved window
-    // re-resolves to the current time for the tab we're navigating to (custom
-    // absolute ranges are left untouched). Owned data tabs additionally
-    // re-resolve at fetch time to cover in-tab filter changes and refreshes.
-    setTimeRange((prev) =>
-      prev.type === 'preset' ? { ...prev, refreshedAt: Date.now() } : prev,
-    );
-    // Switching tabs clears any service drill-in.
-    navigate(`/observability/${next}`);
-  };
+  const goTab = useCallback(
+    (next: ObservabilityTab) => {
+      // O30 (NAN-1721): presets must track "now". `apiTimeRange` is memoized on
+      // `timeRange`, so a preset resolved at mount stays frozen at that absolute
+      // window forever. Bump `refreshedAt` on tab switch so the resolved window
+      // re-resolves to the current time for the tab we're navigating to (custom
+      // absolute ranges are left untouched). Owned data tabs additionally
+      // re-resolve at fetch time to cover in-tab filter changes and refreshes.
+      setTimeRange((prev) =>
+        prev.type === 'preset' ? { ...prev, refreshedAt: Date.now() } : prev,
+      );
+      // Switching tabs clears any service drill-in.
+      navigate(`/observability/${next}`);
+    },
+    [navigate],
+  );
+
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ tab: ObservabilityTab }>({
+        name: 'observability.switch_tab',
+        description: 'Switch the active tab in the Observability console.',
+        params: {
+          tab: {
+            type: 'enum',
+            description: 'Observability console tab',
+            required: true,
+            values: visibleTabs.map((t) => t.id),
+          },
+        },
+        permission: 'search:execute',
+        mutates: false,
+        run: async (p) => {
+          goTab(p.tab);
+          return { summary: `Switched to ${p.tab}`, href: `/observability/${p.tab}` };
+        },
+      }),
+    ],
+    [visibleTabs, goTab],
+  );
+
+  usePivtPage({
+    icon: 'Gauge',
+    getContext: () => ({
+      pageKey: 'observability',
+      title: service ? `Observability · ${service}` : `Observability · ${TABS.find((t) => t.id === tab)?.label ?? tab}`,
+      entity: service ? { kind: 'service', id: service, name: service } : undefined,
+      facts: [
+        { label: 'tab', value: tab },
+        { label: 'window', value: timeRange.type === 'preset' ? (timeRange.preset ?? 'preset') : 'custom' },
+        ...(service ? [{ label: 'service', value: service }] : []),
+      ],
+      data: {
+        active_tab: tab,
+        service: service ?? null,
+        time_range: timeRange.type === 'preset' ? timeRange.preset : { start: apiTimeRange.start, end: apiTimeRange.end },
+      },
+    }),
+    actions: pivtActions,
+    suggestions: service
+      ? [`Investigate errors or latency spikes for ${service}`, 'Find recent logs for this service']
+      : ['Which services have elevated error rates or latency?', 'Check recent SLO burn or monitor alerts'],
+  });
 
   const openService = (svc: string) => {
     navigate(`/observability/services?service=${encodeURIComponent(svc)}`);
@@ -123,6 +179,7 @@ export function ObservabilityConsole() {
     body = (
       <ServiceDetail
         service={service}
+        timeRange={timeRange}
         apiTimeRange={apiTimeRange}
         onBack={closeService}
         onOpenTrace={openTrace}
@@ -137,7 +194,15 @@ export function ObservabilityConsole() {
         {tab === 'infrastructure' && <InfraTab {...tabProps} />}
         {tab === 'rum' && <RumTab {...tabProps} />}
         {tab === 'synthetics' && <SyntheticsTab {...tabProps} />}
-        {tab === 'alerts' && <AlertsTab {...tabProps} />}
+        {tab === 'alerts' && (
+          canViewAlerts ? (
+            <AlertsTab {...tabProps} />
+          ) : (
+            <div className="rounded-lg border border-border bg-card px-4 py-8 text-center text-[12.5px] text-fg-3">
+              You need <span className="font-mono text-fg-2">alerts:view</span> permission to view monitor alerts.
+            </div>
+          )
+        )}
         {tab === 'slos' && <SlosTab {...tabProps} />}
       </Suspense>
     );
@@ -148,7 +213,7 @@ export function ObservabilityConsole() {
       {/* Meta row: tab bar + time range. The global TopBar owns the breadcrumb. */}
       <div className="flex items-center gap-3 border-b border-border pb-2.5 mb-3">
         <div className="flex items-center gap-0.5 overflow-x-auto scrollbar-thin">
-          {TABS.map(({ id, label, icon: Icon, term }) => {
+          {visibleTabs.map(({ id, label, icon: Icon }) => {
             const active = tab === id;
             return (
               <button
@@ -162,13 +227,7 @@ export function ObservabilityConsole() {
                 )}
               >
                 <Icon className="w-[14px] h-[14px]" />
-                {term ? (
-                  <Term id={term} nested>
-                    {label}
-                  </Term>
-                ) : (
-                  label
-                )}
+                {label}
               </button>
             );
           })}

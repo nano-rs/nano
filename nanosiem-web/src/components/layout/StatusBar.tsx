@@ -20,8 +20,8 @@ import { formatEventsPerMin, formatIngestScore, formatPlatformStatus } from './s
  * legible sentence (NAN-914 F-2, NAN-936 F-2).
  */
 function stripInlineMarkdown(text: string): string {
-  // Skip underscore-italic stripping — UDM field names (src_ip,
-  // windows_event_log, src_ip_filled_pct, etc.) routinely appear in the
+  // Skip underscore-italic stripping — snake_case field and source names
+  // (windows_event_log, filled_pct, etc.) routinely appear in the
   // narrative and the `_..._` regex would mangle them. The AI prompt
   // produces `**bold**`/`*italic*` style markdown, not underscore italics.
   const blockStripped = text

@@ -1,0 +1,25 @@
+{
+  "id": "airlock_digital",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Airlock Digital Application Allowlisting",
+  "description": "Google SecOps [AIRLOCK_DIGITAL] (SYSLOG,JSON) — Airlock Digital application allowlisting execution enforcement JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"event_id\":\"54f05c8f-00bf-42cd-a752-8be71c8b6f61\",\"datetime\":\"2026-11-15T16:00:05Z\",\"hostname\":\"wkstn-sec-01.corp.internal\",\"ip_address\":\"10.12.4.15\",\"username\":\"CORP\\\\a.morgan\",\"policy_name\":\"Workstations_Strict\",\"action\":\"BLOCKED\",\"process_name\":\"loader_temp.exe\",\"file_path\":\"C:\\\\Users\\\\Public\\\\loader_temp.exe\",\"sha256\":\"8ee9186d69170c9d31ab1918a6e658122e69140c2441d23a88be9c00653bd5b7\",\"publisher\":\"Unsigned\",\"parent_process\":\"powershell.exe\",\"audit_mode\":false}",
+    "{\"event_id\":\"e3238ddb-2652-4ce3-ac1e-28338a974bfe\",\"datetime\":\"2026-11-16T16:09:18Z\",\"hostname\":\"wkstn-sec-02.corp.internal\",\"ip_address\":\"10.12.4.28\",\"username\":\"CORP\\\\b.patel\",\"policy_name\":\"Workstations_Strict\",\"action\":\"ALLOWED\",\"process_name\":\"chrome.exe\",\"file_path\":\"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\",\"sha256\":\"cfe9dbaaff8d3611790a10a6fbfa62bd18cb08ca35cab3a29b0509f3293226fb\",\"publisher\":\"Google LLC\",\"parent_process\":\"explorer.exe\",\"audit_mode\":false}",
+    "{\"event_id\":\"6f39d9df-0ab1-4901-afaa-a28933a074a6\",\"datetime\":\"2026-11-17T16:18:31Z\",\"hostname\":\"wkstn-sec-03.corp.internal\",\"ip_address\":\"10.15.8.21\",\"username\":\"CORP\\\\c.rivera\",\"policy_name\":\"Servers_Enforcement\",\"action\":\"BLOCKED\",\"process_name\":\"ncat.exe\",\"file_path\":\"C:\\\\Temp\\\\ncat.exe\",\"sha256\":\"da2f520788a134285b8786a94015b9dfdbee45c04102b4e160ca0331669e996f\",\"publisher\":\"Unsigned\",\"parent_process\":\"cmd.exe\",\"audit_mode\":false}",
+    "{\"event_id\":\"7ff85bf7-13a1-42b4-a833-fb35bdf30c8f\",\"datetime\":\"2026-11-18T16:27:44Z\",\"hostname\":\"wkstn-sec-04.corp.internal\",\"ip_address\":\"10.18.2.44\",\"username\":\"CORP\\\\d.kim\",\"policy_name\":\"Dev_Audit_Policy\",\"action\":\"AUDIT_BLOCK\",\"process_name\":\"build_tool.exe\",\"file_path\":\"C:\\\\Dev\\\\bin\\\\build_tool.exe\",\"sha256\":\"3a6982e7a91aeb7a1050023a639a377f5b2251eaa8481d61a1f70d4f1d4d36cb\",\"publisher\":\"Corp Dev Signing\",\"parent_process\":\"Code.exe\",\"audit_mode\":true}",
+    "{\"event_id\":\"f550c46b-705b-43f1-a67e-69ccb634f7f7\",\"datetime\":\"2026-11-19T16:36:57Z\",\"hostname\":\"wkstn-sec-05.corp.internal\",\"ip_address\":\"10.22.5.14\",\"username\":\"CORP\\\\e.vance\",\"policy_name\":\"Workstations_Strict\",\"action\":\"BLOCKED\",\"process_name\":\"macro_drop.ps1\",\"file_path\":\"C:\\\\Users\\\\a.morgan\\\\AppData\\\\Local\\\\Temp\\\\macro_drop.ps1\",\"sha256\":\"4890f338270a75e3682c232b722c2392a6e5c4105eab1bb10deb5087c0dd24e0\",\"publisher\":\"Unsigned\",\"parent_process\":\"WINWORD.EXE\",\"audit_mode\":false}",
+    "{\"event_id\":\"aeb50361-938c-4c43-ac5f-5b659a4c7ad3\",\"datetime\":\"2026-11-15T16:45:11Z\",\"hostname\":\"wkstn-sec-06.corp.internal\",\"ip_address\":\"10.28.4.19\",\"username\":\"CORP\\\\f.okonkwo\",\"policy_name\":\"Servers_Enforcement\",\"action\":\"ALLOWED\",\"process_name\":\"sqlservr.exe\",\"file_path\":\"C:\\\\Program Files\\\\Microsoft SQL Server\\\\sqlservr.exe\",\"sha256\":\"97b822d69a3d12179ff5967450f6b7dd25c813539a10a9bb3c4910a6274395e5\",\"publisher\":\"Microsoft Corporation\",\"parent_process\":\"services.exe\",\"audit_mode\":false}",
+    "{\"event_id\":\"a1ab764c-a3ce-4ede-ab42-43ca81b7a77f\",\"datetime\":\"2026-11-16T16:54:24Z\",\"hostname\":\"wkstn-sec-07.corp.internal\",\"ip_address\":\"10.30.1.22\",\"username\":\"CORP\\\\g.chen\",\"policy_name\":\"IT_Admin_Policy\",\"action\":\"OTP_BYPASS\",\"process_name\":\"procexp64.exe\",\"file_path\":\"C:\\\\Tools\\\\Sysinternals\\\\procexp64.exe\",\"sha256\":\"ecdfdcf39b3e40fa0834abee2ff3bdff914ff8c215fa36b31ba1ef50d481e7e9\",\"publisher\":\"Microsoft Corporation\",\"parent_process\":\"explorer.exe\",\"audit_mode\":false}"
+  ]
+}

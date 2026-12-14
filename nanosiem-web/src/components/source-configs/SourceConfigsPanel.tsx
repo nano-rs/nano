@@ -152,12 +152,15 @@ export function SourceConfigsPanel({
   description,
   addLabel = 'Add source',
   testId,
+  onAddClick,
 }: {
   types: readonly SourceConfigType[];
   title: string;
   description: string;
   addLabel?: string;
   testId: string;
+  /** Optional override for the Add CTA (e.g. CloudPull opens CloudPullSetup). */
+  onAddClick?: () => void;
 }) {
 
   const navigate = useNavigate();
@@ -312,7 +315,7 @@ export function SourceConfigsPanel({
           onRefresh={refetch}
           canCreate={canCreate}
           addLabel={addLabel}
-          onNew={() => setCreateDialogOpen(true)}
+          onNew={onAddClick ?? (() => setCreateDialogOpen(true))}
         />
 
         <div className="overflow-x-auto">
@@ -325,7 +328,7 @@ export function SourceConfigsPanel({
               hasQuery={!!searchQuery || filter !== 'all'}
               canCreate={canCreate}
               addLabel={addLabel}
-              onNew={() => setCreateDialogOpen(true)}
+              onNew={onAddClick ?? (() => setCreateDialogOpen(true))}
             />
           ) : (
             <SourceConfigTable
@@ -385,7 +388,7 @@ export function SourceConfigsPanel({
                 Deploy source config
               </AlertDialogTitle>
               <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground">
-                Push &ldquo;{deployTarget?.name}&rdquo; to Vector. Ingestion starts immediately
+                Push &ldquo;{deployTarget?.name}&rdquo; to the ingest pipeline. Ingestion starts immediately
                 and <Term id="routing-rule">routing rules</Term> become live.
               </AlertDialogDescription>
             </AlertDialogHeader>
@@ -409,7 +412,7 @@ export function SourceConfigsPanel({
                 Undeploy source config
               </AlertDialogTitle>
               <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground">
-                Remove &ldquo;{undeployTarget?.name}&rdquo; from Vector. Ingestion stops
+                Remove &ldquo;{undeployTarget?.name}&rdquo; from the ingest pipeline. Ingestion stops
                 immediately. You can re-deploy at any time.
               </AlertDialogDescription>
             </AlertDialogHeader>

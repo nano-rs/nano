@@ -1,0 +1,22 @@
+{
+  "id": "apache_modsecurity_error",
+  "category": "web_lb_api_cdn",
+  "vendor": "Apache Modsecurity Error",
+  "description": "Enterprise web lb api cdn telemetry (Syslog prose) for Apache Modsecurity Error [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "[Sat Nov 28 14:22:01.123456 2026] [:error] [pid 2560:tid 140496349419264] [client 203.0.113.88:52110] [client 203.0.113.88] ModSecurity: Access denied with code 403 (phase 2). Operator GE matched 5 at TX:anomaly_score. [file \"/etc/modsecurity/crs/REQUEST-942-APPLICATION-ATTACK-SQLI.conf\"] [line \"65\"] [id \"942100\"] [msg \"SQL Injection Attack Detected via libinjection\"] [severity \"CRITICAL\"] [hostname \"app.example.com\"] [uri \"/api/v1/login\"] [unique_id \"Z0h2AQoUAQEAACoB001\"]",
+    "[Sat Nov 28 14:22:05.234567 2026] [:error] [pid 2560:tid 140496349419264] [client 203.0.113.91:39912] [client 203.0.113.91] ModSecurity: Access denied with code 403 (phase 2). Pattern match \"<script\" at ARGS:q. [file \"/etc/modsecurity/crs/REQUEST-941-APPLICATION-ATTACK-XSS.conf\"] [line \"104\"] [id \"941100\"] [msg \"XSS Attack Detected via libinjection\"] [severity \"CRITICAL\"] [hostname \"portal.example.com\"] [uri \"/search\"] [unique_id \"Z0h2BQoUAQEAACoB002\"]",
+    "[Sat Nov 28 14:22:10.345678 2026] [:error] [pid 2561:tid 140496349419264] [client 192.0.2.40:44012] [client 192.0.2.40] ModSecurity: Access denied with code 403 (phase 2). Matched phrase \"/etc/passwd\" at REQUEST_URI. [file \"/etc/modsecurity/crs/REQUEST-930-APPLICATION-ATTACK-LFI.conf\"] [line \"48\"] [id \"930110\"] [msg \"Path Traversal Attack (/../)\"] [severity \"CRITICAL\"] [hostname \"www.example.com\"] [uri \"/static/../../etc/passwd\"] [unique_id \"Z0h2CQoUAQEAACoB003\"]",
+    "[Sat Nov 28 14:22:15.456789 2026] [:error] [pid 2561:tid 140496349419264] [client 192.0.2.88:48811] [client 192.0.2.88] ModSecurity: Access denied with code 403 (phase 2). Pattern match \"jndi:\" at REQUEST_HEADERS:User-Agent. [file \"/etc/modsecurity/crs/REQUEST-944-APPLICATION-ATTACK-JAVA.conf\"] [line \"210\"] [id \"944150\"] [msg \"Potential Remote Command Execution: Log4j / Log4Shell\"] [severity \"CRITICAL\"] [hostname \"app.example.com\"] [uri \"/\"] [unique_id \"Z0h2DQoUAQEAACoB004\"]",
+    "[Sat Nov 28 14:22:20.567890 2026] [:error] [pid 2562:tid 140496349419264] [client 203.0.113.77:44100] [client 203.0.113.77] ModSecurity: Warning. Matched phrase \"sqlmap\" at REQUEST_HEADERS:User-Agent. [file \"/etc/modsecurity/crs/REQUEST-913-SCANNER-DETECTION.conf\"] [line \"52\"] [id \"913100\"] [msg \"Found User-Agent associated with security scanner\"] [severity \"WARNING\"] [hostname \"api.example.com\"] [uri \"/api/v1/items\"] [unique_id \"Z0h2EQoUAQEAACoB005\"]",
+    "[Sat Nov 28 14:22:25.678901 2026] [:error] [pid 2562:tid 140496349419264] [client 203.0.113.200:49210] [client 203.0.113.200] ModSecurity: Access denied with code 403 (phase 2). Pattern match \";cat /etc\" at ARGS:cmd. [file \"/etc/modsecurity/crs/REQUEST-932-APPLICATION-ATTACK-RCE.conf\"] [line \"140\"] [id \"932100\"] [msg \"Remote Command Execution: Unix Command Injection\"] [severity \"CRITICAL\"] [hostname \"app.example.com\"] [uri \"/api/v1/ping\"] [unique_id \"Z0h2FQoUAQEAACoB006\"]"
+  ]
+}

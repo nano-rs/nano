@@ -1,0 +1,22 @@
+{
+  "id": "aviatrix_firewall_syslog",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Aviatrix Firewall Syslog",
+  "description": "Enterprise network firewall sase routing telemetry (Syslog prose) for Aviatrix Firewall Syslog [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 avx-gw-use1-01 AviatrixGw[1820]: EgressFQDN: gw=avx-gw-use1-01 vpc=vpc-prod-01 src=10.20.4.18:54310 dst=198.51.100.44:443 proto=TCP domain=api.example.com action=ALLOW rule=prod-egress-allow",
+    "<132>Nov 28 14:22:05 avx-gw-use1-01 AviatrixGw[1820]: EgressFQDN: gw=avx-gw-use1-01 vpc=vpc-prod-01 src=10.20.4.99:50100 dst=203.0.113.199:443 proto=TCP domain=c2.example.net action=DENY rule=default-deny-egress",
+    "<134>Nov 28 14:22:10 avx-gw-use1-01 kernel: [AVX-FW-ALLOW] IN=eth0 OUT=eth1 SRC=10.20.4.18 DST=10.20.9.20 LEN=60 PROTO=TCP SPT=47210 DPT=5432",
+    "<132>Nov 28 14:22:15 avx-gw-use1-01 kernel: [AVX-FW-DENY] IN=eth0 OUT=eth1 SRC=10.20.5.33 DST=10.20.9.5 LEN=60 PROTO=TCP SPT=49880 DPT=445",
+    "<132>Nov 28 14:22:20 avx-gw-usw2-01 AviatrixGw[1910]: ThreatIQ: gw=avx-gw-usw2-01 vpc=vpc-prod-02 src=10.20.4.55:52104 dst=192.0.2.66:443 proto=TCP action=BLOCK severity=HIGH threat_feed=Proofpoint-ET",
+    "<134>Nov 28 14:22:25 avx-gw-usw2-01 AviatrixGw[1910]: EgressFQDN: gw=avx-gw-usw2-01 vpc=vpc-prod-02 src=10.20.4.22:55210 dst=198.51.100.60:443 proto=TCP domain=packages.example.com action=ALLOW rule=ci-pkg-egress"
+  ]
+}

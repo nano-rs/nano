@@ -1,0 +1,25 @@
+{
+  "id": "duo_activity",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Duo Activity Logs",
+  "description": "Google SecOps [DUO_ACTIVITY] (JSON) — Duo Admin API v2 JSON administrative and user activity audit logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"activity_id\":\"duo-act-9001\",\"ts\":\"2026-11-15T09:40:00Z\",\"action\":{\"name\":\"user_update\",\"description\":\"Updated user status to active\"},\"actor\":{\"key\":\"DI001ADMIN01\",\"name\":\"secadmin@corp.example\",\"type\":\"admin\"},\"target\":{\"key\":\"DU001USER01\",\"name\":\"alice@corp.example\",\"type\":\"user\"},\"application\":{\"key\":\"DA001APP01\",\"name\":\"Okta SSO\"},\"access_device\":{\"ip\":\"198.51.100.11\",\"hostname\":\"wkst-011.corp.internal\"}}",
+    "{\"activity_id\":\"duo-act-9002\",\"ts\":\"2026-11-15T09:43:00Z\",\"action\":{\"name\":\"user_create\",\"description\":\"Enrolled new user in Duo\"},\"actor\":{\"key\":\"DI001ADMIN02\",\"name\":\"secadmin@corp.example\",\"type\":\"admin\"},\"target\":{\"key\":\"DU001USER02\",\"name\":\"bob@corp.example\",\"type\":\"user\"},\"application\":{\"key\":\"DA001APP02\",\"name\":\"Admin Panel\"},\"access_device\":{\"ip\":\"198.51.100.12\",\"hostname\":\"wkst-012.corp.internal\"}}",
+    "{\"activity_id\":\"duo-act-9003\",\"ts\":\"2026-11-15T09:46:00Z\",\"action\":{\"name\":\"phone_create\",\"description\":\"Registered hardware security key\"},\"actor\":{\"key\":\"DI001ADMIN03\",\"name\":\"secadmin@corp.example\",\"type\":\"admin\"},\"target\":{\"key\":\"DU001USER03\",\"name\":\"carol@corp.example\",\"type\":\"user\"},\"application\":{\"key\":\"DA001APP03\",\"name\":\"Admin Panel\"},\"access_device\":{\"ip\":\"198.51.100.13\",\"hostname\":\"wkst-013.corp.internal\"}}",
+    "{\"activity_id\":\"duo-act-9004\",\"ts\":\"2026-11-15T09:49:00Z\",\"action\":{\"name\":\"policy_update\",\"description\":\"Enabled verified push requirement\"},\"actor\":{\"key\":\"DI001ADMIN04\",\"name\":\"secadmin@corp.example\",\"type\":\"admin\"},\"target\":{\"key\":\"DU001USER04\",\"name\":\"dave@corp.example\",\"type\":\"user\"},\"application\":{\"key\":\"DA001APP04\",\"name\":\"VPN Gateway\"},\"access_device\":{\"ip\":\"198.51.100.14\",\"hostname\":\"wkst-014.corp.internal\"}}",
+    "{\"activity_id\":\"duo-act-9005\",\"ts\":\"2026-11-15T09:52:00Z\",\"action\":{\"name\":\"admin_login\",\"description\":\"Administrator authenticated via WebAuthn\"},\"actor\":{\"key\":\"DI001ADMIN05\",\"name\":\"secadmin@corp.example\",\"type\":\"admin\"},\"target\":{\"key\":\"DU001USER05\",\"name\":\"eve@corp.example\",\"type\":\"user\"},\"application\":{\"key\":\"DA001APP05\",\"name\":\"Admin Panel\"},\"access_device\":{\"ip\":\"198.51.100.15\",\"hostname\":\"wkst-015.corp.internal\"}}",
+    "{\"activity_id\":\"duo-act-9006\",\"ts\":\"2026-11-15T09:55:00Z\",\"action\":{\"name\":\"user_bypass_code_create\",\"description\":\"Generated temporary bypass code\"},\"actor\":{\"key\":\"DI001ADMIN06\",\"name\":\"secadmin@corp.example\",\"type\":\"admin\"},\"target\":{\"key\":\"DU001USER06\",\"name\":\"frank@corp.example\",\"type\":\"user\"},\"application\":{\"key\":\"DA001APP06\",\"name\":\"Helpdesk\"},\"access_device\":{\"ip\":\"198.51.100.16\",\"hostname\":\"wkst-016.corp.internal\"}}",
+    "{\"activity_id\":\"duo-act-9007\",\"ts\":\"2026-11-15T09:58:00Z\",\"action\":{\"name\":\"integration_update\",\"description\":\"Updated SAML SSO application policy\"},\"actor\":{\"key\":\"DI001ADMIN07\",\"name\":\"secadmin@corp.example\",\"type\":\"admin\"},\"target\":{\"key\":\"DU001USER07\",\"name\":\"grace@corp.example\",\"type\":\"user\"},\"application\":{\"key\":\"DA001APP07\",\"name\":\"AWS SSO\"},\"access_device\":{\"ip\":\"198.51.100.17\",\"hostname\":\"wkst-017.corp.internal\"}}"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "jumpcloud_directory_insights_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Jumpcloud Directory Insights",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Jumpcloud Directory Insights [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":\"jc-di-0001\",\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"service\":\"sso\",\"event_type\":\"sso_auth\",\"initiated_by\":{\"id\":\"u-101\",\"type\":\"user\",\"username\":\"alice\",\"email\":\"alice@corp.example.com\"},\"client_ip\":\"203.0.113.10\",\"success\":true,\"mfa\":true,\"application\":{\"id\":\"app-aws\",\"name\":\"AWS SSO\"},\"geoip\":{\"country_code\":\"US\",\"region_name\":\"New York\"}}",
+    "{\"id\":\"jc-di-0002\",\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"service\":\"radius\",\"event_type\":\"radius_auth_attempt\",\"initiated_by\":{\"id\":\"u-102\",\"type\":\"user\",\"username\":\"bob\"},\"client_ip\":\"10.20.0.201\",\"outer\":{\"eap_type\":\"PEAP\",\"username\":\"bob@corp.example.com\"},\"auth_meta\":{\"user_password_enabled\":true,\"auth_idp\":\"JUMPCLOUD\"},\"success\":false,\"error_message\":\"invalid_password\"}",
+    "{\"id\":\"jc-di-0003\",\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"service\":\"ldap\",\"event_type\":\"ldap_bind\",\"initiated_by\":{\"id\":\"u-103\",\"type\":\"user\",\"username\":\"svc_jenkins\"},\"client_ip\":\"10.20.4.40\",\"mech\":\"SIMPLE\",\"tls_established\":true,\"dn\":\"uid=svc_jenkins,ou=Users,o=org01,dc=corp,dc=example,dc=com\",\"success\":true}",
+    "{\"id\":\"jc-di-0004\",\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"service\":\"directory\",\"event_type\":\"admin_login_attempt\",\"initiated_by\":{\"id\":\"adm-01\",\"type\":\"admin\",\"email\":\"eve@corp.example.com\"},\"client_ip\":\"203.0.113.77\",\"success\":false,\"mfa\":false,\"error_message\":\"mfa_failed\"}",
+    "{\"id\":\"jc-di-0005\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"service\":\"systems\",\"event_type\":\"login_attempt\",\"initiated_by\":{\"id\":\"u-104\",\"type\":\"user\",\"username\":\"charlie\"},\"client_ip\":\"10.20.1.18\",\"resource\":{\"hostname\":\"bastion-01.corp.example.com\",\"os\":\"Ubuntu\"},\"process_name\":\"sshd\",\"success\":true}",
+    "{\"id\":\"jc-di-0006\",\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"service\":\"directory\",\"event_type\":\"user_update\",\"initiated_by\":{\"id\":\"adm-02\",\"type\":\"admin\",\"email\":\"alice@corp.example.com\"},\"client_ip\":\"203.0.113.10\",\"resource\":{\"type\":\"user\",\"username\":\"eve\"},\"changes\":[{\"field\":\"suspended\",\"from\":false,\"to\":true}],\"success\":true}"
+  ]
+}

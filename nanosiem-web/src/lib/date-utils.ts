@@ -44,6 +44,17 @@ export function formatUTCCompact(date: Date | string | null | undefined): string
 }
 
 /**
+ * Format a date as UTC calendar date string (no time component)
+ * Example: "Dec 21, 2025 UTC"
+ */
+export function formatUTCDate(date: Date | string | null | undefined): string {
+  if (!date) return 'N/A';
+  const d = typeof date === 'string' ? new Date(date) : date;
+  if (isNaN(d.getTime())) return 'Invalid date';
+  return formatInTimeZone(d, 'UTC', "MMM d, yyyy 'UTC'");
+}
+
+/**
  * Format a date as relative time with UTC context
  * Example: "5 minutes ago"
  */
@@ -179,9 +190,9 @@ export function buildHeatmapDays(
   const now = new Date();
   for (let i = windowDays - 1; i >= 0; i--) {
     const d = new Date(now);
-    d.setDate(d.getDate() - i);
+    d.setUTCDate(d.getUTCDate() - i);
     const iso = d.toISOString().slice(0, 10);
-    const label = `${d.getMonth() + 1}/${d.getDate()}`;
+    const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
     days.push({ date: label, value: map.get(iso) ?? 0 });
   }
   return days;

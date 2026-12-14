@@ -12,9 +12,10 @@
  * bar, brand-accent buttons, pulse-dot footer).
  */
 
-import { useMemo, useCallback } from 'react';
+import { useMemo, useCallback, useState } from 'react';
 import { useNavigate, Navigate } from 'react-router-dom';
 import {
+  AlertTriangle,
   Cloud,
   Building2,
   Users,
@@ -41,6 +42,7 @@ import {
   useDismissOnboarding,
   useSystemConfig,
 } from '@/hooks/use-api';
+import { useToast } from '@/hooks/use-toast';
 import { useRefetchOnFocus } from '@/hooks/use-refetch-on-focus';
 import { useTierContext } from '@/hooks/use-tier';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -48,6 +50,7 @@ import type { Capabilities } from '@/hooks/use-capabilities';
 import type { OnboardingStep, OnboardingStatus } from '@/lib/api/onboarding';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { INSTANCE_SETUP_PERMISSION } from '@/lib/onboarding-access';
 
 interface SetupStep {
@@ -162,6 +165,9 @@ export function OnboardingWizard() {
 
 function InstanceSetupWizard() {
   const navigate = useNavigate();
+  const { toast } = useToast();
+  const [busyAction, setBusyAction] = useState<'dismiss' | 'skip_for_now' | 'finish' | null>(null);
+  const [skippingStep, setSkippingStep] = useState<OnboardingStep | null>(null);
   const { data: progress, loading: progressLoading, refetch: refetchProgress } = useOnboardingProgress();
   const { data: status, error: statusError, refetch: refetchStatus } = useOnboardingStatus();
   // NAN-4779: steps are completed on other pages and often in another tab
@@ -184,9 +190,9 @@ function InstanceSetupWizard() {
       step.key === 'ai_setup'
         ? {
             ...step,
-            description: 'AI is automatically configured for your managed deployment.',
-            doneLabel: 'Automatically configured',
-            todoLabel: 'Automatically configured',
+            description: 'AI is provisioned automatically for your managed deployment.',
+            doneLabel: 'Managed by nano',
+            todoLabel: 'Pending provisioning',
           }
         : step,
     );
@@ -214,56 +220,116 @@ function InstanceSetupWizard() {
 
   const doneCount = stepStates.filter((s) => s.counted).length;
   const remaining = steps.length - doneCount;
-  const progressPercent = Math.round((doneCount / steps.length) * 100);
+  const progressPercent = steps.length > 0 ? Math.round((doneCount / steps.length) * 100) : 100;
   const estMinutes = Math.max(1, remaining * 2);
+
+  usePivtPage({
+    icon: 'Home',
+    getContext: () => ({
+      pageKey: 'onboarding',
+      title: 'Getting Started',
+      facts: [
+        { label: 'progress', value: `${progressPercent}% (${doneCount}/${steps.length} steps)` },
+        { label: 'remaining', value: String(remaining) },
+      ],
+      data: {
+        progress_percent: progressPercent,
+        steps: stepStates.map((s) => ({
+          key: s.step.key,
+          label: s.step.label,
+          done: s.isDone,
+          skipped: s.isSkipped,
+          locked: s.isLocked,
+        })),
+      },
+    }),
+    suggestions: ['Walk me through the next setup step', 'How do I connect my first log source?'],
+  });
+
+  const errorMessage = (err: unknown) => (err instanceof Error ? err.message : 'Request failed');
 
   const handleSkip = useCallback(
     async (step: OnboardingStep) => {
+      if (skippingStep || busyAction) return;
+      setSkippingStep(step);
       try {
         await skipStep({ step });
         await refetchProgress();
       } catch (err) {
-        console.error('Failed to skip step:', err);
+        toast({
+          title: 'Could not skip step',
+          description: errorMessage(err),
+          variant: 'destructive',
+        });
+      } finally {
+        setSkippingStep(null);
       }
     },
-    [skipStep, refetchProgress],
+    [skippingStep, busyAction, skipStep, refetchProgress, toast],
   );
 
   const handleDismiss = useCallback(async () => {
+    if (busyAction) return;
+    setBusyAction('dismiss');
     try {
       await dismissOnboarding();
       navigate('/');
     } catch (err) {
-      console.error('Failed to dismiss:', err);
+      toast({
+        title: 'Could not dismiss Getting Started',
+        description: errorMessage(err),
+        variant: 'destructive',
+      });
+    } finally {
+      setBusyAction(null);
     }
-  }, [dismissOnboarding, navigate]);
+  }, [busyAction, dismissOnboarding, navigate, toast]);
 
   const handleFinish = useCallback(async () => {
+    if (busyAction) return;
+    setBusyAction('finish');
     try {
       const pending = steps.filter((s) => {
         const isDone = status?.[s.statusKey] ?? false;
         return isDone && !completedSteps.includes(s.key);
       });
-      await Promise.all(pending.map((s) => completeStep({ step: s.key })));
+      // Complete steps sequentially to avoid concurrent read-modify-write races.
+      for (const s of pending) {
+        await completeStep({ step: s.key });
+      }
       await dismissOnboarding();
       navigate('/');
     } catch (err) {
-      console.error('Failed to finish:', err);
+      toast({
+        title: 'Could not finish setup',
+        description: errorMessage(err),
+        variant: 'destructive',
+      });
+    } finally {
+      setBusyAction(null);
     }
-  }, [steps, status, completedSteps, completeStep, dismissOnboarding, navigate]);
+  }, [busyAction, steps, status, completedSteps, completeStep, dismissOnboarding, navigate, toast]);
 
   // "Skip for now" used to just navigate, leaving the wizard active and
   // the rail entry persistently visible. Skip is an explicit opt-out, so
   // dismiss the wizard before navigating — the rail entry hides and the
   // re-entry path is User Settings → Reopen Getting Started.
   const handleSkipForNow = useCallback(async () => {
+    if (busyAction) return;
+    setBusyAction('skip_for_now');
     try {
       await dismissOnboarding();
       navigate('/');
     } catch (err) {
-      console.error('Failed to skip:', err);
+      toast({
+        title: 'Could not dismiss Getting Started',
+        description: errorMessage(err),
+        variant: 'destructive',
+      });
+    } finally {
+      setBusyAction(null);
     }
-  }, [dismissOnboarding, navigate]);
+  }, [busyAction, dismissOnboarding, navigate, toast]);
 
   // Spinner only on first load; a focus refetch must not blank the page.
   if (progressLoading && !progress) {
@@ -310,11 +376,12 @@ function InstanceSetupWizard() {
           </div>
           <button
             type="button"
+            disabled={busyAction !== null}
             onClick={handleDismiss}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/70 px-2.5 text-[11.5px] text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/70 px-2.5 text-[11.5px] text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
           >
             <X className="h-[11px] w-[11px]" />
-            Dismiss
+            {busyAction === 'dismiss' ? 'Dismissing…' : 'Dismiss'}
           </button>
         </div>
       </div>
@@ -350,6 +417,29 @@ function InstanceSetupWizard() {
           </span>
         </div>
       </div>
+
+      {statusError && (
+        <div
+          role="alert"
+          data-testid="onboarding-status-error"
+          className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-[12px] text-amber-700 dark:text-amber-400"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              Could not verify live setup status ({statusError instanceof Error ? statusError.message : String(statusError)}).
+              Checklist statuses below may be incomplete.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refetchStatus()}
+            className="inline-flex h-7 shrink-0 items-center rounded-md border border-amber-500/40 px-2.5 text-[11.5px] font-medium hover:bg-amber-500/15"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* STEP ROWS */}
       <div className="space-y-2">
@@ -427,14 +517,15 @@ function InstanceSetupWizard() {
                     {!isDone && !isSkipped && (
                       <button
                         type="button"
+                        disabled={skippingStep !== null || busyAction !== null}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleSkip(step.key);
+                          void handleSkip(step.key);
                         }}
-                        className="inline-flex h-7 items-center gap-1 px-2 text-[11px] text-muted-foreground/70 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100"
+                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground/70 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
                       >
                         <SkipForward className="h-3 w-3" />
-                        Skip
+                        {skippingStep === step.key ? 'Skipping…' : 'Skip'}
                       </button>
                     )}
                     <button
@@ -476,18 +567,20 @@ function InstanceSetupWizard() {
         <div className="flex-1" />
         <button
           type="button"
+          disabled={busyAction !== null}
           onClick={handleSkipForNow}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/70 px-3 text-[12px] text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/70 px-3 text-[12px] text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
         >
-          Skip for now
+          {busyAction === 'skip_for_now' ? 'Dismissing…' : 'Skip for now'}
         </button>
         <button
           type="button"
+          disabled={busyAction !== null}
           onClick={handleFinish}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary/90"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           <Check className="h-[12px] w-[12px]" />
-          {allDone ? 'Finish setup' : 'Finish early'}
+          {busyAction === 'finish' ? 'Finishing…' : allDone ? 'Finish setup' : 'Finish early'}
         </button>
       </div>
 
@@ -511,12 +604,12 @@ interface StatusPillProps {
 
 function StatusPill({ isDone, isSkipped, isLocked, unknown, step }: StatusPillProps) {
   const tone = isLocked
-    ? 'bg-amber-500/10 border-amber-500/30 text-amber-500'
+    ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400'
     : isDone
-    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500'
+    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-400'
     : isSkipped
     ? 'bg-muted/40 border-border/70 text-muted-foreground'
-    : 'bg-amber-500/10 border-amber-500/30 text-amber-500';
+    : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400';
 
   const label = isLocked
     ? 'Not included'

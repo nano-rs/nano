@@ -1,0 +1,26 @@
+{
+  "id": "manage_engine_reporter_plus",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "ManageEngine Reporter Plus",
+  "description": "Google SecOps [MANAGE_ENGINE_REPORTER_PLUS] (JSON) — ManageEngine M365 Manager / Reporter Plus audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"EVENT_ID\":74000,\"EVENT_TIME\":\"2026-11-15T16:00:05Z\",\"PRODUCT_NAME\":\"ManageEngine Reporter Plus\",\"CATEGORY\":\"ExchangeOnline\",\"OPERATION\":\"MailboxPermissionAdded\",\"USER_NAME\":\"a.morgan@corp.example\",\"TARGET_OBJECT\":\"exec.mailbox@corp.example\",\"CLIENT_IP\":\"192.0.2.149\",\"STATUS\":\"Success\",\"SEVERITY\":\"High\",\"DETAILS\":\"FullAccess granted to delegate\"}",
+    "{\"EVENT_ID\":74001,\"EVENT_TIME\":\"2026-11-16T16:13:18Z\",\"PRODUCT_NAME\":\"ManageEngine Reporter Plus\",\"CATEGORY\":\"EntraID\",\"OPERATION\":\"UserAddedToRole\",\"USER_NAME\":\"b.patel@corp.example\",\"TARGET_OBJECT\":\"Global Administrator\",\"CLIENT_IP\":\"192.0.2.162\",\"STATUS\":\"Success\",\"SEVERITY\":\"Critical\",\"DETAILS\":\"Elevated admin role assigned\"}",
+    "{\"EVENT_ID\":74002,\"EVENT_TIME\":\"2026-11-17T16:26:31Z\",\"PRODUCT_NAME\":\"ManageEngine Reporter Plus\",\"CATEGORY\":\"SharePointOnline\",\"OPERATION\":\"AnonymousLinkCreated\",\"USER_NAME\":\"c.rivera@corp.example\",\"TARGET_OBJECT\":\"/sites/Finance/Q4_Plan.xlsx\",\"CLIENT_IP\":\"192.0.2.188\",\"STATUS\":\"Success\",\"SEVERITY\":\"Medium\",\"DETAILS\":\"External anonymous link enabled\"}",
+    "{\"EVENT_ID\":74003,\"EVENT_TIME\":\"2026-11-18T16:39:44Z\",\"PRODUCT_NAME\":\"ManageEngine Reporter Plus\",\"CATEGORY\":\"Teams\",\"OPERATION\":\"ExternalAccessModified\",\"USER_NAME\":\"d.kim@corp.example\",\"TARGET_OBJECT\":\"OrgFederationPolicy\",\"CLIENT_IP\":\"192.0.2.201\",\"STATUS\":\"Success\",\"SEVERITY\":\"Medium\",\"DETAILS\":\"Allowed domain partner.example\"}",
+    "{\"EVENT_ID\":74004,\"EVENT_TIME\":\"2026-11-19T16:52:57Z\",\"PRODUCT_NAME\":\"ManageEngine Reporter Plus\",\"CATEGORY\":\"OneDrive\",\"OPERATION\":\"FileDownloaded\",\"USER_NAME\":\"e.vance@corp.example\",\"TARGET_OBJECT\":\"/personal/a_morgan/keys_inventory.xlsx\",\"CLIENT_IP\":\"192.0.2.219\",\"STATUS\":\"Success\",\"SEVERITY\":\"Low\",\"DETAILS\":\"File downloaded by owner\"}",
+    "{\"EVENT_ID\":74005,\"EVENT_TIME\":\"2026-11-15T16:06:11Z\",\"PRODUCT_NAME\":\"ManageEngine Reporter Plus\",\"CATEGORY\":\"EntraID\",\"OPERATION\":\"ConditionalAccessUpdated\",\"USER_NAME\":\"f.okonkwo@corp.example\",\"TARGET_OBJECT\":\"Require-MFA-Admins\",\"CLIENT_IP\":\"198.51.100.19\",\"STATUS\":\"Success\",\"SEVERITY\":\"High\",\"DETAILS\":\"Excluded breakglass account\"}",
+    "{\"EVENT_ID\":74006,\"EVENT_TIME\":\"2026-11-16T16:19:24Z\",\"PRODUCT_NAME\":\"ManageEngine Reporter Plus\",\"CATEGORY\":\"ExchangeOnline\",\"OPERATION\":\"InboxRuleCreated\",\"USER_NAME\":\"g.chen@corp.example\",\"TARGET_OBJECT\":\"c.rivera@corp.example\",\"CLIENT_IP\":\"198.51.100.34\",\"STATUS\":\"Warning\",\"SEVERITY\":\"High\",\"DETAILS\":\"Forwarding rule to external address\"}"
+  ]
+}

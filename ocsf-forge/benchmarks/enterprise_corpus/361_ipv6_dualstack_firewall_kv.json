@@ -1,0 +1,24 @@
+{
+  "id": "ipv6_dualstack_firewall_kv",
+  "category": "wire_format_edge_cases",
+  "vendor": "IPv6 Dualstack Firewall",
+  "description": "Enterprise wire format edge cases telemetry (KV) for IPv6 Dualstack Firewall [wave3]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.102Z fw-edge-ds01 ngfw 4120 FLOW - action=allow proto=TCP src=[2001:db8:10::15]:54321 dst=[2001:db8:20::44]:443 nat_src=[2001:db8:ff::1]:54321 bytes_in=1420 bytes_out=18940 zone_src=corp-v6 zone_dst=wan-v6 rule=\"Allow-HTTPS-v6\" session_id=990101",
+    "<132>1 2026-11-28T14:22:05.214Z fw-edge-ds01 ngfw 4120 FLOW - action=deny proto=TCP src=[2001:db8:dead:beef::77]:49122 dst=[2001:db8:10::10]:22 bytes_in=72 bytes_out=0 zone_src=wan-v6 zone_dst=dmz-v6 rule=\"Drop-SSH-External\" reason=\"policy_deny\" session_id=990102",
+    "<134>1 2026-11-28T14:22:09.330Z fw-edge-ds01 ngfw 4120 FLOW - action=allow proto=UDP src=2001:db8:10::22 src_port=53104 dst=2001:db8:0:53::53 dst_port=53 bytes_in=96 bytes_out=218 zone_src=corp-v6 zone_dst=dns-v6 rule=\"Allow-DNS-v6\" session_id=990103",
+    "<134>1 2026-11-28T14:22:13.445Z fw-edge-ds01 ngfw 4120 FLOW - action=allow proto=TCP src=10.20.1.15:51422 dst=198.51.100.44:443 nat_src=192.0.2.10:51422 bytes_in=2048 bytes_out=14320 zone_src=corp-v4 zone_dst=wan-v4 rule=\"Allow-HTTPS-v4\" session_id=990104",
+    "<132>1 2026-11-28T14:22:18.556Z fw-edge-ds01 ngfw 4120 FLOW - action=drop proto=TCP src=[2001:db8:cafe::88]:60114 dst=[2001:db8:10::99]:445 bytes_in=80 bytes_out=0 zone_src=wan-v6 zone_dst=corp-v6 rule=\"Block-SMB-Ingress\" session_id=990105",
+    "<134>1 2026-11-28T14:22:22.667Z fw-edge-ds01 ngfw 4120 FLOW - action=allow proto=ICMPV6 src=2001:db8:10::15 dst=2001:db8:20::1 icmp_type=128 icmp_code=0 bytes_in=104 bytes_out=104 zone_src=corp-v6 zone_dst=wan-v6 rule=\"Allow-ICMPv6-Diag\" session_id=990106",
+    "<134>1 2026-11-28T14:22:27.778Z fw-edge-ds01 ngfw 4120 FLOW - action=allow proto=TCP src=[2001:db8:10:a1::30]:44910 dst=198.51.100.88:8443 nat64_src=192.0.2.64:44910 bytes_in=3110 bytes_out=29440 zone_src=corp-v6 zone_dst=wan-v4 rule=\"NAT64-Egress\" session_id=990107",
+    "<132>1 2026-11-28T14:22:32.889Z fw-edge-ds01 ngfw 4120 FLOW - action=reset proto=TCP src=203.0.113.77:55912 dst=198.51.100.12:3389 bytes_in=60 bytes_out=40 zone_src=wan-v4 zone_dst=dmz-v4 rule=\"Block-RDP-WAN\" session_id=990108"
+  ]
+}

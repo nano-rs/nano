@@ -82,7 +82,7 @@ def test_siem_engineer_journey(
         )
         eventually(
             lambda: (
-                page.value({"css": 'input[id$="-retention"]'}),
+                "".join(page.texts({"testid": "prevalence-retention-days"})).strip(),
                 page.count({"text": "Unsaved changes", "exact": True}),
                 page.attr({"role": "button", "name": "Save changes", "exact": True}, "disabled"),
             ),
@@ -92,7 +92,10 @@ def test_siem_engineer_journey(
             ok=lambda state: state == (str(original["retention_days"]), 0, ""),
         )
         page.click({"role": "switch", "name": "IP address tracking"})
-        assert page.value({"css": 'input[id$="-retention"]'}) == str(original["retention_days"])
+        # NAN-6140: retention is read-only in the UI (set by storage TTLs).
+        assert "".join(page.texts({"testid": "prevalence-retention-days"})).strip() == str(
+            original["retention_days"]
+        )
         page.click({"role": "button", "name": "Save changes", "exact": True})
         changed = eventually(
             lambda: expect(persona.client.api.get("/api/settings/prevalence"), 200),

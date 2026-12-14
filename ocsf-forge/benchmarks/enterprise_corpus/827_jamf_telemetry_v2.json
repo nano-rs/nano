@@ -1,0 +1,24 @@
+{
+  "id": "jamf_telemetry_v2",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Jamf Protect Telemetry V2",
+  "description": "Google SecOps [JAMF_TELEMETRY_V2] (JSON) — Jamf Protect Telemetry V2 JSON ESF schema process and file telemetry",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"schema_version\":\"2.0\",\"event_time\":\"2026-11-15T09:20:00.125Z\",\"endpoint\":{\"hostname\":\"MAC-ENG-041\",\"serial_number\":\"C02ZN100MD6T\",\"ip_address\":\"10.14.2.11\",\"os_version\":\"15.1\"},\"event\":{\"category\":\"process\",\"type\":\"exec\",\"action\":\"allowed\"},\"process\":{\"pid\":5100,\"ppid\":1040,\"executable\":\"/usr/bin/ssh\",\"command_line\":\"ssh bastion.corp.internal\",\"code_signature\":{\"team_id\":\"APPLE\",\"valid\":true}},\"actor\":{\"user\":\"alice\",\"uid\":501}}",
+    "{\"schema_version\":\"2.0\",\"event_time\":\"2026-11-15T09:24:00.125Z\",\"endpoint\":{\"hostname\":\"MAC-ENG-042\",\"serial_number\":\"C02ZN101MD6T\",\"ip_address\":\"10.14.2.12\",\"os_version\":\"15.1\"},\"event\":{\"category\":\"process\",\"type\":\"exec\",\"action\":\"allowed\"},\"process\":{\"pid\":5101,\"ppid\":1041,\"executable\":\"/usr/bin/curl\",\"command_line\":\"curl https://status.corp.example\",\"code_signature\":{\"team_id\":\"APPLE\",\"valid\":true}},\"actor\":{\"user\":\"bob\",\"uid\":502}}",
+    "{\"schema_version\":\"2.0\",\"event_time\":\"2026-11-15T09:28:00.125Z\",\"endpoint\":{\"hostname\":\"MAC-ENG-043\",\"serial_number\":\"C02ZN102MD6T\",\"ip_address\":\"10.14.2.13\",\"os_version\":\"15.1\"},\"event\":{\"category\":\"file\",\"type\":\"create\",\"action\":\"allowed\"},\"process\":{\"pid\":5102,\"ppid\":1042,\"executable\":\"/usr/bin/tar\",\"command_line\":\"tar -czf backup.tar.gz docs/\",\"code_signature\":{\"team_id\":\"APPLE\",\"valid\":true}},\"actor\":{\"user\":\"carol\",\"uid\":503}}",
+    "{\"schema_version\":\"2.0\",\"event_time\":\"2026-11-15T09:32:00.125Z\",\"endpoint\":{\"hostname\":\"MAC-ENG-044\",\"serial_number\":\"C02ZN103MD6T\",\"ip_address\":\"10.14.2.14\",\"os_version\":\"15.1\"},\"event\":{\"category\":\"process\",\"type\":\"exec\",\"action\":\"blocked\"},\"process\":{\"pid\":5103,\"ppid\":1043,\"executable\":\"/tmp/unsigned_bin\",\"command_line\":\"/tmp/unsigned_bin --run\",\"code_signature\":{\"team_id\":\"\",\"valid\":false}},\"actor\":{\"user\":\"dave\",\"uid\":504}}",
+    "{\"schema_version\":\"2.0\",\"event_time\":\"2026-11-15T09:36:00.125Z\",\"endpoint\":{\"hostname\":\"MAC-ENG-045\",\"serial_number\":\"C02ZN104MD6T\",\"ip_address\":\"10.14.2.15\",\"os_version\":\"15.1\"},\"event\":{\"category\":\"authentication\",\"type\":\"sudo\",\"action\":\"allowed\"},\"process\":{\"pid\":5104,\"ppid\":1044,\"executable\":\"/usr/bin/sudo\",\"command_line\":\"sudo softwareupdate -l\",\"code_signature\":{\"team_id\":\"APPLE\",\"valid\":true}},\"actor\":{\"user\":\"eve\",\"uid\":505}}",
+    "{\"schema_version\":\"2.0\",\"event_time\":\"2026-11-15T09:40:00.125Z\",\"endpoint\":{\"hostname\":\"MAC-ENG-046\",\"serial_number\":\"C02ZN105MD6T\",\"ip_address\":\"10.14.2.16\",\"os_version\":\"15.1\"},\"event\":{\"category\":\"process\",\"type\":\"exec\",\"action\":\"allowed\"},\"process\":{\"pid\":5105,\"ppid\":1045,\"executable\":\"/usr/bin/security\",\"command_line\":\"security find-certificate -a\",\"code_signature\":{\"team_id\":\"APPLE\",\"valid\":true}},\"actor\":{\"user\":\"frank\",\"uid\":506}}",
+    "{\"schema_version\":\"2.0\",\"event_time\":\"2026-11-15T09:44:00.125Z\",\"endpoint\":{\"hostname\":\"MAC-ENG-047\",\"serial_number\":\"C02ZN106MD6T\",\"ip_address\":\"10.14.2.17\",\"os_version\":\"15.1\"},\"event\":{\"category\":\"file\",\"type\":\"rename\",\"action\":\"allowed\"},\"process\":{\"pid\":5106,\"ppid\":1046,\"executable\":\"/bin/mv\",\"command_line\":\"mv report_draft.pdf report_final.pdf\",\"code_signature\":{\"team_id\":\"APPLE\",\"valid\":true}},\"actor\":{\"user\":\"grace\",\"uid\":507}}"
+  ]
+}

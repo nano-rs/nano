@@ -1,0 +1,22 @@
+{
+  "id": "varnish_ncsa_access",
+  "category": "web_lb_api_cdn",
+  "vendor": "Varnish Ncsa Access",
+  "description": "Enterprise web lb api cdn telemetry (Syslog prose) for Varnish Ncsa Access [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "203.0.113.10 - - [28/Nov/2026:14:22:01 +0000] \"GET https://www.example.com/assets/app.js HTTP/1.1\" 200 4821 \"https://www.example.com/\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\" hit 0.000412",
+    "203.0.113.44 - - [28/Nov/2026:14:22:05 +0000] \"GET https://www.example.com/catalog/items HTTP/1.1\" 200 18420 \"https://www.example.com/\" \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\" miss 0.042100",
+    "192.0.2.88 - - [28/Nov/2026:14:22:10 +0000] \"POST https://www.example.com/api/cart HTTP/1.1\" 403 312 \"-\" \"python-requests/2.31.0\" pass 0.003210",
+    "203.0.113.77 - - [28/Nov/2026:14:22:15 +0000] \"GET https://www.example.com/static/logo.png HTTP/1.1\" 304 0 \"https://www.example.com/\" \"curl/8.7.1\" hit 0.000190",
+    "203.0.113.99 - - [28/Nov/2026:14:22:20 +0000] \"GET https://www.example.com/reports/summary HTTP/1.1\" 503 420 \"https://www.example.com/admin\" \"Mozilla/5.0 (X11; Linux x86_64)\" miss 2.011000",
+    "203.0.113.120 - - [28/Nov/2026:14:22:25 +0000] \"PURGE https://www.example.com/assets/app.js HTTP/1.1\" 200 241 \"-\" \"Varnish-Purger/1.0\" synth 0.000080"
+  ]
+}

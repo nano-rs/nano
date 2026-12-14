@@ -95,7 +95,7 @@ export function RetroSummary({
                 <div className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-fg-3 font-semibold mb-2">matched fields</div>
                 <div className="flex flex-col gap-1.5">
                   {d.matched_fields.map(([f, n]) => (
-                    <div key={f} className="grid items-center gap-2" style={{ gridTemplateColumns: '88px 1fr 56px' }}>
+                    <div key={f} className="grid items-center gap-2" style={{ gridTemplateColumns: '150px 1fr 56px' }} title={f}>
                       <span className="font-mono text-[11px] text-fg-2 truncate">{f}</span>
                       <div className="h-[7px] rounded-full overflow-hidden bg-fg/6">
                         <div className="h-full rounded-full" style={{ width: `${(n / maxF) * 100}%`, background: 'var(--color-brand)' }} />

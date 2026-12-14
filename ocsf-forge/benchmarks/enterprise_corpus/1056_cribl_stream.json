@@ -1,0 +1,26 @@
+{
+  "id": "cribl_stream",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "Cribl Stream",
+  "description": "Google SecOps [CRIBL_STREAM] (JSON) — Cribl Stream log pipeline administrative audit and health JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1008,
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-15T18:00:05.042Z\",\"cid\":\"w1\",\"channel\":\"audit\",\"level\":\"info\",\"user\":\"a.morgan\",\"action\":\"deploy\",\"id\":\"b5b4da8c-e800-4f46-ac57-4fde37243b6c\",\"group\":\"prod-workers\",\"source\":\"syslog_in\",\"destination\":\"secops_out\",\"remoteAddr\":\"10.12.4.28\",\"status\":\"success\",\"message\":\"Committed and deployed pack v14 to worker group\"}",
+    "{\"time\":\"2026-11-16T18:07:18.179Z\",\"cid\":\"w2\",\"channel\":\"audit\",\"level\":\"info\",\"user\":\"b.patel\",\"action\":\"login\",\"id\":\"88547569-4237-4933-a0ae-81f7ba736c4e\",\"group\":\"default\",\"source\":\"ui\",\"destination\":\"auth\",\"remoteAddr\":\"10.15.8.21\",\"status\":\"success\",\"message\":\"User authenticated via OIDC provider\"}",
+    "{\"time\":\"2026-11-17T18:14:31.316Z\",\"cid\":\"w3\",\"channel\":\"audit\",\"level\":\"warn\",\"user\":\"c.rivera\",\"action\":\"update_pipeline\",\"id\":\"a7522fef-6028-4a72-a50f-801797262c35\",\"group\":\"prod-workers\",\"source\":\"pipe_pii_mask\",\"destination\":\"secops_out\",\"remoteAddr\":\"10.18.2.44\",\"status\":\"success\",\"message\":\"Modified regex mask rule for SSN scrubbing\"}",
+    "{\"time\":\"2026-11-18T18:21:44.453Z\",\"cid\":\"w4\",\"channel\":\"system\",\"level\":\"warn\",\"user\":\"d.kim\",\"action\":\"backpressure\",\"id\":\"9bfd212b-5948-49b5-a607-766ef91ad4c5\",\"group\":\"prod-workers\",\"source\":\"hec_in\",\"destination\":\"s3_archive\",\"remoteAddr\":\"10.22.5.14\",\"status\":\"degraded\",\"message\":\"Destination backpressure engaged on s3_archive\"}",
+    "{\"time\":\"2026-11-19T18:28:57.590Z\",\"cid\":\"w5\",\"channel\":\"audit\",\"level\":\"info\",\"user\":\"e.vance\",\"action\":\"create_route\",\"id\":\"b27cfad8-309e-4714-a44a-597e78ee5651\",\"group\":\"prod-workers\",\"source\":\"route_edr\",\"destination\":\"secops_out\",\"remoteAddr\":\"10.28.4.19\",\"status\":\"success\",\"message\":\"Added routing filter for CrowdStrike FDR\"}",
+    "{\"time\":\"2026-11-15T18:35:11.727Z\",\"cid\":\"w6\",\"channel\":\"audit\",\"level\":\"error\",\"user\":\"f.okonkwo\",\"action\":\"login_failed\",\"id\":\"5398a8a3-f42d-4d8b-a1c7-583ea82ad78d\",\"group\":\"default\",\"source\":\"ui\",\"destination\":\"auth\",\"remoteAddr\":\"10.30.1.22\",\"status\":\"failure\",\"message\":\"Invalid local credentials supplied\"}",
+    "{\"time\":\"2026-11-16T18:42:24.864Z\",\"cid\":\"w7\",\"channel\":\"audit\",\"level\":\"info\",\"user\":\"g.chen\",\"action\":\"rotate_secret\",\"id\":\"b0df4b1b-04b7-409d-a1c7-cf5c19631b60\",\"group\":\"prod-workers\",\"source\":\"vault\",\"destination\":\"secops_out\",\"remoteAddr\":\"10.34.2.55\",\"status\":\"success\",\"message\":\"Rotated destination bearer credential\"}"
+  ]
+}

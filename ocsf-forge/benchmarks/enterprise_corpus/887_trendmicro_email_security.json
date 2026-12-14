@@ -1,0 +1,24 @@
+{
+  "id": "trendmicro_email_security",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Trend Micro Email Security Advanced",
+  "description": "Google SecOps [TRENDMICRO_EMAIL_SECURITY] (CEF) — Trend Micro Email Security Advanced CEF mail tracking and threat events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 11:50:00 tmes-cloud.corp.internal CEF:0|Trend Micro|Email Security|1.0|100001|Mail Tracking|3|rt=Nov 15 2026 11:50:00 UTC suser=partner@vendor-co.example duser=alice@corp.example src=203.0.113.10 act=Deliver cs1=Q4 Financial Review cs1Label=Subject cs2=Inbound cs2Label=Direction outcome=Clean",
+    "<134>Nov 15 11:53:00 tmes-cloud.corp.internal CEF:0|Trend Micro|Email Security|1.0|100002|Phishing Detection|8|rt=Nov 15 2026 11:53:00 UTC suser=ceo-urgent@spoof-mail.example duser=bob@corp.example src=203.0.113.24 act=Quarantine cs1=Urgent Wire Transfer Request cs1Label=Subject cs2=Inbound cs2Label=Direction outcome=Phishing",
+    "<134>Nov 15 11:56:00 tmes-cloud.corp.internal CEF:0|Trend Micro|Email Security|1.0|100003|Malware Detection|9|rt=Nov 15 2026 11:56:00 UTC suser=billing@invoice-portal.example duser=carol@corp.example src=203.0.113.38 act=Delete cs1=Invoice #44210 Overdue cs1Label=Subject cs2=Inbound cs2Label=Direction outcome=Malware",
+    "<134>Nov 15 11:59:00 tmes-cloud.corp.internal CEF:0|Trend Micro|Email Security|1.0|100004|BEC Detection|7|rt=Nov 15 2026 11:59:00 UTC suser=hr-alerts@benefits-hub.example duser=dave@corp.example src=203.0.113.52 act=Quarantine cs1=Updated Benefits Enrollment cs1Label=Subject cs2=Inbound cs2Label=Direction outcome=Impersonation",
+    "<134>Nov 15 12:02:00 tmes-cloud.corp.internal CEF:0|Trend Micro|Email Security|1.0|100005|Spam Detection|4|rt=Nov 15 2026 12:02:00 UTC suser=pm@client-org.example duser=eve@corp.example src=192.0.2.15 act=Tag cs1=Project Roadmap Sync cs1Label=Subject cs2=Inbound cs2Label=Direction outcome=Spam",
+    "<134>Nov 15 12:05:00 tmes-cloud.corp.internal CEF:0|Trend Micro|Email Security|1.0|100006|DLP Policy Match|6|rt=Nov 15 2026 12:05:00 UTC suser=updates@saas-notify.example duser=frank@corp.example src=192.0.2.44 act=Encrypt cs1=Security Patch Notice cs1Label=Subject cs2=Outbound cs2Label=Direction outcome=DLP",
+    "<134>Nov 15 12:08:00 tmes-cloud.corp.internal CEF:0|Trend Micro|Email Security|1.0|100001|Mail Tracking|3|rt=Nov 15 2026 12:08:00 UTC suser=counsel@law-firm.example duser=grace@corp.example src=198.51.100.88 act=Deliver cs1=Signed Vendor NDA cs1Label=Subject cs2=Outbound cs2Label=Direction outcome=Clean"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "dnsmasq_dns_syslog",
+  "category": "dns_dhcp_ipam",
+  "vendor": "Dnsmasq DNS Syslog",
+  "description": "Enterprise dns dhcp ipam telemetry (Syslog prose) for Dnsmasq DNS Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<30>Nov 28 14:22:01 branch-gw-01 dnsmasq[912]: query[A] api.example.com from 10.20.1.15",
+    "<30>Nov 28 14:22:01 branch-gw-01 dnsmasq[912]: forwarded api.example.com to 192.0.2.53",
+    "<30>Nov 28 14:22:01 branch-gw-01 dnsmasq[912]: reply api.example.com is 198.51.100.44",
+    "<30>Nov 28 14:22:05 branch-gw-01 dnsmasq[912]: query[AAAA] cdn.example.org from 10.20.1.18",
+    "<30>Nov 28 14:22:05 branch-gw-01 dnsmasq[912]: reply cdn.example.org is 2001:db8::10",
+    "<30>Nov 28 14:22:10 branch-gw-01 dnsmasq[912]: query[A] nonexistent.example.net from 10.20.1.16",
+    "<30>Nov 28 14:22:10 branch-gw-01 dnsmasq[912]: reply nonexistent.example.net is NXDOMAIN"
+  ]
+}

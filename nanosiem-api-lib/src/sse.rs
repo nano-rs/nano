@@ -44,8 +44,17 @@ pub fn mark_unbuffered(response: &mut Response) {
     }
     let headers = response.headers_mut();
     headers.insert(X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
-    if !headers.contains_key(header::CACHE_CONTROL) {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let replace_cc = match headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(v) => v.trim().eq_ignore_ascii_case("no-cache"),
+    };
+    if replace_cc {
+        // Carbon-39 P2-4: upgrade missing or bare `no-cache` (Axum's Sse default) so shared
+        // proxies never store authenticated tenant SSE streams.
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store, no-cache"),
+        );
     }
 }
 

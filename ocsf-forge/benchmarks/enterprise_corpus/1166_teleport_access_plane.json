@@ -1,0 +1,26 @@
+{
+  "id": "teleport_access_plane",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Teleport Access Plane",
+  "description": "Google SecOps [TELEPORT_ACCESS_PLANE] (SYSLOG, JSON, SYSLOG+JSON) — Gravitational Teleport Access Plane structured JSON audit events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    4007,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"uid\":\"b4731d73-152b-474b-aa1b-e3def871ad80\",\"time\":\"2026-11-15T20:00:05.042Z\",\"event\":\"session.start\",\"code\":\"T2000I\",\"user\":\"a.morgan@corp.example\",\"login\":\"ubuntu\",\"addr.remote\":\"192.0.2.162:52100\",\"addr.local\":\"10.12.4.15:3022\",\"server_hostname\":\"prod-api-01.corp.internal\",\"server_id\":\"703e872d-5ca9-4b76-ad71-e8e0f3131d0d\",\"cluster_name\":\"teleport.corp.example\",\"proto\":\"ssh\",\"success\":true,\"sid\":\"9141eead-a462-4417-a752-491204d5dfa1\"}",
+    "{\"uid\":\"368bfe2c-fb3b-4655-a9a7-609312aa6c40\",\"time\":\"2026-11-16T20:07:18.179Z\",\"event\":\"exec\",\"code\":\"T4000I\",\"user\":\"b.patel@corp.example\",\"login\":\"ubuntu\",\"addr.remote\":\"192.0.2.188:52101\",\"addr.local\":\"10.12.4.28:3022\",\"server_hostname\":\"prod-db-01.corp.internal\",\"server_id\":\"857c659a-0d86-4835-a5a5-8d1ceef7da1b\",\"cluster_name\":\"teleport.corp.example\",\"proto\":\"ssh\",\"success\":true,\"sid\":\"478dbc66-aeb4-499f-a5fb-dc3c2e826c8e\"}",
+    "{\"uid\":\"feead87e-8663-40bb-af07-c1fc97f65e45\",\"time\":\"2026-11-17T20:14:31.316Z\",\"event\":\"kube.request\",\"code\":\"T3009I\",\"user\":\"c.rivera@corp.example\",\"login\":\"c.rivera\",\"addr.remote\":\"192.0.2.201:52102\",\"addr.local\":\"10.15.8.21:3022\",\"server_hostname\":\"eks-prod-us-east\",\"server_id\":\"311e3690-fbaa-4c80-a65f-d3494ba41db4\",\"cluster_name\":\"teleport.corp.example\",\"proto\":\"kube\",\"success\":true,\"sid\":\"0720e896-bfab-4e09-a7c3-2f2bb150a94e\"}",
+    "{\"uid\":\"4aba54a2-dcf4-43bc-a46f-11aee89c056c\",\"time\":\"2026-11-18T20:21:44.453Z\",\"event\":\"db.session.query\",\"code\":\"TDB02I\",\"user\":\"d.kim@corp.example\",\"login\":\"d.kim\",\"addr.remote\":\"192.0.2.219:52103\",\"addr.local\":\"10.18.2.44:3022\",\"server_hostname\":\"rds-orders-prod\",\"server_id\":\"31506365-9d9d-4d78-ab60-d2676cefe799\",\"cluster_name\":\"teleport.corp.example\",\"proto\":\"postgres\",\"success\":true,\"sid\":\"cd611f77-0bba-46e6-a62a-7883ebf53fa4\"}",
+    "{\"uid\":\"a383d5a5-ca12-4767-a3a1-4debf3887d9b\",\"time\":\"2026-11-19T20:28:57.590Z\",\"event\":\"user.login\",\"code\":\"T1000I\",\"user\":\"e.vance@corp.example\",\"login\":\"e.vance\",\"addr.remote\":\"198.51.100.19:52104\",\"addr.local\":\"10.22.5.14:3022\",\"server_hostname\":\"teleport.corp.example\",\"server_id\":\"4f410d59-2bfe-4169-a023-016e7df8bd1e\",\"cluster_name\":\"teleport.corp.example\",\"proto\":\"web\",\"success\":true,\"sid\":\"274afde7-9ca7-4069-ac66-dec8facf078b\"}",
+    "{\"uid\":\"434eb4cf-0ad8-41f8-a36c-56d124bf6b78\",\"time\":\"2026-11-15T20:35:11.727Z\",\"event\":\"user.login\",\"code\":\"T1000W\",\"user\":\"f.okonkwo@corp.example\",\"login\":\"f.okonkwo\",\"addr.remote\":\"198.51.100.34:52105\",\"addr.local\":\"10.28.4.19:3022\",\"server_hostname\":\"teleport.corp.example\",\"server_id\":\"cd8809c6-17a9-4bbe-aa56-78ab3ac6be9e\",\"cluster_name\":\"teleport.corp.example\",\"proto\":\"web\",\"success\":false,\"sid\":\"3da959ea-46a5-4b9b-a376-8eec8ce13494\"}",
+    "{\"uid\":\"7102cd5d-a1a5-400b-afda-3fcba1e6a811\",\"time\":\"2026-11-16T20:42:24.864Z\",\"event\":\"role.created\",\"code\":\"T9000I\",\"user\":\"g.chen@corp.example\",\"login\":\"g.chen\",\"addr.remote\":\"198.51.100.52:52106\",\"addr.local\":\"10.30.1.22:3022\",\"server_hostname\":\"teleport.corp.example\",\"server_id\":\"88ada44b-e219-4872-a6d1-b47733297d4d\",\"cluster_name\":\"teleport.corp.example\",\"proto\":\"api\",\"success\":true,\"sid\":\"d9e1147c-0e57-4243-a395-7f32d28e6757\"}"
+  ]
+}

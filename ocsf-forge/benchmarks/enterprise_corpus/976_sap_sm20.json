@@ -1,0 +1,26 @@
+{
+  "id": "sap_sm20",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "SAP SM20",
+  "description": "Google SecOps [SAP_SM20] (JSON) — SAP SM20 Security Audit Log export JSON transaction, RFC, and OS command records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"SLGDATE\":\"2026-11-19\",\"SLGTIME\":\"18:05:05\",\"TIMESTAMP\":\"2026-11-19T18:05:05Z\",\"SLGCLIENT\":\"100\",\"SYSID\":\"ECC\",\"SLGHOST\":\"sap-ecc-01.corp.internal\",\"SLGUSER\":\"ABAP_DEV02\",\"SLGTERM\":\"wks-dev-14.corp.internal\",\"PEER_IP\":\"10.20.9.14\",\"SLGLTRM2\":\"AUK\",\"SLGTCODE\":\"SA38\",\"SLGREPNA\":\"RSPARAM\",\"SLGDATA\":\"Successful RFC call RFC_READ_TABLE on table USR02\",\"SEVERITY\":\"CRITICAL\",\"AUDIT_CLASS\":\"RFC_CALL\"}",
+    "{\"SLGDATE\":\"2026-11-19\",\"SLGTIME\":\"18:13:22\",\"TIMESTAMP\":\"2026-11-19T18:13:22Z\",\"SLGCLIENT\":\"100\",\"SYSID\":\"ECC\",\"SLGHOST\":\"sap-ecc-01.corp.internal\",\"SLGUSER\":\"BASIS_ADM\",\"SLGTERM\":\"mgmt-jump-01.corp.internal\",\"PEER_IP\":\"10.10.2.15\",\"SLGLTRM2\":\"AUM\",\"SLGTCODE\":\"SU01\",\"SLGREPNA\":\"SAPMSUU0\",\"SLGDATA\":\"User master record updated for CONTRACTOR04\",\"SEVERITY\":\"HIGH\",\"AUDIT_CLASS\":\"USER_CHANGE\"}",
+    "{\"SLGDATE\":\"2026-11-19\",\"SLGTIME\":\"18:21:49\",\"TIMESTAMP\":\"2026-11-19T18:21:49Z\",\"SLGCLIENT\":\"100\",\"SYSID\":\"ECC\",\"SLGHOST\":\"sap-ecc-01.corp.internal\",\"SLGUSER\":\"FIN_CLERK9\",\"SLGTERM\":\"wks-fin-44.corp.internal\",\"PEER_IP\":\"10.24.4.44\",\"SLGLTRM2\":\"AU1\",\"SLGTCODE\":\"F110\",\"SLGREPNA\":\"SAPF110V\",\"SLGDATA\":\"Logon failed (invalid password) in client 100\",\"SEVERITY\":\"HIGH\",\"AUDIT_CLASS\":\"DIALOG_LOGON\"}",
+    "{\"SLGDATE\":\"2026-11-19\",\"SLGTIME\":\"18:30:11\",\"TIMESTAMP\":\"2026-11-19T18:30:11Z\",\"SLGCLIENT\":\"100\",\"SYSID\":\"ECC\",\"SLGHOST\":\"sap-ecc-01.corp.internal\",\"SLGUSER\":\"SVC_ETL\",\"SLGTERM\":\"etl-srv-02.corp.internal\",\"PEER_IP\":\"10.35.4.20\",\"SLGLTRM2\":\"AU5\",\"SLGTCODE\":\"SM59\",\"SLGREPNA\":\"SAPLRFC\",\"SLGDATA\":\"RFC logon failed for SVC_ETL due to expired certificate\",\"SEVERITY\":\"HIGH\",\"AUDIT_CLASS\":\"RFC_LOGON\"}",
+    "{\"SLGDATE\":\"2026-11-19\",\"SLGTIME\":\"18:38:38\",\"TIMESTAMP\":\"2026-11-19T18:38:38Z\",\"SLGCLIENT\":\"100\",\"SYSID\":\"ECC\",\"SLGHOST\":\"sap-ecc-01.corp.internal\",\"SLGUSER\":\"SEC_AUDIT\",\"SLGTERM\":\"mgmt-jump-01.corp.internal\",\"PEER_IP\":\"10.10.2.15\",\"SLGLTRM2\":\"AUD\",\"SLGTCODE\":\"SM19\",\"SLGREPNA\":\"RSAU_CONFIG\",\"SLGDATA\":\"Security Audit Log filter profile modified by SEC_AUDIT\",\"SEVERITY\":\"CRITICAL\",\"AUDIT_CLASS\":\"AUDIT_CONFIG\"}",
+    "{\"SLGDATE\":\"2026-11-19\",\"SLGTIME\":\"18:47:02\",\"TIMESTAMP\":\"2026-11-19T18:47:02Z\",\"SLGCLIENT\":\"100\",\"SYSID\":\"ECC\",\"SLGHOST\":\"sap-ecc-01.corp.internal\",\"SLGUSER\":\"DEV_USER07\",\"SLGTERM\":\"wks-dev-29.corp.internal\",\"PEER_IP\":\"10.20.9.29\",\"SLGLTRM2\":\"AU3\",\"SLGTCODE\":\"SM49\",\"SLGREPNA\":\"SAPLSXPT\",\"SLGDATA\":\"Transaction SM49 started external OS command Z_LIST_DIR\",\"SEVERITY\":\"CRITICAL\",\"AUDIT_CLASS\":\"OS_COMMAND\"}",
+    "{\"SLGDATE\":\"2026-11-19\",\"SLGTIME\":\"18:55:29\",\"TIMESTAMP\":\"2026-11-19T18:55:29Z\",\"SLGCLIENT\":\"100\",\"SYSID\":\"ECC\",\"SLGHOST\":\"sap-ecc-01.corp.internal\",\"SLGUSER\":\"HR_PAY01\",\"SLGTERM\":\"wks-hr-11.corp.internal\",\"PEER_IP\":\"10.22.1.11\",\"SLGLTRM2\":\"AUY\",\"SLGTCODE\":\"PA30\",\"SLGREPNA\":\"SAPMP50A\",\"SLGDATA\":\"Download of 2400 payroll records from PA30 to local workstation\",\"SEVERITY\":\"MEDIUM\",\"AUDIT_CLASS\":\"DOWNLOAD\"}"
+  ]
+}

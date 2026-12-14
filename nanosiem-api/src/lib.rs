@@ -23,6 +23,7 @@ pub mod routes;
 #[cfg(debug_assertions)]
 pub mod sentry_test_trigger;
 pub mod state;
+pub mod storage_migration;
 pub mod utils;
 
 pub use config::ApiConfig;

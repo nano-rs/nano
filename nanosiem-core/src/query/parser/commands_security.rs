@@ -433,13 +433,49 @@ pub(super) fn prevalence_command(input: &str) -> ParseResult<'_, Command> {
 
 /// Every name [`prevalence_field`] accepts as a filter condition's field.
 pub(crate) const PREVALENCE_FILTER_FIELD_NAMES: &[&str] = &[
-    "prevalence_file_hash",
+    // Parent->child process
+    "parent_child_process_prevalence",
+    "parent_child_process_first_seen",
+    "parent_child_prevalence",
+    "parent_child_first_seen",
+    "prevalence_parent_child",
+    // Registered domain (eTLD+1)
+    "registered_domain_prevalence",
+    "registered_domain_first_seen",
+    "prevalence_registered_domain",
+    // Process basename
+    "process_name_prevalence",
+    "process_name_first_seen",
+    "prevalence_process_name",
+    "process_prevalence",
+    "process_first_seen",
+    // Web source IP (XFF / src fallback)
+    "web_src_ip_prevalence",
+    "web_src_ip_first_seen",
+    "prevalence_web_src_ip",
+    // Hash
     "prevalence_process_hash",
-    "prevalence_dest_domain",
+    "prevalence_file_hash",
     "hash_prevalence",
-    "domain_prevalence",
     "hash_first_seen",
+    // Domain
+    "prevalence_dest_domain",
+    "prevalence_domain",
+    "domain_prevalence",
     "domain_first_seen",
+    // Destination IP
+    "dest_ip_prevalence",
+    "dest_ip_first_seen",
+    "prevalence_dest_ip",
+    "dst_ip_prevalence",
+    "dst_ip_first_seen",
+    "prevalence_dst_ip",
+    "ip_prevalence",
+    "ip_first_seen",
+    // Source IP
+    "src_ip_prevalence",
+    "src_ip_first_seen",
+    "prevalence_src_ip",
 ];
 
 /// Whether `name` is a prevalence filter field (case-insensitive), i.e. it
@@ -468,41 +504,160 @@ fn prevalence_condition(input: &str) -> ParseResult<'_, PrevalenceCondition> {
     ))
 }
 
-/// Parse prevalence field name
+/// Parse prevalence field name (longest-prefix-first ordering so longer names
+/// like `parent_child_process_prevalence` or `process_name_prevalence` always
+/// match before shorter prefixes).
 fn prevalence_field(input: &str) -> ParseResult<'_, PrevalenceField> {
     alt((
-        value(
-            PrevalenceField::HashPrevalence,
-            tag_no_case("hash_prevalence"),
-        ),
-        value(
-            PrevalenceField::DomainPrevalence,
-            tag_no_case("domain_prevalence"),
-        ),
-        value(
-            PrevalenceField::HashFirstSeen,
-            tag_no_case("hash_first_seen"),
-        ),
-        value(
-            PrevalenceField::DomainFirstSeen,
-            tag_no_case("domain_first_seen"),
-        ),
-        // NAN-4288: the nPL reference (and this parser's own error hint)
-        // writes the condition with the prevalence column names
-        // (`prevalence prevalence_file_hash < 5`), which were a parse error.
-        // File and process hashes are both hash artifacts; there is no IP
-        // rarity filter, so `prevalence_dest_ip` stays unsupported here.
-        value(
-            PrevalenceField::HashPrevalence,
-            alt((
-                tag_no_case("prevalence_file_hash"),
+        // Group 1: longest names (21..=31 chars)
+        alt((
+            value(
+                PrevalenceField::ParentChildPrevalence,
+                tag_no_case("parent_child_process_prevalence"),
+            ),
+            value(
+                PrevalenceField::ParentChildFirstSeen,
+                tag_no_case("parent_child_process_first_seen"),
+            ),
+            value(
+                PrevalenceField::RegisteredDomainPrevalence,
+                tag_no_case("registered_domain_prevalence"),
+            ),
+            value(
+                PrevalenceField::RegisteredDomainFirstSeen,
+                tag_no_case("registered_domain_first_seen"),
+            ),
+            value(
+                PrevalenceField::RegisteredDomainPrevalence,
+                tag_no_case("prevalence_registered_domain"),
+            ),
+            value(
+                PrevalenceField::ParentChildPrevalence,
+                tag_no_case("parent_child_prevalence"),
+            ),
+            value(
+                PrevalenceField::ParentChildFirstSeen,
+                tag_no_case("parent_child_first_seen"),
+            ),
+            value(
+                PrevalenceField::ParentChildPrevalence,
+                tag_no_case("prevalence_parent_child"),
+            ),
+            value(
+                PrevalenceField::ProcessPrevalence,
+                tag_no_case("process_name_prevalence"),
+            ),
+            value(
+                PrevalenceField::ProcessFirstSeen,
+                tag_no_case("process_name_first_seen"),
+            ),
+            value(
+                PrevalenceField::ProcessPrevalence,
+                tag_no_case("prevalence_process_name"),
+            ),
+            value(
+                PrevalenceField::HashPrevalence,
                 tag_no_case("prevalence_process_hash"),
-            )),
-        ),
-        value(
-            PrevalenceField::DomainPrevalence,
-            tag_no_case("prevalence_dest_domain"),
-        ),
+            ),
+        )),
+        // Group 2: medium names (18..=22 chars)
+        alt((
+            value(
+                PrevalenceField::DomainPrevalence,
+                tag_no_case("prevalence_dest_domain"),
+            ),
+            value(
+                PrevalenceField::WebSrcIpPrevalence,
+                tag_no_case("web_src_ip_prevalence"),
+            ),
+            value(
+                PrevalenceField::WebSrcIpFirstSeen,
+                tag_no_case("web_src_ip_first_seen"),
+            ),
+            value(
+                PrevalenceField::WebSrcIpPrevalence,
+                tag_no_case("prevalence_web_src_ip"),
+            ),
+            value(
+                PrevalenceField::HashPrevalence,
+                tag_no_case("prevalence_file_hash"),
+            ),
+            value(
+                PrevalenceField::ProcessPrevalence,
+                tag_no_case("process_prevalence"),
+            ),
+            value(
+                PrevalenceField::ProcessFirstSeen,
+                tag_no_case("process_first_seen"),
+            ),
+            value(
+                PrevalenceField::IpPrevalence,
+                tag_no_case("dest_ip_prevalence"),
+            ),
+            value(
+                PrevalenceField::IpFirstSeen,
+                tag_no_case("dest_ip_first_seen"),
+            ),
+            value(
+                PrevalenceField::IpPrevalence,
+                tag_no_case("prevalence_dest_ip"),
+            ),
+        )),
+        // Group 3: shorter names (13..=17 chars)
+        alt((
+            value(
+                PrevalenceField::DomainPrevalence,
+                tag_no_case("domain_prevalence"),
+            ),
+            value(
+                PrevalenceField::DomainFirstSeen,
+                tag_no_case("domain_first_seen"),
+            ),
+            value(
+                PrevalenceField::DomainPrevalence,
+                tag_no_case("prevalence_domain"),
+            ),
+            value(
+                PrevalenceField::SrcIpPrevalence,
+                tag_no_case("src_ip_prevalence"),
+            ),
+            value(
+                PrevalenceField::SrcIpFirstSeen,
+                tag_no_case("src_ip_first_seen"),
+            ),
+            value(
+                PrevalenceField::SrcIpPrevalence,
+                tag_no_case("prevalence_src_ip"),
+            ),
+            value(
+                PrevalenceField::IpPrevalence,
+                tag_no_case("dst_ip_prevalence"),
+            ),
+            value(
+                PrevalenceField::IpFirstSeen,
+                tag_no_case("dst_ip_first_seen"),
+            ),
+            value(
+                PrevalenceField::IpPrevalence,
+                tag_no_case("prevalence_dst_ip"),
+            ),
+            value(
+                PrevalenceField::HashPrevalence,
+                tag_no_case("hash_prevalence"),
+            ),
+            value(
+                PrevalenceField::HashFirstSeen,
+                tag_no_case("hash_first_seen"),
+            ),
+            value(
+                PrevalenceField::IpPrevalence,
+                tag_no_case("ip_prevalence"),
+            ),
+            value(
+                PrevalenceField::IpFirstSeen,
+                tag_no_case("ip_first_seen"),
+            ),
+        )),
     ))
     .parse(input)
 }
@@ -549,29 +704,31 @@ fn prevalence_threshold<'a>(
 /// Parse duration with optional unit suffix - bare number means seconds
 /// Also supports SQL INTERVAL syntax: INTERVAL N UNIT (e.g., INTERVAL 24 HOUR)
 fn duration_with_optional_unit(input: &str) -> ParseResult<'_, Duration> {
-    // Try SQL INTERVAL syntax first: INTERVAL N UNIT
+    let orig = input;
+    // Try SQL INTERVAL syntax first: INTERVAL N UNIT (Carbon-12 P1-6: plural before singular
+    // and lazy `checked_mul` so large values never overflow on unused branches!).
     if let Ok((input, _)) = tag_no_case::<_, _, nom::error::Error<&str>>("INTERVAL").parse(input) {
         let (input, _) = multispace1(input)?;
         let (input, num) = map_res(digit1, |s: &str| s.parse::<u64>()).parse(input)?;
         let (input, _) = multispace1(input)?;
-        let (input, seconds) = alt((
-            value(num, alt((tag_no_case("SECOND"), tag_no_case("SECONDS")))),
+        let (input, mult) = alt((
+            value(1u64, alt((tag_no_case("SECONDS"), tag_no_case("SECOND")))),
+            value(60u64, alt((tag_no_case("MINUTES"), tag_no_case("MINUTE")))),
+            value(3600u64, alt((tag_no_case("HOURS"), tag_no_case("HOUR")))),
+            value(86400u64, alt((tag_no_case("DAYS"), tag_no_case("DAY")))),
+            value(604800u64, alt((tag_no_case("WEEKS"), tag_no_case("WEEK")))),
             value(
-                num * 60,
-                alt((tag_no_case("MINUTE"), tag_no_case("MINUTES"))),
-            ),
-            value(num * 3600, alt((tag_no_case("HOUR"), tag_no_case("HOURS")))),
-            value(num * 86400, alt((tag_no_case("DAY"), tag_no_case("DAYS")))),
-            value(
-                num * 604800,
-                alt((tag_no_case("WEEK"), tag_no_case("WEEKS"))),
-            ),
-            value(
-                num * 2592000,
-                alt((tag_no_case("MONTH"), tag_no_case("MONTHS"))),
+                2592000u64,
+                alt((tag_no_case("MONTHS"), tag_no_case("MONTH"))),
             ),
         ))
         .parse(input)?;
+        let Some(seconds) = num.checked_mul(mult) else {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                orig,
+                nom::error::ErrorKind::Digit,
+            )));
+        };
         return Ok((input, Duration::from_secs(seconds)));
     }
 
@@ -579,12 +736,18 @@ fn duration_with_optional_unit(input: &str) -> ParseResult<'_, Duration> {
     // Try to parse optional unit suffix
     let (input, unit) = opt(one_of("smhdSMHD")).parse(input)?;
 
-    let seconds = match unit.map(|c| c.to_ascii_lowercase()) {
-        Some('s') | None => num, // No unit = seconds (PPL compatibility)
-        Some('m') => num * 60,
-        Some('h') => num * 3600,
-        Some('d') => num * 86400,
+    let mult: u64 = match unit.map(|c| c.to_ascii_lowercase()) {
+        Some('s') | None => 1, // No unit = seconds (PPL compatibility)
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86400,
         _ => unreachable!(),
+    };
+    let Some(seconds) = num.checked_mul(mult) else {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            orig,
+            nom::error::ErrorKind::Digit,
+        )));
     };
 
     Ok((input, Duration::from_secs(seconds)))
@@ -959,8 +1122,8 @@ pub(super) fn anomaly_command(input: &str) -> ParseResult<'_, Command> {
         let (next, f) = field_name(next)?;
         (f, next)
     }
-    // Aggregation-first syntax: "count()" or "sum(bytes)" — keep the full expression
-    // so the SQL gen can compute it as an aggregation, not treat it as a column name
+    // Aggregation-first syntax: "count()" or "sum(bytes)" — require a valid field name or `*`
+    // inside parentheses (Carbon-12 P1-10: never accept arbitrary raw text inside `sum(...)`).
     else if let Ok((agg_name_end, agg_name)) =
         recognize::<_, nom::error::Error<&str>, _>(nom::sequence::pair(
             nom::bytes::complete::take_while1::<_, _, nom::error::Error<&str>>(|c: char| {
@@ -968,7 +1131,11 @@ pub(super) fn anomaly_command(input: &str) -> ParseResult<'_, Command> {
             }),
             nom::sequence::delimited(
                 char('('),
-                nom::bytes::complete::take_while(|c: char| c != ')'),
+                opt(delimited(
+                    multispace0,
+                    alt((value("*".to_string(), tag("*")), field_name)),
+                    multispace0,
+                )),
                 char(')'),
             ),
         ))

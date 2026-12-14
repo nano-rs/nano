@@ -1,0 +1,23 @@
+{
+  "id": "tacacs_plus",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "TACACS Plus",
+  "description": "Google SecOps [TACACS_PLUS] (SYSLOG) — TACACS+ network device login and command authorization syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 16:05:01 tacacs-auth01.corp.internal tac_plus[1842]: Sun Nov 15 16:05:01 2026 [1842]: login query for 'netadmin' tty1 from 10.1.0.5 accepted",
+    "<132>Nov 15 16:05:29 tacacs-auth01.corp.internal tac_plus[1842]: Sun Nov 15 16:05:29 2026 [1842]: shell login for 'baduser' from 198.51.100.95 on 10.1.0.5 failed",
+    "<134>Nov 15 16:06:14 tacacs-auth01.corp.internal tac_plus[1842]: Sun Nov 15 16:06:14 2026 [1842]: authorization query for 'netadmin' tty1 from 10.1.0.5 cmd='show running-config' accepted",
+    "<132>Nov 15 16:06:48 tacacs-auth01.corp.internal tac_plus[1842]: Sun Nov 15 16:06:48 2026 [1842]: authorization query for 'helpdesk01' vty0 from 10.1.0.5 cmd='reload' denied",
+    "<134>Nov 15 16:07:22 tacacs-auth01.corp.internal tac_plus[1842]: Sun Nov 15 16:07:22 2026 [1842]: enable query for 'netops' vty0 from 10.1.0.2 accepted",
+    "<134>Nov 15 16:08:08 tacacs-auth01.corp.internal tac_plus[1842]: Sun Nov 15 16:08:08 2026 [1842]: login query for 'secops' vty1 from 10.1.2.10 accepted",
+    "<134>Nov 15 16:08:45 tacacs-auth01.corp.internal tac_plus[1842]: Sun Nov 15 16:08:45 2026 [1842]: logout for 'netadmin' tty1 from 10.1.0.5 completed"
+  ]
+}

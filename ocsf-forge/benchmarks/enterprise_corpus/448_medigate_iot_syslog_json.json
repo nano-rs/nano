@@ -1,0 +1,23 @@
+{
+  "id": "medigate_iot_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "Medigate IoT",
+  "description": "Google SecOps [MEDIGATE_IOT] (SYSLOG + JSON) — Claroty Medigate healthcare IoMT/IoT security alert syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 medigate-01.corp.example.com medigate: {\"alert_id\":\"MG-2026-44101\",\"timestamp\":\"2026-11-28T14:22:01Z\",\"alert_type\":\"Unauthorized DICOM Access\",\"severity\":\"High\",\"src_ip\":\"10.20.8.41\",\"dst_ip\":\"10.30.10.14\",\"dst_port\":104,\"device_type\":\"MRI Scanner\",\"manufacturer\":\"GE Healthcare\",\"action\":\"Alert\",\"description\":\"Workstation initiated DICOM C-FIND outside clinical VLAN\"}",
+    "<130>Nov 28 14:22:07 medigate-01.corp.example.com medigate: {\"alert_id\":\"MG-2026-44102\",\"timestamp\":\"2026-11-28T14:22:07Z\",\"alert_type\":\"SMBv1 Exploit Attempt\",\"severity\":\"Critical\",\"src_ip\":\"10.30.10.99\",\"dst_ip\":\"10.30.10.22\",\"dst_port\":445,\"device_type\":\"Infusion Pump Gateway\",\"manufacturer\":\"BD Alaris\",\"action\":\"Block\",\"description\":\"Legacy SMBv1 exploit probe targeting clinical pump server\"}",
+    "<132>Nov 28 14:22:13 medigate-01.corp.example.com medigate: {\"alert_id\":\"MG-2026-44103\",\"timestamp\":\"2026-11-28T14:22:13Z\",\"alert_type\":\"Suspicious External Connection\",\"severity\":\"High\",\"src_ip\":\"10.30.12.15\",\"dst_ip\":\"203.0.113.199\",\"dst_port\":443,\"device_type\":\"Patient Monitor\",\"manufacturer\":\"Philips\",\"action\":\"Alert\",\"description\":\"Clinical telemetry device contacted blacklisted IP\"}",
+    "<132>Nov 28 14:22:19 medigate-01.corp.example.com medigate: {\"alert_id\":\"MG-2026-44104\",\"timestamp\":\"2026-11-28T14:22:19Z\",\"alert_type\":\"Default Credentials Used\",\"severity\":\"High\",\"src_ip\":\"10.20.2.21\",\"dst_ip\":\"10.30.15.8\",\"dst_port\":80,\"device_type\":\"IP Camera\",\"manufacturer\":\"Axis\",\"action\":\"Alert\",\"description\":\"HTTP login using factory default admin credentials\"}",
+    "<134>Nov 28 14:22:25 medigate-01.corp.example.com medigate: {\"alert_id\":\"MG-2026-44105\",\"timestamp\":\"2026-11-28T14:22:25Z\",\"alert_type\":\"HL7 Anomaly\",\"severity\":\"Medium\",\"src_ip\":\"10.30.10.30\",\"dst_ip\":\"10.30.10.5\",\"dst_port\":2575,\"device_type\":\"Ultrasound System\",\"manufacturer\":\"Siemens Healthineers\",\"action\":\"Alert\",\"description\":\"Unexpected HL7 message volume spike\"}",
+    "<130>Nov 28 14:22:31 medigate-01.corp.example.com medigate: {\"alert_id\":\"MG-2026-44106\",\"timestamp\":\"2026-11-28T14:22:31Z\",\"alert_type\":\"Network Scan From IoT Device\",\"severity\":\"Critical\",\"src_ip\":\"10.30.20.44\",\"dst_ip\":\"10.30.10.14\",\"dst_port\":22,\"device_type\":\"HVAC Controller\",\"manufacturer\":\"Honeywell\",\"action\":\"Quarantine\",\"description\":\"Building automation controller scanning clinical subnet\"}",
+    "<132>Nov 28 14:22:38 medigate-01.corp.example.com medigate: {\"alert_id\":\"MG-2026-44107\",\"timestamp\":\"2026-11-28T14:22:38Z\",\"alert_type\":\"CVE-2024-9901 Vulnerability Exposed\",\"severity\":\"High\",\"src_ip\":\"10.30.10.45\",\"dst_ip\":\"10.30.10.1\",\"dst_port\":443,\"device_type\":\"CT Scanner\",\"manufacturer\":\"GE Healthcare\",\"action\":\"Alert\",\"description\":\"Unpatched clinical imaging modality active on network\"}"
+  ]
+}

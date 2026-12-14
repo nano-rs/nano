@@ -136,21 +136,30 @@ export interface PivtPageRegistration {
 }
 
 interface Registered {
+  /** Monotonic mount-order token so nested drawers/sheets sit above their parent. */
+  id: number;
   /** Route pageKey at registration; a stale registration is never read. */
   routeKey: string;
   reg: { current: PivtPageRegistration };
 }
 
-let registered: Registered | null = null;
+let nextPivtRegistrationId = 0;
+let registrationStack: Registered[] = [];
 
-/** The current page's registration, if it belongs to `routeKey`. */
+/** The active page's (or topmost nested drawer's) registration for `routeKey`. */
 export function readPivtPage(routeKey: string): PivtPageRegistration | null {
-  return registered && registered.routeKey === routeKey ? registered.reg.current : null;
+  let active: Registered | null = null;
+  for (const entry of registrationStack) {
+    if (entry.routeKey === routeKey && (!active || entry.id > active.id)) {
+      active = entry;
+    }
+  }
+  return active ? active.reg.current : null;
 }
 
 /** Test seam. */
 export function clearPivtPageRegistration() {
-  registered = null;
+  registrationStack = [];
 }
 
 function hereCardFrom(ctx: PivtPageContext, suggestions?: string[], icon?: string): HereCardData {
@@ -167,6 +176,9 @@ function hereCardFrom(ctx: PivtPageContext, suggestions?: string[], icon?: strin
  * component (like `useHereCardOverride`). `getContext` is called during render
  * for the Here card, so it must read only data the page already has.
  *
+ * Nested drawers or editors that also call `usePivtPage` push onto a LIFO stack
+ * keyed by registration token and cleanly restore the parent page on unmount.
+ *
  * ```tsx
  * usePivtPage({
  *   getContext: () => ({ title: `Rule · ${rule.name}`, entity: { kind: 'rule', id: rule.id }, facts }),
@@ -178,18 +190,24 @@ function hereCardFrom(ctx: PivtPageContext, suggestions?: string[], icon?: strin
 export function usePivtPage(registration: PivtPageRegistration): void {
   const { pageKey } = usePageContext();
   const ref = useRef(registration);
+  const idRef = useRef<number | null>(null);
+  if (idRef.current === null) {
+    idRef.current = ++nextPivtRegistrationId;
+  }
+  const token = idRef.current;
+
   // Committed renders only (an abandoned concurrent render never publishes).
   useLayoutEffect(() => {
     ref.current = registration;
   });
 
   useEffect(() => {
-    const entry: Registered = { routeKey: pageKey, reg: ref };
-    registered = entry;
+    const entry: Registered = { id: token, routeKey: pageKey, reg: ref };
+    registrationStack = [...registrationStack.filter((e) => e.id !== token), entry];
     return () => {
-      if (registered === entry) registered = null;
+      registrationStack = registrationStack.filter((e) => e !== entry);
     };
-  }, [pageKey]);
+  }, [pageKey, token]);
 
   // The Here card is a projection of the same context: one source of truth.
   // Title and facts only (cheap); a page bug must not break the page.

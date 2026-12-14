@@ -29,8 +29,9 @@ import { api, type SessionInfo, type UserDetail } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { formatRelativeCompact } from '@/lib/date-utils';
+import { fetchAllSessions, fetchAllUsers } from './pagination';
 
-function deviceFromUA(ua: string | undefined): string {
+export function deviceFromUA(ua: string | undefined): string {
   if (!ua) return 'Unknown';
   const lower = ua.toLowerCase();
   let os = 'Unknown';
@@ -41,10 +42,10 @@ function deviceFromUA(ua: string | undefined): string {
   else if (lower.includes('iphone') || lower.includes('ipad')) os = 'iOS';
 
   let browser = '';
-  if (lower.includes('chrome/')) browser = 'Chrome';
+  if (lower.includes('edg/')) browser = 'Edge';
+  else if (lower.includes('chrome/')) browser = 'Chrome';
   else if (lower.includes('safari/') && !lower.includes('chrome')) browser = 'Safari';
   else if (lower.includes('firefox/')) browser = 'Firefox';
-  else if (lower.includes('edg/')) browser = 'Edge';
   else if (lower.includes('python') || lower.includes('curl') || lower.includes('go-http')) {
     return `API · ${ua.split(/[\/ ]/)[0]}`;
   }
@@ -60,6 +61,7 @@ export function SessionsView() {
   const { toast } = useToast();
   const { hasPermission } = useAuth();
   const canRevoke = hasPermission('users:edit');
+  const canViewUsers = hasPermission('users:view');
 
   const [rows, setRows] = useState<SessionRowMeta[]>([]);
   const [loading, setLoading] = useState(true);
@@ -72,8 +74,10 @@ export function SessionsView() {
     setLoading(true);
     try {
       const [sessionsRes, usersRes] = await Promise.all([
-        api.listAllSessions(),
-        api.listUsers().catch(() => ({ users: [] as UserDetail[], total: 0 })),
+        fetchAllSessions(),
+        canViewUsers
+          ? fetchAllUsers().catch(() => ({ users: [] as UserDetail[], total: 0, truncated: false }))
+          : Promise.resolve({ users: [] as UserDetail[], total: 0, truncated: false }),
       ]);
       const userMap = new Map(usersRes.users.map(u => [u.id, u]));
       setRows(sessionsRes.sessions.map(s => ({ session: s, user: userMap.get(s.user_id) || null })));
@@ -127,8 +131,25 @@ export function SessionsView() {
     setActionLoading(true);
     try {
       const others = rows.filter(r => !r.session.is_current);
-      await Promise.all(others.map(r => api.terminateSession(r.session.id).catch(() => undefined)));
-      toast({ title: 'All non-current sessions revoked' });
+      const settled = await Promise.allSettled(
+        others.map(r => api.terminateSession(r.session.id)),
+      );
+      const failed = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      const succeeded = settled.length - failed.length;
+      if (failed.length === 0) {
+        toast({ title: 'All non-current sessions revoked' });
+      } else {
+        const firstReason =
+          failed[0].reason instanceof Error ? failed[0].reason.message : 'unknown error';
+        toast({
+          title:
+            succeeded > 0
+              ? `Revoked ${succeeded} of ${settled.length} sessions`
+              : 'Failed to revoke sessions',
+          description: `${failed.length} session${failed.length === 1 ? '' : 's'} could not be revoked (${firstReason}).`,
+          variant: 'destructive',
+        });
+      }
       setRevokeAll(false);
       await fetchAll();
     } catch (err) {

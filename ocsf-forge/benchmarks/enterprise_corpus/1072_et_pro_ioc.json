@@ -1,0 +1,23 @@
+{
+  "id": "et_pro_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "Emerging Threats Pro",
+  "description": "Google SecOps [ET_PRO_IOC] (CSV) — Proofpoint Emerging Threats Pro IP and domain reputation CSV feed",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "indicator,category,score,first_seen,last_seen,ports,notes",
+    "198.51.100.34,C2,95,2026-11-15T16:00:05Z,2026-11-15T22:00:05Z,443;8443,\"ET Pro active C2 controller\"",
+    "198.51.100.52,BotCC,89,2026-11-16T16:03:18Z,2026-11-16T22:03:18Z,80;8080,\"ET Pro botnet command channel\"",
+    "cdn-sync-update.bad.example,Phishing,92,2026-11-17T16:06:31Z,2026-11-17T22:06:31Z,443,\"ET Pro credential phishing host\"",
+    "198.51.100.74,Scanner,76,2026-11-18T16:09:44Z,2026-11-18T22:09:44Z,22;23;3389,\"ET Pro aggressive SSH/RDP scanner\"",
+    "telemetry-beacon.bad.example,Malware,94,2026-11-19T16:12:57Z,2026-11-19T22:12:57Z,443,\"ET Pro trojan payload distribution\"",
+    "198.51.100.99,BruteForcer,83,2026-11-15T16:15:11Z,2026-11-15T22:15:11Z,22;443,\"ET Pro distributed credential stuffing\""
+  ]
+}

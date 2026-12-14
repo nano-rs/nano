@@ -1,0 +1,22 @@
+{
+  "id": "veeam_backup_cef",
+  "category": "databases_storage_ot",
+  "vendor": "Veeam Backup CEF",
+  "description": "Enterprise databases storage ot telemetry (CEF) for Veeam Backup CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01Z veeam-vbr-01.corp.example.com Veeam_MP - - - CEF:0|Veeam|Veeam Backup and Replication|12.1|10010|User Login Succeeded|3|rt=1795875721000 suser=CORP\\backup_admin src=10.20.1.5 dst=10.20.9.40 act=Login cs1Label=ClientType cs1=Console",
+    "<134>1 2026-11-28T14:22:05Z veeam-vbr-01.corp.example.com Veeam_MP - - - CEF:0|Veeam|Veeam Backup and Replication|12.1|10050|Backup Job Completed|2|rt=1795875725000 suser=SYSTEM dst=10.20.9.40 act=Backup cs1Label=JobName cs1=Prod-VMs-Nightly cs2Label=Result cs2=Success",
+    "<132>1 2026-11-28T14:22:10Z veeam-vbr-01.corp.example.com Veeam_MP - - - CEF:0|Veeam|Veeam Backup and Replication|12.1|10120|Backup Deleted From Disk|9|rt=1795875730000 suser=CORP\\backup_admin src=10.20.1.5 dst=10.20.9.40 act=Delete cs1Label=Repository cs1=Immutable-Repo-01 cs2Label=BackupName cs2=SQL-Prod-Full",
+    "<132>1 2026-11-28T14:22:15Z veeam-vbr-01.corp.example.com Veeam_MP - - - CEF:0|Veeam|Veeam Backup and Replication|12.1|10011|User Login Failed|7|rt=1795875735000 suser=CORP\\unknown src=192.0.2.88 dst=10.20.9.40 act=Deny cs1Label=Reason cs1=Invalid Credentials",
+    "<134>1 2026-11-28T14:22:20Z veeam-vbr-01.corp.example.com Veeam_MP - - - CEF:0|Veeam|Veeam Backup and Replication|12.1|10200|Immutability Settings Modified|8|rt=1795875740000 suser=CORP\\backup_admin src=10.20.1.5 dst=10.20.9.40 act=Modify cs1Label=Repository cs1=Immutable-Repo-01",
+    "<134>1 2026-11-28T14:22:25Z veeam-vbr-01.corp.example.com Veeam_MP - - - CEF:0|Veeam|Veeam Backup and Replication|12.1|10070|VM Restore Initiated|5|rt=1795875745000 suser=CORP\\backup_admin src=10.20.1.5 dst=10.20.9.40 act=Restore cs1Label=TargetVM cs1=db-prod-01.corp.example.com"
+  ]
+}

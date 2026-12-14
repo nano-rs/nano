@@ -71,23 +71,22 @@ describe('OCSF', () => {
     mocks.extended.mockResolvedValue(['module.file.company_name', 'module.file.hashes', 'actor.process.file.name']);
   });
 
-  it('renders Extended and Unmapped sections with the inspector labels and tooltips', async () => {
+  it('merges OCSF attributes directly into Available without an Extended section while keeping Unmapped', async () => {
     render(panel(props()));
-    await waitFor(() => expect(header('Extended')).toBeTruthy());
-    expect(header('Extended').getAttribute('title')).toBe(GLOSSARY['extended-field'].short);
+    await waitFor(() => expect(header('Unmapped')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: /^Extended/i })).toBeNull();
     expect(header('Unmapped').getAttribute('title')).toBe(GLOSSARY['unmapped-field'].short);
     for (const core of ['Selected', 'Available']) {
       expect(screen.getByText(core).closest('[title]')?.getAttribute('title')).toBe(GLOSSARY['core-field'].short);
     }
-    expect(header('Extended').textContent).toMatch(/3$/);
     expect(header('Unmapped').textContent).toMatch(/3$/);
     expect(mocks.extended).toHaveBeenCalledWith('source_type=windows_sysmon', range.start, range.end, expect.any(AbortSignal));
 
-    fireEvent.click(header('Extended'));
-    fireEvent.click(header('Unmapped'));
+    // OCSF attributes from the extended inventory appear directly in Available (no click to expand).
     for (const f of ['module.file.company_name', 'module.file.hashes', 'actor.process.file.name']) {
-      expect(screen.getByText(f)).toBeTruthy();
+      expect(await screen.findByText(f)).toBeTruthy();
     }
+    fireEvent.click(header('Unmapped'));
     for (const f of ['unmapped.client_ip', 'unmapped.event_data.utc_time', 'unmapped.task']) {
       expect(screen.getByText(f)).toBeTruthy();
     }
@@ -117,7 +116,7 @@ describe('OCSF', () => {
     expect(`${field}="${value}"`).toBe('unmapped.task="7"');
   });
 
-  it('labels a partial inventory instead of showing it as every field (NAN-5485)', async () => {
+  it('labels a partial unmapped inventory instead of showing it as every field (NAN-5485)', async () => {
     mocks.inventory.mockImplementation((bucket: string) =>
       bucket === 'spill'
         ? { names: ['client_ip'], partial: true, reason: 'row_limit', rows_examined: 100000, row_limit: 100000 }
@@ -125,15 +124,13 @@ describe('OCSF', () => {
     render(panel(props()));
     const hdr = await screen.findByRole('button', { name: /^Unmapped · partial\s*1$/i });
     expect(hdr.getAttribute('title')).toContain('Listed from the first 100,000 matching events');
-    // The complete Extended list carries no label.
-    expect(await screen.findByRole('button', { name: /^Extended\s*3$/i })).toBeTruthy();
   });
 
-  it('shows a failed (empty) partial inventory rather than hiding the section', async () => {
+  it('shows a failed (empty) partial unmapped inventory rather than hiding the section', async () => {
     mocks.inventory.mockImplementation((bucket: string) =>
-      bucket === 'extended' ? { names: [], partial: true, reason: 'scan_failed', rows_examined: null, row_limit: 10000 } : undefined);
+      bucket === 'spill' ? { names: [], partial: true, reason: 'scan_failed', rows_examined: null, row_limit: 10000 } : undefined);
     render(panel(props()));
-    const hdr = await screen.findByRole('button', { name: /^Extended · partial\s*0$/i });
+    const hdr = await screen.findByRole('button', { name: /^Unmapped · partial\s*0$/i });
     expect(hdr.getAttribute('title')).toContain('The scan for these fields failed');
   });
 
@@ -174,6 +171,18 @@ describe('OCSF', () => {
     expect(hdr.getAttribute('title')).toContain('This dataset has no list of these fields.');
   });
 
+  it('refetches field inventory with the new dataset when switching datasets on the same query/window', async () => {
+    mocks.inventory.mockImplementation(() => ({ names: [], partial: false }));
+    const view = render(panel(props({ dataset: 'logs' })));
+    await waitFor(() => expect(mocks.requests.length).toBe(2));
+    expect(mocks.requests.every((r) => r.dataset === undefined)).toBe(true);
+
+    mocks.requests.length = 0;
+    view.rerender(panel(props({ dataset: 'risk' })));
+    await waitFor(() => expect(mocks.requests.length).toBe(2));
+    expect(mocks.requests.every((r) => r.dataset === 'risk')).toBe(true);
+  });
+
   it('labels derived fields a pipeline creates as not listed', async () => {
     mocks.inventory.mockImplementation((bucket: string) =>
       bucket === 'spill' ? { names: ['client_ip'], partial: true, reason: 'derived_fields_not_listed' } : undefined);
@@ -189,6 +198,31 @@ describe('OCSF', () => {
       ['extended', 'req-42'],
       ['spill', 'req-42'],
     ]);
+  });
+
+  it('collapses free-form dynamic JSON payload subtrees (api.request.data.*) into an expandable group', async () => {
+    const onToggleField = vi.fn();
+    render(panel(props({
+      onToggleField,
+      fieldStats: [
+        ...ocsfStats(),
+        { field: 'api.request.data.config.actors_enabled', count: 1, uniqueCount: 1, topValues: [{ value: 'true', count: 1, percentage: 100 }] },
+        { field: 'api.request.data.counts.actors.actors_archived', count: 1, uniqueCount: 1, topValues: [{ value: '0', count: 1, percentage: 100 }] },
+      ],
+    })));
+    await waitFor(() => expect(screen.getByTestId('field-group-api.request.data')).toBeTruthy());
+    // Collapsed by default — noisy sub-keys don't clutter Available
+    expect(screen.queryByText('config.actors_enabled')).toBeNull();
+    // Clicking the group expands it and reveals readable relative paths; clicking a row toggles the full field path
+    fireEvent.click(screen.getByRole('button', { name: /api\.request\.data\.\*/ }));
+    expect(screen.getByText('config.actors_enabled')).toBeTruthy();
+    fireEvent.click(screen.getByText('config.actors_enabled'));
+    expect(onToggleField).toHaveBeenCalledWith('api.request.data.config.actors_enabled');
+    // Collapse again and verify Filter… auto-opens matching dynamic leaves
+    fireEvent.click(screen.getByRole('button', { name: /api\.request\.data\.\*/ }));
+    expect(screen.queryByText('counts.actors.actors_archived')).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText('Filter…'), { target: { value: 'actors_archived' } });
+    expect(screen.getByText('counts.actors.actors_archived')).toBeTruthy();
   });
 });
 

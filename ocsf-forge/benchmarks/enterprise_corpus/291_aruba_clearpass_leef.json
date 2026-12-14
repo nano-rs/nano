@@ -1,0 +1,22 @@
+{
+  "id": "aruba_clearpass_leef",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Aruba Clearpass LEEF",
+  "description": "Enterprise network switches nac vpn telemetry (LEEF) for Aruba Clearpass LEEF [wave1]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cpp-01 LEEF:1.0|Aruba|ClearPass|6.11|RADIUS_Auth|cat=Authentication\tdevTime=2026-11-28T14:22:01Z\tsrc=10.20.5.42\tdst=10.20.0.55\tsrcMAC=00:11:22:33:44:55\tusrName=alice@corp.example.com\taction=Accept\tservice=Corp-802.1X-Wired\trole=Employee\tnasIP=10.20.0.25",
+    "<132>Nov 28 14:22:05 cpp-01 LEEF:1.0|Aruba|ClearPass|6.11|RADIUS_Auth|cat=Authentication\tdevTime=2026-11-28T14:22:05Z\tsrc=10.20.6.11\tdst=10.20.0.55\tsrcMAC=aa:bb:cc:dd:ee:01\tusrName=bob@corp.example.com\taction=Reject\tservice=Corp-802.1X-Wireless\trole=Quarantine\tnasIP=10.20.0.26\treason=MSCHAP_Auth_Failed",
+    "<134>Nov 28 14:22:10 cpp-01 LEEF:1.0|Aruba|ClearPass|6.11|RADIUS_Auth|cat=Authentication\tdevTime=2026-11-28T14:22:10Z\tsrc=10.20.7.10\tdst=10.20.0.55\tsrcMAC=00:11:22:33:44:aa\tusrName=0011223344aa\taction=Accept\tservice=IoT-MAB\trole=Printer\tnasIP=10.20.0.28",
+    "<134>Nov 28 14:22:15 cpp-02 LEEF:1.0|Aruba|ClearPass|6.11|TACACS_Auth|cat=Authentication\tdevTime=2026-11-28T14:22:15Z\tsrc=10.20.1.5\tdst=10.20.0.56\tusrName=netadmin\taction=Accept\tservice=Switch-Admin-TACACS\trole=SuperAdmin\tnasIP=10.20.0.21",
+    "<132>Nov 28 14:22:20 cpp-02 LEEF:1.0|Aruba|ClearPass|6.11|RADIUS_Auth|cat=Authentication\tdevTime=2026-11-28T14:22:20Z\tsrc=10.20.6.99\tdst=10.20.0.56\tsrcMAC=11:22:33:44:55:66\tusrName=guest01\taction=Reject\tservice=Guest-Captive-Portal\trole=None\tnasIP=10.20.0.26\treason=Account_Expired",
+    "<134>Nov 28 14:22:25 cpp-01 LEEF:1.0|Aruba|ClearPass|6.11|RADIUS_Auth|cat=Authentication\tdevTime=2026-11-28T14:22:25Z\tsrc=10.20.5.44\tdst=10.20.0.55\tsrcMAC=00:11:22:33:44:77\tusrName=charlie@corp.example.com\taction=Accept\tservice=Corp-802.1X-Wireless\trole=Employee\tnasIP=10.20.0.26"
+  ]
+}

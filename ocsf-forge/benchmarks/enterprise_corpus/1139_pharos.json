@@ -1,0 +1,26 @@
+{
+  "id": "pharos",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Pharos",
+  "description": "Google SecOps [PHAROS] (JSON) — Pharos Cloud / Uniprint secure print management audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    1001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"ed455f09-c8b7-4c52-a4ef-c501aae5217e\",\"timestamp\":\"2026-11-15T21:00:05Z\",\"event_type\":\"PRINT_RELEASED\",\"username\":\"a.morgan\",\"user_email\":\"a.morgan@corp.example\",\"client_ip\":\"10.40.8.23\",\"printer_name\":\"HQ-FL3-MFP01\",\"document_name\":\"Q4_Board_Summary.pdf\",\"pages\":14,\"department\":\"Finance\",\"status\":\"SUCCESS\",\"location\":\"HQ Floor 3\"}",
+    "{\"event_id\":\"9bab0aac-88e8-42fb-a261-86aed4a2e1a4\",\"timestamp\":\"2026-11-16T21:06:18Z\",\"event_type\":\"BADGE_LOGIN\",\"username\":\"b.patel\",\"user_email\":\"b.patel@corp.example\",\"client_ip\":\"10.44.2.18\",\"printer_name\":\"HQ-FL2-MFP04\",\"document_name\":\"\",\"pages\":0,\"department\":\"Engineering\",\"status\":\"SUCCESS\",\"location\":\"HQ Floor 2\"}",
+    "{\"event_id\":\"502ce18e-d274-4575-ae60-08c7970f739c\",\"timestamp\":\"2026-11-17T21:12:31Z\",\"event_type\":\"SCAN_TO_EMAIL\",\"username\":\"c.rivera\",\"user_email\":\"c.rivera@corp.example\",\"client_ip\":\"10.50.2.14\",\"printer_name\":\"HQ-FL5-MFP02\",\"document_name\":\"Signed_Vendor_MSA.pdf\",\"pages\":8,\"department\":\"Legal\",\"status\":\"SUCCESS\",\"location\":\"HQ Floor 5\"}",
+    "{\"event_id\":\"ce378897-df86-4247-a5a0-fedf6f5d761a\",\"timestamp\":\"2026-11-18T21:18:44Z\",\"event_type\":\"PRINT_DENIED\",\"username\":\"d.kim\",\"user_email\":\"d.kim@corp.example\",\"client_ip\":\"10.60.4.12\",\"printer_name\":\"HQ-FL1-MFP01\",\"document_name\":\"Payroll_Dump_All.xlsx\",\"pages\":112,\"department\":\"HR\",\"status\":\"BLOCKED\",\"location\":\"HQ Floor 1\"}",
+    "{\"event_id\":\"36d3d619-896d-4e8c-ae81-1cdaaa4a1bcc\",\"timestamp\":\"2026-11-19T21:24:57Z\",\"event_type\":\"PRINT_RELEASED\",\"username\":\"e.vance\",\"user_email\":\"e.vance@corp.example\",\"client_ip\":\"10.64.9.31\",\"printer_name\":\"DC1-MFP01\",\"document_name\":\"Rack_Wiring_Diagram.pdf\",\"pages\":4,\"department\":\"IT Ops\",\"status\":\"SUCCESS\",\"location\":\"Data Center 1\"}",
+    "{\"event_id\":\"55628231-82ce-425c-afea-45178358d657\",\"timestamp\":\"2026-11-15T21:30:11Z\",\"event_type\":\"ADMIN_POLICY_CHANGE\",\"username\":\"f.okonkwo\",\"user_email\":\"f.okonkwo@corp.example\",\"client_ip\":\"10.70.4.19\",\"printer_name\":\"PharosCloud\",\"document_name\":\"\",\"pages\":0,\"department\":\"Security\",\"status\":\"SUCCESS\",\"location\":\"Cloud Console\"}",
+    "{\"event_id\":\"ea2b27d5-b859-4c59-adad-bb85ec30a8ce\",\"timestamp\":\"2026-11-16T21:36:24Z\",\"event_type\":\"BADGE_LOGIN_FAILED\",\"username\":\"g.chen\",\"user_email\":\"g.chen@corp.example\",\"client_ip\":\"10.75.6.27\",\"printer_name\":\"HQ-FL9-MFP01\",\"document_name\":\"\",\"pages\":0,\"department\":\"Unknown\",\"status\":\"FAILURE\",\"location\":\"HQ Floor 9\"}"
+  ]
+}

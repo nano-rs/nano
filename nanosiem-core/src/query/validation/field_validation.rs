@@ -226,8 +226,12 @@ pub fn suggest_similar_fields_in<'a>(
 /// This is the minimum number of single-character edits (insertions, deletions, or substitutions)
 /// required to change one string into the other.
 fn levenshtein_distance(s1: &str, s2: &str) -> usize {
-    let len1 = s1.len();
-    let len2 = s2.len();
+    // Carbon-12 P2-11: index by char count (not UTF-8 byte length) so multibyte inputs compute
+    // real edit distances instead of returning unfilled `matrix[byte_len1][byte_len2] == 0`.
+    let c1s: Vec<char> = s1.chars().collect();
+    let c2s: Vec<char> = s2.chars().collect();
+    let len1 = c1s.len();
+    let len2 = c2s.len();
 
     if len1 == 0 {
         return len2;
@@ -239,16 +243,16 @@ fn levenshtein_distance(s1: &str, s2: &str) -> usize {
     let mut matrix = vec![vec![0; len2 + 1]; len1 + 1];
 
     // Initialize first row and column
-    for i in 0..=len1 {
-        matrix[i][0] = i;
+    for (i, row) in matrix.iter_mut().enumerate().take(len1 + 1) {
+        row[0] = i;
     }
     for j in 0..=len2 {
         matrix[0][j] = j;
     }
 
     // Fill in the rest of the matrix
-    for (i, c1) in s1.chars().enumerate() {
-        for (j, c2) in s2.chars().enumerate() {
+    for (i, &c1) in c1s.iter().enumerate() {
+        for (j, &c2) in c2s.iter().enumerate() {
             let cost = if c1 == c2 { 0 } else { 1 };
             matrix[i + 1][j + 1] = std::cmp::min(
                 std::cmp::min(
@@ -1005,11 +1009,21 @@ fn validate_command_fields(
         Command::Anomaly {
             field, by_fields, ..
         } => {
-            // Skip validation for aggregation expressions like "count()" or "sum(bytes_out)"
-            if !field.contains('(') {
-                if let Err(err) = is_valid_field(field, derived, profile) {
-                    errors.push(err);
+            // Carbon-12 P1-10: validate the inner field of aggregation expressions like
+            // `sum(bytes_out)` instead of skipping validation whenever `field` contains `(`.
+            if let Some(open) = field.find('(') {
+                if let Some(close) = field.rfind(')') {
+                    if close > open {
+                        let inner = field[open + 1..close].trim();
+                        if !inner.is_empty() && inner != "*" {
+                            if let Err(err) = is_valid_field(inner, derived, profile) {
+                                errors.push(err);
+                            }
+                        }
+                    }
                 }
+            } else if let Err(err) = is_valid_field(field, derived, profile) {
+                errors.push(err);
             }
             for by in by_fields {
                 if let Err(err) = is_valid_field(by, derived, profile) {

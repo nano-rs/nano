@@ -1,0 +1,25 @@
+{
+  "id": "hid_digitalpersona",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "HID DigitalPersona",
+  "description": "Google SecOps [HID_DIGITALPERSONA] (JSON, SYSLOG + KV) — HID DigitalPersona biometric and MFA authentication audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"1df3d45e-db5e-4156-a48e-77566b61c65f\",\"timestamp\":\"2026-11-15T18:00:05.042Z\",\"eventType\":\"AUTHENTICATION_SUCCESS\",\"username\":\"a.morgan\",\"domain\":\"CORP\",\"authFactor\":\"Fingerprint\",\"clientIp\":\"10.15.8.21\",\"workstation\":\"WKSTN-FIN-01\",\"application\":\"WindowsLogon\",\"result\":\"SUCCESS\",\"reason\":\"Biometric template matched\"}",
+    "{\"eventId\":\"7e9f3804-2e45-4476-a170-517d08123c6c\",\"timestamp\":\"2026-11-16T18:11:18.179Z\",\"eventType\":\"AUTHENTICATION_SUCCESS\",\"username\":\"b.patel\",\"domain\":\"CORP\",\"authFactor\":\"FIDO2_SecurityKey\",\"clientIp\":\"10.18.2.44\",\"workstation\":\"WKSTN-FIN-02\",\"application\":\"CorporateVPN\",\"result\":\"SUCCESS\",\"reason\":\"WebAuthn assertion verified\"}",
+    "{\"eventId\":\"92b7729f-6886-4677-afdb-73f8631a8fbd\",\"timestamp\":\"2026-11-17T18:22:31.316Z\",\"eventType\":\"AUTHENTICATION_FAILURE\",\"username\":\"c.rivera\",\"domain\":\"CORP\",\"authFactor\":\"Fingerprint\",\"clientIp\":\"10.22.5.14\",\"workstation\":\"WKSTN-FIN-03\",\"application\":\"WindowsLogon\",\"result\":\"FAILURE\",\"reason\":\"Biometric match threshold not met\"}",
+    "{\"eventId\":\"77c7f359-9bb3-4fe5-ab99-07e76e5c25ef\",\"timestamp\":\"2026-11-18T18:33:44.453Z\",\"eventType\":\"ENROLLMENT_CREATED\",\"username\":\"d.kim\",\"domain\":\"CORP\",\"authFactor\":\"SmartCard_PIV\",\"clientIp\":\"10.28.4.19\",\"workstation\":\"WKSTN-FIN-04\",\"application\":\"HIDEnrollment\",\"result\":\"SUCCESS\",\"reason\":\"Enrolled new PIV smart card\"}",
+    "{\"eventId\":\"6de0e99a-80f7-4cef-a64e-4d56c65b6b2c\",\"timestamp\":\"2026-11-19T18:44:57.590Z\",\"eventType\":\"AUTHENTICATION_SUCCESS\",\"username\":\"e.vance\",\"domain\":\"CORP\",\"authFactor\":\"MobilePush\",\"clientIp\":\"10.30.1.22\",\"workstation\":\"WKSTN-FIN-05\",\"application\":\"CitrixVDI\",\"result\":\"SUCCESS\",\"reason\":\"Approved push notification on enrolled device\"}",
+    "{\"eventId\":\"059edd35-25ac-4674-ae45-8f8b3864a464\",\"timestamp\":\"2026-11-15T18:55:11.727Z\",\"eventType\":\"POLICY_UPDATED\",\"username\":\"f.okonkwo\",\"domain\":\"CORP\",\"authFactor\":\"AdminConsole\",\"clientIp\":\"10.34.2.55\",\"workstation\":\"WKSTN-FIN-06\",\"application\":\"HIDPolicyMgr\",\"result\":\"SUCCESS\",\"reason\":\"Required dual-factor for privileged accounts\"}",
+    "{\"eventId\":\"ee1fa6d2-69ba-4974-a8d0-3597908e66cc\",\"timestamp\":\"2026-11-16T18:07:24.864Z\",\"eventType\":\"ACCOUNT_LOCKED\",\"username\":\"g.chen\",\"domain\":\"CORP\",\"authFactor\":\"OTP_Token\",\"clientIp\":\"10.40.8.23\",\"workstation\":\"WKSTN-FIN-07\",\"application\":\"WindowsLogon\",\"result\":\"FAILURE\",\"reason\":\"Exceeded 5 invalid OTP attempts\"}"
+  ]
+}

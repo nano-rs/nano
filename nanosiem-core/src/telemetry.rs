@@ -17,8 +17,11 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 pub struct TracingGuard {
     _root_span_guard: tracing::span::EnteredSpan,
     // NAN-5798: declared after the span guard so it drops (and flushes)
-    // after the root span closes. `None` unless a Sentry DSN is set.
+    // after the root span closes. `None` unless `NANO_SENTRY_DSN` is set.
     _error_tracking: Option<crate::error_tracking::ErrorTracking>,
+    // NAN-6099: declared after the span guard so Envelope v7 Sentry telemetry
+    // flushes queued error events on drop. `None` unless `SENTRY_DSN` is set.
+    _sentry_telemetry: Option<crate::sentry_telemetry::SentryGuard>,
 }
 
 /// Initialize the tracing subscriber for a nano service.
@@ -31,8 +34,9 @@ pub struct TracingGuard {
 /// - `NANO_DEPLOYMENT_ID`: deployment identifier for centralized log collection
 /// - `SIEM_FORWARD_URL`: HTTP endpoint to forward logs to (disabled if unset)
 /// - `SIEM_FORWARD_TOKEN`: Bearer token for the forwarding endpoint
-/// - `NANO_SENTRY_DSN` / `SENTRY_DSN`: opt-in error tracking for local and e2e
-///   stacks (see [`crate::error_tracking`]); nothing is initialized when unset
+/// - `NANO_SENTRY_DSN` / `SENTRY_DSN`: opt-in error tracking (`NANO_SENTRY_DSN` via
+///   [`crate::error_tracking`] and `SENTRY_DSN` via [`crate::sentry_telemetry`]);
+///   nothing is initialized when unset
 ///
 /// Returns a guard that must be held for the process lifetime to keep the root span active.
 pub fn init_tracing(service_name: &str) -> TracingGuard {
@@ -48,28 +52,14 @@ pub fn init_tracing(service_name: &str) -> TracingGuard {
 
     // NAN-5798: after the panic hook above, so Sentry's panic hook chains it.
     let error_tracking = crate::error_tracking::init_from_env(service_name);
+    // NAN-6099: opt-in Envelope v7 Sentry telemetry (`SENTRY_DSN`). Zero-overhead
+    // no-op when unset, and idempotent if `main.rs` also calls `init_from_env`.
+    let sentry_telemetry = crate::sentry_telemetry::init_from_env(service_name);
 
     if log_format.eq_ignore_ascii_case("json") {
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .json()
-                    .with_target(true)
-                    .with_current_span(true),
-            )
-            .with(forwarding_layer)
-            .with(sentry_layer(&error_tracking))
-            .with(env_filter)
-            .init();
+        build_json_subscriber(forwarding_layer, &error_tracking, env_filter).init();
     } else {
-        // NAN-5432: plaintext keeps one event per line, whatever the fields
-        // carry (see `OneLineStdout`). JSON escapes on its own.
-        tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_writer(OneLineStdout))
-            .with(forwarding_layer)
-            .with(sentry_layer(&error_tracking))
-            .with(env_filter)
-            .init();
+        build_plaintext_subscriber(forwarding_layer, &error_tracking, env_filter).init();
     }
 
     let deployment_id = std::env::var("NANO_DEPLOYMENT_ID").unwrap_or_default();
@@ -99,7 +89,45 @@ pub fn init_tracing(service_name: &str) -> TracingGuard {
     TracingGuard {
         _root_span_guard: guard,
         _error_tracking: error_tracking,
+        _sentry_telemetry: sentry_telemetry,
     }
+}
+
+/// Build the JSON tracing subscriber stack with both `error_tracking` and
+/// `sentry_telemetry::tracing_layer()` attached.
+fn build_json_subscriber(
+    forwarding_layer: SiemForwardingLayer,
+    error_tracking: &Option<crate::error_tracking::ErrorTracking>,
+    env_filter: tracing_subscriber::EnvFilter,
+) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_target(true)
+                .with_current_span(true),
+        )
+        .with(forwarding_layer)
+        .with(sentry_layer(error_tracking))
+        .with(crate::sentry_telemetry::tracing_layer())
+        .with(env_filter)
+}
+
+/// Build the plaintext (`OneLineStdout`) tracing subscriber stack with both
+/// `error_tracking` and `sentry_telemetry::tracing_layer()` attached.
+fn build_plaintext_subscriber(
+    forwarding_layer: SiemForwardingLayer,
+    error_tracking: &Option<crate::error_tracking::ErrorTracking>,
+    env_filter: tracing_subscriber::EnvFilter,
+) -> impl tracing::Subscriber + Send + Sync {
+    // NAN-5432: plaintext keeps one event per line, whatever the fields
+    // carry (see `OneLineStdout`). JSON escapes on its own.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(OneLineStdout))
+        .with(forwarding_layer)
+        .with(sentry_layer(error_tracking))
+        .with(crate::sentry_telemetry::tracing_layer())
+        .with(env_filter)
 }
 
 /// NAN-5798: the Sentry tracing layer, or a no-op `Identity` layer when error
@@ -458,3 +486,148 @@ pub(crate) async fn flush_batch(client: &reqwest::Client, url: &str, token: &str
 #[cfg(test)]
 #[path = "telemetry_one_line_tests.rs"]
 mod one_line_tests;
+
+#[cfg(test)]
+mod sentry_wiring_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn noop_forwarding_layer(service_name: &str) -> SiemForwardingLayer {
+        SiemForwardingLayer {
+            tx: None,
+            service_name: service_name.to_owned(),
+            deployment_id: String::new(),
+        }
+    }
+
+    fn spawn_loopback_sentry_server() -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>)
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback sentry server");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept sentry connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"id\":\"accepted\"}",
+            );
+            let _ = stream.flush();
+            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+        });
+        let dsn = format!("http://test_pub_key@127.0.0.1:{port}/9001");
+        (dsn, rx, handle)
+    }
+
+    #[test]
+    fn both_json_and_plaintext_subscribers_deliver_tracing_errors_to_sentry() {
+        let _lock = crate::sentry_telemetry::TEST_GLOBAL_SENTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for branch in ["json", "plaintext"] {
+            let (dsn, rx, server) = spawn_loopback_sentry_server();
+            let guard = crate::sentry_telemetry::init_from_lookup("nanosiem-api", |k| {
+                (k == crate::sentry_telemetry::ENV_SENTRY_DSN).then(|| dsn.clone())
+            })
+            .expect("sentry guard initialized");
+            assert!(crate::sentry_telemetry::is_enabled());
+
+            let filter = tracing_subscriber::EnvFilter::new("info");
+            if branch == "json" {
+                let subscriber =
+                    build_json_subscriber(noop_forwarding_layer("nanosiem-api"), &None, filter);
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::info!(target: "nanosiem_api::test", "info ignored by sentry");
+                    tracing::error!(
+                        target: "nanosiem_api::test",
+                        "json branch failure NANO_INGEST_TOKEN=secret_json_val"
+                    );
+                });
+            } else {
+                let subscriber = build_plaintext_subscriber(
+                    noop_forwarding_layer("nanosiem-search"),
+                    &None,
+                    filter,
+                );
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::warn!(target: "nanosiem_search::test", "warn ignored by sentry");
+                    tracing::error!(
+                        target: "nanosiem_search::test",
+                        "plaintext branch failure NANO_INTERNAL_CONTROL_TOKEN=secret_plain_val"
+                    );
+                });
+            }
+
+            assert!(guard.flush(Duration::from_secs(3)));
+            assert_eq!(guard.client().stats().enqueued, 1);
+            drop(guard);
+            assert!(!crate::sentry_telemetry::is_enabled());
+
+            let body = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("loopback server received envelope");
+            server.join().unwrap();
+
+            assert!(body.contains(branch), "missing branch marker in {body}");
+            assert!(
+                !body.contains("secret_json_val") && !body.contains("secret_plain_val"),
+                "leaked token in envelope: {body}"
+            );
+            assert!(body.contains(crate::sentry_telemetry::REDACTED));
+        }
+    }
+
+    #[test]
+    fn unset_sentry_dsn_is_zero_overhead_noop_on_both_subscriber_branches() {
+        let _lock = crate::sentry_telemetry::TEST_GLOBAL_SENTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        assert!(crate::sentry_telemetry::init_from_lookup("nanosiem-api", |_| None).is_none());
+        assert!(!crate::sentry_telemetry::is_enabled());
+
+        let json_sub = build_json_subscriber(
+            noop_forwarding_layer("nanosiem-api"),
+            &None,
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        tracing::subscriber::with_default(json_sub, || {
+            tracing::error!(target: "nanosiem_api::noop_test", "no-op error json");
+        });
+
+        let plain_sub = build_plaintext_subscriber(
+            noop_forwarding_layer("nanosiem-jobs"),
+            &None,
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        tracing::subscriber::with_default(plain_sub, || {
+            tracing::error!(target: "nanosiem_jobs::noop_test", "no-op error plaintext");
+        });
+
+        assert!(!crate::sentry_telemetry::is_enabled());
+    }
+}

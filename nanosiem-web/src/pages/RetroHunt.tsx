@@ -21,7 +21,9 @@ import { AlertTriangle, ArrowUpRight, History } from 'lucide-react';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
+import { formatUTC } from '@/lib/date-utils';
 import type { RetroHuntRun } from '@/lib/api/types';
 
 const ARTIFACT_TYPES = ['ip', 'domain', 'hash', 'url'] as const;
@@ -58,22 +60,36 @@ function Field({
 const inputCls =
   'h-7 px-2 rounded-md border border-border bg-card text-[12px] text-foreground w-full focus:outline-none focus:ring-1 focus:ring-primary/40';
 
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 /** Multi-select chip row. Empty selection = "all". */
 function ChipMulti({
   options,
   selected,
   onToggle,
   allLabel,
+  emptyLabel,
+  error,
 }: {
   options: string[];
   selected: string[];
   onToggle: (value: string) => void;
   allLabel: string;
+  emptyLabel?: string;
+  /** NAN-6140: the options failed to load (403 / 500); never read as "none". */
+  error?: string | null;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {options.length === 0 && (
-        <span className="text-[11px] text-muted-foreground">No feeds have synced yet.</span>
+      {error ? (
+        <span role="alert" className="text-[11px] text-destructive">
+          {error}
+        </span>
+      ) : (
+        options.length === 0 &&
+        emptyLabel && <span className="text-[11px] text-muted-foreground">{emptyLabel}</span>
       )}
       {options.map((opt) => {
         const on = selected.includes(opt);
@@ -126,24 +142,24 @@ export function RetroHunt() {
   const [maxIndicators, setMaxIndicators] = useState(DEFAULT_MAX_INDICATORS);
 
   // --- data ---
-  const { data: availableFeeds = [] } = useQuery({
+  const { data: availableFeeds = [], error: feedsError } = useQuery({
     queryKey: ['retro-hunt-feeds'],
     queryFn: () => api.listRetroHuntFeeds(),
   });
 
-  const { data: rule } = useQuery({
+  const { data: rule, error: ruleError } = useQuery({
     queryKey: ['detection', id],
     queryFn: () => api.getDetection(id!),
     enabled: !isNew,
   });
 
-  const { data: view, isLoading: viewLoading } = useQuery({
+  const { data: view, isLoading: viewLoading, error: viewError } = useQuery({
     queryKey: ['retro-hunt', id],
     queryFn: () => api.getRetroHunt(id!),
     enabled: !isNew,
   });
 
-  const { data: runs = [] } = useQuery({
+  const { data: runs = [], error: runsError } = useQuery({
     queryKey: ['retro-hunt-runs', id],
     queryFn: () => api.listRetroHuntRuns(id!),
     enabled: !isNew,
@@ -217,8 +233,57 @@ export function RetroHunt() {
   const capInvalid = maxIndicators < 1 || maxIndicators > MAX_MAX_INDICATORS;
   const canSubmit = name.trim().length > 0 && !lookbackInvalid && !capInvalid;
 
+  // NAN-6140: a failed load of the rule or its retro-hunt state is said.
+  const loadError = ruleError ?? viewError;
+
+  usePivtPage({
+    icon: 'Search',
+    getContext: () => ({
+      pageKey: 'retro-hunt',
+      title: isNew ? 'New Retro Hunt' : `Retro Hunt · ${rule?.name ?? name}`,
+      entity: !isNew && id ? { kind: 'retro_hunt', id, name: rule?.name ?? name } : undefined,
+      facts: [
+        { label: 'mode', value: isNew ? `new (${mode})` : (rule?.mode ?? mode) },
+        { label: 'lookback', value: `${lookbackDays}d` },
+        { label: 'feeds', value: feeds.length > 0 ? feeds.slice(0, 4).join(', ') : 'all feeds' },
+        ...(!isNew ? [{ label: 'runs', value: `${runs.length} runs · ${totals.hits} hits` }] : []),
+      ],
+      data: {
+        is_new: isNew,
+        rule_id: id ?? null,
+        name: rule?.name ?? name,
+        severity: rule?.severity ?? severity,
+        mode: rule?.mode ?? mode,
+        lookback_days: lookbackDays,
+        max_indicators: maxIndicators,
+        feeds: feeds.slice(0, 15),
+        artifact_types: artifactTypes,
+        totals,
+        recent_runs: runs.slice(0, 10).map((r) => ({
+          id: r.id,
+          status: r.status,
+          indicators_hunted: r.indicators_hunted,
+          hits: r.hits,
+          started_at: r.started_at,
+        })),
+      },
+    }),
+    suggestions: isNew
+      ? ['What lookback window and indicator cap should I choose?']
+      : ['Explain these retro hunt results', 'Which runs had hits or errors?'],
+  });
+
   return (
     <div className="flex flex-col gap-4">
+      {loadError && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-md border border-destructive/40 px-3 py-2 text-[12px] text-destructive"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+          Could not load this retro-hunt: {errorMessage(loadError)}
+        </div>
+      )}
       {/* Header */}
       <div className="flex items-end justify-between gap-2">
         <div className="min-w-0">
@@ -231,7 +296,7 @@ export function RetroHunt() {
               {view?.state?.last_run_at && (
                 <>
                   <span className="font-mono text-[10.5px]">
-                    last run {new Date(view.state.last_run_at).toLocaleString()}
+                    last run {formatUTC(view.state.last_run_at)}
                   </span>
                   <span className="text-muted-foreground/60 mx-1.5">·</span>
                 </>
@@ -339,6 +404,8 @@ export function RetroHunt() {
             selected={feeds}
             onToggle={toggle(feeds, setFeeds)}
             allLabel="all feeds"
+            emptyLabel="No feeds have synced yet."
+            error={feedsError ? `Could not load feeds: ${errorMessage(feedsError)}` : null}
           />
         </Field>
 
@@ -401,7 +468,7 @@ export function RetroHunt() {
               <Term id="retro-watermark">Watermark</Term>:{' '}
               <span className="font-mono">
                 {view?.state?.watermark
-                  ? new Date(view.state.watermark).toLocaleString()
+                  ? formatUTC(view.state.watermark)
                   : 'not set (first run pending)'}
               </span>
             </div>
@@ -426,7 +493,14 @@ export function RetroHunt() {
                     </td>
                   </tr>
                 )}
-                {!viewLoading && runs.length === 0 && (
+                {runsError && (
+                  <tr>
+                    <td colSpan={6} role="alert" className="px-4 py-4 text-destructive text-[12px]">
+                      Could not load runs: {errorMessage(runsError)}
+                    </td>
+                  </tr>
+                )}
+                {!viewLoading && !runsError && runs.length === 0 && (
                   <tr>
                     <td colSpan={6} className="px-4 py-4 text-muted-foreground text-[12px]">
                       No runs yet. The rule runs on its schedule ({rule?.schedule_cron || 'cron'}).
@@ -436,7 +510,7 @@ export function RetroHunt() {
                 {runs.map((run: RetroHuntRun) => (
                   <tr key={run.id} className="border-b border-border/60 last:border-b-0 h-[26px]">
                     <td className="px-4 py-1 font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
-                      {new Date(run.started_at).toLocaleString()}
+                      {formatUTC(run.started_at)}
                     </td>
                     <td className="px-3 py-1">
                       <span

@@ -1,0 +1,24 @@
+{
+  "id": "uberagent",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "UberAgent",
+  "description": "Google SecOps [UBERAGENT] (CSV) — vast limits uberAgent endpoint process and network telemetry CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    1007,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "Timestamp,Host,User,SourceType,ProcessName,ProcessId,ParentProcessName,ProcPath,NetTargetRemoteAddress,NetTargetRemotePort,Action,DurationMs",
+    "2026-11-15T18:00:05Z,wkstn-fin-01.corp.internal,\"CORP\\a.morgan\",uberAgent:Process:ProcessStartup,powershell.exe,4412,explorer.exe,\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\",,0,START,120",
+    "2026-11-16T18:08:18Z,wkstn-eng-04.corp.internal,\"CORP\\b.patel\",uberAgent:Process:NetworkTargetPerformance,chrome.exe,6104,explorer.exe,\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\",192.0.2.14,443,CONNECT,42",
+    "2026-11-17T18:16:31Z,srv-app-02.corp.internal,\"CORP\\c.rivera\",uberAgent:Process:ProcessStartup,cmd.exe,7812,services.exe,\"C:\\Windows\\System32\\cmd.exe\",,0,START,18",
+    "2026-11-18T18:24:44Z,wkstn-hr-08.corp.internal,\"CORP\\d.kim\",uberAgent:Process:NetworkTargetPerformance,OUTLOOK.EXE,3910,explorer.exe,\"C:\\Program Files\\Microsoft Office\\root\\Office16\\OUTLOOK.EXE\",192.0.2.27,443,CONNECT,65",
+    "2026-11-19T18:32:57Z,wkstn-ops-12.corp.internal,\"CORP\\e.vance\",uberAgent:Process:ProcessStartup,mstsc.exe,5502,explorer.exe,\"C:\\Windows\\System32\\mstsc.exe\",10.15.8.21,3389,CONNECT,310",
+    "2026-11-15T18:40:11Z,srv-sql-01.corp.internal,\"NT AUTHORITY\\SYSTEM\",uberAgent:Process:ProcessStartup,sqlservr.exe,2104,services.exe,\"C:\\Program Files\\Microsoft SQL Server\\MSSQL16\\MSSQL\\Binn\\sqlservr.exe\",,0,START,480"
+  ]
+}

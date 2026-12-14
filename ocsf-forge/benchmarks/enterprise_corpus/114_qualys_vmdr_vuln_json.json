@@ -1,0 +1,22 @@
+{
+  "id": "qualys_vmdr_vuln_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Qualys Vmdr Vuln",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Qualys Vmdr Vuln [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "severity_id"
+  ],
+  "samples": [
+    "{\"HOST_ID\":900101,\"IP\":\"10.20.2.10\",\"DNS\":\"srv-web-01.corp.example.com\",\"OS\":\"Ubuntu Linux 22.04\",\"QID\":379958,\"TITLE\":\"OpenSSH Server Remote Code Execution (regreSSHion)\",\"SEVERITY\":5,\"TYPE\":\"Confirmed\",\"PORT\":22,\"PROTOCOL\":\"tcp\",\"CVE_ID\":[\"CVE-2024-6387\"],\"CVSS3_BASE\":8.1,\"TRURISK_SCORE\":920,\"FIRST_FOUND_DATETIME\":\"2026-11-20T08:00:00Z\",\"LAST_FOUND_DATETIME\":\"2026-11-28T14:22:01Z\",\"STATUS\":\"Active\",\"RESULTS\":\"OpenSSH_9.6p1 detected on port 22\"}",
+    "{\"HOST_ID\":900102,\"IP\":\"10.20.0.10\",\"DNS\":\"srv-dc-01.corp.example.com\",\"OS\":\"Windows Server 2022\",\"QID\":92145,\"TITLE\":\"Microsoft Windows Kerberos Elevation of Privilege\",\"SEVERITY\":5,\"TYPE\":\"Confirmed\",\"PORT\":88,\"PROTOCOL\":\"tcp\",\"CVE_ID\":[\"CVE-2024-43639\"],\"CVSS3_BASE\":9.8,\"TRURISK_SCORE\":965,\"FIRST_FOUND_DATETIME\":\"2026-11-25T08:00:00Z\",\"LAST_FOUND_DATETIME\":\"2026-11-28T14:22:05Z\",\"STATUS\":\"New\",\"RESULTS\":\"Missing KB5046617\"}",
+    "{\"HOST_ID\":900103,\"IP\":\"10.20.9.20\",\"DNS\":\"pg-prod-01.corp.example.com\",\"OS\":\"Red Hat Enterprise Linux 9\",\"QID\":379812,\"TITLE\":\"PostgreSQL PL/Perl Environment Variable Injection\",\"SEVERITY\":4,\"TYPE\":\"Confirmed\",\"PORT\":5432,\"PROTOCOL\":\"tcp\",\"CVE_ID\":[\"CVE-2024-10979\"],\"CVSS3_BASE\":8.8,\"TRURISK_SCORE\":840,\"FIRST_FOUND_DATETIME\":\"2026-11-22T08:00:00Z\",\"LAST_FOUND_DATETIME\":\"2026-11-28T14:22:10Z\",\"STATUS\":\"Active\",\"RESULTS\":\"PostgreSQL 16.4 detected\"}",
+    "{\"HOST_ID\":900104,\"IP\":\"10.20.3.12\",\"DNS\":\"srv-app-02.corp.example.com\",\"OS\":\"Ubuntu Linux 22.04\",\"QID\":379100,\"TITLE\":\"Apache HTTP Server Path Traversal\",\"SEVERITY\":4,\"TYPE\":\"Confirmed\",\"PORT\":443,\"PROTOCOL\":\"tcp\",\"CVE_ID\":[\"CVE-2024-38476\"],\"CVSS3_BASE\":7.5,\"TRURISK_SCORE\":780,\"FIRST_FOUND_DATETIME\":\"2026-11-18T08:00:00Z\",\"LAST_FOUND_DATETIME\":\"2026-11-28T14:22:15Z\",\"STATUS\":\"Re-Opened\",\"RESULTS\":\"Apache/2.4.58 detected\"}",
+    "{\"HOST_ID\":900105,\"IP\":\"10.20.1.15\",\"DNS\":\"wkstn-alice.corp.example.com\",\"OS\":\"Windows 11 Enterprise\",\"QID\":379510,\"TITLE\":\"Google Chrome V8 Type Confusion Vulnerability\",\"SEVERITY\":4,\"TYPE\":\"Confirmed\",\"PORT\":0,\"PROTOCOL\":\"none\",\"CVE_ID\":[\"CVE-2024-7971\"],\"CVSS3_BASE\":8.8,\"TRURISK_SCORE\":860,\"FIRST_FOUND_DATETIME\":\"2026-11-27T08:00:00Z\",\"LAST_FOUND_DATETIME\":\"2026-11-28T14:22:20Z\",\"STATUS\":\"New\",\"RESULTS\":\"Chrome 127.0.6533.119 installed\"}",
+    "{\"HOST_ID\":900106,\"IP\":\"10.20.2.15\",\"DNS\":\"fw-mgmt-01.corp.example.com\",\"OS\":\"PAN-OS 11.1\",\"QID\":731900,\"TITLE\":\"PAN-OS Management Interface Auth Bypass\",\"SEVERITY\":5,\"TYPE\":\"Confirmed\",\"PORT\":443,\"PROTOCOL\":\"tcp\",\"CVE_ID\":[\"CVE-2024-0012\"],\"CVSS3_BASE\":9.3,\"TRURISK_SCORE\":980,\"FIRST_FOUND_DATETIME\":\"2026-11-28T14:22:25Z\",\"LAST_FOUND_DATETIME\":\"2026-11-28T14:22:25Z\",\"STATUS\":\"New\",\"RESULTS\":\"Management interface exposed on 10.20.2.15:443\"}"
+  ]
+}

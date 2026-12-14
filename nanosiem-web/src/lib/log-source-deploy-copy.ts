@@ -11,8 +11,8 @@ export function deployDialogDescription(
   hasDraft: boolean,
 ): string {
   if (!activeVersion) {
-    return `Deploy "${name}" to Vector. Incoming logs matching this source type will be parsed using the current VRL.`;
+    return `Deploy "${name}" to the ingest pipeline. Incoming logs matching this source type will be parsed using the current VRL.`;
   }
-  const base = `Redeploy "${name}" to Vector using the published version (v${activeVersion}).`;
+  const base = `Redeploy "${name}" to the ingest pipeline using the published version (v${activeVersion}).`;
   return hasDraft ? `${base} Unpublished draft changes are not included; use Publish to ship them.` : base;
 }

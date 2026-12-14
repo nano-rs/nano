@@ -137,6 +137,15 @@ fn section_needs(section: Option<&str>, subquery: &str) -> bool {
 }
 
 /// A subquery future that runs only when its section needs it.
+/// Mythos f009: the anomaly feed is built from detection SIGNALS (and the
+/// open-alert counts are derived from it). A caller without `detections:view`
+/// (`scope.signals_denied()`) must not receive it, so the subquery is never
+/// run for them — the cards render empty, exactly as for a section that does
+/// not need anomalies.
+fn anomalies_visible(section: Option<&str>, scope: &ScopeSet) -> bool {
+    section_needs(section, "anomalies") && !scope.signals_denied()
+}
+
 async fn gated<F>(on: bool, future: F) -> Result<Vec<serde_json::Value>, SearchError>
 where
     F: std::future::Future<Output = Result<Vec<serde_json::Value>, SearchError>>,
@@ -1117,7 +1126,7 @@ impl SearchService {
             gated(section_needs(section, "service_health"), service_health_fut),
             gated(section_needs(section, "service_trend"), service_trend_fut),
             gated(section_needs(section, "changes"), changes_fut),
-            gated(section_needs(section, "anomalies"), anomalies_fut),
+            gated(anomalies_visible(section, scope), anomalies_fut),
         );
 
         // Propagate any transient ClickHouse failure so an upstream cache never
@@ -1821,5 +1830,34 @@ fn format_hhmm(ts: &str) -> String {
         ts[11..16].to_string()
     } else {
         ts.to_string()
+    }
+}
+
+#[cfg(test)]
+mod f009_detections_view_tests {
+    use super::*;
+
+    #[test]
+    fn f009_anomalies_need_detections_view() {
+        let denied = ScopeSet::unrestricted().with_signals_denied(true);
+        assert!(!anomalies_visible(None, &denied), "full overview drops the signal feed");
+        assert!(!anomalies_visible(Some("changes"), &denied));
+    }
+
+    #[test]
+    fn f009_detections_viewer_keeps_anomalies() {
+        let viewer = ScopeSet::unrestricted();
+        assert!(anomalies_visible(None, &viewer));
+        assert!(anomalies_visible(Some("changes"), &viewer));
+        // Sections that never needed anomalies stay off for everyone.
+        assert!(!anomalies_visible(Some("services"), &viewer));
+    }
+
+    #[test]
+    fn f009_withheld_feed_yields_no_open_alert_counts() {
+        let anomalies = build_anomalies(&[]);
+        assert!(anomalies.is_empty());
+        let open = count_open_alerts(&anomalies);
+        assert_eq!(format!("{open:?}"), format!("{:?}", CloudOverviewOpenAlerts::default()));
     }
 }

@@ -55,13 +55,14 @@ pub async fn retro(
     // scoped viewer must never read an unrestricted viewer's cached rollup,
     // and vice versa).
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
 
     // NAN-1593: dedupe page refreshes / shared-link follows through the same
     // Valkey cache regular search uses. Without this, every load re-ran the
     // full environment-wide rollup (multi-second UNION scans + host denominator).
     // NAN-1595: skip the read on an explicit refresh (CacheBypass), and stamp
     // x-nano-cache hit/age so the UI can show "cached Ns ago · refresh".
-    let cache_key = retro_cache_key(&request, &scope);
+    let cache_key = retro_cache_key(&request, &scope, caller_tenant.as_deref());
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
             if let Some(cached) = cache
@@ -76,6 +77,22 @@ pub async fn retro(
     }
 
     let start = Instant::now();
+    if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .retro_view_for_tenant(&request, &scope, caller_tenant.as_deref())
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("retro_nano_ocsf", duration_ms, result.is_ok());
+        let response = result?;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((cache_status_headers(false, None), Json(response)));
+    }
     let result = state.search.build_retro_view(request.clone(), &scope).await;
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -95,12 +112,17 @@ pub async fn retro(
 
 /// Deterministic cache key for a retro request. Excludes nothing that changes
 /// the rollup; pagination (`offset`/`limit`) and `sort` shape list/pivot pages.
-/// The viewer's effective `ScopeSet` is folded in (NAN-1801) — the scope
-/// changes the executed SQL, so it is part of result identity.
-fn retro_cache_key(request: &RetroRequest, scope: &nanosiem_core::auth::ScopeSet) -> String {
+/// The viewer's effective `ScopeSet` and tenant are folded in (NAN-1801) —
+/// the scope changes the executed scan, so it is part of result identity.
+fn retro_cache_key(
+    request: &RetroRequest,
+    scope: &nanosiem_core::auth::ScopeSet,
+    tenant_id: Option<&str>,
+) -> String {
     crate::cache::SearchResultCache::companion_key(
         "retro",
         &[
+            tenant_id.unwrap_or("").as_bytes(),
             request.query.as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),

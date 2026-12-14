@@ -1,0 +1,25 @@
+{
+  "id": "pan_firewall",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Palo Alto Networks Firewall",
+  "description": "Google SecOps [PAN_FIREWALL] (CSV + CEF + LEEF + JSON) — Palo Alto Networks PAN-OS LEEF 2.0 traffic and threat syslog events",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<14>Nov 15 10:35:01 pa-fw-01 LEEF:2.0|Palo Alto Networks|PAN-OS Syslog Integration|11.1.2|end|cat=TRAFFIC\tdevTime=Nov 15 2026 10:35:01 GMT\tsrc=10.10.4.21\tdst=198.51.100.40\tsrcPort=53412\tdstPort=443\tproto=tcp\taction=allow\tusrName=corp\\alvarez\tRule=Allow-Corp-Web\tApplication=ssl\tSourceZone=trust\tDestinationZone=untrust\ttotalBytes=14280\tbytesIn=12100\tbytesOut=2180",
+    "<14>Nov 15 10:35:22 pa-fw-01 LEEF:2.0|Palo Alto Networks|PAN-OS Syslog Integration|11.1.2|drop|cat=TRAFFIC\tdevTime=Nov 15 2026 10:35:22 GMT\tsrc=198.51.100.91\tdst=203.0.113.10\tsrcPort=49102\tdstPort=22\tproto=tcp\taction=deny\tusrName=\tRule=Deny-External-SSH\tApplication=ssh\tSourceZone=untrust\tDestinationZone=dmz\ttotalBytes=60\tbytesIn=0\tbytesOut=60",
+    "<14>Nov 15 10:36:08 pa-fw-01 LEEF:2.0|Palo Alto Networks|PAN-OS Syslog Integration|11.1.2|vulnerability|cat=THREAT\tdevTime=Nov 15 2026 10:36:08 GMT\tsrc=198.51.100.84\tdst=10.20.1.15\tsrcPort=52811\tdstPort=443\tproto=tcp\taction=reset-both\tusrName=\tRule=DMZ-IPS-Protect\tApplication=web-browsing\tSourceZone=untrust\tDestinationZone=dmz\ttotalBytes=1240\tbytesIn=240\tbytesOut=1000",
+    "<14>Nov 15 10:36:41 pa-fw-01 LEEF:2.0|Palo Alto Networks|PAN-OS Syslog Integration|11.1.2|end|cat=TRAFFIC\tdevTime=Nov 15 2026 10:36:41 GMT\tsrc=10.10.5.18\tdst=198.51.100.53\tsrcPort=59011\tdstPort=53\tproto=udp\taction=allow\tusrName=corp\\mchen\tRule=Allow-Corp-DNS\tApplication=dns\tSourceZone=trust\tDestinationZone=untrust\ttotalBytes=340\tbytesIn=212\tbytesOut=128",
+    "<14>Nov 15 10:37:15 pa-fw-01 LEEF:2.0|Palo Alto Networks|PAN-OS Syslog Integration|11.1.2|url|cat=THREAT\tdevTime=Nov 15 2026 10:37:15 GMT\tsrc=10.10.6.29\tdst=192.0.2.144\tsrcPort=51400\tdstPort=443\tproto=tcp\taction=block-url\tusrName=corp\\jdoe\tRule=URL-Block-Phishing\tApplication=ssl\tSourceZone=trust\tDestinationZone=untrust\ttotalBytes=820\tbytesIn=0\tbytesOut=820",
+    "<14>Nov 15 10:38:03 pa-fw-01 LEEF:2.0|Palo Alto Networks|PAN-OS Syslog Integration|11.1.2|end|cat=TRAFFIC\tdevTime=Nov 15 2026 10:38:03 GMT\tsrc=10.10.7.14\tdst=10.20.5.10\tsrcPort=55410\tdstPort=5432\tproto=tcp\taction=allow\tusrName=corp\\svc_etl\tRule=App-To-DB\tApplication=postgresql\tSourceZone=app\tDestinationZone=db\ttotalBytes=48200\tbytesIn=41000\tbytesOut=7200",
+    "<14>Nov 15 10:38:49 pa-fw-01 LEEF:2.0|Palo Alto Networks|PAN-OS Syslog Integration|11.1.2|spyware|cat=THREAT\tdevTime=Nov 15 2026 10:38:49 GMT\tsrc=10.10.8.44\tdst=198.51.100.175\tsrcPort=60211\tdstPort=443\tproto=tcp\taction=drop\tusrName=corp\\rjohnson\tRule=Block-C2-Traffic\tApplication=ssl\tSourceZone=trust\tDestinationZone=untrust\ttotalBytes=540\tbytesIn=0\tbytesOut=540"
+  ]
+}

@@ -216,6 +216,10 @@ def suggestions_in(message: str) -> list[str]:
 
 # ---------------------------------------------------------------- universe from a stack
 def ch_query(stack: Any, sql: str, timeout: float = 120) -> list[dict[str, Any]]:
+    if not getattr(stack, "ch_url", ""):
+        raise RuntimeError(
+            "ch_query requires ClickHouse HTTP (stack.ch_url is empty on --backend spool)"
+        )
     r = httpx.post(
         stack.ch_url,
         params={"database": "nanosiem", "default_format": "JSONEachRow", "max_execution_time": "110"},
@@ -241,19 +245,22 @@ def load_universe(stack: Any, api: Any) -> Universe:
 
     body = expect(api.get("/api/schema/fields"), 200)
     u = Universe(schema=str(body.get("schema", "")), schema_api={f["name"] for f in body.get("fields", [])})
-    u.columns = {
-        r["name"]
-        for r in ch_query(
-            stack, "SELECT name FROM system.columns WHERE database = 'nanosiem' AND table = 'ocsf_logs'"
-        )
-    }
-    u.event_paths = {
-        r["p"] for r in ch_query(stack, "SELECT DISTINCT arrayJoin(JSONAllPaths(event)) AS p FROM ocsf_logs")
-    }
-    u.unmapped_keys = {
-        r["p"]
-        for r in ch_query(stack, "SELECT DISTINCT arrayJoin(JSONAllPaths(unmapped)) AS p FROM ocsf_logs")
-    }
+    if getattr(stack, "ch_url", "") and getattr(stack, "backend", "clickhouse") != "spool":
+        u.columns = {
+            r["name"]
+            for r in ch_query(
+                stack, "SELECT name FROM system.columns WHERE database = 'nanosiem' AND table = 'ocsf_logs'"
+            )
+        }
+        u.event_paths = {
+            r["p"] for r in ch_query(stack, "SELECT DISTINCT arrayJoin(JSONAllPaths(event)) AS p FROM ocsf_logs")
+        }
+        u.unmapped_keys = {
+            r["p"]
+            for r in ch_query(stack, "SELECT DISTINCT arrayJoin(JSONAllPaths(unmapped)) AS p FROM ocsf_logs")
+        }
+    else:
+        u.columns = set(u.schema_api)
     udm = api.get("/api/udm/fields")
     if udm.status_code == 200:
         for f in udm.json().get("fields", []):

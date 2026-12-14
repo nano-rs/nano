@@ -1,0 +1,23 @@
+{
+  "id": "ubiquiti_unifi_firewall_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Ubiquiti Unifi Firewall",
+  "description": "Enterprise firewalls ngfw network telemetry (KV) for Ubiquiti Unifi Firewall [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<4>Nov 28 14:22:01 udm-pro-01 kernel: [LAN_OUT-2000-A]IN=br0 OUT=eth8 MAC=00:11:22:33:44:01:00:11:22:33:44:55:08:00 SRC=10.20.1.15 DST=198.51.100.44 LEN=60 TOS=0x00 PREC=0x00 TTL=63 ID=41201 DF PROTO=TCP SPT=51422 DPT=443 WINDOW=64240 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:05 udm-pro-01 kernel: [WAN_IN-D-default]IN=eth8 OUT=br20 MAC=aa:bb:cc:dd:ee:01:aa:bb:cc:dd:ee:02:08:00 SRC=203.0.113.77 DST=198.51.100.10 LEN=60 TOS=0x00 PREC=0x00 TTL=52 ID=51202 DF PROTO=TCP SPT=44100 DPT=22 WINDOW=29200 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:10 udm-pro-01 kernel: [LAN_IN-2004-D]IN=br0 OUT=br90 MAC=00:11:22:33:44:01:00:11:22:33:44:88:08:00 SRC=10.20.5.33 DST=10.20.9.5 LEN=52 TOS=0x00 PREC=0x00 TTL=127 ID=61203 DF PROTO=TCP SPT=49880 DPT=445 WINDOW=65535 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:15 udm-pro-01 kernel: [LAN_OUT-2001-A]IN=br0 OUT=eth8 MAC=00:11:22:33:44:01:00:11:22:33:44:77:08:00 SRC=10.20.1.18 DST=192.0.2.53 LEN=74 TOS=0x00 PREC=0x00 TTL=63 ID=71204 DF PROTO=UDP SPT=53011 DPT=53 LEN=54",
+    "<4>Nov 28 14:22:20 udm-pro-01 kernel: [WAN_LOCAL-D-default]IN=eth8 OUT= MAC=aa:bb:cc:dd:ee:01:aa:bb:cc:dd:ee:03:08:00 SRC=192.0.2.88 DST=198.51.100.1 LEN=44 TOS=0x00 PREC=0x00 TTL=48 ID=81205 PROTO=TCP SPT=60112 DPT=3389 WINDOW=1024 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:25 udm-pro-01 kernel: [GUEST_IN-3001-D]IN=br40 OUT=br0 MAC=00:11:22:33:44:04:00:11:22:33:44:99:08:00 SRC=172.16.40.18 DST=10.20.0.10 LEN=60 TOS=0x00 PREC=0x00 TTL=63 ID=91206 DF PROTO=TCP SPT=55810 DPT=389 WINDOW=65535 RES=0x00 SYN URGP=0",
+    "<4>Nov 28 14:22:30 udm-pro-01 kernel: [LAN_OUT-2000-A]IN=br0 OUT=eth8 MAC=00:11:22:33:44:01:00:11:22:33:44:66:08:00 SRC=10.20.1.25 DST=198.51.100.88 LEN=60 TOS=0x00 PREC=0x00 TTL=63 ID=11207 DF PROTO=TCP SPT=55210 DPT=8443 WINDOW=64240 RES=0x00 SYN URGP=0"
+  ]
+}

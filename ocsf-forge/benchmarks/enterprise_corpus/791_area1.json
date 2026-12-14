@@ -1,0 +1,25 @@
+{
+  "id": "area1",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Area1 Security",
+  "description": "Google SecOps [AREA1] (JSON) — Cloudflare Area 1 Email Security JSON detection and disposition events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"alert_id\":\"a1-99001\",\"ts\":\"2026-11-15T08:15:00Z\",\"final_disposition\":\"MALICIOUS\",\"disposition_reasons\":[\"BEC\",\"SpoofedDomain\"],\"from\":\"partner@vendor-co.example\",\"envelope_from\":\"bounce-0@relay.example\",\"to\":[\"alice@corp.example\"],\"subject\":\"Q4 Financial Review\",\"message_id\":\"<a1-msg-99001@relay.example>\",\"sender_ip\":\"203.0.113.10\",\"spf\":\"FAIL\",\"dkim\":\"FAIL\",\"action\":\"QUARANTINE\"}",
+    "{\"alert_id\":\"a1-99002\",\"ts\":\"2026-11-15T08:19:00Z\",\"final_disposition\":\"SUSPICIOUS\",\"disposition_reasons\":[\"NewDomain\"],\"from\":\"ceo-urgent@spoof-mail.example\",\"envelope_from\":\"bounce-1@relay.example\",\"to\":[\"bob@corp.example\"],\"subject\":\"Urgent Wire Transfer Request\",\"message_id\":\"<a1-msg-99002@relay.example>\",\"sender_ip\":\"203.0.113.24\",\"spf\":\"PASS\",\"dkim\":\"FAIL\",\"action\":\"TAG_SUBJECT\"}",
+    "{\"alert_id\":\"a1-99003\",\"ts\":\"2026-11-15T08:23:00Z\",\"final_disposition\":\"SPAM\",\"disposition_reasons\":[\"BulkSender\"],\"from\":\"billing@invoice-portal.example\",\"envelope_from\":\"bounce-2@relay.example\",\"to\":[\"carol@corp.example\"],\"subject\":\"Invoice #44210 Overdue\",\"message_id\":\"<a1-msg-99003@relay.example>\",\"sender_ip\":\"203.0.113.38\",\"spf\":\"PASS\",\"dkim\":\"PASS\",\"action\":\"JUNK\"}",
+    "{\"alert_id\":\"a1-99004\",\"ts\":\"2026-11-15T08:27:00Z\",\"final_disposition\":\"MALICIOUS\",\"disposition_reasons\":[\"CredentialPhish\"],\"from\":\"hr-alerts@benefits-hub.example\",\"envelope_from\":\"bounce-3@relay.example\",\"to\":[\"dave@corp.example\"],\"subject\":\"Updated Benefits Enrollment\",\"message_id\":\"<a1-msg-99004@relay.example>\",\"sender_ip\":\"203.0.113.52\",\"spf\":\"FAIL\",\"dkim\":\"FAIL\",\"action\":\"QUARANTINE\"}",
+    "{\"alert_id\":\"a1-99005\",\"ts\":\"2026-11-15T08:31:00Z\",\"final_disposition\":\"BULK\",\"disposition_reasons\":[\"Newsletter\"],\"from\":\"pm@client-org.example\",\"envelope_from\":\"bounce-4@relay.example\",\"to\":[\"eve@corp.example\"],\"subject\":\"Project Roadmap Sync\",\"message_id\":\"<a1-msg-99005@relay.example>\",\"sender_ip\":\"192.0.2.15\",\"spf\":\"PASS\",\"dkim\":\"PASS\",\"action\":\"DELIVER\"}",
+    "{\"alert_id\":\"a1-99006\",\"ts\":\"2026-11-15T08:35:00Z\",\"final_disposition\":\"MALICIOUS\",\"disposition_reasons\":[\"MaliciousLink\"],\"from\":\"updates@saas-notify.example\",\"envelope_from\":\"bounce-5@relay.example\",\"to\":[\"frank@corp.example\"],\"subject\":\"Security Patch Notice\",\"message_id\":\"<a1-msg-99006@relay.example>\",\"sender_ip\":\"192.0.2.44\",\"spf\":\"SOFTFAIL\",\"dkim\":\"FAIL\",\"action\":\"QUARANTINE\"}",
+    "{\"alert_id\":\"a1-99007\",\"ts\":\"2026-11-15T08:39:00Z\",\"final_disposition\":\"NONE\",\"disposition_reasons\":[\"Clean\"],\"from\":\"counsel@law-firm.example\",\"envelope_from\":\"bounce-6@relay.example\",\"to\":[\"grace@corp.example\"],\"subject\":\"Signed Vendor NDA\",\"message_id\":\"<a1-msg-99007@relay.example>\",\"sender_ip\":\"198.51.100.88\",\"spf\":\"PASS\",\"dkim\":\"PASS\",\"action\":\"DELIVER\"}"
+  ]
+}

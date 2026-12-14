@@ -74,16 +74,15 @@ pub async fn get_cloud_dossier(
     // gate) ONCE, before the cache lookup — it changes the executed SQL, so it
     // is part of result identity and MUST be folded into the cache key.
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
 
     // NAN-1593: the cloud principal dossier fires on every load / shared-link
-    // follow and runs many parallel ClickHouse aggregates — cache it through
-    // the same Valkey layer. Every narrowing facet vec is applied to each
-    // subquery, so they all change the result and MUST be part of the key
-    // alongside the principal / account / provider scope, the time range, and
-    // the caller's effective source scope.
+    // follow and runs many parallel aggregates — cache it through the same
+    // Valkey layer. Every narrowing facet vec + tenant is folded into the key.
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "cdossier",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.principal.as_bytes(),
             request.account.as_deref().unwrap_or("").as_bytes(),
             request.provider.as_deref().unwrap_or("").as_bytes(),
@@ -118,6 +117,38 @@ pub async fn get_cloud_dossier(
     }
 
     let start = Instant::now();
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let facets = nanosiem_core::search::CloudDossierFacetFilters {
+            services: request.services,
+            regions: request.regions,
+            accounts: request.accounts,
+            resource_types: request.resource_types,
+            change_types: request.change_types,
+        };
+        let result = nano
+            .cloud_dossier_for_tenant(
+                &request.principal,
+                request.account.as_deref(),
+                request.provider.as_deref(),
+                &facets,
+                &request.time_range,
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("cloud_dossier_nano_ocsf", duration_ms, result.is_ok());
+        let response = result?;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
+    }
 
     let time_range =
         nanosiem_core::query::TimeRange::new(request.time_range.start, request.time_range.end);

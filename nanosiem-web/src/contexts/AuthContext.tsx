@@ -75,7 +75,8 @@ export interface AuthState {
 export interface AuthContextType extends AuthState {
   permissions: string[];
   isDemoUser: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  /** Resolves to how the attempt ended; rejects on bad credentials / errors. */
+  login: (email: string, password: string) => Promise<LoginOutcome>;
   loginAsDemo: (displayName?: string) => Promise<void>;
   claimDemoToken: (token: string) => Promise<void>;
   loginWithOidc: (providerSlug: string, currentPath?: string) => Promise<void>;
@@ -172,15 +173,26 @@ function isValidReturnPath(path: string): boolean {
   return true;
 }
 
+/** True for `/login` itself (with or without a query, fragment or trailing slash). */
+function isLoginPath(path: string): boolean {
+  const pathname = path.split(/[?#]/, 1)[0].replace(/\/+$/, '');
+  return pathname.toLowerCase() === '/login';
+}
+
 /**
- * Sanitizes a return path, returning '/' if invalid
+ * Sanitizes a post-login return path, returning '/' if it is not a safe
+ * in-app path. Rejects protocol-relative (`//host`, `/\host`) and other
+ * off-origin forms, and `/login` itself (returning there would loop).
  */
-function sanitizeReturnPath(path: string | undefined): string {
-  if (!path || !isValidReturnPath(path)) {
+export function sanitizeReturnPath(path: string | undefined | null): string {
+  if (!path || !isValidReturnPath(path) || isLoginPath(path)) {
     return '/';
   }
   return path;
 }
+
+/** What a password `login()` call ended in. */
+export type LoginOutcome = 'authenticated' | 'mfa' | 'mfa_setup';
 
 // ============================================================================
 // API Functions
@@ -495,7 +507,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, [refreshAuth, handleAuthFailure]);
 
   // Login with email and password (may return MFA challenge)
-  const login = useCallback(async (email: string, password: string): Promise<void> => {
+  const login = useCallback(async (email: string, password: string): Promise<LoginOutcome> => {
     setState(prev => ({ ...prev, isLoading: true, error: null }));
     setMfaPending(false);
     setMfaSetupPending(false);
@@ -513,7 +525,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
         setChallengeToken(response.challenge_token as string);
         setMfaPending(true);
         setState(prev => ({ ...prev, isLoading: false, error: null }));
-        return; // Don't navigate — Login page will show MFA form
+        return 'mfa'; // Don't navigate — Login page will show MFA form
       }
 
       // Check if MFA setup is required (admin-enforced)
@@ -521,7 +533,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
         setChallengeToken(response.challenge_token as string);
         setMfaSetupPending(true);
         setState(prev => ({ ...prev, isLoading: false, error: null }));
-        return; // Don't navigate — Login page will redirect to MFA setup
+        return 'mfa_setup'; // Don't navigate — Login page will redirect to MFA setup
       }
 
       // Normal login success
@@ -539,6 +551,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       });
 
       scheduleTokenRefresh(authResponse.tokens.expires_in);
+      return 'authenticated';
     } catch (error) {
       const message = error instanceof AuthError
         ? error.message
@@ -679,7 +692,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     try {
       const redirectUri = `${window.location.origin}/auth/callback/${providerSlug}`;
       // Sanitize returnTo to prevent open redirect attacks
-      const returnTo = sanitizeReturnPath(currentPath !== '/login' ? currentPath : undefined);
+      const returnTo = sanitizeReturnPath(currentPath);
 
       const response = await apiRequest<{
         url: string;

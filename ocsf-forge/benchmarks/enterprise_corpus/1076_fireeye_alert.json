@@ -1,0 +1,25 @@
+{
+  "id": "fireeye_alert",
+  "category": "gsec_w9_security_infra",
+  "vendor": "FireEye",
+  "description": "Google SecOps [FIREEYE_ALERT] (SYSLOG + JSON, JSON, KV, SYSLOG) — FireEye / Trellix NX/EX/FX security detection alert JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"product\":\"Web MPS\",\"version\":\"9.1.4\",\"appliance\":\"fe-nx01.corp.internal\",\"msg\":\"concise\",\"alert\":{\"id\":99410,\"name\":\"malware-callback\",\"severity\":\"crit\",\"occurred\":\"2026-11-15T21:00:05Z\",\"action\":\"notified\",\"src\":{\"ip\":\"10.12.4.15\",\"port\":51200,\"host\":\"wkstn-corp-01.corp.internal\"},\"dst\":{\"ip\":\"192.0.2.48\",\"port\":443},\"explanation\":{\"malwareDetected\":{\"malware\":[{\"name\":\"Trojan.CobaltStrike.Beacon\",\"md5sum\":\"465afc4cd644c737ed1e2c44bd5446a2\",\"sid\":8001201}]}}}}",
+    "{\"product\":\"Web MPS\",\"version\":\"9.1.4\",\"appliance\":\"fe-nx01.corp.internal\",\"msg\":\"concise\",\"alert\":{\"id\":99411,\"name\":\"infection-match\",\"severity\":\"majr\",\"occurred\":\"2026-11-16T21:12:18Z\",\"action\":\"blocked\",\"src\":{\"ip\":\"10.12.4.28\",\"port\":51201,\"host\":\"wkstn-corp-02.corp.internal\"},\"dst\":{\"ip\":\"192.0.2.63\",\"port\":80},\"explanation\":{\"malwareDetected\":{\"malware\":[{\"name\":\"Exploit.PDF.Dropper\",\"md5sum\":\"823a84453e8b6aaf7859c2c236ebe8d9\",\"sid\":8001202}]}}}}",
+    "{\"product\":\"Email MPS\",\"version\":\"9.1.4\",\"appliance\":\"fe-nx01.corp.internal\",\"msg\":\"concise\",\"alert\":{\"id\":99412,\"name\":\"malware-object\",\"severity\":\"crit\",\"occurred\":\"2026-11-17T21:24:31Z\",\"action\":\"quarantined\",\"src\":{\"ip\":\"10.15.8.21\",\"port\":51202,\"host\":\"wkstn-corp-03.corp.internal\"},\"dst\":{\"ip\":\"192.0.2.77\",\"port\":25},\"explanation\":{\"malwareDetected\":{\"malware\":[{\"name\":\"Malware.Binary.Emotet\",\"md5sum\":\"d5615d37703fcf3c826ab763215c7de0\",\"sid\":8001203}]}}}}",
+    "{\"product\":\"Web MPS\",\"version\":\"9.1.4\",\"appliance\":\"fe-nx01.corp.internal\",\"msg\":\"concise\",\"alert\":{\"id\":99413,\"name\":\"domain-match\",\"severity\":\"majr\",\"occurred\":\"2026-11-18T21:36:44Z\",\"action\":\"notified\",\"src\":{\"ip\":\"10.18.2.44\",\"port\":51203,\"host\":\"wkstn-corp-04.corp.internal\"},\"dst\":{\"ip\":\"192.0.2.91\",\"port\":53},\"explanation\":{\"malwareDetected\":{\"malware\":[{\"name\":\"DNS.C2.Tunnel\",\"md5sum\":\"2bafdd463143b991dc54a93a30e5b066\",\"sid\":8001204}]}}}}",
+    "{\"product\":\"File MPS\",\"version\":\"9.1.4\",\"appliance\":\"fe-nx01.corp.internal\",\"msg\":\"concise\",\"alert\":{\"id\":99414,\"name\":\"malware-object\",\"severity\":\"crit\",\"occurred\":\"2026-11-19T21:48:57Z\",\"action\":\"blocked\",\"src\":{\"ip\":\"10.22.5.14\",\"port\":51204,\"host\":\"wkstn-corp-05.corp.internal\"},\"dst\":{\"ip\":\"192.0.2.104\",\"port\":445},\"explanation\":{\"malwareDetected\":{\"malware\":[{\"name\":\"Ransom.LockBit.Payload\",\"md5sum\":\"0e11f76c29e9db7d81d4224b86d0d219\",\"sid\":8001205}]}}}}",
+    "{\"product\":\"Web MPS\",\"version\":\"9.1.4\",\"appliance\":\"fe-nx01.corp.internal\",\"msg\":\"concise\",\"alert\":{\"id\":99415,\"name\":\"ips-event\",\"severity\":\"minr\",\"occurred\":\"2026-11-15T21:01:11Z\",\"action\":\"blocked\",\"src\":{\"ip\":\"10.28.4.19\",\"port\":51205,\"host\":\"wkstn-corp-06.corp.internal\"},\"dst\":{\"ip\":\"192.0.2.118\",\"port\":443},\"explanation\":{\"malwareDetected\":{\"malware\":[{\"name\":\"IPS.HTTP.PathTraversal\",\"md5sum\":\"d2fdb1c1f877ef0704fdb9937841c51e\",\"sid\":8001206}]}}}}",
+    "{\"product\":\"Email MPS\",\"version\":\"9.1.4\",\"appliance\":\"fe-nx01.corp.internal\",\"msg\":\"concise\",\"alert\":{\"id\":99416,\"name\":\"riskware-object\",\"severity\":\"minr\",\"occurred\":\"2026-11-16T21:13:24Z\",\"action\":\"notified\",\"src\":{\"ip\":\"10.30.1.22\",\"port\":51206,\"host\":\"wkstn-corp-07.corp.internal\"},\"dst\":{\"ip\":\"192.0.2.131\",\"port\":25},\"explanation\":{\"malwareDetected\":{\"malware\":[{\"name\":\"Phish.Credential.Harvest\",\"md5sum\":\"667faab498072f3911c22b3cc14bc1f7\",\"sid\":8001207}]}}}}"
+  ]
+}

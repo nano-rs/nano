@@ -60,6 +60,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover';
 import { useAuth } from '@/contexts/AuthContext';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { isPlaceholderDimensionDetail } from '@/lib/siem-health-placeholders';
 import { api } from '@/lib/api';
@@ -73,6 +74,7 @@ import type {
 } from '@/lib/api/siem-health';
 import { cn } from '@/lib/utils';
 import { formatBytes, formatUTCShort } from '@/lib/date-utils';
+import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 import { isSuppressibleFinding } from '@/lib/siem-health-findings';
 import { watchdogReplicaState } from '@/lib/siemHealthWatchdog';
 import { Term } from '@/components/ui/term';
@@ -85,10 +87,10 @@ type Tone = 'critical' | 'high' | 'medium' | 'good' | 'fg' | 'fg-2' | 'fg-3';
 type StageStatus = 'down' | 'degraded' | 'idle' | 'ok' | 'unknown';
 
 const TONE_FG: Record<Tone, string> = {
-  critical: 'text-red-400',
-  high: 'text-amber-400',
-  medium: 'text-yellow-400',
-  good: 'text-emerald-400',
+  critical: 'text-red-700 dark:text-red-400',
+  high: 'text-amber-700 dark:text-amber-400',
+  medium: 'text-amber-700 dark:text-yellow-400',
+  good: 'text-emerald-700 dark:text-emerald-400',
   fg: 'text-foreground',
   'fg-2': 'text-muted-foreground',
   'fg-3': 'text-muted-foreground/70',
@@ -305,7 +307,7 @@ function ScoreDial({
 }
 
 const PROSE_CLASSES =
-  'prose prose-sm prose-invert max-w-none text-[12.5px] leading-[1.55] [&_h1]:text-[13px] [&_h2]:text-[12.5px] [&_h3]:text-[12px] [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-2 [&_li]:my-0.5';
+  'prose prose-sm dark:prose-invert max-w-none text-[12.5px] leading-[1.55] [&_h1]:text-[13px] [&_h2]:text-[12.5px] [&_h3]:text-[12px] [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul]:my-2 [&_li]:my-0.5';
 
 /* ============================================================================
    STAGE MODEL — derived from API report
@@ -1078,7 +1080,7 @@ function IngestionDetail({
           ...(ii.upgrade_transient_errors ?? []).map((e) => ({
             key: `upgrade-transient-${e.name}`,
             label: `${e.name} during the upgrade (not scored)`,
-            value: `${e.count.toLocaleString()} while the upgrade restarted services, last at ${new Date(e.last_at).toISOString().slice(11, 19)} UTC; none since`,
+            value: `${e.count.toLocaleString()} while the upgrade restarted services, last at ${formatUTCShort(e.last_at)}; none since`,
             bad: false,
           })),
           {
@@ -1126,13 +1128,13 @@ function IngestionDetail({
         ]
       : [];
   // NAN-4954: security-critical audit events recorded in PostgreSQL but not
-  // yet in ClickHouse, and inline ClickHouse audit-write failures. PG-backed,
-  // so it reports even while ClickHouse is the thing failing.
+  // yet in nanostore, and inline nanostore audit-write failures. PG-backed,
+  // so it reports even while event storage is failing.
   if (audit) {
     integrityRows.push(
       {
         key: 'audit-backlog',
-        label: 'Security audit events awaiting ClickHouse',
+        label: 'Security audit events awaiting nanostore',
         value:
           audit.overdue > 0
             ? `${audit.overdue.toLocaleString()} · oldest ${Math.floor((audit.oldest_pending_age_secs ?? 0) / 60)} min`
@@ -1213,7 +1215,7 @@ function IngestionDetail({
                 <span
                   className={cn(
                     'max-w-[360px] truncate text-right font-mono text-[11px] tabular-nums',
-                    row.bad ? 'text-red-400' : 'text-muted-foreground',
+                    row.bad ? 'text-red-700 dark:text-red-400' : 'text-muted-foreground',
                   )}
                   title={row.value}
                 >
@@ -1226,7 +1228,7 @@ function IngestionDetail({
                 <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
                   last flush exception
                 </div>
-                <div className="break-all font-mono text-[11px] text-red-400">
+                <div className="break-all font-mono text-[11px] text-red-700 dark:text-red-400">
                   {ii.last_async_insert_error}
                 </div>
               </div>
@@ -1239,7 +1241,7 @@ function IngestionDetail({
           title="Dictionary memory"
           subtitle={
             dictPct !== null
-              ? `${formatBytes(dictTotal)} of ${formatBytes(dictLimit)} ClickHouse limit · ${dictPct}%${dictWarn ? ' · a reload needs this much free again' : ''}`
+              ? `${formatBytes(dictTotal)} of ${formatBytes(dictLimit)} storage limit · ${dictPct}%${dictWarn ? ' · a reload needs this much free again' : ''}`
               : `${formatBytes(dictTotal)} resident`
           }
         >
@@ -1270,13 +1272,16 @@ function IngestionDetail({
       {metrics.silent_sources.length > 0 && (
         <SubPanel
           title={<Term id="silent-source">Silent sources</Term>}
-          subtitle={`${metrics.silent_sources.length} fell silent in last 24h`}
+          subtitle={`${metrics.silent_sources.length} unexpectedly silent`}
         >
           <div className="divide-y divide-border">
-            {metrics.silent_sources.map((src) => (
+            {metrics.silent_sources.map((src) => {
+              const sv = metrics.source_volumes.find((v) => v.source_type === src);
+              return (
               <div
                 key={src}
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
+                title={sv?.baseline?.assessment}
               >
                 <span
                   className="h-[6px] w-[6px] shrink-0 rounded-full"
@@ -1289,7 +1294,8 @@ function IngestionDetail({
                   silent
                 </span>
               </div>
-            ))}
+              );
+            })}
           </div>
         </SubPanel>
       )}
@@ -1303,7 +1309,23 @@ function IngestionDetail({
             {[...metrics.source_volumes]
               .sort((a, b) => b.count_24h - a.count_24h)
               .slice(0, 12)
-              .map((sv) => (
+              .map((sv) => {
+                const useMedian = Boolean(sv.baseline && sv.baseline.median_daily > 0);
+                const displayDeltaPct = useMedian && sv.baseline
+                  ? ((sv.count_24h - sv.baseline.median_daily) / sv.baseline.median_daily) * 100
+                  : sv.change_pct;
+                const deltaColor = sv.baseline
+                  ? sv.baseline.unexpectedly_silent || sv.baseline.anomalous_drop
+                    ? 'text-red-700 dark:text-red-400'
+                    : displayDeltaPct > 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-muted-foreground'
+                  : displayDeltaPct < 0
+                    ? 'text-red-700 dark:text-red-400'
+                    : displayDeltaPct > 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-muted-foreground';
+                return (
               <div
                 key={sv.source_type}
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
@@ -1311,37 +1333,60 @@ function IngestionDetail({
                 <span
                   className="h-[6px] w-[6px] shrink-0 rounded-full"
                   style={{
-                    background:
-                      sv.change_pct < -50
+                    background: sv.baseline
+                      ? sv.baseline.unexpectedly_silent
+                        ? TONE_DOT.critical
+                        : sv.baseline.anomalous_drop
+                          ? TONE_DOT.high
+                          : TONE_DOT.good
+                      : sv.change_pct < -50
                         ? TONE_DOT.critical
                         : sv.change_pct < -10
                           ? TONE_DOT.high
                           : TONE_DOT.good,
                   }}
+                  title={sv.baseline?.assessment}
                 />
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {sv.source_type}
                 </span>
+                {sv.baseline && sv.baseline.cadence !== 'steady' && (
+                  <span
+                    className="rounded bg-foreground/5 px-1.5 py-px font-mono text-[10px] uppercase tracking-[0.06em] text-muted-foreground"
+                    title={sv.baseline.assessment}
+                  >
+                    {sv.baseline.cadence === 'low_volume'
+                      ? 'low-vol'
+                      : sv.baseline.cadence}
+                  </span>
+                )}
                 <span className="w-[100px] text-right font-mono text-[11px] tabular-nums text-muted-foreground">
                   {sv.count_24h.toLocaleString()}
                 </span>
-                <span className="w-[100px] text-right font-mono text-[11px] tabular-nums text-muted-foreground/60">
-                  prior {sv.count_prior_24h.toLocaleString()}
+                <span
+                  className="w-[110px] text-right font-mono text-[11px] tabular-nums text-muted-foreground/60"
+                  title={sv.baseline?.assessment}
+                >
+                  {useMedian && sv.baseline
+                    ? `med ${sv.baseline.median_daily.toLocaleString()}/d`
+                    : `prior ${sv.count_prior_24h.toLocaleString()}`}
                 </span>
                 <span
                   className={cn(
                     'w-[60px] text-right font-mono text-[11px] tabular-nums',
-                    sv.change_pct < 0
-                      ? 'text-red-400'
-                      : sv.change_pct > 0
-                        ? 'text-emerald-400'
-                        : 'text-muted-foreground',
+                    deltaColor,
                   )}
+                  title={
+                    useMedian
+                      ? 'vs trailing daily median'
+                      : 'vs prior 24h'
+                  }
                 >
-                  {signed(Math.round(sv.change_pct))}
+                  {signed(Math.round(displayDeltaPct))}
                 </span>
               </div>
-            ))}
+                );
+              })}
           </div>
         </SubPanel>
       )}
@@ -1395,7 +1440,8 @@ function ParsingDetail({
             tone: coverageTone(avgIp),
           },
           {
-            label: 'High-ext sources',
+            // OCSF has no `ext` column: vendor fields land in `unmapped.*`.
+            label: schemaMap.isOcsf ? 'High-unmapped sources' : 'High-ext sources',
             value: `${metrics.high_ext_sources.length}`,
             tone:
               metrics.high_ext_sources.length > 0 ? 'high' : 'good',
@@ -1451,6 +1497,14 @@ function DetectionDetail({
     (acc, a) => acc + a.count,
     0,
   );
+  const hasAlertingRules = metrics.rules_by_mode.some(
+    (r) => r.mode.toLowerCase() === 'alerting' && r.count > 0,
+  );
+  const alertingNoisyCount = metrics.noisy_rules.filter((r) =>
+    r.mode
+      ? r.mode.toLowerCase() === 'alerting'
+      : hasAlertingRules || metrics.rules_by_mode.length === 0,
+  ).length;
   return (
     <>
       <MetricsGrid
@@ -1468,7 +1522,12 @@ function DetectionDetail({
           {
             label: 'Noisy rules',
             value: `${metrics.noisy_rules.length}`,
-            tone: metrics.noisy_rules.length > 0 ? 'high' : 'good',
+            tone:
+              alertingNoisyCount > 0
+                ? 'high'
+                : metrics.noisy_rules.length > 0
+                  ? 'fg'
+                  : 'good',
           },
           {
             label: 'Alerts / 24h',
@@ -1536,7 +1595,11 @@ function DetectionDetail({
       {metrics.noisy_rules.length > 0 && (
         <SubPanel
           title={<Term id="noisy-rule">Noisy rules</Term>}
-          subtitle={`${metrics.noisy_rules.length} firing heavily`}
+          subtitle={
+            alertingNoisyCount === metrics.noisy_rules.length
+              ? `${metrics.noisy_rules.length} firing heavily`
+              : `${alertingNoisyCount} alerting · ${metrics.noisy_rules.length - alertingNoisyCount} live signal-only`
+          }
         >
           <div className="divide-y divide-border">
             {metrics.noisy_rules.slice(0, 10).map((r) => (
@@ -1548,6 +1611,18 @@ function DetectionDetail({
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {r.rule_name}
                 </span>
+                {r.mode && (
+                  <span
+                    className="rounded bg-foreground/5 px-1.5 py-px font-mono text-[10px] uppercase tracking-[0.06em] text-muted-foreground"
+                    title={
+                      r.mode.toLowerCase() === 'live'
+                        ? 'Live signal-only rule (does not generate alerts or dock detection score)'
+                        : 'Alerting rule'
+                    }
+                  >
+                    {r.mode}
+                  </span>
+                )}
                 <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                   {r.matches_24h.toLocaleString()} matches/24h
                 </span>
@@ -1770,9 +1845,9 @@ function MetricsGrid({ items }: { items: MetricSpec[] }) {
               className={cn(
                 'mt-1 font-mono text-[10.5px]',
                 m.delta < 0
-                  ? 'text-red-400'
+                  ? 'text-red-700 dark:text-red-400'
                   : m.delta > 0
-                    ? 'text-emerald-400'
+                    ? 'text-emerald-700 dark:text-emerald-400'
                     : 'text-muted-foreground',
               )}
             >
@@ -1829,9 +1904,10 @@ const DISK_TONE: Record<DiskHealthReport['status'], Tone> = {
 };
 
 const DISK_COMPONENT_LABEL: Record<DiskHealthReport['volumes'][number]['component'], string> = {
-  clickhouse: 'ClickHouse',
+  clickhouse: 'nano/spool',
+  nanostore: 'nano/spool',
   postgres: 'PostgreSQL',
-  vector_buffer: 'Vector buffers',
+  vector_buffer: 'Ingest buffers',
 };
 
 /** `45m`, `7h`, `3d`: the dense form of the server's forecast. */
@@ -1941,7 +2017,7 @@ export function SiemHealth() {
     </div>
   ) : null;
 
-  const { data: report, isLoading } = useQuery({
+  const { data: report, isLoading, error: reportError, refetch: refetchReport, isRefetching: reportRefetching } = useQuery({
     queryKey: ['siem-health', 'latest'],
     queryFn: () => api.getSiemHealthLatest(),
     retry: false,
@@ -2021,6 +2097,77 @@ export function SiemHealth() {
   const activeStageView =
     stages.find((s) => s.id === activeStage) ?? stages[0];
 
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ stage: StageId }>({
+        name: 'health.select_stage',
+        description: 'Focus a specific pipeline health stage (ingestion, parsing, enrichment, detection, alerting).',
+        params: {
+          stage: {
+            type: 'enum',
+            description: 'Pipeline health stage',
+            required: true,
+            values: ['ingestion', 'parsing', 'enrichment', 'detection', 'alerting'],
+          },
+        },
+        permission: 'settings:system',
+        mutates: false,
+        run: async (p) => {
+          setActiveStage(p.stage);
+          return { summary: `Focused ${p.stage} health stage` };
+        },
+      }),
+    ],
+    [],
+  );
+
+  usePivtPage({
+    icon: 'AlertTriangle',
+    getContext: () => ({
+      pageKey: 'health',
+      title: 'Platform Health',
+      facts: [
+        { label: 'overall', value: report ? `${report.overall_score}/100 (${overallStatus})` : 'no report' },
+        { label: 'stage', value: activeStage },
+        ...(report
+          ? [
+              { label: 'recommendations', value: String(report.recommendations.filter((r) => !suppressedTitles.has(r.title)).length) },
+              { label: 'generated', value: formatUTCShort(report.created_at) },
+            ]
+          : []),
+      ],
+      data: report
+        ? {
+            overall_score: report.overall_score,
+            overall_status: overallStatus,
+            active_stage: activeStage,
+            scores: {
+              ingestion: report.ingestion_score ?? null,
+              parsing: report.parsing_score ?? null,
+              enrichment: report.enrichment_score ?? null,
+              detection: report.detection_score ?? null,
+              alerting: report.alerting_score ?? null,
+            },
+            summary: report.summary ? report.summary.slice(0, 500) : null,
+            recommendations: report.recommendations
+              .filter((r) => !suppressedTitles.has(r.title))
+              .slice(0, 10)
+              .map((r) => ({
+                priority: r.priority,
+                title: r.title,
+                description: r.description ? r.description.slice(0, 200) : null,
+              })),
+            silent_sources: (report.metrics?.ingestion?.silent_sources ?? []).slice(0, 10),
+          }
+        : { active_stage: activeStage, has_report: false },
+    }),
+    actions: pivtActions,
+    suggestions: [
+      "What's driving the current health warnings?",
+      'Summarize the top ingestion and parsing issues to fix first',
+    ],
+  });
+
   /* ---- Loading ---- */
   if (isLoading) {
     return (
@@ -2037,6 +2184,31 @@ export function SiemHealth() {
           <RefreshCw className="h-5 w-5 animate-spin text-muted-foreground" />
         </div>
         <SystemHealthEventsPanel />
+      </div>
+    );
+  }
+
+  /* ---- Load failed (403 / 500): not "no report yet" ---- */
+  if (reportError) {
+    return (
+      <div className="flex flex-col px-6 pt-5 pb-6">
+        <div className="flex items-end gap-3">
+          <div className="min-w-0">
+            <Eyebrow icon={HeartPulse}>SIEM health</Eyebrow>
+            <h1 className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
+              Health report unavailable
+            </h1>
+          </div>
+        </div>
+        <LoadErrorBanner
+          className="mt-4"
+          what="the latest health report"
+          error={reportError}
+          onRetry={() => void refetchReport()}
+          retrying={reportRefetching}
+        />
+        <SystemHealthEventsPanel />
+        {sourceHealth}
       </div>
     );
   }

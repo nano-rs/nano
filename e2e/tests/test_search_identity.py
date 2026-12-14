@@ -27,6 +27,8 @@ import pytest
 from nano_e2e.client import Nano, expect
 from nano_e2e.stack import Stack
 
+pytestmark = pytest.mark.clickhouse_only("reads ClickHouse system.query_log for nanosiem_search identity")
+
 SEARCH_USER = "nanosiem_search"
 
 

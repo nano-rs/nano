@@ -1,0 +1,22 @@
+{
+  "id": "cisco_ios_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Cisco IOS Syslog",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Cisco IOS Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<189>Nov 28 14:22:01 core-rtr-01 4120: Nov 28 14:22:01.123 UTC: %SEC-6-IPACCESSLOGP: list OUTSIDE_IN denied tcp 203.0.113.77(44100) -> 198.51.100.10(22), 1 packet",
+    "<189>Nov 28 14:22:05 core-rtr-01 4121: Nov 28 14:22:05.234 UTC: %SEC-6-IPACCESSLOGP: list CORP_OUT permitted tcp 10.20.1.15(51422) -> 198.51.100.44(443), 8 packets",
+    "<189>Nov 28 14:22:10 core-rtr-01 4122: Nov 28 14:22:10.345 UTC: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: netadmin] [Source: 10.20.1.5] [localport: 22] at 14:22:10 UTC Sat Nov 28 2026",
+    "<188>Nov 28 14:22:15 core-rtr-01 4123: Nov 28 14:22:15.456 UTC: %SEC_LOGIN-4-LOGIN_FAILED: Login failed [user: admin] [Source: 192.0.2.88] [localport: 22] [Reason: Login Authentication Failed] at 14:22:15 UTC Sat Nov 28 2026",
+    "<189>Nov 28 14:22:20 core-rtr-01 4124: Nov 28 14:22:20.567 UTC: %SYS-5-CONFIG_I: Configured from console by netadmin on vty0 (10.20.1.5)",
+    "<189>Nov 28 14:22:25 core-rtr-01 4125: Nov 28 14:22:25.678 UTC: %SEC-6-IPACCESSLOGP: list DB_VLAN_IN denied tcp 10.20.5.33(49880) -> 10.20.9.5(445), 2 packets"
+  ]
+}

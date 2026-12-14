@@ -300,8 +300,10 @@ nano_vq_reopen() {
         done
     fi
     if ((NANO_VQ_NGINX_STOPPED)); then
-        nano_vq_compose start nginx </dev/null >/dev/null 2>&1 \
-            || nano_vq_compose up -d --no-deps nginx </dev/null >/dev/null 2>&1 || true
+        # Always pass --no-deps: `docker compose start nginx` starts `depends_on` services
+        # (including `vector`), which resurrects nano-vector inside vector-netns after
+        # --cutover-to-nanostore has stopped Vector and handed ports 8080/8088/4318 to nanostore-edge.
+        nano_vq_compose up -d --no-deps nginx </dev/null >/dev/null 2>&1 || true
         if nano_vq_running nginx; then
             NANO_VQ_NGINX_STOPPED=0
             log "started nginx again"

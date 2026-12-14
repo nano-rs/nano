@@ -83,12 +83,11 @@ export function DateTimeRangePicker({ value, onChange, className, variant = 'def
   const [endDate, setEndDate] = React.useState<Date | undefined>(value.end);
   const [startTime, setStartTime] = React.useState(value.start ? format(value.start, 'HH:mm:ss') : '00:00:00');
   const [endTime, setEndTime] = React.useState(value.end ? format(value.end, 'HH:mm:ss') : '23:59:59');
-  // Desktop: the 2-month calendar grid is collapsed behind a toggle — the
-  // timeline slider is the primary custom-range surface (design spike).
-  // Persisted: analysts who prefer the grid get it back on every open.
+  // Desktop: show the 2-month calendar grid expanded by default; analysts can
+  // still collapse it via the calendar toggle and the choice persists.
   const [calendarPref, setCalendarPref] = useViewPreference<'shown' | 'hidden'>(
     'time-picker-calendar',
-    'hidden',
+    'shown',
   );
   const showCalendar = calendarPref === 'shown';
   // True once the user has staged an edit (slider/calendar/date inputs)

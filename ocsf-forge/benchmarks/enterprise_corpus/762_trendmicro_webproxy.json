@@ -1,0 +1,24 @@
+{
+  "id": "trendmicro_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "TrendMicro Web Proxy",
+  "description": "Google SecOps [TRENDMICRO_WEBPROXY] (SYSLOG + KV) — Trend Micro IWSVA web proxy filtering syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:20:01 iwsva01.corp.internal iwsva: time=\"2026-11-15 19:20:01 +0000\" src=\"10.14.18.14\" dst=\"198.51.100.58\" dpt=\"443\" user=\"kpatel\" method=\"GET\" url=\"https://storage.vendor.example/report.pdf\" status=\"200\" action=\"allow\" category=\"Business\" size=\"48210\" mime=\"application/pdf\"",
+    "<134>Nov 15 19:20:29 iwsva01.corp.internal iwsva: time=\"2026-11-15 19:20:29 +0000\" src=\"10.14.18.19\" dst=\"198.51.100.91\" dpt=\"443\" user=\"rjohnson\" method=\"GET\" url=\"https://phish-mail.bad.example/verify\" status=\"403\" action=\"block\" category=\"Phishing\" size=\"512\" mime=\"text/html\"",
+    "<134>Nov 15 19:21:14 iwsva01.corp.internal iwsva: time=\"2026-11-15 19:21:14 +0000\" src=\"10.14.18.22\" dst=\"198.51.100.70\" dpt=\"443\" user=\"mchen\" method=\"POST\" url=\"https://api.saas.example/v2/items\" status=\"200\" action=\"allow\" category=\"Technology\" size=\"14280\" mime=\"application/json\"",
+    "<134>Nov 15 19:21:48 iwsva01.corp.internal iwsva: time=\"2026-11-15 19:21:48 +0000\" src=\"10.14.18.28\" dst=\"192.0.2.144\" dpt=\"80\" user=\"alvarez\" method=\"GET\" url=\"http://drop.malware.example/payload.zip\" status=\"403\" action=\"block\" category=\"Disease Vector\" size=\"0\" mime=\"application/zip\"",
+    "<134>Nov 15 19:22:22 iwsva01.corp.internal iwsva: time=\"2026-11-15 19:22:22 +0000\" src=\"10.14.18.31\" dst=\"198.51.100.40\" dpt=\"443\" user=\"jdoe\" method=\"GET\" url=\"https://docs.partner.example/home\" status=\"200\" action=\"allow\" category=\"Business\" size=\"18940\" mime=\"text/html\"",
+    "<134>Nov 15 19:23:08 iwsva01.corp.internal iwsva: time=\"2026-11-15 19:23:08 +0000\" src=\"10.14.18.39\" dst=\"203.0.113.88\" dpt=\"443\" user=\"lpatel\" method=\"GET\" url=\"https://bypass.proxy.example/surf\" status=\"403\" action=\"block\" category=\"Proxy Avoidance\" size=\"480\" mime=\"text/html\"",
+    "<134>Nov 15 19:23:45 iwsva01.corp.internal iwsva: time=\"2026-11-15 19:23:45 +0000\" src=\"10.14.18.44\" dst=\"198.51.100.32\" dpt=\"443\" user=\"ekim\" method=\"GET\" url=\"https://cdn.updates.example/v3.json\" status=\"200\" action=\"allow\" category=\"Software Downloads\" size=\"8420\" mime=\"application/json\""
+  ]
+}

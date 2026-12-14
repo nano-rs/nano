@@ -1,0 +1,22 @@
+{
+  "id": "snort3_alert_json",
+  "category": "ids_ips_ndr",
+  "vendor": "Snort3 Alert JSON",
+  "description": "Enterprise ids ips ndr telemetry (JSON) for Snort3 Alert JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"seconds\": 1795875721, \"timestamp\": \"2026-11-28T14:22:01.123456Z\", \"pkt_num\": 1001, \"proto\": \"TCP\", \"pkt_gen\": \"raw\", \"pkt_len\": 324, \"dir\": \"C2S\", \"src_ap\": \"203.0.113.88:52110\", \"dst_ap\": \"198.51.100.10:443\", \"rule\": \"1:25988:6\", \"action\": \"block\", \"msg\": \"SQL-INJECTION UNION SELECT attempt\", \"class\": \"web-application-attack\", \"priority\": 1, \"gid\": 1, \"sid\": 25988, \"rev\": 6}",
+    "{\"seconds\": 1795875725, \"timestamp\": \"2026-11-28T14:22:05.234567Z\", \"pkt_num\": 1002, \"proto\": \"TCP\", \"pkt_gen\": \"raw\", \"pkt_len\": 512, \"dir\": \"C2S\", \"src_ap\": \"192.0.2.88:48811\", \"dst_ap\": \"198.51.100.12:443\", \"rule\": \"1:58722:3\", \"action\": \"block\", \"msg\": \"SERVER-WEBAPP Apache Log4j JNDI LDAP injection attempt\", \"class\": \"attempted-user\", \"priority\": 1, \"gid\": 1, \"sid\": 58722, \"rev\": 3}",
+    "{\"seconds\": 1795875730, \"timestamp\": \"2026-11-28T14:22:10.345678Z\", \"pkt_num\": 1003, \"proto\": \"TCP\", \"pkt_gen\": \"raw\", \"pkt_len\": 120, \"dir\": \"C2S\", \"src_ap\": \"10.20.5.33:49880\", \"dst_ap\": \"10.20.9.5:445\", \"rule\": \"1:41978:5\", \"action\": \"block\", \"msg\": \"OS-WINDOWS Microsoft Windows SMB remote code execution attempt\", \"class\": \"attempted-admin\", \"priority\": 1, \"gid\": 1, \"sid\": 41978, \"rev\": 5}",
+    "{\"seconds\": 1795875735, \"timestamp\": \"2026-11-28T14:22:15.456789Z\", \"pkt_num\": 1004, \"proto\": \"TCP\", \"pkt_gen\": \"raw\", \"pkt_len\": 74, \"dir\": \"C2S\", \"src_ap\": \"203.0.113.77:44100\", \"dst_ap\": \"198.51.100.10:22\", \"rule\": \"1:19559:7\", \"action\": \"alert\", \"msg\": \"INDICATOR-SCAN SSH brute force login attempt\", \"class\": \"misc-attack\", \"priority\": 2, \"gid\": 1, \"sid\": 19559, \"rev\": 7}",
+    "{\"seconds\": 1795875740, \"timestamp\": \"2026-11-28T14:22:20.567890Z\", \"pkt_num\": 1005, \"proto\": \"TCP\", \"pkt_gen\": \"raw\", \"pkt_len\": 256, \"dir\": \"C2S\", \"src_ap\": \"10.20.8.41:50100\", \"dst_ap\": \"203.0.113.199:8080\", \"rule\": \"1:33201:4\", \"action\": \"block\", \"msg\": \"MALWARE-CNC CobaltStrike outbound beacon request\", \"class\": \"trojan-activity\", \"priority\": 1, \"gid\": 1, \"sid\": 33201, \"rev\": 4}",
+    "{\"seconds\": 1795875745, \"timestamp\": \"2026-11-28T14:22:25.678901Z\", \"pkt_num\": 1006, \"proto\": \"UDP\", \"pkt_gen\": \"raw\", \"pkt_len\": 98, \"dir\": \"C2S\", \"src_ap\": \"10.20.1.15:53011\", \"dst_ap\": \"192.0.2.53:53\", \"rule\": \"1:45102:2\", \"action\": \"alert\", \"msg\": \"PROTOCOL-DNS suspicious TXT exfiltration query\", \"class\": \"policy-violation\", \"priority\": 3, \"gid\": 1, \"sid\": 45102, \"rev\": 2}"
+  ]
+}

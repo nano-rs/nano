@@ -1,0 +1,24 @@
+{
+  "id": "zywall",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Zywall",
+  "description": "Google SecOps [ZYWALL] (KV) — Zyxel ZyWALL USG firewall access control bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp=\"2026-11-15T11:20:01Z\" device=\"zywall-usg01\" srcip=\"10.19.1.44\" srcport=\"51284\" dstip=\"198.51.100.33\" dstport=\"443\" msg=\"Access control matched\" note=\"ACCESS FORWARD\" user=\"unknown\" devID=\"0019cb000001\" cat=\"Access Control\" proto=\"TCP\" action=\"allow\" rule=\"LAN_to_WAN\"",
+    "timestamp=\"2026-11-15T11:20:29Z\" device=\"zywall-usg01\" srcip=\"198.51.100.88\" srcport=\"49102\" dstip=\"203.0.113.20\" dstport=\"22\" msg=\"Default rule deny\" note=\"ACCESS BLOCK\" user=\"unknown\" devID=\"0019cb000001\" cat=\"Access Control\" proto=\"TCP\" action=\"drop\" rule=\"WAN_to_Device_Deny\"",
+    "timestamp=\"2026-11-15T11:21:14Z\" device=\"zywall-usg01\" srcip=\"10.19.1.51\" srcport=\"54120\" dstip=\"198.51.100.53\" dstport=\"53\" msg=\"Access control matched\" note=\"ACCESS FORWARD\" user=\"jdoe\" devID=\"0019cb000001\" cat=\"Access Control\" proto=\"UDP\" action=\"allow\" rule=\"LAN_DNS_Out\"",
+    "timestamp=\"2026-11-15T11:21:48Z\" device=\"zywall-usg01\" srcip=\"192.0.2.74\" srcport=\"60211\" dstip=\"203.0.113.20\" dstport=\"3389\" msg=\"GeoIP blocked\" note=\"ACCESS BLOCK\" user=\"unknown\" devID=\"0019cb000001\" cat=\"Access Control\" proto=\"TCP\" action=\"drop\" rule=\"GeoIP_Deny\"",
+    "timestamp=\"2026-11-15T11:22:22Z\" device=\"zywall-usg01\" srcip=\"10.19.2.18\" srcport=\"52811\" dstip=\"198.51.100.175\" dstport=\"4444\" msg=\"Botnet filter blocked\" note=\"ACCESS BLOCK\" user=\"mchen\" devID=\"0019cb000001\" cat=\"Access Control\" proto=\"TCP\" action=\"block\" rule=\"Threat_Block_Out\"",
+    "timestamp=\"2026-11-15T11:23:08Z\" device=\"zywall-usg01\" srcip=\"10.19.1.60\" srcport=\"55410\" dstip=\"10.19.10.15\" dstport=\"8443\" msg=\"Access control matched\" note=\"ACCESS FORWARD\" user=\"alvarez\" devID=\"0019cb000001\" cat=\"Access Control\" proto=\"TCP\" action=\"allow\" rule=\"LAN_to_DMZ\"",
+    "timestamp=\"2026-11-15T11:23:45Z\" device=\"zywall-usg01\" srcip=\"198.51.100.41\" srcport=\"51904\" dstip=\"10.19.10.10\" dstport=\"443\" msg=\"NAT virtual server\" note=\"ACCESS FORWARD\" user=\"unknown\" devID=\"0019cb000001\" cat=\"Access Control\" proto=\"TCP\" action=\"allow\" rule=\"WAN_to_DMZ_HTTPS\""
+  ]
+}

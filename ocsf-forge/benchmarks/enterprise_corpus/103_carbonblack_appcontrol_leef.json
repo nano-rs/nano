@@ -1,0 +1,22 @@
+{
+  "id": "carbonblack_appcontrol_leef",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Carbonblack Appcontrol LEEF",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (LEEF) for Carbonblack Appcontrol LEEF [wave3]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 cb-appc-01 LEEF:2.0|VMware|Carbon Black App Control|8.10|Execution Blocked|devTime=2026-11-28T14:22:01Z\tsrc=10.20.1.15\tdstHost=wkstn-alice.corp.example.com\tusrName=CORP\\alice\tfileName=C:\\Users\\alice\\Downloads\\stage2.exe\tfileHash=aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa0001\tpolicy=High-Enforcement\taction=Blocked\tsev=8",
+    "<132>Nov 28 14:22:05 cb-appc-01 LEEF:2.0|VMware|Carbon Black App Control|8.10|Script Blocked|devTime=2026-11-28T14:22:05Z\tsrc=10.20.1.16\tdstHost=wkstn-bob.corp.example.com\tusrName=CORP\\bob\tfileName=C:\\Temp\\dump.ps1\tprocName=powershell.exe\tpolicy=High-Enforcement\taction=Blocked\tsev=8",
+    "<130>Nov 28 14:22:10 cb-appc-01 LEEF:2.0|VMware|Carbon Black App Control|8.10|Memory Rule Violation|devTime=2026-11-28T14:22:10Z\tsrc=10.20.1.18\tdstHost=wkstn-charlie.corp.example.com\tusrName=CORP\\charlie\tprocName=rundll32.exe\ttargetProc=lsass.exe\tpolicy=Server-Lockdown\taction=Terminated\tsev=9",
+    "<132>Nov 28 14:22:15 cb-appc-01 LEEF:2.0|VMware|Carbon Black App Control|8.10|File Write Blocked|devTime=2026-11-28T14:22:15Z\tsrc=10.20.2.10\tdstHost=srv-web-01.corp.example.com\tusrName=DefaultAppPool\tfileName=C:\\inetpub\\wwwroot\\uploads\\shell.aspx\tprocName=w3wp.exe\tpolicy=Web-Lockdown\taction=Blocked\tsev=9",
+    "<134>Nov 28 14:22:20 cb-appc-01 LEEF:2.0|VMware|Carbon Black App Control|8.10|Unapproved File Created|devTime=2026-11-28T14:22:20Z\tsrc=10.20.1.25\tdstHost=wkstn-dave.corp.example.com\tusrName=CORP\\dave\tfileName=C:\\ProgramData\\rmm\\agent.exe\tpolicy=Medium-Enforcement\taction=Reported\tsev=5",
+    "<132>Nov 28 14:22:25 cb-appc-01 LEEF:2.0|VMware|Carbon Black App Control|8.10|Registry Write Blocked|devTime=2026-11-28T14:22:25Z\tsrc=10.20.5.33\tdstHost=wkstn-eve.corp.example.com\tusrName=CORP\\eve\tregKey=HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\tprocName=reg.exe\tpolicy=High-Enforcement\taction=Blocked\tsev=8"
+  ]
+}

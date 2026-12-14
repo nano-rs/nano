@@ -1,0 +1,24 @@
+{
+  "id": "nucleus_asset",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "Nucleus Asset Metadata",
+  "description": "Google SecOps [NUCLEUS_ASSET] (JSON) — Nucleus Security vulnerability management asset metadata JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"asset_id\":88400,\"asset_name\":\"prod-api-01\",\"fqdn\":\"prod-api-01.corp.internal\",\"ip_address\":\"10.12.4.15\",\"mac_address\":\"00:1a:2b:3c:40:50\",\"operating_system_name\":\"Ubuntu 24.04 LTS\",\"asset_type\":\"Server\",\"asset_criticality\":\"Critical\",\"asset_groups\":[\"Production\",\"PCI-Scope\"],\"owner\":\"a.morgan@corp.example\",\"last_seen\":\"2026-11-15T22:00:05Z\",\"scan_date\":\"2026-11-15T21:00:05Z\",\"finding_count_critical\":2,\"finding_count_high\":7}",
+    "{\"asset_id\":88401,\"asset_name\":\"prod-db-01\",\"fqdn\":\"prod-db-01.corp.internal\",\"ip_address\":\"10.12.4.28\",\"mac_address\":\"00:1a:2b:3c:41:51\",\"operating_system_name\":\"Red Hat Enterprise Linux 9.4\",\"asset_type\":\"Database\",\"asset_criticality\":\"Critical\",\"asset_groups\":[\"Production\",\"PCI-Scope\"],\"owner\":\"b.patel@corp.example\",\"last_seen\":\"2026-11-16T22:05:18Z\",\"scan_date\":\"2026-11-16T21:05:18Z\",\"finding_count_critical\":1,\"finding_count_high\":4}",
+    "{\"asset_id\":88402,\"asset_name\":\"dmz-proxy-02\",\"fqdn\":\"dmz-proxy-02.corp.internal\",\"ip_address\":\"10.15.8.21\",\"mac_address\":\"00:1a:2b:3c:42:52\",\"operating_system_name\":\"Debian 12.7\",\"asset_type\":\"Network\",\"asset_criticality\":\"High\",\"asset_groups\":[\"Corporate\"],\"owner\":\"c.rivera@corp.example\",\"last_seen\":\"2026-11-17T22:10:31Z\",\"scan_date\":\"2026-11-17T21:10:31Z\",\"finding_count_critical\":0,\"finding_count_high\":5}",
+    "{\"asset_id\":88403,\"asset_name\":\"wkstn-exec-03\",\"fqdn\":\"wkstn-exec-03.corp.internal\",\"ip_address\":\"10.18.2.44\",\"mac_address\":\"00:1a:2b:3c:43:53\",\"operating_system_name\":\"macOS 15.1\",\"asset_type\":\"Workstation\",\"asset_criticality\":\"High\",\"asset_groups\":[\"Corporate\"],\"owner\":\"d.kim@corp.example\",\"last_seen\":\"2026-11-18T22:15:44Z\",\"scan_date\":\"2026-11-18T21:15:44Z\",\"finding_count_critical\":0,\"finding_count_high\":2}",
+    "{\"asset_id\":88404,\"asset_name\":\"k8s-node-14\",\"fqdn\":\"k8s-node-14.corp.internal\",\"ip_address\":\"10.22.5.14\",\"mac_address\":\"00:1a:2b:3c:44:54\",\"operating_system_name\":\"Container-Optimized OS\",\"asset_type\":\"Container Host\",\"asset_criticality\":\"High\",\"asset_groups\":[\"Corporate\"],\"owner\":\"e.vance@corp.example\",\"last_seen\":\"2026-11-19T22:20:57Z\",\"scan_date\":\"2026-11-19T21:20:57Z\",\"finding_count_critical\":1,\"finding_count_high\":6}",
+    "{\"asset_id\":88405,\"asset_name\":\"app-hr-01\",\"fqdn\":\"app-hr-01.corp.internal\",\"ip_address\":\"10.28.4.19\",\"mac_address\":\"00:1a:2b:3c:45:55\",\"operating_system_name\":\"Windows Server 2022\",\"asset_type\":\"Server\",\"asset_criticality\":\"Medium\",\"asset_groups\":[\"Corporate\"],\"owner\":\"f.okonkwo@corp.example\",\"last_seen\":\"2026-11-15T22:25:11Z\",\"scan_date\":\"2026-11-15T21:25:11Z\",\"finding_count_critical\":0,\"finding_count_high\":3}",
+    "{\"asset_id\":88406,\"asset_name\":\"ci-runner-08\",\"fqdn\":\"ci-runner-08.corp.internal\",\"ip_address\":\"10.30.1.22\",\"mac_address\":\"00:1a:2b:3c:46:56\",\"operating_system_name\":\"Ubuntu 22.04 LTS\",\"asset_type\":\"Server\",\"asset_criticality\":\"Medium\",\"asset_groups\":[\"Corporate\"],\"owner\":\"g.chen@corp.example\",\"last_seen\":\"2026-11-16T22:30:24Z\",\"scan_date\":\"2026-11-16T21:30:24Z\",\"finding_count_critical\":3,\"finding_count_high\":9}"
+  ]
+}

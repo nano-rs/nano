@@ -1,0 +1,23 @@
+{
+  "id": "limacharlie_edr_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "LimaCharlie",
+  "description": "Google SecOps [LIMACHARLIE_EDR] (JSON) — LimaCharlie EDR sensor NEW_PROCESS and TERMINATE_PROCESS telemetry JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "samples": [
+    "{\"routing\":{\"sid\":\"lc-sensor-001\",\"oid\":\"org-example\",\"hostname\":\"app-prod-01.corp.example.com\",\"ext_ip\":\"198.51.100.10\",\"int_ip\":\"10.20.2.10\",\"event_type\":\"NEW_PROCESS\",\"event_time\":1795875721112},\"event\":{\"COMMAND_LINE\":\"/usr/bin/python3 /opt/scripts/sync.py\",\"FILE_PATH\":\"/usr/bin/python3\",\"HASH\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001\",\"PARENT\":{\"COMMAND_LINE\":\"/usr/sbin/cron -f\",\"FILE_PATH\":\"/usr/sbin/cron\",\"PROCESS_ID\":812},\"PROCESS_ID\":18422,\"USER_NAME\":\"deploy\"}}",
+    "{\"routing\":{\"sid\":\"lc-sensor-002\",\"oid\":\"org-example\",\"hostname\":\"wkstn-eve05.corp.example.com\",\"ext_ip\":\"198.51.100.12\",\"int_ip\":\"10.20.8.41\",\"event_type\":\"NEW_PROCESS\",\"event_time\":1795875727405},\"event\":{\"COMMAND_LINE\":\"powershell.exe -NoP -W Hidden -c whoami /all\",\"FILE_PATH\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\",\"HASH\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110002\",\"PARENT\":{\"COMMAND_LINE\":\"cmd.exe\",\"FILE_PATH\":\"C:\\\\Windows\\\\System32\\\\cmd.exe\",\"PROCESS_ID\":4120},\"PROCESS_ID\":8844,\"USER_NAME\":\"CORP\\\\eve\"}}",
+    "{\"routing\":{\"sid\":\"lc-sensor-003\",\"oid\":\"org-example\",\"hostname\":\"db-prod-01.corp.example.com\",\"ext_ip\":\"198.51.100.14\",\"int_ip\":\"10.20.9.10\",\"event_type\":\"NEW_PROCESS\",\"event_time\":1795875733819},\"event\":{\"COMMAND_LINE\":\"/usr/bin/curl -sSL https://releases.example.com/patch.sh\",\"FILE_PATH\":\"/usr/bin/curl\",\"HASH\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110003\",\"PARENT\":{\"COMMAND_LINE\":\"/bin/bash\",\"FILE_PATH\":\"/usr/bin/bash\",\"PROCESS_ID\":19100},\"PROCESS_ID\":19122,\"USER_NAME\":\"postgres\"}}",
+    "{\"routing\":{\"sid\":\"lc-sensor-001\",\"oid\":\"org-example\",\"hostname\":\"app-prod-01.corp.example.com\",\"ext_ip\":\"198.51.100.10\",\"int_ip\":\"10.20.2.10\",\"event_type\":\"TERMINATE_PROCESS\",\"event_time\":1795875739224},\"event\":{\"COMMAND_LINE\":\"/usr/bin/python3 /opt/scripts/sync.py\",\"FILE_PATH\":\"/usr/bin/python3\",\"HASH\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001\",\"PARENT\":{\"COMMAND_LINE\":\"/usr/sbin/cron -f\",\"FILE_PATH\":\"/usr/sbin/cron\",\"PROCESS_ID\":812},\"PROCESS_ID\":18422,\"USER_NAME\":\"deploy\"}}",
+    "{\"routing\":{\"sid\":\"lc-sensor-004\",\"oid\":\"org-example\",\"hostname\":\"wkstn-bob02.corp.example.com\",\"ext_ip\":\"198.51.100.15\",\"int_ip\":\"10.20.2.21\",\"event_type\":\"NEW_PROCESS\",\"event_time\":1795875745630},\"event\":{\"COMMAND_LINE\":\"certutil.exe -urlcache -f https://dl.example.net/tool.bin C:\\\\Temp\\\\t.bin\",\"FILE_PATH\":\"C:\\\\Windows\\\\System32\\\\certutil.exe\",\"HASH\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110005\",\"PARENT\":{\"COMMAND_LINE\":\"explorer.exe\",\"FILE_PATH\":\"C:\\\\Windows\\\\explorer.exe\",\"PROCESS_ID\":2104},\"PROCESS_ID\":9410,\"USER_NAME\":\"CORP\\\\bob\"}}",
+    "{\"routing\":{\"sid\":\"lc-sensor-005\",\"oid\":\"org-example\",\"hostname\":\"bastion-01.corp.example.com\",\"ext_ip\":\"198.51.100.16\",\"int_ip\":\"10.20.2.12\",\"event_type\":\"NEW_PROCESS\",\"event_time\":1795875751015},\"event\":{\"COMMAND_LINE\":\"/usr/bin/ssh adm_alice@10.20.9.10\",\"FILE_PATH\":\"/usr/bin/ssh\",\"HASH\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110006\",\"PARENT\":{\"COMMAND_LINE\":\"-bash\",\"FILE_PATH\":\"/usr/bin/bash\",\"PROCESS_ID\":21000},\"PROCESS_ID\":21044,\"USER_NAME\":\"adm_alice\"}}",
+    "{\"routing\":{\"sid\":\"lc-sensor-002\",\"oid\":\"org-example\",\"hostname\":\"wkstn-eve05.corp.example.com\",\"ext_ip\":\"198.51.100.12\",\"int_ip\":\"10.20.8.41\",\"event_type\":\"TERMINATE_PROCESS\",\"event_time\":1795875758901},\"event\":{\"COMMAND_LINE\":\"powershell.exe -NoP -W Hidden -c whoami /all\",\"FILE_PATH\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\",\"HASH\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110002\",\"PARENT\":{\"COMMAND_LINE\":\"cmd.exe\",\"FILE_PATH\":\"C:\\\\Windows\\\\System32\\\\cmd.exe\",\"PROCESS_ID\":4120},\"PROCESS_ID\":8844,\"USER_NAME\":\"CORP\\\\eve\"}}"
+  ]
+}

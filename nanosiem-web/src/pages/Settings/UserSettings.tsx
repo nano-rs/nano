@@ -18,7 +18,7 @@
  * flair — not persisted, not shipped. Bypassed when typing into inputs.
  */
 
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import { useResetOnboarding } from '@/hooks/use-api';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -64,7 +64,9 @@ import type { LucideIcon } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { INSTANCE_SETUP_PERMISSION } from '@/lib/onboarding-access';
+import { SETTINGS_LANDING_PERMISSIONS } from '@/components/layout/settings/sections';
 import {
   useUserPreferences,
   QueryMode,
@@ -94,6 +96,8 @@ const timeRangeLabels: Record<TimeRangePreset, string> = {
 /** Picker icons, keyed by theme. Labels live in `@/lib/theme`. */
 const THEME_ICONS: Record<Theme, LucideIcon> = {
   light: Sun,
+  paper: Sun,
+  'catppuccin-latte': Sun,
   dark: Moon,
   // Matte Black is dark-appearance but not "the dark theme" — a second moon
   // would read as a duplicate, so it gets the contrast mark.
@@ -103,7 +107,7 @@ const THEME_ICONS: Record<Theme, LucideIcon> = {
   'dark-violet': Moon,
   'dark-emerald': Moon,
   'dark-amber': Moon,
-  paper: Sun,
+  'catppuccin-mocha': Moon,
 };
 
 const landingPageLabels: Record<LandingPage, string> = {
@@ -348,7 +352,7 @@ export function UserSettings() {
 
   const { toast } = useToast();
   const { setTheme, theme } = useTheme();
-  const { user, hasPermission } = useAuth();
+  const { user, hasPermission, hasAnyPermission } = useAuth();
   const navigate = useNavigate();
   const { mutate: resetOnboarding } = useResetOnboarding();
   const handleReopenSetup = useCallback(async () => {
@@ -366,6 +370,7 @@ export function UserSettings() {
   }, [resetOnboarding, navigate, toast]);
   const canSql = hasPermission('search:sql');
   const canRunSetup = hasPermission(INSTANCE_SETUP_PERMISSION);
+  const canOpenWorkspaceSettings = hasAnyPermission([...SETTINGS_LANDING_PERMISSIONS]);
   const {
     queryMode,
     setQueryMode,
@@ -377,6 +382,8 @@ export function UserSettings() {
   } = useUserPreferences();
 
   const [saving, setSaving] = useState(false);
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [saveErrorText, setSaveErrorText] = useState<string | null>(null);
   const [smartSidebar, setSmartSidebar] = useState(
     () => localStorage.getItem('nanosiem-smart-sidebar') !== 'false',
   );
@@ -387,6 +394,30 @@ export function UserSettings() {
   // ── MFA state ────────────────────────────────────────────────────
   const [mfaStatus, setMfaStatus] = useState<MfaStatusResponse | null>(null);
   const [mfaLoading, setMfaLoading] = useState(true);
+  const [mfaLoadError, setMfaLoadError] = useState<string | null>(null);
+
+  usePivtPage({
+    icon: 'Info',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'User Settings',
+      facts: [
+        { label: 'query mode', value: queryMode },
+        { label: 'default range', value: defaultTimeRange },
+        { label: 'landing', value: landingPage },
+        { label: 'mfa', value: mfaStatus ? (mfaStatus.mfa_enabled ? 'enabled' : 'disabled') : 'unknown' },
+      ],
+      data: {
+        query_mode: queryMode,
+        default_time_range: defaultTimeRange,
+        landing_page: landingPage,
+        theme: theme ?? null,
+        mfa_enabled: mfaStatus?.mfa_enabled ?? null,
+        mfa_required_globally: mfaStatus?.mfa_required_globally ?? null,
+      },
+    }),
+    suggestions: ['Explain the difference between Standard nPL and Advanced SQL query modes'],
+  });
   const [mfaStep, setMfaStep] = useState<MfaStep>('idle');
   const [setupData, setSetupData] = useState<MfaSetupResponse | null>(null);
   const [showManualKey, setShowManualKey] = useState(false);
@@ -437,13 +468,27 @@ export function UserSettings() {
   const { hinted: opsHinted } = useKonamiCode(unlockOps);
 
   // ── Effects ──────────────────────────────────────────────────────
-  useEffect(() => {
+  const fetchMfaStatus = useCallback(() => {
+    setMfaLoading(true);
+    setMfaLoadError(null);
     api.auth
       .getMfaStatus()
-      .then(setMfaStatus)
-      .catch(() => setMfaStatus(null))
+      .then((res) => {
+        setMfaStatus(res);
+        setMfaLoadError(null);
+      })
+      .catch((err) => {
+        setMfaStatus(null);
+        setMfaLoadError(
+          err instanceof Error ? err.message : 'Failed to load two-factor authentication status',
+        );
+      })
       .finally(() => setMfaLoading(false));
   }, []);
+
+  useEffect(() => {
+    fetchMfaStatus();
+  }, [fetchMfaStatus]);
 
   useEffect(() => {
     if (mfaStep === 'verify' && verifyInputRef.current) {
@@ -522,17 +567,23 @@ export function UserSettings() {
 
   const handleQueryModeChange = async (mode: QueryMode) => {
     setSaving(true);
+    setSaveState('saving');
+    setSaveErrorText(null);
     try {
       await setQueryMode(mode);
+      setSaveState('saved');
       toast({
         title: 'Preference saved',
         description:
           mode === 'standard' ? 'Query mode set to Standard (nPL)' : 'Query mode set to Advanced (SQL)',
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save preference';
+      setSaveState('error');
+      setSaveErrorText(msg);
       toast({
         title: 'Error',
-        description: err instanceof Error ? err.message : 'Failed to save preference',
+        description: msg,
         variant: 'destructive',
       });
     } finally {
@@ -541,62 +592,45 @@ export function UserSettings() {
   };
 
   const handleLandingChange = async (v: LandingPage) => {
+    setSaveState('saving');
+    setSaveErrorText(null);
     try {
       await setLandingPage(v);
+      setSaveState('saved');
       toast({ title: 'Preference saved', description: `Landing page set to ${landingPageLabels[v]}` });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save preference';
+      setSaveState('error');
+      setSaveErrorText(msg);
       toast({
         title: 'Error',
-        description: err instanceof Error ? err.message : 'Failed to save preference',
+        description: msg,
         variant: 'destructive',
       });
     }
   };
 
   const handleTimeRangeChange = async (v: TimeRangePreset) => {
+    setSaveState('saving');
+    setSaveErrorText(null);
     try {
       await setDefaultTimeRange(v);
+      setSaveState('saved');
       toast({
         title: 'Preference saved',
         description: `Default time range set to ${timeRangeLabels[v]}`,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save preference';
+      setSaveState('error');
+      setSaveErrorText(msg);
       toast({
         title: 'Error',
-        description: err instanceof Error ? err.message : 'Failed to save preference',
+        description: msg,
         variant: 'destructive',
       });
     }
   };
-
-  // Tiny stable QR-ish bitmap fallback if the backend hasn't returned a
-  // qr_code_base64 by the time the user reaches the scan step. Pure
-  // visual; the real QR is an `<img>` from `setupData.qr_code_base64`
-  // when present.
-  const fallbackQrCells = useMemo(() => {
-    const seed = 1337;
-    const r = (i: number) => Math.abs(Math.sin(seed * i + i * 7)) > 0.5;
-    const N = 21;
-    const arr: number[][] = [];
-    for (let y = 0; y < N; y++) {
-      const row: number[] = [];
-      for (let x = 0; x < N; x++) {
-        const inFinder =
-          (x < 7 && y < 7) || (x >= N - 7 && y < 7) || (x < 7 && y >= N - 7);
-        if (inFinder) {
-          const fx = x < 7 ? x : x - (N - 7);
-          const fy = y < 7 ? y : y - (N - 7);
-          const onRing = fx === 0 || fx === 6 || fy === 0 || fy === 6;
-          const inner = fx >= 2 && fx <= 4 && fy >= 2 && fy <= 4;
-          row.push(onRing || inner ? 1 : 0);
-        } else {
-          row.push(r(y * N + x) ? 1 : 0);
-        }
-      }
-      arr.push(row);
-    }
-    return arr;
-  }, []);
 
   if (isLoading) {
     return (
@@ -625,11 +659,16 @@ export function UserSettings() {
             )}
           </div>
           <p className="text-[12.5px] text-foreground/85 mt-1.5 max-w-[640px] leading-relaxed">
-            Personal defaults and account security. Workspace policy is in
-            <RouterLink to="/settings" className="text-primary hover:underline ml-1">
-              Workspace settings
-            </RouterLink>
-            .
+            Personal defaults and account security.
+            {canOpenWorkspaceSettings && (
+              <>
+                {' '}Workspace policy is in
+                <RouterLink to="/settings" className="text-primary hover:underline ml-1">
+                  Workspace settings
+                </RouterLink>
+                .
+              </>
+            )}
           </p>
         </div>
         <nav className="hidden lg:flex items-center gap-1 font-mono text-[10.5px] uppercase tracking-[0.14em] text-muted-foreground">
@@ -769,11 +808,11 @@ export function UserSettings() {
                 }
                 toast({
                   title: 'Theme updated',
-                  description: `Theme set to ${v.charAt(0).toUpperCase() + v.slice(1)}`,
+                  description: `Theme set to ${v === 'system' ? 'System' : (THEME_LABELS[v as Theme] ?? v)}`,
                 });
               }}
             >
-              <SelectTrigger className="w-[150px] h-8 text-[12.5px]" data-testid="user-theme-select">
+              <SelectTrigger className="w-[180px] h-8 text-[12.5px]" data-testid="user-theme-select">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -869,7 +908,7 @@ export function UserSettings() {
               }
               desc={
                 canSql
-                  ? 'Full ClickHouse SQL.'
+                  ? 'Full analytical SQL over nanostore.'
                   : 'Requires the search:sql permission. Contact your administrator.'
               }
               chips={[
@@ -899,12 +938,12 @@ export function UserSettings() {
                 </code>
               ) : (
                 <code className="block font-mono text-[12px] text-[var(--str)] leading-relaxed">
-                  <span className="text-primary">SELECT</span> `actor.user.name`,{' '}
-                  <span className="text-primary">count()</span>{' '}
-                  <span className="text-primary">FROM</span> events{' '}
-                  <span className="text-primary">WHERE</span> source_type=
-                  <span className="text-foreground">'aws_cloudtrail'</span>{' '}
-                  <span className="text-primary">GROUP BY</span> `actor.user.name`
+                  <span className="text-primary">SELECT</span> &quot;actor.user.name&quot;,{' '}
+                  <span className="text-primary">COUNT(*)</span>{' '}
+                  <span className="text-primary">FROM</span> ocsf_events{' '}
+                  <span className="text-primary">WHERE</span> &quot;metadata.log_source&quot; ={' '}
+                  <span className="text-foreground">&apos;aws_cloudtrail&apos;</span>{' '}
+                  <span className="text-primary">GROUP BY</span> &quot;actor.user.name&quot;
                 </code>
               )}
             </div>
@@ -920,7 +959,7 @@ export function UserSettings() {
       </div>
 
       {/* ACCOUNT SECURITY */}
-      {!mfaLoading && mfaStatus && (
+      {!mfaLoading && (mfaStatus || mfaLoadError) && (
         <div id="security" className="mt-5">
           <SectionCard>
             <CardHeader
@@ -931,6 +970,15 @@ export function UserSettings() {
               desc="Sign in with your password and a code from an app on your phone."
             />
 
+            {mfaLoadError && !mfaStatus && (
+              <div role="alert" className="mx-5 my-4 flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-[12px] text-destructive">
+                <span>Could not load two-factor authentication status: {mfaLoadError}</span>
+                <Button variant="outline" size="sm" className="h-7 text-[11.5px]" onClick={fetchMfaStatus}>
+                  Retry
+                </Button>
+              </div>
+            )}
+
             {mfaError && (
               <div className="mx-5 mt-4 text-[12px] text-destructive bg-destructive/10 border border-destructive/20 rounded-md px-3 py-2">
                 {mfaError}
@@ -938,7 +986,7 @@ export function UserSettings() {
             )}
 
             {/* Idle: enabled — management actions */}
-            {mfaStep === 'idle' && mfaStatus.mfa_enabled && (
+            {mfaStatus && mfaStep === 'idle' && mfaStatus.mfa_enabled && (
               <div className="px-5 py-4">
                 <div className="flex items-center gap-3">
                   <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono text-[var(--success)]">
@@ -1000,10 +1048,10 @@ export function UserSettings() {
                             setRegenCodes(result.backup_codes);
                             setShowRegen(false);
                             setRegenPassword('');
-                          } catch {
+                          } catch (err) {
                             toast({
                               title: 'Error',
-                              description: 'Invalid password',
+                              description: err instanceof Error ? err.message : 'Failed to regenerate backup codes',
                               variant: 'destructive',
                             });
                           } finally {
@@ -1112,10 +1160,10 @@ export function UserSettings() {
                               title: 'MFA disabled',
                               description: 'Two-factor authentication has been removed.',
                             });
-                          } catch {
+                          } catch (err) {
                             toast({
                               title: 'Error',
-                              description: 'Invalid password or failed to disable MFA',
+                              description: err instanceof Error ? err.message : 'Failed to disable MFA',
                               variant: 'destructive',
                             });
                           } finally {
@@ -1144,7 +1192,7 @@ export function UserSettings() {
             )}
 
             {/* Idle: not enabled */}
-            {mfaStep === 'idle' && !mfaStatus.mfa_enabled && (
+            {mfaStatus && mfaStep === 'idle' && !mfaStatus.mfa_enabled && (
               <div className="px-5 py-4 flex items-center gap-3">
                 <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono text-muted-foreground">
                   <span className="w-1.5 h-1.5 rounded-full bg-foreground/35" />
@@ -1183,40 +1231,37 @@ export function UserSettings() {
                     (Google Authenticator, Authy, 1Password, etc.)
                   </div>
 
-                  <div className="mt-5 p-4 rounded-md bg-white shadow-[0_8px_24px_rgba(0,0,0,0.4)]">
-                    {setupData.qr_code_base64 ? (
+                  {setupData.qr_code_base64 ? (
+                    <div className="mt-5 p-4 rounded-md bg-white shadow-[0_8px_24px_rgba(0,0,0,0.4)]">
                       <img
                         src={`data:image/png;base64,${setupData.qr_code_base64}`}
                         alt="TOTP QR Code"
                         className="w-[180px] h-[180px]"
                       />
-                    ) : (
-                      <svg width="180" height="180" viewBox="0 0 21 21" shapeRendering="crispEdges">
-                        <rect width="21" height="21" fill="#fff" />
-                        {fallbackQrCells.map((row, y) =>
-                          row.map((c, x) =>
-                            c ? <rect key={`${x}-${y}`} x={x} y={y} width="1" height="1" fill="#0B0E12" /> : null,
-                          ),
+                    </div>
+                  ) : (
+                    <div role="status" className="mt-5 max-w-[420px] rounded-md border border-border bg-card px-4 py-3 text-center text-[11.5px] text-muted-foreground">
+                      QR code image is unavailable. Enter the secret key below manually in your authenticator app.
+                    </div>
+                  )}
+
+                  {setupData.qr_code_base64 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowManualKey((s) => !s)}
+                      className="mt-4 inline-flex items-center gap-1.5 text-[12px] text-foreground/85 hover:text-foreground"
+                    >
+                      <ChevronRight
+                        className={cn(
+                          'w-3 h-3 transition-transform',
+                          showManualKey && 'rotate-90',
                         )}
-                      </svg>
-                    )}
-                  </div>
+                      />
+                      Can't scan? Enter key manually
+                    </button>
+                  )}
 
-                  <button
-                    type="button"
-                    onClick={() => setShowManualKey((s) => !s)}
-                    className="mt-4 inline-flex items-center gap-1.5 text-[12px] text-foreground/85 hover:text-foreground"
-                  >
-                    <ChevronRight
-                      className={cn(
-                        'w-3 h-3 transition-transform',
-                        showManualKey && 'rotate-90',
-                      )}
-                    />
-                    Can't scan? Enter key manually
-                  </button>
-
-                  {showManualKey && (
+                  {(showManualKey || !setupData.qr_code_base64) && (
                     <div className="mt-3 w-full max-w-[420px] rounded-md border border-border bg-[var(--card-2)] px-3 py-2 flex items-center gap-2">
                       <span className="text-[10px] font-mono uppercase tracking-[0.14em] text-muted-foreground">
                         secret
@@ -1472,22 +1517,38 @@ export function UserSettings() {
 
       {/* Footer save bar */}
       <div className="mt-6 flex items-center gap-3 text-[11.5px] text-muted-foreground font-mono">
-        <span className="text-[var(--success)]">●</span>
-        <span>
-          changes saved · <span className="text-foreground/85">just now</span>
+        <span
+          className={
+            saveState === 'error'
+              ? 'text-destructive'
+              : saveState === 'saving'
+                ? 'text-primary'
+                : 'text-[var(--success)]'
+          }
+        >
+          ●
         </span>
-        <span className="text-muted-foreground/60">·</span>
-        <span>autosave on</span>
+        <span>
+          {saveState === 'saving'
+            ? 'saving changes…'
+            : saveState === 'error'
+              ? `save failed${saveErrorText ? ` · ${saveErrorText}` : ''}`
+              : saveState === 'saved'
+                ? 'changes saved'
+                : 'autosave on'}
+        </span>
         <span className="flex-1" />
         {opsHinted && !opsMode && (
           <span className="text-muted-foreground/60 italic font-sans">try ↑↑↓↓…</span>
         )}
-        <RouterLink
-          to="/settings"
-          className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
-        >
-          workspace settings →
-        </RouterLink>
+        {canOpenWorkspaceSettings && (
+          <RouterLink
+            to="/settings"
+            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
+          >
+            workspace settings →
+          </RouterLink>
+        )}
       </div>
 
     </div>

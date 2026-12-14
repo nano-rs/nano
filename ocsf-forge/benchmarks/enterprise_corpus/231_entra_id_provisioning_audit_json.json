@@ -1,0 +1,22 @@
+{
+  "id": "entra_id_provisioning_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Entra Id Provisioning",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Entra Id Provisioning [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-28T14:22:01.112Z\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"category\":\"ProvisioningLogs\",\"operationName\":\"Provisioning activity\",\"resultType\":\"Success\",\"correlationId\":\"corr-prov-0001\",\"properties\":{\"id\":\"prov-0001\",\"activityDateTime\":\"2026-11-28T14:22:01Z\",\"provisioningAction\":\"Create\",\"servicePrincipal\":{\"id\":\"sp-workday\",\"name\":\"Workday to Entra Provisioning\"},\"initiatedBy\":{\"displayName\":\"Azure AD Provisioning Service\",\"type\":\"system\"},\"sourceIdentity\":{\"id\":\"wd-1001\",\"name\":\"frank@corp.example.com\"},\"targetIdentity\":{\"id\":\"aad-1001\",\"name\":\"frank@corp.example.com\",\"identityType\":\"User\"},\"provisioningStatusInfo\":{\"status\":\"success\"}}}",
+    "{\"time\":\"2026-11-28T14:22:05.224Z\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"category\":\"ProvisioningLogs\",\"operationName\":\"Provisioning activity\",\"resultType\":\"Success\",\"correlationId\":\"corr-prov-0002\",\"properties\":{\"id\":\"prov-0002\",\"activityDateTime\":\"2026-11-28T14:22:05Z\",\"provisioningAction\":\"Disable\",\"servicePrincipal\":{\"id\":\"sp-workday\",\"name\":\"Workday to Entra Provisioning\"},\"initiatedBy\":{\"displayName\":\"Azure AD Provisioning Service\",\"type\":\"system\"},\"sourceIdentity\":{\"id\":\"wd-1009\",\"name\":\"eve@corp.example.com\"},\"targetIdentity\":{\"id\":\"aad-1009\",\"name\":\"eve@corp.example.com\",\"identityType\":\"User\"},\"provisioningStatusInfo\":{\"status\":\"success\"}}}",
+    "{\"time\":\"2026-11-28T14:22:10.336Z\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"category\":\"AuditLogs\",\"operationName\":\"Add member to role\",\"resultType\":\"Success\",\"correlationId\":\"corr-prov-0003\",\"properties\":{\"id\":\"aud-0003\",\"activityDateTime\":\"2026-11-28T14:22:10Z\",\"category\":\"RoleManagement\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"alice@corp.example.com\",\"ipAddress\":\"203.0.113.10\"}},\"targetResources\":[{\"displayName\":\"Global Administrator\",\"type\":\"Role\"},{\"userPrincipalName\":\"bob@corp.example.com\",\"type\":\"User\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:15.448Z\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"category\":\"AuditLogs\",\"operationName\":\"Update application - Certificates and secrets management\",\"resultType\":\"Success\",\"correlationId\":\"corr-prov-0004\",\"properties\":{\"id\":\"aud-0004\",\"activityDateTime\":\"2026-11-28T14:22:15Z\",\"category\":\"ApplicationManagement\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"charlie@corp.example.com\",\"ipAddress\":\"10.20.1.18\"}},\"targetResources\":[{\"displayName\":\"Prod-Graph-Automation\",\"type\":\"Application\"}]}}",
+    "{\"time\":\"2026-11-28T14:22:20.560Z\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"category\":\"ProvisioningLogs\",\"operationName\":\"Provisioning activity\",\"resultType\":\"Failure\",\"correlationId\":\"corr-prov-0005\",\"properties\":{\"id\":\"prov-0005\",\"activityDateTime\":\"2026-11-28T14:22:20Z\",\"provisioningAction\":\"Update\",\"servicePrincipal\":{\"id\":\"sp-scim-slack\",\"name\":\"Slack Enterprise SCIM\"},\"targetIdentity\":{\"id\":\"slk-1004\",\"name\":\"dave@corp.example.com\",\"identityType\":\"User\"},\"provisioningStatusInfo\":{\"status\":\"failure\",\"errorInformation\":{\"errorCode\":\"SCIM_401\",\"reason\":\"Bearer token expired\"}}}}",
+    "{\"time\":\"2026-11-28T14:22:25.672Z\",\"tenantId\":\"00000000-0000-0000-0000-000000000001\",\"category\":\"AuditLogs\",\"operationName\":\"Update conditional access policy\",\"resultType\":\"Success\",\"correlationId\":\"corr-prov-0006\",\"properties\":{\"id\":\"aud-0006\",\"activityDateTime\":\"2026-11-28T14:22:25Z\",\"category\":\"Policy\",\"initiatedBy\":{\"user\":{\"userPrincipalName\":\"alice@corp.example.com\",\"ipAddress\":\"203.0.113.10\"}},\"targetResources\":[{\"displayName\":\"Require-MFA-All-Admins\",\"type\":\"Policy\"}]}}"
+  ]
+}

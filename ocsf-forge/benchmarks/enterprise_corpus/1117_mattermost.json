@@ -1,0 +1,25 @@
+{
+  "id": "mattermost",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Mattermost",
+  "description": "Google SecOps [MATTERMOST] (JSON , SYSLOG) — Mattermost Enterprise structured audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T17:00:05.042Z\",\"level\":\"info\",\"caller\":\"audit/audit.go:118\",\"msg\":\"User login succeeded via SAML\",\"audit_id\":\"1922b6c7-2631-4642-ac9a-54177e5f6899\",\"user_id\":\"mmusr1000\",\"username\":\"a.morgan\",\"action\":\"/api/v4/users/login\",\"status\":\"success\",\"ip_address\":\"192.0.2.162\",\"session_id\":\"mmsess8800\",\"cluster_id\":\"mm-prod-cluster-01\"}",
+    "{\"timestamp\":\"2026-11-16T17:14:18.179Z\",\"level\":\"info\",\"caller\":\"audit/audit.go:118\",\"msg\":\"Added user to private channel sec-incidents\",\"audit_id\":\"49a5eb39-c0bf-470c-a87f-d83e6a78d94b\",\"user_id\":\"mmusr1001\",\"username\":\"b.patel\",\"action\":\"/api/v4/channels/members\",\"status\":\"success\",\"ip_address\":\"192.0.2.188\",\"session_id\":\"mmsess8801\",\"cluster_id\":\"mm-prod-cluster-01\"}",
+    "{\"timestamp\":\"2026-11-17T17:28:31.316Z\",\"level\":\"info\",\"caller\":\"audit/audit.go:118\",\"msg\":\"Uploaded attachment incident_timeline.pdf\",\"audit_id\":\"1cae25a0-808c-4543-ad5b-53de2899ecad\",\"user_id\":\"mmusr1002\",\"username\":\"c.rivera\",\"action\":\"/api/v4/files\",\"status\":\"success\",\"ip_address\":\"192.0.2.201\",\"session_id\":\"mmsess8802\",\"cluster_id\":\"mm-prod-cluster-01\"}",
+    "{\"timestamp\":\"2026-11-18T17:42:44.453Z\",\"level\":\"warn\",\"caller\":\"audit/audit.go:118\",\"msg\":\"Updated user roles to system_admin\",\"audit_id\":\"251046c2-9d9a-4543-ad26-9ee3f7377b53\",\"user_id\":\"mmusr1003\",\"username\":\"d.kim\",\"action\":\"/api/v4/users/roles\",\"status\":\"success\",\"ip_address\":\"192.0.2.219\",\"session_id\":\"mmsess8803\",\"cluster_id\":\"mm-prod-cluster-01\"}",
+    "{\"timestamp\":\"2026-11-19T17:56:57.590Z\",\"level\":\"info\",\"caller\":\"audit/audit.go:118\",\"msg\":\"Registered OAuth2 application incident-bot\",\"audit_id\":\"9c5e11be-cbf3-4b69-a3b2-c4f3362ad283\",\"user_id\":\"mmusr1004\",\"username\":\"e.vance\",\"action\":\"/api/v4/oauth/apps\",\"status\":\"success\",\"ip_address\":\"198.51.100.19\",\"session_id\":\"mmsess8804\",\"cluster_id\":\"mm-prod-cluster-01\"}",
+    "{\"timestamp\":\"2026-11-15T17:11:11.727Z\",\"level\":\"warn\",\"caller\":\"audit/audit.go:118\",\"msg\":\"Invalid password supplied for user\",\"audit_id\":\"81b27e46-88d6-4a7f-a077-a224db65ed51\",\"user_id\":\"mmusr1005\",\"username\":\"f.okonkwo\",\"action\":\"/api/v4/users/login\",\"status\":\"fail\",\"ip_address\":\"198.51.100.34\",\"session_id\":\"mmsess8805\",\"cluster_id\":\"mm-prod-cluster-01\"}",
+    "{\"timestamp\":\"2026-11-16T17:25:24.864Z\",\"level\":\"info\",\"caller\":\"audit/audit.go:118\",\"msg\":\"Started compliance message export job\",\"audit_id\":\"b4aee89c-5907-4816-a612-ab388050e0cc\",\"user_id\":\"mmusr1006\",\"username\":\"g.chen\",\"action\":\"/api/v4/compliance/exports\",\"status\":\"success\",\"ip_address\":\"198.51.100.52\",\"session_id\":\"mmsess8806\",\"cluster_id\":\"mm-prod-cluster-01\"}"
+  ]
+}

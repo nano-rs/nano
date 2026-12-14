@@ -14,3 +14,10 @@
   The NAN-5214 `NotValidForNameContext` fix in
   `src/net/tls/tls_rustls.rs::NoHostnameTlsVerifier` is upstream as of 0.9.0
   and no longer a local change.
+
+- `src/net/tls/tls_rustls.rs::handshake`:
+  - prefers `rustls::crypto::CryptoProvider::get_default().cloned()` before
+    falling back to the feature-selected `default_provider()`, and passes that
+    provider to `WebPkiServerVerifier::builder_with_provider(...)` so
+    PostgreSQL TLS honors the workspace's Phase 1 Hybrid PQC provider
+    (`X25519MLKEM768`) and its `NANO_TLS_POST_QUANTUM=false` escape hatch.

@@ -33,6 +33,7 @@ import { formatUTC } from '@/lib/date-utils';
 import { TierUsageBar } from '@/components/TierUsageBar';
 import { InviteUserDialog } from './InviteUserDialog';
 import { EditUserDialog } from './EditUserDialog';
+import { fetchAllUsers } from './pagination';
 import { MfaEnforcementPanel } from './MfaEnforcementPanel';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
 
@@ -303,7 +304,7 @@ export function UsersView() {
     setLoading(true);
     try {
       const [res, groupsRes] = await Promise.all([
-        api.listUsers(),
+        fetchAllUsers(),
         // NAN-5713: GET /api/groups needs groups:view; a users:view-only
         // viewer must not draw a 403 on every load. The edit dialog keeps a
         // user's memberships from `user.groups`, not from this list.

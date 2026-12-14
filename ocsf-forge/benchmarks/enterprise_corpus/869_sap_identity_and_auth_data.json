@@ -1,0 +1,25 @@
+{
+  "id": "sap_identity_and_auth_data",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "SAP Identity and Authentication Data",
+  "description": "Google SecOps [SAP_IDENTITY_AND_AUTH_DATA] (JSON) — SAP Cloud Identity Services (IAS) JSON authentication and provisioning logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"time\":\"2026-11-15T13:00:00.125Z\",\"ip\":\"198.51.100.11\",\"user\":\"alice@corp.example\",\"tenant\":\"corp-ias-prod\",\"category\":\"audit.security-events\",\"message\":\"User authentication succeeded via SAML 2.0\",\"data\":{\"action\":\"LOGIN\",\"application\":\"SAP S/4HANA Cloud\",\"authMethod\":\"MFA_TOTP\",\"status\":\"SUCCESS\",\"userId\":\"P001040\"}}",
+    "{\"time\":\"2026-11-15T13:03:00.125Z\",\"ip\":\"198.51.100.12\",\"user\":\"bob@corp.example\",\"tenant\":\"corp-ias-prod\",\"category\":\"audit.security-events\",\"message\":\"Invalid credentials submitted\",\"data\":{\"action\":\"LOGIN_FAILED\",\"application\":\"SAP BTP Cockpit\",\"authMethod\":\"PASSWORD\",\"status\":\"FAILURE\",\"userId\":\"P001041\"}}",
+    "{\"time\":\"2026-11-15T13:06:00.125Z\",\"ip\":\"198.51.100.13\",\"user\":\"carol@corp.example\",\"tenant\":\"corp-ias-prod\",\"category\":\"audit.security-events\",\"message\":\"Provisioned user profile\",\"data\":{\"action\":\"USER_CREATED\",\"application\":\"SAP IAS\",\"authMethod\":\"ADMIN_API\",\"status\":\"SUCCESS\",\"userId\":\"P001042\"}}",
+    "{\"time\":\"2026-11-15T13:09:00.125Z\",\"ip\":\"198.51.100.14\",\"user\":\"dave@corp.example\",\"tenant\":\"corp-ias-prod\",\"category\":\"audit.security-events\",\"message\":\"Assigned Finance_Viewer group\",\"data\":{\"action\":\"GROUP_ASSIGNED\",\"application\":\"SAP Analytics Cloud\",\"authMethod\":\"SCIM\",\"status\":\"SUCCESS\",\"userId\":\"P001043\"}}",
+    "{\"time\":\"2026-11-15T13:12:00.125Z\",\"ip\":\"198.51.100.15\",\"user\":\"eve@corp.example\",\"tenant\":\"corp-ias-prod\",\"category\":\"audit.security-events\",\"message\":\"User completed password reset\",\"data\":{\"action\":\"PASSWORD_RESET\",\"application\":\"SAP IAS\",\"authMethod\":\"SELF_SERVICE\",\"status\":\"SUCCESS\",\"userId\":\"P001044\"}}",
+    "{\"time\":\"2026-11-15T13:15:00.125Z\",\"ip\":\"198.51.100.16\",\"user\":\"frank@corp.example\",\"tenant\":\"corp-ias-prod\",\"category\":\"audit.security-events\",\"message\":\"Registered WebAuthn security key\",\"data\":{\"action\":\"MFA_ENROLLED\",\"application\":\"SAP IAS\",\"authMethod\":\"FIDO2\",\"status\":\"SUCCESS\",\"userId\":\"P001045\"}}",
+    "{\"time\":\"2026-11-15T13:18:00.125Z\",\"ip\":\"198.51.100.17\",\"user\":\"grace@corp.example\",\"tenant\":\"corp-ias-prod\",\"category\":\"audit.security-events\",\"message\":\"User signed out\",\"data\":{\"action\":\"LOGOUT\",\"application\":\"SAP S/4HANA Cloud\",\"authMethod\":\"SAML2\",\"status\":\"SUCCESS\",\"userId\":\"P001046\"}}"
+  ]
+}

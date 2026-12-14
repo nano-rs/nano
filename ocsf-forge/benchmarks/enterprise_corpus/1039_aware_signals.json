@@ -1,0 +1,25 @@
+{
+  "id": "aware_signals",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Aware Signals",
+  "description": "Google SecOps [AWARE_SIGNALS] (JSON) — Aware Signals real-time collaboration compliance and DLP alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"signalId\":\"1cd57924-a73e-4df5-aa44-c72e50cf0801\",\"detectedAt\":\"2026-11-15T21:00:05Z\",\"severity\":\"HIGH\",\"platform\":\"Slack\",\"channelName\":\"#finance-deals\",\"policyName\":\"Sensitive Financial Forecast Shared\",\"matchedRules\":[\"PII_FIN_01\"],\"riskScore\":88,\"authorEmail\":\"a.morgan@corp.example\",\"messageId\":\"msg-771200\",\"status\":\"OPEN\"}",
+    "{\"signalId\":\"6d6e44ab-7f3f-4641-a8a3-5f99947bc9b7\",\"detectedAt\":\"2026-11-16T21:06:18Z\",\"severity\":\"CRITICAL\",\"platform\":\"MicrosoftTeams\",\"channelName\":\"External-Partner-Chat\",\"policyName\":\"Credential Pattern Posted in Channel\",\"matchedRules\":[\"SECRET_DETECT_04\"],\"riskScore\":96,\"authorEmail\":\"b.patel@corp.example\",\"messageId\":\"msg-771201\",\"status\":\"ESCALATED\"}",
+    "{\"signalId\":\"a628a656-9d4c-465d-ac02-c5d6e609c94e\",\"detectedAt\":\"2026-11-17T21:12:31Z\",\"severity\":\"MEDIUM\",\"platform\":\"Slack\",\"channelName\":\"#eng-releases\",\"policyName\":\"Source Code Snippet Shared Externally\",\"matchedRules\":[\"IP_LEAK_02\"],\"riskScore\":67,\"authorEmail\":\"c.rivera@corp.example\",\"messageId\":\"msg-771202\",\"status\":\"REVIEWING\"}",
+    "{\"signalId\":\"18050cd2-4d0f-46fe-aac1-cac5c2ab4afe\",\"detectedAt\":\"2026-11-18T21:18:44Z\",\"severity\":\"HIGH\",\"platform\":\"MicrosoftTeams\",\"channelName\":\"HR-Confidential\",\"policyName\":\"SSN Pattern Detected in Attachment\",\"matchedRules\":[\"PII_SSN_01\"],\"riskScore\":91,\"authorEmail\":\"d.kim@corp.example\",\"messageId\":\"msg-771203\",\"status\":\"QUARANTINED\"}",
+    "{\"signalId\":\"e5738e5d-d883-4ab5-aad8-76b9bf3368a8\",\"detectedAt\":\"2026-11-19T21:24:57Z\",\"severity\":\"LOW\",\"platform\":\"Slack\",\"channelName\":\"#general\",\"policyName\":\"Unapproved File Sharing Link Posted\",\"matchedRules\":[\"SHADOW_IT_07\"],\"riskScore\":42,\"authorEmail\":\"e.vance@corp.example\",\"messageId\":\"msg-771204\",\"status\":\"DISMISSED\"}",
+    "{\"signalId\":\"3ba4afbd-d4d1-47e9-adbf-d450b6bf16bf\",\"detectedAt\":\"2026-11-15T21:30:11Z\",\"severity\":\"CRITICAL\",\"platform\":\"Slack\",\"channelName\":\"#m-and-a-private\",\"policyName\":\"Insider Trading Keyword Trigger\",\"matchedRules\":[\"COMPLIANCE_SEC_09\"],\"riskScore\":94,\"authorEmail\":\"f.okonkwo@corp.example\",\"messageId\":\"msg-771205\",\"status\":\"ESCALATED\"}",
+    "{\"signalId\":\"0930c924-26cc-4b44-a763-1676e0a8569e\",\"detectedAt\":\"2026-11-16T21:36:24Z\",\"severity\":\"MEDIUM\",\"platform\":\"MicrosoftTeams\",\"channelName\":\"Support-Tier2\",\"policyName\":\"Customer Account Export Uploaded\",\"matchedRules\":[\"DLP_BULK_03\"],\"riskScore\":73,\"authorEmail\":\"g.chen@corp.example\",\"messageId\":\"msg-771206\",\"status\":\"OPEN\"}"
+  ]
+}

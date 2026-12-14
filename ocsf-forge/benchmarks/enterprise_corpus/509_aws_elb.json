@@ -1,0 +1,25 @@
+{
+  "id": "aws_elb",
+  "category": "gsec_w5_aws",
+  "vendor": "AWS Elastic Load Balancer",
+  "description": "Google SecOps [AWS_ELB] (SYSLOG, JSON) — AWS Elastic Load Balancer (ALB) native space-delimited access log lines",
+  "expected_format": "grok",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method",
+    "http_response.code"
+  ],
+  "samples": [
+    "https 2026-11-12T08:14:22.142310Z app/prod-edge-alb/50dc6c495c0c9188 198.51.100.14:51000 10.20.1.15:8443 0.001 0.024 0.000 200 200 320 1120 \"GET https://api.acme.example:443/v2/orders?limit=25 HTTP/2.0\" \"AcmeMobile/4.2.1 (iOS 19.1)\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.3 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/prod-api-tg/73e2d6bc24d8a067 \"Root=1-69144000-1a2b3c4d5e6f7a8b9c0d1e20\" \"api.acme.example\" \"arn:aws:acm:us-east-1:123456789012:certificate/a1b2c3d4-1111-4a2b-8c3d-000000000101\" 0 2026-11-12T08:14:22.142310Z \"forward\" \"-\" \"-\" \"10.20.1.15:8443\" \"200\" \"-\" \"-\"",
+    "https 2026-11-14T11:37:05.819402Z app/prod-edge-alb/50dc6c495c0c9188 203.0.113.27:51137 10.20.2.28:8443 0.001 0.031 0.000 200 200 415 1530 \"POST https://auth.acme.example:443/oauth2/token HTTP/2.0\" \"python-requests/2.32.3\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.3 arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/prod-api-tg/73e2d6bc24d8a067 \"Root=1-69144001-1a2b3c4d5e6f7a8b9c0d1e21\" \"api.acme.example\" \"arn:aws:acm:us-west-2:123456789012:certificate/b2c3d4e5-2222-4b3c-9d4e-000000000202\" 0 2026-11-14T11:37:05.819402Z \"waf,forward\" \"-\" \"-\" \"10.20.2.28:8443\" \"200\" \"-\" \"-\"",
+    "https 2026-11-15T14:22:41.304815Z app/prod-edge-alb/50dc6c495c0c9188 192.0.2.45:51274 10.20.4.42:8443 0.001 0.038 0.000 304 304 510 1940 \"GET https://portal.acme.example:443/assets/app.js HTTP/2.0\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.3 arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/prod-api-tg/73e2d6bc24d8a067 \"Root=1-69144002-1a2b3c4d5e6f7a8b9c0d1e22\" \"api.acme.example\" \"arn:aws:acm:eu-west-1:123456789012:certificate/c3d4e5f6-3333-4c4d-ae5f-000000000303\" 0 2026-11-15T14:22:41.304815Z \"forward\" \"-\" \"-\" \"10.20.4.42:8443\" \"304\" \"-\" \"-\"",
+    "https 2026-11-17T16:48:19.651220Z app/prod-edge-alb/50dc6c495c0c9188 198.51.100.88:51411 10.20.8.71:8443 0.001 0.045 0.000 401 401 605 2350 \"PUT https://api.acme.example:443/v2/users/profile HTTP/2.0\" \"curl/8.9.1\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.3 arn:aws:elasticloadbalancing:us-east-2:123456789012:targetgroup/prod-api-tg/73e2d6bc24d8a067 \"Root=1-69144003-1a2b3c4d5e6f7a8b9c0d1e23\" \"api.acme.example\" \"arn:aws:acm:us-east-2:123456789012:certificate/d4e5f6a7-4444-4d5e-bf6a-000000000404\" 0 2026-11-17T16:48:19.651220Z \"authenticate,forward\" \"-\" \"-\" \"10.20.8.71:8443\" \"401\" \"-\" \"-\"",
+    "https 2026-11-19T09:05:33.092741Z app/prod-edge-alb/50dc6c495c0c9188 203.0.113.104:51548 - 0.001 0.052 0.000 403 - 700 2760 \"DELETE https://admin.acme.example:443/internal/sessions/991 HTTP/2.0\" \"Go-http-client/2.0\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.3 arn:aws:elasticloadbalancing:ap-southeast-1:123456789012:targetgroup/prod-api-tg/73e2d6bc24d8a067 \"Root=1-69144004-1a2b3c4d5e6f7a8b9c0d1e24\" \"api.acme.example\" \"arn:aws:acm:ap-southeast-1:123456789012:certificate/e5f6a7b8-5555-4e6f-8a7b-000000000505\" 0 2026-11-19T09:05:33.092741Z \"waf\" \"-\" \"-\" \"-\" \"-\" \"-\" \"-\"",
+    "https 2026-11-21T19:51:12.488109Z app/prod-edge-alb/50dc6c495c0c9188 192.0.2.163:51685 172.16.18.64:8443 0.001 0.059 0.000 502 502 795 3170 \"POST https://api.acme.example:443/v2/checkout/submit HTTP/2.0\" \"AcmeSDK-Node/3.8.0\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.3 arn:aws:elasticloadbalancing:eu-central-1:123456789012:targetgroup/prod-api-tg/73e2d6bc24d8a067 \"Root=1-69144005-1a2b3c4d5e6f7a8b9c0d1e25\" \"api.acme.example\" \"arn:aws:acm:eu-central-1:123456789012:certificate/f6a7b8c9-6666-4f7a-9b8c-000000000606\" 0 2026-11-21T19:51:12.488109Z \"forward\" \"-\" \"-\" \"172.16.18.64:8443\" \"502\" \"-\" \"-\"",
+    "https 2026-11-24T22:18:47.915633Z app/prod-edge-alb/50dc6c495c0c9188 198.51.100.219:51822 10.24.6.103:8443 0.001 0.066 0.000 200 200 890 3580 \"GET https://api.acme.example:443/healthz HTTP/2.0\" \"okhttp/4.12.0\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.3 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/prod-api-tg/73e2d6bc24d8a067 \"Root=1-69144006-1a2b3c4d5e6f7a8b9c0d1e26\" \"api.acme.example\" \"arn:aws:acm:us-east-1:123456789012:certificate/07b8c9da-7777-408b-ac9d-000000000707\" 0 2026-11-24T22:18:47.915633Z \"forward\" \"-\" \"-\" \"10.24.6.103:8443\" \"200\" \"-\" \"-\""
+  ]
+}

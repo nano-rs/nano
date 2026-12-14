@@ -16,9 +16,10 @@ import type {
   TimeRange,
 } from '@/lib/api/types';
 import { EventPayloadCache, eventPayloadKey } from './event-payload-cache';
-import { parseAsUTC } from './helpers';
+import { formatUtcDateTimeFull, groupConsecutiveRepeats, parseAsUTC, streamEventUser } from './helpers';
 import { isPrevalenceSentinelField } from '@/lib/prevalence-sentinels';
 import { isIocField } from '@/lib/enrichment-fields';
+import { expandEventLeaves } from '../event-flatten';
 
 const TYPE_COLORS: Record<string, { fg: string; bg: string }> = {
   NETWORK: { fg: 'oklch(72% 0.16 160)', bg: 'oklch(72% 0.16 160 / 0.12)' },
@@ -168,7 +169,9 @@ export function AssetStream({
     return events.filter((e) => {
       if (activeTypes.size > 0 && !activeTypes.has(e.event_kind)) return false;
       if (activeSources.size > 0 && !activeSources.has(e.source_type)) return false;
-      if (activeUsers.size > 0 && e.user && !activeUsers.has(e.user)) return false;
+      // NAN-6140: a user filter keeps only events OF those users; an event
+      // with no user does not match it.
+      if (activeUsers.size > 0 && (!e.user || !activeUsers.has(e.user))) return false;
       if (interestingOnly && e.event_kind !== 'AUTH_FAILURE' && e.event_kind !== 'PROCESS') {
         // crude proxy for "interesting" — backend doesn't flag them today
         return false;
@@ -180,6 +183,16 @@ export function AssetStream({
       return true;
     });
   }, [events, activeTypes, activeSources, activeUsers, interestingOnly, filter]);
+
+  // NAN-6140: Group collapses runs of consecutive identical events (same
+  // kind + summary) into one row with a ×N count.
+  const rows = useMemo(
+    () =>
+      groupRepeats
+        ? groupConsecutiveRepeats(filtered, (e) => `${e.event_kind}\u0000${e.source_type}\u0000${summarize(e)}`)
+        : filtered.map((item) => ({ item, count: 1 })),
+    [filtered, groupRepeats],
+  );
 
   const typeCounts = useMemo(() => countBy(events, (e) => e.event_kind), [events]);
   const sourceCounts = useMemo(() => countBy(events, (e) => e.source_type), [events]);
@@ -229,6 +242,8 @@ export function AssetStream({
         </button>
         <button
           onClick={() => setGroupRepeats((v) => !v)}
+          aria-pressed={groupRepeats}
+          title="Collapse consecutive identical events into one row"
           className={cn(
             'inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono transition-colors',
             groupRepeats
@@ -306,7 +321,7 @@ export function AssetStream({
         </div>
       ) : (
         <ul className="divide-y divide-border">
-          {filtered.map((e) => (
+          {rows.map(({ item: e, count: repeat }) => (
             <li key={e.id} className="px-4 py-2">
               <button
                 onClick={() => toggleExpanded(e.id)}
@@ -322,8 +337,8 @@ export function AssetStream({
                     expanded.has(e.id) && 'rotate-90'
                   )}
                 />
-                <span className="text-[11px] font-mono tabular-nums text-muted-foreground/70 w-[70px] shrink-0 mt-0.5">
-                  {formatTime(e.timestamp)}
+                <span className="text-[10.5px] font-mono tabular-nums text-muted-foreground/70 w-[150px] shrink-0 mt-0.5">
+                  {formatUtcDateTimeFull(e.timestamp)}
                 </span>
                 <TypeBadge type={e.event_kind} />
                 <span className="text-muted-foreground/70 text-[11px] font-mono shrink-0 mt-0.5">
@@ -332,6 +347,14 @@ export function AssetStream({
                 <span className="text-[11.5px] font-mono text-foreground/90 truncate flex-1 mt-0.5">
                   {summarize(e)}
                 </span>
+                {repeat > 1 && (
+                  <span
+                    className="text-[10.5px] font-mono tabular-nums text-muted-foreground shrink-0 mt-0.5"
+                    title={`${repeat} identical events in a row`}
+                  >
+                    ×{repeat}
+                  </span>
+                )}
               </button>
               {expanded.has(e.id) && payloadCache && (
                 <EventDetail
@@ -515,20 +538,70 @@ function EventDetail({
   }, [cache, key, id, timestamp, sourceType]);
 
   const source = fullLog ?? details;
-  const entries = Object.entries(source).filter(([k, v]) => {
-    if (v === '' || v === null || v === undefined || v === 0) return false;
-    // Hide prevalence sentinel values (9999 = common, 65535 = N/A). Neither is
-    // meaningful in the stream. See lib/prevalence-sentinels.
-    if (isPrevalenceSentinelField(k, v)) return false;
-    // Hide internal/marker fields the slim payload sometimes carries.
-    if (k === 'event_kind' || k === 'summary') return false;
-    // NAN-1324: the OCSF full log (SELECT *) carries the entire raw source as a
-    // single `event` JSON blob plus the `time_dt` timestamp alias — both OCSF-only
-    // and redundant with the promoted columns already shown (the blob dwarfs the
-    // row). UDM carries neither, so this is OCSF-only (UDM detail unchanged).
-    if (k === 'event' || k === 'time_dt') return false;
-    return true;
-  });
+  const entries = useMemo(() => {
+    const keepEntry = (k: string, v: unknown): boolean => {
+      if (v === '' || v === null || v === undefined || v === 0) return false;
+      // Hide prevalence sentinel values (9999 = common, 65535 = N/A). Neither is
+      // meaningful in the stream. See lib/prevalence-sentinels.
+      if (isPrevalenceSentinelField(k, v)) return false;
+      // Hide internal/marker fields the slim payload sometimes carries.
+      if (k === 'event_kind' || k === 'summary' || k === 'time_dt') return false;
+      return true;
+    };
+
+    const existing = new Set<string>();
+    const merged: [string, unknown][] = [];
+
+    for (const [k, v] of Object.entries(source)) {
+      if (k === 'event' || k === 'unmapped') continue;
+      if (!keepEntry(k, v)) continue;
+      existing.add(k);
+      merged.push([k, v]);
+    }
+
+    // Unpack nested OCSF `event` object (returned by nanostore's lossless
+    // fetch_log_by_id as well as ClickHouse's `event` column) into clean
+    // dotted OCSF leaves without duplicating top-level keys.
+    const rawEvent = source.event;
+    let eventObj: Record<string, unknown> | null = null;
+    if (rawEvent && typeof rawEvent === 'object' && !Array.isArray(rawEvent)) {
+      eventObj = rawEvent as Record<string, unknown>;
+    } else if (typeof rawEvent === 'string' && rawEvent.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawEvent);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          eventObj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore unparseable raw string
+      }
+    }
+    if (eventObj) {
+      for (const [k, v] of expandEventLeaves(eventObj, existing)) {
+        if (!keepEntry(k, v)) continue;
+        existing.add(k);
+        merged.push([k, v]);
+      }
+    }
+
+    // Unpack top-level `unmapped` map as `unmapped.<key>` dotted leaves.
+    const rawUnmapped = source.unmapped;
+    if (rawUnmapped && typeof rawUnmapped === 'object' && !Array.isArray(rawUnmapped)) {
+      for (const [k, v] of expandEventLeaves({ unmapped: rawUnmapped }, existing)) {
+        if (!keepEntry(k, v)) continue;
+        existing.add(k);
+        merged.push([k, v]);
+      }
+    }
+
+    // Sort parsed OCSF fields cleanly alphabetically, keeping `raw_data` at the bottom.
+    merged.sort(([a], [b]) => {
+      if (a === 'raw_data' && b !== 'raw_data') return 1;
+      if (b === 'raw_data' && a !== 'raw_data') return -1;
+      return a.localeCompare(b);
+    });
+    return merged;
+  }, [source]);
 
   return (
     <div className="mt-2 ml-[100px] pl-3 border-l border-border/70 space-y-0.5">
@@ -598,10 +671,9 @@ function normalizeEvent(raw: Record<string, unknown>): StreamEvent {
     // keys the row by its native column (`user.name`, or `actor.user.name` on
     // actor-class events), so check those too (NAN-1303 — asset stream is
     // native-OCSF under OCSF).
-    user:
-      ((details.user ??
-        details['user.name'] ??
-        details['actor.user.name']) as string) || undefined,
+    // NAN-6140: OCSF columns first (`actor.user.name` / `user.name` / email /
+    // uid), the legacy flat `user` key last.
+    user: streamEventUser(details),
     summary,
     details,
   };
@@ -731,8 +803,3 @@ function countBy<T>(arr: T[], key: (t: T) => string): Map<string, number> {
   return new Map([...out.entries()].sort((a, b) => b[1] - a[1]));
 }
 
-function formatTime(iso: string): string {
-  const d = parseAsUTC(iso);
-  if (!d) return iso;
-  return d.toISOString().slice(11, 19);
-}

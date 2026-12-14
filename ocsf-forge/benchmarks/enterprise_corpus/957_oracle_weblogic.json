@@ -1,0 +1,25 @@
+{
+  "id": "oracle_weblogic",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Oracle WebLogic Server",
+  "description": "Google SecOps [ORACLE_WEBLOGIC] (SYSLOG) — Oracle WebLogic Server BEA-coded syslog security, deployer, HTTP, and JDBC events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6002,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "<134>Nov 17 15:05:04 wls-prod01.corp.internal WebLogicServer[4120]: ####<Nov 17, 2026 3:05:04,218 PM UTC> <Notice> <Security> <wls-prod01.corp.internal> <AdminServer> <[ACTIVE] ExecuteThread: '0' for queue: 'weblogic.kernel.Default'> <weblogic> <> <0000-881200> <1794927904218> <BEA-090078> <User ops_admin in security realm myrealm has had 5 invalid login attempts from 10.22.5.77, locking account for 30 minutes.>",
+    "<134>Nov 17 15:13:22 wls-prod01.corp.internal WebLogicServer[4120]: ####<Nov 17, 2026 3:13:22,104 PM UTC> <Warning> <Security> <wls-prod01.corp.internal> <AdminServer> <[ACTIVE] ExecuteThread: '1' for queue: 'weblogic.kernel.Default'> <anonymous> <> <0000-881201> <1794928402104> <BEA-090082> <Security initializing using security realm myrealm failed authentication for user deploy_ext from 198.51.100.141.>",
+    "<134>Nov 17 15:21:49 wls-prod01.corp.internal WebLogicServer[4120]: ####<Nov 17, 2026 3:21:49,512 PM UTC> <Info> <Deployer> <wls-prod01.corp.internal> <ManagedSrv01> <[ACTIVE] ExecuteThread: '2' for queue: 'weblogic.kernel.Default'> <wls_deploy> <> <0000-881202> <1794928909512> <BEA-149059> <Module /payments-api of application corp-payments.ear successfully transitioned from STATE_PREPARED to STATE_ACTIVE.>",
+    "<134>Nov 17 15:30:11 wls-prod01.corp.internal WebLogicServer[4120]: ####<Nov 17, 2026 3:30:11,884 PM UTC> <Error> <HTTP> <wls-prod01.corp.internal> <ManagedSrv01> <[ACTIVE] ExecuteThread: '3' for queue: 'weblogic.kernel.Default'> <anonymous> <> <0000-881203> <1794929411884> <BEA-101017> <Suspicious T3/IIOP deserialization payload rejected from remote address 203.0.113.199 on port 7001.>",
+    "<134>Nov 17 15:38:38 wls-prod01.corp.internal WebLogicServer[4120]: ####<Nov 17, 2026 3:38:38,219 PM UTC> <Notice> <Security> <wls-prod01.corp.internal> <AdminServer> <[ACTIVE] ExecuteThread: '4' for queue: 'weblogic.kernel.Default'> <wls_admin> <> <0000-881204> <1794929918219> <BEA-090171> <User wls_admin modified XACML role policy for Administrators group from 10.10.2.15.>",
+    "<134>Nov 17 15:47:02 wls-prod01.corp.internal WebLogicServer[4120]: ####<Nov 17, 2026 3:47:02,640 PM UTC> <Alert> <WebLogicServer> <wls-prod01.corp.internal> <ManagedSrv02> <[ACTIVE] ExecuteThread: '5' for queue: 'weblogic.kernel.Default'> <system> <> <0000-881205> <1794930422640> <BEA-000365> <Server state changed to RUNNING after controlled restart on wls-prod02.corp.internal.>",
+    "<134>Nov 17 15:55:29 wls-prod01.corp.internal WebLogicServer[4120]: ####<Nov 17, 2026 3:55:29,902 PM UTC> <Warning> <JDBC> <wls-prod01.corp.internal> <ManagedSrv01> <[ACTIVE] ExecuteThread: '6' for queue: 'weblogic.kernel.Default'> <app_pool> <> <0000-881206> <1794930929902> <BEA-001129> <Received exception while creating connection for pool CorpOracleDS: ORA-01017 invalid username/password.>"
+  ]
+}

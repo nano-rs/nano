@@ -36,11 +36,13 @@ import { ServiceSecuritySignals } from '@/components/observability/ServiceSecuri
 import { HEALTH, fmtNum, fmtRate, fmtMs, fmtPct, type DesignHealth } from '@/components/observability/format';
 import type { ServiceDetailResponse, SeriesPoint, Slo } from '@/lib/api/observability';
 import type { TimeRange } from '@/lib/api/types';
+import { toApiTimeRange, type TimeRangeValue } from '@/lib/time-range';
 import { parseUTCTimestamp } from '@/lib/date-utils';
 import { Term } from '@/components/ui/term';
 
 export interface ServiceDetailProps {
   service: string;
+  timeRange?: TimeRangeValue;
   apiTimeRange: TimeRange;
   onBack: () => void;
   onOpenTrace: (traceId: string) => void;
@@ -101,7 +103,7 @@ function EndpointsTable({ endpoints }: { endpoints: ServiceDetailResponse['endpo
       </div>
       <div className="grid grid-cols-[1fr_80px_80px_90px] gap-2 px-3.5 py-1.5 border-b border-border font-mono text-[9px] uppercase tracking-[0.1em] text-fg-4">
         <span>Operation</span>
-        <span className="text-right">Rate</span>
+        <span className="text-right">Requests</span>
         <span className="text-right">Errors</span>
         <span className="text-right">p95</span>
       </div>
@@ -256,6 +258,14 @@ function SloStrip({ slos }: { slos: Slo[] }) {
         </span>
       </div>
       <span className="font-mono text-fg truncate max-w-[220px]">{worst.name}</span>
+      {slos.length > 1 && (
+        <span
+          className="px-1.5 py-0.5 rounded border border-border bg-foreground/5 font-mono text-[10px] text-fg-3"
+          title={`${slos.length} SLOs bound to this service (showing highest budget pressure)`}
+        >
+          +{slos.length - 1} more
+        </span>
+      )}
       <span className="px-1.5 py-0.5 rounded border border-border font-mono text-[10px] text-fg-3">
         {worst.sli_kind === 'latency' ? `latency < ${fmtMs(worst.latency_threshold_ms ?? 0)}` : 'availability'}
       </span>
@@ -293,16 +303,34 @@ function SloStrip({ slos }: { slos: Slo[] }) {
 // Aggregate helpers — collapse RED timeseries into header summary figures
 // ---------------------------------------------------------------------------
 
-// Seconds per RED bucket, derived from the first two (evenly spaced) bucket
-// timestamps. Backend `rate[].v` is a per-bucket COUNT, so dividing by this
-// width converts it to req/s. Falls back to 1 when a step can't be derived
-// (single/empty bucket or unparseable timestamps) so callers never divide by 0.
-function bucketStepSecs(points: SeriesPoint[]): number {
-  if (points.length < 2) return 1;
-  const a = parseUTCTimestamp(points[0].t).getTime();
-  const b = parseUTCTimestamp(points[1].t).getTime();
-  const secs = (b - a) / 1000;
-  return secs > 0 ? secs : 1;
+// Seconds per RED bucket, derived from the GCD of positive consecutive deltas
+// across ALL returned bucket timestamps (since sparse buckets may have an outage
+// gap between bucket 0 and bucket 1). Falls back to `fallbackSecs` (default 1)
+// when fewer than 2 valid timestamps exist.
+export function bucketStepSecs(points: SeriesPoint[], fallbackSecs = 1): number {
+  if (points.length < 2) return Math.max(1, fallbackSecs);
+  const ts = points
+    .map((p) => parseUTCTimestamp(p.t).getTime())
+    .filter((t) => Number.isFinite(t))
+    .sort((a, b) => a - b);
+  const deltas: number[] = [];
+  for (let i = 1; i < ts.length; i += 1) {
+    const secs = Math.round((ts[i] - ts[i - 1]) / 1000);
+    if (secs > 0) deltas.push(secs);
+  }
+  if (deltas.length === 0) return Math.max(1, fallbackSecs);
+  const gcd = (a: number, b: number): number => {
+    let x = Math.abs(a);
+    let y = Math.abs(b);
+    while (y !== 0) {
+      const t = x % y;
+      x = y;
+      y = t;
+    }
+    return x;
+  };
+  const step = deltas.reduce((acc, d) => gcd(acc, d));
+  return step > 0 ? step : Math.min(...deltas);
 }
 
 function summarize(detail: ServiceDetailResponse) {
@@ -326,7 +354,7 @@ function summarize(detail: ServiceDetailResponse) {
 // Component
 // ---------------------------------------------------------------------------
 
-export function ServiceDetail({ service, apiTimeRange, onBack, onOpenTrace }: ServiceDetailProps) {
+export function ServiceDetail({ service, timeRange, apiTimeRange, onBack, onOpenTrace }: ServiceDetailProps) {
   const [detail, setDetail] = useState<ServiceDetailResponse | null>(null);
   const [slos, setSlos] = useState<Slo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -334,6 +362,8 @@ export function ServiceDetail({ service, apiTimeRange, onBack, onOpenTrace }: Se
   // NAN-1595: server cache status of the displayed RED detail.
   const [cacheMeta, setCacheMeta] = useState<CacheMeta | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [activeRange, setActiveRange] = useState<TimeRange>(apiTimeRange);
+  const reqIdRef = useRef(0);
   // NAN-1544: the convergence strip is enterprise-only — its backing route is
   // absent (404) on open builds, so gate the render on the capability flag.
   const { capabilities } = useCapabilities();
@@ -343,38 +373,59 @@ export function ServiceDetail({ service, apiTimeRange, onBack, onOpenTrace }: Se
   const liveOnceRef = useRef(useIsLiveRun());
 
   useEffect(() => {
-    let cancelled = false;
+    setActiveRange(apiTimeRange);
+    const myReq = ++reqIdRef.current;
     setLoading(true);
     setError(null);
     setCacheMeta(null); // clear stale badge while the fresh detail loads
     const bypass = liveOnceRef.current;
     liveOnceRef.current = false;
     api.observability
-      .getServiceDetail(service, apiTimeRange, { onMeta: (m) => !cancelled && setCacheMeta(m), bypass })
+      .getServiceDetail(service, apiTimeRange, {
+        onMeta: (m) => {
+          if (reqIdRef.current === myReq) setCacheMeta(m);
+        },
+        bypass,
+      })
       .then((res) => {
-        if (!cancelled) setDetail(res);
+        if (reqIdRef.current === myReq) setDetail(res);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (reqIdRef.current === myReq) setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (reqIdRef.current === myReq) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      reqIdRef.current += 1;
     };
   }, [service, apiTimeRange]);
 
-  // NAN-1595: force a live re-fetch of the detail, bypassing the server cache.
+  // NAN-1595: force a live re-fetch of the detail, recomputing preset windows
+  // and canceling any stale in-flight request via reqIdRef.
   const refresh = () => {
     if (refreshing) return;
+    const myReq = ++reqIdRef.current;
+    const nextRange = timeRange ? toApiTimeRange(timeRange) : activeRange;
+    setActiveRange(nextRange);
     setRefreshing(true);
     setError(null);
     api.observability
-      .getServiceDetail(service, apiTimeRange, { onMeta: setCacheMeta, bypass: true })
-      .then((res) => setDetail(res))
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setRefreshing(false));
+      .getServiceDetail(service, nextRange, {
+        onMeta: (m) => {
+          if (reqIdRef.current === myReq) setCacheMeta(m);
+        },
+        bypass: true,
+      })
+      .then((res) => {
+        if (reqIdRef.current === myReq) setDetail(res);
+      })
+      .catch((err) => {
+        if (reqIdRef.current === myReq) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (reqIdRef.current === myReq) setRefreshing(false);
+      });
   };
 
   // SLOs are best-effort decoration — never block / error the detail on them.
@@ -462,11 +513,11 @@ export function ServiceDetail({ service, apiTimeRange, onBack, onOpenTrace }: Se
   // ServicesTab's server-side rate_per_sec so overview and drill-in agree. (RED
   // buckets are sparse — no zero-fill — so averaging over the bucket COUNT would
   // overstate a low-traffic service and re-open the very disagreement O9 fixes.)
-  const rateStepSecs = bucketStepSecs(detail.red.rate);
   const windowSecs = Math.max(
     1,
-    (parseUTCTimestamp(apiTimeRange.end).getTime() - parseUTCTimestamp(apiTimeRange.start).getTime()) / 1000
+    (parseUTCTimestamp(activeRange.end).getTime() - parseUTCTimestamp(activeRange.start).getTime()) / 1000
   );
+  const rateStepSecs = bucketStepSecs(detail.red.rate, Math.max(1, Math.round(windowSecs / 60)));
   const avgRate = sum.totalReq / windowSecs;
   const rateSeries: RedSeries[] = [
     { points: detail.red.rate.map((p) => p.v / rateStepSecs), color: 'var(--color-brand)', label: 'req/s', fill: true },
@@ -491,7 +542,7 @@ export function ServiceDetail({ service, apiTimeRange, onBack, onOpenTrace }: Se
           hosts. Enterprise-only (NAN-1544) — hidden on open builds where the route
           is absent. */}
       {capabilities.observabilityConvergence && (
-        <ServiceSecuritySignals service={service} apiTimeRange={apiTimeRange} />
+        <ServiceSecuritySignals service={service} apiTimeRange={activeRange} />
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5">

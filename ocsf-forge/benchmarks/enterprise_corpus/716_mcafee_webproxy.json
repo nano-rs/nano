@@ -1,0 +1,23 @@
+{
+  "id": "mcafee_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "McAfee Web Gateway",
+  "description": "Google SecOps [MCAFEE_WEBPROXY] (SYSLOG + KV (CEF), JSON, JSON + CEF) — McAfee / Trellix Web Gateway CEF over syslog proxy events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:10:01 mwg01.corp.internal CEF:0|McAfee|Web Gateway|12.2.1|200|URL Allowed|3|rt=Nov 15 2026 18:10:01 src=10.14.8.22 spt=51904 dst=198.51.100.18 dpt=443 suser=jdoe requestMethod=GET request=https://docs.corp-partner.example/spec.pdf act=allowed cs1Label=Category cs1=Business cs2Label=RuleName cs2=Allow-Business-HTTPS in=24120 out=1024",
+    "<134>Nov 15 18:10:29 mwg01.corp.internal CEF:0|McAfee|Web Gateway|12.2.1|403|URL Blocked Phishing|8|rt=Nov 15 2026 18:10:29 src=10.14.3.19 spt=54120 dst=198.51.100.91 dpt=443 suser=rjohnson requestMethod=GET request=https://sso-verify.bad.example/login act=blocked cs1Label=Category cs1=Phishing cs2Label=RuleName cs2=Block-Phishing in=512 out=620",
+    "<134>Nov 15 18:11:14 mwg01.corp.internal CEF:0|McAfee|Web Gateway|12.2.1|200|URL Allowed|3|rt=Nov 15 2026 18:11:14 src=10.14.4.18 spt=52811 dst=198.51.100.65 dpt=443 suser=mchen requestMethod=POST request=https://api.github.example/repos act=allowed cs1Label=Category cs1=Technology cs2Label=RuleName cs2=Allow-Dev-Tools in=48200 out=4120",
+    "<134>Nov 15 18:11:48 mwg01.corp.internal CEF:0|McAfee|Web Gateway|12.2.1|403|Malware Blocked|9|rt=Nov 15 2026 18:11:48 src=10.14.5.14 spt=59011 dst=192.0.2.144 dpt=80 suser=alvarez requestMethod=GET request=http://cdn.malware.example/update.exe act=blocked cs1Label=Category cs1=Malware cs2Label=RuleName cs2=Gateway-AntiMalware in=0 out=480",
+    "<134>Nov 15 18:12:22 mwg01.corp.internal CEF:0|McAfee|Web Gateway|12.2.1|200|URL Allowed|3|rt=Nov 15 2026 18:12:22 src=10.14.6.31 spt=51400 dst=198.51.100.40 dpt=443 suser=kpatel requestMethod=GET request=https://threatfeed.vendor.example/iocs.json act=allowed cs1Label=Category cs1=Security cs2Label=RuleName cs2=Allow-SecOps in=18420 out=820",
+    "<134>Nov 15 18:13:08 mwg01.corp.internal CEF:0|McAfee|Web Gateway|12.2.1|403|Category Blocked|6|rt=Nov 15 2026 18:13:08 src=10.14.7.25 spt=60211 dst=203.0.113.88 dpt=443 suser=lpatel requestMethod=GET request=https://vpn-proxy.bad.example/web act=blocked cs1Label=Category cs1=Anonymizers cs2Label=RuleName cs2=Block-Proxy-Avoidance in=512 out=540",
+    "<134>Nov 15 18:13:45 mwg01.corp.internal CEF:0|McAfee|Web Gateway|12.2.1|200|URL Allowed|3|rt=Nov 15 2026 18:13:45 src=10.14.9.14 spt=55410 dst=198.51.100.70 dpt=443 suser=ekim requestMethod=GET request=https://mail.corp-saas.example/inbox act=allowed cs1Label=Category cs1=Business cs2Label=RuleName cs2=Allow-Business-HTTPS in=9420 out=1120"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "ibm_sva",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "IBM Security Verify Access",
+  "description": "Google SecOps [IBM_SVA] (Syslog) — IBM Security Verify Access (ISVA/ISAM) audit logs via syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 20:00:05 isva01.corp.internal pdmgrd: 2026-11-15T20:00:05Z AUDIT authn user=a.morgan src_ip=192.0.2.77 app=CorporateSSO method=OIDC_MFA status=SUCCESS session_id=isva-88120 msg=\"User authenticated via OIDC with FIDO2\"",
+    "<134>Nov 16 20:08:18 isva01.corp.internal pdmgrd: 2026-11-16T20:08:18Z AUDIT authn user=b.patel src_ip=192.0.2.91 app=PartnerPortal method=FORMS_PASS status=FAILURE session_id=isva-88121 msg=\"Invalid username or password\"",
+    "<134>Nov 17 20:16:31 isva01.corp.internal pdmgrd: 2026-11-17T20:16:31Z AUDIT authz user=c.rivera src_ip=192.0.2.104 app=TreasuryAPI method=POLICY_EVAL status=DENIED session_id=isva-88122 msg=\"Missing required entitlement TREASURY_EXEC\"",
+    "<134>Nov 18 20:24:44 isva01.corp.internal pdmgrd: 2026-11-18T20:24:44Z AUDIT mgmt user=d.kim src_ip=192.0.2.118 app=ISVA_Admin method=REST_API status=SUCCESS session_id=isva-88123 msg=\"Published AAC authentication policy revision\"",
+    "<134>Nov 19 20:32:57 isva01.corp.internal pdmgrd: 2026-11-19T20:32:57Z AUDIT authn user=e.vance src_ip=192.0.2.131 app=HRPortal method=SAML2_SSO status=SUCCESS session_id=isva-88124 msg=\"SAML2 assertion consumed successfully\"",
+    "<134>Nov 15 20:40:11 isva01.corp.internal pdmgrd: 2026-11-15T20:40:11Z AUDIT session user=f.okonkwo src_ip=192.0.2.149 app=CorporateSSO method=LOGOUT status=SUCCESS session_id=isva-88125 msg=\"User terminated SSO session cleanly\"",
+    "<134>Nov 16 20:48:24 isva01.corp.internal pdmgrd: 2026-11-16T20:48:24Z AUDIT authn user=g.chen src_ip=192.0.2.162 app=LegacyERP method=KERBEROS status=SUCCESS session_id=isva-88126 msg=\"SPNEGO desktop SSO token validated\""
+  ]
+}

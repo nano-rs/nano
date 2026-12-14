@@ -1,0 +1,24 @@
+{
+  "id": "citrix_storefront",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Citrix Storefront",
+  "description": "Google SecOps [CITRIX_STOREFRONT] (JSON) — Citrix StoreFront authentication and virtual app launch JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T14:45:01Z\", \"eventId\": 28, \"level\": \"Information\", \"source\": \"Citrix Authentication Service\", \"storeName\": \"CorpStore\", \"user\": \"CORP\\\\jdoe\", \"clientIp\": \"198.51.100.22\", \"resourceName\": \"SAP-Desktop-Prod\", \"action\": \"AppLaunch\", \"status\": \"Success\", \"sessionId\": \"sf-99281700\"}",
+    "{\"timestamp\": \"2026-11-15T14:45:29Z\", \"eventId\": 29, \"level\": \"Information\", \"source\": \"Citrix Authentication Service\", \"storeName\": \"CorpStore\", \"user\": \"CORP\\\\alvarez\", \"clientIp\": \"198.51.100.35\", \"resourceName\": \"Finance-VDI\", \"action\": \"Authentication\", \"status\": \"Success\", \"sessionId\": \"sf-99281701\"}",
+    "{\"timestamp\": \"2026-11-15T14:46:14Z\", \"eventId\": 30, \"level\": \"Warning\", \"source\": \"Citrix Authentication Service\", \"storeName\": \"CorpStore\", \"user\": \"CORP\\\\unknown\", \"clientIp\": \"198.51.100.91\", \"resourceName\": \"CorpStore\", \"action\": \"Authentication\", \"status\": \"Failure\", \"sessionId\": \"sf-99281702\"}",
+    "{\"timestamp\": \"2026-11-15T14:46:48Z\", \"eventId\": 28, \"level\": \"Information\", \"source\": \"Citrix Authentication Service\", \"storeName\": \"CorpStore\", \"user\": \"CORP\\\\mchen\", \"clientIp\": \"203.0.113.44\", \"resourceName\": \"Eng-Linux-Desktop\", \"action\": \"AppLaunch\", \"status\": \"Success\", \"sessionId\": \"sf-99281703\"}",
+    "{\"timestamp\": \"2026-11-15T14:47:22Z\", \"eventId\": 31, \"level\": \"Information\", \"source\": \"Citrix Authentication Service\", \"storeName\": \"CorpStore\", \"user\": \"CORP\\\\kpatel\", \"clientIp\": \"198.51.100.58\", \"resourceName\": \"SecOps-Jumpbox\", \"action\": \"ResourceEnum\", \"status\": \"Success\", \"sessionId\": \"sf-99281704\"}",
+    "{\"timestamp\": \"2026-11-15T14:48:08Z\", \"eventId\": 32, \"level\": \"Warning\", \"source\": \"Citrix Authentication Service\", \"storeName\": \"CorpStore\", \"user\": \"CORP\\\\rjohnson\", \"clientIp\": \"192.0.2.72\", \"resourceName\": \"HR-Payroll-App\", \"action\": \"AppLaunch\", \"status\": \"Denied\", \"sessionId\": \"sf-99281705\"}",
+    "{\"timestamp\": \"2026-11-15T14:48:45Z\", \"eventId\": 33, \"level\": \"Information\", \"source\": \"Citrix Authentication Service\", \"storeName\": \"CorpStore\", \"user\": \"CORP\\\\jdoe\", \"clientIp\": \"198.51.100.22\", \"resourceName\": \"SAP-Desktop-Prod\", \"action\": \"Logoff\", \"status\": \"Success\", \"sessionId\": \"sf-99281706\"}"
+  ]
+}

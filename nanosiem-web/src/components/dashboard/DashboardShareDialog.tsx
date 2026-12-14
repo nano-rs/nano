@@ -215,8 +215,8 @@ export function DashboardShareDialog({
                 >
                   {[
                     { id: 'private' as DashboardVisibility, icon: Lock, iconClass: 'text-muted-foreground', label: 'Private', desc: 'Only you can view this dashboard.' },
-                    { id: 'group' as DashboardVisibility, icon: Users, iconClass: 'text-sky-400', label: 'Share with groups', desc: 'Members of selected groups can view.' },
-                    { id: 'public' as DashboardVisibility, icon: Globe, iconClass: 'text-emerald-400', label: 'Public', desc: 'All users with dashboard access can view.' },
+                    { id: 'group' as DashboardVisibility, icon: Users, iconClass: 'text-sky-700 dark:text-sky-400', label: 'Share with groups', desc: 'Members of selected groups can view.' },
+                    { id: 'public' as DashboardVisibility, icon: Globe, iconClass: 'text-emerald-700 dark:text-emerald-400', label: 'Public', desc: 'All users with dashboard access can view.' },
                   ].map(opt => {
                     const Icon = opt.icon;
                     const selected = visibility === opt.id;
@@ -309,7 +309,7 @@ export function DashboardShareDialog({
                 <div className="rounded-md bg-amber-500/10 border border-amber-500/30 px-3 py-2 flex items-start gap-2">
                   <CircleAlert className="w-[13px] h-[13px] text-amber-500 shrink-0 mt-0.5" />
                   <div className="flex-1 min-w-0">
-                    <p className="text-[12px] font-semibold text-amber-400">Users lost access</p>
+                    <p className="text-[12px] font-semibold text-amber-700 dark:text-amber-400">Users lost access</p>
                     <p className="text-[10.5px] text-muted-foreground mt-0.5">
                       {affectedUsers.map(u => u.user_name).join(', ')}
                     </p>
@@ -319,8 +319,8 @@ export function DashboardShareDialog({
 
               {error && (
                 <div className="rounded-md bg-rose-500/10 border border-rose-500/30 px-3 py-2 flex items-start gap-2">
-                  <CircleAlert className="w-[13px] h-[13px] text-rose-400 shrink-0 mt-0.5" />
-                  <p className="text-[11.5px] text-rose-400">{error}</p>
+                  <CircleAlert className="w-[13px] h-[13px] text-rose-700 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <p className="text-[11.5px] text-rose-700 dark:text-rose-400">{error}</p>
                 </div>
               )}
             </>

@@ -61,6 +61,9 @@ fn token(source_id: Option<Uuid>, state: &str, last_used_minute: Option<u32>) ->
         revoked_at: None,
         revoked_by: None,
         revocable: true,
+        ingest_mode: Default::default(),
+        skip_enrichment: false,
+        skip_pipelines: false,
     }
 }
 
@@ -210,4 +213,29 @@ fn platform_owned_source_types_are_system_route_keys() {
     assert_eq!(keys, vec!["legacy_fw"]);
     // Legitimate look-alikes still convert.
     assert!(validate_route_key("linux_audit").is_ok());
+}
+
+#[test]
+fn multi_alias_source_sums_every_match_value() {
+    let multi = source("Multi", Some(&["a_one", "A_Two"]), true);
+    let mut early = activity("a_two", 4);
+    early.first_seen = Some(Utc.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap());
+    early.last_seen = Some(Utc.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap());
+    let statuses = connect_statuses(
+        &[multi],
+        &[activity("a_one", 3), early, activity("other", 100)],
+        &[],
+    );
+    assert_eq!(statuses[0].route_key, "a_one");
+    assert_eq!(statuses[0].events_24h, 7, "events under every alias count");
+    assert_eq!(
+        statuses[0].first_seen,
+        Some(Utc.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap()),
+        "earliest first_seen across aliases"
+    );
+    assert_eq!(
+        statuses[0].last_seen,
+        Some(Utc.with_ymd_and_hms(2026, 11, 3, 11, 0, 0).unwrap()),
+        "latest last_seen across aliases"
+    );
 }

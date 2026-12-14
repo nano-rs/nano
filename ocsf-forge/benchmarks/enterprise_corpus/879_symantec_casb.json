@@ -1,0 +1,25 @@
+{
+  "id": "symantec_casb",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Symantec CloudSOC CASB",
+  "description": "Google SecOps [SYMANTEC_CASB] (SYSLOG + JSON, JSON) — Symantec CloudSOC CASB syslog-wrapped JSON cloud activity and DLP events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6006,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:00:00 cloudsoc.corp.internal cloudsoc: {\"created_timestamp\":\"2026-11-15T12:00:00Z\",\"event_id\":\"csoc-4401\",\"service\":\"Box\",\"user\":\"alice@corp.example\",\"source_ip\":\"198.51.100.11\",\"activity_type\":\"Download\",\"object_name\":\"audit_report_2026.pdf\",\"severity\":\"HIGH\",\"policy_name\":\"HR_Data_Governance\",\"action\":\"BLOCK\",\"threat_score\":78}",
+    "<134>Nov 15 12:04:00 cloudsoc.corp.internal cloudsoc: {\"created_timestamp\":\"2026-11-15T12:04:00Z\",\"event_id\":\"csoc-4402\",\"service\":\"Microsoft 365\",\"user\":\"bob@corp.example\",\"source_ip\":\"198.51.100.12\",\"activity_type\":\"Share\",\"object_name\":\"q4_forecast.xlsx\",\"severity\":\"HIGH\",\"policy_name\":\"External_Share_DLP\",\"action\":\"QUARANTINE\",\"threat_score\":84}",
+    "<134>Nov 15 12:08:00 cloudsoc.corp.internal cloudsoc: {\"created_timestamp\":\"2026-11-15T12:08:00Z\",\"event_id\":\"csoc-4403\",\"service\":\"Google Drive\",\"user\":\"carol@corp.example\",\"source_ip\":\"198.51.100.13\",\"activity_type\":\"Upload\",\"object_name\":\"roadmap_2027.pptx\",\"severity\":\"MEDIUM\",\"policy_name\":\"Source_Code_Policy\",\"action\":\"ALERT\",\"threat_score\":62}",
+    "<134>Nov 15 12:12:00 cloudsoc.corp.internal cloudsoc: {\"created_timestamp\":\"2026-11-15T12:12:00Z\",\"event_id\":\"csoc-4404\",\"service\":\"Salesforce\",\"user\":\"dave@corp.example\",\"source_ip\":\"198.51.100.14\",\"activity_type\":\"Export\",\"object_name\":\"customer_export.csv\",\"severity\":\"HIGH\",\"policy_name\":\"CRM_Bulk_Export\",\"action\":\"BLOCK\",\"threat_score\":81}",
+    "<134>Nov 15 12:16:00 cloudsoc.corp.internal cloudsoc: {\"created_timestamp\":\"2026-11-15T12:16:00Z\",\"event_id\":\"csoc-4405\",\"service\":\"ServiceNow\",\"user\":\"eve@corp.example\",\"source_ip\":\"198.51.100.15\",\"activity_type\":\"Login\",\"object_name\":\"merger_terms.docx\",\"severity\":\"LOW\",\"policy_name\":\"Geo_Monitoring\",\"action\":\"ALLOW\",\"threat_score\":15}",
+    "<134>Nov 15 12:20:00 cloudsoc.corp.internal cloudsoc: {\"created_timestamp\":\"2026-11-15T12:20:00Z\",\"event_id\":\"csoc-4406\",\"service\":\"Dropbox\",\"user\":\"frank@corp.example\",\"source_ip\":\"198.51.100.16\",\"activity_type\":\"Upload\",\"object_name\":\"hr_compensation.xlsx\",\"severity\":\"CRITICAL\",\"policy_name\":\"Unsanctioned_Cloud\",\"action\":\"BLOCK\",\"threat_score\":92}",
+    "<134>Nov 15 12:24:00 cloudsoc.corp.internal cloudsoc: {\"created_timestamp\":\"2026-11-15T12:24:00Z\",\"event_id\":\"csoc-4407\",\"service\":\"Box\",\"user\":\"grace@corp.example\",\"source_ip\":\"198.51.100.17\",\"activity_type\":\"Delete\",\"object_name\":\"source_archive.zip\",\"severity\":\"MEDIUM\",\"policy_name\":\"Mass_Delete_Policy\",\"action\":\"ALERT\",\"threat_score\":66}"
+  ]
+}

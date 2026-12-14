@@ -1,0 +1,22 @@
+{
+  "id": "netskope_web_alert_json",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Netskope Web Alert",
+  "description": "Enterprise network firewall sase routing telemetry (JSON) for Netskope Web Alert [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"_id\":\"ns-0001\",\"timestamp\":1795875721,\"type\":\"connection\",\"alert_type\":\"DLP\",\"app\":\"CloudStorage\",\"appcategory\":\"Cloud Storage\",\"user\":\"alice@corp.example.com\",\"srcip\":\"10.20.1.15\",\"dstip\":\"198.51.100.44\",\"url\":\"https://upload.example.com/v1/files/payroll_q4.csv\",\"action\":\"block\",\"policy\":\"Block-PII-Upload\",\"dlp_profile\":\"US-SSN-PCI\",\"cci\":82,\"ccl\":\"high\",\"hostname\":\"wkstn-alice.corp.example.com\",\"browser\":\"Chrome\",\"os\":\"macOS\",\"site\":\"HQ-NYC\"}",
+    "{\"_id\":\"ns-0002\",\"timestamp\":1795875725,\"type\":\"connection\",\"alert_type\":\"Malware\",\"app\":\"Web Browsing\",\"appcategory\":\"Malware\",\"user\":\"bob@corp.example.com\",\"srcip\":\"10.20.1.16\",\"dstip\":\"203.0.113.199\",\"url\":\"https://drop.example.net/invoice_macro.docm\",\"action\":\"block\",\"policy\":\"Block-Malware-Downloads\",\"malware_name\":\"Trojan.Downloader.VBA\",\"cci\":15,\"ccl\":\"poor\",\"hostname\":\"wkstn-bob.corp.example.com\",\"browser\":\"Edge\",\"os\":\"Windows 11\",\"site\":\"HQ-NYC\"}",
+    "{\"_id\":\"ns-0003\",\"timestamp\":1795875730,\"type\":\"connection\",\"alert_type\":\"policy\",\"app\":\"CRM-SaaS\",\"appcategory\":\"CRM\",\"user\":\"charlie@corp.example.com\",\"srcip\":\"10.20.1.18\",\"dstip\":\"198.51.100.55\",\"url\":\"https://crm.example.com/api/v2/export\",\"action\":\"alert\",\"policy\":\"Monitor-Bulk-Export\",\"cci\":95,\"ccl\":\"excellent\",\"hostname\":\"wkstn-charlie.corp.example.com\",\"browser\":\"Chrome\",\"os\":\"macOS\",\"site\":\"Branch-SFO\"}",
+    "{\"_id\":\"ns-0004\",\"timestamp\":1795875735,\"type\":\"connection\",\"alert_type\":\"Security Assessment\",\"app\":\"GenAI-Chat\",\"appcategory\":\"Generative AI\",\"user\":\"dave@corp.example.com\",\"srcip\":\"10.20.1.25\",\"dstip\":\"198.51.100.88\",\"url\":\"https://ai.example.org/chat/completions\",\"action\":\"coach\",\"policy\":\"Coach-Unsanctioned-AI\",\"cci\":61,\"ccl\":\"medium\",\"hostname\":\"wkstn-dave.corp.example.com\",\"browser\":\"Firefox\",\"os\":\"Linux\",\"site\":\"Remote-VPN\"}",
+    "{\"_id\":\"ns-0005\",\"timestamp\":1795875740,\"type\":\"connection\",\"alert_type\":\"Malware\",\"app\":\"Web Browsing\",\"appcategory\":\"Phishing\",\"user\":\"eve@corp.example.com\",\"srcip\":\"10.20.5.33\",\"dstip\":\"192.0.2.66\",\"url\":\"https://sso-verify.example.org/login\",\"action\":\"block\",\"policy\":\"Block-Credential-Phishing\",\"cci\":10,\"ccl\":\"poor\",\"hostname\":\"wkstn-eve.corp.example.com\",\"browser\":\"Chrome\",\"os\":\"Windows 11\",\"site\":\"HQ-NYC\"}",
+    "{\"_id\":\"ns-0006\",\"timestamp\":1795875745,\"type\":\"connection\",\"alert_type\":\"policy\",\"app\":\"CodeRepo\",\"appcategory\":\"Development Tools\",\"user\":\"frank@corp.example.com\",\"srcip\":\"10.20.1.40\",\"dstip\":\"198.51.100.60\",\"url\":\"https://git.example.com/corp/infra/pulls\",\"action\":\"allow\",\"policy\":\"Allow-Engineering-Tools\",\"cci\":96,\"ccl\":\"excellent\",\"hostname\":\"wkstn-frank.corp.example.com\",\"browser\":\"Chrome\",\"os\":\"macOS\",\"site\":\"Branch-LON\"}"
+  ]
+}

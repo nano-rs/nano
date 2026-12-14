@@ -1,0 +1,24 @@
+{
+  "id": "zeek_ssh_tsv",
+  "category": "ids_ips_ndr",
+  "vendor": "Zeek SSH TSV",
+  "description": "Enterprise ids ips ndr telemetry (TSV/CSV/Pipe/ELFF) for Zeek SSH TSV [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tversion\tauth_success\tauth_attempts\tdirection\tclient\tserver\tcipher_alg\tmac_alg\tcompression_alg\tkex_alg\thost_key_alg\thost_key",
+    "1795875721.123456\tCZh1a2b3c4d5e6f7\t10.20.1.5\t51200\t10.20.2.10\t22\t2\tT\t1\tOUTBOUND\tSSH-2.0-OpenSSH_9.6\tSSH-2.0-OpenSSH_9.6p1\tchacha20-poly1305@openssh.com\tumac-128-etm@openssh.com\tnone\tcurve25519-sha256\tssh-ed25519\t11:22:33:44:55:66:77:88",
+    "1795875725.234567\tCZh2b3c4d5e6f7a8\t203.0.113.77\t44100\t198.51.100.10\t22\t2\tF\t6\tINBOUND\tSSH-2.0-paramiko_3.4.0\tSSH-2.0-OpenSSH_9.6p1\taes256-ctr\thmac-sha2-256\tnone\tdiffie-hellman-group14-sha256\tssh-ed25519\t11:22:33:44:55:66:77:88",
+    "1795875730.345678\tCZh3c4d5e6f7a8b9\t10.20.1.15\t52311\t10.20.2.11\t22\t2\tT\t1\tOUTBOUND\tSSH-2.0-OpenSSH_9.8\tSSH-2.0-OpenSSH_9.6p1\taes256-gcm@openssh.com\tumac-128-etm@openssh.com\tnone\tcurve25519-sha256\tssh-ed25519\t22:33:44:55:66:77:88:99",
+    "1795875735.456789\tCZh4d5e6f7a8b9c0\t192.0.2.88\t48811\t198.51.100.10\t22\t2\tF\t3\tINBOUND\tSSH-2.0-libssh_0.10.6\tSSH-2.0-OpenSSH_9.6p1\taes128-ctr\thmac-sha2-256\tnone\tcurve25519-sha256\tssh-ed25519\t11:22:33:44:55:66:77:88",
+    "1795875740.567890\tCZh5e6f7a8b9c0d1\t10.20.1.25\t55210\t10.20.0.21\t22\t2\tT\t1\tOUTBOUND\tSSH-2.0-OpenSSH_9.6\tSSH-2.0-Cisco-1.25\taes256-ctr\thmac-sha2-256\tnone\tdiffie-hellman-group14-sha256\trsa-sha2-512\t33:44:55:66:77:88:99:aa",
+    "1795875745.678901\tCZh6f7a8b9c0d1e2\t10.20.8.41\t50100\t10.20.9.20\t22\t2\tF\t4\tOUTBOUND\tSSH-2.0-Go\tSSH-2.0-OpenSSH_9.6p1\tchacha20-poly1305@openssh.com\tumac-128-etm@openssh.com\tnone\tcurve25519-sha256\tssh-ed25519\t44:55:66:77:88:99:aa:bb"
+  ]
+}

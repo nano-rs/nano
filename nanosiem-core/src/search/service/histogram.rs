@@ -27,6 +27,38 @@ impl SearchService {
         // Extract base filter (everything before the first pipe command)
         let base_query = extract_base_query(query);
 
+        if let Some(ref external_executor) = self.external_executor {
+            let ds_str = match dataset {
+                crate::query::Dataset::Logs => None,
+                crate::query::Dataset::Spans => Some("spans".to_string()),
+                crate::query::Dataset::Metrics => Some("metrics".to_string()),
+                crate::query::Dataset::Risk => return Ok(Vec::new()),
+                crate::query::Dataset::Signals => Some("signals".to_string()),
+            };
+            let scope = crate::auth::ScopeSet::from_denied(deny_set.clone());
+            let req = SearchRequest {
+                query: if base_query.is_empty() {
+                    "*".to_string()
+                } else {
+                    base_query.to_string()
+                },
+                time_range: time_range.clone(),
+                limit: Some(1),
+                offset: Some(0),
+                include_sql: Some(false),
+                skip_histogram: false,
+                skip_field_stats: true,
+                use_cache: false,
+                table_view: false,
+                request_id: query_id.map(str::to_string),
+                async_mode: false,
+                priority: None,
+                dataset: ds_str,
+            };
+            let resp = external_executor.execute_search(req, &scope).await?;
+            return Ok(resp.histogram.unwrap_or_default());
+        }
+
         // A leading-pipe query (e.g. `| stats count by src_ip`) has no base
         // filter, so `base_query` is empty. Mirror the main parser's `query()`,
         // which substitutes an implicit match-all wildcard for a leading `|`;

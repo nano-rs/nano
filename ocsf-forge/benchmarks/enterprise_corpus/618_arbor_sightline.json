@@ -1,0 +1,23 @@
+{
+  "id": "arbor_sightline",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Netscout Arbor Sightline",
+  "description": "Google SecOps [ARBOR_SIGHTLINE] (SYSLOG + JSON) — Netscout Arbor Sightline DDoS detection syslog+JSON events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 21:20:01 arbor-sp01.corp.internal arbor_sightline: {\"timestamp\": \"2026-11-15T21:20:01Z\", \"alert_id\": 849101, \"alert_type\": \"dos_host_detection\", \"importance\": 2, \"classification\": \"high\", \"direction\": \"Incoming\", \"managed_object\": \"Prod-Edge-Prefix\", \"dst_ip\": \"203.0.113.10\", \"src_ip\": \"198.51.100.140\", \"misuse_types\": [\"TCP SYN\"], \"max_impact_bps\": 3420000000, \"max_impact_pps\": 480000, \"status\": \"Ongoing\"}",
+    "<134>Nov 15 21:20:29 arbor-sp01.corp.internal arbor_sightline: {\"timestamp\": \"2026-11-15T21:20:29Z\", \"alert_id\": 849102, \"alert_type\": \"dos_host_detection\", \"importance\": 2, \"classification\": \"critical\", \"direction\": \"Incoming\", \"managed_object\": \"Prod-Edge-Prefix\", \"dst_ip\": \"203.0.113.11\", \"src_ip\": \"198.51.100.141\", \"misuse_types\": [\"UDP Amplification\"], \"max_impact_bps\": 6120000000, \"max_impact_pps\": 790000, \"status\": \"Mitigated\"}",
+    "<134>Nov 15 21:21:14 arbor-sp01.corp.internal arbor_sightline: {\"timestamp\": \"2026-11-15T21:21:14Z\", \"alert_id\": 849103, \"alert_type\": \"dos_host_detection\", \"importance\": 1, \"classification\": \"medium\", \"direction\": \"Incoming\", \"managed_object\": \"Prod-Edge-Prefix\", \"dst_ip\": \"203.0.113.12\", \"src_ip\": \"192.0.2.150\", \"misuse_types\": [\"ICMP\"], \"max_impact_bps\": 420000000, \"max_impact_pps\": 82000, \"status\": \"Ongoing\"}",
+    "<134>Nov 15 21:21:48 arbor-sp01.corp.internal arbor_sightline: {\"timestamp\": \"2026-11-15T21:21:48Z\", \"alert_id\": 849104, \"alert_type\": \"dos_host_detection\", \"importance\": 2, \"classification\": \"high\", \"direction\": \"Incoming\", \"managed_object\": \"Prod-Edge-Prefix\", \"dst_ip\": \"203.0.113.10\", \"src_ip\": \"198.51.100.142\", \"misuse_types\": [\"DNS Amplification\"], \"max_impact_bps\": 4810000000, \"max_impact_pps\": 620000, \"status\": \"Mitigated\"}",
+    "<134>Nov 15 21:22:22 arbor-sp01.corp.internal arbor_sightline: {\"timestamp\": \"2026-11-15T21:22:22Z\", \"alert_id\": 849105, \"alert_type\": \"dos_host_detection\", \"importance\": 1, \"classification\": \"medium\", \"direction\": \"Outgoing\", \"managed_object\": \"Prod-Edge-Prefix\", \"dst_ip\": \"10.20.4.18\", \"src_ip\": \"198.51.100.180\", \"misuse_types\": [\"TCP ACK\"], \"max_impact_bps\": 180000000, \"max_impact_pps\": 34000, \"status\": \"Ongoing\"}",
+    "<134>Nov 15 21:23:08 arbor-sp01.corp.internal arbor_sightline: {\"timestamp\": \"2026-11-15T21:23:08Z\", \"alert_id\": 849106, \"alert_type\": \"dos_host_detection\", \"importance\": 2, \"classification\": \"high\", \"direction\": \"Incoming\", \"managed_object\": \"Prod-Edge-Prefix\", \"dst_ip\": \"203.0.113.14\", \"src_ip\": \"192.0.2.155\", \"misuse_types\": [\"NTP Amplification\"], \"max_impact_bps\": 2940000000, \"max_impact_pps\": 410000, \"status\": \"Mitigated\"}",
+    "<134>Nov 15 21:23:45 arbor-sp01.corp.internal arbor_sightline: {\"timestamp\": \"2026-11-15T21:23:45Z\", \"alert_id\": 849107, \"alert_type\": \"dos_host_detection\", \"importance\": 0, \"classification\": \"low\", \"direction\": \"Incoming\", \"managed_object\": \"Prod-Edge-Prefix\", \"dst_ip\": \"203.0.113.10\", \"src_ip\": \"198.51.100.140\", \"misuse_types\": [\"TCP SYN\"], \"max_impact_bps\": 12000000, \"max_impact_pps\": 2100, \"status\": \"Done\"}"
+  ]
+}

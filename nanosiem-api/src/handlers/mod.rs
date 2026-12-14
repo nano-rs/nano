@@ -30,7 +30,9 @@ mod audit_durability_callsites_tests;
 #[cfg(feature = "enterprise")]
 pub mod airgap;
 pub mod auth;
+pub mod backparse_jobs;
 pub mod capabilities;
+pub mod cloud_pull_leases;
 // Cases + queues + queue-routing-rules + case-grouping settings handlers —
 // lifted to nanosiem-enterprise in NAN-752 (Phase 2 of the open-core split).
 // Re-exported here so route registrations (`handlers::cases::list_cases`,
@@ -89,6 +91,7 @@ pub use nanosiem_enterprise::handlers::integration_generation;
 pub mod backup_status;
 pub mod credential_keys;
 pub mod ingest_tokens;
+pub mod vector_mtls;
 pub mod inputlookup_allowlist;
 pub mod ip_allowlist;
 #[cfg(feature = "enterprise")]
@@ -101,6 +104,7 @@ pub mod log_source_connect;
 pub mod log_source_deploy_jobs;
 pub mod log_source_health_series;
 pub mod log_sources;
+pub mod pipeline_sync;
 pub mod pipeline_tap;
 pub mod pipelines;
 pub mod lookup;
@@ -120,6 +124,7 @@ pub mod mitre;
 pub use nanosiem_enterprise::handlers::notebooks;
 pub mod notifications;
 pub mod observability_metric_monitors;
+pub(crate) mod observability_search_proxy;
 // Observability ↔ Security convergence cross-link (NAN-1542) — ENTERPRISE only
 // (NAN-1544). Open builds omit the route + spec path entirely.
 #[cfg(feature = "enterprise")]
@@ -133,6 +138,8 @@ pub mod observability_synthetics;
 pub use nanosiem_enterprise::handlers::oidc;
 pub mod onboarding;
 pub mod parser_repositories;
+pub mod parsers_forge;
+pub mod parsers_forge_auto_heal;
 #[cfg(feature = "enterprise")]
 pub mod playbook_repositories;
 #[cfg(feature = "enterprise")]
@@ -161,9 +168,11 @@ pub mod settings;
 pub mod setup;
 pub mod siem_health;
 pub mod siem_health_suppressions;
+pub mod system_health;
 pub mod system_health_events;
 pub mod source_configs;
 pub mod source_scopes;
+pub mod storage_migration;
 pub mod system;
 pub mod tuning;
 pub mod upload;

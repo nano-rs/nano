@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_casb",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Zscaler CASB",
+  "description": "Google SecOps [ZSCALER_CASB] (JSON) — Zscaler SaaS Security CASB DLP and sharing JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T20:00:01Z\", \"tenant\": \"corp.example\", \"application\": \"Microsoft SharePoint\", \"user\": \"alvarez@corp.example\", \"department\": \"Finance\", \"srcip\": \"10.14.21.18\", \"action\": \"Quarantine\", \"policy\": \"CASB-Sensitive-Sharing\", \"file_name\": \"FY26_Forecast.xlsx\", \"collaboration_scope\": \"External\", \"dlp_engine\": \"Financial_Data\", \"severity\": \"High\"}",
+    "{\"timestamp\": \"2026-11-15T20:00:29Z\", \"tenant\": \"corp.example\", \"application\": \"Google Drive\", \"user\": \"rjohnson@corp.example\", \"department\": \"Sales\", \"srcip\": \"10.14.21.22\", \"action\": \"RevokeShare\", \"policy\": \"CASB-Public-Link-Block\", \"file_name\": \"Customer_Accounts.csv\", \"collaboration_scope\": \"Public\", \"dlp_engine\": \"Customer_PII\", \"severity\": \"Critical\"}",
+    "{\"timestamp\": \"2026-11-15T20:01:14Z\", \"tenant\": \"corp.example\", \"application\": \"Slack\", \"user\": \"mchen@corp.example\", \"department\": \"Engineering\", \"srcip\": \"10.14.21.25\", \"action\": \"Alert\", \"policy\": \"CASB-SourceCode-Monitor\", \"file_name\": \"deploy_config.yaml\", \"collaboration_scope\": \"Internal\", \"dlp_engine\": \"Source_Code\", \"severity\": \"Medium\"}",
+    "{\"timestamp\": \"2026-11-15T20:01:48Z\", \"tenant\": \"corp.example\", \"application\": \"Box\", \"user\": \"mgarcia@corp.example\", \"department\": \"HR\", \"srcip\": \"10.14.21.30\", \"action\": \"Block\", \"policy\": \"CASB-HR-Protection\", \"file_name\": \"Comp_Review_2026.pdf\", \"collaboration_scope\": \"External\", \"dlp_engine\": \"HR_Confidential\", \"severity\": \"High\"}",
+    "{\"timestamp\": \"2026-11-15T20:02:22Z\", \"tenant\": \"corp.example\", \"application\": \"Salesforce\", \"user\": \"ekim@corp.example\", \"department\": \"Operations\", \"srcip\": \"10.14.21.34\", \"action\": \"Allow\", \"policy\": \"CASB-Audit-CRM\", \"file_name\": \"Pipeline_Q4.csv\", \"collaboration_scope\": \"Internal\", \"dlp_engine\": \"Business_Data\", \"severity\": \"Low\"}",
+    "{\"timestamp\": \"2026-11-15T20:03:08Z\", \"tenant\": \"corp.example\", \"application\": \"Microsoft OneDrive\", \"user\": \"kpatel@corp.example\", \"department\": \"Security\", \"srcip\": \"10.14.21.40\", \"action\": \"Quarantine\", \"policy\": \"CASB-Malware-Scan\", \"file_name\": \"suspicious_sample.zip\", \"collaboration_scope\": \"Internal\", \"dlp_engine\": \"Malware_Detected\", \"severity\": \"Critical\"}",
+    "{\"timestamp\": \"2026-11-15T20:03:45Z\", \"tenant\": \"corp.example\", \"application\": \"Dropbox\", \"user\": \"lpatel@corp.example\", \"department\": \"Product\", \"srcip\": \"10.14.21.44\", \"action\": \"RemoveCollaborator\", \"policy\": \"CASB-External-Collab\", \"file_name\": \"Specs_v4.docx\", \"collaboration_scope\": \"External\", \"dlp_engine\": \"Intellectual_Property\", \"severity\": \"Medium\"}"
+  ]
+}

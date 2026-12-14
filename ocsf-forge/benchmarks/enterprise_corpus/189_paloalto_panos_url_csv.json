@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_panos_url_csv",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Palo Alto PAN-OS Url",
+  "description": "Enterprise firewalls ngfw network telemetry (TSV/CSV/Pipe/ELFF) for Palo Alto PAN-OS Url [wave2]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "1,2026/11/28 14:22:01,013101000123,THREAT,url,2561,2026/11/28 14:22:01,10.20.1.15,198.51.100.44,192.0.2.10,198.51.100.44,\"Allow Web, Outbound\",corp\\alice,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:01,94001,1,51422,443,41422,443,0x402000,tcp,alert,\"https://shop.example.com/search?tags=laptop,dock,usb&sort=price\",URL Filtering(9999),shopping,informational,client-to-server,760001,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,\"text/html\",0,,0,0,0,0,,pa-5220-01,GET,\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\",\"https://portal.example.com/home\"",
+    "1,2026/11/28 14:22:05,013101000123,THREAT,url,2561,2026/11/28 14:22:05,10.20.1.16,192.0.2.66,192.0.2.10,192.0.2.66,\"Allow Web, Outbound\",corp\\bob,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:05,94002,1,51499,443,41499,443,0x402000,tcp,block-url,\"https://phish.example.org/oauth/login?redirect=https://mail.example.com,sso&user=bob\",URL Filtering(9999),phishing,medium,client-to-server,760002,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,\"text/html\",0,,0,0,0,0,,pa-5220-01,POST,\"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\",\"https://phish.example.org/\"",
+    "1,2026/11/28 14:22:10,013101000123,THREAT,url,2561,2026/11/28 14:22:10,10.20.8.41,203.0.113.199,192.0.2.10,203.0.113.199,\"Allow Web, Outbound\",corp\\eve,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:10,94003,1,50100,80,40100,80,0x402000,tcp,block-url,\"http://c2.example.net/gate.php?id=10,20,30&key=a=b\",URL Filtering(9999),command-and-control,high,client-to-server,760003,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,\"application/octet-stream\",0,,0,0,0,0,,pa-5220-01,GET,\"curl/8.7.1\",\"\"",
+    "1,2026/11/28 14:22:15,013101000123,THREAT,url,2561,2026/11/28 14:22:15,10.20.1.18,198.51.100.12,192.0.2.10,198.51.100.12,\"Allow Web, Outbound\",corp\\charlie,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:15,94004,1,53011,443,43011,443,0x402000,tcp,alert,\"https://docs.example.com/api/v2/export?cols=id,name,owner&fmt=csv\",URL Filtering(9999),business-and-economy,informational,client-to-server,760004,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,\"text/csv\",0,,0,0,0,0,,pa-5220-01,GET,\"Mozilla/5.0 (X11; Linux x86_64)\",\"https://docs.example.com/app\"",
+    "1,2026/11/28 14:22:20,013101000123,THREAT,url,2561,2026/11/28 14:22:20,10.20.2.25,203.0.113.88,192.0.2.10,203.0.113.88,\"Allow Web, Outbound\",corp\\dave,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:20,94005,1,49102,443,39102,443,0x402000,tcp,block-url,\"https://malware.example.net/dl/dropper.exe?ver=1,2&arch=x64\",URL Filtering(9999),malware,critical,client-to-server,760005,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,\"application/x-msdownload\",0,,0,0,0,0,,pa-5220-01,GET,\"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\",\"https://promo.example.net/\"",
+    "1,2026/11/28 14:22:25,013101000123,THREAT,url,2561,2026/11/28 14:22:25,10.20.1.25,198.51.100.88,192.0.2.10,198.51.100.88,\"Allow CI Runners\",corp\\svc_ci,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:25,94006,1,55210,443,45210,443,0x402000,tcp,alert,\"https://registry.example.com/packages?scope=core,net&tag=latest\",URL Filtering(9999),computer-and-internet-info,informational,client-to-server,760006,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,\"application/json\",0,,0,0,0,0,,pa-5220-01,GET,\"pip/24.2\",\"\"",
+    "1,2026/11/28 14:22:30,013101000123,THREAT,url,2561,2026/11/28 14:22:30,10.20.1.40,198.51.100.90,192.0.2.10,198.51.100.90,\"Allow Web, Outbound\",corp\\frank,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:30,94007,1,55321,443,45321,443,0x402000,tcp,continue,\"https://storage.example.net/share?files=q4,summary.pdf\",URL Filtering(9999),online-storage-and-backup,low,client-to-server,760007,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,\"application/pdf\",0,,0,0,0,0,,pa-5220-01,GET,\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\",\"https://mail.example.com/\""
+  ]
+}

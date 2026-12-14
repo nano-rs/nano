@@ -1,0 +1,26 @@
+{
+  "id": "nasuni_file_services",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Nasuni File Services Platform",
+  "description": "Google SecOps [NASUNI_FILE_SERVICES] (SYSLOG + JSON , CSV) — Nasuni Edge Appliance File Services RFC 5424 syslog with JSON SMB/NFS file audit payloads",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    4006,
+    4010
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "file.path"
+  ],
+  "samples": [
+    "<134>1 2026-11-18T16:05:14.210Z nasuni-nea01.corp.internal nasuni_audit 1420 - - {\"timestamp\":\"2026-11-18T16:05:14.210Z\",\"event_type\":\"AUDIT_WRITE\",\"volume\":\"corp-eng-designs\",\"appliance\":\"nasuni-nea01.corp.internal\",\"protocol\":\"SMB3\",\"client_ip\":\"10.20.6.45\",\"username\":\"CORP\\\\r.kim\",\"path\":\"/projects/2026/cad_blueprint_v4.dwg\",\"bytes\":1482910,\"status\":\"SUCCESS\",\"is_dir\":false,\"share_name\":\"engineering\"}",
+    "<134>1 2026-11-18T16:13:29.408Z nasuni-nea01.corp.internal nasuni_audit 1420 - - {\"timestamp\":\"2026-11-18T16:13:29.408Z\",\"event_type\":\"AUDIT_READ\",\"volume\":\"corp-finance\",\"appliance\":\"nasuni-nea01.corp.internal\",\"protocol\":\"SMB3\",\"client_ip\":\"10.24.2.18\",\"username\":\"CORP\\\\j.miller\",\"path\":\"/q4_close/consolidated_gl.xlsx\",\"bytes\":842100,\"status\":\"SUCCESS\",\"is_dir\":false,\"share_name\":\"finance\"}",
+    "<134>1 2026-11-18T16:22:05.814Z nasuni-nea01.corp.internal nasuni_audit 1420 - - {\"timestamp\":\"2026-11-18T16:22:05.814Z\",\"event_type\":\"AUDIT_DELETE\",\"volume\":\"corp-hr-docs\",\"appliance\":\"nasuni-nea01.corp.internal\",\"protocol\":\"SMB3\",\"client_ip\":\"10.22.1.14\",\"username\":\"CORP\\\\s.davis\",\"path\":\"/archive/2022_temp_rosters.csv\",\"bytes\":128400,\"status\":\"SUCCESS\",\"is_dir\":false,\"share_name\":\"hr\"}",
+    "<134>1 2026-11-18T16:30:41.119Z nasuni-nea01.corp.internal nasuni_audit 1420 - - {\"timestamp\":\"2026-11-18T16:30:41.119Z\",\"event_type\":\"AUDIT_RENAME\",\"volume\":\"corp-finance\",\"appliance\":\"nasuni-nea01.corp.internal\",\"protocol\":\"SMB3\",\"client_ip\":\"10.24.4.88\",\"username\":\"CORP\\\\t.walker\",\"path\":\"/q4_close/tax_filing.pdf.encrypted\",\"bytes\":512000,\"status\":\"SUCCESS\",\"is_dir\":false,\"share_name\":\"finance\"}",
+    "<134>1 2026-11-18T16:39:18.602Z nasuni-nea01.corp.internal nasuni_audit 1420 - - {\"timestamp\":\"2026-11-18T16:39:18.602Z\",\"event_type\":\"AUDIT_OPEN_DENIED\",\"volume\":\"corp-legal\",\"appliance\":\"nasuni-nea01.corp.internal\",\"protocol\":\"SMB3\",\"client_ip\":\"10.26.4.41\",\"username\":\"CORP\\\\k.brooks\",\"path\":\"/ma_confidential/acquisition_draft.docx\",\"bytes\":0,\"status\":\"ACCESS_DENIED\",\"is_dir\":false,\"share_name\":\"legal\"}",
+    "<134>1 2026-11-18T16:47:55.908Z nasuni-nea01.corp.internal nasuni_audit 1420 - - {\"timestamp\":\"2026-11-18T16:47:55.908Z\",\"event_type\":\"AUDIT_CHMOD\",\"volume\":\"corp-eng-designs\",\"appliance\":\"nasuni-nea01.corp.internal\",\"protocol\":\"NFSv4\",\"client_ip\":\"10.31.4.20\",\"username\":\"ci_builder\",\"path\":\"/releases/2026.11/pkg.tar.gz\",\"bytes\":48291042,\"status\":\"SUCCESS\",\"is_dir\":false,\"share_name\":\"engineering\"}",
+    "<134>1 2026-11-18T16:56:32.331Z nasuni-nea01.corp.internal nasuni_audit 1420 - - {\"timestamp\":\"2026-11-18T16:56:32.331Z\",\"event_type\":\"AUDIT_CREATE\",\"volume\":\"corp-marketing\",\"appliance\":\"nasuni-nea01.corp.internal\",\"protocol\":\"SMB3\",\"client_ip\":\"10.25.1.19\",\"username\":\"CORP\\\\h.clark\",\"path\":\"/campaigns/holiday_launch.pptx\",\"bytes\":9842110,\"status\":\"SUCCESS\",\"is_dir\":false,\"share_name\":\"marketing\"}"
+  ]
+}

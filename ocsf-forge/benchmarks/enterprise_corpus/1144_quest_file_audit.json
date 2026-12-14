@@ -1,0 +1,25 @@
+{
+  "id": "quest_file_audit",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Quest File Access Audit",
+  "description": "Google SecOps [QUEST_FILE_AUDIT] (JSON) — Quest File Access Audit Windows/NAS file activity JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1001,
+    4006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"EventID\":91200,\"EventTimestamp\":\"2026-11-15T22:00:05.042Z\",\"EventType\":\"FileRead\",\"Severity\":\"Informational\",\"ActorAccount\":\"CORP\\\\a.morgan\",\"ClientIP\":\"10.12.4.28\",\"ServerName\":\"filesrv01.corp.internal\",\"ShareName\":\"Finance\",\"FilePath\":\"\\\\\\\\filesrv01\\\\Finance\\\\Ledger_Q4.xlsx\",\"AccessMask\":\"ReadData\",\"ProcessName\":\"EXCEL.EXE\",\"Result\":\"Allowed\"}",
+    "{\"EventID\":91201,\"EventTimestamp\":\"2026-11-16T22:06:18.179Z\",\"EventType\":\"FileDelete\",\"Severity\":\"High\",\"ActorAccount\":\"CORP\\\\b.patel\",\"ClientIP\":\"10.15.8.21\",\"ServerName\":\"filesrv01.corp.internal\",\"ShareName\":\"HR\",\"FilePath\":\"\\\\\\\\filesrv01\\\\HR\\\\Terminations_2026.docx\",\"AccessMask\":\"DELETE\",\"ProcessName\":\"explorer.exe\",\"Result\":\"Allowed\"}",
+    "{\"EventID\":91202,\"EventTimestamp\":\"2026-11-17T22:12:31.316Z\",\"EventType\":\"PermissionChange\",\"Severity\":\"High\",\"ActorAccount\":\"CORP\\\\c.rivera\",\"ClientIP\":\"10.18.2.44\",\"ServerName\":\"filesrv01.corp.internal\",\"ShareName\":\"Legal\",\"FilePath\":\"\\\\\\\\filesrv01\\\\Legal\\\\M_and_A\",\"AccessMask\":\"WRITE_DAC\",\"ProcessName\":\"icacls.exe\",\"Result\":\"Allowed\"}",
+    "{\"EventID\":91203,\"EventTimestamp\":\"2026-11-18T22:18:44.453Z\",\"EventType\":\"FileWrite\",\"Severity\":\"Medium\",\"ActorAccount\":\"CORP\\\\d.kim\",\"ClientIP\":\"10.22.5.14\",\"ServerName\":\"filesrv01.corp.internal\",\"ShareName\":\"IT_Scripts\",\"FilePath\":\"\\\\\\\\filesrv01\\\\IT_Scripts\\\\deploy.ps1\",\"AccessMask\":\"WriteData\",\"ProcessName\":\"powershell.exe\",\"Result\":\"Allowed\"}",
+    "{\"EventID\":91204,\"EventTimestamp\":\"2026-11-19T22:24:57.590Z\",\"EventType\":\"AccessDenied\",\"Severity\":\"High\",\"ActorAccount\":\"CORP\\\\e.vance\",\"ClientIP\":\"10.28.4.19\",\"ServerName\":\"filesrv01.corp.internal\",\"ShareName\":\"Executive\",\"FilePath\":\"\\\\\\\\filesrv01\\\\Executive\\\\BoardMinutes.pdf\",\"AccessMask\":\"ReadData\",\"ProcessName\":\"cmd.exe\",\"Result\":\"Denied\"}",
+    "{\"EventID\":91205,\"EventTimestamp\":\"2026-11-15T22:30:11.727Z\",\"EventType\":\"FileRename\",\"Severity\":\"Medium\",\"ActorAccount\":\"CORP\\\\f.okonkwo\",\"ClientIP\":\"10.30.1.22\",\"ServerName\":\"filesrv01.corp.internal\",\"ShareName\":\"Engineering\",\"FilePath\":\"\\\\\\\\filesrv01\\\\Engineering\\\\firmware.bin\",\"AccessMask\":\"Rename\",\"ProcessName\":\"explorer.exe\",\"Result\":\"Allowed\"}",
+    "{\"EventID\":91206,\"EventTimestamp\":\"2026-11-16T22:36:24.864Z\",\"EventType\":\"FileRead\",\"Severity\":\"High\",\"ActorAccount\":\"CORP\\\\g.chen\",\"ClientIP\":\"10.34.2.55\",\"ServerName\":\"filesrv01.corp.internal\",\"ShareName\":\"HR\",\"FilePath\":\"\\\\\\\\filesrv01\\\\HR\\\\Salaries_Master.csv\",\"AccessMask\":\"ReadData\",\"ProcessName\":\"python.exe\",\"Result\":\"Denied\"}"
+  ]
+}

@@ -1,0 +1,92 @@
+#!/bin/sh
+# Agent Lane certificate staging (enterprise). Same pattern as
+# scripts/nano-tls-runtime-entrypoint: the host keeps the key root-only
+# (nano-agentlane-host stages it 0400 root under /var/lib/nano/agentlane/tls)
+# and bind-mounts it read-only at /etc/nano/agentlane-tls-source; this script,
+# running as container root, copies it to a private directory owned by the
+# unprivileged process that serves it.
+#
+# NAN-5880: since v2.0.36 that process is the Agent Lane gate, not ClickHouse:
+# the agentlane-gate-tls container (deploy/compose/agentlane/
+# docker-compose.agentlane-imported-tls.yml) runs this as uid 0 with ONLY
+# CAP_CHOWN, so the steps below never need CAP_DAC_OVERRIDE or CAP_FOWNER
+# (copy and compare while root still owns the copy, then chmod, then chown).
+#
+#   nano-agentlane-tls-entrypoint <next entrypoint> [args...]   stage, then exec
+#   nano-agentlane-tls-entrypoint --restage                      stage only
+#
+# --restage is what nano-agentlane-host's check timer runs (docker exec -u 0)
+# after a renewal: the staged files are replaced by rename and the gate loads
+# the new pair on its next certificate check. With no source key (no old host
+# setup) it does nothing.
+#
+# Environment:
+#   NANO_AGENTLANE_TLS_RUNTIME_USER  uid:gid that may read the copy (never 0);
+#                                    default: the image's clickhouse user
+#   NANO_AGENTLANE_TLS_RUNTIME_DIR   where to stage (default /run/nano-agentlane-tls)
+#   NANO_AGENTLANE_TLS_LAYOUT        `pem` = fullchain.pem + privkey.pem (the
+#                                    gate's names); default server.crt + server.key
+set -eu
+
+source_dir=/etc/nano/agentlane-tls-source
+runtime_dir=${NANO_AGENTLANE_TLS_RUNTIME_DIR:-/run/nano-agentlane-tls}
+
+fail() {
+  printf 'nano-agentlane-tls-entrypoint: %s\n' "$*" >&2
+  exit 1
+}
+
+runtime_ids() {
+  if [ -n "${NANO_AGENTLANE_TLS_RUNTIME_USER:-}" ]; then
+    runtime_uid=${NANO_AGENTLANE_TLS_RUNTIME_USER%%:*}
+    runtime_gid=${NANO_AGENTLANE_TLS_RUNTIME_USER#*:}
+    [ "$runtime_gid" != "$NANO_AGENTLANE_TLS_RUNTIME_USER" ] || runtime_gid=$runtime_uid
+  else
+    runtime_uid=$(id -u clickhouse) || fail "the image has no clickhouse user"
+    runtime_gid=$(id -g clickhouse) || fail "the image has no clickhouse group"
+  fi
+  case "$runtime_uid:$runtime_gid" in
+    *[!0-9:]*|:*|*:) fail "NANO_AGENTLANE_TLS_RUNTIME_USER must be numeric uid:gid" ;;
+  esac
+  test "$runtime_uid" -gt 0 || fail "refusing to stage the key for uid 0"
+  test "$runtime_gid" -gt 0 || fail "refusing to stage the key for gid 0"
+}
+
+stage() {
+  test -f "$source_dir/server.key" || return 0
+  test "$(id -u)" = 0 || fail "Agent Lane key staging must run as container root"
+  runtime_ids
+  test ! -L "$runtime_dir" || fail "$runtime_dir must not be a symlink"
+  # The directory stays root-owned (so root can keep writing into it without
+  # CAP_DAC_OVERRIDE); the runtime group may enter and read it.
+  mkdir -p "$runtime_dir"
+  chmod 0750 "$runtime_dir"
+  chown "0:$runtime_gid" "$runtime_dir"
+  for name in server.crt server.key; do
+    test -f "$source_dir/$name" && test ! -L "$source_dir/$name" \
+      || fail "$source_dir/$name must be a regular file"
+    target=$name
+    if [ "${NANO_AGENTLANE_TLS_LAYOUT:-}" = pem ]; then
+      target=fullchain.pem
+      test "$name" = server.key && target=privkey.pem
+    fi
+    mode=0444
+    test "$name" = server.key && mode=0400
+    temporary=$(mktemp "$runtime_dir/.$target.XXXXXX") || fail "cannot stage $name"
+    cat "$source_dir/$name" > "$temporary" || { rm -f "$temporary"; fail "cannot copy $name"; }
+    cmp -s "$source_dir/$name" "$temporary" || { rm -f "$temporary"; fail "staged $name differs from its source"; }
+    chmod "$mode" "$temporary"
+    chown "$runtime_uid:$runtime_gid" "$temporary"
+    mv -f "$temporary" "$runtime_dir/$target"
+  done
+}
+
+if [ "${1:-}" = --restage ]; then
+  stage
+  exit 0
+fi
+next=${1:-}
+test -n "$next" || fail "the next entrypoint is required"
+shift
+stage
+exec "$next" "$@"

@@ -1,0 +1,25 @@
+{
+  "id": "openpath",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Openpath",
+  "description": "Google SecOps [OPENPATH] (SYSLOG) — Openpath physical access control and door security syslog audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.email_addr",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 10:05:19 openpath-acu01.corp.internal openpath[812]: event_id=op-881201 timestamp=2026-11-15T10:05:19Z org=\"CorpHQ\" site=\"HQ-Building-A\" entry=\"Server Room North Door\" user=\"c.morgan@corp.example\" credential_type=\"MobileBLE\" result=\"GRANTED\" reason=\"AuthorizedSchedule\" device_ip=\"10.50.1.12\" acu_id=\"ACU-401\"",
+    "<134>Nov 15 10:12:44 openpath-acu01.corp.internal openpath[812]: event_id=op-881202 timestamp=2026-11-15T10:12:44Z org=\"CorpHQ\" site=\"HQ-Building-A\" entry=\"Data Center Mantrap\" user=\"v.contractor@partner.example\" credential_type=\"BadgeNFC\" result=\"DENIED\" reason=\"ExpiredCredential\" device_ip=\"10.50.1.14\" acu_id=\"ACU-402\"",
+    "<134>Nov 15 10:21:03 openpath-acu01.corp.internal openpath[812]: event_id=op-881203 timestamp=2026-11-15T10:21:03Z org=\"CorpHQ\" site=\"HQ-Building-B\" entry=\"Executive Suite Lobby\" user=\"j.wilson@corp.example\" credential_type=\"MobileTouch\" result=\"GRANTED\" reason=\"AuthorizedSchedule\" device_ip=\"10.50.2.10\" acu_id=\"ACU-405\"",
+    "<134>Nov 15 10:29:51 openpath-acu01.corp.internal openpath[812]: event_id=op-881204 timestamp=2026-11-15T10:29:51Z org=\"CorpHQ\" site=\"Plant-Chicago\" entry=\"OT Control Room Entry\" user=\"unknown\" credential_type=\"DoorSensor\" result=\"ALERT\" reason=\"DoorForcedOpen\" device_ip=\"10.50.3.21\" acu_id=\"ACU-410\"",
+    "<134>Nov 15 10:38:15 openpath-acu01.corp.internal openpath[812]: event_id=op-881205 timestamp=2026-11-15T10:38:15Z org=\"CorpHQ\" site=\"HQ-Building-A\" entry=\"MDF Telecom Closet 3F\" user=\"n.ops@corp.example\" credential_type=\"MobileBLE\" result=\"DENIED\" reason=\"OutsideAccessGroup\" device_ip=\"10.50.1.18\" acu_id=\"ACU-403\"",
+    "<134>Nov 15 10:46:40 openpath-acu01.corp.internal openpath[812]: event_id=op-881206 timestamp=2026-11-15T10:46:40Z org=\"CorpHQ\" site=\"DataCenter-East\" entry=\"Cage 14 Cold Aisle\" user=\"d.kim@corp.example\" credential_type=\"BadgeNFC+PIN\" result=\"GRANTED\" reason=\"DualFactorVerified\" device_ip=\"10.50.4.11\" acu_id=\"ACU-420\"",
+    "<134>Nov 15 10:55:08 openpath-acu01.corp.internal openpath[812]: event_id=op-881207 timestamp=2026-11-15T10:55:08Z org=\"CorpHQ\" site=\"HQ-Building-A\" entry=\"Loading Dock Rear Gate\" user=\"sec.guard@corp.example\" credential_type=\"RemoteUnlock\" result=\"GRANTED\" reason=\"OperatorOverride\" device_ip=\"10.50.1.25\" acu_id=\"ACU-404\""
+  ]
+}

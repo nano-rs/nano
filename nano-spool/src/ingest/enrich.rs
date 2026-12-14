@@ -1,0 +1,7094 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Day-1 Ingest-Time Enrichment Engine (`IngestEnricher`):
+//!
+//! Avoids every legacy lake-trial anti-pattern (`NAN-4168`):
+//! - **Ingest-only entitlement enforcement**: tenant grants (`EnrichmentGrant`) are evaluated
+//!   once at ingest; stamped OCSF columns are plain immutable columns forever.
+//! - **Zero per-row provenance bloat**: NO `bundle_sha256`, `grant_revision`, or `owned_fields`
+//!   stamped onto event rows — provenance is emitted ONCE per segment header via
+//!   [`IngestEnricher::provenance`] (`~0.001 B/ev` vs `200 B/ev`).
+//! - **Zero `unknown` placeholders**: disabled feeds, private IPs, and lookups without hits
+//!   stamp nothing.
+//! - **Producer precedence**: never overwrites vendor-supplied `location.*` or
+//!   `autonomous_system.*` fields.
+//! - **Virtual ISO-3166 derivation**: `country_name` and `continent_code` are NOT stored on
+//!   disk (`0.00 B/ev`); `@compat-query` derives them virtually from `*.location.country`.
+//! - **Batch-deduplicated public-IP lookup**: RFC1918/loopback/link-local IPs skip in ~2 ns;
+//!   Zipf-skewed public IPs are looked up once per batch via `maxminddb::Reader<Mmap>` or
+//!   longest-prefix `CidrTable`.
+//! - **`BinaryFuse8` negative pre-filter for IOCs**: 99.9% of benign IPs/domains/hashes reject
+//!   in ~3 ns before ever touching the `HashMap`, attaching lean `enrichments[]` ONLY on real hits.
+//! - **Lock-free `ArcSwap<EnrichmentSnapshot>`**: `< 1 ms` atomic hot-swap of MMDB/CIDR/IOC
+//!   feeds with zero dropped events.
+
+use crate::ingest::fingerprint::DEFAULT_TENANT_ID;
+use crate::storage::entity_directory::{
+    configured_entity_dir_max_lease_age_ms, configured_ingest_ip_stamp_enabled,
+    EntityDirectorySnapshot, EntityIpLookupResult,
+};
+use crate::types::{
+    canonical_public_ip, canonicalize_ip, extract_registered_domain, extract_web_src_ip,
+    format_parent_child_process, is_web_prevalence_event, normalize_prevalence_domain,
+    normalize_prevalence_hex_hash, normalize_process_basename, prevalence_disk_key_hash,
+    EnrichmentProvenanceEntry, OcsfRecord, PrevalenceEntityKind, PrevalenceKindMaskCache,
+    PrevalenceRecord, PrevalenceSnapshot, PrevalenceSpillDayBucket, PrevalenceSpillHostSketch,
+    PrevalenceSpillRecord, PrevalenceSpillSink, SegmentPrevalenceSidecar,
+};
+use anyhow::Context;
+use arc_swap::ArcSwap;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as JsonValue};
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use xorf::{BinaryFuse8, Filter};
+use xxhash_rust::xxh3::xxh3_64_with_seed;
+
+const IOC_FUSE_SEED: u64 = 0x494F_435F_4655_5345; // "IOC_FUSE"
+
+/// Default OCSF endpoint containers stamped with IPinfo Lite geo/ASN enrichment.
+pub const DEFAULT_ENRICH_ENDPOINTS: &[&str] = &["src_endpoint", "dst_endpoint"];
+
+/// Per-tenant ingest-time entitlement grant (`NAN-4168`: enforced at ingest only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrichmentGrant {
+    pub ipinfo_lite: bool,
+    pub ioc_feeds: bool,
+    /// Independent entitlement flag for stateless `ArcSwap` prevalence stamping & provenance.
+    #[serde(default)]
+    pub prevalence: bool,
+    /// Independent entitlement flag for lock-free `ArcSwap` entity directory stamping & provenance.
+    #[serde(default)]
+    pub entity_directory: bool,
+}
+
+impl Default for EnrichmentGrant {
+    fn default() -> Self {
+        Self::all_enabled()
+    }
+}
+
+impl EnrichmentGrant {
+    pub const fn all_enabled() -> Self {
+        Self {
+            ipinfo_lite: true,
+            ioc_feeds: true,
+            prevalence: true,
+            entity_directory: true,
+        }
+    }
+
+    pub const fn disabled() -> Self {
+        Self {
+            ipinfo_lite: false,
+            ioc_feeds: false,
+            prevalence: false,
+            entity_directory: false,
+        }
+    }
+}
+
+/// Canonical IPinfo Lite geo + ASN attributes stamped onto OCSF endpoints.
+/// (`country_name` & `continent_code` are derived virtually at query time via ISO-3166.)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpinfoRecord {
+    /// ISO 3166-1 alpha-2 country code (e.g. `"US"`, `"DE"`).
+    pub country: String,
+    /// Continent display name (e.g. `"North America"`, `"Europe"`).
+    pub continent: String,
+    /// Numeric ASN (stripped of `"AS"` prefix, e.g. `15169`).
+    pub asn: u32,
+    /// Autonomous System organization name (e.g. `"Google LLC"`).
+    pub as_name: String,
+    /// Autonomous System domain (e.g. `"google.com"`).
+    pub as_domain: String,
+}
+
+/// Flexible MMDB `country` field supporting BOTH IPinfo Lite (`"United States"`) and
+/// MaxMind GeoLite2 nested objects (`{ "iso_code": "US", ... }`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MmdbCountryField {
+    Str(String),
+    Obj {
+        #[serde(default)]
+        iso_code: Option<String>,
+    },
+}
+
+/// Flexible MMDB `continent` field supporting BOTH IPinfo Lite (`"North America"`) and
+/// MaxMind GeoLite2 nested objects (`{ "code": "NA", "names": { "en": "North America" } }`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MmdbContinentField {
+    Str(String),
+    Obj {
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        names: Option<HashMap<String, String>>,
+    },
+}
+
+/// Raw serde layout matching IPinfo Lite `.mmdb` records (`country_code`, `continent`, `asn`,
+/// `as_name`, `as_domain`), plus GeoLite2-Country / GeoLite2-City / GeoLite2-ASN fallback fields.
+#[derive(Debug, Deserialize)]
+struct MmdbIpinfoRaw {
+    #[serde(default)]
+    country_code: Option<String>,
+    #[serde(default)]
+    country: Option<MmdbCountryField>,
+    #[serde(default)]
+    continent: Option<MmdbContinentField>,
+    #[serde(default)]
+    continent_code: Option<String>,
+    #[serde(default)]
+    asn: Option<String>,
+    #[serde(default)]
+    autonomous_system_number: Option<u32>,
+    #[serde(default)]
+    as_name: Option<String>,
+    #[serde(default)]
+    autonomous_system_organization: Option<String>,
+    #[serde(default)]
+    as_domain: Option<String>,
+}
+
+impl MmdbIpinfoRaw {
+    fn into_record(self) -> Option<IpinfoRecord> {
+        let country_fallback = match self.country {
+            Some(MmdbCountryField::Str(s)) => Some(s),
+            Some(MmdbCountryField::Obj { iso_code }) => iso_code,
+            None => None,
+        };
+        let country = self
+            .country_code
+            .or(country_fallback)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        let continent = match self.continent {
+            Some(MmdbContinentField::Str(s)) => s,
+            Some(MmdbContinentField::Obj { code, names }) => names
+                .and_then(|mut m| m.remove("en"))
+                .or(code)
+                .unwrap_or_default(),
+            None => self.continent_code.unwrap_or_default(),
+        }
+        .trim()
+        .to_string();
+        let asn = self.autonomous_system_number.unwrap_or_else(|| {
+            self.asn
+                .as_deref()
+                .map(parse_asn_number)
+                .unwrap_or(0)
+        });
+        let as_name = self
+            .as_name
+            .or(self.autonomous_system_organization)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let as_domain = self.as_domain.unwrap_or_default().trim().to_string();
+        if country.is_empty() && asn == 0 && as_name.is_empty() {
+            return None;
+        }
+        Some(IpinfoRecord {
+            country,
+            continent,
+            asn,
+            as_name,
+            as_domain,
+        })
+    }
+}
+
+/// Parse `"AS15169"` or `"15169"` into `15169`.
+#[inline]
+pub fn parse_asn_number(s: &str) -> u32 {
+    let trimmed = s.trim();
+    let digits = trimmed
+        .strip_prefix("AS")
+        .or_else(|| trimmed.strip_prefix("as"))
+        .unwrap_or(trimmed);
+    digits.parse::<u32>().unwrap_or(0)
+}
+
+/// Longest-prefix IPv4 + IPv6 sorted CIDR table (`IpinfoSource::CidrTable`).
+/// Grouped by descending prefix length so binary search guarantees exact longest-prefix match
+/// in ~30–60 ns with zero heap allocations on lookup.
+#[derive(Debug, Clone, Default)]
+pub struct CidrTable {
+    records: Vec<IpinfoRecord>,
+    /// `(prefix_len, sorted_entries: Vec<(masked_net_u32, rec_idx)>)`, ordered by `prefix_len DESC`.
+    v4_buckets: Vec<(u8, Vec<(u32, u32)>)>,
+    /// `(prefix_len, sorted_entries: Vec<(masked_net_u128, rec_idx)>)`, ordered by `prefix_len DESC`.
+    v6_buckets: Vec<(u8, Vec<(u128, u32)>)>,
+}
+
+/// Builder for [`CidrTable`].
+#[derive(Debug, Default)]
+pub struct CidrTableBuilder {
+    records: Vec<IpinfoRecord>,
+    v4: HashMap<u8, Vec<(u32, u32)>>,
+    v6: HashMap<u8, Vec<(u128, u32)>>,
+}
+
+impl CidrTableBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add an IPv4 or IPv6 CIDR entry (`"8.8.8.0/24"` or `"2001:4860::/32"`).
+    pub fn add_cidr(&mut self, cidr: &str, record: IpinfoRecord) -> anyhow::Result<&mut Self> {
+        let (ip_str, prefix_str) = cidr
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("invalid CIDR `{cidr}` (missing `/`)"))?;
+        let ip: IpAddr = ip_str.parse()?;
+        let prefix: u8 = prefix_str.parse()?;
+        let rec_idx = self.records.len() as u32;
+        self.records.push(record);
+        match ip {
+            IpAddr::V4(v4) => {
+                if prefix > 32 {
+                    anyhow::bail!("invalid IPv4 prefix length {prefix} in `{cidr}`");
+                }
+                let masked = mask_v4(u32::from(v4), prefix);
+                self.v4.entry(prefix).or_default().push((masked, rec_idx));
+            }
+            IpAddr::V6(v6) => {
+                if prefix > 128 {
+                    anyhow::bail!("invalid IPv6 prefix length {prefix} in `{cidr}`");
+                }
+                let masked = mask_v6(u128::from(v6), prefix);
+                self.v6.entry(prefix).or_default().push((masked, rec_idx));
+            }
+        }
+        Ok(self)
+    }
+
+    pub fn build(self) -> CidrTable {
+        let mut v4_buckets: Vec<(u8, Vec<(u32, u32)>)> = self
+            .v4
+            .into_iter()
+            .map(|(p, mut entries)| {
+                entries.sort_unstable_by_key(|(net, _)| *net);
+                entries.dedup_by_key(|(net, _)| *net);
+                (p, entries)
+            })
+            .collect();
+        v4_buckets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+        let mut v6_buckets: Vec<(u8, Vec<(u128, u32)>)> = self
+            .v6
+            .into_iter()
+            .map(|(p, mut entries)| {
+                entries.sort_unstable_by_key(|(net, _)| *net);
+                entries.dedup_by_key(|(net, _)| *net);
+                (p, entries)
+            })
+            .collect();
+        v6_buckets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+        CidrTable {
+            records: self.records,
+            v4_buckets,
+            v6_buckets,
+        }
+    }
+}
+
+impl CidrTable {
+    #[inline]
+    pub fn lookup(&self, ip: IpAddr) -> Option<&IpinfoRecord> {
+        match canonicalize_ip(ip) {
+            IpAddr::V4(v4) => {
+                let raw = u32::from(v4);
+                for (prefix, entries) in &self.v4_buckets {
+                    let masked = mask_v4(raw, *prefix);
+                    if let Ok(idx) = entries.binary_search_by_key(&masked, |(n, _)| *n) {
+                        return self.records.get(entries[idx].1 as usize);
+                    }
+                }
+                None
+            }
+            IpAddr::V6(v6) => {
+                let raw = u128::from(v6);
+                for (prefix, entries) in &self.v6_buckets {
+                    let masked = mask_v6(raw, *prefix);
+                    if let Ok(idx) = entries.binary_search_by_key(&masked, |(n, _)| *n) {
+                        return self.records.get(entries[idx].1 as usize);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Built-in realistic global IPinfo Lite CIDR table covering major cloud/CDN/ISP ASNs
+    /// plus RFC 5737 / `log-blaster` / `ocsf_bench` public IP ranges for tests & benchmarks.
+    pub fn builtin_demo() -> Self {
+        let mut b = CidrTableBuilder::new();
+        let entries: &[(&str, &str, &str, u32, &str, &str)] = &[
+            // Major public DNS / Cloud / CDN networks (real ASNs)
+            ("8.8.8.0/24", "US", "North America", 15169, "Google LLC", "google.com"),
+            ("8.8.4.0/24", "US", "North America", 15169, "Google LLC", "google.com"),
+            ("142.250.0.0/15", "US", "North America", 15169, "Google LLC", "google.com"),
+            ("34.0.0.0/8", "US", "North America", 15169, "Google LLC", "google.com"),
+            ("1.1.1.0/24", "US", "North America", 13335, "Cloudflare, Inc.", "cloudflare.com"),
+            ("104.16.0.0/12", "US", "North America", 13335, "Cloudflare, Inc.", "cloudflare.com"),
+            ("3.0.0.0/8", "US", "North America", 16509, "Amazon.com, Inc.", "amazon.com"),
+            ("18.0.0.0/8", "US", "North America", 16509, "Amazon.com, Inc.", "amazon.com"),
+            ("52.0.0.0/10", "US", "North America", 16509, "Amazon.com, Inc.", "amazon.com"),
+            ("54.0.0.0/8", "US", "North America", 16509, "Amazon.com, Inc.", "amazon.com"),
+            ("13.64.0.0/11", "US", "North America", 8075, "Microsoft Corporation", "microsoft.com"),
+            ("20.0.0.0/8", "US", "North America", 8075, "Microsoft Corporation", "microsoft.com"),
+            ("40.64.0.0/10", "US", "North America", 8075, "Microsoft Corporation", "microsoft.com"),
+            ("151.101.0.0/16", "US", "North America", 54113, "Fastly, Inc.", "fastly.com"),
+            ("23.0.0.0/12", "US", "North America", 20940, "Akamai Technologies, Inc.", "akamai.com"),
+            ("93.184.216.0/24", "US", "North America", 15133, "Edgecast Inc.", "edgecast.com"),
+            ("9.9.9.0/24", "CH", "Europe", 19281, "Quad9", "quad9.net"),
+            // European & APAC Cloud / Hosting / Tor networks
+            ("95.216.0.0/16", "FI", "Europe", 24940, "Hetzner Online GmbH", "hetzner.com"),
+            ("116.202.0.0/16", "DE", "Europe", 24940, "Hetzner Online GmbH", "hetzner.com"),
+            ("51.38.0.0/16", "FR", "Europe", 16276, "OVH SAS", "ovhcloud.com"),
+            ("149.202.0.0/16", "FR", "Europe", 16276, "OVH SAS", "ovhcloud.com"),
+            ("138.68.0.0/16", "NL", "Europe", 14061, "DigitalOcean, LLC", "digitalocean.com"),
+            ("167.99.0.0/16", "US", "North America", 14061, "DigitalOcean, LLC", "digitalocean.com"),
+            ("178.79.128.0/17", "GB", "Europe", 63949, "Akamai Connected Cloud", "linode.com"),
+            ("185.220.100.0/22", "DE", "Europe", 205100, "F3 Netze e.V.", "f3netze.de"),
+            ("45.33.32.0/24", "US", "North America", 63949, "Akamai Connected Cloud", "linode.com"),
+            ("47.74.0.0/15", "SG", "Asia", 45102, "Alibaba (US) Technology Co., Ltd.", "alibaba.com"),
+            ("210.128.0.0/12", "JP", "Asia", 2914, "NTT America, Inc.", "ntt.net"),
+            ("200.160.0.0/16", "BR", "South America", 22548, "NIC.br", "nic.br"),
+            ("196.200.0.0/16", "ZA", "Africa", 37100, "SEACOM Limited", "seacom.com"),
+            ("1.128.0.0/11", "AU", "Oceania", 1221, "Telstra Limited", "telstra.com.au"),
+            // RFC 5737 & realistic benchmark public blocks (`log-blaster` / `ocsf_bench`)
+            ("198.51.100.0/24", "US", "North America", 13335, "Cloudflare, Inc.", "cloudflare.com"),
+            ("203.0.113.0/24", "DE", "Europe", 24940, "Hetzner Online GmbH", "hetzner.com"),
+            ("192.0.2.0/24", "GB", "Europe", 63949, "Akamai Connected Cloud", "linode.com"),
+            // Broader regional allocations for realistic linear-NDV synthetic public IP corpora
+            ("45.0.0.0/8", "US", "North America", 14061, "DigitalOcean, LLC", "digitalocean.com"),
+            ("91.0.0.0/8", "DE", "Europe", 3320, "Deutsche Telekom AG", "telekom.de"),
+            ("185.0.0.0/8", "NL", "Europe", 20473, "The Constant Company, LLC", "vultr.com"),
+            ("194.0.0.0/8", "FR", "Europe", 16276, "OVH SAS", "ovhcloud.com"),
+            ("195.0.0.0/8", "GB", "Europe", 2856, "British Telecommunications PLC", "bt.com"),
+            ("198.0.0.0/8", "US", "North America", 16509, "Amazon.com, Inc.", "amazon.com"),
+            ("203.0.0.0/8", "JP", "Asia", 2914, "NTT America, Inc.", "ntt.net"),
+            ("212.0.0.0/8", "DE", "Europe", 24940, "Hetzner Online GmbH", "hetzner.com"),
+            // IPv6 major blocks
+            ("2001:4860::/32", "US", "North America", 15169, "Google LLC", "google.com"),
+            ("2606:4700::/32", "US", "North America", 13335, "Cloudflare, Inc.", "cloudflare.com"),
+            ("2a01:4f8::/32", "DE", "Europe", 24940, "Hetzner Online GmbH", "hetzner.com"),
+        ];
+        for &(cidr, cc, cont, asn, name, domain) in entries {
+            b.add_cidr(
+                cidr,
+                IpinfoRecord {
+                    country: cc.to_string(),
+                    continent: cont.to_string(),
+                    asn,
+                    as_name: name.to_string(),
+                    as_domain: domain.to_string(),
+                },
+            )
+            .expect("built-in demo CIDR must parse");
+        }
+        b.build()
+    }
+}
+
+#[inline]
+fn mask_v4(ip: u32, prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        ip & (!0u32 << (32 - prefix))
+    }
+}
+
+#[inline]
+fn mask_v6(ip: u128, prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        ip & (!0u128 << (128 - prefix))
+    }
+}
+
+/// Fast (~2 ns) check returning `true` ONLY for globally routable public IP addresses.
+/// Delegates to canonical [`crate::types::is_public_ip`] (unwraps `::ffff:x.x.x.x` IPv4-mapped
+/// IPv6 and rejects RFC1918, loopback, link-local, CGNAT, ULA, `2001:db8::/32`, `64:ff9b::/96`).
+#[inline]
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    crate::types::is_public_ip(ip)
+}
+
+/// Pluggable IPinfo Lite backend supporting real memory-mapped `.mmdb` databases AND
+/// zero-copy sorted CIDR tables.
+pub enum IpinfoSource {
+    Mmdb(maxminddb::Reader<maxminddb::Mmap>),
+    MmdbOwned(maxminddb::Reader<Vec<u8>>),
+    CidrTable(CidrTable),
+}
+
+impl std::fmt::Debug for IpinfoSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mmdb(_) => f.write_str("IpinfoSource::Mmdb(<mmap>)"),
+            Self::MmdbOwned(_) => f.write_str("IpinfoSource::MmdbOwned(<vec>)"),
+            Self::CidrTable(t) => write!(f, "IpinfoSource::CidrTable({} cidrs)", t.len()),
+        }
+    }
+}
+
+impl IpinfoSource {
+    /// Open a real IPinfo Lite / GeoLite2 `.mmdb` file via `mmap`.
+    ///
+    /// # Safety
+    /// The underlying `.mmdb` file must not be mutated or truncated in-place while mapped
+    /// (publish new revisions by atomic rename + [`IngestEnricher::hot_swap_ipinfo`]).
+    pub unsafe fn open_mmdb_mmap<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+        let reader = maxminddb::Reader::open_mmap(path)?;
+        Ok(Self::Mmdb(reader))
+    }
+
+    /// Open a real `.mmdb` file by reading it into memory (100% safe, immune to file truncation).
+    pub fn open_mmdb_readfile<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+        let path_ref = path.as_ref();
+        let reader = maxminddb::Reader::open_readfile(path_ref)
+            .with_context(|| format!("open MMDB file {}", path_ref.display()))?;
+        Ok(Self::MmdbOwned(reader))
+    }
+
+    /// Open a real IPinfo Lite / GeoLite2 `.mmdb` file into memory AND attach authentic
+    /// file provenance (UTC file `mtime` + FIPS 180-4 SHA-256 of the exact bytes loaded).
+    /// Fails loudly if the file is missing, unreadable, exceeds safety size cap, or is corrupt.
+    pub fn open_mmdb_readfile_with_provenance<P: AsRef<Path>>(
+        path: P,
+    ) -> anyhow::Result<(Self, EnrichmentProvenanceEntry)> {
+        const MAX_MMDB_FILE_BYTES: u64 = 512 * 1024 * 1024;
+        let path_ref = path.as_ref();
+        let (bytes, mtime_iso) = read_file_bytes_and_mtime_iso(path_ref, MAX_MMDB_FILE_BYTES)
+            .with_context(|| format!("load IPinfo/GeoLite2 MMDB {}", path_ref.display()))?;
+        let sha256 = sha256_hex(&bytes);
+        let reader = maxminddb::Reader::from_source(bytes)
+            .with_context(|| format!("parse MMDB file {}", path_ref.display()))?;
+        let rev = format!("mmdb-{mtime_iso}-{}", &sha256[..12]);
+        let prov = EnrichmentProvenanceEntry {
+            feed_id: "ipinfo_lite".to_string(),
+            snapshot_sha256: sha256,
+            revision: rev,
+            enriched_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        Ok((Self::MmdbOwned(reader), prov))
+    }
+
+    pub fn lookup(&self, ip: IpAddr) -> Option<IpinfoRecord> {
+        let ip = canonicalize_ip(ip);
+        match self {
+            Self::Mmdb(reader) => reader
+                .lookup(ip)
+                .ok()
+                .and_then(|res| res.decode::<MmdbIpinfoRaw>().ok().flatten())
+                .and_then(MmdbIpinfoRaw::into_record),
+            Self::MmdbOwned(reader) => reader
+                .lookup(ip)
+                .ok()
+                .and_then(|res| res.decode::<MmdbIpinfoRaw>().ok().flatten())
+                .and_then(MmdbIpinfoRaw::into_record),
+            Self::CidrTable(table) => table.lookup(ip).cloned(),
+        }
+    }
+}
+
+/// One threat-intelligence indicator record stored inside [`IocMatcher`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IocEntry {
+    /// Normalized indicator value (IP, domain, or lowercase hex hash).
+    pub indicator: String,
+    /// Indicator kind (`"ip"`, `"domain"`, `"sha256"`, `"md5"`, `"sha1"`).
+    pub ioc_type: String,
+    /// Threat intel provider (`"threatfox"`, `"tor_exit_nodes"`, `"custom_ioc"`, ...).
+    pub provider: String,
+    /// Threat category (`"c2"`, `"malware_download"`, `"tor_exit"`, `"botnet"`, ...).
+    pub threat_type: String,
+    /// Confidence score `0..=100`.
+    pub confidence: u8,
+    /// Optional malware family name (e.g. `"CobaltStrike"`, `"LummaStealer"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malware: Option<String>,
+    /// Optional RFC3339 expiration timestamp; entries with `expires_at <= now`
+    /// are excluded at load time and ignored at match time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl IocEntry {
+    /// Returns `true` when this indicator has an `expires_at` timestamp at or before `now`.
+    #[inline]
+    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now)
+    }
+}
+
+/// Immutable IOC matcher fronted by a **`BinaryFuse8` negative pre-filter** (`~3 ns` miss!).
+pub struct IocMatcher {
+    fuse: Option<BinaryFuse8>,
+    entries: HashMap<String, Vec<IocEntry>>,
+}
+
+impl std::fmt::Debug for IocMatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IocMatcher")
+            .field("indicator_count", &self.entries.len())
+            .field("has_fuse8", &self.fuse.is_some())
+            .finish()
+    }
+}
+
+impl IocMatcher {
+    pub fn empty() -> Self {
+        Self {
+            fuse: None,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Build an immutable [`IocMatcher`] with a `BinaryFuse8` negative pre-filter.
+    pub fn from_entries(items: Vec<IocEntry>) -> Self {
+        let mut entries: HashMap<String, Vec<IocEntry>> = HashMap::with_capacity(items.len());
+        for mut item in items {
+            item.indicator = item.indicator.trim().to_ascii_lowercase();
+            if item.indicator.is_empty() {
+                continue;
+            }
+            entries
+                .entry(item.indicator.clone())
+                .or_default()
+                .push(item);
+        }
+        let mut hashes: Vec<u64> = entries
+            .keys()
+            .map(|k| xxh3_64_with_seed(k.as_bytes(), IOC_FUSE_SEED))
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        let fuse = if !hashes.is_empty() {
+            BinaryFuse8::try_from(&hashes).ok()
+        } else {
+            None
+        };
+        Self { fuse, entries }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Fast negative-filtered lookup. Returns `(hit_entries, fuse_rejected)`.
+    /// Entries whose `expires_at` has passed are excluded when every matching
+    /// entry for the key is expired; callers inspecting individual entries
+    /// should also check [`IocEntry::is_expired_at`].
+    #[inline]
+    pub fn lookup_with_stats(&self, raw_indicator: &str) -> (Option<&[IocEntry]>, bool) {
+        self.lookup_with_stats_at(raw_indicator, Utc::now())
+    }
+
+    /// Fast negative-filtered lookup evaluated at an explicit `now` timestamp.
+    #[inline]
+    pub fn lookup_with_stats_at(
+        &self,
+        raw_indicator: &str,
+        now: DateTime<Utc>,
+    ) -> (Option<&[IocEntry]>, bool) {
+        if self.entries.is_empty() {
+            return (None, true);
+        }
+        let trimmed = raw_indicator.trim();
+        if trimmed.is_empty() {
+            return (None, true);
+        }
+        // Zero-alloc ASCII lowercase into a stack buffer for indicators <= 128 B.
+        let hit = if trimmed.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes().iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let lc_bytes = &buf[..trimmed.len()];
+            if let Some(fuse) = &self.fuse {
+                let h = xxh3_64_with_seed(lc_bytes, IOC_FUSE_SEED);
+                if !fuse.contains(&h) {
+                    return (None, true);
+                }
+            }
+            let lc_str = std::str::from_utf8(lc_bytes).unwrap_or("");
+            self.entries.get(lc_str).map(Vec::as_slice)
+        } else {
+            let lc = trimmed.to_ascii_lowercase();
+            if let Some(fuse) = &self.fuse {
+                let h = xxh3_64_with_seed(lc.as_bytes(), IOC_FUSE_SEED);
+                if !fuse.contains(&h) {
+                    return (None, true);
+                }
+            }
+            self.entries.get(&lc).map(Vec::as_slice)
+        };
+        let active_hit = hit.filter(|slice| slice.iter().any(|e| !e.is_expired_at(now)));
+        // When every matching entry for this key has expired, report `fuse_rejected=true`
+        // so expired entries do not inflate "Fuse false positive" telemetry.
+        let expired_only = hit.is_some() && active_hit.is_none();
+        (active_hit, expired_only)
+    }
+
+    /// Lookup returning only active (non-expired) entries at `now`.
+    pub fn lookup_active_at(&self, raw_indicator: &str, now: DateTime<Utc>) -> Vec<IocEntry> {
+        let (found, _) = self.lookup_with_stats_at(raw_indicator, now);
+        found
+            .map(|slice| {
+                slice
+                    .iter()
+                    .filter(|e| !e.is_expired_at(now))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn lookup(&self, raw_indicator: &str) -> Option<&[IocEntry]> {
+        self.lookup_with_stats(raw_indicator).0
+    }
+
+    /// Built-in realistic ThreatFox + Tor Exit Node demo IOC set for tests & Gate 6.
+    pub fn builtin_demo() -> Self {
+        Self::from_entries(vec![
+            IocEntry {
+                indicator: "185.220.101.42".to_string(),
+                ioc_type: "ip".to_string(),
+                provider: "tor_exit_nodes".to_string(),
+                threat_type: "tor_exit".to_string(),
+                confidence: 95,
+                malware: None,
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "185.220.101.1".to_string(),
+                ioc_type: "ip".to_string(),
+                provider: "tor_exit_nodes".to_string(),
+                threat_type: "tor_exit".to_string(),
+                confidence: 95,
+                malware: None,
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "198.51.100.66".to_string(),
+                ioc_type: "ip".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "c2".to_string(),
+                confidence: 90,
+                malware: Some("CobaltStrike".to_string()),
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "203.0.113.99".to_string(),
+                ioc_type: "ip".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "botnet_cc".to_string(),
+                confidence: 88,
+                malware: Some("LummaStealer".to_string()),
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "evil-c2.example.com".to_string(),
+                ioc_type: "domain".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "c2".to_string(),
+                confidence: 98,
+                malware: Some("CobaltStrike".to_string()),
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "malware.example.com".to_string(),
+                ioc_type: "domain".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "malware_download".to_string(),
+                confidence: 92,
+                malware: Some("AsyncRAT".to_string()),
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb"
+                    .to_string(),
+                ioc_type: "sha256".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "payload".to_string(),
+                confidence: 99,
+                malware: Some("Mimikatz".to_string()),
+                expires_at: None,
+            },
+        ])
+    }
+
+    /// Load an IOC JSON feed file from disk into an immutable `BinaryFuse8`-fronted [`IocMatcher`]
+    /// along with real file-derived [`EnrichmentProvenanceEntry`] records (`mtime` + SHA-256).
+    ///
+    /// Supports both:
+    /// - A top-level JSON array of IOC objects: `[{"indicator": "...", "ioc_type": "ip", ...}]`
+    /// - A wrapper JSON object: `{"revision": "...", "provider": "...", "entries"|"indicators"|"iocs": [...]}`
+    pub fn load_json_file<P: AsRef<Path>>(
+        path: P,
+    ) -> anyhow::Result<(Self, Vec<EnrichmentProvenanceEntry>)> {
+        load_ioc_json_file(path)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIocJsonEntry {
+    indicator: String,
+    #[serde(default)]
+    ioc_type: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    threat_type: Option<String>,
+    #[serde(default)]
+    confidence: Option<u8>,
+    #[serde(default)]
+    malware: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIocJsonEnvelope {
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    feed_id: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default, alias = "indicators", alias = "iocs")]
+    entries: Option<Vec<RawIocJsonEntry>>,
+}
+
+/// Parsed RFC3339 expiry state for IOC feeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedIocExpiry {
+    /// No expiry configured (never expires).
+    None,
+    /// Valid future expiry (`dt > now`).
+    Future(DateTime<Utc>),
+    /// Valid timestamp that has already passed (`dt <= now`).
+    Expired,
+    /// Non-empty malformed timestamp (fail closed).
+    Malformed,
+}
+
+fn parse_ioc_expires_at(raw: Option<&str>, now: DateTime<Utc>) -> ParsedIocExpiry {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ParsedIocExpiry::None;
+    };
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(dt) => {
+            let utc = dt.with_timezone(&Utc);
+            if utc <= now {
+                ParsedIocExpiry::Expired
+            } else {
+                ParsedIocExpiry::Future(utc)
+            }
+        }
+        Err(_) => ParsedIocExpiry::Malformed,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawIocJsonDoc {
+    Array(Vec<RawIocJsonEntry>),
+    Envelope(RawIocJsonEnvelope),
+}
+
+fn infer_ioc_type(indicator: &str) -> &'static str {
+    let trimmed = indicator.trim();
+    if trimmed.parse::<IpAddr>().is_ok() {
+        "ip"
+    } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        "sha256"
+    } else if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        "sha1"
+    } else if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        "md5"
+    } else {
+        "domain"
+    }
+}
+
+/// Load a real IOC JSON feed file from disk, compute its FIPS 180-4 SHA-256 + mtime revision
+/// provenance, and compile a `BinaryFuse8`-fronted [`IocMatcher`]. Fails loudly if missing or corrupt.
+pub fn load_ioc_json_file<P: AsRef<Path>>(
+    path: P,
+) -> anyhow::Result<(IocMatcher, Vec<EnrichmentProvenanceEntry>)> {
+    const MAX_IOC_JSON_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let path_ref = path.as_ref();
+    let (bytes, mtime_iso) = read_file_bytes_and_mtime_iso(path_ref, MAX_IOC_JSON_FILE_BYTES)
+        .with_context(|| format!("load IOC JSON feed {}", path_ref.display()))?;
+    let sha256 = sha256_hex(&bytes);
+    let doc: RawIocJsonDoc = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse IOC JSON feed {}", path_ref.display()))?;
+
+    let now = Utc::now();
+    let (raw_entries, default_provider, custom_revision, doc_expires_raw) = match doc {
+        RawIocJsonDoc::Array(items) => (items, None, None, None),
+        RawIocJsonDoc::Envelope(env) => {
+            let Some(items) = env.entries else {
+                anyhow::bail!(
+                    "IOC JSON feed {} object must contain an `entries`, `indicators`, or `iocs` array",
+                    path_ref.display()
+                );
+            };
+            (items, env.provider.or(env.feed_id), env.revision, env.expires_at)
+        }
+    };
+
+    let fallback_provider = default_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom_ioc")
+        .to_string();
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut providers = BTreeSet::new();
+    let doc_expiry = parse_ioc_expires_at(doc_expires_raw.as_deref(), now);
+    match doc_expiry {
+        ParsedIocExpiry::Malformed => {
+            tracing::warn!(
+                path = %path_ref.display(),
+                "IOC JSON feed has malformed document-level expires_at; failing closed with 0 entries"
+            );
+        }
+        ParsedIocExpiry::Expired => {
+            tracing::warn!(
+                path = %path_ref.display(),
+                "IOC JSON feed document-level expires_at has passed; dropping entries without an explicit future expires_at"
+            );
+        }
+        ParsedIocExpiry::None | ParsedIocExpiry::Future(_) => {}
+    }
+    if doc_expiry != ParsedIocExpiry::Malformed {
+        for raw in raw_entries {
+            let ind = raw.indicator.trim().to_ascii_lowercase();
+            if ind.is_empty() {
+                continue;
+            }
+            let expires_at = match (parse_ioc_expires_at(raw.expires_at.as_deref(), now), doc_expiry)
+            {
+                (ParsedIocExpiry::Malformed | ParsedIocExpiry::Expired, _) => continue,
+                (ParsedIocExpiry::None, ParsedIocExpiry::Expired) => continue,
+                (ParsedIocExpiry::Future(a), ParsedIocExpiry::Future(b)) => Some(a.min(b)),
+                (ParsedIocExpiry::Future(a), _) => Some(a),
+                (ParsedIocExpiry::None, ParsedIocExpiry::Future(b)) => Some(b),
+                (ParsedIocExpiry::None, ParsedIocExpiry::None) => None,
+                (_, ParsedIocExpiry::Malformed) => continue,
+            };
+            let ioc_type = raw
+                .ioc_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| infer_ioc_type(&ind).to_string());
+            let provider = raw
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback_provider.clone());
+            let threat_type = raw
+                .threat_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("malicious")
+                .to_string();
+            let confidence = raw.confidence.unwrap_or(80).min(100);
+            providers.insert(provider.clone());
+            entries.push(IocEntry {
+                indicator: ind,
+                ioc_type,
+                provider,
+                threat_type,
+                confidence,
+                malware: raw.malware.filter(|m| !m.trim().is_empty()),
+                expires_at,
+            });
+        }
+    }
+
+    if providers.is_empty() {
+        providers.insert(fallback_provider);
+    }
+
+    let revision = custom_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ioc-{mtime_iso}-{}", &sha256[..12]));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let provenance: Vec<EnrichmentProvenanceEntry> = providers
+        .into_iter()
+        .map(|feed_id| EnrichmentProvenanceEntry {
+            feed_id,
+            snapshot_sha256: sha256.clone(),
+            revision: revision.clone(),
+            enriched_at_ms: now_ms,
+        })
+        .collect();
+
+    Ok((IocMatcher::from_entries(entries), provenance))
+}
+
+fn read_file_bytes_and_mtime_iso(path: &Path, max_bytes: u64) -> anyhow::Result<(Vec<u8>, String)> {
+    let file = File::open(path).with_context(|| format!("open feed file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat feed file {}", path.display()))?;
+    if meta.len() > max_bytes {
+        anyhow::bail!(
+            "feed file {} size {} exceeds safety cap {} bytes",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mtime_iso = chrono::DateTime::from_timestamp(mtime_secs, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| format!("ts{mtime_secs}"));
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read feed file {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "feed file {} exceeded safety cap {} bytes while reading",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok((bytes, mtime_iso))
+}
+
+/// Immutable enrichment snapshot swapped atomically via [`ArcSwap`].
+#[derive(Debug)]
+pub struct EnrichmentSnapshot {
+    pub generation: u64,
+    pub ipinfo: Option<Arc<IpinfoSource>>,
+    pub ipinfo_provenance: Option<EnrichmentProvenanceEntry>,
+    pub ioc_matcher: Option<Arc<IocMatcher>>,
+    pub ioc_provenance: Vec<EnrichmentProvenanceEntry>,
+    /// Stateless fleet prevalence snapshot (built out-of-band by [`PrevalenceBuilder`]).
+    /// `None` by default so un-enabled paths stamp zero extra bytes.
+    pub prevalence: Option<Arc<PrevalenceSnapshot>>,
+    /// Lock-free time-versioned entity directory snapshot (`SID -> user`, `sensor -> host`,
+    /// time-versioned `IP -> host`).
+    pub entity_directory: Option<Arc<EntityDirectorySnapshot>>,
+    pub entity_directory_provenance: Option<EnrichmentProvenanceEntry>,
+    /// OCSF endpoint keys to enrich (default: `["src_endpoint", "dst_endpoint"]`).
+    pub endpoint_paths: Vec<String>,
+}
+
+impl Default for EnrichmentSnapshot {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            ipinfo: None,
+            ipinfo_provenance: None,
+            ioc_matcher: None,
+            ioc_provenance: Vec::new(),
+            prevalence: None,
+            entity_directory: None,
+            entity_directory_provenance: None,
+            endpoint_paths: DEFAULT_ENRICH_ENDPOINTS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
+/// Per-batch enrichment stats returned by [`IngestEnricher::enrich_batch`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct EnrichBatchStats {
+    pub records_processed: usize,
+    pub unique_public_ips_looked_up: usize,
+    pub geo_stamps_applied: usize,
+    pub private_ips_skipped: usize,
+    pub ioc_hits: usize,
+    pub ioc_fuse_rejects: usize,
+    pub prevalence_stamps_applied: usize,
+    pub entity_sid_stamps: usize,
+    pub entity_sensor_stamps: usize,
+    pub entity_ip_host_stamps: usize,
+}
+
+/// Cumulative runtime counters exposed by [`IngestEnricher::stats`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EnrichStatsSnapshot {
+    pub generation: u64,
+    pub records_processed: u64,
+    pub unique_public_ips_looked_up: u64,
+    pub geo_stamps_applied: u64,
+    pub private_ips_skipped: u64,
+    pub ioc_hits: u64,
+    pub ioc_fuse_rejects: u64,
+    pub prevalence_stamps_applied: u64,
+    pub entity_sid_stamps: u64,
+    pub entity_sensor_stamps: u64,
+    pub entity_ip_host_stamps: u64,
+}
+
+/// Lock-free Day-1 ingest enrichment engine backed by [`ArcSwap<EnrichmentSnapshot>`].
+pub struct IngestEnricher {
+    snapshot: ArcSwap<EnrichmentSnapshot>,
+    /// Optional per-instance override for `NANO_ENTITY_DIR_INGEST_IP_STAMP` (default: `None`,
+    /// which reads the env var and defaults to `false` so operators opt in once trusted
+    /// sources are configured while keeping `SID -> user` and `sensor_id -> host` default-ON).
+    ingest_ip_stamp_override: Option<bool>,
+    records_processed: AtomicU64,
+    unique_public_ips_looked_up: AtomicU64,
+    geo_stamps_applied: AtomicU64,
+    private_ips_skipped: AtomicU64,
+    ioc_hits: AtomicU64,
+    ioc_fuse_rejects: AtomicU64,
+    prevalence_stamps_applied: AtomicU64,
+    entity_sid_stamps: AtomicU64,
+    entity_sensor_stamps: AtomicU64,
+    entity_ip_host_stamps: AtomicU64,
+}
+
+impl Default for IngestEnricher {
+    fn default() -> Self {
+        Self::new_empty()
+    }
+}
+
+impl IngestEnricher {
+    pub fn new_empty() -> Self {
+        Self::new(EnrichmentSnapshot::default())
+    }
+
+    pub fn new(snapshot: EnrichmentSnapshot) -> Self {
+        Self {
+            snapshot: ArcSwap::from_pointee(snapshot),
+            ingest_ip_stamp_override: None,
+            records_processed: AtomicU64::new(0),
+            unique_public_ips_looked_up: AtomicU64::new(0),
+            geo_stamps_applied: AtomicU64::new(0),
+            private_ips_skipped: AtomicU64::new(0),
+            ioc_hits: AtomicU64::new(0),
+            ioc_fuse_rejects: AtomicU64::new(0),
+            prevalence_stamps_applied: AtomicU64::new(0),
+            entity_sid_stamps: AtomicU64::new(0),
+            entity_sensor_stamps: AtomicU64::new(0),
+            entity_ip_host_stamps: AtomicU64::new(0),
+        }
+    }
+
+    /// Explicitly enable or disable ingest-time `IP -> hostname` stamping on this enricher
+    /// instance without mutating process-wide `NANO_ENTITY_DIR_INGEST_IP_STAMP`.
+    pub fn with_ingest_ip_stamp_enabled(mut self, enabled: bool) -> Self {
+        self.ingest_ip_stamp_override = Some(enabled);
+        self
+    }
+
+    /// Construct a ready-to-run enricher loaded with the built-in realistic IPinfo Lite CIDR
+    /// table and ThreatFox + Tor Exit Node `BinaryFuse8` IOC feed.
+    pub fn demo_builtin() -> Self {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        Self::new(EnrichmentSnapshot {
+            generation: 1,
+            ipinfo: Some(Arc::new(IpinfoSource::CidrTable(CidrTable::builtin_demo()))),
+            ipinfo_provenance: Some(EnrichmentProvenanceEntry {
+                feed_id: "ipinfo_lite".to_string(),
+                snapshot_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_string(),
+                revision: "2026-11-26-lite-builtin".to_string(),
+                enriched_at_ms: now_ms,
+            }),
+            ioc_matcher: Some(Arc::new(IocMatcher::builtin_demo())),
+            ioc_provenance: vec![
+                EnrichmentProvenanceEntry {
+                    feed_id: "threatfox".to_string(),
+                    snapshot_sha256:
+                        "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
+                            .to_string(),
+                    revision: "2026-11-26-tf".to_string(),
+                    enriched_at_ms: now_ms,
+                },
+                EnrichmentProvenanceEntry {
+                    feed_id: "tor_exit_nodes".to_string(),
+                    snapshot_sha256:
+                        "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
+                            .to_string(),
+                    revision: "2026-11-26-tor".to_string(),
+                    enriched_at_ms: now_ms,
+                },
+            ],
+            prevalence: None,
+            entity_directory: None,
+            entity_directory_provenance: None,
+            endpoint_paths: DEFAULT_ENRICH_ENDPOINTS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        })
+    }
+
+    /// Construct an enricher starting from [`Self::demo_builtin`] fallback and overriding
+    /// IPinfo Lite (`.mmdb`) and/or IOC feed (`.json`) whenever real feed paths are supplied.
+    /// Fails loudly if any supplied feed file is missing, unreadable, or corrupt.
+    pub fn from_feed_paths(
+        ipinfo_mmdb: Option<&Path>,
+        ioc_json: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let enricher = Self::demo_builtin();
+        if let Some(mmdb_path) = ipinfo_mmdb {
+            let (source, prov) = IpinfoSource::open_mmdb_readfile_with_provenance(mmdb_path)?;
+            enricher.hot_swap_ipinfo(source, prov);
+        }
+        if let Some(ioc_path) = ioc_json {
+            let (matcher, prov) = load_ioc_json_file(ioc_path)?;
+            enricher.hot_swap_iocs(matcher, prov);
+        }
+        Ok(enricher)
+    }
+
+    /// Construct an enricher from optional real feed paths while gracefully tolerating absent
+    /// (`ErrorKind::NotFound`) files on initial boot (before an operator uploads a `.nanfeed`
+    /// bundle into the shared `enrichment_feeds` volume) (`W10-P1-3a`).
+    ///
+    /// - When `use_demo_fallback` is `true` (e.g. `--enrich` dev/benchmark mode), starts from
+    ///   [`Self::demo_builtin`] and overrides whichever real feed files already exist.
+    /// - When `use_demo_fallback` is `false` (production env-var wiring), starts from
+    ///   [`Self::new_empty`] so no synthetic demo IOCs/geo records are stamped before real feeds
+    ///   are installed; the background [`spawn_enrichment_feed_watcher`] hot-loads files as soon
+    ///   as they appear.
+    /// - Existing files that are corrupt or unreadable STILL fail loudly!
+    pub fn from_feed_paths_allow_missing(
+        ipinfo_mmdb: Option<&Path>,
+        ioc_json: Option<&Path>,
+        use_demo_fallback: bool,
+    ) -> anyhow::Result<Self> {
+        let enricher = if use_demo_fallback {
+            Self::demo_builtin()
+        } else {
+            Self::new_empty()
+        };
+        if let Some(mmdb_path) = ipinfo_mmdb {
+            match std::fs::metadata(mmdb_path) {
+                Ok(_) => {
+                    let (source, prov) =
+                        IpinfoSource::open_mmdb_readfile_with_provenance(mmdb_path)?;
+                    enricher.hot_swap_ipinfo(source, prov);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::info!(
+                        path = %mmdb_path.display(),
+                        "IPinfo MMDB feed not yet present on boot; waiting for hot-reload watcher"
+                    );
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("stat IPinfo/GeoLite2 MMDB {}", mmdb_path.display())
+                    });
+                }
+            }
+        }
+        if let Some(ioc_path) = ioc_json {
+            match std::fs::metadata(ioc_path) {
+                Ok(_) => {
+                    let (matcher, prov) = load_ioc_json_file(ioc_path)?;
+                    enricher.hot_swap_iocs(matcher, prov);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::info!(
+                        path = %ioc_path.display(),
+                        "IOC JSON feed not yet present on boot; waiting for hot-reload watcher"
+                    );
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("stat IOC JSON feed {}", ioc_path.display()));
+                }
+            }
+        }
+        Ok(enricher)
+    }
+
+    /// Atomically hot-swap the entire enrichment snapshot (`< 1 ms`, lock-free RCU!).
+    pub fn hot_swap_snapshot(&self, next: EnrichmentSnapshot) -> u64 {
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: next.ipinfo.clone(),
+                ipinfo_provenance: next.ipinfo_provenance.clone(),
+                ioc_matcher: next.ioc_matcher.clone(),
+                ioc_provenance: next.ioc_provenance.clone(),
+                prevalence: next.prevalence.clone(),
+                entity_directory: next.entity_directory.clone(),
+                entity_directory_provenance: next.entity_directory_provenance.clone(),
+                endpoint_paths: next.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Atomically hot-swap ONLY the IPinfo Lite backend + provenance (`< 10 µs`, RCU — zero lost updates).
+    pub fn hot_swap_ipinfo(
+        &self,
+        ipinfo: IpinfoSource,
+        provenance: EnrichmentProvenanceEntry,
+    ) -> u64 {
+        let ipinfo_arc = Arc::new(ipinfo);
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: Some(Arc::clone(&ipinfo_arc)),
+                ipinfo_provenance: Some(provenance.clone()),
+                ioc_matcher: cur.ioc_matcher.clone(),
+                ioc_provenance: cur.ioc_provenance.clone(),
+                prevalence: cur.prevalence.clone(),
+                entity_directory: cur.entity_directory.clone(),
+                entity_directory_provenance: cur.entity_directory_provenance.clone(),
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Atomically hot-swap ONLY the IOC matcher + provenance (`< 10 µs`, RCU — zero lost updates,
+    /// preserving any memory-mapped `.mmdb` or `CidrTable` IPinfo backend!).
+    pub fn hot_swap_iocs(
+        &self,
+        matcher: IocMatcher,
+        provenance: Vec<EnrichmentProvenanceEntry>,
+    ) -> u64 {
+        let matcher_arc = Arc::new(matcher);
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: cur.ipinfo.clone(),
+                ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ioc_matcher: Some(Arc::clone(&matcher_arc)),
+                ioc_provenance: provenance.clone(),
+                prevalence: cur.prevalence.clone(),
+                entity_directory: cur.entity_directory.clone(),
+                entity_directory_provenance: cur.entity_directory_provenance.clone(),
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Singular alias for [`Self::hot_swap_iocs`].
+    pub fn hot_swap_ioc(
+        &self,
+        matcher: IocMatcher,
+        provenance: Vec<EnrichmentProvenanceEntry>,
+    ) -> u64 {
+        self.hot_swap_iocs(matcher, provenance)
+    }
+
+    /// Atomically hot-swap ONLY the immutable [`PrevalenceSnapshot`] (`< 10 µs`, lock-free RCU!).
+    /// If the out-of-band [`PrevalenceBuilder`] crashes or stops publishing, ingest continues
+    /// stamping seamlessly from the last installed snapshot with ZERO blocking and ZERO drops.
+    pub fn hot_swap_prevalence(&self, snap: Arc<PrevalenceSnapshot>) -> u64 {
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: cur.ipinfo.clone(),
+                ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ioc_matcher: cur.ioc_matcher.clone(),
+                ioc_provenance: cur.ioc_provenance.clone(),
+                prevalence: Some(Arc::clone(&snap)),
+                entity_directory: cur.entity_directory.clone(),
+                entity_directory_provenance: cur.entity_directory_provenance.clone(),
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Atomically hot-swap ONLY the immutable [`EntityDirectorySnapshot`] + provenance
+    /// (`< 10 µs`, lock-free RCU!).
+    pub fn hot_swap_entity_directory(&self, snap: Arc<EntityDirectorySnapshot>) -> u64 {
+        let prov = snap.provenance();
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: cur.ipinfo.clone(),
+                ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ioc_matcher: cur.ioc_matcher.clone(),
+                ioc_provenance: cur.ioc_provenance.clone(),
+                prevalence: cur.prevalence.clone(),
+                entity_directory: Some(Arc::clone(&snap)),
+                entity_directory_provenance: Some(prov.clone()),
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Atomically clear the active [`EntityDirectorySnapshot`] + provenance (`< 10 µs`, lock-free RCU).
+    pub fn clear_entity_directory(&self) -> u64 {
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: cur.ipinfo.clone(),
+                ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ioc_matcher: cur.ioc_matcher.clone(),
+                ioc_provenance: cur.ioc_provenance.clone(),
+                prevalence: cur.prevalence.clone(),
+                entity_directory: None,
+                entity_directory_provenance: None,
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Inspect the currently installed immutable [`EntityDirectorySnapshot`], if any.
+    pub fn entity_directory_snapshot(&self) -> Option<Arc<EntityDirectorySnapshot>> {
+        self.snapshot.load().entity_directory.clone()
+    }
+
+    /// Atomically clear the active IPinfo Lite backend + provenance (`< 10 µs`, lock-free RCU).
+    /// Called when `ipinfo.mmdb` is removed or passes hard expiry so stale geo/ASN data is never stamped.
+    pub fn clear_ipinfo(&self) -> u64 {
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: None,
+                ipinfo_provenance: None,
+                ioc_matcher: cur.ioc_matcher.clone(),
+                ioc_provenance: cur.ioc_provenance.clone(),
+                prevalence: cur.prevalence.clone(),
+                entity_directory: cur.entity_directory.clone(),
+                entity_directory_provenance: cur.entity_directory_provenance.clone(),
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Atomically clear the active IOC matcher + provenance (`< 10 µs`, lock-free RCU).
+    /// Called when `ioc.json` is removed or all IOC feeds expire.
+    pub fn clear_iocs(&self) -> u64 {
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: cur.ipinfo.clone(),
+                ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ioc_matcher: None,
+                ioc_provenance: Vec::new(),
+                prevalence: cur.prevalence.clone(),
+                entity_directory: cur.entity_directory.clone(),
+                entity_directory_provenance: cur.entity_directory_provenance.clone(),
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// True when an IPinfo Lite MMDB or CIDR backend is currently loaded.
+    pub fn ipinfo_loaded(&self) -> bool {
+        self.snapshot.load().ipinfo.is_some()
+    }
+
+    /// Number of unique normalized IOC indicators currently loaded in memory.
+    pub fn ioc_count(&self) -> usize {
+        self.snapshot
+            .load()
+            .ioc_matcher
+            .as_ref()
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// O(1) in-memory IPinfo Lite geo/ASN lookup (zero disk I/O).
+    pub fn lookup_ip(&self, ip: &str) -> Option<IpinfoRecord> {
+        let parsed: IpAddr = ip.trim().parse().ok()?;
+        let canon = canonicalize_ip(parsed);
+        let snap = self.snapshot.load();
+        snap.ipinfo.as_ref()?.lookup(canon)
+    }
+
+    /// O(1) in-memory single-indicator IOC lookup (zero disk I/O).
+    pub fn lookup_ioc(&self, indicator: &str) -> Vec<IocEntry> {
+        self.lookup_iocs(&[indicator.to_string()])
+    }
+
+    /// O(N) in-memory batch IOC lookup against the current `ArcSwap` snapshot (zero disk I/O).
+    pub fn lookup_iocs(&self, values: &[String]) -> Vec<IocEntry> {
+        self.lookup_iocs_at(values, Utc::now())
+    }
+
+    /// O(N) in-memory batch IOC lookup evaluated at an explicit `now` timestamp.
+    pub fn lookup_iocs_at(&self, values: &[String], now: DateTime<Utc>) -> Vec<IocEntry> {
+        if values.is_empty() {
+            return Vec::new();
+        }
+        let snap = self.snapshot.load();
+        let Some(matcher) = snap.ioc_matcher.as_ref() else {
+            return Vec::new();
+        };
+        if matcher.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<IocEntry> = Vec::new();
+        let mut seen: BTreeSet<(String, String, String, String, u8)> = BTreeSet::new();
+        for raw in values {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut candidates = vec![trimmed.to_string()];
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                let canon = canonicalize_ip(ip).to_string();
+                if canon != trimmed {
+                    candidates.push(canon);
+                }
+            } else {
+                let no_dot = trimmed.trim_end_matches('.');
+                if !no_dot.is_empty() && no_dot != trimmed {
+                    candidates.push(no_dot.to_string());
+                }
+            }
+            for cand in candidates {
+                if let (Some(entries), _) = matcher.lookup_with_stats_at(&cand, now) {
+                    for e in entries {
+                        if e.is_expired_at(now) {
+                            continue;
+                        }
+                        let key = (
+                            e.provider.clone(),
+                            e.indicator.clone(),
+                            e.ioc_type.clone(),
+                            e.threat_type.clone(),
+                            e.confidence,
+                        );
+                        if seen.insert(key) {
+                            out.push(e.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Inspect the currently installed immutable [`PrevalenceSnapshot`], if any.
+    pub fn prevalence_snapshot(&self) -> Option<Arc<PrevalenceSnapshot>> {
+        self.snapshot.load().prevalence.clone()
+    }
+
+    /// Current atomic snapshot generation.
+    pub fn generation(&self) -> u64 {
+        self.snapshot.load().generation
+    }
+
+    /// Return all active segment-header provenance entries (to pass into `WriterConfig`).
+    pub fn provenance(&self) -> Vec<EnrichmentProvenanceEntry> {
+        self.provenance_for_grant(&EnrichmentGrant::all_enabled())
+    }
+
+    /// Return segment-header provenance entries ONLY for feeds enabled by `grant`.
+    pub fn provenance_for_grant(&self, grant: &EnrichmentGrant) -> Vec<EnrichmentProvenanceEntry> {
+        let snap = self.snapshot.load();
+        let mut out = Vec::new();
+        if grant.ipinfo_lite {
+            if let Some(p) = &snap.ipinfo_provenance {
+                out.push(p.clone());
+            }
+        }
+        if grant.ioc_feeds {
+            out.extend(snap.ioc_provenance.iter().cloned());
+        }
+        if grant.prevalence {
+            if let Some(prev) = &snap.prevalence {
+                out.push(prev.provenance());
+            }
+        }
+        if grant.entity_directory {
+            if let Some(ed) = &snap.entity_directory {
+                if let Some(p) = &snap.entity_directory_provenance {
+                    out.push(p.clone());
+                } else {
+                    out.push(ed.provenance());
+                }
+            }
+        }
+        out
+    }
+
+    /// Cumulative enrichment telemetry snapshot.
+    pub fn stats(&self) -> EnrichStatsSnapshot {
+        EnrichStatsSnapshot {
+            generation: self.snapshot.load().generation,
+            records_processed: self.records_processed.load(Ordering::Relaxed),
+            unique_public_ips_looked_up: self.unique_public_ips_looked_up.load(Ordering::Relaxed),
+            geo_stamps_applied: self.geo_stamps_applied.load(Ordering::Relaxed),
+            private_ips_skipped: self.private_ips_skipped.load(Ordering::Relaxed),
+            ioc_hits: self.ioc_hits.load(Ordering::Relaxed),
+            ioc_fuse_rejects: self.ioc_fuse_rejects.load(Ordering::Relaxed),
+            prevalence_stamps_applied: self.prevalence_stamps_applied.load(Ordering::Relaxed),
+            entity_sid_stamps: self.entity_sid_stamps.load(Ordering::Relaxed),
+            entity_sensor_stamps: self.entity_sensor_stamps.load(Ordering::Relaxed),
+            entity_ip_host_stamps: self.entity_ip_host_stamps.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Convenience single-record wrapper around [`Self::enrich_batch`].
+    pub fn enrich_record(&self, record: &mut OcsfRecord, grant: &EnrichmentGrant) -> EnrichBatchStats {
+        self.enrich_batch_for_tenant(DEFAULT_TENANT_ID, std::slice::from_mut(record), grant)
+    }
+
+    /// Tenant-scoped single-record enrichment wrapper.
+    pub fn enrich_record_for_tenant(
+        &self,
+        tenant_id: &str,
+        record: &mut OcsfRecord,
+        grant: &EnrichmentGrant,
+    ) -> EnrichBatchStats {
+        self.enrich_batch_for_tenant(tenant_id, std::slice::from_mut(record), grant)
+    }
+
+    /// Enrich a batch of [`OcsfRecord`]s under [`DEFAULT_TENANT_ID`].
+    pub fn enrich_batch(
+        &self,
+        records: &mut [OcsfRecord],
+        grant: &EnrichmentGrant,
+    ) -> EnrichBatchStats {
+        self.enrich_batch_for_tenant(DEFAULT_TENANT_ID, records, grant)
+    }
+
+    /// Enrich an entire batch of [`OcsfRecord`]s in-place scoped strictly to `tenant_id` with
+    /// batch-deduplicated public-IP lookups, `BinaryFuse8`-guarded IOC matching, and fail-closed
+    /// tenant-isolated prevalence stamping.
+    ///
+    /// - Enforces `grant` strictly (disabled feeds stamp nothing).
+    /// - Preserves producer precedence (never overwrites existing `location.*` or
+    ///   `autonomous_system.*` attributes).
+    /// - Canonicalizes IPv4-mapped IPv6 (`::ffff:x.x.x.x`) before public-IP checks & lookups.
+    /// - Stamps ZERO per-row SHA/grant metadata and ZERO `unknown` placeholders.
+    pub fn enrich_batch_for_tenant(
+        &self,
+        tenant_id: &str,
+        records: &mut [OcsfRecord],
+        grant: &EnrichmentGrant,
+    ) -> EnrichBatchStats {
+        let mut bstats = EnrichBatchStats {
+            records_processed: records.len(),
+            ..EnrichBatchStats::default()
+        };
+        if records.is_empty()
+            || (!grant.ipinfo_lite
+                && !grant.ioc_feeds
+                && !grant.prevalence
+                && !grant.entity_directory)
+        {
+            return bstats;
+        }
+
+        let snap = self.snapshot.load();
+        let do_ipinfo = grant.ipinfo_lite && snap.ipinfo.is_some();
+        let do_ioc = grant.ioc_feeds && snap.ioc_matcher.is_some();
+        let do_prevalence = grant.prevalence && snap.prevalence.is_some();
+        let do_entity_dir = grant.entity_directory && snap.entity_directory.is_some();
+        if !do_ipinfo && !do_ioc && !do_prevalence && !do_entity_dir {
+            return bstats;
+        }
+
+        // Phase 1: Batch-deduplicated public IP lookup for IPinfo Lite!
+        if let (true, Some(ipinfo)) = (do_ipinfo, snap.ipinfo.as_ref()) {
+            let mut ip_cache: HashMap<IpAddr, Option<IpinfoRecord>> =
+                HashMap::with_capacity(records.len().min(256));
+
+            // Pass 1a: collect unique canonical public IPs across configured OCSF endpoint paths.
+            for rec in records.iter() {
+                let Some(obj) = rec.payload.as_object() else {
+                    continue;
+                };
+                for ep_path in &snap.endpoint_paths {
+                    let Some(ep_obj) = obj.get(ep_path).and_then(JsonValue::as_object) else {
+                        continue;
+                    };
+                    let Some(ip_str) = ep_obj.get("ip").and_then(JsonValue::as_str) else {
+                        continue;
+                    };
+                    let Ok(parsed) = ip_str.trim().parse::<IpAddr>() else {
+                        continue;
+                    };
+                    let canon = canonicalize_ip(parsed);
+                    if !is_public_ip(canon) {
+                        bstats.private_ips_skipped += 1;
+                        continue;
+                    }
+                    ip_cache.entry(canon).or_insert_with(|| {
+                        bstats.unique_public_ips_looked_up += 1;
+                        ipinfo.lookup(canon)
+                    });
+                }
+            }
+
+            // Pass 1b: stamp geo/ASN onto endpoints respecting producer precedence.
+            if !ip_cache.is_empty() {
+                for rec in records.iter_mut() {
+                    let Some(obj) = rec.payload.as_object_mut() else {
+                        continue;
+                    };
+                    for ep_path in &snap.endpoint_paths {
+                        let Some(ep_obj) = obj.get_mut(ep_path).and_then(JsonValue::as_object_mut)
+                        else {
+                            continue;
+                        };
+                        let Some(canon) = ep_obj
+                            .get("ip")
+                            .and_then(JsonValue::as_str)
+                            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+                            .map(canonicalize_ip)
+                        else {
+                            continue;
+                        };
+                        let Some(Some(info)) = ip_cache.get(&canon) else {
+                            continue;
+                        };
+                        if stamp_ipinfo_with_precedence(ep_obj, info) {
+                            bstats.geo_stamps_applied += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: `BinaryFuse8`-guarded IOC matching (lean `enrichments[]` ONLY on real hits!).
+        if let (true, Some(ioc_matcher)) = (do_ioc, snap.ioc_matcher.as_ref()) {
+            if !ioc_matcher.is_empty() {
+                let now = Utc::now();
+                for rec in records.iter_mut() {
+                    let hits = collect_record_ioc_hits(
+                        &rec.payload,
+                        &snap.endpoint_paths,
+                        ioc_matcher,
+                        now,
+                        &mut bstats.ioc_fuse_rejects,
+                    );
+                    if !hits.is_empty() {
+                        bstats.ioc_hits += hits.len();
+                        append_lean_ioc_enrichments(&mut rec.payload, hits);
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Stateless `ArcSwap` Tenant-Isolated Prevalence Stamping (zero SlateDB, zero blocking!).
+        let eff_tenant = if tenant_id.trim().is_empty() {
+            DEFAULT_TENANT_ID
+        } else {
+            tenant_id.trim()
+        };
+        if let (true, Some(prev_snap)) = (do_prevalence, snap.prevalence.as_ref()) {
+            for rec in records.iter_mut() {
+                if stamp_prevalence_scalars(eff_tenant, &mut rec.payload, prev_snap) {
+                    bstats.prevalence_stamps_applied += 1;
+                }
+            }
+        }
+
+        // Phase 4: Lock-Free `ArcSwap` Entity Directory Stamping (`SID -> user`,
+        // `sensor_id -> hostname`, and time-versioned `IP -> host`). Never overwrites non-empty
+        // producer-supplied `hostname` or `user.name`!
+        if let (true, Some(ed_snap)) = (do_entity_dir, snap.entity_directory.as_ref()) {
+            if !ed_snap.is_empty() {
+                let ip_stamp_enabled = self
+                    .ingest_ip_stamp_override
+                    .unwrap_or_else(configured_ingest_ip_stamp_enabled);
+                let max_lease_age_ms = configured_entity_dir_max_lease_age_ms();
+                for rec in records.iter_mut() {
+                    stamp_entity_directory_record(
+                        eff_tenant,
+                        rec,
+                        ed_snap,
+                        ip_stamp_enabled,
+                        max_lease_age_ms,
+                        &mut bstats,
+                    );
+                }
+            }
+        }
+
+        self.records_processed
+            .fetch_add(bstats.records_processed as u64, Ordering::Relaxed);
+        self.unique_public_ips_looked_up
+            .fetch_add(bstats.unique_public_ips_looked_up as u64, Ordering::Relaxed);
+        self.geo_stamps_applied
+            .fetch_add(bstats.geo_stamps_applied as u64, Ordering::Relaxed);
+        self.private_ips_skipped
+            .fetch_add(bstats.private_ips_skipped as u64, Ordering::Relaxed);
+        self.ioc_hits
+            .fetch_add(bstats.ioc_hits as u64, Ordering::Relaxed);
+        self.ioc_fuse_rejects
+            .fetch_add(bstats.ioc_fuse_rejects as u64, Ordering::Relaxed);
+        self.prevalence_stamps_applied
+            .fetch_add(bstats.prevalence_stamps_applied as u64, Ordering::Relaxed);
+        self.entity_sid_stamps
+            .fetch_add(bstats.entity_sid_stamps as u64, Ordering::Relaxed);
+        self.entity_sensor_stamps
+            .fetch_add(bstats.entity_sensor_stamps as u64, Ordering::Relaxed);
+        self.entity_ip_host_stamps
+            .fetch_add(bstats.entity_ip_host_stamps as u64, Ordering::Relaxed);
+
+        bstats
+    }
+}
+
+#[inline]
+fn is_sid_prefix(raw: &str) -> bool {
+    let t = raw.trim();
+    t.len() >= 4 && t.as_bytes()[..4].eq_ignore_ascii_case(b"S-1-")
+}
+
+/// Stamp SID -> user on one OCSF user JSON object (`user` or `actor.user`) without clobbering
+/// any existing resolved `name` or `email_addr`.
+fn stamp_sid_on_user_obj(
+    tenant_id: &str,
+    u_obj: &mut Map<String, JsonValue>,
+    ed: &EntityDirectorySnapshot,
+) -> bool {
+    let Some(uid) = u_obj
+        .get("uid")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| is_sid_prefix(s))
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    let name_needs_stamp = is_missing_or_empty_str(u_obj.get("name"))
+        || u_obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(&uid));
+    if !name_needs_stamp {
+        return false;
+    }
+    let Some(resolved) = ed.lookup_sid(tenant_id, &uid) else {
+        return false;
+    };
+    if resolved.username.trim().is_empty() {
+        return false;
+    }
+    u_obj.insert("name".to_string(), JsonValue::String(resolved.username));
+    if is_missing_or_empty_str(u_obj.get("email_addr")) {
+        if let Some(email) = resolved.email {
+            if !email.trim().is_empty() {
+                u_obj.insert("email_addr".to_string(), JsonValue::String(email));
+            }
+        }
+    }
+    true
+}
+
+/// Phase 4 lock-free ingest-time entity directory stamping (`SID -> user`, `sensor_id -> hostname`,
+/// and time-versioned `IP -> host`). Respects strict tenant isolation and producer precedence
+/// (never overwrites non-empty `hostname` or resolved `user.name`), and records every stamped
+/// dotted field name in `unmapped._nano_ed_stamped` so segment sidecar harvesting (`OCSFIDL1`)
+/// NEVER re-ingests stamped values into a self-renewing feedback loop.
+fn stamp_entity_directory_record(
+    tenant_id: &str,
+    rec: &mut OcsfRecord,
+    ed: &EntityDirectorySnapshot,
+    ingest_ip_stamp_enabled: bool,
+    max_lease_age_ms: i64,
+    bstats: &mut EnrichBatchStats,
+) {
+    let Some(root) = rec.payload.as_object_mut() else {
+        return;
+    };
+    let mut stamped_fields: Vec<&'static str> = Vec::new();
+
+    // 4a. SID -> user (`user` and `actor.user`)
+    if let Some(user_obj) = root.get_mut("user").and_then(JsonValue::as_object_mut) {
+        if stamp_sid_on_user_obj(tenant_id, user_obj, ed) {
+            bstats.entity_sid_stamps += 1;
+            stamped_fields.push("user.name");
+        }
+    }
+    if let Some(actor_user_obj) = root
+        .get_mut("actor")
+        .and_then(JsonValue::as_object_mut)
+        .and_then(|a| a.get_mut("user"))
+        .and_then(JsonValue::as_object_mut)
+    {
+        if stamp_sid_on_user_obj(tenant_id, actor_user_obj, ed) {
+            bstats.entity_sid_stamps += 1;
+            stamped_fields.push("actor.user.name");
+        }
+    }
+
+    // 4b. sensor_id -> hostname (`device.uid` fallback `metadata.product.feature.uid`)
+    let device_needs_host = is_missing_or_empty_str(
+        root.get("device")
+            .and_then(JsonValue::as_object)
+            .and_then(|d| d.get("hostname")),
+    );
+    if device_needs_host {
+        let sensor_id: Option<String> = root
+            .get("device")
+            .and_then(JsonValue::as_object)
+            .and_then(|d| d.get("uid"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                root.get("metadata")
+                    .and_then(JsonValue::as_object)
+                    .and_then(|m| m.get("product"))
+                    .and_then(JsonValue::as_object)
+                    .and_then(|p| p.get("feature"))
+                    .and_then(JsonValue::as_object)
+                    .and_then(|f| f.get("uid"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string);
+
+        if let Some(sid) = sensor_id {
+            if let Some(resolved) = ed.lookup_sensor(tenant_id, &sid) {
+                if !resolved.hostname.trim().is_empty() {
+                    let dev_val = root
+                        .entry("device".to_string())
+                        .or_insert_with(|| JsonValue::Object(Map::new()));
+                    if dev_val.is_null() {
+                        *dev_val = JsonValue::Object(Map::new());
+                    }
+                    if let Some(dev_map) = dev_val.as_object_mut() {
+                        dev_map.insert(
+                            "hostname".to_string(),
+                            JsonValue::String(resolved.hostname),
+                        );
+                        bstats.entity_sensor_stamps += 1;
+                        stamped_fields.push("device.hostname");
+                    }
+                }
+            }
+        }
+    }
+
+    // 4c. Time-versioned IP -> host (`src_endpoint` and `device`, strictly when `hostname` empty!)
+    if ingest_ip_stamp_enabled {
+        let event_time_ms = rec.event_time_ms;
+        for (container, dotted_field) in [
+            ("src_endpoint", "src_endpoint.hostname"),
+            ("device", "device.hostname"),
+        ] {
+            let Some(ep_obj) = root.get_mut(container).and_then(JsonValue::as_object_mut) else {
+                continue;
+            };
+            if !is_missing_or_empty_str(ep_obj.get("hostname")) {
+                continue;
+            }
+            let Some(ip_str) = ep_obj
+                .get("ip")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if let EntityIpLookupResult::Hit(lease) =
+                ed.lookup_ip_at(tenant_id, &ip_str, event_time_ms, max_lease_age_ms, None)
+            {
+                if let Some(host) = lease.hostname {
+                    if !host.trim().is_empty() {
+                        ep_obj.insert("hostname".to_string(), JsonValue::String(host));
+                        bstats.entity_ip_host_stamps += 1;
+                        stamped_fields.push(dotted_field);
+                    }
+                }
+            }
+        }
+    }
+
+    if !stamped_fields.is_empty() {
+        let unmapped_val = root
+            .entry("unmapped".to_string())
+            .or_insert_with(|| JsonValue::Object(Map::new()));
+        if unmapped_val.is_null() {
+            *unmapped_val = JsonValue::Object(Map::new());
+        }
+        if let Some(unmapped_obj) = unmapped_val.as_object_mut() {
+            let arr_val = unmapped_obj
+                .entry("_nano_ed_stamped".to_string())
+                .or_insert_with(|| JsonValue::Array(Vec::new()));
+            if !arr_val.is_array() {
+                *arr_val = JsonValue::Array(Vec::new());
+            }
+            if let Some(arr) = arr_val.as_array_mut() {
+                for field in stamped_fields {
+                    if !arr.iter().any(|v| v.as_str() == Some(field)) {
+                        arr.push(JsonValue::String(field.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stamp IPinfo Lite fields onto an OCSF endpoint object (`location.{country,continent}` and
+/// `autonomous_system.{number,name,domain}`) WITHOUT overwriting any non-empty vendor value.
+/// Returns `true` if at least one attribute was stamped.
+fn stamp_ipinfo_with_precedence(ep_obj: &mut Map<String, JsonValue>, info: &IpinfoRecord) -> bool {
+    let mut stamped = false;
+
+    // 1. `<ep>.location.{country, continent}` (NEVER stamp `country_name` or `continent_code`!)
+    if !info.country.is_empty() || !info.continent.is_empty() {
+        let loc_needs_country = !info.country.is_empty()
+            && is_missing_or_empty_str(ep_obj.get("location").and_then(|l| l.get("country")));
+        let loc_needs_continent = !info.continent.is_empty()
+            && is_missing_or_empty_str(ep_obj.get("location").and_then(|l| l.get("continent")));
+
+        if loc_needs_country || loc_needs_continent {
+            let loc = ep_obj
+                .entry("location".to_string())
+                .or_insert_with(|| JsonValue::Object(Map::new()));
+            if loc.is_null() {
+                *loc = JsonValue::Object(Map::new());
+            }
+            if let Some(loc_map) = loc.as_object_mut() {
+                if loc_needs_country {
+                    loc_map.insert("country".to_string(), JsonValue::String(info.country.clone()));
+                    stamped = true;
+                }
+                if loc_needs_continent {
+                    loc_map.insert(
+                        "continent".to_string(),
+                        JsonValue::String(info.continent.clone()),
+                    );
+                    stamped = true;
+                }
+            }
+        }
+    }
+
+    // 2. `<ep>.autonomous_system.{number, name, domain}`
+    if info.asn > 0 || !info.as_name.is_empty() || !info.as_domain.is_empty() {
+        let as_needs_num = info.asn > 0
+            && is_missing_or_zero_u64(ep_obj.get("autonomous_system").and_then(|a| a.get("number")));
+        let as_needs_name = !info.as_name.is_empty()
+            && is_missing_or_empty_str(ep_obj.get("autonomous_system").and_then(|a| a.get("name")));
+        let as_needs_domain = !info.as_domain.is_empty()
+            && is_missing_or_empty_str(
+                ep_obj.get("autonomous_system").and_then(|a| a.get("domain")),
+            );
+
+        if as_needs_num || as_needs_name || as_needs_domain {
+            let asn_val = ep_obj
+                .entry("autonomous_system".to_string())
+                .or_insert_with(|| JsonValue::Object(Map::new()));
+            if asn_val.is_null() {
+                *asn_val = JsonValue::Object(Map::new());
+            }
+            if let Some(asn_map) = asn_val.as_object_mut() {
+                if as_needs_num {
+                    asn_map.insert("number".to_string(), JsonValue::Number((info.asn as u64).into()));
+                    stamped = true;
+                }
+                if as_needs_name {
+                    asn_map.insert("name".to_string(), JsonValue::String(info.as_name.clone()));
+                    stamped = true;
+                }
+                if as_needs_domain {
+                    asn_map.insert(
+                        "domain".to_string(),
+                        JsonValue::String(info.as_domain.clone()),
+                    );
+                    stamped = true;
+                }
+            }
+        }
+    }
+
+    stamped
+}
+
+#[inline]
+fn is_missing_or_empty_str(v: Option<&JsonValue>) -> bool {
+    match v {
+        None | Some(JsonValue::Null) => true,
+        Some(JsonValue::String(s)) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_missing_or_zero_u64(v: Option<&JsonValue>) -> bool {
+    match v {
+        None | Some(JsonValue::Null) => true,
+        Some(JsonValue::Number(n)) => n.as_u64() == Some(0),
+        _ => false,
+    }
+}
+
+fn collect_record_ioc_hits(
+    payload: &JsonValue,
+    endpoint_paths: &[String],
+    matcher: &IocMatcher,
+    now: DateTime<Utc>,
+    fuse_rejects: &mut usize,
+) -> Vec<IocEntry> {
+    let Some(obj) = payload.as_object() else {
+        return Vec::new();
+    };
+    let mut hits: Vec<IocEntry> = Vec::new();
+
+    let mut check_val = |candidate: &str| {
+        if candidate.is_empty() {
+            return;
+        }
+        let (found, rejected) = matcher.lookup_with_stats_at(candidate, now);
+        if rejected {
+            *fuse_rejects += 1;
+            return;
+        }
+        if let Some(entries) = found {
+            for e in entries {
+                if e.is_expired_at(now) {
+                    continue;
+                }
+                if !hits
+                    .iter()
+                    .any(|h| h.provider == e.provider && h.indicator == e.indicator)
+                {
+                    hits.push(e.clone());
+                }
+            }
+        }
+    };
+
+    // 1. Endpoint IPs & hostnames (canonicalizing `::ffff:x.x.x.x` so mapped IPv4 hits IOCs
+    //    and `::ffff:10.0.0.1` / `2001:db8::1` / `64:ff9b::...` are skipped!).
+    for ep in endpoint_paths {
+        if let Some(ep_obj) = obj.get(ep).and_then(JsonValue::as_object) {
+            if let Some(ip) = ep_obj.get("ip").and_then(JsonValue::as_str) {
+                if let Some((_, canon_ip)) = canonical_public_ip(ip) {
+                    check_val(&canon_ip);
+                }
+            }
+            if let Some(host) = ep_obj.get("hostname").and_then(JsonValue::as_str) {
+                check_val(host);
+            }
+        }
+    }
+
+    // 2. DNS query hostname
+    if let Some(qhost) = obj
+        .get("query")
+        .and_then(|q| q.get("hostname"))
+        .and_then(JsonValue::as_str)
+    {
+        check_val(qhost.trim_end_matches('.'));
+    }
+
+    // 3. HTTP request URL hostname
+    if let Some(uhost) = obj
+        .get("http_request")
+        .and_then(|r| r.get("url"))
+        .and_then(|u| u.get("hostname"))
+        .and_then(JsonValue::as_str)
+    {
+        check_val(uhost);
+    }
+
+    // 4. Process file hashes, actor process file hashes (Sysmon EventID 23), & top-level file hashes
+    for file_val in [
+        obj.get("process").and_then(|p| p.get("file")),
+        obj.get("actor")
+            .and_then(|a| a.get("process"))
+            .and_then(|p| p.get("file")),
+        obj.get("file"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(hashes) = file_val.get("hashes").and_then(JsonValue::as_array) {
+            for h in hashes {
+                if let Some(val) = h.get("value").and_then(JsonValue::as_str) {
+                    check_val(val);
+                }
+            }
+        }
+    }
+
+    hits
+}
+
+/// Append lean OCSF threat-intelligence `enrichments[]` entries ONLY on actual IOC hits.
+/// ZERO `bundle_sha256` / `grant_revision` / `owned_fields` per-row bloat!
+fn append_lean_ioc_enrichments(payload: &mut JsonValue, hits: Vec<IocEntry>) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let arr = obj
+        .entry("enrichments".to_string())
+        .or_insert_with(|| JsonValue::Array(Vec::new()));
+    let Some(list) = arr.as_array_mut() else {
+        return;
+    };
+    for hit in hits {
+        let mut data = Map::new();
+        data.insert("ioc_type".to_string(), JsonValue::String(hit.ioc_type));
+        data.insert(
+            "threat_type".to_string(),
+            JsonValue::String(hit.threat_type),
+        );
+        data.insert(
+            "confidence".to_string(),
+            JsonValue::Number((hit.confidence as u64).into()),
+        );
+        if let Some(malware) = hit.malware {
+            data.insert("malware".to_string(), JsonValue::String(malware));
+        }
+
+        let mut enr = Map::new();
+        enr.insert("provider".to_string(), JsonValue::String(hit.provider));
+        enr.insert("name".to_string(), JsonValue::String("ioc_match".to_string()));
+        enr.insert("value".to_string(), JsonValue::String(hit.indicator));
+        enr.insert(
+            "type".to_string(),
+            JsonValue::String("threat_intelligence".to_string()),
+        );
+        enr.insert("data".to_string(), JsonValue::Object(data));
+        list.push(JsonValue::Object(enr));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Background mtime/inode Hot-Reloader for `.mmdb` and IOC JSON Feeds
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FeedFileStamp {
+    len: u64,
+    mtime_nanos: u128,
+    inode: u64,
+}
+
+fn stat_feed_file(path: &Path) -> Option<FeedFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    Some(FeedFileStamp {
+        len: meta.len(),
+        mtime_nanos,
+        inode,
+    })
+}
+
+/// Canonical object-store key for the atomic enrichment feed pointer document (D30-7).
+pub const ENRICHMENT_FEEDS_POINTER_KEY: &str = "enrichment_feeds/pointer.json";
+
+/// Maximum safety size cap when downloading an MMDB blob from object storage (512 MiB).
+const MAX_OBJECT_STORE_MMDB_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum safety size cap when downloading an IOC JSON blob from object storage (128 MiB).
+const MAX_OBJECT_STORE_IOC_BYTES: usize = 128 * 1024 * 1024;
+
+/// Content-addressed blob reference inside `enrichment_feeds/pointer.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObjectStoreBlobRef {
+    pub key: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_expiry: Option<String>,
+}
+
+/// Atomic pointer JSON published by `nanosiem-api` / `nanosiem-jobs` at
+/// `enrichment_feeds/pointer.json` for zero-RWX Multi-VM enrichment feed sync.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ObjectStoreFeedPointer {
+    pub generation: u64,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub ipinfo_mmdb: Option<ObjectStoreBlobRef>,
+    #[serde(default)]
+    pub merged_ioc_json: Option<ObjectStoreBlobRef>,
+    #[serde(default)]
+    pub platform_ioc_json: Option<ObjectStoreBlobRef>,
+    #[serde(default)]
+    pub notice_txt: Option<ObjectStoreBlobRef>,
+    #[serde(default)]
+    pub bundle_manifest_json: Option<ObjectStoreBlobRef>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ObjectStoreSyncOutcome {
+    pointer_found: bool,
+    generation: u64,
+    ipinfo_absent_in_pointer: bool,
+    ioc_absent_in_pointer: bool,
+}
+
+/// Fail-closed RFC3339 hard-expiry check (`H-1`):
+/// - `None` or empty string -> no hard expiry configured (`false`),
+/// - Valid RFC3339 timestamp -> `dt <= now`,
+/// - Malformed non-empty timestamp -> fail-CLOSED (`true`, treated as expired so
+///   corrupted expiry metadata can never keep expired threat-intel/IPinfo feeds live).
+fn is_rfc3339_expired(raw: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&chrono::Utc) <= now)
+        .unwrap_or(true)
+}
+
+static FEED_SYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_feed_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(dir)?;
+    let target = dir.join(filename);
+    let seq = FEED_SYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{filename}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(target)
+}
+
+fn remove_feed_file_if_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Syncs `enrichment_feeds/pointer.json` and referenced immutable blobs from a shared
+/// [`crate::storage::object_store::ObjectStore`] (GCS / S3 / RustFS / LocalFs) into a
+/// pod-local ephemeral cache directory.
+pub struct ObjectStoreFeedSync {
+    store: Arc<dyn crate::storage::object_store::ObjectStore>,
+    cache_dir: PathBuf,
+    last_generation: Option<u64>,
+    last_ipinfo_sha256: Option<String>,
+    last_ioc_sha256: Option<String>,
+}
+
+impl ObjectStoreFeedSync {
+    pub fn new(
+        store: Arc<dyn crate::storage::object_store::ObjectStore>,
+        cache_dir: PathBuf,
+    ) -> Self {
+        Self {
+            store,
+            cache_dir,
+            last_generation: None,
+            last_ipinfo_sha256: None,
+            last_ioc_sha256: None,
+        }
+    }
+
+    pub fn last_generation(&self) -> u64 {
+        self.last_generation.unwrap_or(0)
+    }
+
+    /// Public wrapper for non-ingest Multi-VM consumers (`nanosiem-search`, `nanosiem-api`,
+    /// `nanosiem-agentlane`) to mirror `enrichment_feeds/pointer.json` + referenced blobs into
+    /// their pod-local ephemeral cache directory (D30-7).
+    pub fn sync_to_local_cache(&mut self) -> anyhow::Result<u64> {
+        let outcome = self.sync_once()?;
+        Ok(outcome.generation)
+    }
+
+    fn download_verified(
+        &self,
+        blob: &ObjectStoreBlobRef,
+        max_bytes: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        // M-4: Pre-flight `HEAD` size check BEFORE allocating/downloading payload bytes.
+        let meta = self
+            .store
+            .head(&blob.key)
+            .with_context(|| format!("head enrichment blob {}", blob.key))?;
+        if meta.size > max_bytes as u64 {
+            anyhow::bail!(
+                "enrichment blob {} head size {} exceeds cap {}",
+                blob.key,
+                meta.size,
+                max_bytes
+            );
+        }
+        let bytes = self
+            .store
+            .get_all(&blob.key)
+            .with_context(|| format!("fetch enrichment blob {}", blob.key))?;
+        if bytes.len() > max_bytes {
+            anyhow::bail!(
+                "enrichment blob {} size {} exceeds cap {}",
+                blob.key,
+                bytes.len(),
+                max_bytes
+            );
+        }
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(blob.sha256.trim()) {
+            anyhow::bail!(
+                "enrichment blob {} sha256 mismatch: expected {}, got {}",
+                blob.key,
+                blob.sha256,
+                actual
+            );
+        }
+        Ok(bytes)
+    }
+
+    fn sync_once(&mut self) -> anyhow::Result<ObjectStoreSyncOutcome> {
+        const MAX_POINTER_BYTES: u64 = 1024 * 1024;
+        match self.store.head(ENRICHMENT_FEEDS_POINTER_KEY) {
+            Ok(meta) if meta.size > MAX_POINTER_BYTES => {
+                anyhow::bail!(
+                    "{ENRICHMENT_FEEDS_POINTER_KEY} size {} exceeds cap {}",
+                    meta.size,
+                    MAX_POINTER_BYTES
+                );
+            }
+            Ok(_) => {}
+            Err(crate::storage::StorageError::NotFound { .. }) => {
+                return Ok(ObjectStoreSyncOutcome::default());
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "head {ENRICHMENT_FEEDS_POINTER_KEY}: {err}"
+                ));
+            }
+        }
+        let pointer_bytes = match self.store.get_all(ENRICHMENT_FEEDS_POINTER_KEY) {
+            Ok(bytes) => bytes,
+            Err(crate::storage::StorageError::NotFound { .. }) => {
+                return Ok(ObjectStoreSyncOutcome::default());
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "fetch {ENRICHMENT_FEEDS_POINTER_KEY}: {err}"
+                ));
+            }
+        };
+        if pointer_bytes.len() as u64 > MAX_POINTER_BYTES {
+            anyhow::bail!(
+                "{ENRICHMENT_FEEDS_POINTER_KEY} payload size {} exceeds cap {}",
+                pointer_bytes.len(),
+                MAX_POINTER_BYTES
+            );
+        }
+        let pointer: ObjectStoreFeedPointer = serde_json::from_slice(&pointer_bytes)
+            .with_context(|| format!("parse {ENRICHMENT_FEEDS_POINTER_KEY}"))?;
+        let now = chrono::Utc::now();
+
+        let active_ipinfo = pointer
+            .ipinfo_mmdb
+            .as_ref()
+            .filter(|b| !is_rfc3339_expired(b.hard_expiry.as_deref(), now));
+        let active_ioc = pointer.merged_ioc_json.as_ref();
+
+        let mmdb_path = self.cache_dir.join("ipinfo.mmdb");
+        let ioc_path = self.cache_dir.join("ioc.json");
+
+        // Fast no-op when generation matches AND local file presence matches expiry/pointer state.
+        if self.last_generation == Some(pointer.generation)
+            && mmdb_path.is_file() == active_ipinfo.is_some()
+            && ioc_path.is_file() == active_ioc.is_some()
+        {
+            return Ok(ObjectStoreSyncOutcome {
+                pointer_found: true,
+                generation: pointer.generation,
+                ipinfo_absent_in_pointer: active_ipinfo.is_none(),
+                ioc_absent_in_pointer: active_ioc.is_none(),
+            });
+        }
+
+        std::fs::create_dir_all(&self.cache_dir).with_context(|| {
+            format!(
+                "create enrichment cache dir {}",
+                self.cache_dir.display()
+            )
+        })?;
+
+        match active_ipinfo {
+            Some(blob) => {
+                if !(mmdb_path.is_file()
+                    && self.last_ipinfo_sha256.as_deref() == Some(blob.sha256.as_str()))
+                {
+                    let bytes = self.download_verified(blob, MAX_OBJECT_STORE_MMDB_BYTES)?;
+                    write_feed_file_atomic(&self.cache_dir, "ipinfo.mmdb", &bytes)
+                        .context("write synced ipinfo.mmdb")?;
+                    self.last_ipinfo_sha256 = Some(blob.sha256.clone());
+                }
+            }
+            None => {
+                let _ = remove_feed_file_if_exists(&mmdb_path);
+                self.last_ipinfo_sha256 = None;
+            }
+        }
+
+        match active_ioc {
+            Some(blob) => {
+                if !(ioc_path.is_file()
+                    && self.last_ioc_sha256.as_deref() == Some(blob.sha256.as_str()))
+                {
+                    let bytes = self.download_verified(blob, MAX_OBJECT_STORE_IOC_BYTES)?;
+                    write_feed_file_atomic(&self.cache_dir, "ioc.json", &bytes)
+                        .context("write synced ioc.json")?;
+                    self.last_ioc_sha256 = Some(blob.sha256.clone());
+                }
+            }
+            None => {
+                let _ = remove_feed_file_if_exists(&ioc_path);
+                self.last_ioc_sha256 = None;
+            }
+        }
+
+        self.last_generation = Some(pointer.generation);
+        Ok(ObjectStoreSyncOutcome {
+            pointer_found: true,
+            generation: pointer.generation,
+            ipinfo_absent_in_pointer: active_ipinfo.is_none(),
+            ioc_absent_in_pointer: active_ioc.is_none(),
+        })
+    }
+}
+
+/// Result of a single [`EnrichmentFeedReloader::poll_once`] check.
+#[derive(Debug, Clone, Default)]
+pub struct FeedReloadOutcome {
+    pub ipinfo_reloaded: bool,
+    pub ioc_reloaded: bool,
+    pub ipinfo_cleared: bool,
+    pub ioc_cleared: bool,
+    pub pointer_generation: u64,
+    pub ipinfo_swap_us: Option<u64>,
+    pub ioc_swap_us: Option<u64>,
+    pub errors: Vec<String>,
+}
+
+/// Stateful mtime + inode (and optional GCS/S3 `ObjectStore`) watcher that hot-swaps `.mmdb`
+/// and IOC JSON feeds into an [`IngestEnricher`] in `< 1 ms` whenever files are atomically
+/// renamed into place, and clears active feeds immediately when files are removed or expire.
+pub struct EnrichmentFeedReloader {
+    enricher: Arc<IngestEnricher>,
+    ipinfo_mmdb: Option<PathBuf>,
+    ipinfo_stamp: Option<FeedFileStamp>,
+    ipinfo_failed_stamp: Option<FeedFileStamp>,
+    ioc_json: Option<PathBuf>,
+    ioc_stamp: Option<FeedFileStamp>,
+    ioc_failed_stamp: Option<FeedFileStamp>,
+    object_store_sync: Option<ObjectStoreFeedSync>,
+}
+
+impl EnrichmentFeedReloader {
+    /// Create a reloader initialized with the current on-disk file stamps (assuming the caller
+    /// already loaded the initial feeds at startup).
+    pub fn new(
+        enricher: Arc<IngestEnricher>,
+        ipinfo_mmdb: Option<PathBuf>,
+        ioc_json: Option<PathBuf>,
+    ) -> Self {
+        let ipinfo_stamp = ipinfo_mmdb.as_deref().and_then(stat_feed_file);
+        let ioc_stamp = ioc_json.as_deref().and_then(stat_feed_file);
+        Self {
+            enricher,
+            ipinfo_mmdb,
+            ipinfo_stamp,
+            ipinfo_failed_stamp: None,
+            ioc_json,
+            ioc_stamp,
+            ioc_failed_stamp: None,
+            object_store_sync: None,
+        }
+    }
+
+    /// Create a reloader backed by a shared Multi-VM [`crate::storage::object_store::ObjectStore`]
+    /// syncing `enrichment_feeds/pointer.json` -> `cache_dir` before hot-swapping `enricher`.
+    pub fn with_object_store(
+        enricher: Arc<IngestEnricher>,
+        ipinfo_mmdb: Option<PathBuf>,
+        ioc_json: Option<PathBuf>,
+        store: Arc<dyn crate::storage::object_store::ObjectStore>,
+        cache_dir: PathBuf,
+    ) -> Self {
+        let mut reloader = Self::new(enricher, ipinfo_mmdb, ioc_json);
+        reloader.object_store_sync = Some(ObjectStoreFeedSync::new(store, cache_dir));
+        reloader
+    }
+
+    /// Access the underlying [`IngestEnricher`].
+    pub fn enricher(&self) -> &Arc<IngestEnricher> {
+        &self.enricher
+    }
+
+    /// Last synced object-store `pointer.json` generation (`0` if local-only or not yet synced).
+    pub fn pointer_generation(&self) -> u64 {
+        self.object_store_sync
+            .as_ref()
+            .map(ObjectStoreFeedSync::last_generation)
+            .unwrap_or(0)
+    }
+
+    /// Check optional object store + watched files once; reload & atomically swap any file whose
+    /// `(mtime, inode, len)` changed, and clear active feeds when files are removed/expired.
+    /// On read/parse failure, logs an error and preserves the previously active live snapshot.
+    pub fn poll_once(&mut self) -> FeedReloadOutcome {
+        let mut out = FeedReloadOutcome::default();
+        let mut sync_outcome = ObjectStoreSyncOutcome::default();
+
+        if let Some(ref mut sync) = self.object_store_sync {
+            match sync.sync_once() {
+                Ok(so) => {
+                    out.pointer_generation = so.generation;
+                    sync_outcome = so;
+                }
+                Err(err) => {
+                    out.pointer_generation = sync.last_generation();
+                    let msg = format!("enrichment object-store sync failed: {err:#}");
+                    tracing::warn!("{msg}");
+                    out.errors.push(msg);
+                }
+            }
+        }
+
+        if let Some(ref path) = self.ipinfo_mmdb {
+            let cur_stamp = stat_feed_file(path);
+            if cur_stamp.is_none() {
+                let should_clear = self.ipinfo_stamp.is_some()
+                    || (sync_outcome.pointer_found
+                        && sync_outcome.ipinfo_absent_in_pointer
+                        && self.enricher.ipinfo_loaded());
+                if should_clear {
+                    let t_swap = Instant::now();
+                    let gen = self.enricher.clear_ipinfo();
+                    let swap_us = t_swap.elapsed().as_micros() as u64;
+                    self.ipinfo_stamp = None;
+                    self.ipinfo_failed_stamp = None;
+                    out.ipinfo_reloaded = true;
+                    out.ipinfo_cleared = true;
+                    out.ipinfo_swap_us = Some(swap_us);
+                    tracing::info!(
+                        "cleared IPinfo MMDB from IngestEnricher (removed/expired: {}, gen={gen}, swap={swap_us}µs)",
+                        path.display()
+                    );
+                }
+            } else if cur_stamp != self.ipinfo_stamp && cur_stamp != self.ipinfo_failed_stamp {
+                match IpinfoSource::open_mmdb_readfile_with_provenance(path) {
+                    Ok((source, prov)) => {
+                        let rev = prov.revision.clone();
+                        let t_swap = Instant::now();
+                        let gen = self.enricher.hot_swap_ipinfo(source, prov);
+                        let swap_us = t_swap.elapsed().as_micros() as u64;
+                        self.ipinfo_stamp = cur_stamp;
+                        self.ipinfo_failed_stamp = None;
+                        out.ipinfo_reloaded = true;
+                        out.ipinfo_swap_us = Some(swap_us);
+                        tracing::info!(
+                            "hot-reloaded IPinfo/GeoLite2 MMDB {} (rev={rev}, gen={gen}, swap={swap_us}µs)",
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.ipinfo_failed_stamp = cur_stamp;
+                        let msg = format!("IPinfo MMDB hot-reload failed for {}: {err:#}", path.display());
+                        tracing::warn!("{msg}");
+                        out.errors.push(msg);
+                    }
+                }
+            }
+        }
+
+        if let Some(ref path) = self.ioc_json {
+            let cur_stamp = stat_feed_file(path);
+            if cur_stamp.is_none() {
+                let should_clear = self.ioc_stamp.is_some()
+                    || (sync_outcome.pointer_found
+                        && sync_outcome.ioc_absent_in_pointer
+                        && self.enricher.ioc_count() > 0);
+                if should_clear {
+                    let t_swap = Instant::now();
+                    let gen = self.enricher.clear_iocs();
+                    let swap_us = t_swap.elapsed().as_micros() as u64;
+                    self.ioc_stamp = None;
+                    self.ioc_failed_stamp = None;
+                    out.ioc_reloaded = true;
+                    out.ioc_cleared = true;
+                    out.ioc_swap_us = Some(swap_us);
+                    tracing::info!(
+                        "cleared IOC feed from IngestEnricher (removed/expired: {}, gen={gen}, swap={swap_us}µs)",
+                        path.display()
+                    );
+                }
+            } else if cur_stamp != self.ioc_stamp && cur_stamp != self.ioc_failed_stamp {
+                match load_ioc_json_file(path) {
+                    Ok((matcher, prov)) => {
+                        let n_iocs = matcher.len();
+                        let rev = prov
+                            .first()
+                            .map(|p| p.revision.clone())
+                            .unwrap_or_default();
+                        let t_swap = Instant::now();
+                        let gen = self.enricher.hot_swap_ioc(matcher, prov);
+                        let swap_us = t_swap.elapsed().as_micros() as u64;
+                        self.ioc_stamp = cur_stamp;
+                        self.ioc_failed_stamp = None;
+                        out.ioc_reloaded = true;
+                        out.ioc_swap_us = Some(swap_us);
+                        tracing::info!(
+                            "hot-reloaded IOC JSON {} (indicators={n_iocs}, rev={rev}, gen={gen}, swap={swap_us}µs)",
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.ioc_failed_stamp = cur_stamp;
+                        let msg = format!("IOC JSON hot-reload failed for {}: {err:#}", path.display());
+                        tracing::warn!("{msg}");
+                        out.errors.push(msg);
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+/// Handle to a background mtime/inode + optional object-store enrichment feed watcher thread.
+pub struct EnrichmentFeedWatcherHandle {
+    stop_tx: Option<mpsc::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    reloader: Arc<std::sync::Mutex<EnrichmentFeedReloader>>,
+    ipinfo_reloads: Arc<AtomicU64>,
+    ioc_reloads: Arc<AtomicU64>,
+    reload_errors: Arc<AtomicU64>,
+    last_swap_us: Arc<AtomicU64>,
+}
+
+impl EnrichmentFeedWatcherHandle {
+    pub fn ipinfo_reloads(&self) -> u64 {
+        self.ipinfo_reloads.load(Ordering::Relaxed)
+    }
+
+    pub fn ioc_reloads(&self) -> u64 {
+        self.ioc_reloads.load(Ordering::Relaxed)
+    }
+
+    pub fn reload_errors(&self) -> u64 {
+        self.reload_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn last_swap_us(&self) -> u64 {
+        self.last_swap_us.load(Ordering::Relaxed)
+    }
+
+    /// Trigger an immediate object-store sync + local hot-reload (used by
+    /// `POST /internal/enrichment/reload`), serialized cleanly with the background poll loop.
+    pub fn trigger_reload_now(&self) -> FeedReloadOutcome {
+        run_reloader_once(
+            &self.reloader,
+            &self.ipinfo_reloads,
+            &self.ioc_reloads,
+            &self.reload_errors,
+            &self.last_swap_us,
+        )
+    }
+
+    /// Build a thread-safe closure invoking [`Self::trigger_reload_now`] and returning a JSON
+    /// payload `{ reloaded, ipinfo_loaded, ioc_count, generation, pointer_generation, errors }`
+    /// suitable for `IngestServerConfig::enrichment_reload_handler`.
+    pub fn reload_http_handler(&self) -> Arc<dyn Fn() -> serde_json::Value + Send + Sync> {
+        let reloader = Arc::clone(&self.reloader);
+        let ip_c = Arc::clone(&self.ipinfo_reloads);
+        let ioc_c = Arc::clone(&self.ioc_reloads);
+        let err_c = Arc::clone(&self.reload_errors);
+        let swap_c = Arc::clone(&self.last_swap_us);
+        Arc::new(move || {
+            let outcome = run_reloader_once(&reloader, &ip_c, &ioc_c, &err_c, &swap_c);
+            let (ipinfo_loaded, ioc_count, generation, pointer_generation) = {
+                let guard = reloader.lock().unwrap_or_else(|e| e.into_inner());
+                let enr = guard.enricher();
+                (
+                    enr.ipinfo_loaded(),
+                    enr.ioc_count(),
+                    enr.generation(),
+                    guard.pointer_generation(),
+                )
+            };
+            serde_json::json!({
+                "reloaded": outcome.ipinfo_reloaded || outcome.ioc_reloaded,
+                "ipinfo_loaded": ipinfo_loaded,
+                "ioc_count": ioc_count,
+                "generation": generation,
+                "pointer_generation": pointer_generation,
+                "ipinfo_cleared": outcome.ipinfo_cleared,
+                "ioc_cleared": outcome.ioc_cleared,
+                "errors": outcome.errors,
+            })
+        })
+    }
+
+    /// Gracefully wake and join the background feed watcher thread.
+    pub fn shutdown(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(jh) = self.join.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl Drop for EnrichmentFeedWatcherHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(jh) = self.join.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+fn run_reloader_once(
+    reloader: &std::sync::Mutex<EnrichmentFeedReloader>,
+    ip_c: &AtomicU64,
+    ioc_c: &AtomicU64,
+    err_c: &AtomicU64,
+    swap_c: &AtomicU64,
+) -> FeedReloadOutcome {
+    let outcome = {
+        let mut guard = reloader.lock().unwrap_or_else(|e| e.into_inner());
+        guard.poll_once()
+    };
+    if outcome.ipinfo_reloaded {
+        ip_c.fetch_add(1, Ordering::Relaxed);
+        if let Some(us) = outcome.ipinfo_swap_us {
+            swap_c.store(us, Ordering::Relaxed);
+        }
+    }
+    if outcome.ioc_reloaded {
+        ioc_c.fetch_add(1, Ordering::Relaxed);
+        if let Some(us) = outcome.ioc_swap_us {
+            swap_c.store(us, Ordering::Relaxed);
+        }
+    }
+    if !outcome.errors.is_empty() {
+        err_c.fetch_add(outcome.errors.len() as u64, Ordering::Relaxed);
+    }
+    outcome
+}
+
+/// Spawn a lightweight background thread polling an already-constructed [`EnrichmentFeedReloader`]
+/// (supporting both local mtime/inode watching and Multi-VM GCS/S3 object-store syncing).
+pub fn spawn_enrichment_feed_watcher_from_reloader(
+    reloader: EnrichmentFeedReloader,
+    poll_interval: Duration,
+) -> anyhow::Result<EnrichmentFeedWatcherHandle> {
+    let reloader = Arc::new(std::sync::Mutex::new(reloader));
+    let interval = poll_interval.max(Duration::from_millis(25));
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let ipinfo_reloads = Arc::new(AtomicU64::new(0));
+    let ioc_reloads = Arc::new(AtomicU64::new(0));
+    let reload_errors = Arc::new(AtomicU64::new(0));
+    let last_swap_us = Arc::new(AtomicU64::new(0));
+
+    let reloader_bg = Arc::clone(&reloader);
+    let ip_c = Arc::clone(&ipinfo_reloads);
+    let ioc_c = Arc::clone(&ioc_reloads);
+    let err_c = Arc::clone(&reload_errors);
+    let swap_c = Arc::clone(&last_swap_us);
+
+    let join = std::thread::Builder::new()
+        .name("enrich-feed-watcher".into())
+        .spawn(move || {
+            loop {
+                match stop_rx.recv_timeout(interval) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = run_reloader_once(&reloader_bg, &ip_c, &ioc_c, &err_c, &swap_c);
+                    }
+                }
+            }
+        })
+        .context("spawn enrichment feed watcher thread")?;
+
+    Ok(EnrichmentFeedWatcherHandle {
+        stop_tx: Some(stop_tx),
+        join: Some(join),
+        reloader,
+        ipinfo_reloads,
+        ioc_reloads,
+        reload_errors,
+        last_swap_us,
+    })
+}
+
+/// Spawn a lightweight background thread polling `ipinfo_mmdb` and/or `ioc_json` for atomic
+/// rename replacements and hot-swapping them into `enricher` in `< 1 ms`.
+pub fn spawn_enrichment_feed_watcher(
+    enricher: Arc<IngestEnricher>,
+    ipinfo_mmdb: Option<PathBuf>,
+    ioc_json: Option<PathBuf>,
+    poll_interval: Duration,
+) -> anyhow::Result<EnrichmentFeedWatcherHandle> {
+    let reloader = EnrichmentFeedReloader::new(enricher, ipinfo_mmdb, ioc_json);
+    spawn_enrichment_feed_watcher_from_reloader(reloader, poll_interval)
+}
+
+// -----------------------------------------------------------------------------
+// Round 4b: Stateless Decoupled Out-of-Band `PrevalenceBuilder` + Ingest Stamping
+// (Exact small-set <= 16 hosts -> Compact 64-register 6-bit HyperLogLog 48 B!)
+// -----------------------------------------------------------------------------
+
+/// Exact distinct-host tracking limit before transitioning to 48-byte HLL64.
+/// Security detections care about exact rarity (`1..=16` hosts: novel/rare/uncommon);
+/// noisy CDN IPs & common OS binaries stay O(1) RAM (`48 B`)!
+pub const PREVALENCE_EXACT_LIMIT: usize = 16;
+
+/// Default hard upper bound on unique `(tenant_id, kind, value)` entities retained in
+/// [`PrevalenceBuilder`] so multi-million-row bursts / high-cardinality IP scans cannot grow
+/// `MALLOC_SMALL` heap unboundedly.
+pub const DEFAULT_PREVALENCE_MAX_ENTITIES: usize = 500_000;
+
+/// Optional environment variable overriding the [`PrevalenceBuilder`] entity cap
+/// (`NANO_PREVALENCE_MAX_ENTITIES`, clamped `1_000..=5_000_000`).
+pub const PREVALENCE_MAX_ENTITIES_ENV: &str = "NANO_PREVALENCE_MAX_ENTITIES";
+
+/// Resolve the default [`PrevalenceBuilder`] entity cap: honors `NANO_PREVALENCE_MAX_ENTITIES`
+/// when set, otherwise auto-scales to `150_000` on `<= 5 GiB` containers and
+/// [`DEFAULT_PREVALENCE_MAX_ENTITIES`] (`500_000`) on larger hosts.
+pub fn configured_prevalence_max_entities() -> usize {
+    if let Ok(raw) = std::env::var(PREVALENCE_MAX_ENTITIES_ENV) {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1_000, 5_000_000);
+        }
+    }
+    if crate::sizing::effective_container_memory_mib() <= 5_120 {
+        150_000
+    } else {
+        DEFAULT_PREVALENCE_MAX_ENTITIES
+    }
+}
+
+/// Compact 64-register 6-bit HyperLogLog sketch (`64 * 6 = 384 bits = 48 bytes` exact!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hll64 {
+    regs: [u8; 48],
+}
+
+impl Default for Hll64 {
+    fn default() -> Self {
+        Self { regs: [0u8; 48] }
+    }
+}
+
+impl Hll64 {
+    pub const REGISTER_COUNT: usize = 64;
+    /// Exact Flajolet et al. bias correction constant `alpha_64` for `m = 64`.
+    const ALPHA_64: f64 = 0.709;
+
+    #[inline]
+    pub fn get_register(&self, idx: usize) -> u8 {
+        debug_assert!(idx < Self::REGISTER_COUNT);
+        let bit = idx * 6;
+        let byte = bit >> 3;
+        let shift = bit & 7;
+        let lo = self.regs[byte] as u16;
+        let hi = if shift > 2 {
+            self.regs[byte + 1] as u16
+        } else {
+            0
+        };
+        (((lo | (hi << 8)) >> shift) & 0x3F) as u8
+    }
+
+    #[inline]
+    fn set_register(&mut self, idx: usize, val: u8) {
+        debug_assert!(idx < Self::REGISTER_COUNT);
+        let v = (val & 0x3F) as u16;
+        let bit = idx * 6;
+        let byte = bit >> 3;
+        let shift = bit & 7;
+        let mask = !(0x3Fu16 << shift);
+        let lo = self.regs[byte] as u16;
+        let hi = if shift > 2 {
+            self.regs[byte + 1] as u16
+        } else {
+            0
+        };
+        let combined = ((lo | (hi << 8)) & mask) | (v << shift);
+        self.regs[byte] = (combined & 0xFF) as u8;
+        if shift > 2 {
+            self.regs[byte + 1] = ((combined >> 8) & 0xFF) as u8;
+        }
+    }
+
+    /// Insert a 64-bit `host_hash` into the HLL64 sketch (applying SplitMix64 mixing so even
+    /// sequential synthetic host IDs achieve uniform bit distribution).
+    #[inline]
+    pub fn insert(&mut self, host_hash: u64) {
+        let h = splitmix64(host_hash);
+        let idx = (h >> 58) as usize; // top 6 bits -> 0..64
+        let rem = h & ((1u64 << 58) - 1);
+        // Leading zeros within the remaining 58 bits + 1 => range 1..=59 (fits in 6 bits!)
+        let rho = ((rem.leading_zeros() - 6) + 1).min(63) as u8;
+        if rho > self.get_register(idx) {
+            self.set_register(idx, rho);
+        }
+    }
+
+    /// Estimate distinct host cardinality using Flajolet HyperLogLog + LinearCounting small-range
+    /// correction.
+    pub fn estimate(&self) -> u32 {
+        let m = Self::REGISTER_COUNT as f64;
+        let mut sum = 0.0f64;
+        let mut zeros = 0u32;
+        for i in 0..Self::REGISTER_COUNT {
+            let r = self.get_register(i);
+            if r == 0 {
+                zeros += 1;
+            }
+            sum += f64::from_bits((1023u64 - r as u64) << 52); // exact 2.0^(-r)
+        }
+        let mut est = Self::ALPHA_64 * m * m / sum;
+        if est <= 2.5 * m && zeros > 0 {
+            est = m * (m / zeros as f64).ln();
+        }
+        est.round().max(1.0) as u32
+    }
+
+    /// Merge another `Hll64` into `self` by taking per-register bitwise max (exact HLL union).
+    pub fn merge(&mut self, other: &Self) {
+        for i in 0..Self::REGISTER_COUNT {
+            let a = self.get_register(i);
+            let b = other.get_register(i);
+            if b > a {
+                self.set_register(i, b);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.regs.iter().all(|&b| b == 0)
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Domain-separated seed for synthesizing deterministic placeholder host hashes when restoring
+/// exact (`<= 16` hosts) entries from a persisted [`PrevalenceSnapshot`] (`W10-P1-4`).
+const PREVALENCE_RESTORE_SEED: u64 = 0x5052_4556_5253_5431; // "PREVRST1"
+
+fn restored_seed_host_hash(
+    tenant: &str,
+    kind: PrevalenceEntityKind,
+    val: &str,
+    idx: u32,
+) -> u64 {
+    let kind_byte: u8 = kind.hash_tag();
+    let mut buf = Vec::with_capacity(tenant.len() + val.len() + 7);
+    buf.extend_from_slice(tenant.as_bytes());
+    buf.push(0);
+    buf.push(kind_byte);
+    buf.extend_from_slice(val.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&idx.to_le_bytes());
+    xxh3_64_with_seed(&buf, PREVALENCE_RESTORE_SEED)
+}
+
+/// Compact per-day distinct-host sketch:
+/// - `Inline`: up to 5 distinct hosts stored inline inside the enum's 48-byte HLL slot (**0 heap allocations!**)
+/// - `Exact`: 6..=16 distinct hosts in a tiny `Vec<u64>`
+/// - `Approx`: 48-byte 64-register HyperLogLog (`> 16` hosts, O(1) RAM) with optional `restored_base`
+///   preserving O(1) restored cardinality across compactor restarts (`W10-P1-4`).
+#[derive(Debug, Clone)]
+enum HostSketch {
+    Inline { len: u8, hosts: [u64; 5] },
+    Exact(Vec<u64>),
+    Approx { hll: Hll64, restored_base: u32 },
+}
+
+impl HostSketch {
+    #[inline]
+    fn new_with(host_hash: u64) -> Self {
+        Self::Inline {
+            len: 1,
+            hosts: [host_hash, 0, 0, 0, 0],
+        }
+    }
+
+    fn from_restored(
+        tenant: &str,
+        kind: PrevalenceEntityKind,
+        val: &str,
+        host_count: u32,
+        is_exact: bool,
+    ) -> Self {
+        let count = host_count.max(1);
+        if is_exact && count <= PREVALENCE_EXACT_LIMIT as u32 {
+            let mut sketch = Self::new_with(restored_seed_host_hash(tenant, kind, val, 0));
+            for idx in 1..count {
+                sketch.insert(restored_seed_host_hash(tenant, kind, val, idx));
+            }
+            sketch
+        } else {
+            Self::Approx {
+                hll: Hll64::default(),
+                restored_base: count,
+            }
+        }
+    }
+
+    fn insert(&mut self, host_hash: u64) {
+        match self {
+            Self::Inline { len, hosts } => {
+                let n = *len as usize;
+                if hosts[..n].contains(&host_hash) {
+                    return;
+                }
+                if n < hosts.len() {
+                    hosts[n] = host_hash;
+                    *len += 1;
+                } else {
+                    let mut set = Vec::with_capacity(8);
+                    set.extend_from_slice(&hosts[..n]);
+                    set.push(host_hash);
+                    *self = Self::Exact(set);
+                }
+            }
+            Self::Exact(set) => {
+                if set.contains(&host_hash) {
+                    return;
+                }
+                if set.len() < PREVALENCE_EXACT_LIMIT {
+                    set.push(host_hash);
+                } else {
+                    let mut hll = Hll64::default();
+                    for &h in set.iter() {
+                        hll.insert(h);
+                    }
+                    hll.insert(host_hash);
+                    *self = Self::Approx {
+                        hll,
+                        restored_base: 0,
+                    };
+                }
+            }
+            Self::Approx { hll, .. } => hll.insert(host_hash),
+        }
+    }
+
+    /// Merge another daily bucket's `HostSketch` into `self` (preserving exactness up to
+    /// `PREVALENCE_EXACT_LIMIT` and taking register-wise max on `Hll64`!).
+    fn merge(&mut self, other: &Self) {
+        match (self, other) {
+            (this, Self::Inline { len, hosts }) => {
+                for &h in &hosts[..(*len as usize)] {
+                    this.insert(h);
+                }
+            }
+            (this, Self::Exact(other_set)) => {
+                for &h in other_set {
+                    this.insert(h);
+                }
+            }
+            (
+                Self::Approx {
+                    hll: a,
+                    restored_base: rb_a,
+                },
+                Self::Approx {
+                    hll: b,
+                    restored_base: rb_b,
+                },
+            ) => {
+                a.merge(b);
+                *rb_a = (*rb_a).max(*rb_b);
+            }
+            (
+                this @ Self::Inline { .. },
+                Self::Approx {
+                    hll: b,
+                    restored_base,
+                },
+            ) => {
+                let mut merged = b.clone();
+                if let Self::Inline { len, hosts } = this {
+                    for &h in &hosts[..(*len as usize)] {
+                        merged.insert(h);
+                    }
+                }
+                *this = Self::Approx {
+                    hll: merged,
+                    restored_base: *restored_base,
+                };
+            }
+            (
+                this @ Self::Exact(_),
+                Self::Approx {
+                    hll: b,
+                    restored_base,
+                },
+            ) => {
+                let mut merged = b.clone();
+                if let Self::Exact(cur_set) = this {
+                    for &h in cur_set.iter() {
+                        merged.insert(h);
+                    }
+                }
+                *this = Self::Approx {
+                    hll: merged,
+                    restored_base: *restored_base,
+                };
+            }
+        }
+    }
+
+    #[inline]
+    fn count_and_exact(&self) -> (u32, bool) {
+        match self {
+            Self::Inline { len, .. } => (*len as u32, true),
+            Self::Exact(set) => (set.len() as u32, true),
+            Self::Approx { hll, restored_base } => {
+                if *restored_base > 0 {
+                    let added = if hll.is_empty() { 0 } else { hll.estimate() };
+                    (restored_base.saturating_add(added), false)
+                } else {
+                    (hll.estimate().max((PREVALENCE_EXACT_LIMIT + 1) as u32), false)
+                }
+            }
+        }
+    }
+
+    fn to_spill(&self) -> PrevalenceSpillHostSketch {
+        match self {
+            Self::Inline { len, hosts } => {
+                PrevalenceSpillHostSketch::Exact(hosts[..(*len as usize)].to_vec())
+            }
+            Self::Exact(set) => PrevalenceSpillHostSketch::Exact(set.clone()),
+            Self::Approx { hll, restored_base } => PrevalenceSpillHostSketch::Hll {
+                regs: hll.regs,
+                restored_base: *restored_base,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DayBucket {
+    hosts: HostSketch,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    event_count: u64,
+}
+
+/// Compact day-bucket container replacing per-entity `BTreeMap<i32, DayBucket>` (~1 KiB leaf node
+/// per entity in `MALLOC_SMALL`!) with an inline single-day variant (**0 heap allocations** for
+/// the >95% of entities observed on one UTC day, falling back to a small sorted `Vec` for multi-day!).
+#[derive(Debug, Clone, Default)]
+enum DayBuckets {
+    #[default]
+    Empty,
+    One(i32, DayBucket),
+    Many(Vec<(i32, DayBucket)>),
+}
+
+impl DayBuckets {
+    fn insert_obs(&mut self, day: i32, host_hash: u64, event_time_ms: i64, add_count: u64) {
+        match self {
+            Self::Empty => {
+                *self = Self::One(
+                    day,
+                    DayBucket {
+                        hosts: HostSketch::new_with(host_hash),
+                        first_seen_ms: event_time_ms,
+                        last_seen_ms: event_time_ms,
+                        event_count: add_count,
+                    },
+                );
+            }
+            Self::One(existing_day, bucket) => {
+                if *existing_day == day {
+                    bucket.hosts.insert(host_hash);
+                    if event_time_ms < bucket.first_seen_ms {
+                        bucket.first_seen_ms = event_time_ms;
+                    }
+                    if event_time_ms > bucket.last_seen_ms {
+                        bucket.last_seen_ms = event_time_ms;
+                    }
+                    bucket.event_count = bucket.event_count.saturating_add(add_count);
+                } else {
+                    let prev = std::mem::replace(self, Self::Empty);
+                    if let Self::One(prev_day, prev_bucket) = prev {
+                        let new_bucket = DayBucket {
+                            hosts: HostSketch::new_with(host_hash),
+                            first_seen_ms: event_time_ms,
+                            last_seen_ms: event_time_ms,
+                            event_count: add_count,
+                        };
+                        let pair = if prev_day < day {
+                            vec![(prev_day, prev_bucket), (day, new_bucket)]
+                        } else {
+                            vec![(day, new_bucket), (prev_day, prev_bucket)]
+                        };
+                        *self = Self::Many(pair);
+                    }
+                }
+            }
+            Self::Many(list) => match list.binary_search_by_key(&day, |(d, _)| *d) {
+                Ok(idx) => {
+                    let bucket = &mut list[idx].1;
+                    bucket.hosts.insert(host_hash);
+                    if event_time_ms < bucket.first_seen_ms {
+                        bucket.first_seen_ms = event_time_ms;
+                    }
+                    if event_time_ms > bucket.last_seen_ms {
+                        bucket.last_seen_ms = event_time_ms;
+                    }
+                    bucket.event_count = bucket.event_count.saturating_add(add_count);
+                }
+                Err(idx) => {
+                    list.insert(
+                        idx,
+                        (
+                            day,
+                            DayBucket {
+                                hosts: HostSketch::new_with(host_hash),
+                                first_seen_ms: event_time_ms,
+                                last_seen_ms: event_time_ms,
+                                event_count: add_count,
+                            },
+                        ),
+                    );
+                }
+            },
+        }
+    }
+
+    fn merge_bucket(&mut self, day: i32, new_bucket: DayBucket) {
+        match self {
+            Self::Empty => {
+                *self = Self::One(day, new_bucket);
+            }
+            Self::One(existing_day, bucket) => {
+                if *existing_day == day {
+                    bucket.hosts.merge(&new_bucket.hosts);
+                    if new_bucket.first_seen_ms < bucket.first_seen_ms {
+                        bucket.first_seen_ms = new_bucket.first_seen_ms;
+                    }
+                    if new_bucket.last_seen_ms > bucket.last_seen_ms {
+                        bucket.last_seen_ms = new_bucket.last_seen_ms;
+                    }
+                    bucket.event_count = bucket.event_count.saturating_add(new_bucket.event_count);
+                } else {
+                    let prev = std::mem::replace(self, Self::Empty);
+                    if let Self::One(prev_day, prev_bucket) = prev {
+                        let pair = if prev_day < day {
+                            vec![(prev_day, prev_bucket), (day, new_bucket)]
+                        } else {
+                            vec![(day, new_bucket), (prev_day, prev_bucket)]
+                        };
+                        *self = Self::Many(pair);
+                    }
+                }
+            }
+            Self::Many(list) => match list.binary_search_by_key(&day, |(d, _)| *d) {
+                Ok(idx) => {
+                    let bucket = &mut list[idx].1;
+                    bucket.hosts.merge(&new_bucket.hosts);
+                    if new_bucket.first_seen_ms < bucket.first_seen_ms {
+                        bucket.first_seen_ms = new_bucket.first_seen_ms;
+                    }
+                    if new_bucket.last_seen_ms > bucket.last_seen_ms {
+                        bucket.last_seen_ms = new_bucket.last_seen_ms;
+                    }
+                    bucket.event_count = bucket.event_count.saturating_add(new_bucket.event_count);
+                }
+                Err(idx) => {
+                    list.insert(idx, (day, new_bucket));
+                }
+            },
+        }
+    }
+
+    fn retain_since(&mut self, cutoff_ms: i64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(_, b) => {
+                if b.last_seen_ms >= cutoff_ms {
+                    true
+                } else {
+                    *self = Self::Empty;
+                    false
+                }
+            }
+            Self::Many(list) => {
+                list.retain(|(_, b)| b.last_seen_ms >= cutoff_ms);
+                if list.is_empty() {
+                    *self = Self::Empty;
+                    false
+                } else if list.len() == 1 {
+                    let (d, b) = list.pop().unwrap();
+                    *self = Self::One(d, b);
+                    true
+                } else {
+                    list.shrink_to_fit();
+                    true
+                }
+            }
+        }
+    }
+
+    fn eviction_rank(&self) -> (u8, i64) {
+        match self {
+            Self::Empty => (0, i64::MIN),
+            Self::One(_, b) => {
+                let tier = if b.event_count <= 1 && b.hosts.count_and_exact().0 <= 1 {
+                    0
+                } else {
+                    1
+                };
+                (tier, b.last_seen_ms)
+            }
+            Self::Many(list) => {
+                let max_ts = list
+                    .iter()
+                    .map(|(_, b)| b.last_seen_ms)
+                    .max()
+                    .unwrap_or(i64::MIN);
+                (2, max_ts)
+            }
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        if let Self::Many(list) = self {
+            list.shrink_to_fit();
+        }
+    }
+
+    fn to_prevalence_record(&self) -> Option<PrevalenceRecord> {
+        match self {
+            Self::Empty => None,
+            Self::One(_, b) => {
+                let (host_count, is_exact) = b.hosts.count_and_exact();
+                Some(PrevalenceRecord {
+                    host_count,
+                    is_exact,
+                    first_seen_ms: b.first_seen_ms,
+                    last_seen_ms: b.last_seen_ms,
+                    event_count: b.event_count,
+                })
+            }
+            Self::Many(list) => {
+                let mut iter = list.iter().map(|(_, b)| b);
+                let first = iter.next()?;
+                let mut merged_hosts = first.hosts.clone();
+                let mut first_seen = first.first_seen_ms;
+                let mut last_seen = first.last_seen_ms;
+                let mut total_events = first.event_count;
+                for b in iter {
+                    merged_hosts.merge(&b.hosts);
+                    if b.first_seen_ms < first_seen {
+                        first_seen = b.first_seen_ms;
+                    }
+                    if b.last_seen_ms > last_seen {
+                        last_seen = b.last_seen_ms;
+                    }
+                    total_events = total_events.saturating_add(b.event_count);
+                }
+                let (host_count, is_exact) = merged_hosts.count_and_exact();
+                Some(PrevalenceRecord {
+                    host_count,
+                    is_exact,
+                    first_seen_ms: first_seen,
+                    last_seen_ms: last_seen,
+                    event_count: total_events,
+                })
+            }
+        }
+    }
+
+    fn to_spill_days(&self) -> Vec<PrevalenceSpillDayBucket> {
+        let one = |day: i32, b: &DayBucket| {
+            let first_ms = b.first_seen_ms.min(b.last_seen_ms);
+            let last_ms = b.first_seen_ms.max(b.last_seen_ms);
+            PrevalenceSpillDayBucket {
+                day,
+                first_seen_secs: ms_to_clamped_u32_secs(first_ms),
+                last_seen_secs: ms_to_clamped_u32_secs(last_ms),
+                event_count: u32::try_from(b.event_count).unwrap_or(u32::MAX),
+                hosts: b.hosts.to_spill(),
+            }
+        };
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(d, b) => vec![one(*d, b)],
+            Self::Many(list) => list.iter().map(|(d, b)| one(*d, b)).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BuilderEntry {
+    /// Compact per-UTC-day sliding-window buckets so expired days cleanly decay old hosts out
+    /// of the fleet cardinality sketch without SlateDB, restamp, or per-entity `BTreeMap` heap bloat!
+    day_buckets: DayBuckets,
+}
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+#[inline]
+fn ms_to_clamped_u32_secs(ms: i64) -> u32 {
+    (ms / 1_000).clamp(0, u32::MAX as i64) as u32
+}
+
+fn to_spill_record(
+    tenant: &str,
+    kind: PrevalenceEntityKind,
+    val: &str,
+    entry: &BuilderEntry,
+) -> Option<PrevalenceSpillRecord> {
+    let days = entry.day_buckets.to_spill_days();
+    if days.is_empty() {
+        return None;
+    }
+    Some(PrevalenceSpillRecord {
+        key_hash: prevalence_disk_key_hash(tenant, kind, val),
+        kind,
+        days,
+    })
+}
+
+/// Decoupled out-of-band prevalence rollup builder (runs completely outside the ingest hot path;
+/// zero SlateDB, zero restamp, zero ingest blocking even if the publisher crashes!).
+///
+/// Keyed strictly by `(tenant_id, entity_kind, normalized_value)` with compact inline daily
+/// sliding buckets so:
+/// - Tenants NEVER leak entity prevalence across tenant boundaries (fail-closed!).
+/// - `evict_expired(now_ms)` drops aged day buckets so host counts decay accurately over `window_days`.
+/// - Rare entities (`<= 16` hosts) remain exact (`is_exact = true`, zero heap alloc for `<= 5` hosts)
+///   while common entities stay O(1) RAM via 48-byte `Hll64` register-max merges (`is_exact = false`).
+/// - Bounded `max_entities` cap (default `500,000`) with work-conserving per-kind RAM quotas and
+///   optional lossless `.psr` disk spill prevents unbounded heap growth without losing cold keys.
+#[derive(Debug, Clone)]
+pub struct PrevalenceBuilder {
+    window_days: u16,
+    max_entities: usize,
+    max_seen_event_ms: i64,
+    entries: HashMap<(String, PrevalenceEntityKind, String), BuilderEntry>,
+    spill_sink: Option<Arc<dyn PrevalenceSpillSink>>,
+    spilled_entities_total: u64,
+}
+
+impl PrevalenceBuilder {
+    pub fn new(window_days: u16) -> Self {
+        Self {
+            window_days: window_days.max(1),
+            max_entities: configured_prevalence_max_entities(),
+            max_seen_event_ms: i64::MIN,
+            entries: HashMap::new(),
+            spill_sink: None,
+            spilled_entities_total: 0,
+        }
+    }
+
+    /// Override the hard entity cardinality cap (default [`DEFAULT_PREVALENCE_MAX_ENTITIES`]).
+    pub fn with_max_entities(mut self, max_entities: usize) -> Self {
+        self.max_entities = max_entities.max(1);
+        self
+    }
+
+    /// Attach a lossless disk spill sink so evicted cold batches persist as `.psr` runs instead
+    /// of being discarded when hot RAM reaches `max_entities`.
+    pub fn with_spill_sink(mut self, sink: Arc<dyn PrevalenceSpillSink>) -> Self {
+        self.spill_sink = Some(sink);
+        self
+    }
+
+    /// Replace or clear the lossless disk spill sink in-place.
+    pub fn set_spill_sink(&mut self, sink: Option<Arc<dyn PrevalenceSpillSink>>) {
+        self.spill_sink = sink;
+    }
+
+    /// Cumulative number of evicted entities successfully flushed to the configured spill sink.
+    pub fn spilled_entities_total(&self) -> u64 {
+        self.spilled_entities_total
+    }
+
+    /// Current hot-RAM entity counts broken down by [`PrevalenceEntityKind::wire_tag`].
+    pub fn per_kind_counts(&self) -> [usize; PrevalenceEntityKind::COUNT] {
+        let mut counts = [0usize; PrevalenceEntityKind::COUNT];
+        for (_, kind, _) in self.entries.keys() {
+            counts[kind.wire_tag() as usize] += 1;
+        }
+        counts
+    }
+
+    /// Export all current hot-RAM entries as lossless [`PrevalenceSpillRecord`]s so the compactor
+    /// can merge hot RAM state with external `.psr` spill runs into a `.prev` disk index.
+    pub fn export_spill_records(&self) -> Vec<PrevalenceSpillRecord> {
+        let mut out = Vec::with_capacity(self.entries.len());
+        for ((tenant, kind, val), entry) in &self.entries {
+            if let Some(rec) = to_spill_record(tenant, *kind, val, entry) {
+                out.push(rec);
+            }
+        }
+        out
+    }
+
+    pub fn max_entities(&self) -> usize {
+        self.max_entities
+    }
+
+    /// Highest `event_time_ms` folded so far (`None` if empty / never folded).
+    pub fn max_seen_event_ms(&self) -> Option<i64> {
+        if self.max_seen_event_ms == i64::MIN {
+            None
+        } else {
+            Some(self.max_seen_event_ms)
+        }
+    }
+
+    /// Evict daily buckets older than `window_days` relative to the highest observed event
+    /// timestamp watermark (safe for both real-time streams and historical replay/tests!).
+    /// Remove every entity for which `keep(tenant_id, kind, normalized_value)` is false
+    /// (GDPR erasure, R2 B2). Returns the number of entities removed.
+    pub fn retain_entities<F>(&mut self, mut keep: F) -> usize
+    where
+        F: FnMut(&str, PrevalenceEntityKind, &str) -> bool,
+    {
+        let before = self.entries.len();
+        self.entries.retain(|(t, k, v), _| keep(t, *k, v));
+        before - self.entries.len()
+    }
+
+    pub fn evict_expired_watermark(&mut self) -> usize {
+        match self.max_seen_event_ms() {
+            Some(wm) => self.evict_expired(wm),
+            None => 0,
+        }
+    }
+
+    pub fn window_days(&self) -> u16 {
+        self.window_days
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns `true` when `(tenant_id, kind, normalized_value)` is currently tracked by this
+    /// bounded builder (so companion attribution maps never retain evicted entities).
+    pub fn contains_entity_key(&self, key: &(String, PrevalenceEntityKind, String)) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Shrink internal hash table and multi-day vectors to release post-burst heap slack.
+    pub fn shrink_to_fit(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.day_buckets.shrink_to_fit();
+        }
+        self.entries.shrink_to_fit();
+    }
+
+    /// Evict the coldest `target` entries using work-conserving per-kind RAM quota protection
+    /// (so high-cardinality `FileHash` / `WebSrcIp` floods never starve low-cardinality high-signal
+    /// kinds) and flush evicted batches losslessly to `self.spill_sink` when configured.
+    fn evict_coldest(&mut self, target: usize) -> usize {
+        if target == 0 || self.entries.is_empty() {
+            return 0;
+        }
+        let to_remove = target.min(self.entries.len());
+
+        // 1. Per-kind counts & fair RAM quotas (`(max_entities * ram_quota_weight / 100).max(1)`).
+        let counts = self.per_kind_counts();
+        let mut quotas = [1usize; PrevalenceEntityKind::COUNT];
+        for kind in PrevalenceEntityKind::ALL {
+            quotas[kind.wire_tag() as usize] =
+                (self.max_entities.saturating_mul(kind.ram_quota_weight()) / 100).max(1);
+        }
+
+        // 2. Work-conserving quota eviction budget:
+        //    Evict FIRST from over-quota kinds (`counts[k] > quotas[k]`), draining the kind(s)
+        //    with the largest above-quota excess first so a single flooding kind absorbs eviction
+        //    without starving lower-cardinality kinds or pushing any over-quota kind below its
+        //    fair quota while other kinds are still over quota.
+        let mut excess = [0usize; PrevalenceEntityKind::COUNT];
+        for i in 0..PrevalenceEntityKind::COUNT {
+            excess[i] = counts[i].saturating_sub(quotas[i]);
+        }
+        let mut evict_per_kind = [0usize; PrevalenceEntityKind::COUNT];
+        let mut remaining = to_remove;
+        while remaining > 0 {
+            let max_ex = *excess.iter().max().unwrap_or(&0);
+            if max_ex == 0 {
+                break;
+            }
+            let second_ex = excess
+                .iter()
+                .copied()
+                .filter(|&e| e < max_ex)
+                .max()
+                .unwrap_or(0);
+            let tied_count = excess.iter().filter(|&&e| e == max_ex).count();
+            let step_total = (max_ex - second_ex) * tied_count;
+            if remaining >= step_total {
+                let delta = max_ex - second_ex;
+                for i in 0..PrevalenceEntityKind::COUNT {
+                    if excess[i] == max_ex {
+                        evict_per_kind[i] += delta;
+                        excess[i] -= delta;
+                    }
+                }
+                remaining -= step_total;
+            } else {
+                let base = remaining / tied_count;
+                let mut rem_mod = remaining % tied_count;
+                for i in 0..PrevalenceEntityKind::COUNT {
+                    if excess[i] == max_ex {
+                        let take = base + usize::from(rem_mod > 0);
+                        if rem_mod > 0 {
+                            rem_mod -= 1;
+                        }
+                        evict_per_kind[i] += take;
+                        excess[i] -= take;
+                    }
+                }
+                remaining = 0;
+            }
+        }
+
+        // 3. Select coldest entries within each targeted kind (tier 0: single-host single-event,
+        //    tier 1: single-day, tier 2: multi-day; oldest `last_seen_ms` first). If all
+        //    over-quota excess is exhausted and `remaining > 0`, draw the remainder from the
+        //    coldest surviving under-quota entries across all kinds.
+        let mut by_kind: [Vec<((u8, i64), (String, PrevalenceEntityKind, String))>;
+            PrevalenceEntityKind::COUNT] = std::array::from_fn(|_| Vec::new());
+        for (k, e) in &self.entries {
+            let idx = k.1.wire_tag() as usize;
+            if remaining > 0 || evict_per_kind[idx] > 0 {
+                by_kind[idx].push((e.day_buckets.eviction_rank(), k.clone()));
+            }
+        }
+
+        let mut evict_keys: Vec<(String, PrevalenceEntityKind, String)> =
+            Vec::with_capacity(to_remove);
+        let mut under_quota_pool: Vec<((u8, i64), (String, PrevalenceEntityKind, String))> =
+            Vec::new();
+
+        for (idx, mut bucket) in by_kind.into_iter().enumerate() {
+            let take = evict_per_kind[idx].min(bucket.len());
+            if take > 0 {
+                if take < bucket.len() {
+                    bucket.select_nth_unstable_by(take - 1, |a, b| a.0.cmp(&b.0));
+                }
+                if remaining > 0 {
+                    let rest = bucket.split_off(take);
+                    under_quota_pool.extend(rest);
+                } else {
+                    bucket.truncate(take);
+                }
+                evict_keys.extend(bucket.into_iter().map(|(_, k)| k));
+            } else if remaining > 0 {
+                under_quota_pool.extend(bucket);
+            }
+        }
+
+        if remaining > 0 && !under_quota_pool.is_empty() {
+            let extra = remaining.min(under_quota_pool.len());
+            if extra < under_quota_pool.len() {
+                under_quota_pool.select_nth_unstable_by(extra - 1, |a, b| a.0.cmp(&b.0));
+            }
+            evict_keys.extend(under_quota_pool.into_iter().take(extra).map(|(_, k)| k));
+        }
+
+        // 4. Remove evicted entries from RAM and flush losslessly to `spill_sink` if attached.
+        let has_sink = self.spill_sink.is_some();
+        let mut spill_batch: Vec<PrevalenceSpillRecord> = if has_sink {
+            Vec::with_capacity(evict_keys.len())
+        } else {
+            Vec::new()
+        };
+        let mut removed = 0usize;
+        for key in evict_keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                removed += 1;
+                if has_sink {
+                    if let Some(rec) = to_spill_record(&key.0, key.1, &key.2, &entry) {
+                        spill_batch.push(rec);
+                    }
+                }
+            }
+        }
+
+        if !spill_batch.is_empty() {
+            if let Some(sink) = self.spill_sink.as_ref() {
+                let batch_len = spill_batch.len();
+                match sink.write_spill_batch(spill_batch) {
+                    Ok(written) => {
+                        self.spilled_entities_total =
+                            self.spilled_entities_total.saturating_add(written as u64);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            batch_len,
+                            "Failed to write evicted prevalence spill batch; continuing RAM eviction to avoid OOM"
+                        );
+                    }
+                }
+            }
+        }
+
+        removed
+    }
+
+    /// Seed (or merge) prior entities from a persisted [`PrevalenceSnapshot`] into this builder so
+    /// a restarted Multi-VM compactor preserves 30-day fleet prevalence history instead of wiping
+    /// the remote snapshot on restart (`W10-P1-4`).
+    ///
+    /// Handles both tenant-isolated `tenant_entries` and legacy single-tenant `entries`, respects
+    /// `max_entities` (retaining freshest `last_seen_ms` entries first when capped), and merges
+    /// cleanly with any newly folded sidecars. Returns the number of entities seeded.
+    pub fn seed_from_snapshot(&mut self, snap: &PrevalenceSnapshot) -> usize {
+        let mut items: Vec<(String, PrevalenceEntityKind, String, PrevalenceRecord)> =
+            if !snap.tenant_entries.is_empty() {
+                snap.tenant_entries
+                    .iter()
+                    .map(|((tenant, kind, val), rec)| (tenant.clone(), *kind, val.clone(), rec.clone()))
+                    .collect()
+            } else {
+                snap.entries
+                    .iter()
+                    .map(|((kind, val), rec)| {
+                        (
+                            DEFAULT_TENANT_ID.to_string(),
+                            *kind,
+                            val.clone(),
+                            rec.clone(),
+                        )
+                    })
+                    .collect()
+            };
+
+        if items.is_empty() {
+            return 0;
+        }
+
+        // If snapshot exceeds our entity cap, prioritize the most recently observed entities.
+        if items.len() > self.max_entities {
+            items.sort_unstable_by_key(|item| std::cmp::Reverse(item.3.last_seen_ms));
+            items.truncate(self.max_entities);
+        }
+
+        let mut seeded = 0usize;
+        for (raw_tenant, kind, raw_val, rec) in items {
+            let norm = raw_val.trim().to_ascii_lowercase();
+            if norm.is_empty() || rec.host_count == 0 {
+                continue;
+            }
+            let tenant = if raw_tenant.trim().is_empty() {
+                DEFAULT_TENANT_ID.to_string()
+            } else {
+                raw_tenant.trim().to_string()
+            };
+            let day = rec.last_seen_ms.div_euclid(MS_PER_DAY) as i32;
+            if rec.last_seen_ms > self.max_seen_event_ms {
+                self.max_seen_event_ms = rec.last_seen_ms;
+            }
+            let key = (tenant.clone(), kind, norm.clone());
+            if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entities {
+                let ref_now = self.max_seen_event_ms.max(rec.last_seen_ms);
+                self.evict_expired(ref_now);
+                if self.entries.len() >= self.max_entities {
+                    let evict_batch = (self.max_entities / 10).max(1);
+                    self.evict_coldest(evict_batch);
+                }
+            }
+            let hosts =
+                HostSketch::from_restored(&tenant, kind, &norm, rec.host_count, rec.is_exact);
+            let bucket = DayBucket {
+                hosts,
+                first_seen_ms: rec.first_seen_ms.min(rec.last_seen_ms),
+                last_seen_ms: rec.last_seen_ms,
+                event_count: rec.event_count.max(1),
+            };
+            let entry = self.entries.entry(key).or_default();
+            entry.day_buckets.merge_bucket(day, bucket);
+            seeded += 1;
+        }
+        seeded
+    }
+
+    /// Fold one segment's [`SegmentPrevalenceSidecar`] observations into the tenant-scoped
+    /// daily-bucketed rolling state, enforcing bounded `max_entities` capacity.
+    pub fn fold_sidecar(&mut self, sidecar: &SegmentPrevalenceSidecar) {
+        let tenant = if sidecar.tenant_id.trim().is_empty() {
+            DEFAULT_TENANT_ID.to_string()
+        } else {
+            sidecar.tenant_id.trim().to_string()
+        };
+
+        for obs in &sidecar.observations {
+            let norm = obs.value.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            let day = obs.event_time_ms.div_euclid(MS_PER_DAY) as i32;
+            if obs.event_time_ms > self.max_seen_event_ms {
+                self.max_seen_event_ms = obs.event_time_ms;
+            }
+            let key = (tenant.clone(), obs.kind, norm);
+            let add_count = obs.count.max(1) as u64;
+
+            if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entities {
+                let ref_now = self.max_seen_event_ms.max(sidecar.max_event_time_ms);
+                self.evict_expired(ref_now);
+                if self.entries.len() >= self.max_entities {
+                    let evict_batch = (self.max_entities / 10).max(1);
+                    self.evict_coldest(evict_batch);
+                }
+            }
+
+            let entry = self.entries.entry(key).or_default();
+            entry
+                .day_buckets
+                .insert_obs(day, obs.host_hash, obs.event_time_ms, add_count);
+        }
+    }
+
+    /// Drop daily buckets older than `window_days` (decaying stale hosts out of active entities!)
+    /// and evict any entities with zero surviving buckets. Automatically shrinks table capacity
+    /// when occupancy drops below 50%. Returns the number of evicted entities.
+    pub fn evict_expired(&mut self, now_ms: i64) -> usize {
+        let window_ms = (self.window_days as i64).saturating_mul(MS_PER_DAY);
+        let cutoff_ms = now_ms.saturating_sub(window_ms);
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| entry.day_buckets.retain_since(cutoff_ms));
+        let evicted = before - self.entries.len();
+        if evicted > 0 && self.entries.capacity() > self.entries.len().saturating_mul(2).max(1024) {
+            self.entries.shrink_to_fit();
+        }
+        evicted
+    }
+
+    /// Build an immutable, tenant-isolated, canonically SHA-256-verified [`PrevalenceSnapshot`]
+    /// by merging surviving daily buckets per `(tenant_id, kind, value)`.
+    pub fn build_snapshot(
+        &self,
+        revision: impl Into<String>,
+        now_ms: i64,
+    ) -> Arc<PrevalenceSnapshot> {
+        let mut sorted: Vec<(&(String, PrevalenceEntityKind, String), PrevalenceRecord)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, e)| Some((k, e.day_buckets.to_prevalence_record()?)))
+            .collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        // Deterministic FIPS 180-4 SHA-256 over canonical sorted `(tenant_id, kind, val)` entries.
+        let mut hasher = Sha256::new();
+        hasher.update(&self.window_days.to_be_bytes());
+        hasher.update(&(sorted.len() as u64).to_be_bytes());
+        let mut tenant_entries = HashMap::with_capacity(sorted.len());
+        for ((tenant, kind, val), rec) in sorted {
+            let kind_byte: u8 = kind.hash_tag();
+            hasher.update(&(tenant.len() as u32).to_be_bytes());
+            hasher.update(tenant.as_bytes());
+            hasher.update(&[kind_byte]);
+            hasher.update(&(val.len() as u32).to_be_bytes());
+            hasher.update(val.as_bytes());
+            hasher.update(&rec.host_count.to_be_bytes());
+            hasher.update(&[u8::from(rec.is_exact)]);
+            hasher.update(&rec.first_seen_ms.to_be_bytes());
+            hasher.update(&rec.last_seen_ms.to_be_bytes());
+            hasher.update(&rec.event_count.to_be_bytes());
+            tenant_entries.insert((tenant.clone(), *kind, val.clone()), rec);
+        }
+        tenant_entries.shrink_to_fit();
+
+        Arc::new(PrevalenceSnapshot {
+            snapshot_sha256: hasher.finalize_hex(),
+            revision: revision.into(),
+            built_at_ms: now_ms,
+            window_days: self.window_days,
+            entries: HashMap::new(),
+            tenant_entries,
+            disk_index: None,
+            shared_disk_index: None,
+            tracked_kinds_cache: PrevalenceKindMaskCache::new(),
+        })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Design 3A: lossless `PrevalenceBuilder` state persistence (v2)
+// -----------------------------------------------------------------------------
+//
+// `PrevalenceSnapshot` (the published, query/stamping-facing artifact) stores one merged
+// `PrevalenceRecord` per entity: a host COUNT, not host identities, and no per-day buckets. Seeding
+// a restarted builder from it had to synthesize placeholder host hashes in one bucket on the
+// `last_seen` day, so (a) every real host observed again after a restart was counted a second time
+// (host-count inflation, rare artifacts drifting to "common") and (b) the day-window expiry could
+// no longer drop the older days. The v2 builder state persists the REAL per-day buckets with their
+// real host hashes / HLL registers, so a restart round-trip is exact. It is written next to the
+// snapshot (`<snapshot key>.state`), leaving the snapshot wire format untouched for N-1 readers; a
+// builder that finds no (or an unreadable) v2 state falls back to the v1 snapshot seed.
+
+/// Magic for a persisted lossless [`PrevalenceBuilder`] state blob.
+pub const PREVALENCE_BUILDER_STATE_MAGIC: [u8; 8] = *b"OCSFPBS2";
+/// Trailing extension magic inside the `OCSFPBS2` body carrying v2.6.1 entity kinds (`3..=7`)
+/// after the primary v2.6.0-compatible (`0..=2`) `PrevalenceBuilderStateV2` bincode payload so
+/// N-1 v2.6.0 readers (`allow_trailing_bytes`) decode cleanly without `InvalidTagEncoding`.
+pub const PREVALENCE_BUILDER_STATE_EXT261_MAGIC: [u8; 8] = *b"PBEXT261";
+/// Current lossless builder-state format version.
+pub const PREVALENCE_BUILDER_STATE_VERSION: u32 = 2;
+/// Hard cap on the decompressed size of a builder-state blob (anti-zip-bomb / anti-OOM).
+pub const MAX_PREVALENCE_BUILDER_STATE_BYTES: usize = 512 * 1024 * 1024;
+/// Suffix appended to the snapshot object key / file name for the v2 builder state.
+pub const PREVALENCE_BUILDER_STATE_SUFFIX: &str = ".state";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum PersistedHostSketch {
+    /// Real distinct host hashes (`<= PREVALENCE_EXACT_LIMIT`).
+    Exact(Vec<u64>),
+    /// Raw 48-byte `Hll64` registers plus any legacy `restored_base`.
+    Hll { regs: Vec<u8>, restored_base: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedDayBucket {
+    day: i32,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    event_count: u64,
+    hosts: PersistedHostSketch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedPrevalenceEntity {
+    tenant_id: String,
+    kind: PrevalenceEntityKind,
+    value: String,
+    days: Vec<PersistedDayBucket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PrevalenceBuilderStateV2 {
+    window_days: u16,
+    max_seen_event_ms: i64,
+    entities: Vec<PersistedPrevalenceEntity>,
+    /// `built_at_ms` of the `PrevalenceSnapshot` published together with this state (P1-6). A
+    /// reader that finds a NEWER snapshot next to this state (an N-1 binary that only writes the
+    /// snapshot ran in between) prefers the snapshot instead of resurrecting stale history.
+    /// `0` = unknown. Appended last so the bincode layout of the leading fields is unchanged.
+    #[serde(default)]
+    snapshot_built_at_ms: i64,
+}
+
+impl HostSketch {
+    fn to_persisted(&self) -> PersistedHostSketch {
+        match self {
+            Self::Inline { len, hosts } => PersistedHostSketch::Exact(hosts[..*len as usize].to_vec()),
+            Self::Exact(set) => PersistedHostSketch::Exact(set.clone()),
+            Self::Approx { hll, restored_base } => PersistedHostSketch::Hll {
+                regs: hll.regs.to_vec(),
+                restored_base: *restored_base,
+            },
+        }
+    }
+
+    fn from_persisted(p: &PersistedHostSketch) -> Option<Self> {
+        match p {
+            PersistedHostSketch::Exact(hosts) => {
+                let (&first, rest) = hosts.split_first()?;
+                let mut sketch = Self::new_with(first);
+                for &h in rest {
+                    sketch.insert(h);
+                }
+                Some(sketch)
+            }
+            PersistedHostSketch::Hll {
+                regs,
+                restored_base,
+            } => {
+                let regs: [u8; 48] = regs.as_slice().try_into().ok()?;
+                Some(Self::Approx {
+                    hll: Hll64 { regs },
+                    restored_base: *restored_base,
+                })
+            }
+        }
+    }
+}
+
+impl DayBuckets {
+    fn to_persisted(&self) -> Vec<PersistedDayBucket> {
+        let one = |day: i32, b: &DayBucket| PersistedDayBucket {
+            day,
+            first_seen_ms: b.first_seen_ms,
+            last_seen_ms: b.last_seen_ms,
+            event_count: b.event_count,
+            hosts: b.hosts.to_persisted(),
+        };
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(d, b) => vec![one(*d, b)],
+            Self::Many(list) => list.iter().map(|(d, b)| one(*d, b)).collect(),
+        }
+    }
+}
+
+/// How a [`PrevalenceBuilder`] was seeded from persisted state on startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrevalenceSeedOutcome {
+    /// Lossless v2 builder state (real per-day buckets and host sketches).
+    Lossless { entities: usize },
+    /// Legacy v1 [`PrevalenceSnapshot`] fallback (merged records, placeholder hosts).
+    LegacySnapshot { entities: usize },
+    /// Nothing persisted.
+    Empty,
+}
+
+/// A decoded, validated lossless builder state blob (see [`PrevalenceBuilder::to_state_bytes`]).
+/// Decoding is separate from seeding so a caller can compare [`Self::snapshot_built_at_ms`]
+/// against the snapshot next to it before deciding which one to trust (P1-6).
+#[derive(Debug, Clone)]
+pub struct DecodedPrevalenceState(PrevalenceBuilderStateV2);
+
+impl DecodedPrevalenceState {
+    /// Decode a `OCSFPBS2` blob: magic, version, xxh3 over the compressed body, then BOUNDED
+    /// streaming Zstd decompression (P1-6: a forged header `body_len` never sizes an allocation;
+    /// at most `min(body_len, MAX_PREVALENCE_BUILDER_STATE_BYTES) + 1` bytes are ever produced)
+    /// and a size-limited bincode decode.
+    pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
+        if bytes.len() < 28 || bytes[0..8] != PREVALENCE_BUILDER_STATE_MAGIC {
+            anyhow::bail!("not a prevalence builder state blob (missing OCSFPBS2 magic)");
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != PREVALENCE_BUILDER_STATE_VERSION {
+            anyhow::bail!("unsupported prevalence builder state version {version}");
+        }
+        let body_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+        if body_len > MAX_PREVALENCE_BUILDER_STATE_BYTES as u64 {
+            anyhow::bail!("prevalence builder state body {body_len} exceeds cap");
+        }
+        let expected = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
+        let compressed = &bytes[28..];
+        let actual = xxhash_rust::xxh3::xxh3_64(compressed);
+        if actual != expected {
+            anyhow::bail!("corrupt prevalence builder state: xxh3 checksum mismatch");
+        }
+        let body = {
+            let decoder = zstd::stream::read::Decoder::new(compressed)
+                .context("open zstd stream for prevalence builder state")?;
+            // Never trust `body_len` for the allocation: start from the compressed size.
+            let mut out =
+                Vec::with_capacity(compressed.len().saturating_mul(4).min(body_len as usize));
+            decoder
+                .take(body_len.saturating_add(1))
+                .read_to_end(&mut out)
+                .context("bounded zstd decode of prevalence builder state")?;
+            out
+        };
+        if body.len() as u64 != body_len {
+            anyhow::bail!(
+                "corrupt prevalence builder state: body decoded to {} bytes, header says {body_len}",
+                body.len()
+            );
+        }
+        use bincode::Options;
+        let bincode_opts = bincode::options()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_PREVALENCE_BUILDER_STATE_BYTES as u64);
+        let mut cursor = std::io::Cursor::new(body.as_slice());
+        let mut state: PrevalenceBuilderStateV2 = bincode_opts
+            .deserialize_from(&mut cursor)
+            .context("bincode-deserialize prevalence builder state")?;
+
+        let consumed = (cursor.position() as usize).min(body.len());
+        let trailing = &body[consumed..];
+        if trailing.starts_with(&PREVALENCE_BUILDER_STATE_EXT261_MAGIC) {
+            let after_magic = &trailing[PREVALENCE_BUILDER_STATE_EXT261_MAGIC.len()..];
+            if after_magic.len() < 4 {
+                anyhow::bail!(
+                    "corrupt prevalence builder state: truncated PBEXT261 extension length"
+                );
+            }
+            let ext_len = u32::from_le_bytes(after_magic[0..4].try_into().unwrap()) as usize;
+            if ext_len > MAX_PREVALENCE_BUILDER_STATE_BYTES {
+                anyhow::bail!(
+                    "corrupt prevalence builder state: PBEXT261 extension length {ext_len} exceeds cap"
+                );
+            }
+            let ext_body = &after_magic[4..];
+            if ext_len > ext_body.len() {
+                anyhow::bail!(
+                    "corrupt prevalence builder state: PBEXT261 extension length {ext_len} exceeds remaining {} bytes",
+                    ext_body.len()
+                );
+            }
+            let ext_entities: Vec<PersistedPrevalenceEntity> = bincode::options()
+                .with_fixint_encoding()
+                .reject_trailing_bytes()
+                .with_limit(MAX_PREVALENCE_BUILDER_STATE_BYTES as u64)
+                .deserialize(&ext_body[..ext_len])
+                .context("bincode-deserialize PBEXT261 prevalence builder state extension")?;
+            state.entities.extend(ext_entities);
+        }
+        Ok(Self(state))
+    }
+
+    /// `built_at_ms` of the snapshot written with this state (`0` = unknown).
+    pub fn snapshot_built_at_ms(&self) -> i64 {
+        self.0.snapshot_built_at_ms
+    }
+
+    /// Number of persisted entities.
+    pub fn entity_count(&self) -> usize {
+        self.0.entities.len()
+    }
+
+    /// True when this state may be trusted over `snapshot`: no snapshot, or the snapshot is not
+    /// newer than the one this state was written with (P1-6 stale-state-after-rollback guard).
+    pub fn is_current_for(&self, snapshot: Option<&PrevalenceSnapshot>) -> bool {
+        snapshot.is_none_or(|s| self.0.snapshot_built_at_ms >= s.built_at_ms)
+    }
+
+    /// Mixed-version GDPR guard (P0-1): when `snapshot` was rewritten by a GDPR erasure scrub
+    /// (`-gdpr` / `gdpr-` revision), an N-1 eraser may have scrubbed only the snapshot and left
+    /// this state, with the same pairing timestamp, still naming the subject. Keep only the
+    /// entities the scrubbed snapshot still lists. Returns the count removed (`0` otherwise).
+    pub fn reconcile_with_gdpr_snapshot(&mut self, snapshot: Option<&PrevalenceSnapshot>) -> usize {
+        let Some(snap) = snapshot else {
+            return 0;
+        };
+        if !(snap.revision.ends_with("-gdpr") || snap.revision.starts_with("gdpr-")) {
+            return 0;
+        }
+        self.retain_entities(|t, k, v| {
+            if snap.tenant_entries.is_empty() {
+                t == DEFAULT_TENANT_ID && snap.entries.contains_key(&(k, v.to_string()))
+            } else {
+                snap.tenant_entries
+                    .contains_key(&(t.to_string(), k, v.to_string()))
+            }
+        })
+    }
+
+    /// Drop every entity for which `keep(tenant_id, kind, value)` is false. Returns the count
+    /// removed.
+    pub fn retain_entities<F>(&mut self, mut keep: F) -> usize
+    where
+        F: FnMut(&str, PrevalenceEntityKind, &str) -> bool,
+    {
+        let before = self.0.entities.len();
+        self.0
+            .entities
+            .retain(|e| keep(&e.tenant_id, e.kind, &e.value));
+        before - self.0.entities.len()
+    }
+
+    /// Re-encode (same wire format as [`PrevalenceBuilder::to_state_bytes`]).
+    pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        encode_prevalence_builder_state(&self.0)
+    }
+}
+
+/// A point-in-time copy of a builder's lossless state, captured under the builder lock and
+/// encoded (bincode + Zstd) AFTER the lock is released.
+#[derive(Debug, Clone)]
+pub struct PrevalenceStateCapture(PrevalenceBuilderStateV2);
+
+impl PrevalenceStateCapture {
+    pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        encode_prevalence_builder_state(&self.0)
+    }
+}
+
+struct BoundedCountingWriter<W> {
+    inner: W,
+    written: usize,
+    limit: usize,
+}
+
+impl<W: std::io::Write> std::io::Write for BoundedCountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "prevalence builder state {} bytes exceeds cap {}",
+                    next, self.limit
+                ),
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[derive(Serialize)]
+struct PrevalenceBuilderStateV2Ref<'a> {
+    window_days: u16,
+    max_seen_event_ms: i64,
+    entities: &'a [&'a PersistedPrevalenceEntity],
+    snapshot_built_at_ms: i64,
+}
+
+fn encode_prevalence_builder_state(state: &PrevalenceBuilderStateV2) -> anyhow::Result<Vec<u8>> {
+    use bincode::Options;
+    use std::io::Write;
+
+    // Partition entities so the primary `PrevalenceBuilderStateV2` bincode body contains ONLY
+    // legacy v2.6.0 kinds (`0..=2`: `FileHash`, `Domain`, `DestIp`), while v2.6.1 kinds (`3..=7`)
+    // are appended in a trailing `PBEXT261` extension still covered by Zstd + `xxh3_64`.
+    // N-1 v2.6.0 decoders (`allow_trailing_bytes()`) decode the primary body with zero errors!
+    let mut legacy_entities: Vec<&PersistedPrevalenceEntity> = Vec::new();
+    let mut ext_entities: Vec<&PersistedPrevalenceEntity> = Vec::new();
+    for ent in &state.entities {
+        if ent.kind.is_legacy_v260() {
+            legacy_entities.push(ent);
+        } else {
+            ext_entities.push(ent);
+        }
+    }
+    let legacy_state = PrevalenceBuilderStateV2Ref {
+        window_days: state.window_days,
+        max_seen_event_ms: state.max_seen_event_ms,
+        entities: &legacy_entities,
+        snapshot_built_at_ms: state.snapshot_built_at_ms,
+    };
+
+    // Stream `bincode` directly into `zstd::stream::write::Encoder` writing into a single output
+    // buffer with a 28-byte header placeholder — eliminates both the monolithic uncompressed
+    // `body: Vec<u8>` and the duplicate `compressed: Vec<u8>` buffer while preserving the exact
+    // `OCSFPBS2` on-disk wire layout.
+    let bincode_opts = bincode::options()
+        .with_fixint_encoding()
+        .allow_trailing_bytes();
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(&[0u8; 28]);
+    let body_len = {
+        let mut enc = zstd::stream::write::Encoder::new(&mut out, 3)
+            .context("init zstd encoder for prevalence builder state")?;
+        let mut cw = BoundedCountingWriter {
+            inner: &mut enc,
+            written: 0,
+            limit: MAX_PREVALENCE_BUILDER_STATE_BYTES,
+        };
+        bincode_opts
+            .serialize_into(&mut cw, &legacy_state)
+            .context("bincode-serialize prevalence builder state")?;
+        if !ext_entities.is_empty() {
+            let ext_len_u64 = bincode_opts
+                .serialized_size(&ext_entities)
+                .context("size PBEXT261 prevalence builder state extension")?;
+            let ext_len = u32::try_from(ext_len_u64).map_err(|_| {
+                anyhow::anyhow!(
+                    "PBEXT261 prevalence builder state extension {ext_len_u64} exceeds u32::MAX"
+                )
+            })?;
+            if (ext_len as usize) > MAX_PREVALENCE_BUILDER_STATE_BYTES {
+                anyhow::bail!(
+                    "PBEXT261 prevalence builder state extension {ext_len} exceeds cap {MAX_PREVALENCE_BUILDER_STATE_BYTES}"
+                );
+            }
+            cw.write_all(&PREVALENCE_BUILDER_STATE_EXT261_MAGIC)
+                .context("write PBEXT261 extension magic")?;
+            cw.write_all(&ext_len.to_le_bytes())
+                .context("write PBEXT261 extension length")?;
+            let ext_start = cw.written;
+            bincode_opts
+                .serialize_into(&mut cw, &ext_entities)
+                .context("bincode-serialize PBEXT261 prevalence builder state extension")?;
+            if cw.written.saturating_sub(ext_start) != ext_len as usize {
+                anyhow::bail!(
+                    "PBEXT261 prevalence builder state extension length mismatch: wrote {} != expected {ext_len}",
+                    cw.written.saturating_sub(ext_start)
+                );
+            }
+        }
+        let written = cw.written;
+        enc.finish().context("zstd prevalence builder state")?;
+        written
+    };
+    let checksum = xxhash_rust::xxh3::xxh3_64(&out[28..]);
+    out[0..8].copy_from_slice(&PREVALENCE_BUILDER_STATE_MAGIC);
+    out[8..12].copy_from_slice(&PREVALENCE_BUILDER_STATE_VERSION.to_le_bytes());
+    out[12..20].copy_from_slice(&(body_len as u64).to_le_bytes());
+    out[20..28].copy_from_slice(&checksum.to_le_bytes());
+    Ok(out)
+}
+
+/// Filter an encoded lossless builder state blob through `keep(tenant_id, kind, value)` (the
+/// GDPR erasure scrub of `<snapshot>.state`, P0-1). `Ok(None)` when nothing was removed;
+/// otherwise the re-encoded blob, with `window_days`, the watermark and `snapshot_built_at_ms`
+/// preserved so the scrubbed state stays paired with its (equally scrubbed) snapshot.
+pub fn filter_prevalence_state_bytes<F>(bytes: &[u8], keep: F) -> anyhow::Result<Option<Vec<u8>>>
+where
+    F: FnMut(&str, PrevalenceEntityKind, &str) -> bool,
+{
+    let mut decoded = DecodedPrevalenceState::decode(bytes)?;
+    if decoded.retain_entities(keep) == 0 {
+        return Ok(None);
+    }
+    decoded.encode().map(Some)
+}
+
+impl PrevalenceBuilder {
+    /// Capture the full lossless builder state, paired with the snapshot built at
+    /// `snapshot_built_at_ms`. Entities are emitted in sorted key order (deterministic).
+    pub fn capture_state(&self, snapshot_built_at_ms: i64) -> PrevalenceStateCapture {
+        let mut keys: Vec<&(String, PrevalenceEntityKind, String)> = self.entries.keys().collect();
+        keys.sort_unstable();
+        let entities = keys
+            .into_iter()
+            .filter_map(|k| {
+                let days = self.entries.get(k)?.day_buckets.to_persisted();
+                (!days.is_empty()).then(|| PersistedPrevalenceEntity {
+                    tenant_id: k.0.clone(),
+                    kind: k.1,
+                    value: k.2.clone(),
+                    days,
+                })
+            })
+            .collect();
+        PrevalenceStateCapture(PrevalenceBuilderStateV2 {
+            window_days: self.window_days,
+            max_seen_event_ms: self.max_seen_event_ms,
+            entities,
+            snapshot_built_at_ms,
+        })
+    }
+
+    /// Serialize the full lossless builder state (`OCSFPBS2` magic + version + xxh3 checksum over
+    /// a Zstd-compressed bincode body), paired with the snapshot built at `snapshot_built_at_ms`.
+    pub fn to_state_bytes(&self, snapshot_built_at_ms: i64) -> anyhow::Result<Vec<u8>> {
+        self.capture_state(snapshot_built_at_ms).encode()
+    }
+
+    /// Merge a lossless v2 builder state (from [`Self::to_state_bytes`]) into this builder. Day
+    /// buckets merge per day with real host hashes, so hosts already folded from new sidecars are
+    /// never double-counted. Returns the number of entities seeded.
+    pub fn seed_from_state_bytes(&mut self, bytes: &[u8]) -> anyhow::Result<usize> {
+        Ok(self.seed_from_decoded_state(DecodedPrevalenceState::decode(bytes)?))
+    }
+
+    /// Merge an already decoded lossless state. Untrusted input is normalized and bounded
+    /// (P1-6): keys are trimmed/lowercased like `fold_sidecar`, an exact host list longer than
+    /// [`PREVALENCE_EXACT_LIMIT`] or a malformed HLL drops that bucket, at most
+    /// `window_days + 2` (newest) days are kept per entity, days outside the window are
+    /// expired BEFORE the entity cap is applied, and only then is the coldest evicted.
+    pub fn seed_from_decoded_state(&mut self, decoded: DecodedPrevalenceState) -> usize {
+        let state = decoded.0;
+        let watermark = self.max_seen_event_ms.max(state.max_seen_event_ms);
+        let window_ms = (self.window_days as i64).saturating_mul(MS_PER_DAY);
+        let cutoff_ms = if watermark == i64::MIN {
+            i64::MIN
+        } else {
+            watermark.saturating_sub(window_ms)
+        };
+        let max_days = self.window_days as usize + 2;
+
+        let mut entities: Vec<PersistedPrevalenceEntity> = state
+            .entities
+            .into_iter()
+            .filter_map(|mut ent| {
+                let value = ent.value.trim().to_ascii_lowercase();
+                if value.is_empty() {
+                    return None;
+                }
+                let tenant = ent.tenant_id.trim();
+                ent.tenant_id = if tenant.is_empty() {
+                    DEFAULT_TENANT_ID.to_string()
+                } else {
+                    tenant.to_string()
+                };
+                ent.value = value;
+                ent.days.retain(|d| {
+                    d.last_seen_ms >= cutoff_ms
+                        && match &d.hosts {
+                            PersistedHostSketch::Exact(h) => {
+                                !h.is_empty() && h.len() <= PREVALENCE_EXACT_LIMIT
+                            }
+                            PersistedHostSketch::Hll { regs, .. } => regs.len() == 48,
+                        }
+                });
+                if ent.days.len() > max_days {
+                    ent.days.sort_unstable_by_key(|d| std::cmp::Reverse(d.day));
+                    ent.days.truncate(max_days);
+                }
+                (!ent.days.is_empty()).then_some(ent)
+            })
+            .collect();
+
+        if state.max_seen_event_ms > self.max_seen_event_ms {
+            self.max_seen_event_ms = state.max_seen_event_ms;
+        }
+        if watermark != i64::MIN {
+            self.evict_expired(watermark);
+        }
+        if entities.len() > self.max_entities {
+            entities.sort_unstable_by_key(|e| {
+                std::cmp::Reverse(e.days.iter().map(|d| d.last_seen_ms).max().unwrap_or(i64::MIN))
+            });
+            entities.truncate(self.max_entities);
+        }
+        let mut seeded = 0usize;
+        for ent in entities {
+            let key = (ent.tenant_id, ent.kind, ent.value);
+            if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entities {
+                let evict_batch = (self.max_entities / 10).max(1);
+                self.evict_coldest(evict_batch);
+            }
+            let entry = self.entries.entry(key).or_default();
+            let mut any = false;
+            for d in ent.days {
+                let Some(hosts) = HostSketch::from_persisted(&d.hosts) else {
+                    continue;
+                };
+                entry.day_buckets.merge_bucket(
+                    d.day,
+                    DayBucket {
+                        hosts,
+                        first_seen_ms: d.first_seen_ms.min(d.last_seen_ms),
+                        last_seen_ms: d.last_seen_ms,
+                        event_count: d.event_count,
+                    },
+                );
+                any = true;
+            }
+            if any {
+                seeded += 1;
+            }
+        }
+        self.entries
+            .retain(|_, e| !matches!(e.day_buckets, DayBuckets::Empty));
+        seeded
+    }
+
+    /// Seed from whatever is persisted: the lossless v2 `state` blob when present, readable AND
+    /// not older than `snapshot` (P1-6: after an N-1 rollback only the snapshot advanced, so a
+    /// stale state must not win), otherwise the legacy v1 `snapshot`.
+    pub fn seed_from_persisted(
+        &mut self,
+        state: Option<&[u8]>,
+        snapshot: Option<&PrevalenceSnapshot>,
+    ) -> PrevalenceSeedOutcome {
+        if let Some(bytes) = state {
+            match DecodedPrevalenceState::decode(bytes) {
+                Ok(mut decoded) if decoded.is_current_for(snapshot) => {
+                    decoded.reconcile_with_gdpr_snapshot(snapshot);
+                    let entities = self.seed_from_decoded_state(decoded);
+                    return PrevalenceSeedOutcome::Lossless { entities };
+                }
+                Ok(decoded) => tracing::warn!(
+                    state_snapshot_built_at_ms = decoded.snapshot_built_at_ms(),
+                    snapshot_built_at_ms = snapshot.map(|s| s.built_at_ms).unwrap_or_default(),
+                    "Lossless prevalence builder state is older than the snapshot next to it; seeding from the snapshot"
+                ),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "Unreadable lossless prevalence builder state; falling back to the v1 snapshot"
+                ),
+            }
+        }
+        match snapshot {
+            Some(snap) => PrevalenceSeedOutcome::LegacySnapshot {
+                entities: self.seed_from_snapshot(snap),
+            },
+            None => PrevalenceSeedOutcome::Empty,
+        }
+    }
+}
+
+#[inline]
+fn lookup_prevalence_count(
+    snap: &PrevalenceSnapshot,
+    tenant_id: &str,
+    kind: PrevalenceEntityKind,
+    normalized_value: &str,
+) -> u32 {
+    snap.lookup_record_for_tenant(tenant_id, kind, normalized_value)
+        .map(|r| r.host_count.max(1))
+        .unwrap_or(1)
+}
+
+/// Stamp compact scalar prevalence fields across all 8 [`PrevalenceEntityKind`]s
+/// (`prevalence_dst_ip`, `prevalence_file_hash`, `prevalence_domain`,
+/// `prevalence_registered_domain`, `prevalence_src_ip`, `prevalence_web_src_ip`,
+/// `prevalence_process_name`, `prevalence_parent_child`, and `prevalence_min`) onto an OCSF
+/// payload using two-tier tenant-isolated lookup (hot RAM + mmap `.prev` disk index).
+///
+/// Legacy v2.6.0 kinds (`DestIp`, `FileHash`, `Domain`) always stamp `host_count.max(1)` or `1`
+/// (novel) when present on the event; the 5 v2.6.1 kinds are gated by
+/// [`PrevalenceSnapshot::tracks_kind`] so N-1 v2.6.0 snapshots never falsely stamp `1` or drop
+/// `prevalence_min`.
+fn stamp_prevalence_scalars(
+    tenant_id: &str,
+    payload: &mut JsonValue,
+    snap: &PrevalenceSnapshot,
+) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+
+    // 1. Canonical public `dst_endpoint.ip` (unwraps `::ffff:x.x.x.x`, rejects private/doc/NAT64!)
+    let mut dst_ip_prev: Option<u32> = None;
+    if let Some(ip_str) = obj
+        .get("dst_endpoint")
+        .and_then(|d| d.get("ip"))
+        .and_then(JsonValue::as_str)
+    {
+        if let Some((_, canon_ip)) = canonical_public_ip(ip_str) {
+            dst_ip_prev = Some(lookup_prevalence_count(
+                snap,
+                tenant_id,
+                PrevalenceEntityKind::DestIp,
+                &canon_ip,
+            ));
+        }
+    }
+
+    // 2. File hashes (`file.hashes[].value`, `process.file.hashes[].value`,
+    //    `actor.process.file.hashes[].value`, len >= 32 hex; covers Sysmon EventID 23)
+    let mut file_hash_prev: Option<u32> = None;
+    for file_val in [
+        obj.get("file"),
+        obj.get("process").and_then(|p| p.get("file")),
+        obj.get("actor")
+            .and_then(|a| a.get("process"))
+            .and_then(|p| p.get("file")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(hashes) = file_val.get("hashes").and_then(JsonValue::as_array) {
+            for h in hashes {
+                if let Some(val) = h.get("value").and_then(JsonValue::as_str) {
+                    if let Some(norm) = normalize_prevalence_hex_hash(val) {
+                        let c = lookup_prevalence_count(
+                            snap,
+                            tenant_id,
+                            PrevalenceEntityKind::FileHash,
+                            &norm,
+                        );
+                        file_hash_prev = Some(file_hash_prev.map_or(c, |cur| cur.min(c)));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3 & 4. Domains (`query.hostname`, `http_request.url.hostname`, `dst_endpoint.domain`,
+    //        `dst_endpoint.hostname`) + PSL eTLD+1 `RegisteredDomain` (N-1 gated via `tracks_kind`).
+    let mut domain_prev: Option<u32> = None;
+    let mut registered_domain_prev: Option<u32> = None;
+    let track_reg_domain = snap.tracks_kind(PrevalenceEntityKind::RegisteredDomain);
+    for dom in [
+        obj.get("query")
+            .and_then(|q| q.get("hostname"))
+            .and_then(JsonValue::as_str),
+        obj.get("http_request")
+            .and_then(|r| r.get("url"))
+            .and_then(|u| u.get("hostname"))
+            .and_then(JsonValue::as_str),
+        obj.get("dst_endpoint")
+            .and_then(|d| d.get("domain"))
+            .and_then(JsonValue::as_str),
+        obj.get("dst_endpoint")
+            .and_then(|d| d.get("hostname"))
+            .and_then(JsonValue::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(norm_dom) = normalize_prevalence_domain(dom) {
+            let c = lookup_prevalence_count(
+                snap,
+                tenant_id,
+                PrevalenceEntityKind::Domain,
+                &norm_dom,
+            );
+            domain_prev = Some(domain_prev.map_or(c, |cur| cur.min(c)));
+
+            if track_reg_domain {
+                if let Some(reg) = extract_registered_domain(&norm_dom) {
+                    let rc = lookup_prevalence_count(
+                        snap,
+                        tenant_id,
+                        PrevalenceEntityKind::RegisteredDomain,
+                        &reg,
+                    );
+                    registered_domain_prev =
+                        Some(registered_domain_prev.map_or(rc, |cur| cur.min(rc)));
+                }
+            }
+        }
+    }
+
+    // 5. External client IP: web/HTTP/proxy traffic (`WebSrcIp`: direct public `src_endpoint.ip`
+    //    first; ONLY inspect rightmost public `http_request.x_forwarded_for` when `src_endpoint.ip`
+    //    is private/loopback/missing) vs general non-web traffic (`SrcIp`, `src_endpoint.ip`).
+    let mut src_ip_prev: Option<u32> = None;
+    let mut web_src_ip_prev: Option<u32> = None;
+    let class_uid = obj
+        .get("class_uid")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as u32;
+    if is_web_prevalence_event(class_uid, obj) {
+        if snap.tracks_kind(PrevalenceEntityKind::WebSrcIp) {
+            if let Some(canon_ip) = extract_web_src_ip(obj) {
+                web_src_ip_prev = Some(lookup_prevalence_count(
+                    snap,
+                    tenant_id,
+                    PrevalenceEntityKind::WebSrcIp,
+                    &canon_ip,
+                ));
+            }
+        }
+    } else if snap.tracks_kind(PrevalenceEntityKind::SrcIp) {
+        if let Some(ip_str) = obj
+            .get("src_endpoint")
+            .and_then(|s| s.get("ip"))
+            .and_then(JsonValue::as_str)
+        {
+            if let Some((_, canon_ip)) = canonical_public_ip(ip_str) {
+                src_ip_prev = Some(lookup_prevalence_count(
+                    snap,
+                    tenant_id,
+                    PrevalenceEntityKind::SrcIp,
+                    &canon_ip,
+                ));
+            }
+        }
+    }
+
+    // 6 & 7. Process basename (`ProcessName`) & `parent->child` pair (`ParentChildProcess`).
+    let mut process_name_prev: Option<u32> = None;
+    let mut parent_child_prev: Option<u32> = None;
+    let track_proc_name = snap.tracks_kind(PrevalenceEntityKind::ProcessName);
+    let track_parent_child = snap.tracks_kind(PrevalenceEntityKind::ParentChildProcess);
+    if track_proc_name || track_parent_child {
+        let proc_obj = obj.get("process");
+        let child_match = [
+            proc_obj.and_then(|p| p.get("name")).and_then(JsonValue::as_str),
+            proc_obj
+                .and_then(|p| p.get("file"))
+                .and_then(|f| f.get("name"))
+                .and_then(JsonValue::as_str),
+            proc_obj
+                .and_then(|p| p.get("file"))
+                .and_then(|f| f.get("path"))
+                .and_then(JsonValue::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|raw| normalize_process_basename(raw).map(|norm| (raw, norm)));
+
+        if let Some((child_raw, child_norm)) = child_match {
+            if track_proc_name {
+                process_name_prev = Some(lookup_prevalence_count(
+                    snap,
+                    tenant_id,
+                    PrevalenceEntityKind::ProcessName,
+                    &child_norm,
+                ));
+            }
+            if track_parent_child {
+                let parent_proc = proc_obj.and_then(|p| p.get("parent_process"));
+                let actor_proc = obj.get("actor").and_then(|a| a.get("process"));
+                let pair = [
+                    parent_proc.and_then(|p| p.get("name")).and_then(JsonValue::as_str),
+                    parent_proc
+                        .and_then(|p| p.get("file"))
+                        .and_then(|f| f.get("name"))
+                        .and_then(JsonValue::as_str),
+                    parent_proc
+                        .and_then(|p| p.get("file"))
+                        .and_then(|f| f.get("path"))
+                        .and_then(JsonValue::as_str),
+                    actor_proc.and_then(|p| p.get("name")).and_then(JsonValue::as_str),
+                    actor_proc
+                        .and_then(|p| p.get("file"))
+                        .and_then(|f| f.get("name"))
+                        .and_then(JsonValue::as_str),
+                    actor_proc
+                        .and_then(|p| p.get("file"))
+                        .and_then(|f| f.get("path"))
+                        .and_then(JsonValue::as_str),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|parent_raw| format_parent_child_process(parent_raw, child_raw));
+
+                if let Some(norm_pair) = pair {
+                    parent_child_prev = Some(lookup_prevalence_count(
+                        snap,
+                        tenant_id,
+                        PrevalenceEntityKind::ParentChildProcess,
+                        &norm_pair,
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut min_val: Option<u32> = None;
+    for v in [
+        dst_ip_prev,
+        file_hash_prev,
+        domain_prev,
+        registered_domain_prev,
+        src_ip_prev,
+        web_src_ip_prev,
+        process_name_prev,
+        parent_child_prev,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        min_val = Some(min_val.map_or(v, |cur| cur.min(v)));
+    }
+    let Some(min_prev) = min_val else {
+        return false;
+    };
+
+    let Some(obj_mut) = payload.as_object_mut() else {
+        return false;
+    };
+    if let Some(c) = dst_ip_prev {
+        obj_mut.insert(
+            "prevalence_dst_ip".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    if let Some(c) = file_hash_prev {
+        obj_mut.insert(
+            "prevalence_file_hash".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    if let Some(c) = domain_prev {
+        obj_mut.insert(
+            "prevalence_domain".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    if let Some(c) = registered_domain_prev {
+        obj_mut.insert(
+            "prevalence_registered_domain".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    if let Some(c) = src_ip_prev {
+        obj_mut.insert(
+            "prevalence_src_ip".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    if let Some(c) = web_src_ip_prev {
+        obj_mut.insert(
+            "prevalence_web_src_ip".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    if let Some(c) = process_name_prev {
+        obj_mut.insert(
+            "prevalence_process_name".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    if let Some(c) = parent_child_prev {
+        obj_mut.insert(
+            "prevalence_parent_child".to_string(),
+            JsonValue::Number((c as u64).into()),
+        );
+    }
+    obj_mut.insert(
+        "prevalence_min".to_string(),
+        JsonValue::Number((min_prev as u64).into()),
+    );
+    true
+}
+
+/// Self-contained zero-dependency FIPS 180-4 SHA-256 for deterministic feed & snapshot digests.
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) << 3);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+#[cfg(test)]
+mod w10_enrich_tests {
+    use super::*;
+    use crate::types::{OcsfVersion, PrevalenceObservation};
+    use serde_json::json;
+
+    #[test]
+    fn w10_p1_3a_from_feed_paths_allow_missing_boots_cleanly_and_hot_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mmdb_path = dir.path().join("ipinfo.mmdb");
+        let ioc_path = dir.path().join("ioc.json");
+
+        // 1. Both files absent on initial boot (before `.nanfeed` upload):
+        //    Production mode (`use_demo_fallback = false`) boots cleanly with empty feeds.
+        let enricher = Arc::new(
+            IngestEnricher::from_feed_paths_allow_missing(
+                Some(&mmdb_path),
+                Some(&ioc_path),
+                false,
+            )
+            .expect("must boot cleanly when feed files do not yet exist"),
+        );
+        assert!(enricher.provenance().is_empty());
+
+        // 2. Dev mode (`use_demo_fallback = true`) keeps built-in demo fallback when absent.
+        let dev_enricher = IngestEnricher::from_feed_paths_allow_missing(
+            Some(&mmdb_path),
+            Some(&ioc_path),
+            true,
+        )
+        .expect("dev fallback must boot cleanly");
+        assert!(!dev_enricher.provenance().is_empty());
+
+        // 3. Hot-reloader picks up `ioc.json` the moment `.nanfeed` extraction writes it!
+        let mut reloader =
+            EnrichmentFeedReloader::new(Arc::clone(&enricher), Some(mmdb_path.clone()), Some(ioc_path.clone()));
+        let r0 = reloader.poll_once();
+        assert!(!r0.ioc_reloaded);
+        assert!(r0.errors.is_empty());
+
+        let ioc_payload = serde_json::json!({
+            "revision": "nanfeed-seq-7",
+            "provider": "platform_feeds",
+            "entries": [{
+                "indicator": "bad-c2.nanfeed.test",
+                "ioc_type": "domain",
+                "provider": "threatfox",
+                "threat_type": "c2",
+                "confidence": 95
+            }]
+        });
+        std::fs::write(&ioc_path, serde_json::to_vec(&ioc_payload).unwrap()).unwrap();
+
+        let r1 = reloader.poll_once();
+        assert!(r1.ioc_reloaded, "reloader must hot-load newly created ioc.json");
+        assert!(r1.errors.is_empty());
+
+        let mut rec = OcsfRecord {
+            id: [1u8; 16],
+            event_time_ms: 1_766_000_000_000,
+            ingest_time_ms: 1_766_000_000_000,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: 1,
+            source_type: "dns".into(),
+            payload: json!({
+                "class_uid": 4003,
+                "query": { "hostname": "bad-c2.nanfeed.test" }
+            }),
+            wire_bytes: 64,
+            matched_rule_ids: Vec::new(),
+        };
+        let stats = enricher.enrich_record(&mut rec, &EnrichmentGrant::all_enabled());
+        assert_eq!(stats.ioc_hits, 1);
+
+        // 4. Corrupt existing file MUST still fail loudly on startup!
+        std::fs::write(&ioc_path, b"{not valid json").unwrap();
+        assert!(
+            IngestEnricher::from_feed_paths_allow_missing(Some(&mmdb_path), Some(&ioc_path), false)
+                .is_err(),
+            "corrupt existing feed file must still fail loudly"
+        );
+    }
+
+    #[test]
+    fn design_3a_lossless_builder_state_round_trip_has_zero_host_inflation_and_exact_days() {
+        let base_ms = 1_766_500_000_000i64 - 1_766_500_000_000i64 % MS_PER_DAY;
+        let d1 = base_ms - 10 * MS_PER_DAY;
+        let d2 = base_ms - 2 * MS_PER_DAY;
+        let obs = |kind, v: &str, host: u64, ts: i64| PrevalenceObservation {
+            kind,
+            value: v.into(),
+            host_hash: host,
+            event_time_ms: ts,
+            count: 1,
+        };
+        let sidecar = |id: &str, tenant: &str, o: Vec<PrevalenceObservation>| SegmentPrevalenceSidecar {
+            segment_id: id.into(),
+            tenant_id: tenant.into(),
+            min_event_time_ms: o.iter().map(|x| x.event_time_ms).min().unwrap(),
+            max_event_time_ms: o.iter().map(|x| x.event_time_ms).max().unwrap(),
+            observations: o,
+        };
+        let dom = PrevalenceEntityKind::Domain;
+        let ip = PrevalenceEntityKind::DestIp;
+        // Rare domain: hosts 1..=3 on day d1, hosts 2..=4 on day d2 (4 distinct, multi-day).
+        let mut history = vec![
+            sidecar("s1", "tenant-a", (1..=3).map(|h| obs(dom, "rare.example.com", h, d1 + h as i64)).collect()),
+            sidecar("s2", "tenant-a", (2..=4).map(|h| obs(dom, "rare.example.com", h, d2 + h as i64)).collect()),
+        ];
+        // Common IP on 40 hosts (HLL) for another tenant.
+        history.push(sidecar(
+            "s3",
+            "tenant-b",
+            (0..40u64).map(|h| obs(ip, "1.1.1.1", 10_000 + h, d2 + h as i64)).collect(),
+        ));
+
+        let mut before = PrevalenceBuilder::new(30);
+        for sc in &history {
+            before.fold_sidecar(sc);
+        }
+        let state = before.to_state_bytes(0).unwrap();
+
+        // Restart: fresh builder seeded from the lossless state.
+        let mut after = PrevalenceBuilder::new(30);
+        assert_eq!(
+            after.seed_from_persisted(Some(&state), None),
+            PrevalenceSeedOutcome::Lossless { entities: 2 }
+        );
+        // The same real hosts are observed again after the restart (and one new host).
+        let replay = vec![
+            sidecar("s4", "tenant-a", vec![obs(dom, "rare.example.com", 1, base_ms), obs(dom, "rare.example.com", 4, base_ms + 1), obs(dom, "rare.example.com", 5, base_ms + 2)]),
+            sidecar("s5", "tenant-b", (0..40u64).map(|h| obs(ip, "1.1.1.1", 10_000 + h, base_ms + h as i64)).collect()),
+        ];
+        for sc in &replay {
+            before.fold_sidecar(sc);
+            after.fold_sidecar(sc);
+        }
+        let snap_ref = before.build_snapshot("ref", base_ms + 10);
+        let snap_new = after.build_snapshot("new", base_ms + 10);
+        let rare_ref = snap_ref.lookup_for_tenant("tenant-a", dom, "rare.example.com").unwrap();
+        let rare_new = snap_new.lookup_for_tenant("tenant-a", dom, "rare.example.com").unwrap();
+        assert_eq!(rare_new.host_count, 5, "hosts 1..=5, zero inflation from the restart");
+        assert!(rare_new.is_exact);
+        assert_eq!(rare_ref, rare_new);
+        assert_eq!(
+            snap_ref.lookup_for_tenant("tenant-b", ip, "1.1.1.1"),
+            snap_new.lookup_for_tenant("tenant-b", ip, "1.1.1.1"),
+            "HLL registers persisted exactly"
+        );
+        assert_eq!(snap_ref.snapshot_sha256, snap_new.snapshot_sha256);
+
+        // Exact multi-day buckets: expiring day d1 drops host 1-only history in both builders.
+        let expire_at = d1 + 30 * MS_PER_DAY + MS_PER_DAY;
+        before.evict_expired(expire_at);
+        after.evict_expired(expire_at);
+        let r1 = before.build_snapshot("r", expire_at);
+        let r2 = after.build_snapshot("r", expire_at);
+        let rare_after = r2.lookup_for_tenant("tenant-a", dom, "rare.example.com").unwrap();
+        assert_eq!(rare_after.host_count, 5, "host 1 still seen on base day");
+        assert_eq!(rare_after.first_seen_ms, d2 + 2, "d1 bucket expired exactly");
+        assert_eq!(r1.snapshot_sha256, r2.snapshot_sha256);
+
+        // Re-encoding is deterministic.
+        assert_eq!(after.to_state_bytes(0).unwrap(), after.to_state_bytes(0).unwrap());
+    }
+
+    #[test]
+    fn design_3a_v1_snapshot_fallback_when_state_missing_or_corrupt() {
+        let base_ms = 1_766_500_000_000i64;
+        let mut pb = PrevalenceBuilder::new(30);
+        pb.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "s".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms,
+            observations: vec![PrevalenceObservation {
+                kind: PrevalenceEntityKind::Domain,
+                value: "v1.example.com".into(),
+                host_hash: 7,
+                event_time_ms: base_ms,
+                count: 1,
+            }],
+        });
+        let v1 = pb.build_snapshot("v1", base_ms);
+        let mut state = pb.to_state_bytes(0).unwrap();
+
+        let mut a = PrevalenceBuilder::new(30);
+        assert_eq!(
+            a.seed_from_persisted(None, Some(&v1)),
+            PrevalenceSeedOutcome::LegacySnapshot { entities: 1 }
+        );
+        // A corrupted v2 state never half-seeds: it falls back to the v1 snapshot.
+        let last = state.len() - 1;
+        state[last] ^= 0xFF;
+        let mut b = PrevalenceBuilder::new(30);
+        assert!(b.seed_from_state_bytes(&state).is_err());
+        assert_eq!(
+            b.seed_from_persisted(Some(&state), Some(&v1)),
+            PrevalenceSeedOutcome::LegacySnapshot { entities: 1 }
+        );
+        assert!(PrevalenceBuilder::new(30).seed_from_state_bytes(b"OCSFPVS1garbage-garbage-garbage").is_err());
+        assert_eq!(PrevalenceBuilder::new(30).seed_from_persisted(None, None), PrevalenceSeedOutcome::Empty);
+        assert_eq!(
+            b.build_snapshot("x", base_ms)
+                .lookup_for_tenant("tenant-a", PrevalenceEntityKind::Domain, "v1.example.com")
+                .unwrap()
+                .host_count,
+            1
+        );
+    }
+
+    fn a1_sidecar(tenant: &str, obs: Vec<PrevalenceObservation>) -> SegmentPrevalenceSidecar {
+        SegmentPrevalenceSidecar {
+            segment_id: "a1".into(),
+            tenant_id: tenant.into(),
+            min_event_time_ms: obs.iter().map(|o| o.event_time_ms).min().unwrap(),
+            max_event_time_ms: obs.iter().map(|o| o.event_time_ms).max().unwrap(),
+            observations: obs,
+        }
+    }
+
+    fn a1_obs(value: &str, host: u64, ts: i64) -> PrevalenceObservation {
+        PrevalenceObservation {
+            kind: PrevalenceEntityKind::Domain,
+            value: value.into(),
+            host_hash: host,
+            event_time_ms: ts,
+            count: 1,
+        }
+    }
+
+    /// Hand-build a state blob (any header `body_len`) around an arbitrary body.
+    fn a1_state_blob(body: &[u8], header_body_len: u64) -> Vec<u8> {
+        let compressed = zstd::bulk::compress(body, 3).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&PREVALENCE_BUILDER_STATE_MAGIC);
+        out.extend_from_slice(&PREVALENCE_BUILDER_STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(&header_body_len.to_le_bytes());
+        out.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&compressed).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    #[test]
+    fn p1_6_state_decode_never_trusts_header_body_len() {
+        let base_ms = 1_766_500_000_000i64;
+        let mut pb = PrevalenceBuilder::new(30);
+        pb.fold_sidecar(&a1_sidecar("t", vec![a1_obs("x.example.com", 1, base_ms)]));
+        let body = bincode::serialize(&pb.capture_state(base_ms).0).unwrap();
+
+        // Forged header: claims the 512 MiB cap for a tiny body. The old `bulk::decompress`
+        // reserved `body_len` up front and then ACCEPTED the blob; it must now be rejected.
+        let forged = a1_state_blob(&body, MAX_PREVALENCE_BUILDER_STATE_BYTES as u64);
+        let err = DecodedPrevalenceState::decode(&forged).unwrap_err();
+        assert!(format!("{err:#}").contains("header says"), "{err:#}");
+        assert!(PrevalenceBuilder::new(30).seed_from_state_bytes(&forged).is_err());
+
+        // Zstd bomb: a header that understates the body. Decoding stops after body_len + 1
+        // bytes instead of inflating 64 MiB of zeros.
+        let bomb = a1_state_blob(&vec![0u8; 64 * 1024 * 1024], 1024);
+        let err = DecodedPrevalenceState::decode(&bomb).unwrap_err();
+        assert!(format!("{err:#}").contains("1025 bytes"), "{err:#}");
+
+        // An honest header still round-trips.
+        let honest = a1_state_blob(&body, body.len() as u64);
+        assert_eq!(DecodedPrevalenceState::decode(&honest).unwrap().entity_count(), 1);
+    }
+
+    #[test]
+    fn p1_6_stale_state_loses_to_newer_snapshot_after_rollback() {
+        let base_ms = 1_766_500_000_000i64;
+        let mut pb = PrevalenceBuilder::new(30);
+        pb.fold_sidecar(&a1_sidecar("t", vec![a1_obs("old.example.com", 1, base_ms)]));
+        let state = pb.to_state_bytes(base_ms).unwrap();
+        let paired_snap = pb.build_snapshot("paired", base_ms);
+
+        // An N-1 binary (no `.state` writer) kept publishing: the snapshot moved on.
+        let mut n1 = pb.clone();
+        n1.fold_sidecar(&a1_sidecar("t", vec![a1_obs("new.example.com", 2, base_ms + 1_000)]));
+        let newer_snap = n1.build_snapshot("n-1", base_ms + 5_000);
+
+        let mut stale = PrevalenceBuilder::new(30);
+        assert_eq!(
+            stale.seed_from_persisted(Some(&state), Some(&newer_snap)),
+            PrevalenceSeedOutcome::LegacySnapshot { entities: 2 },
+            "a state older than the snapshot must not win"
+        );
+        assert!(stale
+            .build_snapshot("x", base_ms + 5_000)
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "new.example.com")
+            .is_some());
+
+        let mut paired = PrevalenceBuilder::new(30);
+        assert_eq!(
+            paired.seed_from_persisted(Some(&state), Some(&paired_snap)),
+            PrevalenceSeedOutcome::Lossless { entities: 1 },
+            "a state paired with (or newer than) the snapshot wins"
+        );
+        assert!(DecodedPrevalenceState::decode(&state).unwrap().is_current_for(None));
+    }
+
+    #[test]
+    fn p1_6_seed_bounds_and_normalizes_untrusted_state() {
+        let now = 1_766_500_000_000i64;
+        let day = |d: i64| PersistedDayBucket {
+            day: (now.div_euclid(MS_PER_DAY) - d) as i32,
+            first_seen_ms: now - d * MS_PER_DAY,
+            last_seen_ms: now - d * MS_PER_DAY,
+            event_count: 1,
+            hosts: PersistedHostSketch::Exact(vec![7]),
+        };
+        let state = PrevalenceBuilderStateV2 {
+            window_days: 30,
+            max_seen_event_ms: now,
+            entities: vec![
+                // 100 days (window 30 + 2 allowed) incl. long-expired ones, un-normalized key.
+                PersistedPrevalenceEntity {
+                    tenant_id: "  t  ".into(),
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "  MiXeD.Example.COM ".into(),
+                    days: (0..100).map(day).collect(),
+                },
+                // An "exact" host list far over PREVALENCE_EXACT_LIMIT is rejected.
+                PersistedPrevalenceEntity {
+                    tenant_id: "t".into(),
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "oversized.example.com".into(),
+                    days: vec![PersistedDayBucket {
+                        hosts: PersistedHostSketch::Exact((0..10_000).collect()),
+                        ..day(0)
+                    }],
+                },
+                // Only expired days: dropped entirely, never occupying a cap slot.
+                PersistedPrevalenceEntity {
+                    tenant_id: "t".into(),
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "expired.example.com".into(),
+                    days: vec![day(90)],
+                },
+            ],
+            snapshot_built_at_ms: now,
+        };
+        let blob = encode_prevalence_builder_state(&state).unwrap();
+        let mut pb = PrevalenceBuilder::new(30);
+        assert_eq!(pb.seed_from_state_bytes(&blob).unwrap(), 1);
+        let snap = pb.build_snapshot("x", now);
+        let rec = snap
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "mixed.example.com")
+            .expect("key normalized like fold_sidecar");
+        assert_eq!(rec.event_count, 31, "only the 31 in-window days (0..=30) survive");
+        assert_eq!(rec.first_seen_ms, now - 30 * MS_PER_DAY);
+        assert!(snap
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "oversized.example.com")
+            .is_none());
+        assert!(snap
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "expired.example.com")
+            .is_none());
+
+        // Expired entities are dropped BEFORE the entity cap: with room for one entity the live
+        // one is kept even though the expired one sorts first.
+        let mut capped = PrevalenceBuilder::new(30).with_max_entities(1);
+        let mut st2 = state.clone();
+        st2.entities.swap(0, 2);
+        capped.seed_from_state_bytes(&encode_prevalence_builder_state(&st2).unwrap()).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert!(capped
+            .build_snapshot("y", now)
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "mixed.example.com")
+            .is_some());
+    }
+
+    #[test]
+    fn p0_1_filter_state_bytes_drops_subject_and_keeps_pairing() {
+        let base_ms = 1_766_500_000_000i64;
+        let mut pb = PrevalenceBuilder::new(30);
+        pb.fold_sidecar(&a1_sidecar(
+            "t",
+            vec![a1_obs("erase-me.example.com", 1, base_ms), a1_obs("keep.example.com", 2, base_ms)],
+        ));
+        let state = pb.to_state_bytes(base_ms).unwrap();
+        assert!(filter_prevalence_state_bytes(&state, |_, _, _| true).unwrap().is_none());
+        let clean = filter_prevalence_state_bytes(&state, |t, _, v| {
+            !(t == "t" && v == "erase-me.example.com")
+        })
+        .unwrap()
+        .expect("subject removed");
+        let decoded = DecodedPrevalenceState::decode(&clean).unwrap();
+        assert_eq!(decoded.entity_count(), 1);
+        assert_eq!(decoded.snapshot_built_at_ms(), base_ms, "pairing with the snapshot preserved");
+        let mut restarted = PrevalenceBuilder::new(30);
+        restarted.seed_from_state_bytes(&clean).unwrap();
+        let snap = restarted.build_snapshot("r", base_ms);
+        assert!(snap
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "erase-me.example.com")
+            .is_none());
+        assert!(snap
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "keep.example.com")
+            .is_some());
+    }
+
+    #[test]
+    fn p0_1_n_minus_1_snapshot_only_scrub_never_resurrects_from_state() {
+        let base_ms = 1_766_500_000_000i64;
+        let mut pb = PrevalenceBuilder::new(30);
+        pb.fold_sidecar(&a1_sidecar(
+            "t",
+            vec![a1_obs("erase-me.example.com", 1, base_ms), a1_obs("keep.example.com", 2, base_ms)],
+        ));
+        let state = pb.to_state_bytes(base_ms).unwrap();
+        // An N-1 eraser scrubs only the snapshot (same built_at, `-gdpr` revision).
+        let mut snap = (*pb.build_snapshot("live-r1", base_ms)).clone();
+        snap.tenant_entries.retain(|(_, _, v), _| v != "erase-me.example.com");
+        snap.revision.push_str("-gdpr");
+
+        let mut restarted = PrevalenceBuilder::new(30);
+        assert_eq!(
+            restarted.seed_from_persisted(Some(&state), Some(&snap)),
+            PrevalenceSeedOutcome::Lossless { entities: 1 }
+        );
+        let rebuilt = restarted.build_snapshot("r", base_ms);
+        assert!(rebuilt
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "erase-me.example.com")
+            .is_none());
+        assert!(rebuilt
+            .lookup_for_tenant("t", PrevalenceEntityKind::Domain, "keep.example.com")
+            .is_some());
+    }
+
+    #[test]
+    fn w10_p1_4_prevalence_builder_seed_from_snapshot_preserves_exact_approx_and_merges() {
+        let base_ms = 1_766_500_000_000i64;
+        let old_day_ms = base_ms - 20 * MS_PER_DAY;
+
+        let mut pb1 = PrevalenceBuilder::new(30);
+        // Exact rare domain seen on 3 hosts 20 days ago for tenant-a
+        pb1.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-old-1".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: old_day_ms,
+            max_event_time_ms: old_day_ms + 1_000,
+            observations: vec![
+                PrevalenceObservation {
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "rare-20d.example.com".into(),
+                    host_hash: 101,
+                    event_time_ms: old_day_ms,
+                    count: 2,
+                },
+                PrevalenceObservation {
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "rare-20d.example.com".into(),
+                    host_hash: 102,
+                    event_time_ms: old_day_ms + 500,
+                    count: 3,
+                },
+                PrevalenceObservation {
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "rare-20d.example.com".into(),
+                    host_hash: 103,
+                    event_time_ms: old_day_ms + 1_000,
+                    count: 1,
+                },
+            ],
+        });
+        // Common IP seen on 40 hosts (HLL64 approx!) for tenant-b
+        let many_obs: Vec<PrevalenceObservation> = (0..40u64)
+            .map(|h| PrevalenceObservation {
+                kind: PrevalenceEntityKind::DestIp,
+                value: "1.1.1.1".into(),
+                host_hash: 10_000 + h,
+                event_time_ms: old_day_ms + h as i64 * 10,
+                count: 5,
+            })
+            .collect();
+        pb1.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-old-2".into(),
+            tenant_id: "tenant-b".into(),
+            min_event_time_ms: old_day_ms,
+            max_event_time_ms: old_day_ms + 500,
+            observations: many_obs,
+        });
+
+        let snap1 = pb1.build_snapshot("rev-1", old_day_ms + 2_000);
+        let orig_approx_count = snap1
+            .lookup_for_tenant("tenant-b", PrevalenceEntityKind::DestIp, "1.1.1.1")
+            .unwrap()
+            .host_count;
+        assert!(orig_approx_count > 16);
+
+        // Simulate restart: new empty builder seeded from `snap1`, then folds a new sidecar!
+        let mut pb2 = PrevalenceBuilder::new(30);
+        let seeded = pb2.seed_from_snapshot(&snap1);
+        assert_eq!(seeded, 2);
+
+        pb2.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-new-1".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms + 1_000,
+            observations: vec![
+                PrevalenceObservation {
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "rare-20d.example.com".into(),
+                    host_hash: 204,
+                    event_time_ms: base_ms,
+                    count: 4,
+                },
+                PrevalenceObservation {
+                    kind: PrevalenceEntityKind::Domain,
+                    value: "brand-new.example.com".into(),
+                    host_hash: 204,
+                    event_time_ms: base_ms + 1_000,
+                    count: 1,
+                },
+            ],
+        });
+
+        let snap2 = pb2.build_snapshot("rev-2", base_ms + 2_000);
+        let rare = snap2
+            .lookup_for_tenant("tenant-a", PrevalenceEntityKind::Domain, "rare-20d.example.com")
+            .expect("20-day-old entity must survive restart");
+        assert_eq!(rare.host_count, 4, "3 restored hosts + 1 new host = 4");
+        assert!(rare.is_exact);
+        assert_eq!(rare.first_seen_ms, old_day_ms);
+        assert_eq!(rare.last_seen_ms, base_ms);
+        assert_eq!(rare.event_count, 10, "6 prior events + 4 new events = 10");
+
+        let new_dom = snap2
+            .lookup_for_tenant("tenant-a", PrevalenceEntityKind::Domain, "brand-new.example.com")
+            .expect("new entity must be present");
+        assert_eq!(new_dom.host_count, 1);
+
+        let common_b = snap2
+            .lookup_for_tenant("tenant-b", PrevalenceEntityKind::DestIp, "1.1.1.1")
+            .expect("tenant-b approx entity must survive restart");
+        assert_eq!(common_b.host_count, orig_approx_count);
+        assert!(!common_b.is_exact);
+        assert!(
+            snap2
+                .lookup_for_tenant("tenant-a", PrevalenceEntityKind::DestIp, "1.1.1.1")
+                .is_none(),
+            "tenant isolation must hold across restore"
+        );
+    }
+
+    #[test]
+    fn v261_prevalence_builder_quota_protection_and_lossless_disk_spill() {
+        #[derive(Debug, Default)]
+        struct MockSpillSink {
+            batches: std::sync::Mutex<Vec<Vec<PrevalenceSpillRecord>>>,
+            fail_next: std::sync::atomic::AtomicBool,
+        }
+
+        impl PrevalenceSpillSink for MockSpillSink {
+            fn write_spill_batch(&self, records: Vec<PrevalenceSpillRecord>) -> anyhow::Result<usize> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    anyhow::bail!("simulated disk full");
+                }
+                let n = records.len();
+                self.batches.lock().unwrap().push(records);
+                Ok(n)
+            }
+        }
+
+        let base_ms = 1_766_500_000_000i64;
+        let sink = Arc::new(MockSpillSink::default());
+        let mut pb = PrevalenceBuilder::new(30)
+            .with_max_entities(500)
+            .with_spill_sink(Arc::clone(&sink) as Arc<dyn PrevalenceSpillSink>);
+
+        // Seed 100 RegisteredDomain + 100 ParentChildProcess with OLDER timestamps (tier 0),
+        // then flood 2,000 NEWER FileHash entries into a 500-entity RAM cap.
+        let mut reg_obs = Vec::with_capacity(100);
+        for i in 0..100usize {
+            reg_obs.push(PrevalenceObservation {
+                kind: PrevalenceEntityKind::RegisteredDomain,
+                value: format!("reg-{i}.example.com"),
+                host_hash: 10,
+                event_time_ms: base_ms,
+                count: 1,
+            });
+        }
+        pb.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-reg".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms,
+            observations: reg_obs,
+        });
+
+        let mut pc_obs = Vec::with_capacity(100);
+        for i in 0..100usize {
+            pc_obs.push(PrevalenceObservation {
+                kind: PrevalenceEntityKind::ParentChildProcess,
+                value: format!("explorer.exe->app-{i}.exe"),
+                host_hash: 20,
+                event_time_ms: base_ms,
+                count: 1,
+            });
+        }
+        pb.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-pc".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms,
+            observations: pc_obs,
+        });
+
+        let mut fh_obs = Vec::with_capacity(2_000);
+        for i in 0..2_000usize {
+            fh_obs.push(PrevalenceObservation {
+                kind: PrevalenceEntityKind::FileHash,
+                value: format!("{i:064x}"),
+                host_hash: 30,
+                event_time_ms: base_ms + 10_000 + i as i64,
+                count: 1,
+            });
+        }
+        pb.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-fh-flood".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: base_ms + 10_000,
+            max_event_time_ms: base_ms + 12_000,
+            observations: fh_obs,
+        });
+
+        assert!(pb.len() <= 500, "RAM cap must be enforced: len={}", pb.len());
+        let counts = pb.per_kind_counts();
+        assert_eq!(
+            counts[PrevalenceEntityKind::RegisteredDomain.wire_tag() as usize],
+            100,
+            "100% of RegisteredDomain must survive FileHash flood"
+        );
+        assert_eq!(
+            counts[PrevalenceEntityKind::ParentChildProcess.wire_tag() as usize],
+            100,
+            "100% of ParentChildProcess must survive FileHash flood"
+        );
+        let fh_in_ram = counts[PrevalenceEntityKind::FileHash.wire_tag() as usize];
+        assert!(
+            fh_in_ram > 0 && fh_in_ram <= 300,
+            "FileHash should fill remaining RAM slots work-conservingly, got {fh_in_ram}"
+        );
+
+        let expected_spilled = 2_000 - fh_in_ram;
+        assert_eq!(pb.spilled_entities_total(), expected_spilled as u64);
+
+        {
+            let batches = sink.batches.lock().unwrap();
+            assert!(!batches.is_empty(), "evicted FileHash batches must spill to sink");
+            let total_spilled: usize = batches.iter().map(Vec::len).sum();
+            assert_eq!(total_spilled, expected_spilled);
+            for batch in batches.iter() {
+                for rec in batch {
+                    assert_eq!(
+                        rec.kind,
+                        PrevalenceEntityKind::FileHash,
+                        "only excess FileHash should be evicted and spilled"
+                    );
+                    assert_eq!(rec.days.len(), 1);
+                    assert_eq!(rec.days[0].event_count, 1);
+                    assert!(rec.days[0].first_seen_secs > 0);
+                    assert_eq!(
+                        rec.days[0].hosts,
+                        PrevalenceSpillHostSketch::Exact(vec![30])
+                    );
+                }
+            }
+        }
+
+        // Export current hot-RAM entries for disk compaction and verify canonical key hashes.
+        let exported = pb.export_spill_records();
+        assert_eq!(exported.len(), pb.len());
+        let reg0_kh = prevalence_disk_key_hash(
+            "tenant-a",
+            PrevalenceEntityKind::RegisteredDomain,
+            "reg-0.example.com",
+        );
+        let pc0_kh = prevalence_disk_key_hash(
+            "tenant-a",
+            PrevalenceEntityKind::ParentChildProcess,
+            "explorer.exe->app-0.exe",
+        );
+        assert!(exported
+            .iter()
+            .any(|r| r.key_hash == reg0_kh && r.kind == PrevalenceEntityKind::RegisteredDomain));
+        assert!(exported
+            .iter()
+            .any(|r| r.key_hash == pc0_kh && r.kind == PrevalenceEntityKind::ParentChildProcess));
+
+        // Spill failure must warn and STILL evict from RAM so the compactor never OOMs.
+        sink.fail_next.store(true, Ordering::SeqCst);
+        let extra_fh: Vec<PrevalenceObservation> = (2_000..2_100usize)
+            .map(|i| PrevalenceObservation {
+                kind: PrevalenceEntityKind::FileHash,
+                value: format!("{i:064x}"),
+                host_hash: 31,
+                event_time_ms: base_ms + 20_000 + i as i64,
+                count: 1,
+            })
+            .collect();
+        pb.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-fh-err".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: base_ms + 22_000,
+            max_event_time_ms: base_ms + 22_100,
+            observations: extra_fh,
+        });
+        assert!(pb.len() <= 500, "RAM cap must hold even if spill sink fails");
+        let counts_after = pb.per_kind_counts();
+        assert_eq!(
+            counts_after[PrevalenceEntityKind::RegisteredDomain.wire_tag() as usize],
+            100
+        );
+        assert_eq!(
+            counts_after[PrevalenceEntityKind::ParentChildProcess.wire_tag() as usize],
+            100
+        );
+
+        pb.set_spill_sink(None);
+    }
+
+    #[test]
+    fn v261_stamp_prevalence_scalars_all_8_kinds_n_minus_1_and_disk_tier() {
+        use crate::types::PrevalenceDiskLookup;
+
+        #[derive(Debug)]
+        struct MockDiskLookup {
+            records: HashMap<u128, PrevalenceRecord>,
+            kind_counts: [u64; PrevalenceEntityKind::COUNT],
+        }
+
+        impl PrevalenceDiskLookup for MockDiskLookup {
+            fn lookup_for_tenant(
+                &self,
+                tenant_id: &str,
+                kind: PrevalenceEntityKind,
+                normalized_value: &str,
+            ) -> Option<PrevalenceRecord> {
+                let kh = prevalence_disk_key_hash(tenant_id, kind, normalized_value);
+                self.records.get(&kh).cloned()
+            }
+
+            fn entry_count(&self) -> u64 {
+                self.records.len() as u64
+            }
+
+            fn kind_counts(&self) -> [u64; PrevalenceEntityKind::COUNT] {
+                self.kind_counts
+            }
+
+            fn file_bytes(&self) -> u64 {
+                4096
+            }
+
+            fn erasure_generation(&self) -> u64 {
+                0
+            }
+
+            fn file_sha256(&self) -> &str {
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+        }
+
+        let base_ms = 1_766_500_000_000i64;
+        let add_entity = |pb: &mut PrevalenceBuilder,
+                          tenant: &str,
+                          kind: PrevalenceEntityKind,
+                          val: &str,
+                          hosts: u64| {
+            let obs: Vec<PrevalenceObservation> = (1..=hosts)
+                .map(|h| PrevalenceObservation {
+                    kind,
+                    value: val.to_string(),
+                    host_hash: h,
+                    event_time_ms: base_ms + h as i64,
+                    count: 1,
+                })
+                .collect();
+            pb.fold_sidecar(&SegmentPrevalenceSidecar {
+                segment_id: format!("seg-{}-{val}", kind.as_str()),
+                tenant_id: tenant.to_string(),
+                min_event_time_ms: base_ms,
+                max_event_time_ms: base_ms + hosts as i64,
+                observations: obs,
+            });
+        };
+
+        // 1. Full 8-kind snapshot stamps every kind + accurate `prevalence_min`.
+        let mut full_pb = PrevalenceBuilder::new(30);
+        let hash_a = "a".repeat(64);
+        add_entity(&mut full_pb, "tenant-a", PrevalenceEntityKind::FileHash, &hash_a, 12);
+        add_entity(
+            &mut full_pb,
+            "tenant-a",
+            PrevalenceEntityKind::Domain,
+            "sub.rare-cdn.example.com",
+            7,
+        );
+        add_entity(
+            &mut full_pb,
+            "tenant-a",
+            PrevalenceEntityKind::RegisteredDomain,
+            "example.com",
+            15,
+        );
+        add_entity(&mut full_pb, "tenant-a", PrevalenceEntityKind::DestIp, "198.51.100.42", 9);
+        add_entity(&mut full_pb, "tenant-a", PrevalenceEntityKind::SrcIp, "203.0.113.10", 4);
+        add_entity(&mut full_pb, "tenant-a", PrevalenceEntityKind::WebSrcIp, "192.0.2.77", 3);
+        add_entity(&mut full_pb, "tenant-a", PrevalenceEntityKind::ProcessName, "curl", 11);
+        add_entity(
+            &mut full_pb,
+            "tenant-a",
+            PrevalenceEntityKind::ParentChildProcess,
+            "bash->curl",
+            2,
+        );
+        add_entity(
+            &mut full_pb,
+            "tenant-a",
+            PrevalenceEntityKind::ParentChildProcess,
+            "cmd.exe->curl",
+            6,
+        );
+        let full_snap = full_pb.build_snapshot("v261-full", base_ms + 1_000);
+        for kind in PrevalenceEntityKind::ALL {
+            assert!(
+                full_snap.tracks_kind(kind),
+                "full snapshot must track {kind:?}"
+            );
+        }
+
+        // Non-web process/network event stamps all non-web kinds (NOT `prevalence_web_src_ip`).
+        let mut non_web = json!({
+            "class_uid": 1007,
+            "dst_endpoint": {
+                "ip": "::ffff:198.51.100.42",
+                "domain": "SUB.RARE-CDN.EXAMPLE.COM."
+            },
+            "src_endpoint": { "ip": "203.0.113.10" },
+            "process": {
+                "file": {
+                    "path": "/usr/bin/curl",
+                    "hashes": [{ "value": hash_a.to_ascii_uppercase() }]
+                },
+                "parent_process": { "file": { "path": "/bin/bash" } }
+            }
+        });
+        assert!(stamp_prevalence_scalars("tenant-a", &mut non_web, &full_snap));
+        assert_eq!(non_web["prevalence_file_hash"], 12);
+        assert_eq!(non_web["prevalence_domain"], 7);
+        assert_eq!(non_web["prevalence_registered_domain"], 15);
+        assert_eq!(non_web["prevalence_dst_ip"], 9);
+        assert_eq!(non_web["prevalence_src_ip"], 4);
+        assert!(non_web.get("prevalence_web_src_ip").is_none());
+        assert_eq!(non_web["prevalence_process_name"], 11);
+        assert_eq!(non_web["prevalence_parent_child"], 2);
+        assert_eq!(non_web["prevalence_min"], 2);
+
+        // Parent process fallback to `actor.process.file.path` when `process.parent_process` is absent.
+        let mut actor_parent_ev = json!({
+            "class_uid": 1007,
+            "process": { "name": "curl" },
+            "actor": { "process": { "file": { "path": "C:\\Windows\\System32\\CMD.EXE" } } }
+        });
+        assert!(stamp_prevalence_scalars(
+            "tenant-a",
+            &mut actor_parent_ev,
+            &full_snap
+        ));
+        assert_eq!(actor_parent_ev["prevalence_process_name"], 11);
+        assert_eq!(actor_parent_ev["prevalence_parent_child"], 6);
+        assert_eq!(actor_parent_ev["prevalence_min"], 6);
+
+        // Web event (`class_uid == 4002`) behind private reverse proxy (`src_endpoint.ip = 10.0.0.5`)
+        // selects the RIGHTMOST public XFF hop (`192.0.2.77`), ignoring spoofed leftmost hop (`198.51.100.99`).
+        let mut web = json!({
+            "class_uid": 4002,
+            "src_endpoint": { "ip": "10.0.0.5" },
+            "dst_endpoint": { "ip": "198.51.100.42" },
+            "http_request": {
+                "x_forwarded_for": "198.51.100.99, 192.0.2.77, 10.1.2.3",
+                "url": { "hostname": "sub.rare-cdn.example.com" }
+            }
+        });
+        assert!(stamp_prevalence_scalars("tenant-a", &mut web, &full_snap));
+        assert_eq!(web["prevalence_web_src_ip"], 3);
+        assert!(web.get("prevalence_src_ip").is_none());
+        assert_eq!(web["prevalence_dst_ip"], 9);
+        assert_eq!(web["prevalence_domain"], 7);
+        assert_eq!(web["prevalence_registered_domain"], 15);
+        assert_eq!(web["prevalence_min"], 3);
+
+        // Web event with direct public `src_endpoint.ip` prefers direct peer over spoofed XFF.
+        let mut web_direct = json!({
+            "class_uid": 4002,
+            "src_endpoint": { "ip": "192.0.2.77" },
+            "http_request": { "x_forwarded_for": ["198.51.100.99"] }
+        });
+        assert!(stamp_prevalence_scalars(
+            "tenant-a",
+            &mut web_direct,
+            &full_snap
+        ));
+        assert_eq!(web_direct["prevalence_web_src_ip"], 3);
+        assert!(web_direct.get("prevalence_src_ip").is_none());
+        assert_eq!(web_direct["prevalence_min"], 3);
+
+        // 2. Legacy v2.6.0 snapshot (ONLY Domain + DestIp) MUST NOT falsely stamp v2.6.1 kinds
+        //    as `1` or drag `prevalence_min` down to `1` during N-1 rolling upgrades!
+        let mut legacy_pb = PrevalenceBuilder::new(30);
+        add_entity(
+            &mut legacy_pb,
+            "tenant-a",
+            PrevalenceEntityKind::Domain,
+            "sub.rare-cdn.example.com",
+            7,
+        );
+        add_entity(&mut legacy_pb, "tenant-a", PrevalenceEntityKind::DestIp, "198.51.100.42", 9);
+        let legacy_snap = legacy_pb.build_snapshot("v260-legacy", base_ms + 1_000);
+        assert!(!legacy_snap.tracks_kind(PrevalenceEntityKind::RegisteredDomain));
+        assert!(!legacy_snap.tracks_kind(PrevalenceEntityKind::SrcIp));
+        assert!(!legacy_snap.tracks_kind(PrevalenceEntityKind::WebSrcIp));
+        assert!(!legacy_snap.tracks_kind(PrevalenceEntityKind::ProcessName));
+        assert!(!legacy_snap.tracks_kind(PrevalenceEntityKind::ParentChildProcess));
+
+        let mut legacy_ev = json!({
+            "class_uid": 1007,
+            "dst_endpoint": {
+                "ip": "198.51.100.42",
+                "domain": "sub.rare-cdn.example.com"
+            },
+            "src_endpoint": { "ip": "203.0.113.10" },
+            "process": {
+                "name": "curl",
+                "parent_process": { "name": "bash" }
+            }
+        });
+        assert!(stamp_prevalence_scalars(
+            "tenant-a",
+            &mut legacy_ev,
+            &legacy_snap
+        ));
+        assert_eq!(legacy_ev["prevalence_domain"], 7);
+        assert_eq!(legacy_ev["prevalence_dst_ip"], 9);
+        assert_eq!(
+            legacy_ev["prevalence_min"], 7,
+            "untracked v2.6.1 kinds must NOT drop prevalence_min to 1"
+        );
+        assert!(legacy_ev.get("prevalence_registered_domain").is_none());
+        assert!(legacy_ev.get("prevalence_src_ip").is_none());
+        assert!(legacy_ev.get("prevalence_web_src_ip").is_none());
+        assert!(legacy_ev.get("prevalence_process_name").is_none());
+        assert!(legacy_ev.get("prevalence_parent_child").is_none());
+
+        // 3. Mock `PrevalenceDiskLookup` attached to `PrevalenceSnapshot` serves disk-only keys
+        //    accurately during ingest stamping while enforcing strict tenant isolation.
+        let hash_b = "b".repeat(64);
+        let mut disk_records = HashMap::new();
+        let mut kind_counts = [0u64; PrevalenceEntityKind::COUNT];
+        let mut insert_disk = |tenant: &str, kind: PrevalenceEntityKind, val: &str, hosts: u32| {
+            disk_records.insert(
+                prevalence_disk_key_hash(tenant, kind, val),
+                PrevalenceRecord {
+                    host_count: hosts,
+                    is_exact: hosts <= PREVALENCE_EXACT_LIMIT as u32,
+                    first_seen_ms: base_ms,
+                    last_seen_ms: base_ms,
+                    event_count: hosts as u64,
+                },
+            );
+            kind_counts[kind.wire_tag() as usize] += 1;
+        };
+        insert_disk("tenant-a", PrevalenceEntityKind::ProcessName, "powershell.exe", 14);
+        insert_disk(
+            "tenant-a",
+            PrevalenceEntityKind::ParentChildProcess,
+            "winword.exe->powershell.exe",
+            2,
+        );
+        insert_disk("tenant-a", PrevalenceEntityKind::FileHash, &hash_b, 8);
+
+        let disk_lookup: Arc<dyn PrevalenceDiskLookup> = Arc::new(MockDiskLookup {
+            records: disk_records,
+            kind_counts,
+        });
+        let disk_snap = PrevalenceSnapshot::default().with_disk_index(Some(disk_lookup));
+        assert!(disk_snap.tracks_kind(PrevalenceEntityKind::ProcessName));
+        assert!(disk_snap.tracks_kind(PrevalenceEntityKind::ParentChildProcess));
+        assert!(!disk_snap.tracks_kind(PrevalenceEntityKind::RegisteredDomain));
+
+        let mut disk_ev_a = json!({
+            "class_uid": 1007,
+            "process": {
+                "name": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE",
+                "file": { "hashes": [{ "value": &hash_b }] },
+                "parent_process": { "name": "WINWORD.EXE" }
+            }
+        });
+        assert!(stamp_prevalence_scalars("tenant-a", &mut disk_ev_a, &disk_snap));
+        assert_eq!(disk_ev_a["prevalence_process_name"], 14);
+        assert_eq!(disk_ev_a["prevalence_parent_child"], 2);
+        assert_eq!(disk_ev_a["prevalence_file_hash"], 8);
+        assert_eq!(disk_ev_a["prevalence_min"], 2);
+
+        // Tenant-b MUST NOT see tenant-a's disk-tier prevalence counts.
+        let mut disk_ev_b = json!({
+            "class_uid": 1007,
+            "process": {
+                "name": "powershell.exe",
+                "file": { "hashes": [{ "value": &hash_b }] },
+                "parent_process": { "name": "winword.exe" }
+            }
+        });
+        assert!(stamp_prevalence_scalars("tenant-b", &mut disk_ev_b, &disk_snap));
+        assert_eq!(disk_ev_b["prevalence_process_name"], 1);
+        assert_eq!(disk_ev_b["prevalence_parent_child"], 1);
+        assert_eq!(disk_ev_b["prevalence_file_hash"], 1);
+        assert_eq!(disk_ev_b["prevalence_min"], 1);
+    }
+
+    #[test]
+    fn n_minus_1_v260_decoder_reads_v261_8kind_ocsfpbs2_state_cleanly() {
+        use bincode::Options;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+        enum LegacyKindV260 {
+            FileHash,
+            Domain,
+            DestIp,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct LegacyPersistedEntityV260 {
+            tenant_id: String,
+            kind: LegacyKindV260,
+            value: String,
+            days: Vec<PersistedDayBucket>,
+        }
+
+        #[allow(dead_code)]
+        #[derive(Debug, Deserialize)]
+        struct LegacyPrevalenceBuilderStateV260 {
+            window_days: u16,
+            max_seen_event_ms: i64,
+            entities: Vec<LegacyPersistedEntityV260>,
+            #[serde(default)]
+            snapshot_built_at_ms: i64,
+        }
+
+        let base_ms = 1_766_800_000_000i64;
+        let mut pb = PrevalenceBuilder::new(30);
+        let samples: [(PrevalenceEntityKind, &str); 8] = [
+            (
+                PrevalenceEntityKind::FileHash,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            (PrevalenceEntityKind::Domain, "sub.n1.example.com"),
+            (PrevalenceEntityKind::DestIp, "198.51.100.77"),
+            (PrevalenceEntityKind::RegisteredDomain, "example.com"),
+            (PrevalenceEntityKind::SrcIp, "203.0.113.15"),
+            (PrevalenceEntityKind::WebSrcIp, "192.0.2.99"),
+            (PrevalenceEntityKind::ProcessName, "powershell.exe"),
+            (
+                PrevalenceEntityKind::ParentChildProcess,
+                "winword.exe->powershell.exe",
+            ),
+        ];
+        let obs: Vec<PrevalenceObservation> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, &(kind, val))| PrevalenceObservation {
+                kind,
+                value: val.to_string(),
+                host_hash: (i as u64) + 100,
+                event_time_ms: base_ms + (i as i64) * 1_000,
+                count: (i as u32) + 1,
+            })
+            .collect();
+        pb.fold_sidecar(&SegmentPrevalenceSidecar {
+            segment_id: "seg-n1-state".into(),
+            tenant_id: "tenant-n1".into(),
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms + 8_000,
+            observations: obs,
+        });
+
+        let state_bytes = pb.to_state_bytes(base_ms + 10_000).expect("encode 8-kind state");
+
+        // Verify OCSFPBS2 framing and simulate a v2.6.0 reader decoding with 3-variant enum.
+        assert_eq!(&state_bytes[0..8], &PREVALENCE_BUILDER_STATE_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(state_bytes[8..12].try_into().unwrap()),
+            PREVALENCE_BUILDER_STATE_VERSION
+        );
+        let body_len = u64::from_le_bytes(state_bytes[12..20].try_into().unwrap());
+        let expected_xxh3 = u64::from_le_bytes(state_bytes[20..28].try_into().unwrap());
+        let compressed = &state_bytes[28..];
+        assert_eq!(xxhash_rust::xxh3::xxh3_64(compressed), expected_xxh3);
+        let body = zstd::stream::decode_all(compressed).expect("decompress state body");
+        assert_eq!(body.len() as u64, body_len);
+
+        let v260_state: LegacyPrevalenceBuilderStateV260 = bincode::options()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_PREVALENCE_BUILDER_STATE_BYTES as u64)
+            .deserialize(&body)
+            .expect("v2.6.0 decoder MUST decode v2.6.1 8-kind .state blob without InvalidTagEncoding");
+        assert_eq!(v260_state.window_days, 30);
+        assert_eq!(v260_state.snapshot_built_at_ms, base_ms + 10_000);
+        assert_eq!(v260_state.entities.len(), 3, "v2.6.0 sees all 3 legacy kinds 0..=2");
+        assert_eq!(v260_state.entities[0].kind, LegacyKindV260::FileHash);
+        assert_eq!(v260_state.entities[1].kind, LegacyKindV260::Domain);
+        assert_eq!(v260_state.entities[2].kind, LegacyKindV260::DestIp);
+        assert_eq!(v260_state.entities[1].tenant_id, "tenant-n1");
+        assert_eq!(v260_state.entities[1].value, "sub.n1.example.com");
+        assert_eq!(v260_state.entities[1].days.len(), 1);
+
+        // v2.6.1 decoder recovers ALL 8 kinds losslessly.
+        let decoded = DecodedPrevalenceState::decode(&state_bytes).expect("v2.6.1 decode");
+        assert_eq!(decoded.entity_count(), 8);
+        assert_eq!(decoded.snapshot_built_at_ms(), base_ms + 10_000);
+
+        let mut restored = PrevalenceBuilder::new(30);
+        assert_eq!(restored.seed_from_decoded_state(decoded), 8);
+        let restored_snap = restored.build_snapshot("restored", base_ms + 10_000);
+        for &(kind, val) in &samples {
+            assert!(
+                restored_snap
+                    .lookup_for_tenant("tenant-n1", kind, val)
+                    .is_some(),
+                "restored v2.6.1 builder missing {kind:?} {val}"
+            );
+        }
+
+        // GDPR scrub of a v2.6.1 extension kind removes it cleanly and preserves remaining 7.
+        let scrubbed = filter_prevalence_state_bytes(&state_bytes, |_t, kind, val| {
+            !(kind == PrevalenceEntityKind::WebSrcIp && val == "192.0.2.99")
+        })
+        .expect("scrub v2.6.1 kind")
+        .expect("scrub removed 1 entry");
+        let after_scrub = DecodedPrevalenceState::decode(&scrubbed).expect("decode scrubbed");
+        assert_eq!(after_scrub.entity_count(), 7);
+
+        // Truncated PBEXT261 extension fails closed.
+        let trunc_body = &body[..body.len() - 4];
+        let bad_blob = a1_state_blob(trunc_body, trunc_body.len() as u64);
+        assert!(DecodedPrevalenceState::decode(&bad_blob).is_err());
+    }
+}
+
+#[cfg(test)]
+mod determinism_tests {
+    use super::*;
+
+    /// The IOC pre-filter must be identical on every build, so a given benign indicator is either
+    /// always or never a filter false positive. With xorf's `uniform-random` feature the unused
+    /// fingerprint slots of this tiny (7-key) filter were random, so `8.8.8.8` or `203.0.113.10`
+    /// occasionally passed the filter and the round-4 enricher test saw 60 rejects instead of 120.
+    #[test]
+    fn ioc_fuse_prefilter_is_identical_across_builds_and_rejects_benign_ips() {
+        let first = IocMatcher::builtin_demo();
+        let first_fp = first.fuse.as_ref().expect("demo IOC set builds a fuse filter").fingerprints.clone();
+        for _ in 0..32 {
+            let again = IocMatcher::builtin_demo();
+            let fp = &again.fuse.as_ref().expect("fuse").fingerprints;
+            assert_eq!(fp, &first_fp, "IOC BinaryFuse8 fingerprints differ between builds");
+            for benign in ["8.8.8.8", "203.0.113.10"] {
+                let (hit, rejected) = again.lookup_with_stats(benign);
+                assert!(hit.is_none());
+                assert!(rejected, "benign {benign} must be rejected by the fuse pre-filter");
+            }
+            assert!(again.lookup("198.51.100.66").is_some());
+        }
+    }
+
+    fn build_test_ipinfo_mmdb(country_code: &str, asn: &str, as_name: &str) -> Vec<u8> {
+        fn enc_str(out: &mut Vec<u8>, s: &str) {
+            let b = s.as_bytes();
+            assert!(b.len() < 29);
+            out.push((2u8 << 5) | (b.len() as u8));
+            out.extend_from_slice(b);
+        }
+        fn enc_u16(out: &mut Vec<u8>, v: u16) {
+            out.push((5u8 << 5) | 2u8);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn enc_u32(out: &mut Vec<u8>, v: u32) {
+            out.push((6u8 << 5) | 4u8);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn enc_u64(out: &mut Vec<u8>, v: u64) {
+            out.push(8u8);
+            out.push(2u8);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        fn enc_map(out: &mut Vec<u8>, pairs: usize) {
+            assert!(pairs < 29);
+            out.push((7u8 << 5) | (pairs as u8));
+        }
+
+        let mut out = Vec::new();
+        let data_ptr: u32 = 1 + 16;
+        for _ in 0..2 {
+            out.push(((data_ptr >> 16) & 0xff) as u8);
+            out.push(((data_ptr >> 8) & 0xff) as u8);
+            out.push((data_ptr & 0xff) as u8);
+        }
+        out.extend_from_slice(&[0u8; 16]);
+        enc_map(&mut out, 3);
+        enc_str(&mut out, "country_code");
+        enc_str(&mut out, country_code);
+        enc_str(&mut out, "asn");
+        enc_str(&mut out, asn);
+        enc_str(&mut out, "as_name");
+        enc_str(&mut out, as_name);
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        enc_map(&mut out, 9);
+        enc_str(&mut out, "binary_format_major_version");
+        enc_u16(&mut out, 2);
+        enc_str(&mut out, "binary_format_minor_version");
+        enc_u16(&mut out, 0);
+        enc_str(&mut out, "build_epoch");
+        enc_u64(&mut out, 1_766_000_000);
+        enc_str(&mut out, "database_type");
+        enc_str(&mut out, "ipinfo_lite");
+        enc_str(&mut out, "ip_version");
+        enc_u16(&mut out, 4);
+        enc_str(&mut out, "node_count");
+        enc_u32(&mut out, 1);
+        enc_str(&mut out, "record_size");
+        enc_u16(&mut out, 24);
+        enc_str(&mut out, "languages");
+        out.push(1u8);
+        out.push(4u8);
+        enc_str(&mut out, "en");
+        enc_str(&mut out, "description");
+        enc_map(&mut out, 1);
+        enc_str(&mut out, "en");
+        enc_str(&mut out, "test");
+        out
+    }
+
+    #[test]
+    fn d30_7_reloader_clears_active_feeds_when_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mmdb_path = dir.path().join("ipinfo.mmdb");
+        let ioc_path = dir.path().join("ioc.json");
+        std::fs::write(&mmdb_path, build_test_ipinfo_mmdb("US", "AS15169", "Google LLC")).unwrap();
+        std::fs::write(
+            &ioc_path,
+            serde_json::to_vec(&serde_json::json!({
+                "revision": "r1",
+                "provider": "platform_feeds",
+                "entries": [{
+                    "indicator": "198.51.100.77",
+                    "ioc_type": "ip",
+                    "provider": "threatfox",
+                    "threat_type": "c2",
+                    "confidence": 95
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let enricher = Arc::new(
+            IngestEnricher::from_feed_paths_allow_missing(
+                Some(&mmdb_path),
+                Some(&ioc_path),
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(enricher.ipinfo_loaded());
+        assert_eq!(enricher.ioc_count(), 1);
+        assert_eq!(enricher.lookup_ip("8.8.8.8").unwrap().country, "US");
+        assert_eq!(enricher.lookup_iocs(&["198.51.100.77".into()]).len(), 1);
+
+        let mut reloader = EnrichmentFeedReloader::new(
+            Arc::clone(&enricher),
+            Some(mmdb_path.clone()),
+            Some(ioc_path.clone()),
+        );
+
+        // Delete both files (simulating hard expiry withdrawal): reloader MUST clear active feeds!
+        std::fs::remove_file(&mmdb_path).unwrap();
+        std::fs::remove_file(&ioc_path).unwrap();
+        let outcome = reloader.poll_once();
+        assert!(outcome.ipinfo_cleared);
+        assert!(outcome.ioc_cleared);
+        assert!(!enricher.ipinfo_loaded());
+        assert_eq!(enricher.ioc_count(), 0);
+        assert!(enricher.lookup_ip("8.8.8.8").is_none());
+        assert!(enricher.lookup_iocs(&["198.51.100.77".into()]).is_empty());
+        assert!(enricher.provenance().is_empty());
+    }
+
+    #[test]
+    fn d30_7_object_store_reloader_syncs_reloads_and_clears_on_pointer_withdrawal() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let mmdb_path = cache_dir.path().join("ipinfo.mmdb");
+        let ioc_path = cache_dir.path().join("ioc.json");
+
+        let enricher = Arc::new(IngestEnricher::new_empty());
+        let reloader = EnrichmentFeedReloader::with_object_store(
+            Arc::clone(&enricher),
+            Some(mmdb_path.clone()),
+            Some(ioc_path.clone()),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            cache_dir.path().to_path_buf(),
+        );
+        let watcher =
+            spawn_enrichment_feed_watcher_from_reloader(reloader, Duration::from_secs(60)).unwrap();
+
+        // 1. Before any pointer exists, reload is a clean empty no-op.
+        let o0 = watcher.trigger_reload_now();
+        assert!(o0.errors.is_empty());
+        assert!(!enricher.ipinfo_loaded());
+        assert_eq!(enricher.ioc_count(), 0);
+
+        // 2. Upload generation 1 blobs + pointer.json into object store.
+        let mmdb_bytes = build_test_ipinfo_mmdb("DE", "AS24940", "Hetzner Online");
+        let mmdb_sha = sha256_hex(&mmdb_bytes);
+        let mmdb_key = "enrichment_feeds/platform/seq_5_abc/ipinfo.mmdb";
+        store.put(mmdb_key, &mmdb_bytes).unwrap();
+
+        let ioc_bytes = serde_json::to_vec(&serde_json::json!({
+            "revision": "merged-1",
+            "provider": "nanostore_ioc",
+            "entries": [{
+                "indicator": "evil-c2.d30.test",
+                "ioc_type": "domain",
+                "provider": "threatfox",
+                "threat_type": "c2",
+                "confidence": 96,
+                "malware": "CobaltStrike"
+            }]
+        }))
+        .unwrap();
+        let ioc_sha = sha256_hex(&ioc_bytes);
+        let ioc_key = "enrichment_feeds/merged/ioc_1_def.json";
+        store.put(ioc_key, &ioc_bytes).unwrap();
+
+        let future = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        let ptr1 = ObjectStoreFeedPointer {
+            generation: 1,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            sequence: 5,
+            ipinfo_mmdb: Some(ObjectStoreBlobRef {
+                key: mmdb_key.into(),
+                sha256: mmdb_sha,
+                hard_expiry: Some(future),
+            }),
+            merged_ioc_json: Some(ObjectStoreBlobRef {
+                key: ioc_key.into(),
+                sha256: ioc_sha,
+                hard_expiry: None,
+            }),
+            ..Default::default()
+        };
+        store
+            .put(ENRICHMENT_FEEDS_POINTER_KEY, &serde_json::to_vec(&ptr1).unwrap())
+            .unwrap();
+
+        let o1 = watcher.trigger_reload_now();
+        assert!(o1.errors.is_empty(), "errors: {:?}", o1.errors);
+        assert!(o1.ipinfo_reloaded);
+        assert!(o1.ioc_reloaded);
+        assert_eq!(o1.pointer_generation, 1);
+        assert!(enricher.ipinfo_loaded());
+        assert_eq!(enricher.ioc_count(), 1);
+        let geo = enricher.lookup_ip("1.1.1.1").expect("synced MMDB lookup");
+        assert_eq!(geo.country, "DE");
+        assert_eq!(geo.asn, 24940);
+        let ioc_hits = enricher.lookup_iocs(&["EVIL-C2.D30.TEST.".into()]);
+        assert_eq!(ioc_hits.len(), 1);
+        assert_eq!(ioc_hits[0].malware.as_deref(), Some("CobaltStrike"));
+
+        // 3. Generation 2 withdraws ipinfo_mmdb (hard expiry) and clears merged_ioc_json.
+        let ptr2 = ObjectStoreFeedPointer {
+            generation: 2,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            sequence: 5,
+            ipinfo_mmdb: None,
+            merged_ioc_json: None,
+            ..Default::default()
+        };
+        store
+            .put(ENRICHMENT_FEEDS_POINTER_KEY, &serde_json::to_vec(&ptr2).unwrap())
+            .unwrap();
+
+        let o2 = watcher.trigger_reload_now();
+        assert!(o2.errors.is_empty());
+        assert!(o2.ipinfo_cleared);
+        assert!(o2.ioc_cleared);
+        assert!(!enricher.ipinfo_loaded());
+        assert_eq!(enricher.ioc_count(), 0);
+        assert!(!mmdb_path.exists());
+        assert!(!ioc_path.exists());
+        watcher.shutdown();
+    }
+
+    #[test]
+    fn opus_h1_m4_fail_closed_hard_expiry_and_preflight_head_size_cap() {
+        let now = chrono::Utc::now();
+        // H-1: None/empty => not expired; malformed non-empty => fail CLOSED (expired).
+        assert!(!is_rfc3339_expired(None, now));
+        assert!(!is_rfc3339_expired(Some("  "), now));
+        assert!(!is_rfc3339_expired(
+            Some(&(now + chrono::Duration::hours(2)).to_rfc3339()),
+            now
+        ));
+        assert!(is_rfc3339_expired(
+            Some(&(now - chrono::Duration::seconds(5)).to_rfc3339()),
+            now
+        ));
+        assert!(
+            is_rfc3339_expired(Some("2026-12-01T00:00:00+00:0"), now),
+            "malformed hard_expiry must fail closed"
+        );
+
+        // M-4: ObjectStoreFeedSync must check HEAD size before calling get_all.
+        struct OversizedHeadStore {
+            get_all_called: std::sync::atomic::AtomicBool,
+        }
+        impl crate::storage::object_store::ObjectStore for OversizedHeadStore {
+            fn head(
+                &self,
+                key: &str,
+            ) -> crate::storage::Result<crate::storage::object_store::ObjectMeta> {
+                Ok(crate::storage::object_store::ObjectMeta {
+                    key: key.to_string(),
+                    size: (MAX_OBJECT_STORE_MMDB_BYTES as u64) + 1024,
+                    etag: "etag".to_string(),
+                    last_modified_ms: None,
+                })
+            }
+            fn get_range(&self, _key: &str, _offset: u64, _len: usize) -> crate::storage::Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn get_all(&self, _key: &str) -> crate::storage::Result<Vec<u8>> {
+                self.get_all_called.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            fn put(
+                &self,
+                _key: &str,
+                _data: &[u8],
+            ) -> crate::storage::Result<crate::storage::object_store::ObjectMeta> {
+                unreachable!()
+            }
+            fn put_if_match(
+                &self,
+                _key: &str,
+                _data: &[u8],
+                _expected_etag: Option<&str>,
+            ) -> crate::storage::Result<crate::storage::object_store::ObjectMeta> {
+                unreachable!()
+            }
+            fn delete(&self, _key: &str) -> crate::storage::Result<()> {
+                Ok(())
+            }
+            fn list_prefix(
+                &self,
+                _prefix: &str,
+            ) -> crate::storage::Result<Vec<crate::storage::object_store::ObjectMeta>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(OversizedHeadStore {
+            get_all_called: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sync = ObjectStoreFeedSync::new(store.clone(), dir.path().to_path_buf());
+        let blob = ObjectStoreBlobRef {
+            key: "enrichment_feeds/platform/too_big.mmdb".into(),
+            sha256: "00".repeat(32),
+            hard_expiry: None,
+        };
+        let err = sync
+            .download_verified(&blob, MAX_OBJECT_STORE_MMDB_BYTES)
+            .expect_err("oversized blob must fail preflight HEAD check");
+        assert!(err.to_string().contains("head size"));
+        assert!(
+            !store.get_all_called.load(Ordering::SeqCst),
+            "get_all must not run when HEAD reports oversized blob"
+        );
+    }
+
+    #[test]
+    fn ioc_matcher_enforces_expires_at_on_load_and_at_match_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let past = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let future = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let feed_path = dir.path().join("ioc.json");
+        let payload = serde_json::json!({
+            "revision": "rev-expiry-test",
+            "provider": "nanostore_ioc",
+            "entries": [
+                {
+                    "indicator": "198.51.100.10",
+                    "ioc_type": "ip",
+                    "provider": "list-a",
+                    "threat_type": "c2",
+                    "confidence": 90,
+                    "expires_at": past
+                },
+                {
+                    "indicator": "198.51.100.11",
+                    "ioc_type": "ip",
+                    "provider": "list-a",
+                    "threat_type": "c2",
+                    "confidence": 90,
+                    "expires_at": "not-a-timestamp"
+                },
+                {
+                    "indicator": "198.51.100.12",
+                    "ioc_type": "ip",
+                    "provider": "list-a",
+                    "threat_type": "c2",
+                    "confidence": 90,
+                    "expires_at": future
+                },
+                {
+                    "indicator": "198.51.100.13",
+                    "ioc_type": "ip",
+                    "provider": "list-a",
+                    "threat_type": "c2",
+                    "confidence": 90
+                }
+            ]
+        });
+        std::fs::write(&feed_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let (matcher, _) = load_ioc_json_file(&feed_path).unwrap();
+        // Expired and malformed entries must be filtered out on load.
+        assert_eq!(matcher.len(), 2);
+        assert!(matcher.lookup("198.51.100.10").is_none());
+        assert!(matcher.lookup("198.51.100.11").is_none());
+        assert!(matcher.lookup("198.51.100.12").is_some());
+        assert!(matcher.lookup("198.51.100.13").is_some());
+
+        // Match-time enforcement: once time passes `expires_at`, the loaded entry stops matching
+        // while the non-expiring entry continues to match.
+        let after_expiry = Utc::now() + chrono::Duration::hours(3);
+        assert!(matcher.lookup_active_at("198.51.100.12", after_expiry).is_empty());
+        assert_eq!(matcher.lookup_active_at("198.51.100.13", after_expiry).len(), 1);
+
+        let mut rejects = 0usize;
+        let rec_payload = serde_json::json!({
+            "dst_endpoint": { "ip": "198.51.100.12" }
+        });
+        let hits_before = collect_record_ioc_hits(
+            &rec_payload,
+            &["dst_endpoint".to_string()],
+            &matcher,
+            Utc::now(),
+            &mut rejects,
+        );
+        assert_eq!(hits_before.len(), 1);
+        let hits_after = collect_record_ioc_hits(
+            &rec_payload,
+            &["dst_endpoint".to_string()],
+            &matcher,
+            after_expiry,
+            &mut rejects,
+        );
+        assert!(hits_after.is_empty(), "expired IOC must not stamp enrichments at match time");
+        // Expired-only key returns fuse_rejected=true so it does not inflate false-positive counters.
+        assert_eq!(matcher.lookup_with_stats_at("198.51.100.12", after_expiry), (None, true));
+
+        // Document-level expired `expires_at` drops entries without an explicit future expiry,
+        // while preserving entries carrying their own valid future `expires_at`.
+        let doc_exp_path = dir.path().join("doc_expired_ioc.json");
+        std::fs::write(
+            &doc_exp_path,
+            serde_json::to_vec(&serde_json::json!({
+                "provider": "list-b",
+                "expires_at": past,
+                "entries": [
+                    { "indicator": "198.51.100.20", "ioc_type": "ip" },
+                    { "indicator": "198.51.100.21", "ioc_type": "ip", "expires_at": future }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (doc_exp_matcher, _) = load_ioc_json_file(&doc_exp_path).unwrap();
+        assert_eq!(doc_exp_matcher.len(), 1);
+        assert!(doc_exp_matcher.lookup("198.51.100.20").is_none());
+        assert!(doc_exp_matcher.lookup("198.51.100.21").is_some());
+
+        // Malformed document-level `expires_at` still fails closed with 0 entries.
+        let doc_bad_path = dir.path().join("doc_malformed_ioc.json");
+        std::fs::write(
+            &doc_bad_path,
+            serde_json::to_vec(&serde_json::json!({
+                "provider": "list-c",
+                "expires_at": "invalid-date",
+                "entries": [
+                    { "indicator": "198.51.100.22", "ioc_type": "ip", "expires_at": future }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (doc_bad_matcher, _) = load_ioc_json_file(&doc_bad_path).unwrap();
+        assert_eq!(doc_bad_matcher.len(), 0);
+    }
+
+    #[test]
+    fn phase4_entity_directory_stamps_sid_sensor_and_3_dhcp_eras_without_clobbering() {
+        use crate::storage::entity_directory::{
+            EntityDirectoryBuilder, IdentityIpIntervalObservation, IdentitySensorObservation,
+            IdentitySidObservation, SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use crate::types::OcsfVersion;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::net::Ipv4Addr;
+
+        let base = 1_760_000_000_000i64;
+        let h = 3_600_000i64;
+        let shared_ip = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 100));
+
+        let mut builder = EntityDirectoryBuilder::new(30);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            segment_id: "seg-ed-1".to_string(),
+            tenant_id: "tenant-a".to_string(),
+            min_event_time_ms: base,
+            max_event_time_ms: base + 10 * h,
+            source_type_names: BTreeMap::from([
+                (10u16, "windows_dhcp".to_string()),
+                (20u16, "crowdstrike_edr".to_string()),
+            ]),
+            sid_bindings: vec![IdentitySidObservation {
+                sid: "S-1-5-21-100-200-300-1001".to_string(),
+                username: "jdoe".to_string(),
+                upn: Some("jdoe@corp.local".to_string()),
+                email: Some("jdoe@example.com".to_string()),
+                source_type_id: 20,
+                observed_at_ms: base,
+            }],
+            sensor_bindings: vec![IdentitySensorObservation {
+                sensor_id: "aid-sensor-77".to_string(),
+                hostname: "wkstn-sensor-77".to_string(),
+                fqdn: Some("wkstn-sensor-77.corp.local".to_string()),
+                os_name: Some("Windows 11".to_string()),
+                source_type_id: 20,
+                observed_at_ms: base,
+            }],
+            ip_intervals: vec![
+                // Era 1: [base, base + 2h] -> host-era-1
+                IdentityIpIntervalObservation {
+                    ip: shared_ip,
+                    hostname: Some("host-era-1".to_string()),
+                    user: None,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    source_type_id: 10,
+                    valid_from_ms: base,
+                    valid_to_ms: base + 2 * h,
+                },
+                // Era 2: [base + 4h, base + 6h] -> host-era-2
+                IdentityIpIntervalObservation {
+                    ip: shared_ip,
+                    hostname: Some("host-era-2".to_string()),
+                    user: None,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    source_type_id: 10,
+                    valid_from_ms: base + 4 * h,
+                    valid_to_ms: base + 6 * h,
+                },
+                // Era 3: [base + 8h, base + 10h] -> host-era-3
+                IdentityIpIntervalObservation {
+                    ip: shared_ip,
+                    hostname: Some("host-era-3".to_string()),
+                    user: None,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    source_type_id: 10,
+                    valid_from_ms: base + 8 * h,
+                    valid_to_ms: base + 10 * h,
+                },
+            ],
+        });
+
+        let ed_snap = Arc::new(builder.build_snapshot(base + 10 * h, 1, "ed-r1".to_string()));
+        let ed_only_grant = EnrichmentGrant {
+            ipinfo_lite: false,
+            ioc_feeds: false,
+            prevalence: false,
+            entity_directory: true,
+        };
+
+        let mk_rec = |ts: i64, payload: JsonValue| OcsfRecord {
+            id: crate::types::mint_uuidv8(ts, 4001, 0, ts as u64),
+            event_time_ms: ts,
+            ingest_time_ms: base + 11 * h,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 50,
+            source_type: "firewall".to_string(),
+            payload,
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // 0. Default `NANO_ENTITY_DIR_INGEST_IP_STAMP=false`: `SID -> user` and `sensor_id -> host`
+        //    are stamped by default, while ingest-time `IP -> hostname` stamping stays opt-in!
+        {
+            let default_enricher = IngestEnricher::new_empty();
+            default_enricher.hot_swap_entity_directory(Arc::clone(&ed_snap));
+            let mut default_rec = mk_rec(
+                base + h,
+                json!({
+                    "class_uid": 4001,
+                    "user": { "uid": "S-1-5-21-100-200-300-1001" },
+                    "device": { "uid": "aid-sensor-77" },
+                    "src_endpoint": { "ip": "10.42.0.100" }
+                }),
+            );
+            let default_stats =
+                default_enricher.enrich_record_for_tenant("tenant-a", &mut default_rec, &ed_only_grant);
+            assert_eq!(default_rec.payload["user"]["name"], "jdoe");
+            assert_eq!(default_rec.payload["device"]["hostname"], "wkstn-sensor-77");
+            assert!(
+                default_rec.payload["src_endpoint"].get("hostname").is_none(),
+                "ingest-time IP->hostname stamping must default to OFF unless opted in"
+            );
+            assert_eq!(default_stats.entity_sid_stamps, 1);
+            assert_eq!(default_stats.entity_sensor_stamps, 1);
+            assert_eq!(default_stats.entity_ip_host_stamps, 0);
+        }
+
+        // Explicitly opt into ingest-time IP->hostname stamping to verify all 3 DHCP eras.
+        let enricher = IngestEnricher::new_empty().with_ingest_ip_stamp_enabled(true);
+        let gen = enricher.hot_swap_entity_directory(Arc::clone(&ed_snap));
+        assert_eq!(gen, 1);
+        assert!(enricher.entity_directory_snapshot().is_some());
+
+        // Provenance emits ONE `entity_directory` entry when grant.entity_directory == true
+        let prov = enricher.provenance_for_grant(&ed_only_grant);
+        assert_eq!(prov.len(), 1);
+        assert_eq!(prov[0].feed_id, "entity_directory");
+        assert_eq!(prov[0].snapshot_sha256, ed_snap.snapshot_sha256());
+        assert!(enricher
+            .provenance_for_grant(&EnrichmentGrant::disabled())
+            .is_empty());
+
+        // 1. Delayed/backfilled event from Era 1 + SID (user.name == uid) + sensor via metadata fallback
+        let r_era1 = mk_rec(
+            base + h,
+            json!({
+                "class_uid": 4001,
+                "user": { "uid": "s-1-5-21-100-200-300-1001", "name": "s-1-5-21-100-200-300-1001" },
+                "actor": { "user": { "uid": "S-1-5-21-100-200-300-1001" } },
+                "src_endpoint": { "ip": "::ffff:10.42.0.100" },
+                "metadata": { "product": { "feature": { "uid": "AID-SENSOR-77" } } }
+            }),
+        );
+        // 2. Era 2 event (src_endpoint & device IP -> host-era-2)
+        let r_era2 = mk_rec(
+            base + 5 * h,
+            json!({
+                "class_uid": 4001,
+                "src_endpoint": { "ip": "10.42.0.100" },
+                "device": { "ip": "10.42.0.100" }
+            }),
+        );
+        // 3. Era 3 event WITH existing hostname & resolved user.name -> MUST NEVER CLOBBER!
+        let r_era3_preserve = mk_rec(
+            base + 9 * h,
+            json!({
+                "class_uid": 4001,
+                "user": { "uid": "S-1-5-21-100-200-300-1001", "name": "producer_user", "email_addr": "producer@corp.local" },
+                "src_endpoint": { "ip": "10.42.0.100", "hostname": "producer-host" },
+                "device": { "uid": "aid-sensor-77", "hostname": "producer-device", "ip": "10.42.0.100" }
+            }),
+        );
+        // 4. Era 3 event WITHOUT hostname -> gets host-era-3
+        let r_era3_stamp = mk_rec(
+            base + 9 * h,
+            json!({
+                "class_uid": 4001,
+                "src_endpoint": { "ip": "10.42.0.100" }
+            }),
+        );
+
+        let mut batch = vec![r_era1, r_era2, r_era3_preserve, r_era3_stamp];
+        let bstats = enricher.enrich_batch_for_tenant("tenant-a", &mut batch, &ed_only_grant);
+
+        // Verify Era 1 delayed event
+        assert_eq!(batch[0].payload["user"]["name"], "jdoe");
+        assert_eq!(batch[0].payload["user"]["email_addr"], "jdoe@example.com");
+        assert_eq!(batch[0].payload["actor"]["user"]["name"], "jdoe");
+        assert_eq!(batch[0].payload["actor"]["user"]["email_addr"], "jdoe@example.com");
+        assert_eq!(batch[0].payload["device"]["hostname"], "wkstn-sensor-77");
+        assert_eq!(batch[0].payload["src_endpoint"]["hostname"], "host-era-1");
+
+        // Verify Era 2 event
+        assert_eq!(batch[1].payload["src_endpoint"]["hostname"], "host-era-2");
+        assert_eq!(batch[1].payload["device"]["hostname"], "host-era-2");
+
+        // Verify producer precedence (ZERO overwrites!)
+        assert_eq!(batch[2].payload["user"]["name"], "producer_user");
+        assert_eq!(batch[2].payload["user"]["email_addr"], "producer@corp.local");
+        assert_eq!(batch[2].payload["src_endpoint"]["hostname"], "producer-host");
+        assert_eq!(batch[2].payload["device"]["hostname"], "producer-device");
+
+        // Verify Era 3 event
+        assert_eq!(batch[3].payload["src_endpoint"]["hostname"], "host-era-3");
+
+        // Verify batch & cumulative atomic counters
+        assert_eq!(bstats.entity_sid_stamps, 2);
+        assert_eq!(bstats.entity_sensor_stamps, 1);
+        assert_eq!(bstats.entity_ip_host_stamps, 4);
+        let cumulative = enricher.stats();
+        assert_eq!(cumulative.entity_sid_stamps, 2);
+        assert_eq!(cumulative.entity_sensor_stamps, 1);
+        assert_eq!(cumulative.entity_ip_host_stamps, 4);
+
+        // Strict tenant isolation: tenant-b MUST receive ZERO stamps from tenant-a's directory!
+        let mut rec_b = mk_rec(
+            base + h,
+            json!({
+                "class_uid": 4001,
+                "user": { "uid": "S-1-5-21-100-200-300-1001" },
+                "device": { "uid": "aid-sensor-77" },
+                "src_endpoint": { "ip": "10.42.0.100" }
+            }),
+        );
+        let b_stats = enricher.enrich_record_for_tenant("tenant-b", &mut rec_b, &ed_only_grant);
+        assert_eq!(b_stats.entity_sid_stamps, 0);
+        assert_eq!(b_stats.entity_sensor_stamps, 0);
+        assert_eq!(b_stats.entity_ip_host_stamps, 0);
+        assert!(rec_b.payload["user"].get("name").is_none());
+        assert!(rec_b.payload["device"].get("hostname").is_none());
+        assert!(rec_b.payload["src_endpoint"].get("hostname").is_none());
+
+        // Clear entity directory removes snapshot & provenance immediately.
+        let gen2 = enricher.clear_entity_directory();
+        assert_eq!(gen2, 2);
+        assert!(enricher.entity_directory_snapshot().is_none());
+        assert!(enricher.provenance_for_grant(&ed_only_grant).is_empty());
+    }
+
+    #[test]
+    fn fable_p0_2_stamped_fields_marked_and_excluded_from_ocsfidl1_sidecar_harvest() {
+        use crate::storage::entity_directory::{
+            EntityDirectoryBuilder, IdentityIpIntervalObservation, IdentitySensorObservation,
+            IdentitySidObservation, SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+            ENTITY_DIR_PRIORITY_EDR_DEVICE,
+        };
+        use crate::storage::writer::build_identity_sidecar_for_records;
+        use crate::types::OcsfVersion;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let base = 1_760_000_000_000i64;
+        let mut builder = EntityDirectoryBuilder::new(30);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            segment_id: "seed".into(),
+            tenant_id: "tenant-a".into(),
+            min_event_time_ms: base,
+            max_event_time_ms: base + 60_000,
+            source_type_names: BTreeMap::from([(10u16, "dhcp".into()), (20u16, "edr".into())]),
+            sid_bindings: vec![IdentitySidObservation {
+                sid: "S-1-5-21-100-200-300-1001".into(),
+                username: "stamped_alice".into(),
+                upn: None,
+                email: Some("alice@corp.test".into()),
+                source_type_id: 20,
+                observed_at_ms: base,
+            }],
+            sensor_bindings: vec![IdentitySensorObservation {
+                sensor_id: "sensor-77".into(),
+                hostname: "stamped-sensor-host".into(),
+                fqdn: None,
+                os_name: None,
+                source_type_id: 20,
+                observed_at_ms: base,
+            }],
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 42, 0, 100)),
+                hostname: Some("stamped-ip-host".into()),
+                user: None,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                source_type_id: 10,
+                valid_from_ms: base,
+                valid_to_ms: base + 60_000,
+            }],
+        });
+        let snap = Arc::new(builder.build_snapshot(base + 60_000, 1, "rev-1".into()));
+
+        let enricher = IngestEnricher::new_empty().with_ingest_ip_stamp_enabled(true);
+        enricher.hot_swap_entity_directory(snap);
+        let ed_grant = EnrichmentGrant {
+            ioc_feeds: false,
+            ipinfo_lite: false,
+            prevalence: false,
+            entity_directory: true,
+        };
+
+        let mk_rec = |seq: u64, payload: JsonValue| OcsfRecord {
+            id: crate::types::mint_uuidv8(base + 10_000, 4001, 20, seq),
+            event_time_ms: base + 10_000,
+            ingest_time_ms: base + 10_050,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 20,
+            source_type: "edr".into(),
+            wire_bytes: 256,
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // Record 1: ALL 4 fields stamped by Phase 4 (SID user, SID actor.user, sensor device.hostname, IP src_endpoint.hostname)
+        let rec_all_stamped = mk_rec(
+            1,
+            json!({
+                "class_uid": 4001,
+                "user": { "uid": "S-1-5-21-100-200-300-1001" },
+                "actor": { "user": { "uid": "S-1-5-21-100-200-300-1001", "name": "S-1-5-21-100-200-300-1001" } },
+                "device": { "uid": "sensor-77", "ip": "10.42.0.100" },
+                "src_endpoint": { "ip": "10.42.0.100" }
+            }),
+        );
+        // Record 2: Mixed record — `src_endpoint.hostname` and `user.name` stamped by Phase 4,
+        // while `device.hostname` and `actor.user` are genuinely vendor-supplied!
+        let rec_mixed = mk_rec(
+            2,
+            json!({
+                "class_uid": 4001,
+                "user": { "uid": "S-1-5-21-100-200-300-1001" },
+                "actor": { "user": { "uid": "S-1-5-21-100-200-300-2002", "name": "vendor_bob" } },
+                "device": { "uid": "vendor-sensor-88", "hostname": "vendor-device-host", "ip": "10.42.0.200" },
+                "src_endpoint": { "ip": "10.42.0.100" }
+            }),
+        );
+
+        let mut batch = vec![rec_all_stamped, rec_mixed];
+        enricher.enrich_batch_for_tenant("tenant-a", &mut batch, &ed_grant);
+
+        // 1. Verify `unmapped._nano_ed_stamped` marks all stamped fields on Record 1.
+        let stamped_1: Vec<&str> = batch[0].payload["unmapped"]["_nano_ed_stamped"]
+            .as_array()
+            .expect("unmapped._nano_ed_stamped array")
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        for expected in [
+            "user.name",
+            "actor.user.name",
+            "device.hostname",
+            "src_endpoint.hostname",
+        ] {
+            assert!(
+                stamped_1.contains(&expected),
+                "expected `{expected}` in unmapped._nano_ed_stamped, got {stamped_1:?}"
+            );
+        }
+
+        // 2. Record 1 alone MUST produce ZERO OCSFIDL1 observations (feedback loop broken for ALL 3 mappings!).
+        let sidecar_1 = build_identity_sidecar_for_records("seg-r1", "tenant-a", &batch[0..1]);
+        assert!(
+            sidecar_1.sid_bindings.is_empty(),
+            "stamped user.name/actor.user.name MUST NOT produce SID bindings: {:?}",
+            sidecar_1.sid_bindings
+        );
+        assert!(
+            sidecar_1.sensor_bindings.is_empty(),
+            "stamped device.hostname MUST NOT produce sensor bindings: {:?}",
+            sidecar_1.sensor_bindings
+        );
+        assert!(
+            sidecar_1.ip_intervals.is_empty(),
+            "stamped device/src_endpoint hostnames and user names MUST NOT produce IP intervals: {:?}",
+            sidecar_1.ip_intervals
+        );
+
+        // 3. Mixed Record 2 harvests ONLY genuinely vendor-supplied fields (vendor_bob, vendor-sensor-88, vendor-device-host)
+        //    and NEVER harvests stamped `stamped_alice` or `stamped-ip-host`!
+        let sidecar_2 = build_identity_sidecar_for_records("seg-r2", "tenant-a", &batch[1..2]);
+        assert_eq!(sidecar_2.sid_bindings.len(), 1);
+        assert_eq!(sidecar_2.sid_bindings[0].username, "vendor_bob");
+        assert_eq!(sidecar_2.sensor_bindings.len(), 1);
+        assert_eq!(sidecar_2.sensor_bindings[0].sensor_id, "vendor-sensor-88");
+        assert_eq!(sidecar_2.sensor_bindings[0].hostname, "vendor-device-host");
+        assert!(
+            !sidecar_2
+                .ip_intervals
+                .iter()
+                .any(|iv| iv.hostname.as_deref() == Some("stamped-ip-host")
+                    || iv.user.as_deref() == Some("stamped_alice")),
+            "mixed record MUST NOT harvest stamped hostname/user: {:?}",
+            sidecar_2.ip_intervals
+        );
+        assert!(
+            sidecar_2.ip_intervals.iter().any(|iv| {
+                iv.ip == IpAddr::V4(Ipv4Addr::new(10, 42, 0, 200))
+                    && iv.hostname.as_deref() == Some("vendor-device-host")
+                    && iv.user.as_deref() == Some("vendor_bob")
+            }),
+            "mixed record MUST still harvest genuinely vendor-supplied device IP/host/user: {:?}",
+            sidecar_2.ip_intervals
+        );
+        let _ = ENTITY_DIR_PRIORITY_EDR_DEVICE;
+    }
+}

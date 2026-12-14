@@ -188,12 +188,11 @@ mod rate_limit_tests;
 //
 // Provider request URLs are built from admin-supplied credential fields
 // (Okta `domain`, Workday `report_url`, …). Before we deliver the bound secret
-// (SSWS token / basic auth / signed JWT) we validate the destination so an
-// admin can't point a provider at internal services or cloud metadata
-// (169.254.169.254) and exfiltrate the credential. This is a best-effort guard
-// (resolve-then-check); it does not fully close DNS-rebinding TOCTOU — a
-// connect-time IP re-check via a custom connector would. The accompanying
-// `restricted_redirect_policy` blocks the common redirect-to-IP-literal bypass.
+// (SSWS token / basic auth / signed JWT) we validate the destination AND pin
+// its resolved IP so an admin can't point a provider at internal services or
+// cloud metadata (169.254.169.254) and exfiltrate the credential. Automatic
+// redirects are disabled (`Policy::none()`) so neither hostname redirects nor
+// cross-origin credential forwarding can bypass the SSRF pin.
 
 /// Validate an outbound provider URL AND build a `reqwest` client PINNED to the
 /// validated IP before we deliver credentials to it.
@@ -206,8 +205,10 @@ mod rate_limit_tests;
 /// addresses via `resolve_to_addrs`, closing the DNS-rebinding TOCTOU the old
 /// validate-then-connect flow left open — a rebind can no longer redirect the
 /// bound secret (SSWS token / basic auth / signed JWT) to an internal target.
-/// Redirects use the shared restricted policy. Returns the pinned client and the
-/// parsed URL to dial. `timeout` is per-provider (Workday RaaS needs a long one).
+/// Redirects are unconditionally disabled (`Policy::none()`) so credentials are
+/// never replayed to an unvalidated redirect host. Returns the pinned client
+/// and the parsed URL to dial. `timeout` is per-provider (Workday RaaS needs a
+/// long one).
 pub(crate) async fn guarded_client(
     raw_url: &str,
     timeout: std::time::Duration,
@@ -227,7 +228,7 @@ pub(crate) async fn guarded_client(
             raw_url,
             reqwest::Client::builder()
                 .timeout(timeout)
-                .redirect(restricted_redirect_policy()),
+                .redirect(reqwest::redirect::Policy::none()),
             crate::inputlookup::ProxyPolicy::Environment,
         )
         .await
@@ -241,9 +242,51 @@ pub(crate) async fn guarded_client(
         })
 }
 
-// Identity-sync HTTP clients use the shared SSRF redirect policy (NAN-1369),
-// re-exported here so the per-provider `super::restricted_redirect_policy()`
-// call sites keep resolving.
+/// Perform a GET request for an identity provider following at most 4 redirects,
+/// SSRF-validating and DNS-pinning every hop and stripping custom auth headers
+/// on cross-origin redirects.
+#[allow(dead_code)]
+pub(crate) async fn guarded_get_with_redirects(
+    raw_url: &str,
+    timeout: std::time::Duration,
+    headers: Option<&[(String, String)]>,
+) -> Result<reqwest::Response, SyncError> {
+    let validator = SsrfValidator::new(SsrfConfig {
+        allow_http: false,
+        blocked_domains: vec![
+            "localhost".to_string(),
+            "local".to_string(),
+            "internal".to_string(),
+        ],
+        ..Default::default()
+    });
+
+    validator
+        .get_with_pinned_redirects(
+            raw_url,
+            timeout,
+            crate::inputlookup::ProxyPolicy::Environment,
+            4,
+            headers,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::inputlookup::PinnedFetchError::Ssrf(SsrfError::DnsResolutionFailed(
+                host,
+                msg,
+            )) => SyncError::NetworkError(format!("DNS resolution failed for {host:?}: {msg}")),
+            crate::inputlookup::PinnedFetchError::Ssrf(other) => {
+                SyncError::InvalidCredentials(format!("outbound URL {raw_url:?} rejected: {other}"))
+            }
+            crate::inputlookup::PinnedFetchError::Http(err) => {
+                SyncError::NetworkError(err.to_string())
+            }
+            other => SyncError::NetworkError(other.to_string()),
+        })
+}
+
+// Identity-sync HTTP clients use the fail-closed SSRF redirect policy (`Policy::none()`).
+#[allow(unused_imports)]
 pub(crate) use crate::inputlookup::restricted_redirect_policy;
 
 #[cfg(test)]

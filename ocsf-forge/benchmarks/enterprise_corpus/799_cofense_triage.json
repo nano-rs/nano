@@ -1,0 +1,24 @@
+{
+  "id": "cofense_triage",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Cofense",
+  "description": "Google SecOps [COFENSE_TRIAGE] (SYSLOG + KV (CEF)) — Cofense Triage CEF syslog phishing report categorization events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2005,
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:25:00 cofense-triage.corp.internal CEF:0|Cofense|Triage|1.28|ReportProcessed|Credential Phishing|8|rt=Nov 15 2026 08:25:00 UTC suser=alice@corp.example src=203.0.113.10 cs1=Credential Phishing cs1Label=Category cs2=Invoice_Overdue.html cs2Label=Attachment msg=Subject:Q4 Financial Review act=Quarantined",
+    "<134>Nov 15 08:29:00 cofense-triage.corp.internal CEF:0|Cofense|Triage|1.28|ReportProcessed|BEC Impersonation|7|rt=Nov 15 2026 08:29:00 UTC suser=bob@corp.example src=203.0.113.24 cs1=BEC Impersonation cs1Label=Category cs2=none cs2Label=Attachment msg=Subject:Urgent Wire Transfer Request act=Escalated",
+    "<134>Nov 15 08:33:00 cofense-triage.corp.internal CEF:0|Cofense|Triage|1.28|ReportProcessed|Spam|3|rt=Nov 15 2026 08:33:00 UTC suser=carol@corp.example src=203.0.113.38 cs1=Spam cs1Label=Category cs2=promo.pdf cs2Label=Attachment msg=Subject:Invoice #44210 Overdue act=Archived",
+    "<134>Nov 15 08:37:00 cofense-triage.corp.internal CEF:0|Cofense|Triage|1.28|ReportProcessed|Malicious Attachment|9|rt=Nov 15 2026 08:37:00 UTC suser=dave@corp.example src=203.0.113.52 cs1=Malicious Attachment cs1Label=Category cs2=Statement_Q4.zip cs2Label=Attachment msg=Subject:Updated Benefits Enrollment act=Quarantined",
+    "<134>Nov 15 08:41:00 cofense-triage.corp.internal CEF:0|Cofense|Triage|1.28|ReportProcessed|Benign Simulation|2|rt=Nov 15 2026 08:41:00 UTC suser=eve@corp.example src=192.0.2.15 cs1=Benign Simulation cs1Label=Category cs2=none cs2Label=Attachment msg=Subject:Project Roadmap Sync act=Closed",
+    "<134>Nov 15 08:45:00 cofense-triage.corp.internal CEF:0|Cofense|Triage|1.28|ReportProcessed|Brand Spoofing|7|rt=Nov 15 2026 08:45:00 UTC suser=frank@corp.example src=192.0.2.44 cs1=Brand Spoofing cs1Label=Category cs2=login_link.htm cs2Label=Attachment msg=Subject:Security Patch Notice act=Quarantined",
+    "<134>Nov 15 08:49:00 cofense-triage.corp.internal CEF:0|Cofense|Triage|1.28|ReportProcessed|False Positive|1|rt=Nov 15 2026 08:49:00 UTC suser=grace@corp.example src=198.51.100.88 cs1=False Positive cs1Label=Category cs2=agenda.docx cs2Label=Attachment msg=Subject:Signed Vendor NDA act=Released"
+  ]
+}

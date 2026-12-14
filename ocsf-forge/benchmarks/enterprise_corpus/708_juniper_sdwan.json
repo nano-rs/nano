@@ -1,0 +1,24 @@
+{
+  "id": "juniper_sdwan",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Juniper Software Defined Wide Area Network",
+  "description": "Google SecOps [JUNIPER_SDWAN] (SYSLOG) — Juniper Session Smart Router (128T SD-WAN) session syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 13:30:01 ssr-edge01.corp.internal highway[3102]: 2026-11-15T13:30:01Z router=ssr-edge01 node=node0 tenant=corp-lan service=internet-https action=ALLOW src_ip=10.62.1.18 src_port=51220 dst_ip=198.51.100.44 dst_port=443 proto=TCP peer=dc-hub01 bytes=14280",
+    "<134>Nov 15 13:30:29 ssr-edge01.corp.internal highway[3102]: 2026-11-15T13:30:29Z router=ssr-edge01 node=node0 tenant=corp-lan service=erp-core action=ALLOW src_ip=10.62.1.24 src_port=54102 dst_ip=10.20.8.10 dst_port=8443 proto=TCP peer=dc-hub01 bytes=28410",
+    "<134>Nov 15 13:31:14 ssr-edge01.corp.internal highway[3102]: 2026-11-15T13:31:14Z router=ssr-edge01 node=node0 tenant=guest-wifi service=internal-ssh action=DENY src_ip=10.62.99.15 src_port=49102 dst_ip=10.20.1.10 dst_port=22 proto=TCP peer=local-drop bytes=0",
+    "<134>Nov 15 13:31:48 ssr-edge01.corp.internal highway[3102]: 2026-11-15T13:31:48Z router=ssr-edge01 node=node0 tenant=corp-lan service=corp-dns action=ALLOW src_ip=10.62.2.11 src_port=59011 dst_ip=10.10.0.53 dst_port=53 proto=UDP peer=dc-hub02 bytes=340",
+    "<134>Nov 15 13:32:22 ssr-edge01.corp.internal highway[3102]: 2026-11-15T13:32:22Z router=ssr-edge01 node=node0 tenant=iot-vlan service=external-c2 action=DENY src_ip=10.62.50.19 src_port=52811 dst_ip=192.0.2.144 dst_port=4444 proto=TCP peer=local-drop bytes=0",
+    "<134>Nov 15 13:33:08 ssr-edge01.corp.internal highway[3102]: 2026-11-15T13:33:08Z router=ssr-edge01 node=node0 tenant=corp-lan service=voip-sip action=ALLOW src_ip=10.62.3.14 src_port=5060 dst_ip=10.10.9.10 dst_port=5060 proto=UDP peer=dc-hub01 bytes=4120",
+    "<134>Nov 15 13:33:45 ssr-edge01.corp.internal highway[3102]: 2026-11-15T13:33:45Z router=ssr-edge01 node=node0 tenant=corp-lan service=saas-collab action=ALLOW src_ip=10.62.1.33 src_port=60211 dst_ip=198.51.100.70 dst_port=443 proto=TCP peer=direct-wan bytes=48200"
+  ]
+}

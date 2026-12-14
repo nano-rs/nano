@@ -384,3 +384,26 @@ fn comparison_rhs_does_not_swallow_a_following_and_nan3384() {
         other => panic!("expected piped where query, got {other:?}"),
     }
 }
+
+/// R3-a4-10: Kubernetes label keys under `unmapped.` keep their `/` and `-`, while arithmetic
+/// on unmapped fields (`unmapped.a / 2`, `unmapped.a-1`) is unchanged.
+#[test]
+fn r3_unmapped_kubernetes_label_keys_parse_as_one_field() {
+    use crate::query::{parse_query, Query, SearchExpr};
+    let field_of = |q: &str| match parse_query(q).unwrap_or_else(|e| panic!("{q}: {e:?}")) {
+        Query::Search(SearchExpr::FieldFilter { field, .. }) => field,
+        other => panic!("{q}: {other:?}"),
+    };
+    assert_eq!(
+        field_of("unmapped.kubernetes.labels.app.kubernetes.io/name=nginx"),
+        "unmapped.kubernetes.labels.app.kubernetes.io/name"
+    );
+    assert_eq!(
+        field_of("unmapped.kubernetes.labels.app.kubernetes.io/managed-by=helm"),
+        "unmapped.kubernetes.labels.app.kubernetes.io/managed-by"
+    );
+    assert_eq!(super::super::values::unmapped_segment_len("a-1"), 1);
+    assert_eq!(super::super::values::unmapped_segment_len("a/2"), 1);
+    assert_eq!(super::super::values::unmapped_segment_len("a-unmapped.b"), 1);
+    assert_eq!(super::super::values::unmapped_segment_len("io/name rest"), 7);
+}

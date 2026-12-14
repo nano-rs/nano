@@ -1,0 +1,26 @@
+{
+  "id": "ibm_i",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "IBM-i Operating System",
+  "description": "Google SecOps [IBM_I] (Syslog CEF) — IBM i (AS/400) QAUDJRN security audit journal syslog CEF events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002,
+    3001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 18 13:05:24 ibmi-prod01.corp.internal CEF:0|IBM|IBM i|7.5|PW|Invalid Password Attempt|7|rt=2026-11-18T13:05:24Z dhost=ibmi-prod01.corp.internal src=10.22.5.90 suser=QSECOFR cs1=QZDASOINIT cs1Label=JobName cs2=048219 cs2Label=JobNumber cs3=PW cs3Label=AuditEntryType outcome=Failure msg=Invalid password specified for user profile QSECOFR",
+    "<134>Nov 18 13:13:41 ibmi-prod01.corp.internal CEF:0|IBM|IBM i|7.5|AF|Authority Failure|8|rt=2026-11-18T13:13:41Z dhost=ibmi-prod01.corp.internal src=10.24.3.18 suser=DEVUSR04 cs1=QPADEV0012 cs1Label=JobName cs2=048244 cs2Label=JobNumber cs3=AF cs3Label=AuditEntryType outcome=Failure msg=Not authorized to object PAYROLL/SALARIES (*FILE)",
+    "<134>Nov 18 13:22:05 ibmi-prod01.corp.internal CEF:0|IBM|IBM i|7.5|CP|User Profile Changed|6|rt=2026-11-18T13:22:05Z dhost=ibmi-prod01.corp.internal src=10.10.2.15 suser=SECADM01 cs1=QPADEV0001 cs1Label=JobName cs2=048290 cs2Label=JobNumber cs3=CP cs3Label=AuditEntryType outcome=Success msg=Changed special authorities (*ALLOBJ) on profile SUPPUSR02",
+    "<134>Nov 18 13:30:19 ibmi-prod01.corp.internal CEF:0|IBM|IBM i|7.5|CD|Command String Executed|5|rt=2026-11-18T13:30:19Z dhost=ibmi-prod01.corp.internal src=10.10.2.15 suser=SECADM01 cs1=QPADEV0001 cs1Label=JobName cs2=048291 cs2Label=JobNumber cs3=CD cs3Label=AuditEntryType outcome=Success msg=Executed CL command CHGSYSVAL SYSVAL(QAUDLVL) VALUE(*SECURITY)",
+    "<134>Nov 18 13:38:50 ibmi-prod01.corp.internal CEF:0|IBM|IBM i|7.5|SK|Sockets Connection Accepted|3|rt=2026-11-18T13:38:50Z dhost=ibmi-prod01.corp.internal src=10.30.4.22 suser=SVC_ODBC cs1=QZDASOINIT cs1Label=JobName cs2=048312 cs2Label=JobNumber cs3=SK cs3Label=AuditEntryType outcome=Success msg=TLS ODBC database connection established on port 9471",
+    "<134>Nov 18 13:47:12 ibmi-prod01.corp.internal CEF:0|IBM|IBM i|7.5|CO|Object Created|4|rt=2026-11-18T13:47:12Z dhost=ibmi-prod01.corp.internal src=10.20.4.51 suser=PGMR02 cs1=QINTER cs1Label=JobName cs2=048340 cs2Label=JobNumber cs3=CO cs3Label=AuditEntryType outcome=Success msg=Created program object PRODLIB/ZEXTRACT (*PGM)",
+    "<134>Nov 18 13:55:44 ibmi-prod01.corp.internal CEF:0|IBM|IBM i|7.5|SV|System Value Changed|8|rt=2026-11-18T13:55:44Z dhost=ibmi-prod01.corp.internal src=10.10.2.15 suser=QSECOFR cs1=QCONSOLE cs1Label=JobName cs2=048399 cs2Label=JobNumber cs3=SV cs3Label=AuditEntryType outcome=Success msg=System security level QSECURITY verified at level 40"
+  ]
+}

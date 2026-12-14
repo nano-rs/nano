@@ -1,0 +1,25 @@
+{
+  "id": "cyberark_privilege_cloud",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Cyberark Privilege Cloud",
+  "description": "Google SecOps [CYBERARK_PRIVILEGE_CLOUD] (SYSLOG + KV) — CyberArk Privilege Cloud syslog KV vault credential and session audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3003,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:20:00 pcloud-vault.corp.internal CyberArk: timestamp=\"2026-11-15T09:20:00Z\" act=\"Retrieve password\" suser=\"alice@corp.example\" duser=\"svc_prod_sql\" src=\"198.51.100.11\" dst=\"10.20.1.50\" safe=\"Safe_Prod_DB\" outcome=\"Success\" severity=\"Info\"",
+    "<134>Nov 15 09:23:00 pcloud-vault.corp.internal CyberArk: timestamp=\"2026-11-15T09:23:00Z\" act=\"Logon\" suser=\"bob@corp.example\" duser=\"alice@corp.example\" src=\"198.51.100.12\" dst=\"10.20.1.10\" safe=\"System\" outcome=\"Success\" severity=\"Info\"",
+    "<134>Nov 15 09:26:00 pcloud-vault.corp.internal CyberArk: timestamp=\"2026-11-15T09:26:00Z\" act=\"PSM Connect\" suser=\"carol@corp.example\" duser=\"root\" src=\"198.51.100.13\" dst=\"10.20.2.15\" safe=\"Safe_Linux_Prod\" outcome=\"Success\" severity=\"Medium\"",
+    "<134>Nov 15 09:29:00 pcloud-vault.corp.internal CyberArk: timestamp=\"2026-11-15T09:29:00Z\" act=\"Change password\" suser=\"dave@corp.example\" duser=\"svc_backup\" src=\"198.51.100.14\" dst=\"10.20.1.55\" safe=\"Safe_Infra\" outcome=\"Success\" severity=\"Info\"",
+    "<134>Nov 15 09:32:00 pcloud-vault.corp.internal CyberArk: timestamp=\"2026-11-15T09:32:00Z\" act=\"Retrieve password\" suser=\"eve@corp.example\" duser=\"Administrator\" src=\"198.51.100.15\" dst=\"10.10.0.10\" safe=\"Safe_Domain_Admin\" outcome=\"Denied\" severity=\"High\"",
+    "<134>Nov 15 09:35:00 pcloud-vault.corp.internal CyberArk: timestamp=\"2026-11-15T09:35:00Z\" act=\"Add Safe Member\" suser=\"frank@corp.example\" duser=\"carol@corp.example\" src=\"198.51.100.16\" dst=\"10.20.1.10\" safe=\"Safe_SecOps\" outcome=\"Success\" severity=\"Medium\"",
+    "<134>Nov 15 09:38:00 pcloud-vault.corp.internal CyberArk: timestamp=\"2026-11-15T09:38:00Z\" act=\"Logoff\" suser=\"grace@corp.example\" duser=\"grace@corp.example\" src=\"198.51.100.17\" dst=\"10.20.1.10\" safe=\"System\" outcome=\"Success\" severity=\"Info\""
+  ]
+}

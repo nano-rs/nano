@@ -65,6 +65,22 @@ const TIME_RANGE_PRESETS: { label: string; seconds: number }[] = [
   { label: 'Last 30 days', seconds: 2592000 },
 ];
 
+export function formatCustomTimeRangeLabel(seconds: number): string {
+  if (seconds % 86400 === 0) {
+    const days = seconds / 86400;
+    return `Custom (${days} day${days === 1 ? '' : 's'})`;
+  }
+  if (seconds % 3600 === 0) {
+    const hours = seconds / 3600;
+    return `Custom (${hours} hour${hours === 1 ? '' : 's'})`;
+  }
+  if (seconds % 60 === 0) {
+    const mins = seconds / 60;
+    return `Custom (${mins} minute${mins === 1 ? '' : 's'})`;
+  }
+  return `Custom (${seconds}s)`;
+}
+
 const CRON_PRESETS: { label: string; expr: string }[] = [
   { label: 'Every hour', expr: '0 * * * *' },
   { label: 'Daily 08:00', expr: '0 8 * * *' },
@@ -111,6 +127,16 @@ export function ScheduleReportDialog({
   }, [open, editing, preset]);
 
   const dashboardName = editing ? undefined : preset.dashboard_name;
+
+  const timeRangeOptions = useMemo(() => {
+    if (TIME_RANGE_PRESETS.some((p) => p.seconds === timeRange)) {
+      return TIME_RANGE_PRESETS;
+    }
+    return [
+      ...TIME_RANGE_PRESETS,
+      { label: formatCustomTimeRangeLabel(timeRange), seconds: timeRange },
+    ].sort((a, b) => a.seconds - b.seconds);
+  }, [timeRange]);
 
   const canSubmit = useMemo(() => {
     if (!name.trim()) return false;
@@ -239,7 +265,7 @@ export function ScheduleReportDialog({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {TIME_RANGE_PRESETS.map((p) => (
+                {timeRangeOptions.map((p) => (
                   <SelectItem key={p.seconds} value={String(p.seconds)} className="text-[12px]">
                     {p.label}
                   </SelectItem>

@@ -15,6 +15,7 @@ fn backlog(overdue: i64, oldest_secs: i64) -> AuditOutboxStats {
         last_error_at: None,
         recorded_24h: overdue,
         deferred_24h: overdue,
+        dead_lettered: 0,
     }
 }
 

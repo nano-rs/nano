@@ -1,0 +1,23 @@
+{
+  "id": "vectra_detect",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Vectra Detect",
+  "description": "Google SecOps [VECTRA_DETECT] (JSON + SYSLOG + CEF) — Vectra Cognito Detect NDR AI detection CEF over syslog events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:45:01 vectra-brain01.corp.internal CEF:0|Vectra Networks|X Series|8.5|Hidden HTTPS Tunnel|Command & Control|8|rt=Nov 15 2026 23:45:01 shost=wkstn-fin-11.corp.internal src=10.14.3.52 dst=198.51.100.198 dpt=443 proto=TCP cs1Label=ThreatScore cs1=82 cs2Label=CertaintyScore cs2=76 cs3Label=Category cs3=COMMAND & CONTROL act=Alert",
+    "<134>Nov 15 23:45:29 vectra-brain01.corp.internal CEF:0|Vectra Networks|X Series|8.5|Kerberos Brute Force|Lateral Movement|9|rt=Nov 15 2026 23:45:29 shost=wkstn-dev-04.corp.internal src=10.14.9.18 dst=10.10.0.10 dpt=88 proto=TCP cs1Label=ThreatScore cs1=88 cs2Label=CertaintyScore cs2=91 cs3Label=Category cs3=LATERAL MOVEMENT act=Alert",
+    "<134>Nov 15 23:46:14 vectra-brain01.corp.internal CEF:0|Vectra Networks|X Series|8.5|SMB Account Scan|Reconnaissance|7|rt=Nov 15 2026 23:46:14 shost=wkstn-sales-12.corp.internal src=10.14.6.32 dst=10.10.2.15 dpt=445 proto=TCP cs1Label=ThreatScore cs1=74 cs2Label=CertaintyScore cs2=80 cs3Label=Category cs3=RECONNAISSANCE act=Alert",
+    "<134>Nov 15 23:46:48 vectra-brain01.corp.internal CEF:0|Vectra Networks|X Series|8.5|External Remote Access|Command & Control|6|rt=Nov 15 2026 23:46:48 shost=wkstn-hr-08.corp.internal src=10.14.5.31 dst=192.0.2.144 dpt=443 proto=TCP cs1Label=ThreatScore cs1=65 cs2Label=CertaintyScore cs2=72 cs3Label=Category cs3=COMMAND & CONTROL act=Alert",
+    "<134>Nov 15 23:47:22 vectra-brain01.corp.internal CEF:0|Vectra Networks|X Series|8.5|Smash and Grab Exfiltration|Exfiltration|9|rt=Nov 15 2026 23:47:22 shost=srv-file-01.corp.internal src=10.20.4.10 dst=198.51.100.180 dpt=443 proto=TCP cs1Label=ThreatScore cs1=92 cs2Label=CertaintyScore cs2=85 cs3Label=Category cs3=EXFILTRATION act=Alert",
+    "<134>Nov 15 23:48:08 vectra-brain01.corp.internal CEF:0|Vectra Networks|X Series|8.5|Automated Replication|Lateral Movement|8|rt=Nov 15 2026 23:48:08 shost=wkstn-eng-14.corp.internal src=10.14.4.18 dst=10.20.2.15 dpt=445 proto=TCP cs1Label=ThreatScore cs1=84 cs2Label=CertaintyScore cs2=82 cs3Label=Category cs3=LATERAL MOVEMENT act=Alert",
+    "<134>Nov 15 23:48:45 vectra-brain01.corp.internal CEF:0|Vectra Networks|X Series|8.5|Suspicious LDAP Query|Reconnaissance|7|rt=Nov 15 2026 23:48:45 shost=wkstn-mkt-04.corp.internal src=10.14.8.15 dst=10.10.0.10 dpt=389 proto=TCP cs1Label=ThreatScore cs1=71 cs2Label=CertaintyScore cs2=78 cs3Label=Category cs3=RECONNAISSANCE act=Alert"
+  ]
+}

@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!--
+  Agent Lane gate upstream (enterprise, NAN-5880). Static: every enterprise
+  ClickHouse node (single host and role split) carries exactly this listener.
+
+  A plain HTTP listener bound to LOOPBACK ONLY. The only client is the Agent
+  Lane gate (`nanosiem-api agentlane-gate` mode), which shares this server's
+  network namespace (Compose: the clickhouse-netns holder; role split: the
+  host network; Helm: the pod) and forwards approved Agent Lane token
+  requests here. Nothing outside the namespace can reach 127.0.0.1, and the
+  public Agent Lane port belongs to the gate, never to ClickHouse.
+
+  Never add a <tls> layer, a non-loopback <host>, or auth_use_forwarded_address
+  (the Agent Lane release gate refuses all three).
+-->
+<clickhouse>
+    <protocols>
+        <agentlane_gate>
+            <type>http</type>
+            <host>127.0.0.1</host>
+            <port>18444</port>
+            <description>Agent Lane gate upstream (loopback only)</description>
+        </agentlane_gate>
+    </protocols>
+</clickhouse>

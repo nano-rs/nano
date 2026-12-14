@@ -39,8 +39,12 @@ export class AccessControlApi {
   ) {}
 
   // User management
-  async listUsers(): Promise<UserListResponse> {
-    return this.request('/api/users');
+  async listUsers(params?: { limit?: number; offset?: number }): Promise<UserListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+    const suffix = qs.toString();
+    return this.request(`/api/users${suffix ? `?${suffix}` : ''}`);
   }
 
   async getUser(id: string): Promise<UserDetail> {
@@ -211,8 +215,12 @@ export class AccessControlApi {
   }
 
   // Session management
-  async listAllSessions(): Promise<SessionListResponse> {
-    return this.request('/api/sessions');
+  async listAllSessions(params?: { limit?: number; offset?: number }): Promise<SessionListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+    const suffix = qs.toString();
+    return this.request(`/api/sessions${suffix ? `?${suffix}` : ''}`);
   }
 
   async listMySessions(): Promise<SessionListResponse> {

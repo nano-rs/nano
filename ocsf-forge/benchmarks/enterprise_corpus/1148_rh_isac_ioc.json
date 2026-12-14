@@ -1,0 +1,24 @@
+{
+  "id": "rh_isac_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "RH-ISAC",
+  "description": "Google SecOps [RH_ISAC_IOC] (JSON) — RH-ISAC Retail and Hospitality threat intelligence indicator JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"indicator_id\":\"0f98a6e5-91fe-48a2-af4e-28a1c0875f55\",\"published_at\":\"2026-11-15T18:00:05Z\",\"indicator_type\":\"ipv4\",\"indicator_value\":\"192.0.2.201\",\"tlp\":\"TLP:AMBER\",\"confidence\":90,\"severity\":\"HIGH\",\"threat_category\":\"POS_MALWARE_C2\",\"sector\":\"Retail & Hospitality\",\"title\":\"RH-ISAC POS_MALWARE_C2: 192.0.2.201\",\"tags\":[\"rh-isac\",\"pos_malware_c2\"],\"description\":\"Retail e-commerce skimmer exfiltration endpoint\"}",
+    "{\"indicator_id\":\"d97f1914-75c6-47c7-a32f-442aa52fc184\",\"published_at\":\"2026-11-16T18:14:18Z\",\"indicator_type\":\"domain\",\"indicator_value\":\"cdn-sync-update.bad.example\",\"tlp\":\"TLP:AMBER\",\"confidence\":88,\"severity\":\"HIGH\",\"threat_category\":\"MAGE_CART\",\"sector\":\"Retail & Hospitality\",\"title\":\"RH-ISAC MAGE_CART: cdn-sync-update.bad.example\",\"tags\":[\"rh-isac\",\"mage_cart\"],\"description\":\"Payment card JavaScript skimmer domain\"}",
+    "{\"indicator_id\":\"c928b923-f17f-475f-ac19-37aa64b5feea\",\"published_at\":\"2026-11-17T18:28:31Z\",\"indicator_type\":\"sha256\",\"indicator_value\":\"627f94c792e3e648c9d804445bfef545648fb8bb01affde853fd4e902e36efe6\",\"tlp\":\"TLP:GREEN\",\"confidence\":94,\"severity\":\"CRITICAL\",\"threat_category\":\"RANSOMWARE\",\"sector\":\"Retail & Hospitality\",\"title\":\"RH-ISAC RANSOMWARE: 627f94c792e3e648c9d804445bfef545\",\"tags\":[\"rh-isac\",\"ransomware\"],\"description\":\"Hospitality sector ransomware binary\"}",
+    "{\"indicator_id\":\"098a9538-9d16-4f8f-a6ce-d1cd07431b2c\",\"published_at\":\"2026-11-18T18:42:44Z\",\"indicator_type\":\"url\",\"indicator_value\":\"https://login-verify-sso.bad.example/loyalty/auth\",\"tlp\":\"TLP:AMBER\",\"confidence\":85,\"severity\":\"HIGH\",\"threat_category\":\"CREDENTIAL_STUFFING\",\"sector\":\"Retail & Hospitality\",\"title\":\"RH-ISAC CREDENTIAL_STUFFING: https://login-verify-sso.bad.exa\",\"tags\":[\"rh-isac\",\"credential_stuffing\"],\"description\":\"Loyalty account takeover phishing page\"}",
+    "{\"indicator_id\":\"e7f6c822-aff4-44d0-acbc-f9766995cb68\",\"published_at\":\"2026-11-19T18:56:57Z\",\"indicator_type\":\"ipv4\",\"indicator_value\":\"192.0.2.219\",\"tlp\":\"TLP:GREEN\",\"confidence\":79,\"severity\":\"MEDIUM\",\"threat_category\":\"ATO_BOT\",\"sector\":\"Retail & Hospitality\",\"title\":\"RH-ISAC ATO_BOT: 192.0.2.219\",\"tags\":[\"rh-isac\",\"ato_bot\"],\"description\":\"Automated loyalty points fraud proxy node\"}",
+    "{\"indicator_id\":\"51ceac36-de81-4f5a-a7b7-ef9a20899b56\",\"published_at\":\"2026-11-15T18:11:11Z\",\"indicator_type\":\"domain\",\"indicator_value\":\"invoice-download.bad.example\",\"tlp\":\"TLP:AMBER\",\"confidence\":91,\"severity\":\"HIGH\",\"threat_category\":\"BEC_SPOOF\",\"sector\":\"Retail & Hospitality\",\"title\":\"RH-ISAC BEC_SPOOF: invoice-download.bad.example\",\"tags\":[\"rh-isac\",\"bec_spoof\"],\"description\":\"Vendor invoice fraud lookalike domain\"}",
+    "{\"indicator_id\":\"8dc2aa28-f10a-4035-a512-582c3c2a6ada\",\"published_at\":\"2026-11-16T18:25:24Z\",\"indicator_type\":\"sha256\",\"indicator_value\":\"bf626a22e60724a1980aa140e56433c112791534c2bee8be6de617d75e895f71\",\"tlp\":\"TLP:AMBER\",\"confidence\":92,\"severity\":\"HIGH\",\"threat_category\":\"INFOSTEALER\",\"sector\":\"Retail & Hospitality\",\"title\":\"RH-ISAC INFOSTEALER: bf626a22e60724a1980aa140e56433c1\",\"tags\":[\"rh-isac\",\"infostealer\"],\"description\":\"Session token stealer targeting retail portals\"}"
+  ]
+}

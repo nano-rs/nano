@@ -1,0 +1,23 @@
+{
+  "id": "oracle_unified_audit_cef",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Oracle Unified Audit",
+  "description": "Enterprise databases storage mainframe ot telemetry (CEF) for Oracle Unified Audit [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 avdf-01 CEF:0|Oracle|Audit Vault and Database Firewall|20.9|SELECT|Database Query Audit|4|rt=Nov 28 2026 14:22:01 src=10.20.3.12 spt=47210 dst=10.20.9.30 dpt=1521 proto=TCP suser=SVC_APP duser=SVC_APP cs1Label=DBName cs1=ORCLPROD cs2Label=ActionName cs2=SELECT cs3Label=SQLText cs3=SELECT ORDER_ID, TOTAL FROM FIN.ORDERS WHERE ROWNUM <= 100 act=Success",
+    "<132>Nov 28 14:22:05 avdf-01 CEF:0|Oracle|Audit Vault and Database Firewall|20.9|LOGON|Database Logon Failure|7|rt=Nov 28 2026 14:22:05 src=203.0.113.77 spt=44100 dst=10.20.9.30 dpt=1521 proto=TCP suser=SYS duser=SYS cs1Label=DBName cs1=ORCLPROD cs2Label=ActionName cs2=LOGON cs3Label=ErrorCode cs3=ORA-01017 act=Failure",
+    "<132>Nov 28 14:22:10 avdf-01 CEF:0|Oracle|Audit Vault and Database Firewall|20.9|GRANT|Privilege Escalation Audit|8|rt=Nov 28 2026 14:22:10 src=10.20.1.15 spt=51422 dst=10.20.9.30 dpt=1521 proto=TCP suser=ALICE duser=AUDITOR cs1Label=DBName cs1=ORCLPROD cs2Label=ActionName cs2=GRANT cs3Label=SQLText cs3=GRANT DBA TO AUDITOR act=Success",
+    "<132>Nov 28 14:22:15 avdf-01 CEF:0|Oracle|Audit Vault and Database Firewall|20.9|SELECT|Blocked Unauthorized Bulk Export|9|rt=Nov 28 2026 14:22:15 src=10.20.8.41 spt=50100 dst=10.20.9.30 dpt=1521 proto=TCP suser=EVE duser=EVE cs1Label=DBName cs1=ORCLPROD cs2Label=ActionName cs2=SELECT cs3Label=SQLText cs3=SELECT SSN, DOB FROM HR.EMPLOYEES act=Blocked",
+    "<134>Nov 28 14:22:20 avdf-01 CEF:0|Oracle|Audit Vault and Database Firewall|20.9|ALTER USER|User Account Modified|6|rt=Nov 28 2026 14:22:20 src=10.20.0.5 spt=54120 dst=10.20.9.30 dpt=1521 proto=TCP suser=SECADMIN duser=EVE cs1Label=DBName cs1=ORCLPROD cs2Label=ActionName cs2=ALTER USER cs3Label=SQLText cs3=ALTER USER EVE ACCOUNT LOCK act=Success",
+    "<134>Nov 28 14:22:25 avdf-01 CEF:0|Oracle|Audit Vault and Database Firewall|20.9|DROP TABLE|Schema Modification Blocked|9|rt=Nov 28 2026 14:22:25 src=10.20.1.16 spt=51499 dst=10.20.9.30 dpt=1521 proto=TCP suser=BOB duser=BOB cs1Label=DBName cs1=ORCLPROD cs2Label=ActionName cs2=DROP TABLE cs3Label=SQLText cs3=DROP TABLE FIN.AUDIT_TRAIL act=Blocked",
+    "<134>Nov 28 14:22:30 avdf-01 CEF:0|Oracle|Audit Vault and Database Firewall|20.9|LOGOFF|Database Session Ended|2|rt=Nov 28 2026 14:22:30 src=10.20.3.12 spt=47210 dst=10.20.9.30 dpt=1521 proto=TCP suser=SVC_APP duser=SVC_APP cs1Label=DBName cs1=ORCLPROD cs2Label=ActionName cs2=LOGOFF cs3Label=SQLText cs3=LOGOFF act=Success"
+  ]
+}

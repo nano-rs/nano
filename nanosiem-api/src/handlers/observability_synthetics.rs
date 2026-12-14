@@ -36,9 +36,9 @@ use nanosiem_core::observability::{
     SYNTHETIC_CHECK_TYPES, SYNTHETIC_MAX_INTERVAL_SECS, SYNTHETIC_MIN_INTERVAL_SECS, SyntheticCheck,
     SyntheticCheckRepository, SyntheticCheckRepositoryError,
 };
+use nanosiem_core::inputlookup::{SsrfConfig, SsrfError, SsrfValidator};
 use nanosiem_core::query::TimeRange;
 use nanosiem_core::typeid::TypeIdParam;
-use nanosiem_core::webhooks::WebhookService;
 
 const NAME_MAX_LEN: usize = 200;
 const TARGET_URL_MAX_LEN: usize = 2048;
@@ -295,6 +295,38 @@ pub async fn list_synthetics(
     let defs = repo.list().await.map_err(map_repo_err)?;
 
     let time_range = summary_time_range();
+
+    // NAN-6081 / Carbon-28 P1-6: Zero-ClickHouse path on `nanostore` OCSF `source_type = "synthetics"`
+    // events, scoped by caller tenant & viewer RBAC scope.
+    if let Some(ref nano) = state.nano_ocsf {
+        let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+        let scope = auth.effective_viewer_scope();
+        let (summaries, mut histories) =
+            fetch_nanostore_synthetics_data(&scoped_nano, &time_range, HISTORY_LIMIT, &scope)
+                .await?;
+        let mut checks = Vec::with_capacity(defs.len());
+        for def in defs {
+            let key = def.id.to_string();
+            let (has_runs, uptime_pct, p50_latency_ms) = match summaries.get(&key) {
+                Some(s) => (
+                    true,
+                    s.get("uptime_pct").and_then(|v| v.as_f64()),
+                    s.get("p50_latency_ms").and_then(|v| v.as_f64()),
+                ),
+                None => (false, None, None),
+            };
+            let history = histories.remove(&key).unwrap_or_default();
+            checks.push(Check {
+                definition: def,
+                has_runs,
+                uptime_pct,
+                p50_latency_ms,
+                history,
+            });
+        }
+        return Ok(Json(ListChecksResponse { checks }));
+    }
+
     let summaries = state
         .user_search_service
         .observability_synthetics_summary(&time_range)
@@ -310,6 +342,36 @@ pub async fn list_synthetics(
     }
 
     Ok(Json(ListChecksResponse { checks }))
+}
+
+/// Validate a synthetic check's target URL against SSRF targets before persistence.
+///
+/// Rejects invalid schemes, loopback/private/link-local/metadata IP literals, blocked
+/// internal domains (`.local`, `.internal`, `localhost`, cloud metadata hostnames), and
+/// hostnames that currently resolve to a blocked/private IP.
+///
+/// Deliberately ALLOWS `SsrfError::DnsResolutionFailed` (NXDOMAIN / temporary DNS outage)
+/// at save time so operators can configure checks for domains not yet stood up or edit
+/// checks during a DNS outage; probe-time `validate_and_resolve` still enforces full
+/// DNS + IP SSRF pinning before any outbound HTTP connection is made.
+async fn validate_synthetic_target_url(target_url: &str) -> Result<(), ApiError> {
+    let validator = SsrfValidator::new(SsrfConfig {
+        allow_http: true,
+        blocked_domains: vec![
+            "localhost".to_string(),
+            "local".to_string(),
+            "internal".to_string(),
+            "svc".to_string(),
+            "cluster.local".to_string(),
+        ],
+        ..Default::default()
+    });
+    match validator.validate_with_dns(target_url).await {
+        Ok(_) | Err(SsrfError::DnsResolutionFailed(_, _)) => Ok(()),
+        Err(e) => Err(ApiError::BadRequest(format!(
+            "Synthetic target URL rejected: {e}"
+        ))),
+    }
 }
 
 /// Create a new synthetic check.
@@ -334,13 +396,9 @@ pub async fn create_synthetic(
 
     let v = req.validate()?;
     // NAN-1759: reject SSRF targets (loopback, link-local, cloud-metadata, and
-    // alternate IP encodings) before persistence, matching the webhook surface's
-    // shared validator. The synthetics runner also validates at fire time (defense
-    // in depth), but a persisted internal URL is itself a leak — it is readable by
-    // any `search:view` principal via the list/get endpoints.
-    WebhookService::validate_url(&v.target_url)
-        .await
-        .map_err(ApiError::BadRequest)?;
+    // alternate IP encodings) before persistence, while allowing not-yet-resolving
+    // domains (probe-time `validate_and_resolve` enforces full DNS+IP pinning).
+    validate_synthetic_target_url(&v.target_url).await?;
 
     let repo = SyntheticCheckRepository::new(state.pool.clone());
 
@@ -405,14 +463,15 @@ pub async fn update_synthetic(
     // other columns or fail validation. (NAN-1537 contract fix.)
     let existing = repo.get(*id).await.map_err(map_repo_err)?;
     // Only re-run the SSRF check when the URL is actually being changed, so a
-    // pause/resume toggle (a body of just `{ "enabled": … }`) on an existing
-    // check isn't blocked by it (NAN-1759). A newly-supplied URL is validated.
-    let url_changed = req.target_url.is_some();
+    // pause/resume toggle or interval/timeout edit on an existing check isn't
+    // blocked by it (NAN-1759). A newly-supplied URL is validated.
+    let url_changed = req
+        .target_url
+        .as_deref()
+        .is_some_and(|u| u.trim() != existing.target_url.trim());
     let v = req.merge_onto(&existing).validate()?;
     if url_changed {
-        WebhookService::validate_url(&v.target_url)
-            .await
-            .map_err(ApiError::BadRequest)?;
+        validate_synthetic_target_url(&v.target_url).await?;
     }
 
     let def = repo
@@ -467,6 +526,31 @@ pub async fn delete_synthetic(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Fetch per-check uptime summaries and last-`history_limit` chronological run history
+/// directly from `nanostore` OCSF `metadata.log_source = "synthetics"` events (with
+/// `source_type = "synthetics"` compatibility and NO 10,000-row fleet truncation cap).
+pub(crate) async fn fetch_nanostore_synthetics_data(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    time_range: &TimeRange,
+    history_limit: u32,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<
+    (
+        std::collections::HashMap<String, serde_json::Value>,
+        std::collections::HashMap<String, Vec<serde_json::Value>>,
+    ),
+    ApiError,
+> {
+    nano.query_synthetics_summary_and_history(time_range, history_limit, scope)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "nanostore synthetics query failed");
+            ApiError::InternalError(
+                "Failed to query synthetic-check results from nanostore".to_string(),
+            )
+        })
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(list_synthetics, create_synthetic, update_synthetic, delete_synthetic),
@@ -502,5 +586,267 @@ mod tests {
             "#/components/schemas/ListChecksResponse",
             "the read endpoint remains the explicitly enriched surface"
         );
+    }
+
+    #[tokio::test]
+    async fn nanostore_synthetics_computes_uptime_p50_and_chronological_history() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("nano_synthetics_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let check_id = uuid::Uuid::now_v7().to_string();
+        let make = |ts: chrono::DateTime<Utc>, success: bool, latency_ms: f64, rand: u64| {
+            let ts_ms = ts.timestamp_millis();
+            let payload = serde_json::json!({
+                "class_uid": 4002,
+                "status_id": if success { 1 } else { 2 },
+                "time": ts_ms,
+                "duration": latency_ms as i64,
+                "message": "synthetic probe",
+                "unmapped": {
+                    "synthetic_check_id": check_id,
+                    "success": success,
+                    "latency_ms": latency_ms
+                }
+            });
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms, 4002, 1, rand),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms + 5,
+                class_uid: 4002,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: deterministic_source_type_id("synthetics"),
+                source_type: "synthetics".to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let t1 = now - Duration::minutes(15);
+        let t2 = now - Duration::minutes(10);
+        let t3 = now - Duration::minutes(5);
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("synth.seg"),
+            vec![
+                make(t2, false, 50.0, 2),
+                make(t1, true, 10.0, 1),
+                make(t3, true, 30.0, 3),
+            ],
+            WriterConfig {
+                segment_id: "synth".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "synth.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRange {
+            start: now - Duration::hours(1),
+            end: now + Duration::minutes(1),
+        };
+        let (summaries, histories) = fetch_nanostore_synthetics_data(
+            &nano,
+            &tr,
+            2,
+            &nanosiem_core::auth::ScopeSet::unrestricted(),
+        )
+            .await
+            .expect("query nanostore synthetics");
+
+        let summary = summaries.get(&check_id).expect("summary present");
+        let uptime = summary["uptime_pct"].as_f64().unwrap();
+        assert!((uptime - (200.0 / 3.0)).abs() < 0.01, "got uptime={uptime}");
+        assert_eq!(summary["p50_latency_ms"].as_f64(), Some(30.0));
+
+        let hist = histories.get(&check_id).expect("history present");
+        assert_eq!(hist.len(), 2, "history capped at history_limit=2");
+        assert_eq!(hist[0]["success"].as_bool(), Some(false));
+        assert_eq!(hist[1]["success"].as_bool(), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rc16_nanostore_synthetics_does_not_truncate_at_10k_rows_and_reads_metadata_log_source() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("nano_synth_10k_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let check_a = uuid::Uuid::now_v7().to_string();
+        let check_b = uuid::Uuid::now_v7().to_string();
+
+        // Write 10,500 probe events (exceeds old 10,000 fleet limit!):
+        // - First 500 oldest rows belong to `check_a` with 100% failure (success=false).
+        // - Next 10,000 newer rows belong to `check_b` with 100% success (success=true).
+        // Under the old 10,000-row fleet cap sorted DESC, `check_a` was completely dropped!
+        let mut seg1_recs = Vec::with_capacity(500);
+        for i in 0..500i64 {
+            let ts_ms = (now - Duration::days(6) + Duration::seconds(i * 60)).timestamp_millis();
+            let payload = serde_json::json!({
+                "class_uid": 4002,
+                "status_id": 2,
+                "time": ts_ms,
+                "duration": 120,
+                "metadata": { "version": "1.10.0", "log_source": "synthetics" },
+                "unmapped": {
+                    "synthetic_check_id": check_a,
+                    "success": false,
+                    "latency_ms": 120.0
+                }
+            });
+            seg1_recs.push(OcsfRecord {
+                id: mint_uuidv8(ts_ms, 4002, 1, i as u64 + 1),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms + 1,
+                class_uid: 4002,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: deterministic_source_type_id("synthetics"),
+                source_type: "synthetics".to_string(),
+                wire_bytes: 128,
+                payload,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+        let mut seg2_recs = Vec::with_capacity(10_000);
+        for i in 0..10_000i64 {
+            let ts_ms = (now - Duration::days(3) + Duration::seconds(i * 20)).timestamp_millis();
+            let payload = serde_json::json!({
+                "class_uid": 4002,
+                "status_id": 1,
+                "time": ts_ms,
+                "duration": 25,
+                "metadata": { "version": "1.10.0", "log_source": "synthetics" },
+                "unmapped": {
+                    "synthetic_check_id": check_b,
+                    "success": true,
+                    "latency_ms": 25.0
+                }
+            });
+            seg2_recs.push(OcsfRecord {
+                id: mint_uuidv8(ts_ms, 4002, 1, 10_000 + i as u64),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms + 1,
+                class_uid: 4002,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: deterministic_source_type_id("synthetics"),
+                source_type: "synthetics".to_string(),
+                wire_bytes: 128,
+                payload,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta1, _) = write_segment_atomic_with_sidecar(
+            &dir.join("synth_a.seg"),
+            seg1_recs,
+            WriterConfig {
+                segment_id: "synth_a".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta1, "synth_a.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+        let (meta2, _) = write_segment_atomic_with_sidecar(
+            &dir.join("synth_b.seg"),
+            seg2_recs,
+            WriterConfig {
+                segment_id: "synth_b".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta2, "synth_b.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRange {
+            start: now - Duration::days(7),
+            end: now + Duration::minutes(1),
+        };
+        let (summaries, histories) = fetch_nanostore_synthetics_data(
+            &nano,
+            &tr,
+            5,
+            &nanosiem_core::auth::ScopeSet::unrestricted(),
+        )
+        .await
+        .expect("uncapped nanostore synthetics query");
+
+        let sum_a = summaries.get(&check_a).expect("check_a beyond 10k rows must NOT be dropped");
+        assert_eq!(sum_a["uptime_pct"].as_f64(), Some(0.0));
+        assert_eq!(sum_a["p50_latency_ms"].as_f64(), Some(120.0));
+        assert_eq!(histories.get(&check_a).unwrap().len(), 5);
+
+        let sum_b = summaries.get(&check_b).expect("check_b present");
+        assert_eq!(sum_b["uptime_pct"].as_f64(), Some(100.0));
+        assert_eq!(sum_b["p50_latency_ms"].as_f64(), Some(25.0));
+        assert_eq!(histories.get(&check_b).unwrap().len(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn validate_synthetic_target_url_allows_nxdomain_and_blocks_ssrf_targets() {
+        // Non-existent domain (RFC 6761 `.invalid`) MUST be accepted at save time so
+        // operators can pre-configure checks before DNS/service standup or edit checks
+        // during a DNS outage; probe-time `validate_and_resolve` still pins IPs.
+        validate_synthetic_target_url("https://not-yet-stood-up.nanosiem-synth-test.invalid/health")
+            .await
+            .expect("non-existent domain should be allowed at synthetic save time");
+
+        for blocked in [
+            "http://127.0.0.1:8080/health",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/health",
+            "http://localhost/health",
+            "http://service.internal/health",
+            "file:///etc/passwd",
+        ] {
+            let err = validate_synthetic_target_url(blocked)
+                .await
+                .expect_err(&format!("SSRF target {blocked} must be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Synthetic target URL rejected"),
+                "expected synthetic-specific error for {blocked}, got: {msg}"
+            );
+        }
     }
 }

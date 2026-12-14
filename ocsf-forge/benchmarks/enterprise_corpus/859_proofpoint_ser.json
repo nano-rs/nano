@@ -1,0 +1,24 @@
+{
+  "id": "proofpoint_ser",
+  "category": "gsec_w7_email_sec",
+  "vendor": "ProofPoint Secure Email Relay",
+  "description": "Google SecOps [PROOFPOINT_SER] (JSON) — Proofpoint Secure Email Relay JSON outbound mail delivery logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T10:50:00Z\",\"guid\":\"ser-7001\",\"event_type\":\"delivery\",\"source_ip\":\"10.10.5.15\",\"destination_ip\":\"203.0.113.10\",\"mail_from\":\"alice@corp.example\",\"rcpt_to\":\"partner@vendor-co.example\",\"subject\":\"Q4 Financial Review\",\"tls_version\":\"TLSv1.3\",\"dkim_signed\":true,\"status\":\"delivered\",\"smtp_code\":250}",
+    "{\"timestamp\":\"2026-11-15T10:53:00Z\",\"guid\":\"ser-7002\",\"event_type\":\"delivery\",\"source_ip\":\"10.10.5.16\",\"destination_ip\":\"203.0.113.24\",\"mail_from\":\"bob@corp.example\",\"rcpt_to\":\"ceo-urgent@spoof-mail.example\",\"subject\":\"Urgent Wire Transfer Request\",\"tls_version\":\"TLSv1.3\",\"dkim_signed\":true,\"status\":\"deferred\",\"smtp_code\":421}",
+    "{\"timestamp\":\"2026-11-15T10:56:00Z\",\"guid\":\"ser-7003\",\"event_type\":\"delivery\",\"source_ip\":\"10.10.5.17\",\"destination_ip\":\"203.0.113.38\",\"mail_from\":\"carol@corp.example\",\"rcpt_to\":\"billing@invoice-portal.example\",\"subject\":\"Invoice #44210 Overdue\",\"tls_version\":\"TLSv1.3\",\"dkim_signed\":true,\"status\":\"bounced\",\"smtp_code\":550}",
+    "{\"timestamp\":\"2026-11-15T10:59:00Z\",\"guid\":\"ser-7004\",\"event_type\":\"delivery\",\"source_ip\":\"10.10.5.18\",\"destination_ip\":\"203.0.113.52\",\"mail_from\":\"dave@corp.example\",\"rcpt_to\":\"hr-alerts@benefits-hub.example\",\"subject\":\"Updated Benefits Enrollment\",\"tls_version\":\"TLSv1.3\",\"dkim_signed\":true,\"status\":\"delivered\",\"smtp_code\":250}",
+    "{\"timestamp\":\"2026-11-15T11:02:00Z\",\"guid\":\"ser-7005\",\"event_type\":\"submission\",\"source_ip\":\"10.10.5.19\",\"destination_ip\":\"192.0.2.15\",\"mail_from\":\"eve@corp.example\",\"rcpt_to\":\"pm@client-org.example\",\"subject\":\"Project Roadmap Sync\",\"tls_version\":\"TLSv1.3\",\"dkim_signed\":true,\"status\":\"accepted\",\"smtp_code\":250}",
+    "{\"timestamp\":\"2026-11-15T11:05:00Z\",\"guid\":\"ser-7006\",\"event_type\":\"delivery\",\"source_ip\":\"10.10.5.20\",\"destination_ip\":\"192.0.2.44\",\"mail_from\":\"frank@corp.example\",\"rcpt_to\":\"updates@saas-notify.example\",\"subject\":\"Security Patch Notice\",\"tls_version\":\"TLSv1.3\",\"dkim_signed\":false,\"status\":\"rejected\",\"smtp_code\":554}",
+    "{\"timestamp\":\"2026-11-15T11:08:00Z\",\"guid\":\"ser-7007\",\"event_type\":\"delivery\",\"source_ip\":\"10.10.5.21\",\"destination_ip\":\"198.51.100.88\",\"mail_from\":\"grace@corp.example\",\"rcpt_to\":\"counsel@law-firm.example\",\"subject\":\"Signed Vendor NDA\",\"tls_version\":\"TLSv1.3\",\"dkim_signed\":true,\"status\":\"delivered\",\"smtp_code\":250}"
+  ]
+}

@@ -16,10 +16,18 @@ import type { IngestEndpoint } from '@/lib/api/types';
 const calls = vi.hoisted(() => ({ create: vi.fn(), getStatus: vi.fn(), perms: new Set<string>(['settings:system']) }));
 vi.mock('@/lib/clipboard', () => ({ copyText: vi.fn().mockResolvedValue(true) }));
 vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ hasPermission: (p: string) => calls.perms.has(p) }) }));
+vi.mock('@/hooks/use-capabilities', () => ({ useCapabilities: () => ({ capabilities: { melod: false } }) }));
+vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/lib/api', () => ({
-  api: { ingestTokens: { create: calls.create }, logSourceConnect: { getStatus: calls.getStatus } },
+  api: {
+    ingestTokens: { create: calls.create },
+    logSourceConnect: { getStatus: calls.getStatus },
+    search: vi.fn().mockResolvedValue({ results: [] }),
+    parsersForge: { status: vi.fn(), synth: vi.fn(), promote: vi.fn() },
+  },
 }));
 
+import { clearRecentIssuedTokens } from '@/lib/recent-issued-tokens';
 import { IssueCredentialPanel } from './IssueCredentialPanel';
 
 const endpoint: IngestEndpoint = {
@@ -41,6 +49,7 @@ function renderPanel(props: Partial<Parameters<typeof IssueCredentialPanel>[0]> 
 }
 
 beforeEach(() => {
+  clearRecentIssuedTokens();
   calls.perms = new Set(['settings:system']);
   calls.create.mockReset().mockResolvedValue({
     token: 'nit_SECRETVALUE',
@@ -50,7 +59,10 @@ beforeEach(() => {
   calls.getStatus.mockReset().mockResolvedValue({ source_id: 'lsrc_1', route_key: 'acme_vpn', state: 'awaiting_data', deployed: false,
     lifecycle_status: 'draft', push_capable: true, events_24h: 0, active_tokens: 1, tokens: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  clearRecentIssuedTokens();
+  cleanup();
+});
 
 it('orders credential → send → first events and locks the later steps until a token exists', () => {
   renderPanel();
@@ -89,4 +101,24 @@ it('explains a refusal and needs settings:system to issue', async () => {
   renderPanel();
   expect(screen.getByRole('button', { name: /Issue token/ })).toHaveProperty('disabled', true);
   expect(screen.getByText('settings:system')).toBeTruthy();
+});
+
+it('recovers a freshly issued token across unmount/remount and lets the operator re-show a hidden key', async () => {
+  const first = renderPanel();
+  fireEvent.click(screen.getByRole('button', { name: /Issue token/ }));
+  expect(await screen.findByLabelText('Ingest token')).toHaveProperty('value', 'nit_SECRETVALUE');
+
+  // Simulate accidental Back navigation unmounting the panel, then returning to the same draft
+  first.unmount();
+  renderPanel();
+  expect(await screen.findByLabelText('Ingest token')).toHaveProperty('value', 'nit_SECRETVALUE');
+
+  // Copy and click "I've saved it" -> collapses to Re-show key bar
+  fireEvent.click(screen.getByRole('button', { name: 'Copy token' }));
+  await screen.findByText('Copied');
+  fireEvent.click(screen.getByRole('button', { name: "I've saved it" }));
+  expect(screen.queryByLabelText('Ingest token')).toBeNull();
+  const reshowBtn = await screen.findByTestId('reshow-token-btn');
+  fireEvent.click(reshowBtn);
+  expect(await screen.findByLabelText('Ingest token')).toHaveProperty('value', 'nit_SECRETVALUE');
 });

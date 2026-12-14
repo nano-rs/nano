@@ -1,0 +1,24 @@
+{
+  "id": "aws_vpc_flow_log_tsv",
+  "category": "wire_format_edge_cases",
+  "vendor": "AWS Vpc Flow",
+  "description": "Enterprise wire format edge cases telemetry (TSV/CSV/Pipe/ELFF) for AWS Vpc Flow [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status vpc-id subnet-id instance-id tcp-flags type pkt-srcaddr pkt-dstaddr flow-direction traffic-path",
+    "5 111122223333 eni-0a1b2c3d4e5f00001 10.20.4.15 198.51.100.44 51422 443 6 18 14280 1795875721 1795875781 ACCEPT OK vpc-01234567 subnet-01234567 i-0a1b2c3d4e5f00001 19 IPv4 10.20.4.15 198.51.100.44 egress 8",
+    "5 111122223333 eni-0a1b2c3d4e5f00001 203.0.113.77 10.20.4.15 48210 22 6 3 180 1795875725 1795875785 REJECT OK vpc-01234567 subnet-01234567 i-0a1b2c3d4e5f00001 2 IPv4 203.0.113.77 10.20.4.15 ingress -",
+    "5 111122223333 eni-0a1b2c3d4e5f00002 2001:db8:10::15 2001:db8:20::44 54321 443 6 24 19840 1795875730 1795875790 ACCEPT OK vpc-01234567 subnet-01234568 i-0a1b2c3d4e5f00002 18 IPv6 2001:db8:10::15 2001:db8:20::44 egress 8",
+    "5 111122223333 eni-0a1b2c3d4e5f00002 10.20.4.18 10.20.9.20 47210 5432 6 42 52400 1795875735 1795875795 ACCEPT OK vpc-01234567 subnet-01234568 i-0a1b2c3d4e5f00002 24 IPv4 10.20.4.18 10.20.9.20 egress 1",
+    "5 111122223333 eni-0a1b2c3d4e5f00003 192.0.2.88 10.20.4.19 59102 3389 6 2 120 1795875740 1795875800 REJECT OK vpc-01234567 subnet-01234569 i-0a1b2c3d4e5f00003 2 IPv4 192.0.2.88 10.20.4.19 ingress -",
+    "5 111122223333 eni-0a1b2c3d4e5f00003 - - - - - - - 1795875745 1795875805 - NODATA vpc-01234567 subnet-01234569 i-0a1b2c3d4e5f00003 - - - - - -",
+    "5 111122223333 eni-0a1b2c3d4e5f00001 10.20.4.15 192.0.2.53 53011 53 17 2 184 1795875750 1795875810 ACCEPT OK vpc-01234567 subnet-01234567 i-0a1b2c3d4e5f00001 0 IPv4 10.20.4.15 192.0.2.53 egress 2"
+  ]
+}

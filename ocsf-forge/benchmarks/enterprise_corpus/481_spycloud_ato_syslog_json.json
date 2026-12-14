@@ -1,0 +1,23 @@
+{
+  "id": "spycloud_ato_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "SpyCloud",
+  "description": "Google SecOps [SPYCLOUD] (SYSLOG + JSON) — SpyCloud Account Takeover Prevention darknet exposure alert syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 spycloud-fwd-01.corp.example.com spycloud: {\"document_id\":\"sc-doc-9001\",\"spycloud_publish_date\":\"2026-11-28T14:22:01Z\",\"severity\":25,\"sighting\":1,\"email\":\"bob@example.com\",\"domain\":\"example.com\",\"target_url\":\"https://vpn.example.com/login\",\"ip_addresses\":[\"198.51.100.77\"],\"malware_family\":\"LummaC2\",\"title\":\"Corporate Credential Exposed in Infostealer Log\",\"source_id\":44120}",
+    "<130>Nov 28 14:22:07 spycloud-fwd-01.corp.example.com spycloud: {\"document_id\":\"sc-doc-9002\",\"spycloud_publish_date\":\"2026-11-28T14:22:07Z\",\"severity\":25,\"sighting\":2,\"email\":\"adm_dave@example.com\",\"domain\":\"example.com\",\"target_url\":\"https://sso.example.com/auth\",\"ip_addresses\":[\"203.0.113.88\"],\"malware_family\":\"RedLine\",\"title\":\"Privileged Session Cookie Stolen by Infostealer\",\"source_id\":44121}",
+    "<132>Nov 28 14:22:13 spycloud-fwd-01.corp.example.com spycloud: {\"document_id\":\"sc-doc-9003\",\"spycloud_publish_date\":\"2026-11-28T14:22:13Z\",\"severity\":20,\"sighting\":1,\"email\":\"carol@example.com\",\"domain\":\"example.com\",\"target_url\":\"https://portal.example.com\",\"ip_addresses\":[\"192.0.2.44\"],\"malware_family\":\"RaccoonStealer\",\"title\":\"Corporate Email and Password Found in Breach Corpus\",\"source_id\":44122}",
+    "<132>Nov 28 14:22:19 spycloud-fwd-01.corp.example.com spycloud: {\"document_id\":\"sc-doc-9004\",\"spycloud_publish_date\":\"2026-11-28T14:22:19Z\",\"severity\":25,\"sighting\":1,\"email\":\"eve@example.com\",\"domain\":\"example.com\",\"target_url\":\"https://git.example.com\",\"ip_addresses\":[\"198.51.100.91\"],\"malware_family\":\"Vidar\",\"title\":\"Developer Credential Harvested From Unmanaged Host\",\"source_id\":44123}",
+    "<134>Nov 28 14:22:25 spycloud-fwd-01.corp.example.com spycloud: {\"document_id\":\"sc-doc-9005\",\"spycloud_publish_date\":\"2026-11-28T14:22:25Z\",\"severity\":5,\"sighting\":3,\"email\":\"frank@example.com\",\"domain\":\"example.com\",\"target_url\":\"https://forum.example.org\",\"ip_addresses\":[\"198.51.100.61\"],\"malware_family\":\"ThirdPartyBreach\",\"title\":\"Employee Email Exposed in Third-Party Combolist\",\"source_id\":44124}",
+    "<130>Nov 28 14:22:31 spycloud-fwd-01.corp.example.com spycloud: {\"document_id\":\"sc-doc-9006\",\"spycloud_publish_date\":\"2026-11-28T14:22:31Z\",\"severity\":25,\"sighting\":1,\"email\":\"grace@example.com\",\"domain\":\"example.com\",\"target_url\":\"https://erp.example.com\",\"ip_addresses\":[\"203.0.113.50\"],\"malware_family\":\"Stealc\",\"title\":\"Active ERP Session Token Observed in Stealer Bot Log\",\"source_id\":44125}",
+    "<132>Nov 28 14:22:38 spycloud-fwd-01.corp.example.com spycloud: {\"document_id\":\"sc-doc-9007\",\"spycloud_publish_date\":\"2026-11-28T14:22:38Z\",\"severity\":20,\"sighting\":1,\"email\":\"alice@example.com\",\"domain\":\"example.com\",\"target_url\":\"https://jira.example.com\",\"ip_addresses\":[\"198.51.100.44\"],\"malware_family\":\"AuroraStealer\",\"title\":\"Plaintext Password Sighting on Darknet Market\",\"source_id\":44126}"
+  ]
+}

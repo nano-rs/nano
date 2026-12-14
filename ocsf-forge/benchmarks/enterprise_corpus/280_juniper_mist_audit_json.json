@@ -1,0 +1,22 @@
+{
+  "id": "juniper_mist_audit_json",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Juniper Mist Audit",
+  "description": "Enterprise network firewall sase routing telemetry (JSON) for Juniper Mist Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"id\":\"mist-aud-0001\",\"timestamp\":1795875721,\"org_id\":\"org-0001\",\"site_id\":\"site-nyc-01\",\"admin_id\":\"adm-01\",\"admin_name\":\"alice@corp.example.com\",\"src_ip\":\"203.0.113.10\",\"message\":\"Update WLAN \\\"Corp-8021X\\\"\",\"before\":{\"auth\":\"eap-tls\"},\"after\":{\"auth\":\"eap-tls\",\"vlan_id\":20},\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"id\":\"mist-aud-0002\",\"timestamp\":1795875725,\"org_id\":\"org-0001\",\"site_id\":\"site-nyc-01\",\"admin_id\":\"adm-02\",\"admin_name\":\"bob@corp.example.com\",\"src_ip\":\"10.20.0.15\",\"message\":\"Create API Token \\\"siem-collector\\\"\",\"before\":{},\"after\":{\"scope\":\"read-only\"},\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"id\":\"mist-aud-0003\",\"timestamp\":1795875730,\"org_id\":\"org-0001\",\"site_id\":\"site-sfo-01\",\"admin_id\":\"adm-01\",\"admin_name\":\"alice@corp.example.com\",\"src_ip\":\"203.0.113.10\",\"message\":\"Update Switch Port Profile \\\"OT-Restricted\\\"\",\"before\":{\"poe\":true},\"after\":{\"poe\":false,\"dot1x\":true},\"user_agent\":\"Terraform/1.9.8\"}",
+    "{\"id\":\"mist-aud-0004\",\"timestamp\":1795875735,\"org_id\":\"org-0001\",\"site_id\":\"\",\"admin_id\":\"adm-03\",\"admin_name\":\"eve@corp.example.com\",\"src_ip\":\"203.0.113.77\",\"message\":\"Admin Login Failed\",\"reason\":\"invalid_totp\",\"user_agent\":\"python-requests/2.32.3\"}",
+    "{\"id\":\"mist-aud-0005\",\"timestamp\":1795875740,\"org_id\":\"org-0001\",\"site_id\":\"site-lon-01\",\"admin_id\":\"adm-04\",\"admin_name\":\"charlie@corp.example.com\",\"src_ip\":\"10.20.0.18\",\"message\":\"Delete Security Policy \\\"Allow-Legacy-Telnet\\\"\",\"before\":{\"rule\":\"allow_telnet\"},\"after\":{},\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"id\":\"mist-aud-0006\",\"timestamp\":1795875745,\"org_id\":\"org-0001\",\"site_id\":\"\",\"admin_id\":\"adm-01\",\"admin_name\":\"alice@corp.example.com\",\"src_ip\":\"203.0.113.10\",\"message\":\"Update Org SSO Role Mapping\",\"before\":{\"role\":\"observer\"},\"after\":{\"role\":\"admin\"},\"user_agent\":\"Mozilla/5.0\"}"
+  ]
+}

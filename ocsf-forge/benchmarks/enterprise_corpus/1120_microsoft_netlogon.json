@@ -1,0 +1,23 @@
+{
+  "id": "microsoft_netlogon",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Microsoft Netlogon",
+  "description": "Google SecOps [MICROSOFT_NETLOGON] (SYSLOG) — Windows Domain Controller Netlogon diagnostic log forwarded via syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 dc02.corp.internal netlogon: 11/15 14:00:05 [LOGON] [2140] CORP: SamLogon: Transitive Network logon of CORP\\a.morgan from WKSTN-042 (via FILESRV01) Returns 0x0",
+    "<134>Nov 16 22:09:18 dc02.corp.internal netlogon: 11/16 14:09:18 [LOGON] [2141] CORP: SamLogon: Transitive Interactive logon of CORP\\b.patel from WKSTN-019 (via DC02) Returns 0x0",
+    "<134>Nov 17 22:18:31 dc02.corp.internal netlogon: 11/17 14:18:31 [LOGON] [2142] CORP: SamLogon: Transitive Network logon of CORP\\c.rivera from WKSTN-088 (via APPWEB01) Returns 0xC000006A",
+    "<134>Nov 18 22:27:44 dc02.corp.internal netlogon: 11/18 14:27:44 [LOGON] [2143] CORP: SamLogon: Transitive Network logon of CORP\\d.kim from WKSTN-104 (via SQLPROD01) Returns 0x0",
+    "<134>Nov 19 22:36:57 dc02.corp.internal netlogon: 11/19 14:36:57 [LOGON] [2144] CORP: SamLogon: Transitive Network logon of CORP\\e.vance from JUMP-01 (via DC02) Returns 0xC0000234",
+    "<134>Nov 15 22:45:11 dc02.corp.internal netlogon: 11/15 14:45:11 [LOGON] [2145] CORP: NlValidateSession: Secure channel verified of CORP\\f.okonkwo from SRV-EXCH01 (via DC02) Returns 0x0",
+    "<134>Nov 16 22:54:24 dc02.corp.internal netlogon: 11/16 14:54:24 [LOGON] [2146] CORP: SamLogon: Transitive Network logon of CORP\\g.chen from WKSTN-071 (via PRINT01) Returns 0x0"
+  ]
+}

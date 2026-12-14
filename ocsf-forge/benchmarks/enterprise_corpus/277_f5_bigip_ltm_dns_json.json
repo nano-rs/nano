@@ -1,0 +1,22 @@
+{
+  "id": "f5_bigip_ltm_dns_json",
+  "category": "network_firewall_sase_routing",
+  "vendor": "F5 BIG-IP LTM",
+  "description": "Enterprise network firewall sase routing telemetry (JSON) for F5 BIG-IP LTM [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "{\"telemetryEventCategory\":\"DNS\",\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"hostname\":\"bigip-dns-01.corp.example.com\",\"tenant\":\"Common\",\"virtual_name\":\"/Common/vs_dns_udp\",\"client_ip\":\"10.20.1.15\",\"client_port\":53011,\"server_ip\":\"10.20.0.53\",\"server_port\":53,\"protocol\":\"UDP\",\"query_name\":\"api.example.com\",\"query_type\":\"A\",\"response_code\":\"NOERROR\",\"answer\":\"198.51.100.44\",\"action\":\"allow\"}",
+    "{\"telemetryEventCategory\":\"DNS\",\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"hostname\":\"bigip-dns-01.corp.example.com\",\"tenant\":\"Common\",\"virtual_name\":\"/Common/vs_dns_udp\",\"client_ip\":\"10.20.5.33\",\"client_port\":54120,\"server_ip\":\"10.20.0.53\",\"server_port\":53,\"protocol\":\"UDP\",\"query_name\":\"a1b2c3.c2.example.net\",\"query_type\":\"TXT\",\"response_code\":\"NXDOMAIN\",\"answer\":\"\",\"action\":\"drop\",\"reason\":\"DNS_RPZ_Threat_Block\"}",
+    "{\"telemetryEventCategory\":\"DNS\",\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"hostname\":\"bigip-dns-01.corp.example.com\",\"tenant\":\"Common\",\"virtual_name\":\"/Common/vs_dns_udp\",\"client_ip\":\"2001:db8:10::15\",\"client_port\":54321,\"server_ip\":\"2001:db8:0:53::53\",\"server_port\":53,\"protocol\":\"UDP\",\"query_name\":\"portal.example.com\",\"query_type\":\"AAAA\",\"response_code\":\"NOERROR\",\"answer\":\"2001:db8:20::44\",\"action\":\"allow\"}",
+    "{\"telemetryEventCategory\":\"LTM\",\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"hostname\":\"bigip-ltm-01.corp.example.com\",\"tenant\":\"Prod\",\"virtual_name\":\"/Prod/vs_api_443\",\"client_ip\":\"203.0.113.15\",\"client_port\":55110,\"server_ip\":\"10.20.4.15\",\"server_port\":8443,\"protocol\":\"TCP\",\"bytes_in\":1024,\"bytes_out\":16384,\"action\":\"allow\",\"pool_name\":\"/Prod/pool_api\"}",
+    "{\"telemetryEventCategory\":\"DNS\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"hostname\":\"bigip-dns-02.corp.example.com\",\"tenant\":\"Common\",\"virtual_name\":\"/Common/vs_dns_tcp\",\"client_ip\":\"203.0.113.77\",\"client_port\":48210,\"server_ip\":\"198.51.100.53\",\"server_port\":53,\"protocol\":\"TCP\",\"query_name\":\"corp.example.com\",\"query_type\":\"AXFR\",\"response_code\":\"REFUSED\",\"answer\":\"\",\"action\":\"drop\",\"reason\":\"Zone_Transfer_Denied\"}",
+    "{\"telemetryEventCategory\":\"DNS\",\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"hostname\":\"bigip-dns-01.corp.example.com\",\"tenant\":\"Common\",\"virtual_name\":\"/Common/vs_dns_udp\",\"client_ip\":\"10.20.1.18\",\"client_port\":53099,\"server_ip\":\"10.20.0.53\",\"server_port\":53,\"protocol\":\"UDP\",\"query_name\":\"mail.example.com\",\"query_type\":\"MX\",\"response_code\":\"NOERROR\",\"answer\":\"mx1.example.com\",\"action\":\"allow\"}"
+  ]
+}

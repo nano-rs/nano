@@ -1,0 +1,25 @@
+{
+  "id": "ibm_webseal",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "IBM WebSEAL",
+  "description": "Google SecOps [IBM_WEBSEAL] (JSON, SYSLOG) — IBM Security Verify Access WebSEAL reverse proxy request syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 webseal01.corp.internal webseald: 192.0.2.91 - a.morgan [15/Nov/2026:19:00:05 +0000] \"GET /portal/api/v1/profile HTTP/1.1\" 200 4120 \"https://portal.corp.example/\" \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\" junction=portal-jct",
+    "<134>Nov 16 19:09:18 webseal01.corp.internal webseald: 192.0.2.104 - b.patel [16/Nov/2026:19:09:18 +0000] \"POST /pkmslogin.form HTTP/1.1\" 200 1284 \"https://portal.corp.example/\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\" junction=local",
+    "<134>Nov 17 19:18:31 webseal01.corp.internal webseald: 192.0.2.118 - c.rivera [17/Nov/2026:19:18:31 +0000] \"GET /hr/payslips/2026-11.pdf HTTP/1.1\" 200 98410 \"https://portal.corp.example/\" \"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\" junction=hr-jct",
+    "<134>Nov 18 19:27:44 webseal01.corp.internal webseald: 192.0.2.131 - d.kim [18/Nov/2026:19:27:44 +0000] \"POST /finance/wire/approve HTTP/1.1\" 403 512 \"https://portal.corp.example/\" \"curl/8.9.1\" junction=fin-jct",
+    "<134>Nov 19 19:36:57 webseal01.corp.internal webseald: 192.0.2.149 - e.vance [19/Nov/2026:19:36:57 +0000] \"GET /admin/console/config HTTP/1.1\" 401 410 \"https://portal.corp.example/\" \"Python-urllib/3.12\" junction=admin-jct",
+    "<134>Nov 15 19:45:11 webseal01.corp.internal webseald: 192.0.2.162 - f.okonkwo [15/Nov/2026:19:45:11 +0000] \"PUT /portal/api/v1/preferences HTTP/1.1\" 204 0 \"https://portal.corp.example/\" \"CorpSDK/4.2.1 (Linux; x86_64)\" junction=portal-jct",
+    "<134>Nov 16 19:54:24 webseal01.corp.internal webseald: 192.0.2.188 - g.chen [16/Nov/2026:19:54:24 +0000] \"GET /pkmslogout HTTP/1.1\" 200 812 \"https://portal.corp.example/\" \"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\" junction=local"
+  ]
+}

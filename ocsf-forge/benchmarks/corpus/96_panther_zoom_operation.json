@@ -1,0 +1,28 @@
+{
+  "id": "panther_zoom_operation",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Zoom Operation (Panther Analysis)",
+  "description": "Sanitized authentic Zoom.Operation JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/indicator_creation_rules",
+  "samples": [
+    "{\"action\":\"Add\",\"category_type\":\"User\",\"operation_detail\":\"Add User user-d36011@corp-84ba.example.com  - User Type: Basic - Department: Foo\",\"operator\":\"user-2bb875@corp-84ba.example.com\"}",
+    "{\"action\":\"Add\",\"category_type\":\"User Group\",\"operation_detail\":\"Add Group Engineers\",\"operator\":\"user-03dd39@corp-78f4.example.com\",\"time\":\"2021-11-17 00:37:24Z\"}",
+    "{\"action\":\"Batch Update\",\"category_type\":\"User\",\"operation_detail\":\"Change Role  - user-a7616b@corp-3c49.example.com: from User to Co-Owner\",\"operator\":\"user-9eaf85@corp-cf19.example.com\",\"time\":\"2022-07-05 20:28:48\"}",
+    "{\"action\":\"SCIM API - Update\",\"category_type\":\"User\",\"operation_detail\":\"Edit User user-e148f9@corp-bb64.example.com  - Change Type: from Basic to Licensed\",\"operator\":\"user-9eaf85@corp-cf19.example.com\",\"time\":\"2022-07-01 22:05:22\"}",
+    "{\"action\":\"Update\",\"category_type\":\"User\",\"operation_detail\":\"Update User user-49954e@corp-8031.example.com  - Job Title: set to Contractor\",\"operator\":\"user-74ff45@corp-8031.example.com\"}",
+    "{\"action\":\"Update\",\"category_type\":\"Account\",\"operation_detail\":\"Security  - Require that all meetings are secured with one security option: from On to Off\",\"operator\":\"user-49954e@corp-8031.example.com\",\"time\":\"2022-12-16 18:15:38\"}",
+    "{\"action\":\"Batch Update\",\"category_type\":\"User\",\"operation_detail\":\"Change Role  - user-a7616b@corp-3c49.example.com: from Admin to Co-Owner\",\"operator\":\"user-0a6ebf@corp-3c49.example.com\",\"time\":\"2022-07-05 20:28:48\"}",
+    "{\"action\":\"Update\",\"category_type\":\"Account\",\"operation_detail\":\"Security  - Require that all meetings are secured with one security option: from Off to On\",\"operator\":\"user-49954e@corp-8031.example.com\",\"time\":\"2022-12-16 18:15:38\"}"
+  ]
+}

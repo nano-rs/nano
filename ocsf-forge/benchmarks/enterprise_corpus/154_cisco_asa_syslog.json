@@ -1,0 +1,23 @@
+{
+  "id": "cisco_asa_syslog",
+  "category": "firewalls_ngfw",
+  "vendor": "Cisco ASA Syslog",
+  "description": "Enterprise firewalls ngfw telemetry (Syslog prose) for Cisco ASA Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<166>Nov 28 14:22:01 fw-asa-01 %ASA-6-302013: Built outbound TCP connection 412345 for outside:198.51.100.44/443 (198.51.100.44/443) to inside:10.20.1.15/51422 (192.0.2.10/41422) (alice)",
+    "<166>Nov 28 14:22:05 fw-asa-01 %ASA-6-302014: Teardown TCP connection 412345 for outside:198.51.100.44/443 to inside:10.20.1.15/51422 duration 0:00:12 bytes 6020 TCP FINs (alice)",
+    "<164>Nov 28 14:22:10 fw-asa-01 %ASA-4-106023: Deny tcp src outside:203.0.113.77/44100 dst dmz:198.51.100.10/22 by access-group \"OUTSIDE_IN\" [0x0, 0x0]",
+    "<166>Nov 28 14:22:15 fw-asa-01 %ASA-6-302015: Built outbound UDP connection 412346 for outside:192.0.2.53/53 (192.0.2.53/53) to inside:10.20.1.18/53011 (192.0.2.10/43011)",
+    "<166>Nov 28 14:22:20 fw-asa-01 %ASA-6-113012: AAA user authentication Successful : local database : user = alice",
+    "<164>Nov 28 14:22:25 fw-asa-01 %ASA-4-106023: Deny tcp src inside:10.20.5.33/49880 dst db:10.20.9.5/445 by access-group \"INSIDE_EASTWEST\" [0x0, 0x0]",
+    "<166>Nov 28 14:22:30 fw-asa-01 %ASA-6-302013: Built inbound TCP connection 412347 for dmz:10.20.2.12/443 (198.51.100.12/443) to outside:203.0.113.44/52110 (203.0.113.44/52110)"
+  ]
+}

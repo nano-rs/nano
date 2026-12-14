@@ -1,0 +1,23 @@
+{
+  "id": "keeper_enterprise_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Keeper Enterprise Security",
+  "description": "Google SecOps [KEEPER] (JSON) — Keeper Enterprise Security password vault SIEM JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"created\":\"2026-11-28T14:22:01Z\",\"audit_event_type\":\"login\",\"username\":\"alice@example.com\",\"ip_address\":\"198.51.100.44\",\"keeper_version\":\"16.10.2\",\"client_version\":\"Web Vault\",\"result\":\"success\",\"enterprise_id\":44102}",
+    "{\"created\":\"2026-11-28T14:22:07Z\",\"audit_event_type\":\"login_failed\",\"username\":\"bob@example.com\",\"ip_address\":\"203.0.113.77\",\"keeper_version\":\"16.10.2\",\"client_version\":\"Web Vault\",\"result\":\"failure\",\"enterprise_id\":44102}",
+    "{\"created\":\"2026-11-28T14:22:13Z\",\"audit_event_type\":\"open_record\",\"username\":\"carol@example.com\",\"ip_address\":\"10.20.1.18\",\"keeper_version\":\"16.10.2\",\"client_version\":\"Desktop\",\"record_uid\":\"rec-001122\",\"result\":\"success\",\"enterprise_id\":44102}",
+    "{\"created\":\"2026-11-28T14:22:19Z\",\"audit_event_type\":\"two_factor_failed\",\"username\":\"eve@example.com\",\"ip_address\":\"192.0.2.88\",\"keeper_version\":\"16.10.2\",\"client_version\":\"Web Vault\",\"result\":\"failure\",\"enterprise_id\":44102}",
+    "{\"created\":\"2026-11-28T14:22:25Z\",\"audit_event_type\":\"copy_password\",\"username\":\"dave@example.com\",\"ip_address\":\"10.20.2.25\",\"keeper_version\":\"16.10.2\",\"client_version\":\"Browser Extension\",\"record_uid\":\"rec-001125\",\"result\":\"success\",\"enterprise_id\":44102}",
+    "{\"created\":\"2026-11-28T14:22:31Z\",\"audit_event_type\":\"share_record\",\"username\":\"frank@example.com\",\"ip_address\":\"10.20.4.12\",\"keeper_version\":\"16.10.2\",\"client_version\":\"Web Vault\",\"record_uid\":\"rec-001126\",\"to_username\":\"grace@example.com\",\"result\":\"success\",\"enterprise_id\":44102}",
+    "{\"created\":\"2026-11-28T14:22:38Z\",\"audit_event_type\":\"logout\",\"username\":\"alice@example.com\",\"ip_address\":\"198.51.100.44\",\"keeper_version\":\"16.10.2\",\"client_version\":\"Web Vault\",\"result\":\"success\",\"enterprise_id\":44102}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "hcl_bigfix",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "HCL BigFix",
+  "description": "Google SecOps [HCL_BIGFIX] (JSON) — HCL BigFix patch deployment and operator audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5004,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T13:05:01Z\", \"eventType\": \"ActionIssued\", \"operator\": \"patchadmin\", \"sourceIp\": \"10.10.2.60\", \"computerName\": \"srv-web-01.corp.internal\", \"computerIp\": \"10.20.1.10\", \"actionId\": 49101, \"fixletName\": \"MS26-NOV Security Update\", \"site\": \"Enterprise Security\", \"status\": \"Fixed\", \"result\": \"Success\"}",
+    "{\"timestamp\": \"2026-11-15T13:05:29Z\", \"eventType\": \"ActionCompleted\", \"operator\": \"patchadmin\", \"sourceIp\": \"10.10.2.60\", \"computerName\": \"srv-web-02.corp.internal\", \"computerIp\": \"10.20.1.11\", \"actionId\": 49102, \"fixletName\": \"OpenSSL 3.x Patch\", \"site\": \"Enterprise Security\", \"status\": \"Fixed\", \"result\": \"Success\"}",
+    "{\"timestamp\": \"2026-11-15T13:06:14Z\", \"eventType\": \"OperatorLogin\", \"operator\": \"secops\", \"sourceIp\": \"10.10.2.42\", \"computerName\": \"bigfix-root01.corp.internal\", \"computerIp\": \"10.10.0.25\", \"actionId\": 0, \"fixletName\": \"Console Authentication\", \"site\": \"Enterprise Security\", \"status\": \"Authenticated\", \"result\": \"Success\"}",
+    "{\"timestamp\": \"2026-11-15T13:06:48Z\", \"eventType\": \"ActionFailed\", \"operator\": \"patchadmin\", \"sourceIp\": \"10.10.2.60\", \"computerName\": \"srv-legacy01.corp.internal\", \"computerIp\": \"10.20.9.15\", \"actionId\": 49103, \"fixletName\": \"Linux Kernel 6.x Update\", \"site\": \"Enterprise Security\", \"status\": \"Failed\", \"result\": \"ExitCode1\"}",
+    "{\"timestamp\": \"2026-11-15T13:07:22Z\", \"eventType\": \"BaselineDeployed\", \"operator\": \"patchadmin\", \"sourceIp\": \"10.10.2.60\", \"computerName\": \"wkstn-fin-09.corp.internal\", \"computerIp\": \"10.14.3.19\", \"actionId\": 49104, \"fixletName\": \"Nov-2026 Workstation Baseline\", \"site\": \"Enterprise Security\", \"status\": \"Running\", \"result\": \"InProgress\"}",
+    "{\"timestamp\": \"2026-11-15T13:08:08Z\", \"eventType\": \"OperatorLoginFailed\", \"operator\": \"unknown\", \"sourceIp\": \"10.10.9.88\", \"computerName\": \"bigfix-root01.corp.internal\", \"computerIp\": \"10.10.0.25\", \"actionId\": 0, \"fixletName\": \"Console Authentication\", \"site\": \"Enterprise Security\", \"status\": \"Rejected\", \"result\": \"Failure\"}",
+    "{\"timestamp\": \"2026-11-15T13:08:45Z\", \"eventType\": \"ComputerSubscribed\", \"operator\": \"system\", \"sourceIp\": \"10.10.0.25\", \"computerName\": \"srv-api-05.corp.internal\", \"computerIp\": \"10.20.2.25\", \"actionId\": 49105, \"fixletName\": \"Enterprise Security Site\", \"site\": \"Enterprise Security\", \"status\": \"Subscribed\", \"result\": \"Success\"}"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_nginx_proxy_manager_logs",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "Nginx Proxy Manager (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/nginx-proxy-manager-logs): Parse Nginx Proxy Manager access and error logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/crowdsecurity/nginx-proxy-manager-logs.yaml",
+  "samples": [
+    "192.0.2.149 - - [24/Jan/2022:16:22:14 +0000] \"GET /d93rfgxd.axd HTTP/1.1\" 404 552 \"-\" \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/74.0.3729.169 Safari/537.36\"",
+    "2022/01/24 16:33:22 [error] 334#334: *338 user \"qsd\" was not found in \"/data/access/1\", client: 192.0.2.149, server: openresty.local, request: \"GET / HTTP/1.1\", host: \"openresty.local\"",
+    "2022/01/24 16:33:06 [error] 334#334: *338 user \"toto\": password mismatch, client: 192.0.2.149, server: openresty.local, request: \"GET / HTTP/1.1\", host: \"openresty.local\"",
+    "[24/Jan/2022:16:50:41 +0000] - 304 304 - GET http openresty.local \"/\" [Client 192.0.2.149] [Length 0] [Gzip -] [Sent-to openresty] \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36\" \"-\"",
+    "[24/Jan/2022:16:51:02 +0000] - 404 404 - GET http openresty.local \"/sdfdsf\" [Client 192.0.2.149] [Length 192] [Gzip 3.10] [Sent-to openresty] \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36\" \"-\"",
+    "[24/Jan/2022:13:40:19 +0000] 444 - GET https 198.51.100.193 \"/.env\" [Client 192.0.2.202] [Length 0] [Gzip -] \"Mozilla/5.0 (Linux; U; Android 4.4.2; en-US; HM NOTE 1W Build/KOT49H) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 UCBrowser/11.0.5.850 U3/0.8.0 Mobile Safari/534.30\" \"-\"",
+    "[01/Oct/2025:14:32:17 +0000] - 500 500 - POST https api.example.com \"/v1/data\" [Client 203.0.113.45] [Length 567] [Gzip -] [Sent-to 10.0.0.16:3000] \"curl/7.68.0\" \"-\"",
+    "[01/Oct/2025:14:32:20 +0000] 200 - GET https app.example.com \"/login\" [Client 192.168.1.25] [Length 3421] [Gzip 3.12] \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36\" \"-\""
+  ]
+}

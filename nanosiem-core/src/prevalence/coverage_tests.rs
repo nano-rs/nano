@@ -174,3 +174,54 @@ fn a_cadence_below_the_default_never_tightens_staleness() {
     assert_eq!(p.effective_refresh_interval(), FINAL_REFRESH_INTERVAL);
     assert_eq!(hash(&p, CoverageSource::Refreshed, now() - Duration::days(7)).state, PrevalenceCoverageState::Ready);
 }
+
+#[test]
+fn spool_only_misses_mark_unknown_not_rare_under_clickhouse_coverage() {
+    let p = probe(Some(60), Some(60), 1, Some(5));
+    let window_start = now() - Duration::days(7);
+    let report = CoverageReport::new(
+        classify(&p, ArtifactKind::Hash, CoverageSource::Live, window_start, now()),
+        classify(&p, ArtifactKind::Domain, CoverageSource::Live, window_start, now()),
+        classify(&p, ArtifactKind::Ip, CoverageSource::Live, window_start, now()),
+    );
+
+    let mut parent_child_miss = PrevalenceData::empty(
+        "winword.exe->powershell.exe".into(),
+        ArtifactType::ParentChildProcess,
+    );
+    let mut process_miss =
+        PrevalenceData::empty("powershell.exe".into(), ArtifactType::ProcessName);
+    let mut hash_miss = PrevalenceData::empty("ab".repeat(32), ArtifactType::HashSha256);
+
+    report.apply(&mut parent_child_miss);
+    report.apply(&mut process_miss);
+    report.apply(&mut hash_miss);
+
+    assert_eq!(parent_child_miss.host_count, None);
+    assert!(!parent_child_miss.is_rare);
+    assert_eq!(parent_child_miss.prevalence_score, 0);
+
+    assert_eq!(process_miss.host_count, None);
+    assert!(!process_miss.is_rare);
+    assert_eq!(process_miss.prevalence_score, 0);
+
+    // Covered ClickHouse hash table still produces a definitive zero miss.
+    assert_eq!(hash_miss.host_count, Some(0));
+    assert!(hash_miss.is_rare);
+
+    // A non-miss spool-only record is left untouched.
+    let mut populated_proc = PrevalenceData {
+        artifact: "powershell.exe".into(),
+        artifact_type: ArtifactType::ProcessName,
+        host_count: Some(2),
+        total_occurrences: 5,
+        first_seen: now(),
+        last_seen: now(),
+        is_rare: true,
+        prevalence_score: 2,
+    };
+    report.apply(&mut populated_proc);
+    assert_eq!(populated_proc.host_count, Some(2));
+    assert!(populated_proc.is_rare);
+    assert_eq!(populated_proc.prevalence_score, 2);
+}

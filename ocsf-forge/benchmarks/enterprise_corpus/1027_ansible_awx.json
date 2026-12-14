@@ -1,0 +1,26 @@
+{
+  "id": "ansible_awx",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Ansible AWX",
+  "description": "Google SecOps [ANSIBLE_AWX] (JSON) — Ansible AWX / Automation Controller external activity stream JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3004,
+    1006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"@timestamp\":\"2026-11-15T16:00:05.042Z\",\"level\":\"INFO\",\"logger_name\":\"awx.analytics.activity_stream\",\"host\":\"awx-ctrl01.corp.internal\",\"cluster_host_id\":\"awx-ctrl01.corp.internal\",\"tower_uuid\":\"860af8f9-6385-4942-a7c2-3bb6fe944182\",\"actor\":\"a.morgan\",\"operation\":\"create\",\"object1\":\"job\",\"object2\":\"Deploy-Payments-Prod\",\"remote_addr\":\"10.12.4.15\",\"changes\":{\"summary\":\"Launched job template Deploy-Payments-Prod\"},\"message\":\"Launched job template Deploy-Payments-Prod\"}",
+    "{\"@timestamp\":\"2026-11-16T16:09:18.179Z\",\"level\":\"INFO\",\"logger_name\":\"awx.analytics.activity_stream\",\"host\":\"awx-ctrl01.corp.internal\",\"cluster_host_id\":\"awx-ctrl01.corp.internal\",\"tower_uuid\":\"860af8f9-6385-4942-a7c2-3bb6fe944182\",\"actor\":\"b.patel\",\"operation\":\"update\",\"object1\":\"credential\",\"object2\":\"AWS-Prod-Deploy-Key\",\"remote_addr\":\"10.12.4.28\",\"changes\":{\"summary\":\"Updated credential metadata and vault policy\"},\"message\":\"Updated credential metadata and vault policy\"}",
+    "{\"@timestamp\":\"2026-11-17T16:18:31.316Z\",\"level\":\"INFO\",\"logger_name\":\"awx.analytics.activity_stream\",\"host\":\"awx-ctrl01.corp.internal\",\"cluster_host_id\":\"awx-ctrl01.corp.internal\",\"tower_uuid\":\"860af8f9-6385-4942-a7c2-3bb6fe944182\",\"actor\":\"c.rivera\",\"operation\":\"associate\",\"object1\":\"role\",\"object2\":\"Organization Admin\",\"remote_addr\":\"10.15.8.21\",\"changes\":{\"summary\":\"Associated user with Organization Admin role\"},\"message\":\"Associated user with Organization Admin role\"}",
+    "{\"@timestamp\":\"2026-11-18T16:27:44.453Z\",\"level\":\"INFO\",\"logger_name\":\"awx.analytics.activity_stream\",\"host\":\"awx-ctrl01.corp.internal\",\"cluster_host_id\":\"awx-ctrl01.corp.internal\",\"tower_uuid\":\"860af8f9-6385-4942-a7c2-3bb6fe944182\",\"actor\":\"d.kim\",\"operation\":\"create\",\"object1\":\"inventory\",\"object2\":\"Prod-US-East-Cluster\",\"remote_addr\":\"10.18.2.44\",\"changes\":{\"summary\":\"Created dynamic cloud inventory\"},\"message\":\"Created dynamic cloud inventory\"}",
+    "{\"@timestamp\":\"2026-11-19T16:36:57.590Z\",\"level\":\"INFO\",\"logger_name\":\"awx.analytics.activity_stream\",\"host\":\"awx-ctrl01.corp.internal\",\"cluster_host_id\":\"awx-ctrl01.corp.internal\",\"tower_uuid\":\"860af8f9-6385-4942-a7c2-3bb6fe944182\",\"actor\":\"e.vance\",\"operation\":\"delete\",\"object1\":\"project\",\"object2\":\"Legacy-Playbooks-v1\",\"remote_addr\":\"10.22.5.14\",\"changes\":{\"summary\":\"Removed archived SCM project\"},\"message\":\"Removed archived SCM project\"}",
+    "{\"@timestamp\":\"2026-11-15T16:45:11.727Z\",\"level\":\"INFO\",\"logger_name\":\"awx.analytics.activity_stream\",\"host\":\"awx-ctrl01.corp.internal\",\"cluster_host_id\":\"awx-ctrl01.corp.internal\",\"tower_uuid\":\"860af8f9-6385-4942-a7c2-3bb6fe944182\",\"actor\":\"f.okonkwo\",\"operation\":\"update\",\"object1\":\"job_template\",\"object2\":\"OS-Patch-Linux\",\"remote_addr\":\"10.28.4.19\",\"changes\":{\"summary\":\"Enabled privilege escalation become=true\"},\"message\":\"Enabled privilege escalation become=true\"}",
+    "{\"@timestamp\":\"2026-11-16T16:54:24.864Z\",\"level\":\"INFO\",\"logger_name\":\"awx.analytics.activity_stream\",\"host\":\"awx-ctrl01.corp.internal\",\"cluster_host_id\":\"awx-ctrl01.corp.internal\",\"tower_uuid\":\"860af8f9-6385-4942-a7c2-3bb6fe944182\",\"actor\":\"g.chen\",\"operation\":\"create\",\"object1\":\"user\",\"object2\":\"svc_ansible_ci\",\"remote_addr\":\"10.30.1.22\",\"changes\":{\"summary\":\"Created automation service account\"},\"message\":\"Created automation service account\"}"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "oracle_db_audit_syslog",
+  "category": "databases_storage_ot",
+  "vendor": "Oracle Db Audit",
+  "description": "Enterprise databases storage ot telemetry (Syslog prose) for Oracle Db Audit [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ora-db-01 Oracle Audit[14201]: LENGTH: \"286\" SESSIONID:[7] \"4201921\" ENTRYID:[1] \"1\" STATEMENT:[1] \"1\" USERID:[5] \"ALICE\" USERHOST:[24] \"wks-alice.corp.example.com\" TERMINAL:[7] \"unknown\" ACTION:[3] \"100\" RETURNCODE:[1] \"0\" COMMENT$TEXT:[78] \"Authenticated by: DATABASE; Client address: (ADDRESS=(PROTOCOL=tcp)(HOST=10.20.1.15)(PORT=51422))\" OS$USERID:[5] \"alice\" DBID:[10] \"1234567890\" PRIV$USED:[1] \"5\"",
+    "<132>Nov 28 14:22:05 ora-db-01 Oracle Audit[14205]: LENGTH: \"264\" SESSIONID:[7] \"4201922\" ENTRYID:[1] \"1\" STATEMENT:[1] \"1\" USERID:[6] \"SYSTEM\" USERHOST:[10] \"192.0.2.88\" TERMINAL:[7] \"unknown\" ACTION:[3] \"100\" RETURNCODE:[4] \"1017\" COMMENT$TEXT:[76] \"Authenticated by: DATABASE; Client address: (ADDRESS=(PROTOCOL=tcp)(HOST=192.0.2.88)(PORT=48811))\" OS$USERID:[4] \"root\" DBID:[10] \"1234567890\"",
+    "<134>Nov 28 14:22:10 ora-db-01 Oracle Audit[14201]: LENGTH: \"292\" SESSIONID:[7] \"4201921\" ENTRYID:[1] \"2\" STATEMENT:[1] \"4\" USERID:[5] \"ALICE\" USERHOST:[24] \"wks-alice.corp.example.com\" ACTION:[1] \"3\" RETURNCODE:[1] \"0\" OBJ$CREATOR:[2] \"HR\" OBJ$NAME:[9] \"EMPLOYEES\" OS$USERID:[5] \"alice\" DBID:[10] \"1234567890\" SQLTEXT:[42] \"SELECT employee_id, salary FROM hr.employees\"",
+    "<134>Nov 28 14:22:15 ora-db-01 Oracle Audit[14210]: LENGTH: \"278\" SESSIONID:[7] \"4201923\" ENTRYID:[1] \"1\" STATEMENT:[1] \"2\" USERID:[9] \"DBA_ADMIN\" USERHOST:[22] \"jump-01.corp.example.com\" ACTION:[2] \"51\" RETURNCODE:[1] \"0\" OS$USERID:[8] \"secadmin\" DBID:[10] \"1234567890\" PRIV$USED:[2] \"20\" SQLTEXT:[34] \"CREATE USER svc_bi IDENTIFIED BY *\"",
+    "<134>Nov 28 14:22:20 ora-db-01 Oracle Audit[14210]: LENGTH: \"274\" SESSIONID:[7] \"4201923\" ENTRYID:[1] \"2\" STATEMENT:[1] \"3\" USERID:[9] \"DBA_ADMIN\" USERHOST:[22] \"jump-01.corp.example.com\" ACTION:[2] \"17\" RETURNCODE:[1] \"0\" OS$USERID:[8] \"secadmin\" DBID:[10] \"1234567890\" SQLTEXT:[31] \"GRANT SELECT ANY TABLE TO svc_bi\"",
+    "<134>Nov 28 14:22:25 ora-db-01 Oracle Audit[14201]: LENGTH: \"220\" SESSIONID:[7] \"4201921\" ENTRYID:[1] \"3\" ACTION:[3] \"101\" RETURNCODE:[1] \"0\" USERID:[5] \"ALICE\" USERHOST:[24] \"wks-alice.corp.example.com\" LOGOFF$PREAD:[2] \"14\" LOGOFF$LREAD:[3] \"210\" DBID:[10] \"1234567890\""
+  ]
+}

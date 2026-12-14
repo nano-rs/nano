@@ -18,7 +18,7 @@ pub struct PrevalenceQuery {
 pub struct RareArtifactsQuery {
     /// Time window for prevalence calculation
     pub window: Option<String>,
-    /// Filter by artifact type (hash, domain)
+    /// Filter by artifact type (hash, domain, registered_domain, ip, src_ip, web_src_ip, process_name, parent_child_process)
     #[serde(rename = "type")]
     pub artifact_type: Option<String>,
     /// Maximum number of results per page
@@ -32,7 +32,7 @@ pub struct RareArtifactsQuery {
 pub struct NewArtifactsQuery {
     /// ISO 8601 timestamp for "since" filter
     pub since: Option<String>,
-    /// Filter by artifact type (hash, domain)
+    /// Filter by artifact type (hash, domain, registered_domain, ip, src_ip, web_src_ip, process_name, parent_child_process)
     #[serde(rename = "type")]
     pub artifact_type: Option<String>,
     /// Maximum number of results per page
@@ -46,7 +46,7 @@ pub struct NewArtifactsQuery {
 pub struct ExportQuery {
     /// Time window for prevalence calculation
     pub window: Option<String>,
-    /// Filter by artifact type (hash, domain)
+    /// Filter by artifact type (hash, domain, registered_domain, ip, src_ip, web_src_ip, process_name, parent_child_process)
     #[serde(rename = "type")]
     pub artifact_type: Option<String>,
     /// Maximum prevalence (host count) to include
@@ -80,6 +80,18 @@ pub struct QueryArtifactsRequest {
 pub struct QueryArtifactsResponse {
     pub hash_points: Vec<ArtifactPoint>,
     pub domain_points: Vec<ArtifactPoint>,
+    #[serde(default)]
+    pub ip_points: Vec<ArtifactPoint>,
+    #[serde(default)]
+    pub registered_domain_points: Vec<ArtifactPoint>,
+    #[serde(default)]
+    pub src_ip_points: Vec<ArtifactPoint>,
+    #[serde(default)]
+    pub web_src_ip_points: Vec<ArtifactPoint>,
+    #[serde(default)]
+    pub process_points: Vec<ArtifactPoint>,
+    #[serde(default)]
+    pub parent_child_points: Vec<ArtifactPoint>,
     pub rarity_threshold: u64,
     /// True when the distinct-artifact extraction hit its cap and only a
     /// subset of matching artifacts was scored. Lets the caller distinguish
@@ -87,7 +99,8 @@ pub struct QueryArtifactsResponse {
     /// in one pass" (audit P8) — previously an over-cap result was silently
     /// swallowed into an empty 200.
     #[serde(default)]
-    pub artifacts_truncated: bool,    /// Coverage of the lookup window (a miss is unknown unless `ready`).
+    pub artifacts_truncated: bool,
+    /// Coverage of the lookup window (a miss is unknown unless `ready`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product_state: Option<PrevalenceProductState>,
 }
@@ -123,9 +136,24 @@ pub struct ScatterArtifacts {
     /// Domain artifacts
     #[serde(default)]
     pub domains: Vec<String>,
-    /// IP address artifacts
+    /// Destination IP address artifacts
     #[serde(default)]
     pub ips: Vec<String>,
+    /// Registered domain (eTLD+1) artifacts
+    #[serde(default)]
+    pub registered_domains: Vec<String>,
+    /// Non-web source IP address artifacts
+    #[serde(default)]
+    pub src_ips: Vec<String>,
+    /// Web/HTTP/Proxy/WAF client source IP artifacts
+    #[serde(default)]
+    pub web_src_ips: Vec<String>,
+    /// Process executable basename artifacts
+    #[serde(default)]
+    pub processes: Vec<String>,
+    /// Parent->child process lineage artifacts
+    #[serde(default)]
+    pub parent_child_processes: Vec<String>,
 }
 
 /// Response for single artifact prevalence
@@ -168,7 +196,7 @@ pub struct ArtifactListResponse {
 pub struct ArtifactExplorerQuery {
     /// Time window for prevalence calculation (1h, 24h, 7d, 30d)
     pub window: Option<String>,
-    /// Filter by artifact type (hash, domain, ip)
+    /// Filter by artifact type (hash, domain, registered_domain, ip, src_ip, web_src_ip, process_name, parent_child_process)
     #[serde(rename = "type")]
     pub artifact_type: Option<String>,
     /// Risk level filter (rare, new)
@@ -184,8 +212,11 @@ pub struct ArtifactExplorerQuery {
 /// Query parameters for artifact detail endpoint
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct ArtifactDetailQuery {
-    /// The artifact value (hash, domain, or IP)
+    /// The artifact value (hash, domain, registered domain, IP, process, or parent->child pair)
     pub artifact: String,
+    /// Optional artifact type hint to disambiguate overlapping values (e.g. `process_name`, `src_ip`, `web_src_ip`, `registered_domain`)
+    #[serde(rename = "type")]
+    pub artifact_type: Option<String>,
     /// Time window for detail queries (1h, 24h, 7d, 30d)
     pub window: Option<String>,
 }
@@ -202,6 +233,12 @@ mod tests {
         let truncated = QueryArtifactsResponse {
             hash_points: vec![],
             domain_points: vec![],
+            ip_points: vec![],
+            registered_domain_points: vec![],
+            src_ip_points: vec![],
+            web_src_ip_points: vec![],
+            process_points: vec![],
+            parent_child_points: vec![],
             rarity_threshold: 3,
             artifacts_truncated: true,
             product_state: None,
@@ -214,6 +251,12 @@ mod tests {
         let empty = QueryArtifactsResponse {
             hash_points: vec![],
             domain_points: vec![],
+            ip_points: vec![],
+            registered_domain_points: vec![],
+            src_ip_points: vec![],
+            web_src_ip_points: vec![],
+            process_points: vec![],
+            parent_child_points: vec![],
             rarity_threshold: 3,
             artifacts_truncated: false,
             product_state: None,

@@ -1,0 +1,22 @@
+{
+  "id": "armis_centrix_ot_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Armis Centrix OT",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Armis Centrix OT [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"alertId\":660001,\"time\":\"2026-11-28T14:22:01Z\",\"title\":\"Unauthorized Modbus Write to PLC\",\"type\":\"OT Policy Violation\",\"severity\":\"High\",\"status\":\"Unhandled\",\"description\":\"Engineering workstation initiated unexpected Modbus Function 16 write to PLC\",\"srcIp\":\"10.20.80.99\",\"dstIp\":\"10.20.80.14\",\"macAddress\":\"00:11:22:33:44:88\",\"manufacturer\":\"Rockwell Automation\",\"model\":\"ControlLogix 5580\",\"category\":\"PLC\",\"site\":\"Plant-East\",\"boundary\":\"OT-Level1\",\"mitreAttackTechniques\":[\"T0855\"]}",
+    "{\"alertId\":660002,\"time\":\"2026-11-28T14:22:05Z\",\"title\":\"Medical Infusion Pump Communicated with External IP\",\"type\":\"IoMT Anomaly\",\"severity\":\"Critical\",\"status\":\"Unhandled\",\"description\":\"IoMT device attempted outbound TLS connection to external C2 IP\",\"srcIp\":\"10.20.82.40\",\"dstIp\":\"203.0.113.199\",\"macAddress\":\"00:11:22:33:44:99\",\"manufacturer\":\"MedDevice Corp\",\"model\":\"InfusionPump v4\",\"category\":\"Medical\",\"site\":\"Hospital-West\",\"boundary\":\"IoMT-VLAN\",\"mitreAttackTechniques\":[\"T1071\"]}",
+    "{\"alertId\":660003,\"time\":\"2026-11-28T14:22:10Z\",\"title\":\"PLC Firmware Modification Detected\",\"type\":\"OT Integrity\",\"severity\":\"Critical\",\"status\":\"Investigating\",\"description\":\"Firmware download command sent over S7comm to Siemens S7-1500\",\"srcIp\":\"10.20.80.5\",\"dstIp\":\"10.20.80.15\",\"macAddress\":\"00:11:22:33:44:AA\",\"manufacturer\":\"Siemens\",\"model\":\"SIMATIC S7-1500\",\"category\":\"PLC\",\"site\":\"Plant-East\",\"boundary\":\"OT-Level1\",\"mitreAttackTechniques\":[\"T0839\"]}",
+    "{\"alertId\":660004,\"time\":\"2026-11-28T14:22:15Z\",\"title\":\"Rogue Unmanaged Device Connected to OT Switch\",\"type\":\"Network Access\",\"severity\":\"Medium\",\"status\":\"Unhandled\",\"description\":\"New laptop appeared on OT-Level2 switch port Gi1/0/22\",\"srcIp\":\"10.20.80.200\",\"dstIp\":\"10.20.80.1\",\"macAddress\":\"00:11:22:33:44:BB\",\"manufacturer\":\"Unknown\",\"category\":\"Workstation\",\"site\":\"Plant-East\",\"boundary\":\"OT-Level2\"}",
+    "{\"alertId\":660005,\"time\":\"2026-11-28T14:22:20Z\",\"title\":\"SMB Lateral Movement Inside OT Network\",\"type\":\"Threat Detection\",\"severity\":\"High\",\"status\":\"Unhandled\",\"description\":\"HMI host attempted SMB connection to 12 OT assets\",\"srcIp\":\"10.20.80.10\",\"dstIp\":\"10.20.80.16\",\"macAddress\":\"00:11:22:33:44:CC\",\"manufacturer\":\"Dell\",\"category\":\"HMI\",\"site\":\"Plant-East\",\"boundary\":\"OT-Level2\",\"mitreAttackTechniques\":[\"T0866\"]}",
+    "{\"alertId\":660006,\"time\":\"2026-11-28T14:22:25Z\",\"title\":\"Critical ICS CVE Present on Exposed Historian\",\"type\":\"Vulnerability\",\"severity\":\"High\",\"status\":\"Open\",\"description\":\"CVE-2024-43639 detected on OT Historian server\",\"srcIp\":\"10.20.80.50\",\"macAddress\":\"00:11:22:33:44:DD\",\"manufacturer\":\"HPE\",\"category\":\"Historian\",\"site\":\"Plant-East\",\"boundary\":\"OT-DMZ\"}"
+  ]
+}

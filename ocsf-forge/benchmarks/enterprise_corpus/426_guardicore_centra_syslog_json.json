@@ -1,0 +1,23 @@
+{
+  "id": "guardicore_centra_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "Guardicore Centra",
+  "description": "Google SecOps [GUARDICORE_CENTRA] (SYSLOG + JSON) — Akamai Guardicore Centra microsegmentation flow RFC 5424 syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.210Z centra-mgmt-01 guardicore - - - {\"event_type\":\"flow\",\"timestamp\":\"2026-11-28T14:22:01.210Z\",\"source_ip\":\"10.20.2.10\",\"source_port\":51422,\"destination_ip\":\"10.20.9.10\",\"destination_port\":5432,\"ip_protocol\":\"TCP\",\"action\":\"ALLOW\",\"policy_rule_name\":\"Web-to-DB-Postgres\",\"source_process\":\"java\",\"source_vm\":\"app-prod-01\",\"destination_vm\":\"db-prod-01\",\"bytes_sent\":4210}",
+    "<132>1 2026-11-28T14:22:07.405Z centra-mgmt-01 guardicore - - - {\"event_type\":\"flow\",\"timestamp\":\"2026-11-28T14:22:07.405Z\",\"source_ip\":\"10.20.8.41\",\"source_port\":54812,\"destination_ip\":\"10.20.9.10\",\"destination_port\":22,\"ip_protocol\":\"TCP\",\"action\":\"BLOCK\",\"policy_rule_name\":\"Isolate-DB-SSH\",\"source_process\":\"ssh\",\"source_vm\":\"wkstn-eve\",\"destination_vm\":\"db-prod-01\",\"bytes_sent\":60}",
+    "<134>1 2026-11-28T14:22:13.819Z centra-mgmt-01 guardicore - - - {\"event_type\":\"flow\",\"timestamp\":\"2026-11-28T14:22:13.819Z\",\"source_ip\":\"10.20.3.12\",\"source_port\":47210,\"destination_ip\":\"10.20.3.20\",\"destination_port\":6379,\"ip_protocol\":\"TCP\",\"action\":\"ALLOW\",\"policy_rule_name\":\"App-to-Redis\",\"source_process\":\"node\",\"source_vm\":\"app-prod-02\",\"destination_vm\":\"redis-01\",\"bytes_sent\":18420}",
+    "<132>1 2026-11-28T14:22:19.224Z centra-mgmt-01 guardicore - - - {\"event_type\":\"flow\",\"timestamp\":\"2026-11-28T14:22:19.224Z\",\"source_ip\":\"10.20.2.11\",\"source_port\":52401,\"destination_ip\":\"10.20.0.10\",\"destination_port\":445,\"ip_protocol\":\"TCP\",\"action\":\"BLOCK\",\"policy_rule_name\":\"Block-DMZ-to-DC-SMB\",\"source_process\":\"cmd.exe\",\"source_vm\":\"web-prod-01\",\"destination_vm\":\"dc01\",\"bytes_sent\":52}",
+    "<134>1 2026-11-28T14:22:25.630Z centra-mgmt-01 guardicore - - - {\"event_type\":\"flow\",\"timestamp\":\"2026-11-28T14:22:25.630Z\",\"source_ip\":\"10.20.1.15\",\"source_port\":53011,\"destination_ip\":\"10.20.0.10\",\"destination_port\":53,\"ip_protocol\":\"UDP\",\"action\":\"ALLOW\",\"policy_rule_name\":\"Corp-DNS\",\"source_process\":\"svchost.exe\",\"source_vm\":\"wkstn-alice\",\"destination_vm\":\"dc01\",\"bytes_sent\":84}",
+    "<132>1 2026-11-28T14:22:31.015Z centra-mgmt-01 guardicore - - - {\"event_type\":\"flow\",\"timestamp\":\"2026-11-28T14:22:31.015Z\",\"source_ip\":\"10.20.3.12\",\"source_port\":55102,\"destination_ip\":\"203.0.113.199\",\"destination_port\":4444,\"ip_protocol\":\"TCP\",\"action\":\"BLOCK\",\"policy_rule_name\":\"Block-Egress-Unknown\",\"source_process\":\"python3\",\"source_vm\":\"app-prod-02\",\"destination_vm\":\"external\",\"bytes_sent\":60}",
+    "<134>1 2026-11-28T14:22:38.901Z centra-mgmt-01 guardicore - - - {\"event_type\":\"flow\",\"timestamp\":\"2026-11-28T14:22:38.901Z\",\"source_ip\":\"10.20.0.40\",\"source_port\":50214,\"destination_ip\":\"10.20.2.10\",\"destination_port\":22,\"ip_protocol\":\"TCP\",\"action\":\"ALLOW\",\"policy_rule_name\":\"Jump-to-Linux-SSH\",\"source_process\":\"ssh\",\"source_vm\":\"jump-01\",\"destination_vm\":\"app-prod-01\",\"bytes_sent\":2840}"
+  ]
+}

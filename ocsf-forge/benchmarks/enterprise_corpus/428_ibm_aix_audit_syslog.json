@@ -1,0 +1,23 @@
+{
+  "id": "ibm_aix_audit_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "AIX system",
+  "description": "Google SecOps [AIX_SYSTEM] (SYSLOG) — IBM AIX auth|security sshd, su, and login syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<38>Nov 28 14:22:01 aix-prod-01.corp.example.com auth|security:info sshd[14201]: Accepted publickey for alice from 10.20.1.15 port 51422 ssh2",
+    "<36>Nov 28 14:22:07 aix-prod-01.corp.example.com auth|security:notice sshd[14205]: Failed password for bob from 203.0.113.77 port 49102 ssh2",
+    "<36>Nov 28 14:22:13 aix-prod-01.corp.example.com auth|security:notice su: BAD SU from eve to root at /dev/pts/2",
+    "<38>Nov 28 14:22:19 aix-prod-01.corp.example.com auth|security:info su: from adm_alice to root at /dev/pts/0",
+    "<38>Nov 28 14:22:25 aix-prod-02.corp.example.com auth|security:info login: LOGIN on /dev/pts/3 BY carol FROM 10.20.1.18",
+    "<34>Nov 28 14:22:31 aix-prod-02.corp.example.com auth|security:crit sshd[14219]: Failed password for invalid user admin from 192.0.2.88 port 55812 ssh2",
+    "<38>Nov 28 14:22:38 aix-prod-01.corp.example.com auth|security:info sshd[14225]: Accepted password for dave from 10.20.2.25 port 50214 ssh2"
+  ]
+}

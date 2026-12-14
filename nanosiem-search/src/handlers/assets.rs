@@ -88,9 +88,11 @@ pub async fn get_asset_events(
     // NAN-1801: the caller's effective source scope changes the executed SQL,
     // so it is part of result identity — fold it into the cache key.
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "aevents",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -108,12 +110,50 @@ pub async fn get_asset_events(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<AssetEventsResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<AssetEventsResponse>(&cache_key).await {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("asset_events_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
             }
         }
+    }
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .asset_events_paginated_for_tenant(
+                &request.identifier_field,
+                &request.identifier_value,
+                &request.identities,
+                &request.time_range,
+                request.offset,
+                request.limit,
+                request.filters.as_ref(),
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("asset_events_nano_ocsf", duration_ms, result.is_ok());
+        let (events, total_count, facets) = result?;
+        let has_more = request.offset + events.len() < total_count as usize;
+        let mut response = AssetEventsResponse {
+            events,
+            total_count,
+            facets,
+            offset: request.offset,
+            limit: request.limit,
+            has_more,
+        };
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
     // Convert TimeRangeInput to TimeRange (the internal type)
@@ -144,7 +184,7 @@ pub async fn get_asset_events(
 
     let has_more = request.offset + events.len() < total_count as usize;
 
-    let response = AssetEventsResponse {
+    let mut response = AssetEventsResponse {
         events,
         total_count,
         facets,
@@ -152,6 +192,7 @@ pub async fn get_asset_events(
         limit: request.limit,
         has_more,
     };
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
@@ -237,9 +278,11 @@ pub async fn get_cloud_events(
     require_search_execute(&auth)?;
 
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "cevents",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.query.as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),
@@ -253,12 +296,50 @@ pub async fn get_cloud_events(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<CloudEventsResponse>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<CloudEventsResponse>(&cache_key).await {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("cloud_events_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
             }
         }
+    }
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .cloud_events_paginated_for_tenant(
+                &request.query,
+                &request.time_range,
+                request.offset,
+                request.limit,
+                request.filters.as_ref(),
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("cloud_events_nano_ocsf", duration_ms, result.is_ok());
+        let (events, total_count, facets, resources, user_activity) = result?;
+        let has_more = request.offset + events.len() < total_count as usize;
+        let mut response = CloudEventsResponse {
+            events,
+            total_count,
+            facets,
+            offset: request.offset,
+            limit: request.limit,
+            has_more,
+            resources,
+            user_activity,
+        };
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
     let time_range =
@@ -286,7 +367,7 @@ pub async fn get_cloud_events(
 
     let has_more = request.offset + events.len() < total_count as usize;
 
-    let response = CloudEventsResponse {
+    let mut response = CloudEventsResponse {
         events,
         total_count,
         facets,
@@ -296,6 +377,7 @@ pub async fn get_cloud_events(
         resources,
         user_activity,
     };
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
@@ -356,9 +438,11 @@ pub async fn get_cloud_user_timeline(
     require_search_execute(&auth)?;
 
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "cusertl",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.query.as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),
@@ -368,15 +452,41 @@ pub async fn get_cloud_user_timeline(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache
+            if let Some(mut cached) = cache
                 .get_cached::<CloudUserTimelineResponse>(&cache_key)
                 .await
             {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("cloud_user_timeline_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
             }
         }
+    }
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .cloud_user_timeline_for_tenant(
+                &request.query,
+                &request.time_range,
+                &request.user,
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("cloud_user_timeline_nano_ocsf", duration_ms, result.is_ok());
+        let (events, summary) = result?;
+        let mut response = CloudUserTimelineResponse { events, summary };
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
     let time_range =
@@ -395,7 +505,8 @@ pub async fn get_cloud_user_timeline(
         SearchError::QueryError("Failed to fetch cloud user timeline".to_string())
     })?;
 
-    let response = CloudUserTimelineResponse { events, summary };
+    let mut response = CloudUserTimelineResponse { events, summary };
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
@@ -460,9 +571,11 @@ pub async fn get_cloud_entity_pivot(
     require_search_execute(&auth)?;
 
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "centity",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.query.as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),
@@ -473,15 +586,46 @@ pub async fn get_cloud_entity_pivot(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache
+            if let Some(mut cached) = cache
                 .get_cached::<CloudEntityPivotResponse>(&cache_key)
                 .await
             {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("cloud_entity_pivot_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
             }
         }
+    }
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let result = nano
+            .cloud_entity_pivot_for_tenant(
+                &request.query,
+                &request.time_range,
+                &request.entity_type,
+                &request.entity_value,
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("cloud_entity_pivot_nano_ocsf", duration_ms, result.is_ok());
+        let (events, cross_references, entity_summary) = result?;
+        let mut response = CloudEntityPivotResponse {
+            events,
+            cross_references,
+            entity_summary,
+        };
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
     let time_range =
@@ -506,11 +650,12 @@ pub async fn get_cloud_entity_pivot(
         SearchError::QueryError("Failed to fetch entity pivot".to_string())
     })?;
 
-    let response = CloudEntityPivotResponse {
+    let mut response = CloudEntityPivotResponse {
         events,
         cross_references,
         entity_summary,
     };
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
@@ -574,9 +719,11 @@ pub async fn get_asset_true_time_range(
     // caller. Restricted callers are routed by the service to a scoped raw
     // scan, so the effective scope is both execution input and cache identity.
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "atruerange",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -596,6 +743,32 @@ pub async fn get_asset_true_time_range(
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
             }
         }
+    }
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let (first_seen, last_seen) = nano
+            .asset_true_time_range_for_tenant(
+                &request.identifier_field,
+                &request.identifier_value,
+                &request.identities,
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await?;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("asset_true_time_range_nano_ocsf", duration_ms, true);
+        let response = AssetTrueTimeRangeResponse {
+            first_seen,
+            last_seen,
+        };
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
     let (first_seen, last_seen) = state
@@ -694,12 +867,73 @@ pub struct AssetArtifactsResponse {
     pub hashes: Vec<ArtifactOccurrence>,
     /// Domain occurrences (one per event, filtered by max_host_count)
     pub domains: Vec<ArtifactOccurrence>,
+    /// Destination IP occurrences (one per event, filtered by max_host_count)
+    #[serde(default)]
+    pub ips: Vec<ArtifactOccurrence>,
+    /// Registered domain (eTLD+1) occurrences (one per event, filtered by max_host_count)
+    #[serde(default)]
+    pub registered_domains: Vec<ArtifactOccurrence>,
+    /// Non-web source IP occurrences (one per event, filtered by max_host_count)
+    #[serde(default)]
+    pub src_ips: Vec<ArtifactOccurrence>,
+    /// Web/HTTP/Proxy/WAF client source IP occurrences (one per event, filtered by max_host_count)
+    #[serde(default)]
+    pub web_src_ips: Vec<ArtifactOccurrence>,
+    /// Process executable basename occurrences (one per event, filtered by max_host_count)
+    #[serde(default)]
+    pub processes: Vec<ArtifactOccurrence>,
+    /// Parent->child process lineage occurrences (one per event, filtered by max_host_count)
+    #[serde(default)]
+    pub parent_child_processes: Vec<ArtifactOccurrence>,
     /// Prevalence data for ALL unique hashes (unfiltered — enables slider range calculation)
     pub hash_prevalence: Vec<ArtifactPrevalence>,
     /// Prevalence data for ALL unique domains (unfiltered)
     pub domain_prevalence: Vec<ArtifactPrevalence>,
+    /// Prevalence data for ALL unique destination IPs (unfiltered)
+    #[serde(default)]
+    pub ip_prevalence: Vec<ArtifactPrevalence>,
+    /// Prevalence data for ALL unique registered domains (unfiltered)
+    #[serde(default)]
+    pub registered_domain_prevalence: Vec<ArtifactPrevalence>,
+    /// Prevalence data for ALL unique non-web source IPs (unfiltered)
+    #[serde(default)]
+    pub src_ip_prevalence: Vec<ArtifactPrevalence>,
+    /// Prevalence data for ALL unique web source IPs (unfiltered)
+    #[serde(default)]
+    pub web_src_ip_prevalence: Vec<ArtifactPrevalence>,
+    /// Prevalence data for ALL unique process basenames (unfiltered)
+    #[serde(default)]
+    pub process_prevalence: Vec<ArtifactPrevalence>,
+    /// Prevalence data for ALL unique parent->child process pairs (unfiltered)
+    #[serde(default)]
+    pub parent_child_prevalence: Vec<ArtifactPrevalence>,
     /// The rarity threshold from prevalence settings
     pub rarity_threshold: u64,
+}
+
+impl AssetArtifactsResponse {
+    /// Construct an empty response with all 8 artifact/prevalence buckets cleared.
+    pub fn empty(rarity_threshold: u64) -> Self {
+        Self {
+            hashes: Vec::new(),
+            domains: Vec::new(),
+            ips: Vec::new(),
+            registered_domains: Vec::new(),
+            src_ips: Vec::new(),
+            web_src_ips: Vec::new(),
+            processes: Vec::new(),
+            parent_child_processes: Vec::new(),
+            hash_prevalence: Vec::new(),
+            domain_prevalence: Vec::new(),
+            ip_prevalence: Vec::new(),
+            registered_domain_prevalence: Vec::new(),
+            src_ip_prevalence: Vec::new(),
+            web_src_ip_prevalence: Vec::new(),
+            process_prevalence: Vec::new(),
+            parent_child_prevalence: Vec::new(),
+            rarity_threshold,
+        }
+    }
 }
 
 /// Fetch per-event artifact occurrences with server-side prevalence filtering
@@ -733,9 +967,11 @@ pub async fn get_asset_artifacts(
     require_search_execute(&auth)?;
 
     let scope = super::search::effective_scope(&auth);
+    let caller_tenant = auth.explicit_tenant_id();
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "aartifacts",
         &[
+            caller_tenant.as_deref().unwrap_or("").as_bytes(),
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -750,15 +986,43 @@ pub async fn get_asset_artifacts(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache
+            if let Some(mut cached) = cache
                 .get_cached::<AssetArtifactsResponse>(&cache_key)
                 .await
             {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("asset_artifacts_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
             }
         }
+    }
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let rarity_threshold = nano.rarity_threshold();
+        let mut response = nano
+            .asset_artifacts_for_tenant(
+                &request.identifier_field,
+                &request.identifier_value,
+                &request.identities,
+                &request.time_range,
+                request.max_host_count,
+                rarity_threshold,
+                &scope,
+                caller_tenant.as_deref(),
+            )
+            .await?;
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        record_search_query("asset_artifacts_nano_ocsf", duration_ms, true);
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
+        return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
 
     let time_range =
@@ -814,13 +1078,7 @@ pub async fn get_asset_artifacts(
     if hash_summaries.is_empty() && domain_summaries.is_empty() {
         return Ok((
             crate::cache::cache_status_headers(false, None),
-            Json(AssetArtifactsResponse {
-                hashes: vec![],
-                domains: vec![],
-                hash_prevalence: vec![],
-                domain_prevalence: vec![],
-                rarity_threshold: 0,
-            }),
+            Json(AssetArtifactsResponse::empty(0)),
         ));
     }
 
@@ -921,13 +1179,26 @@ pub async fn get_asset_artifacts(
         request.max_host_count,
     );
 
-    let response = AssetArtifactsResponse {
+    let mut response = AssetArtifactsResponse {
         hashes,
         domains,
+        ips: Vec::new(),
+        registered_domains: Vec::new(),
+        src_ips: Vec::new(),
+        web_src_ips: Vec::new(),
+        processes: Vec::new(),
+        parent_child_processes: Vec::new(),
         hash_prevalence: all_hash_prevalence,
         domain_prevalence: all_domain_prevalence,
-        rarity_threshold: rarity_threshold,
+        ip_prevalence: Vec::new(),
+        registered_domain_prevalence: Vec::new(),
+        src_ip_prevalence: Vec::new(),
+        web_src_ip_prevalence: Vec::new(),
+        process_prevalence: Vec::new(),
+        parent_child_prevalence: Vec::new(),
+        rarity_threshold,
     };
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();

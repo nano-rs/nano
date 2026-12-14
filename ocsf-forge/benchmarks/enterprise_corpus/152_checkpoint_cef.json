@@ -1,0 +1,22 @@
+{
+  "id": "checkpoint_cef",
+  "category": "firewalls_ngfw",
+  "vendor": "Checkpoint CEF",
+  "description": "Enterprise firewalls ngfw telemetry (CEF) for Checkpoint CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cp-mgmt-01 CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Accept|Accept|3|act=Accept app=HTTPS dst=198.51.100.44 dpt=443 src=10.20.1.15 spt=51422 proto=TCP in=1220 out=4800 suser=alice dvc=10.20.0.1 dvchost=cp-gw-01 cs1Label=Rule Name cs1=Allow HTTPS Outbound rt=Nov 28 2026 14:22:01",
+    "<132>Nov 28 14:22:05 cp-mgmt-01 CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Drop|Drop|6|act=Drop app=SSH dst=198.51.100.10 dpt=22 src=203.0.113.77 spt=44100 proto=TCP in=60 out=0 dvc=10.20.0.1 dvchost=cp-gw-01 cs1Label=Rule Name cs1=Cleanup Drop rt=Nov 28 2026 14:22:05",
+    "<134>Nov 28 14:22:10 cp-mgmt-01 CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Accept|Accept|2|act=Accept app=DNS dst=192.0.2.53 dpt=53 src=10.20.1.18 spt=53011 proto=UDP in=96 out=192 suser=charlie dvc=10.20.0.1 dvchost=cp-gw-01 cs1Label=Rule Name cs1=Allow DNS rt=Nov 28 2026 14:22:10",
+    "<132>Nov 28 14:22:15 cp-mgmt-01 CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Reject|Reject|7|act=Reject app=SMB dst=10.20.9.5 dpt=445 src=10.20.5.33 spt=49880 proto=TCP in=120 out=0 suser=diana dvc=10.20.0.2 dvchost=cp-gw-02 cs1Label=Rule Name cs1=Deny Lateral SMB rt=Nov 28 2026 14:22:15",
+    "<134>Nov 28 14:22:20 cp-mgmt-01 CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Accept|Accept|3|act=Accept app=HTTPS dst=198.51.100.88 dpt=8443 src=10.20.1.25 spt=55210 proto=TCP in=2048 out=8192 suser=bob dvc=10.20.0.2 dvchost=cp-gw-02 cs1Label=Rule Name cs1=Allow CI HTTPS rt=Nov 28 2026 14:22:20",
+    "<132>Nov 28 14:22:25 cp-mgmt-01 CEF:0|Check Point|VPN-1 & FireWall-1|Check Point|Drop|Drop|8|act=Drop app=RDP dst=10.20.2.10 dpt=3389 src=192.0.2.88 spt=60112 proto=TCP in=64 out=0 dvc=10.20.0.1 dvchost=cp-gw-01 cs1Label=Rule Name cs1=Deny Inbound RDP rt=Nov 28 2026 14:22:25"
+  ]
+}

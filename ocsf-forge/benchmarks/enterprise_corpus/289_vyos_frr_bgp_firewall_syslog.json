@@ -1,0 +1,23 @@
+{
+  "id": "vyos_frr_bgp_firewall_syslog",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Vyos Frr BGP",
+  "description": "Enterprise network firewall sase routing telemetry (Syslog prose) for Vyos Frr BGP [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 vyos-core-01 kernel: [WAN_IN-100-D] IN=eth0 OUT= MAC=00:11:22:33:44:55:aa:bb:cc:dd:ee:01:08:00 SRC=203.0.113.77 DST=198.51.100.1 LEN=60 TOS=0x00 PREC=0x00 TTL=52 ID=41201 DF PROTO=TCP SPT=48210 DPT=22 WINDOW=64240 SYN",
+    "<134>Nov 28 14:22:05 vyos-core-01 kernel: [LAN_OUT-10-A] IN=eth1 OUT=eth0 SRC=10.20.1.15 DST=198.51.100.44 LEN=52 PROTO=TCP SPT=51422 DPT=443 WINDOW=65535 ACK",
+    "<132>Nov 28 14:22:10 vyos-core-01 bgpd[1120]: %ADJCHANGE: neighbor 198.51.100.254(isp-peer-01) in vrf default Down - BGP Notification received (Hold Timer Expired)",
+    "<134>Nov 28 14:22:15 vyos-core-01 bgpd[1120]: %ADJCHANGE: neighbor 198.51.100.254(isp-peer-01) in vrf default Up",
+    "<134>Nov 28 14:22:20 vyos-core-01 kernel: [WAN_IN-200-D] IN=eth0 OUT= SRC=192.0.2.88 DST=198.51.100.1 LEN=44 PROTO=TCP SPT=59102 DPT=179 WINDOW=1024 SYN",
+    "<132>Nov 28 14:22:25 vyos-core-01 bgpd[1120]: %NOTIFICATION: received from neighbor 203.0.113.254 6/4 (Cease/Administratively Reset)",
+    "<134>Nov 28 14:22:30 vyos-core-01 kernel: [LAN_IN-50-D] IN=eth1 OUT=eth2 SRC=10.20.5.33 DST=10.20.9.5 LEN=60 PROTO=TCP SPT=49880 DPT=445 WINDOW=64240 SYN"
+  ]
+}

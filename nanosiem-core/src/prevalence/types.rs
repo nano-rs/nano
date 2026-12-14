@@ -83,10 +83,20 @@ pub enum ArtifactType {
     Domain,
     /// Subdomain (e.g., "evil.example.com")
     Subdomain,
-    /// Public IP address
+    /// Public IP address (destination / general)
     IpAddress,
     /// Private IP address (RFC1918)
     IpAddressPrivate,
+    /// Registered domain (eTLD+1, e.g., "example.co.uk")
+    RegisteredDomain,
+    /// Non-web source IP address (network/auth traffic)
+    SrcIp,
+    /// Web/HTTP/Proxy/WAF client source IP address
+    WebSrcIp,
+    /// Normalized process executable basename (e.g., "powershell.exe")
+    ProcessName,
+    /// Parent->child process execution lineage (e.g., "winword.exe->powershell.exe")
+    ParentChildProcess,
 }
 
 impl ArtifactType {
@@ -99,6 +109,17 @@ impl ArtifactType {
     /// IP validation:
     /// - Must be a valid IPv4 or IPv6 address
     /// - Private IPs (RFC1918) are marked as IpAddressPrivate
+    ///
+    /// Parent->child lineage validation:
+    /// - Contains a single `"->"` with valid non-empty left and right process
+    ///   tokens/paths (optional whitespace around `"->"` is allowed)
+    ///
+    /// Process name validation:
+    /// - Unambiguous non-IANA-TLD executable/script/package basenames (`.exe`,
+    ///   `.dll`, `.ps1`, etc.) OR explicit Unix/Windows filesystem paths
+    ///   (e.g. `/bin/sh`, `/usr/bin/python3`, `C:\Users\alice\foo.py`)
+    /// - Bare valid IANA ccTLD domains (`.sh`, `.py`, `.so`, etc.) are NOT
+    ///   classified as processes and stay `Domain` / `Subdomain`
     ///
     /// Domain validation:
     /// - Must contain at least one dot
@@ -129,6 +150,43 @@ impl ArtifactType {
             };
         }
 
+        // Check for parent->child process lineage BEFORE domain validation
+        // (e.g. "winword.exe->powershell.exe", "cmd.exe -> powershell.exe").
+        // Reject strings containing more than one "->" or multi-word non-path
+        // segments to stay in parity with TypeScript `detectArtifact`.
+        if let Some((raw_parent, raw_child)) = value.trim().split_once("->") {
+            let parent = raw_parent.trim();
+            let child = raw_child.trim();
+            let looks_like_token = |s: &str| {
+                if s.is_empty() || s.chars().any(char::is_control) || s.contains("://") {
+                    return false;
+                }
+                let has_sep = s.contains('/') || s.contains('\\');
+                if s.chars().any(char::is_whitespace) && !has_sep {
+                    return false;
+                }
+                let unquoted = s.trim_matches(|c| c == '"' || c == '\'').trim();
+                let base = unquoted
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(unquoted)
+                    .trim();
+                !base.chars().any(char::is_whitespace) && Self::is_valid_process_basename(base)
+            };
+            if !child.contains("->") && looks_like_token(parent) && looks_like_token(child) {
+                return ArtifactType::ParentChildProcess;
+            }
+        }
+
+        // Check for unambiguous executable/script basenames and explicit
+        // filesystem paths BEFORE domain validation so values like
+        // `powershell.exe`, `dropper.dll`, `evil.ps1`, `/bin/sh`, or
+        // `C:\Users\alice\foo.py` classify as `ProcessName`, while bare real
+        // IANA ccTLDs (`transfer.sh`, `example.py`, `nic.so`) remain `Domain`.
+        if Self::is_executable_name(&value_lower) {
+            return ArtifactType::ProcessName;
+        }
+
         // Check if it's a valid domain
         if Self::is_valid_domain(&value_lower) {
             let parts: Vec<&str> = value_lower.split('.').collect();
@@ -140,6 +198,123 @@ impl ArtifactType {
         }
 
         ArtifactType::HashUnknown
+    }
+
+    /// Unambiguous executable, library, script, and package filename extensions
+    /// that are NOT valid IANA TLDs and must not be misclassified as domain TLDs
+    /// (e.g. `.exe`, `.dll`, `.ps1`). Real IANA ccTLDs such as `.sh`, `.py`, and
+    /// `.so` are deliberately excluded so bare domains like `transfer.sh`,
+    /// `example.py`, and `nic.so` stay classified as `Domain`.
+    const EXECUTABLE_EXTENSIONS: &'static [&'static str] = &[
+        "exe", "dll", "sys", "bat", "cmd", "ps1", "vbs", "msi", "scr", "jar", "bin", "elf",
+        "dylib", "apk", "dmg", "pkg", "deb", "rpm", "appimage",
+    ];
+
+    fn is_executable_extension(ext: &str) -> bool {
+        Self::EXECUTABLE_EXTENSIONS.contains(&ext)
+    }
+
+    fn is_valid_process_basename(base: &str) -> bool {
+        !base.is_empty()
+            && base.len() <= 128
+            && !base.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && !base.bytes().all(|b| b.is_ascii_digit())
+            && base.chars().any(|c| c.is_ascii_alphanumeric())
+    }
+
+    fn is_executable_path(value_lower: &str) -> bool {
+        if value_lower.is_empty()
+            || value_lower.contains("->")
+            || value_lower.contains("://")
+            || value_lower.chars().any(char::is_control)
+            || value_lower.ends_with('/')
+            || value_lower.ends_with('\\')
+        {
+            return false;
+        }
+
+        let has_slash = value_lower.contains('/');
+        let has_backslash = value_lower.contains('\\');
+        if !has_slash && !has_backslash {
+            return false;
+        }
+
+        let bytes = value_lower.as_bytes();
+        let is_drive_backslash = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        let is_drive_slash = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/';
+        let is_unc = value_lower.starts_with("\\\\") && value_lower[2..].contains('\\');
+
+        // Reject colons outside a leading Windows drive prefix (`C:\...` / `C:/...`).
+        let colon_start = if is_drive_backslash || is_drive_slash {
+            2
+        } else {
+            0
+        };
+        if value_lower[colon_start..].contains(':') {
+            return false;
+        }
+
+        if value_lower.chars().any(char::is_whitespace) {
+            // Allow whitespace only inside canonical Windows backslash directory
+            // names (`C:\Program Files\...\python.exe`, `\\server\My Share\tool.exe`);
+            // reject command lines like `/bin/sh -c id` or `C:\Windows\cmd.exe /c`.
+            if (!is_drive_backslash && !is_unc) || has_slash {
+                return false;
+            }
+            let segments: Vec<&str> = value_lower.split('\\').collect();
+            let Some(&base) = segments.last() else {
+                return false;
+            };
+            if base.chars().any(char::is_whitespace) || !Self::is_valid_process_basename(base) {
+                return false;
+            }
+            return segments.iter().all(|seg| seg.trim() == *seg);
+        }
+
+        // No whitespace: require an explicit filesystem path shape so scheme-less
+        // URLs (`example.com/path`), CIDRs (`10.0.0.0/24`), dates (`2026/12/13`),
+        // and prose (`and/or`) do not classify as `ProcessName`.
+        let looks_like_path = value_lower.starts_with('/')
+            || value_lower.starts_with("./")
+            || value_lower.starts_with("../")
+            || value_lower.starts_with("~/")
+            || is_drive_slash
+            || is_drive_backslash
+            || is_unc
+            || (has_backslash && !value_lower.starts_with("\\\\"));
+        if !looks_like_path {
+            return false;
+        }
+
+        let Some(base) = value_lower.rsplit(['/', '\\']).next() else {
+            return false;
+        };
+        Self::is_valid_process_basename(base)
+    }
+
+    fn is_executable_name(value_lower: &str) -> bool {
+        if value_lower.is_empty()
+            || value_lower.contains("->")
+            || value_lower.chars().any(char::is_control)
+        {
+            return false;
+        }
+        if value_lower.contains('/') || value_lower.contains('\\') {
+            return Self::is_executable_path(value_lower);
+        }
+        if value_lower.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let Some((stem, ext)) = value_lower.rsplit_once('.') else {
+            return false;
+        };
+        stem.chars().any(|c| c.is_ascii_alphanumeric()) && Self::is_executable_extension(ext)
     }
 
     /// Check if an IP address is private (RFC1918 for IPv4, or private ranges for IPv6)
@@ -191,13 +366,16 @@ impl ArtifactType {
             return false;
         }
 
-        // TLD must be at least 2 characters
+        // TLD must be at least 2 characters, not numeric-only, and not an executable extension
         if let Some(tld) = parts.last() {
             if tld.len() < 2 {
                 return false;
             }
             // TLD must not be numeric-only
             if tld.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            if Self::is_executable_extension(tld) {
                 return false;
             }
         }
@@ -247,17 +425,54 @@ impl ArtifactType {
         )
     }
 
-    /// Check if this is a domain type
+    /// Check if this is a hostname/domain type (root domain or subdomain)
     pub fn is_domain(&self) -> bool {
         matches!(self, ArtifactType::Domain | ArtifactType::Subdomain)
     }
 
-    /// Check if this is an IP address type
+    /// Check if this is a registered domain (eTLD+1) type
+    pub fn is_registered_domain(&self) -> bool {
+        matches!(self, ArtifactType::RegisteredDomain)
+    }
+
+    /// Check if this is any domain-family type (domain, subdomain, or registered domain)
+    pub fn is_any_domain(&self) -> bool {
+        matches!(
+            self,
+            ArtifactType::Domain | ArtifactType::Subdomain | ArtifactType::RegisteredDomain
+        )
+    }
+
+    /// Check if this is a destination/general IP address type
     pub fn is_ip(&self) -> bool {
         matches!(
             self,
             ArtifactType::IpAddress | ArtifactType::IpAddressPrivate
         )
+    }
+
+    /// Check if this is any IP-family type (destination IP, private IP, source IP, or web source IP)
+    pub fn is_any_ip(&self) -> bool {
+        matches!(
+            self,
+            ArtifactType::IpAddress
+                | ArtifactType::IpAddressPrivate
+                | ArtifactType::SrcIp
+                | ArtifactType::WebSrcIp
+        )
+    }
+
+    /// Check if this is a process-family type (process name or parent->child lineage)
+    pub fn is_process(&self) -> bool {
+        matches!(
+            self,
+            ArtifactType::ProcessName | ArtifactType::ParentChildProcess
+        )
+    }
+
+    /// Check if this is a parent->child process lineage type
+    pub fn is_parent_child(&self) -> bool {
+        matches!(self, ArtifactType::ParentChildProcess)
     }
 }
 
@@ -271,6 +486,11 @@ impl std::fmt::Display for ArtifactType {
             ArtifactType::Subdomain => write!(f, "subdomain"),
             ArtifactType::IpAddress => write!(f, "ip"),
             ArtifactType::IpAddressPrivate => write!(f, "ip_private"),
+            ArtifactType::RegisteredDomain => write!(f, "registered_domain"),
+            ArtifactType::SrcIp => write!(f, "src_ip"),
+            ArtifactType::WebSrcIp => write!(f, "web_src_ip"),
+            ArtifactType::ProcessName => write!(f, "process_name"),
+            ArtifactType::ParentChildProcess => write!(f, "parent_child_process"),
         }
     }
 }
@@ -413,9 +633,24 @@ pub struct PrevalenceScatterData {
     pub hash_points: Vec<PrevalenceScatterPoint>,
     /// Domain prevalence points
     pub domain_points: Vec<PrevalenceScatterPoint>,
-    /// IP address prevalence points
+    /// Destination IP address prevalence points
     #[serde(default)]
     pub ip_points: Vec<PrevalenceScatterPoint>,
+    /// Registered domain (eTLD+1) prevalence points
+    #[serde(default)]
+    pub registered_domain_points: Vec<PrevalenceScatterPoint>,
+    /// Non-web source IP address prevalence points
+    #[serde(default)]
+    pub src_ip_points: Vec<PrevalenceScatterPoint>,
+    /// Web/HTTP/Proxy/WAF client source IP prevalence points
+    #[serde(default)]
+    pub web_src_ip_points: Vec<PrevalenceScatterPoint>,
+    /// Process basename prevalence points
+    #[serde(default)]
+    pub process_points: Vec<PrevalenceScatterPoint>,
+    /// Parent->child process lineage prevalence points
+    #[serde(default)]
+    pub parent_child_points: Vec<PrevalenceScatterPoint>,
     /// Current rarity threshold
     pub rarity_threshold: u64,
     /// Coverage of the lookup window (warming / partial / ready).
@@ -1045,5 +1280,244 @@ mod tests {
             "empty top_file_names should be skipped"
         );
         assert!(json.get("threat_intel").is_none());
+    }
+
+    #[test]
+    fn test_v261_artifact_types_detect_serde_display_and_predicates() {
+        assert_eq!(
+            ArtifactType::detect("winword.exe->powershell.exe"),
+            ArtifactType::ParentChildProcess
+        );
+        assert_eq!(
+            ArtifactType::detect("bash->curl"),
+            ArtifactType::ParentChildProcess
+        );
+        assert_ne!(
+            ArtifactType::detect("->powershell.exe"),
+            ArtifactType::ParentChildProcess
+        );
+        assert_ne!(
+            ArtifactType::detect("winword.exe->"),
+            ArtifactType::ParentChildProcess
+        );
+        assert_eq!(
+            ArtifactType::detect("winword.exe -> powershell.exe"),
+            ArtifactType::ParentChildProcess
+        );
+        assert_eq!(
+            ArtifactType::detect("cmd.exe -> powershell.exe"),
+            ArtifactType::ParentChildProcess
+        );
+        assert_ne!(
+            ArtifactType::detect("not a process -> pair here"),
+            ArtifactType::ParentChildProcess
+        );
+        // Reject strings with more than one "->" to match TypeScript `detectArtifact`.
+        assert_ne!(
+            ArtifactType::detect("a->b->c"),
+            ArtifactType::ParentChildProcess
+        );
+        assert_ne!(
+            ArtifactType::detect("winword.exe->cmd.exe->powershell.exe"),
+            ArtifactType::ParentChildProcess
+        );
+
+        // Unambiguous non-IANA-TLD executable/script/package basenames classify
+        // as ProcessName, never Domain.
+        for exe in [
+            "powershell.exe",
+            "PowerShell.EXE",
+            "cmd.exe",
+            "svchost.exe",
+            "dropper.dll",
+            "driver.sys",
+            "run.bat",
+            "launch.cmd",
+            "evil.ps1",
+            "drop.vbs",
+            "setup.msi",
+            "screensaver.scr",
+            "app.jar",
+            "payload.bin",
+            "implant.elf",
+            "libfoo.dylib",
+            "mobile.apk",
+            "installer.dmg",
+            "bundle.pkg",
+            "agent.deb",
+            "agent.rpm",
+            "nano.appimage",
+        ] {
+            assert_eq!(
+                ArtifactType::detect(exe),
+                ArtifactType::ProcessName,
+                "expected {exe} to classify as ProcessName"
+            );
+            assert!(
+                !ArtifactType::is_valid_domain_value(exe),
+                "expected {exe} not to be treated as a valid domain"
+            );
+        }
+
+        let wire_cases = [
+            (ArtifactType::RegisteredDomain, "registered_domain"),
+            (ArtifactType::SrcIp, "src_ip"),
+            (ArtifactType::WebSrcIp, "web_src_ip"),
+            (ArtifactType::ProcessName, "process_name"),
+            (ArtifactType::ParentChildProcess, "parent_child_process"),
+        ];
+        for (variant, expected) in wire_cases {
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(
+                serde_json::to_value(variant).unwrap(),
+                serde_json::json!(expected)
+            );
+            let round_trip: ArtifactType =
+                serde_json::from_value(serde_json::json!(expected)).unwrap();
+            assert_eq!(round_trip, variant);
+        }
+
+        assert!(ArtifactType::RegisteredDomain.is_registered_domain());
+        assert!(ArtifactType::RegisteredDomain.is_any_domain());
+        assert!(!ArtifactType::RegisteredDomain.is_domain());
+
+        assert!(ArtifactType::SrcIp.is_any_ip());
+        assert!(!ArtifactType::SrcIp.is_ip());
+        assert!(ArtifactType::WebSrcIp.is_any_ip());
+        assert!(!ArtifactType::WebSrcIp.is_ip());
+        assert!(ArtifactType::IpAddress.is_any_ip());
+        assert!(ArtifactType::IpAddress.is_ip());
+
+        assert!(ArtifactType::ProcessName.is_process());
+        assert!(!ArtifactType::ProcessName.is_parent_child());
+        assert!(ArtifactType::ParentChildProcess.is_process());
+        assert!(ArtifactType::ParentChildProcess.is_parent_child());
+
+        // Legacy scatter JSON without the 5 new point arrays deserializes via #[serde(default)].
+        let legacy_json = serde_json::json!({
+            "hash_points": [],
+            "domain_points": [],
+            "ip_points": [],
+            "rarity_threshold": 3
+        });
+        let scatter: PrevalenceScatterData = serde_json::from_value(legacy_json).unwrap();
+        assert!(scatter.registered_domain_points.is_empty());
+        assert!(scatter.src_ip_points.is_empty());
+        assert!(scatter.web_src_ip_points.is_empty());
+        assert!(scatter.process_points.is_empty());
+        assert!(scatter.parent_child_points.is_empty());
+    }
+
+    #[test]
+    fn test_iana_cctlds_classify_as_domain_and_paths_classify_as_process() {
+        // Real IANA ccTLDs (.sh Saint Helena, .py Paraguay, .so Somalia, plus
+        // .ai, .io, .com, .co, .ms, .pl, .rb) MUST classify as Domain / Subdomain
+        // when given as bare hostnames without path separators.
+        for domain in [
+            "transfer.sh",
+            "foo.sh",
+            "example.py",
+            "nic.so",
+            "openai.ai",
+            "evil.io",
+            "example.com",
+            "acme.co",
+            "host.ms",
+            "site.pl",
+            "tool.rb",
+        ] {
+            assert_eq!(
+                ArtifactType::detect(domain),
+                ArtifactType::Domain,
+                "expected IANA ccTLD domain {domain} to classify as Domain"
+            );
+            assert!(
+                ArtifactType::is_valid_domain_value(domain),
+                "expected {domain} to be a valid domain"
+            );
+        }
+
+        for subdomain in ["sub.transfer.sh", "cdn.example.py", "dns.nic.so"] {
+            assert_eq!(
+                ArtifactType::detect(subdomain),
+                ArtifactType::Subdomain,
+                "expected {subdomain} to classify as Subdomain"
+            );
+            assert!(ArtifactType::is_valid_domain_value(subdomain));
+        }
+
+        // Unambiguous non-TLD executable extensions classify as ProcessName.
+        for proc in ["cmd.exe", "powershell.exe", "evil.ps1", "dropper.dll"] {
+            assert_eq!(
+                ArtifactType::detect(proc),
+                ArtifactType::ProcessName,
+                "expected {proc} to classify as ProcessName"
+            );
+        }
+
+        // Explicit Unix and Windows executable paths (including .sh/.py/.so)
+        // classify as ProcessName.
+        for path in [
+            "/bin/sh",
+            "/usr/bin/python3",
+            "/usr/local/bin/deploy.sh",
+            "/usr/lib/libfoo.so",
+            "./run.sh",
+            "../agent.py",
+            "~/bin/tool",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Users\alice\foo.py",
+            r"C:\Program Files\Python311\python.exe",
+            "C:/Users/alice/foo.py",
+            r"\\fileserver\share\dropper.exe",
+        ] {
+            assert_eq!(
+                ArtifactType::detect(path),
+                ArtifactType::ProcessName,
+                "expected path {path} to classify as ProcessName"
+            );
+        }
+
+        // Parent -> child arrows (with or without spaces) classify as ParentChildProcess.
+        for lineage in [
+            "cmd.exe -> powershell.exe",
+            "winword.exe->powershell.exe",
+            r"C:\Windows\System32\cmd.exe -> /usr/bin/python3",
+        ] {
+            assert_eq!(
+                ArtifactType::detect(lineage),
+                ArtifactType::ParentChildProcess,
+                "expected {lineage} to classify as ParentChildProcess"
+            );
+        }
+
+        // URLs, CIDRs, command lines with arguments, prose, and degenerate paths
+        // must NOT misclassify as ProcessName or ParentChildProcess.
+        for non_process in [
+            "https://transfer.sh/abc/foo.sh",
+            "http://example.com/bin/sh",
+            "example.com/path",
+            "10.0.0.0/24",
+            "and/or",
+            "/bin/sh -c whoami",
+            "/bin/sh /tmp/evil.sh",
+            r"C:\Windows\System32\cmd.exe /c",
+            r"C:\Windows\System32\cmd.exe /c whoami",
+            r"C:\Windows\cmd.exe C:\temp\evil.bat",
+            "run /bin/sh",
+            "/",
+            "/bin/",
+            "/12345",
+            r"C:\",
+            ".exe",
+            "..exe",
+            "not a process -> pair here",
+        ] {
+            let detected = ArtifactType::detect(non_process);
+            assert!(
+                !detected.is_process(),
+                "expected {non_process:?} not to classify as process, got {detected:?}"
+            );
+        }
     }
 }

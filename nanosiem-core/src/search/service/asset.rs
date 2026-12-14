@@ -487,6 +487,12 @@ impl SearchService {
                 "src_ip" | "dest_ip" => Some(EntityType::Ip),
                 "src_host" | "dest_host" => Some(EntityType::Host),
                 "user" => Some(EntityType::User),
+                // OCSF identifiers the registry may not classify (NAN-6140): the
+                // reporting device / destination IP, and account uid / e-mail.
+                "device.ip" | "dst_endpoint.ip" | "src_endpoint.ip" => Some(EntityType::Ip),
+                "actor.user.uid" | "user.uid" | "actor.user.email_addr" | "user.email_addr" => {
+                    Some(EntityType::User)
+                }
                 _ => None,
             });
         match entity_type {
@@ -529,9 +535,22 @@ impl SearchService {
         }
         let mut conditions: Vec<String> = Vec::new();
         let mut binds: Vec<String> = Vec::new();
-        if let Some(src_ip) = profile.udm_column_sql("src_ip") {
-            for ip in ips {
-                conditions.push(format!("{src_ip} = ?"));
+        let is_ocsf = profile.id() == crate::schema::SchemaId::Ocsf;
+        // IP columns. UDM: the single `src_ip` column (byte-identical). OCSF: an
+        // asset's IP is the reporting device (`device.ip`, Sysmon / Windows
+        // Security) or either network endpoint (NAN-6140). These columns are
+        // ingest-lowercased, so they compare RAW to keep their bloom filters.
+        let ip_cols: Vec<String> = if is_ocsf {
+            ["src_endpoint.ip", "device.ip", "dst_endpoint.ip"]
+                .iter()
+                .map(|c| crate::query::escape_identifier(c))
+                .collect()
+        } else {
+            profile.udm_column_sql("src_ip").into_iter().collect()
+        };
+        for ip in ips {
+            for ip_col in &ip_cols {
+                conditions.push(format!("{ip_col} = ?"));
                 binds.push(ip.clone());
             }
         }
@@ -542,7 +561,7 @@ impl SearchService {
         // view only captures the subset where the host happens to be
         // `src_endpoint.hostname` (network events) and misses everything else
         // (NAN-1318; same device.hostname family as NAN-1295/1302).
-        let host_cols: Vec<String> = if profile.id() == crate::schema::SchemaId::Ocsf {
+        let host_cols: Vec<String> = if is_ocsf {
             ["src_endpoint.hostname", "device.hostname", "dst_endpoint.hostname"]
                 .iter()
                 .map(|c| crate::query::escape_identifier(c))
@@ -559,8 +578,18 @@ impl SearchService {
                 binds.push(format!("{}.", hostname));
             }
         }
-        if let Some(user_col) = profile.udm_column_sql("user") {
-            for user in users {
+        // User columns. OCSF also identifies an account by its uid and e-mail
+        // address on either the actor or the target user (NAN-6140).
+        let mut user_cols: Vec<String> = profile.udm_column_sql("user").into_iter().collect();
+        if is_ocsf {
+            user_cols.extend(
+                ["actor.user.uid", "user.uid", "actor.user.email_addr", "user.email_addr"]
+                    .iter()
+                    .map(|c| crate::query::escape_identifier(c)),
+            );
+        }
+        for user in users {
+            for user_col in &user_cols {
                 conditions.push(format!("lower({user_col}) = ?"));
                 binds.push(user.clone());
             }
@@ -1769,6 +1798,22 @@ impl SearchService {
         // across all three entity types.
         let normalized_value = entity_value.to_lowercase();
 
+        // Route through the pluggable external search engine (`nano/spool`) when
+        // configured so baseline coverage/rhythm/volume queries never hit a dead
+        // ClickHouse fallback (`127.0.0.1:1`) and falsely return `NoHistory`.
+        if let Some(ref external) = self.external_executor {
+            return self
+                .entity_hourly_activity_via_external(
+                    external.as_ref(),
+                    &ScopeSet::unrestricted(),
+                    entity_type,
+                    entity_value,
+                    start,
+                    end,
+                )
+                .await;
+        }
+
         let clickhouse = match &self.ch_client {
             Some(ch) => ch,
             None => return Ok(Vec::new()),
@@ -1877,6 +1922,25 @@ impl SearchService {
         end: chrono::DateTime<chrono::Utc>,
         per_dim_limit: usize,
     ) -> Result<Vec<DimensionFirst>, SearchError> {
+        // Route through the pluggable external search engine (`nano/spool`) when
+        // configured — `entity_dimension_day_agg` and raw ClickHouse `ARRAY JOIN`
+        // SQL do not exist on `nano/spool`.
+        if let Some(ref external) = self.external_executor {
+            return self
+                .entity_dimension_firsts_via_external(
+                    external.as_ref(),
+                    scope,
+                    entity_type,
+                    entity_value,
+                    source_side_only,
+                    dim_udm_fields,
+                    start,
+                    end,
+                    per_dim_limit,
+                )
+                .await;
+        }
+
         // Entity value is matched case-insensitively (`lower(col) = ?` on the
         // raw path, stored-lowercase equality on the agg path), so bind the
         // lowercased value.
@@ -2317,6 +2381,21 @@ impl SearchService {
         start: chrono::DateTime<chrono::Utc>,
         end: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<EntityActivityBucket>, SearchError> {
+        // Route through the pluggable external search engine (`nano/spool`) when
+        // configured, preserving the caller's source-scope restrictions.
+        if let Some(ref external) = self.external_executor {
+            return self
+                .entity_hourly_activity_via_external(
+                    external.as_ref(),
+                    scope,
+                    entity_type,
+                    entity_value,
+                    start,
+                    end,
+                )
+                .await;
+        }
+
         let clickhouse = match &self.ch_client {
             Some(ch) => ch,
             None => return Ok(Vec::new()),
@@ -2379,6 +2458,431 @@ impl SearchService {
                 Err(crate::search::search_error_from_error(&e))
             }
         }
+    }
+
+    /// Execute hourly entity activity bucketing through [`ExternalSearchExecutor`]
+    /// (`nano/spool` / DuckDB) using an OCSF-native nPL `| timechart span=1h` query.
+    async fn entity_hourly_activity_via_external(
+        &self,
+        external: &dyn crate::search::ExternalSearchExecutor,
+        scope: &ScopeSet,
+        entity_type: &str,
+        entity_value: &str,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<EntityActivityBucket>, SearchError> {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        let is_ocsf = self.active_profile.id() == crate::schema::SchemaId::Ocsf;
+        let Some(entity_pred) =
+            baseline_entity_npl_filter(entity_type, entity_value, true, true, is_ocsf)
+        else {
+            return Ok(Vec::new());
+        };
+        let audit_excl = if is_ocsf {
+            r#"NOT metadata.log_source="audit""#
+        } else {
+            r#"NOT source_type="audit""#
+        };
+        let query = format!("{entity_pred} {audit_excl} | timechart span=1h count as event_count");
+        let req = SearchRequest {
+            query,
+            time_range: TimeRangeInput::new(start, end),
+            limit: Some(10_000),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: Some("background".to_string()),
+            dataset: None,
+        };
+        let resp = external.execute_search(req, scope).await?;
+        let mut buckets: Vec<EntityActivityBucket> = resp
+            .results
+            .iter()
+            .filter_map(|row| {
+                let ts_val = row
+                    .get("_time")
+                    .or_else(|| row.get("time"))
+                    .or_else(|| row.get("timestamp"))
+                    .or_else(|| row.get("_time_bucket_ms"))?;
+                let hour_start = parse_baseline_timestamp(ts_val)?;
+                if hour_start < start || hour_start >= end {
+                    return None;
+                }
+                let event_count = row
+                    .get("event_count")
+                    .or_else(|| row.get("count"))
+                    .and_then(json_value_to_u64)
+                    .unwrap_or(0);
+                (event_count > 0).then_some(EntityActivityBucket {
+                    hour_start,
+                    event_count,
+                })
+            })
+            .collect();
+        buckets.sort_by_key(|b| b.hour_start);
+        Ok(buckets)
+    }
+
+    /// Execute per-dimension first-seen aggregation through [`ExternalSearchExecutor`]
+    /// (`nano/spool` / DuckDB) using OCSF-native nPL `| stats count, min(timestamp) by <col>`.
+    #[allow(clippy::too_many_arguments)]
+    async fn entity_dimension_firsts_via_external(
+        &self,
+        external: &dyn crate::search::ExternalSearchExecutor,
+        scope: &ScopeSet,
+        entity_type: &str,
+        entity_value: &str,
+        source_side_only: bool,
+        dim_udm_fields: &[&str],
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        per_dim_limit: usize,
+    ) -> Result<Vec<DimensionFirst>, SearchError> {
+        use std::collections::HashMap;
+
+        if end <= start || per_dim_limit == 0 || dim_udm_fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        let is_ocsf = self.active_profile.id() == crate::schema::SchemaId::Ocsf;
+        let Some(entity_pred) =
+            baseline_entity_npl_filter(entity_type, entity_value, source_side_only, false, is_ocsf)
+        else {
+            return Ok(Vec::new());
+        };
+        let audit_excl = if is_ocsf {
+            r#"NOT metadata.log_source="audit""#
+        } else {
+            r#"NOT source_type="audit""#
+        };
+
+        // Expand each requested logical dimension into its concrete OCSF (or profile) column(s)
+        // and query them concurrently via the external executor.
+        let mut tasks: Vec<(String, String, String)> = Vec::new();
+        for &dim_field in dim_udm_fields {
+            let cols = baseline_dim_npl_columns(self.active_profile.as_ref(), dim_field, is_ocsf);
+            for col in cols {
+                let query = format!(
+                    "{entity_pred} {audit_excl} {col}=* | stats count as cnt, min(timestamp) as first_seen by {col} | sort -first_seen | head {per_dim_limit}"
+                );
+                tasks.push((dim_field.to_string(), col, query));
+            }
+        }
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let futs = tasks.into_iter().map(|(dim_field, col, query)| {
+            let req = SearchRequest {
+                query,
+                time_range: TimeRangeInput::new(start, end),
+                limit: Some(per_dim_limit),
+                offset: Some(0),
+                include_sql: Some(false),
+                skip_histogram: true,
+                skip_field_stats: true,
+                use_cache: false,
+                table_view: false,
+                request_id: None,
+                async_mode: false,
+                priority: Some("background".to_string()),
+                dataset: None,
+            };
+            async move {
+                let res = external.execute_search(req, scope).await;
+                (dim_field, col, res)
+            }
+        });
+        let outcomes = futures::future::join_all(futs).await;
+
+        // Merge across multi-column OCSF dimensions (e.g. `user.name` + `actor.user.name`),
+        // summing counts and keeping the earliest `first_seen` per `(dimension, value)`.
+        let mut per_dim: HashMap<String, HashMap<String, (u64, chrono::DateTime<chrono::Utc>)>> =
+            HashMap::new();
+        let mut first_err: Option<SearchError> = None;
+        let mut any_ok = false;
+
+        for (dim_field, col, outcome) in outcomes {
+            match outcome {
+                Ok(resp) => {
+                    any_ok = true;
+                    let dim_map = per_dim.entry(dim_field).or_default();
+                    for row in &resp.results {
+                        let Some(val_str) = extract_row_string_field(row, &col) else {
+                            continue;
+                        };
+                        let trimmed = val_str.trim();
+                        if trimmed.is_empty()
+                            || trimmed == "-"
+                            || trimmed == "0"
+                            || trimmed.eq_ignore_ascii_case("null")
+                        {
+                            continue;
+                        }
+                        let Some(first_seen) = row
+                            .get("first_seen")
+                            .or_else(|| row.get("min(timestamp)"))
+                            .and_then(parse_baseline_timestamp)
+                        else {
+                            continue;
+                        };
+                        if first_seen >= end {
+                            continue;
+                        }
+                        let cnt = row
+                            .get("cnt")
+                            .or_else(|| row.get("count"))
+                            .and_then(json_value_to_u64)
+                            .unwrap_or(1);
+                        dim_map
+                            .entry(trimmed.to_string())
+                            .and_modify(|(total_cnt, earliest)| {
+                                *total_cnt = total_cnt.saturating_add(cnt);
+                                if first_seen < *earliest {
+                                    *earliest = first_seen;
+                                }
+                            })
+                            .or_insert((cnt, first_seen));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        entity_type,
+                        dimension = %dim_field,
+                        column = %col,
+                        "entity_dimension_firsts external scan failed: {}",
+                        e
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+
+        let mut out: Vec<DimensionFirst> = Vec::new();
+        for &dim_field in dim_udm_fields {
+            if let Some(vals) = per_dim.remove(dim_field) {
+                let mut rows: Vec<DimensionFirst> = vals
+                    .into_iter()
+                    .map(|(value, (count, first_seen))| DimensionFirst {
+                        dimension: dim_field.to_string(),
+                        value,
+                        count,
+                        first_seen,
+                    })
+                    .collect();
+                // Match ClickHouse `ORDER BY first_seen DESC LIMIT per_dim_limit BY dim`
+                rows.sort_by(|a, b| {
+                    b.first_seen
+                        .cmp(&a.first_seen)
+                        .then_with(|| a.value.cmp(&b.value))
+                });
+                rows.truncate(per_dim_limit);
+                out.extend(rows);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Escape an arbitrary log-derived string for inclusion inside an nPL double-quoted literal.
+fn escape_npl_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Build an nPL entity filter expression for [`ExternalSearchExecutor`] baseline queries.
+fn baseline_entity_npl_filter(
+    entity_type: &str,
+    entity_value: &str,
+    source_side_only: bool,
+    agg_aligned: bool,
+    is_ocsf: bool,
+) -> Option<String> {
+    let escaped = escape_npl_quoted(entity_value.trim());
+    if escaped.is_empty() {
+        return None;
+    }
+    if is_ocsf {
+        match entity_type {
+            "host" => {
+                if source_side_only {
+                    Some(format!(
+                        r#"(device.hostname="{escaped}" OR src_endpoint.hostname="{escaped}")"#
+                    ))
+                } else {
+                    Some(format!(
+                        r#"(device.hostname="{escaped}" OR src_endpoint.hostname="{escaped}" OR dst_endpoint.hostname="{escaped}")"#
+                    ))
+                }
+            }
+            "ip" => {
+                if source_side_only {
+                    Some(format!(
+                        r#"(src_endpoint.ip="{escaped}" OR device.ip="{escaped}")"#
+                    ))
+                } else {
+                    Some(format!(
+                        r#"(src_endpoint.ip="{escaped}" OR device.ip="{escaped}" OR dst_endpoint.ip="{escaped}")"#
+                    ))
+                }
+            }
+            "user" => Some(format!(
+                r#"(user.name="{escaped}" OR actor.user.name="{escaped}")"#
+            )),
+            _ => None,
+        }
+    } else {
+        match entity_type {
+            "host" => {
+                if source_side_only {
+                    Some(format!(r#"src_host="{escaped}""#))
+                } else {
+                    Some(format!(r#"(src_host="{escaped}" OR dest_host="{escaped}")"#))
+                }
+            }
+            "ip" => {
+                if source_side_only {
+                    Some(format!(r#"src_ip="{escaped}""#))
+                } else {
+                    Some(format!(r#"(src_ip="{escaped}" OR dest_ip="{escaped}")"#))
+                }
+            }
+            "user" => {
+                if agg_aligned {
+                    Some(format!(r#"user="{escaped}""#))
+                } else {
+                    Some(format!(
+                        r#"(user="{escaped}" OR src_user="{escaped}" OR dest_user="{escaped}")"#
+                    ))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Map a logical baseline dimension name to concrete nPL field path(s) for the active profile.
+fn baseline_dim_npl_columns(
+    profile: &dyn crate::schema::SchemaProfile,
+    dim_field: &str,
+    is_ocsf: bool,
+) -> Vec<String> {
+    if is_ocsf {
+        match dim_field {
+            "process_name" => vec!["process.name".to_string(), "actor.process.name".to_string()],
+            "dest_ip" => vec!["dst_endpoint.ip".to_string()],
+            "src_ip" => vec!["src_endpoint.ip".to_string(), "device.ip".to_string()],
+            "dest_port" => vec!["dst_endpoint.port".to_string()],
+            "src_host" => vec![
+                "device.hostname".to_string(),
+                "src_endpoint.hostname".to_string(),
+            ],
+            "dest_host" => vec!["dst_endpoint.hostname".to_string()],
+            "user" => vec!["user.name".to_string(), "actor.user.name".to_string()],
+            other => profile
+                .display_field_name(other)
+                .map(|s| vec![s])
+                .unwrap_or_else(|| vec![other.to_string()]),
+        }
+    } else if profile.udm_column_sql(dim_field).is_some() {
+        vec![dim_field.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Parse RFC3339, SQL-like UTC strings, or numeric epoch (ms / s) into a UTC timestamp.
+fn parse_baseline_timestamp(val: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(dt) = parse_asset_timestamp(trimmed) {
+                return Some(dt);
+            }
+            if let Ok(naive) =
+                chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
+            {
+                return Some(chrono::DateTime::from_naive_utc_and_offset(
+                    naive,
+                    chrono::Utc,
+                ));
+            }
+            if let Ok(n) = trimmed.parse::<i64>() {
+                return epoch_number_to_utc(n);
+            }
+            None
+        }
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .and_then(epoch_number_to_utc),
+        _ => None,
+    }
+}
+
+fn epoch_number_to_utc(n: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    if n.abs() >= 1_000_000_000_000_000 {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_micros(n)
+    } else if n.abs() >= 1_000_000_000_000 {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(n)
+    } else if n > 0 {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(n, 0)
+    } else {
+        None
+    }
+}
+
+fn json_value_to_u64(val: &serde_json::Value) -> Option<u64> {
+    match val {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok()))
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Read a flat dotted key (`"process.name"`) or nested path (`{"process": {"name": "..."}}`)
+/// from a search result row as a string.
+fn extract_row_string_field(row: &serde_json::Value, path: &str) -> Option<String> {
+    let val = row.get(path).or_else(|| {
+        if !path.contains('.') {
+            return None;
+        }
+        path.split('.').try_fold(row, |cur, seg| cur.get(seg))
+    })?;
+    match val {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
     }
 }
 
@@ -2820,6 +3324,56 @@ mod nan1300_tests {
     use crate::schema::{OcsfProfile, UdmProfile};
     use crate::search::service::SearchService;
 
+    /// NAN-6140: under OCSF an asset's IP / account is matched on the device and
+    /// both endpoints, and on account uid / e-mail, not only src IP and name.
+    #[test]
+    fn ocsf_identity_clause_covers_device_ip_uid_and_email() {
+        let p = OcsfProfile::new();
+        let (sql, binds) = SearchService::build_log_identity_clause_for(
+            &p,
+            &["10.0.0.5".to_string()],
+            &[],
+            &["jdoe@corp.test".to_string()],
+        )
+        .expect("clause");
+        for col in [
+            "\"src_endpoint.ip\" = ?",
+            "\"device.ip\" = ?",
+            "\"dst_endpoint.ip\" = ?",
+            "lower(\"actor.user.uid\") = ?",
+            "lower(\"user.uid\") = ?",
+            "lower(\"actor.user.email_addr\") = ?",
+            "lower(\"user.email_addr\") = ?",
+        ] {
+            assert!(sql.contains(col), "missing {col}: {sql}");
+        }
+        assert_eq!(sql.matches('?').count(), binds.len(), "one bind per placeholder");
+        assert!(!sql.contains("jdoe"), "values are bound, never inlined: {sql}");
+
+        for (field, bucket) in [
+            ("device.ip", 0usize),
+            ("dst_endpoint.ip", 0),
+            ("actor.user.uid", 2),
+            ("user.email_addr", 2),
+        ] {
+            let (ips, hosts, users) =
+                SearchService::collect_asset_identifiers(&[], field, "V", &p);
+            let got = [ips.len(), hosts.len(), users.len()];
+            assert_eq!(got.iter().sum::<usize>(), 1, "{field}: {got:?}");
+            assert_eq!(got[bucket], 1, "{field}: {got:?}");
+        }
+
+        // UDM keeps the single src_ip column (byte-identical legacy form).
+        let (udm_sql, _) = SearchService::build_log_identity_clause_for(
+            &UdmProfile::new(),
+            &["10.0.0.5".to_string()],
+            &[],
+            &[],
+        )
+        .expect("clause");
+        assert!(!udm_sql.contains("device.ip"), "{udm_sql}");
+    }
+
     /// NAN-1300: native OCSF identifier fields must classify into the right
     /// ip/host/user bucket via the profile's EntityType, not be dropped by a
     /// hardcoded UDM-name match (which left asset dossier/view empty).
@@ -3234,5 +3788,252 @@ mod nan2230_asset_reader_tests {
     fn detect_event_kind_heuristic_reads_canonical_event_type() {
         let event = json!({ "event_type": "image_load", "source_type": "windows_sysmon" });
         assert_eq!(detect_event_kind(&event), "IMAGE_LOAD");
+    }
+}
+
+#[cfg(test)]
+mod spool_baseline_external_executor_tests {
+    use super::*;
+    use crate::auth::ScopeSet;
+    use crate::search::external_executor::ExternalSearchExecutor;
+    use crate::search::query_processing::BaselineCommandInfo;
+    use crate::search::service::{
+        DynamicFieldBucket, DynamicFieldInventory, FieldStatsOutcome, RawSqlAuditAccess, TimeRange,
+    };
+    use crate::search::types::{
+        DisplayType, FieldValueInfo, RawSqlRequest, SearchRequest, SearchResponse, TimeRangeInput,
+    };
+    use async_trait::async_trait;
+    use chrono::{TimeZone, Utc};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordingSpoolExecutor {
+        recorded: Mutex<Vec<(String, BTreeSet<String>)>>,
+    }
+
+    #[async_trait]
+    impl ExternalSearchExecutor for RecordingSpoolExecutor {
+        async fn execute_search(
+            &self,
+            request: SearchRequest,
+            scope: &ScopeSet,
+        ) -> Result<SearchResponse, SearchError> {
+            self.recorded.lock().unwrap().push((
+                request.query.clone(),
+                scope.deny_set().clone(),
+            ));
+
+            let results = if request.query.contains("timechart span=1h") {
+                // Return 6 active days of hourly buckets so build_baseline_view
+                // reaches BaselineCoverage::Sufficient without ClickHouse.
+                let mut rows = Vec::new();
+                for day in 1..=6u32 {
+                    rows.push(json!({
+                        "_time": format!("2026-07-{day:02}T10:00:00Z"),
+                        "event_count": 50
+                    }));
+                    rows.push(json!({
+                        "_time": Utc.with_ymd_and_hms(2026, 7, day, 11, 0, 0).unwrap().timestamp_millis(),
+                        "event_count": 75
+                    }));
+                }
+                rows
+            } else if request.query.contains("by process.name") {
+                vec![
+                    json!({ "process.name": "powershell.exe", "cnt": 10, "first_seen": "2026-07-05T12:00:00Z" }),
+                    json!({ "process.name": "-", "cnt": 99, "first_seen": "2026-07-01T00:00:00Z" }),
+                ]
+            } else if request.query.contains("by actor.process.name") {
+                vec![
+                    json!({ "actor.process.name": "powershell.exe", "cnt": 4, "first_seen": "2026-07-04T08:00:00Z" }),
+                    json!({ "actor.process.name": "cmd.exe", "cnt": 3, "first_seen": "2026-07-11T10:30:00Z" }),
+                ]
+            } else {
+                vec![]
+            };
+
+            Ok(SearchResponse {
+                total_count: results.len() as u64,
+                results,
+                execution_time_ms: 1,
+                server_wall_ms: Some(1),
+                queue_wait_ms: None,
+                fields: vec![],
+                generated_sql: None,
+                histogram: None,
+                warnings: None,
+                cost_score: None,
+                display_type: Some(DisplayType::Events),
+                column_order: None,
+                truncated: false,
+            })
+        }
+
+        async fn get_field_stats(
+            &self,
+            _: &str,
+            _: &TimeRangeInput,
+            _: Option<&[String]>,
+            _: Option<&str>,
+            _: &ScopeSet,
+        ) -> Result<FieldStatsOutcome, SearchError> {
+            unreachable!()
+        }
+
+        async fn get_field_values(
+            &self,
+            _: &str,
+            _: &str,
+            _: &TimeRangeInput,
+            _: usize,
+            _: Option<&str>,
+            _: &ScopeSet,
+        ) -> Result<Vec<FieldValueInfo>, SearchError> {
+            unreachable!()
+        }
+
+        async fn fetch_log_by_id(
+            &self,
+            _: &str,
+            _: Option<&TimeRangeInput>,
+            _: Option<&str>,
+            _: &ScopeSet,
+        ) -> Result<Option<serde_json::Value>, SearchError> {
+            unreachable!()
+        }
+
+        async fn get_dynamic_field_inventory(
+            &self,
+            _: DynamicFieldBucket,
+            _: Option<&str>,
+            _: Option<&TimeRangeInput>,
+            _: &ScopeSet,
+        ) -> Result<DynamicFieldInventory, SearchError> {
+            unreachable!()
+        }
+
+        async fn explain(
+            &self,
+            _: &str,
+            _: &TimeRangeInput,
+            _: bool,
+            _: Option<&str>,
+            _: &ScopeSet,
+        ) -> Result<String, SearchError> {
+            Ok("explain ok".to_string())
+        }
+
+        async fn execute_raw_sql(
+            &self,
+            _: RawSqlRequest,
+            _: &ScopeSet,
+            _: RawSqlAuditAccess,
+        ) -> Result<SearchResponse, SearchError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn entity_activity_and_hourly_scoped_dispatch_through_external_executor() {
+        let exec = Arc::new(RecordingSpoolExecutor::default());
+        let svc = super::sql_only_service_for_tests("ocsf").with_external_executor(exec.clone());
+
+        let start = Utc.with_ymd_and_hms(2026, 7, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 7, 10, 0, 0, 0).unwrap();
+
+        let buckets = svc
+            .entity_activity_buckets("user", "alice", start, end)
+            .await
+            .expect("entity_activity_buckets should succeed on spool without ClickHouse");
+        assert_eq!(buckets.len(), 12);
+        assert_eq!(buckets[0].event_count, 50);
+        assert_eq!(buckets[1].event_count, 75);
+
+        let mut denied = BTreeSet::new();
+        denied.insert("hr_payroll".to_string());
+        let restricted = ScopeSet::from_denied(denied.clone());
+        let scoped = svc
+            .entity_hourly_activity_scoped(&restricted, "user", "alice", start, end)
+            .await
+            .expect("entity_hourly_activity_scoped should succeed on spool");
+        assert_eq!(scoped.len(), 12);
+
+        let recorded = exec.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].0.contains(r#"user.name="alice""#), "{}", recorded[0].0);
+        assert!(recorded[0].0.contains(r#"actor.user.name="alice""#), "{}", recorded[0].0);
+        assert!(recorded[0].0.contains("timechart span=1h"), "{}", recorded[0].0);
+        assert!(recorded[0].1.is_empty());
+        assert_eq!(recorded[1].1, denied, "restricted ScopeSet must propagate");
+    }
+
+    #[tokio::test]
+    async fn entity_dimension_firsts_merges_ocsf_columns_and_filters_placeholders() {
+        let exec = Arc::new(RecordingSpoolExecutor::default());
+        let svc = super::sql_only_service_for_tests("ocsf").with_external_executor(exec.clone());
+
+        let start = Utc.with_ymd_and_hms(2026, 7, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 7, 12, 0, 0, 0).unwrap();
+
+        let firsts = svc
+            .entity_dimension_firsts(
+                &ScopeSet::unrestricted(),
+                "host",
+                "ws-01",
+                false,
+                &["process_name"],
+                start,
+                end,
+                50,
+            )
+            .await
+            .expect("entity_dimension_firsts should succeed via external_executor");
+        let procs: Vec<&DimensionFirst> = firsts
+            .iter()
+            .filter(|f| f.dimension == "process_name")
+            .collect();
+        assert_eq!(procs.len(), 2, "placeholder '-' must be filtered out: {procs:?}");
+
+        // Ordered by first_seen DESC: cmd.exe (July 11), then powershell.exe (earliest July 4, merged count 10+4=14)
+        assert_eq!(procs[0].value, "cmd.exe");
+        assert_eq!(procs[0].count, 3);
+        assert_eq!(procs[1].value, "powershell.exe");
+        assert_eq!(procs[1].count, 14);
+        assert_eq!(
+            procs[1].first_seen,
+            Utc.with_ymd_and_hms(2026, 7, 4, 8, 0, 0).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn build_baseline_view_succeeds_end_to_end_via_external_executor() {
+        let exec = Arc::new(RecordingSpoolExecutor::default());
+        let svc = super::sql_only_service_for_tests("ocsf").with_external_executor(exec);
+
+        let info = BaselineCommandInfo {
+            entity_type: Some("user".to_string()),
+            entity_value: Some("alice".to_string()),
+            window: std::time::Duration::from_secs(7 * 86_400),
+            dims: Some(vec!["process_name".to_string()]),
+        };
+        let range = TimeRange {
+            start: Utc.with_ymd_and_hms(2026, 7, 11, 10, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 7, 11, 12, 0, 0).unwrap(),
+        };
+        let rows = svc
+            .build_baseline_view(
+                &info,
+                ("user".to_string(), "alice".to_string()),
+                &range,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .expect("build_baseline_view must work on nano/spool without ClickHouse");
+        assert!(!rows.is_empty(), "expected new-to-entity baseline row for cmd.exe");
+        assert_eq!(rows[0]["coverage"], json!("sufficient"));
+        assert_eq!(rows[0]["value"], json!("cmd.exe"));
     }
 }

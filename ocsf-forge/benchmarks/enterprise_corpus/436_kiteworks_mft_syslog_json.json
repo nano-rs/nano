@@ -1,0 +1,23 @@
+{
+  "id": "kiteworks_mft_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "Kiteworks",
+  "description": "Google SecOps [KITEWORKS] (SYSLOG + JSON) — Kiteworks managed file transfer and content audit syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 kiteworks-01.corp.example.com kiteworks: {\"timestamp\":\"2026-11-28T14:22:01Z\",\"event\":\"file_download\",\"user_email\":\"alice@example.com\",\"client_ip\":\"198.51.100.44\",\"file_name\":\"board_deck_q4.pdf\",\"folder_path\":\"/Executive/Board\",\"file_size\":4821900,\"protocol\":\"HTTPS\",\"status\":\"success\",\"dlp_scan\":\"clean\"}",
+    "<134>Nov 28 14:22:07 kiteworks-01.corp.example.com kiteworks: {\"timestamp\":\"2026-11-28T14:22:07Z\",\"event\":\"file_upload\",\"user_email\":\"partner@example.net\",\"client_ip\":\"203.0.113.40\",\"file_name\":\"audit_evidence.zip\",\"folder_path\":\"/External/Auditors\",\"file_size\":18420100,\"protocol\":\"SFTP\",\"status\":\"success\",\"dlp_scan\":\"clean\"}",
+    "<132>Nov 28 14:22:13 kiteworks-01.corp.example.com kiteworks: {\"timestamp\":\"2026-11-28T14:22:13Z\",\"event\":\"file_upload\",\"user_email\":\"eve@example.com\",\"client_ip\":\"10.20.8.41\",\"file_name\":\"payroll_dump.csv\",\"folder_path\":\"/External/PublicShare\",\"file_size\":921600,\"protocol\":\"HTTPS\",\"status\":\"blocked\",\"dlp_scan\":\"pii_violation\"}",
+    "<134>Nov 28 14:22:19 kiteworks-01.corp.example.com kiteworks: {\"timestamp\":\"2026-11-28T14:22:19Z\",\"event\":\"file_share\",\"user_email\":\"carol@example.com\",\"client_ip\":\"10.20.1.18\",\"file_name\":\"msa_contract.docx\",\"folder_path\":\"/Legal/Contracts\",\"file_size\":248100,\"protocol\":\"HTTPS\",\"status\":\"success\",\"dlp_scan\":\"clean\"}",
+    "<134>Nov 28 14:22:25 kiteworks-01.corp.example.com kiteworks: {\"timestamp\":\"2026-11-28T14:22:25Z\",\"event\":\"file_delete\",\"user_email\":\"adm_dave@example.com\",\"client_ip\":\"10.20.0.42\",\"file_name\":\"temp_staging.tar.gz\",\"folder_path\":\"/Staging\",\"file_size\":5120000,\"protocol\":\"HTTPS\",\"status\":\"success\",\"dlp_scan\":\"clean\"}",
+    "<132>Nov 28 14:22:31 kiteworks-01.corp.example.com kiteworks: {\"timestamp\":\"2026-11-28T14:22:31Z\",\"event\":\"file_download\",\"user_email\":\"bob@example.com\",\"client_ip\":\"203.0.113.77\",\"file_name\":\"ma_strategy.pptx\",\"folder_path\":\"/Executive/Confidential\",\"file_size\":0,\"protocol\":\"HTTPS\",\"status\":\"denied\",\"dlp_scan\":\"unauthorized\"}",
+    "<134>Nov 28 14:22:38 kiteworks-01.corp.example.com kiteworks: {\"timestamp\":\"2026-11-28T14:22:38Z\",\"event\":\"file_preview\",\"user_email\":\"grace@example.com\",\"client_ip\":\"198.51.100.62\",\"file_name\":\"q4_financials.xlsx\",\"folder_path\":\"/Finance\",\"file_size\":612400,\"protocol\":\"HTTPS\",\"status\":\"success\",\"dlp_scan\":\"clean\"}"
+  ]
+}

@@ -18,7 +18,7 @@ interface SchedulerRow {
   key: keyof DeveloperSettings;
   name: string;
   interval: string;
-  clickhouseImpact: string;
+  storageImpact: string;
 }
 
 const SCHEDULERS: SchedulerRow[] = [
@@ -26,43 +26,43 @@ const SCHEDULERS: SchedulerRow[] = [
     key: 'detection_scheduler_enabled',
     name: 'Detection Scheduler',
     interval: '5s',
-    clickhouseImpact: 'Queries for rule execution',
+    storageImpact: 'Queries nanostore for rule execution',
   },
   {
     key: 'tuning_scheduler_enabled',
     name: 'Tuning Scheduler',
     interval: '5min - 1hr',
-    clickhouseImpact: 'Metrics, baselines, thresholds',
+    storageImpact: 'Metrics, baselines, thresholds',
   },
   {
     key: 'enrichment_sync_scheduler_enabled',
     name: 'Enrichment Auto-Sync',
-    interval: '5min',
-    clickhouseImpact: 'May query for cleanup',
+    interval: '6hr (5min expiry)',
+    storageImpact: 'Platform threat-intel & geo feeds + cache cleanup',
   },
   {
     key: 'custom_enrichment_scheduler_enabled',
     name: 'Custom Enrichment',
     interval: 'Configurable',
-    clickhouseImpact: 'INSERT/SELECT for enrichments',
+    storageImpact: 'Reads/writes enrichment feeds',
   },
   {
     key: 'feed_monitoring_enabled',
     name: 'Feed Staleness',
     interval: '5min',
-    clickhouseImpact: 'SELECT max(timestamp) per source',
+    storageImpact: 'Checks latest event timestamp per source',
   },
   {
     key: 'ai_monitoring_enabled',
     name: 'AI Provider Monitoring',
     interval: '5min',
-    clickhouseImpact: 'None (API calls only)',
+    storageImpact: 'None (API calls only)',
   },
   {
     key: 'model_catalog_sync_scheduler_enabled',
     name: 'Model Catalog Auto-Sync',
     interval: '24hr',
-    clickhouseImpact: 'None (signed content bundle + PG only)',
+    storageImpact: 'None (signed content bundle + PG only)',
   },
 ];
 
@@ -176,9 +176,19 @@ export function DeveloperSettings() {
   if (!settings) {
     return (
       <div className="px-6 py-5">
-        <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 flex items-center gap-2.5">
-          <AlertTriangle className="h-4 w-4 text-red-400 shrink-0" />
-          <p className="text-[12px] text-red-400">Failed to load developer settings.</p>
+        <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
+            <p className="text-[12px] text-red-700 dark:text-red-400">Failed to load developer settings.</p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={fetchSettings}
+            className="h-7 text-[11px] border-red-500/30 text-red-700 dark:text-red-400"
+          >
+            Retry
+          </Button>
         </div>
       </div>
     );
@@ -192,17 +202,17 @@ export function DeveloperSettings() {
       </div>
 
       {disabledCount > 0 && (
-        <div className="rounded-lg border border-yellow-500/20 bg-yellow-500/10 px-4 py-3 flex items-start gap-2.5">
-          <AlertTriangle className="h-4 w-4 text-yellow-500 mt-0.5 shrink-0" />
+        <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-4 py-3 flex items-start gap-2.5">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-yellow-500 mt-0.5 shrink-0" />
           <div>
-            <p className="text-[12.5px] font-medium text-yellow-400">
+            <p className="text-[12.5px] font-medium text-amber-700 dark:text-yellow-400">
               {disabledCount === SCHEDULERS.length
                 ? 'All schedulers paused'
                 : `${disabledCount} scheduler${disabledCount > 1 ? 's' : ''} paused`}
             </p>
             <p className="text-[11.5px] text-muted-foreground mt-0.5">
               {disabledCount === SCHEDULERS.length
-                ? 'ClickHouse Cloud will enter idle mode after the timeout period.'
+                ? 'Background query load on nanostore will stay idle until schedulers are resumed.'
                 : 'Some background tasks are paused. This may affect detection execution, tuning, or enrichment updates.'}
             </p>
           </div>
@@ -213,7 +223,7 @@ export function DeveloperSettings() {
         <div className="border-b border-border px-4 py-3 flex items-center justify-between bg-card/50">
           <div>
             <span className="text-[13px] font-semibold text-foreground"><Term id="background-scheduler">Background Schedulers</Term></span>
-            <span className="text-[11.5px] text-muted-foreground ml-2">Pause them so ClickHouse Cloud can go idle while you develop</span>
+            <span className="text-[11.5px] text-muted-foreground ml-2">Pause them to reduce nanostore query activity while you develop</span>
           </div>
           {selected.size > 0 && (
             <div className="flex items-center gap-2">
@@ -237,7 +247,7 @@ export function DeveloperSettings() {
               </th>
               <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Scheduler</th>
               <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Interval</th>
-              <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">ClickHouse Impact</th>
+              <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Storage Impact</th>
               <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Status</th>
               <th className="text-right px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Enabled</th>
             </tr>
@@ -261,10 +271,10 @@ export function DeveloperSettings() {
                     <span className="font-mono text-[10.5px] text-muted-foreground">{scheduler.interval}</span>
                   </td>
                   <td className="px-3 py-2">
-                    <span className="text-[11.5px] text-muted-foreground">{scheduler.clickhouseImpact}</span>
+                    <span className="text-[11.5px] text-muted-foreground">{scheduler.storageImpact}</span>
                   </td>
                   <td className="px-3 py-2">
-                    <span className={`font-mono text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded ${enabled ? 'bg-emerald-500/10 text-emerald-400' : 'bg-muted/40 text-muted-foreground'}`}>
+                    <span className={`font-mono text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded ${enabled ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400' : 'bg-muted/40 text-muted-foreground'}`}>
                       {enabled ? 'Running' : 'Paused'}
                     </span>
                   </td>

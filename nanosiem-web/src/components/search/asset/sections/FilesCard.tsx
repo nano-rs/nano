@@ -3,7 +3,7 @@
 import { FileText } from 'lucide-react';
 import type { AssetDossierFiles } from '@/lib/api/types';
 import { SectionCard, EmptyCell } from './_shared';
-import { formatBytes, formatCompact } from '../helpers';
+import { formatBytes, formatCompact, formatUtcDateTimeFull } from '../helpers';
 
 interface FilesCardProps {
   files: AssetDossierFiles;
@@ -55,8 +55,8 @@ export function FilesCard({ files, onOpenAll }: FilesCardProps) {
             {recent.slice(0, 5).map((r, i) => (
               <li key={`${r.ts}-${i}`} className="text-[11.5px]">
                 <div className="flex items-baseline gap-2">
-                  <span className="font-mono text-muted-foreground/70 tabular-nums shrink-0">
-                    {r.ts}
+                  <span className="w-[150px] font-mono text-muted-foreground/70 tabular-nums shrink-0 text-[10.5px]">
+                    {formatUtcDateTimeFull(r.ts)}
                   </span>
                   <span className="text-[9.5px] font-mono uppercase tracking-[0.08em] px-1 py-0.5 rounded bg-foreground/5 text-muted-foreground/70 shrink-0">
                     {r.action.toUpperCase()}

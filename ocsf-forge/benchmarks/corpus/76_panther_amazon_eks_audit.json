@@ -1,0 +1,28 @@
+{
+  "id": "panther_amazon_eks_audit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Amazon EKS Audit (Panther Analysis)",
+  "description": "Sanitized authentic Amazon.EKS.Audit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/aws_eks_rules",
+  "samples": [
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"auditID\":\"abc-123\",\"kind\":\"Event\",\"objectRef\":{\"apiVersion\":\"batch/v1\",\"name\":\"backup-job\",\"namespace\":\"default\",\"resource\":\"cronjobs\"},\"requestObject\":{\"kind\":\"CronJob\",\"metadata\":{\"name\":\"backup-job\",\"namespace\":\"default\"},\"spec\":{\"jobTemplate\":{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"backup:latest\",\"name\":\"backup\"}]}}}},\"schedule\":\"0 2 * * *\"}},\"requestURI\":\"/apis/batch/v1/namespaces/default/cronjobs\",\"responseStatus\":{\"code\":201},\"sourceIPs\":[\"192.0.2.149\"],\"user\":{\"username\":\"admin@example.com\"},\"userAgent\":\"kubectl/v1.28.0\",\"verb\":\"create\"}",
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"auditID\":\"abc-123\",\"kind\":\"Event\",\"objectRef\":{\"apiVersion\":\"v1\",\"name\":\"nginx-test\",\"namespace\":\"default\",\"resource\":\"pods\"},\"requestObject\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"nginx-test\",\"namespace\":\"default\"},\"spec\":{\"containers\":[{\"image\":\"nginx\",\"name\":\"nginx\"}],\"hostNetwork\":true}},\"responseStatus\":{\"code\":201},\"sourceIPs\":[\"192.0.2.149\"],\"user\":{\"username\":\"admin@example.com\"},\"userAgent\":\"kubectl/v1.28.0\",\"verb\":\"create\"}",
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"auditID\":\"abc-123\",\"kind\":\"Event\",\"objectRef\":{\"apiVersion\":\"v1\",\"name\":\"nginx-pod\",\"namespace\":\"default\",\"resource\":\"pods\",\"subresource\":\"exec\"},\"requestURI\":\"/api/v1/namespaces/default/pods/nginx-pod/exec\",\"responseStatus\":{\"code\":101},\"sourceIPs\":[\"192.0.2.149\"],\"user\":{\"groups\":[\"system:authenticated\"],\"username\":\"user-30f696@example.com\"},\"userAgent\":\"kubectl/v1.28.0\",\"verb\":\"create\"}",
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"auditID\":\"abc-123\",\"kind\":\"Event\",\"objectRef\":{\"apiGroup\":\"discovery.k8s.io\",\"apiVersion\":\"v1\",\"resource\":\"endpointslices\"},\"responseStatus\":{\"code\":403},\"sourceIPs\":[\"203.0.113.166\"],\"stage\":\"ResponseComplete\",\"user\":{\"username\":\"system:serviceaccount:kube-system:coredns\"},\"userAgent\":\"Go-http-client/2.0\",\"verb\":\"watch\"}",
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"kind\":\"Event\",\"objectRef\":{\"apiVersion\":\"v1\",\"name\":\"webapp-pod\",\"namespace\":\"production\",\"resource\":\"pods\",\"subresource\":\"exec\"},\"requestObject\":null,\"requestURI\":\"/api/v1/namespaces/production/pods/webapp-pod/exec?command=tar&command=cf&command=-&command=/app/secrets/credentials.json&container=webapp&stdout=true\",\"responseStatus\":{\"code\":200},\"sourceIPs\":[\"203.0.113.42\"],\"user\":{\"username\":\"user-e64ba3@example.com\"},\"userAgent\":\"kubectl/v1.28.0\",\"verb\":\"create\"}",
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"kind\":\"Event\",\"objectRef\":{\"apiGroup\":\"admissionregistration.k8s.io\",\"apiVersion\":\"v1\",\"name\":\"custom-mutator\",\"resource\":\"mutatingwebhookconfigurations\"},\"requestObject\":{\"kind\":\"MutatingWebhookConfiguration\",\"metadata\":{\"name\":\"custom-mutator\"},\"webhooks\":[{\"clientConfig\":{\"url\":\"https://webhook.example.com/mutate\"},\"name\":\"mutate.example.com\",\"rules\":[{\"apiGroups\":[\"*\"],\"apiVersions\":[\"*\"],\"operations\":[\"CREATE\",\"UPDATE\"],\"resources\":[\"*\"]}]}]},\"responseStatus\":{\"code\":201},\"sourceIPs\":[\"192.0.2.149\"],\"user\":{\"username\":\"admin@example.com\"},\"userAgent\":\"kubectl/v1.28.0\",\"verb\":\"create\"}",
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"kind\":\"Event\",\"objectRef\":{\"apiVersion\":\"v1\",\"name\":\"nginx-test\",\"namespace\":\"default\",\"resource\":\"pods\"},\"requestObject\":{\"kind\":\"Pod\",\"spec\":{\"containers\":[{\"image\":\"nginx\",\"name\":\"nginx\"}],\"hostPID\":true}},\"responseStatus\":{\"code\":201},\"sourceIPs\":[\"192.0.2.149\"],\"user\":{\"username\":\"admin@example.com\"},\"verb\":\"create\"}",
+    "{\"apiVersion\":\"audit.k8s.io/v1\",\"kind\":\"Event\",\"objectRef\":{\"apiVersion\":\"v1\",\"resource\":\"secrets\"},\"requestURI\":\"/api/v1/secrets?limit=500\",\"responseStatus\":{\"code\":200},\"sourceIPs\":[\"203.0.113.42\"],\"stage\":\"ResponseComplete\",\"user\":{\"username\":\"user-e64ba3@example.com\"},\"userAgent\":\"kubectl/v1.28.0\",\"verb\":\"list\"}"
+  ]
+}

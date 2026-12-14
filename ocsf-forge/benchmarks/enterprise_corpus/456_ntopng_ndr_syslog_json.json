@@ -1,0 +1,23 @@
+{
+  "id": "ntopng_ndr_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "Ntopng",
+  "description": "Google SecOps [NTOPNG] (SYSLOG + JSON) — ntopng network traffic probe flow and alert syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ntopng-01.corp.example.com ntopng: {\"tstamp\":\"2026-11-28T14:22:01Z\",\"alert_id\":25,\"severity\":6,\"cli_ip\":\"10.20.1.15\",\"cli_port\":51422,\"srv_ip\":\"198.51.100.44\",\"srv_port\":443,\"proto\":\"TCP\",\"l7_proto\":\"TLS\",\"bytes_cli2srv\":1420,\"bytes_srv2cli\":18420,\"action\":\"allow\",\"ifname\":\"eth0\",\"msg\":\"TLS flow completed\"}",
+    "<132>Nov 28 14:22:07 ntopng-01.corp.example.com ntopng: {\"tstamp\":\"2026-11-28T14:22:07Z\",\"alert_id\":16,\"severity\":8,\"cli_ip\":\"10.20.8.41\",\"cli_port\":54812,\"srv_ip\":\"203.0.113.199\",\"srv_port\":4444,\"proto\":\"TCP\",\"l7_proto\":\"Unknown\",\"bytes_cli2srv\":640,\"bytes_srv2cli\":1280,\"action\":\"alert\",\"ifname\":\"eth0\",\"msg\":\"Blacklisted destination host contacted\"}",
+    "<134>Nov 28 14:22:13 ntopng-01.corp.example.com ntopng: {\"tstamp\":\"2026-11-28T14:22:13Z\",\"alert_id\":11,\"severity\":4,\"cli_ip\":\"10.20.1.18\",\"cli_port\":53011,\"srv_ip\":\"192.0.2.53\",\"srv_port\":53,\"proto\":\"UDP\",\"l7_proto\":\"DNS\",\"bytes_cli2srv\":84,\"bytes_srv2cli\":248,\"action\":\"allow\",\"ifname\":\"eth0\",\"msg\":\"DNS query flow\"}",
+    "<132>Nov 28 14:22:19 ntopng-01.corp.example.com ntopng: {\"tstamp\":\"2026-11-28T14:22:19Z\",\"alert_id\":22,\"severity\":7,\"cli_ip\":\"203.0.113.77\",\"cli_port\":49102,\"srv_ip\":\"10.20.2.10\",\"srv_port\":22,\"proto\":\"TCP\",\"l7_proto\":\"SSH\",\"bytes_cli2srv\":2410,\"bytes_srv2cli\":3120,\"action\":\"alert\",\"ifname\":\"eth1\",\"msg\":\"SSH obsolete cipher negotiated\"}",
+    "<134>Nov 28 14:22:25 ntopng-01.corp.example.com ntopng: {\"tstamp\":\"2026-11-28T14:22:25Z\",\"alert_id\":12,\"severity\":3,\"cli_ip\":\"10.20.3.12\",\"cli_port\":47210,\"srv_ip\":\"10.20.9.10\",\"srv_port\":5432,\"proto\":\"TCP\",\"l7_proto\":\"PostgreSQL\",\"bytes_cli2srv\":8420,\"bytes_srv2cli\":92100,\"action\":\"allow\",\"ifname\":\"eth2\",\"msg\":\"Database connection\"}",
+    "<132>Nov 28 14:22:31 ntopng-01.corp.example.com ntopng: {\"tstamp\":\"2026-11-28T14:22:31Z\",\"alert_id\":31,\"severity\":9,\"cli_ip\":\"10.20.2.21\",\"cli_port\":51990,\"srv_ip\":\"198.51.100.88\",\"srv_port\":80,\"proto\":\"TCP\",\"l7_proto\":\"HTTP\",\"bytes_cli2srv\":482000,\"bytes_srv2cli\":512,\"action\":\"alert\",\"ifname\":\"eth0\",\"msg\":\"Suspicious outbound data transfer ratio\"}",
+    "<134>Nov 28 14:22:38 ntopng-01.corp.example.com ntopng: {\"tstamp\":\"2026-11-28T14:22:38Z\",\"alert_id\":14,\"severity\":5,\"cli_ip\":\"10.20.4.12\",\"cli_port\":50214,\"srv_ip\":\"198.51.100.90\",\"srv_port\":443,\"proto\":\"UDP\",\"l7_proto\":\"QUIC\",\"bytes_cli2srv\":3120,\"bytes_srv2cli\":48200,\"action\":\"allow\",\"ifname\":\"eth0\",\"msg\":\"QUIC session observed\"}"
+  ]
+}

@@ -5,7 +5,8 @@
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/ui/test_edition_affordances.py",
-        "tests/ui/test_log_sources_nav.py"
+        "tests/ui/test_log_sources_nav.py",
+        "tests/ui/test_v25_home_dashboards_health.py::test_v25_home_restricted_role_loads_with_zero_403s"
       ]
     },
     "/alerts": {
@@ -16,18 +17,25 @@
         "tests/personas/test_pivt_alerts_page.py",
         "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_list_filters_sort_detail_and_triage",
         "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_to_case_and_grouping_into_the_existing_case",
-        "tests/ui/test_source_restricted_users.py"
+        "tests/ui/test_source_restricted_users.py",
+        "tests/ui/test_spool_detections_rbac_ui.py::test_spool_detections_and_source_scope_rbac_ui",
+        "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_links_rule_query_assignees_and_bulk_assign",
+        "tests/ui/test_v25_alerts_open_core.py::test_v25_alerts_list_filters_sort_detail_triage_and_rule_gate"
       ]
     },
     "/alerts/:id": {
       "tests": [
         "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_list_filters_sort_detail_and_triage",
         "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_to_case_and_grouping_into_the_existing_case",
-        "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_risk_notable_shows_the_rba_breakdown"
+        "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_risk_notable_shows_the_rba_breakdown",
+        "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_links_rule_query_assignees_and_bulk_assign",
+        "tests/ui/test_v25_alerts_open_core.py::test_v25_alerts_list_filters_sort_detail_triage_and_rule_gate"
       ]
     },
     "/auth/callback/:provider": {
-      "skip": "SSO callback; needs a real IdP round trip. test_sso_plan.py / test_sso_entitlement.py cover the SSO pages"
+      "tests": [
+        "tests/ui/test_v25_auth_splitshell.py::test_v25_setup_and_auth_callback_splitshell_states"
+      ]
     },
     "/automation/approvals": {
       "smoke": true,
@@ -101,7 +109,8 @@
         "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_to_case_and_grouping_into_the_existing_case",
         "tests/enterprise/ui/test_deep_soar.py::test_deep_soar_real_alert_flow_two_person_approval_on_the_case",
         "tests/enterprise/ui/test_deep_hunts.py::test_deep_hunt_findings_rulings_and_case_close",
-        "tests/enterprise/ui/test_deep_hunts.py::test_deep_hunt_escalation_queues"
+        "tests/enterprise/ui/test_deep_hunts.py::test_deep_hunt_escalation_queues",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_cases_ocsf_quick_pivots_alerts_sheet_and_light_dark_chrome"
       ]
     },
     "/cases/search": {
@@ -122,7 +131,8 @@
         "tests/personas/test_pivt_dashboards_page.py",
         "tests/personas/test_soc_analyst.py",
         "tests/ui/test_signals_risk_dashboard.py",
-        "tests/ui/test_deep_dashboards.py"
+        "tests/ui/test_deep_dashboards.py",
+        "tests/ui/test_v25_home_dashboards_health.py::test_v25_dashboards_pagination_and_ocsf_panel_editor_placeholders"
       ]
     },
     "/dashboards/:id": {
@@ -131,7 +141,8 @@
         "tests/ui/test_deep_dashboards.py::test_build_a_dashboard_from_scratch_with_every_panel_type",
         "tests/ui/test_deep_dashboards.py::test_edit_duplicate_delete_move_and_resize_panels",
         "tests/ui/test_deep_dashboards.py::test_time_range_refresh_autorefresh_and_drilldown",
-        "tests/ui/test_source_restricted_users.py::test_source_restricted_user_sees_only_granted_sources"
+        "tests/ui/test_source_restricted_users.py::test_source_restricted_user_sees_only_granted_sources",
+        "tests/ui/test_v25_home_dashboards_health.py::test_v25_dashboards_pagination_and_ocsf_panel_editor_placeholders"
       ]
     },
     "/demo": {
@@ -141,26 +152,32 @@
       "skip": "the access-denied landing page; reached only through a refused route, which test_edition_affordances.py exercises"
     },
     "/enrichments/:id": {
-      "skip": "enrichment detail by id: no scenario seeds and opens one yet; the list page it is reached from is smoke-tested"
+      "tests": [
+        "tests/ui/test_v25_reports_upload_prevalence.py::test_v25_upload_redirect_getting_started_and_prevalence_export"
+      ]
     },
     "/enrichments/agent/:id": {
       "skip": "agent enrichment detail by id: no scenario seeds and opens one yet; the list page it is reached from is smoke-tested"
     },
     "/enrichments/custom/:id": {
-      "skip": "custom enrichment by id: no scenario seeds and opens one yet; the list page it is reached from is smoke-tested",
-      "edition": "enterprise"
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_custom_enrichment_new_and_detail_routes"
+      ]
     },
     "/enrichments/custom/new": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_custom_enrichment_new_and_detail_routes"
       ],
       "edition": "enterprise"
     },
     "/getting-started": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_reports_upload_prevalence.py::test_v25_upload_redirect_getting_started_and_prevalence_export"
       ]
     },
     "/hunts": {
@@ -381,14 +398,16 @@
         "tests/enterprise/ui/test_hunts_ui_walk.py",
         "tests/personas/test_pivt_ingestion_proposals.py",
         "tests/ui/test_add_source.py",
-        "tests/ui/test_log_sources_nav.py"
+        "tests/ui/test_log_sources_nav.py",
+        "tests/ui/test_v25_home_dashboards_health.py::test_v25_log_sources_multi_alias_and_parser_test_lab_ocsf"
       ]
     },
     "/ingestion/log-sources/:id": {
       "tests": [
         "tests/ui/test_add_source.py",
         "tests/ui/test_log_sources_nav.py",
-        "tests/ui/test_deep_data_onboarding.py::test_parser_editor_draft_publish_v2_and_health"
+        "tests/ui/test_deep_data_onboarding.py::test_parser_editor_draft_publish_v2_and_health",
+        "tests/ui/test_v25_home_dashboards_health.py::test_v25_log_sources_multi_alias_and_parser_test_lab_ocsf"
       ]
     },
     "/ingestion/log-sources/cloud-pull": {
@@ -402,7 +421,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_log_sources_nav.py"
+        "tests/ui/test_log_sources_nav.py",
+        "tests/ui/test_spool_onboarding_mtls_ui.py::test_vector_mtls_credentials_full_lifecycle_ui"
       ]
     },
     "/ingestion/log-sources/inputs/:id": {
@@ -413,7 +433,10 @@
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/ui/test_add_source.py",
-        "tests/ui/test_deep_data_onboarding.py::test_wizard_http_json_bad_vrl_then_publish_and_search_ocsf"
+        "tests/ui/test_deep_data_onboarding.py::test_wizard_http_json_bad_vrl_then_publish_and_search_ocsf",
+        "tests/ui/test_spool_onboarding_mtls_ui.py::test_onboarding_wizard_native_transports_ui",
+        "tests/ui/test_spool_onboarding_mtls_ui.py::test_onboarding_wizard_live_ingest_forge_vrl_and_search_ui",
+        "tests/ui/test_spool_quick_syslog_otel_ui.py::test_quick_connect_auto_parse_and_search_ui"
       ]
     },
     "/ingestion/log-sources/pull-feeds": {
@@ -430,7 +453,10 @@
     "/ingestion/log-sources/repositories": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_etch_forge_ui.py::test_etch_offline_profile_forge_validate_promote_revisions_and_search_ui",
+        "tests/ui/test_etch_forge_ui.py::test_etch_haiku_live_synth_and_quarantine_self_heal_ui",
+        "tests/ui/test_etch_forge_ui.py::test_etch_schema_drift_repair_and_rollback_ui"
       ]
     },
     "/ingestion/pipelines": {
@@ -441,7 +467,12 @@
       ]
     },
     "/ingestion/pipelines/:id": {
-      "skip": "pipeline by id: no scenario seeds and opens one yet; the list page it is reached from is smoke-tested"
+      "tests": [
+        "tests/ui/test_pipelines_ui.py::test_pipeline_build_preview_publish_rollback",
+        "tests/ui/test_pipelines_ui.py::test_pipeline_all_publishable_steps_ui",
+        "tests/ui/test_pipelines_ui.py::test_pipeline_preview_only_steps_ui",
+        "tests/ui/test_pipelines_ui.py::test_pipeline_live_tap_spool_ui"
+      ]
     },
     "/ingestion/pull-feeds": {
       "smoke": true,
@@ -459,20 +490,26 @@
       "skip": "legacy source-configuration URL: no scenario seeds and opens one yet; the list page it is reached from is smoke-tested"
     },
     "/integrations/custom/:id": {
-      "skip": "custom integration by id: no scenario seeds and opens one yet; the list page it is reached from is smoke-tested",
-      "edition": "enterprise"
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_custom_integration_new_and_detail_routes"
+      ]
     },
     "/integrations/custom/new": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_custom_integration_new_and_detail_routes"
       ],
       "edition": "enterprise"
     },
     "/login": {
       "tests": [
         "tests/ui/test_login_clean_load.py",
-        "tests/ui/test_sso_entitlement.py"
+        "tests/ui/test_sso_entitlement.py",
+        "tests/ui/test_v25_auth_splitshell.py::test_v25_login_splitshell_nine_themes_and_return_to_sanitization",
+        "tests/ui/test_v25_auth_splitshell.py::test_v25_login_sso_vendor_logos_and_remembered_default",
+        "tests/ui/test_v25_auth_splitshell.py::test_v25_mfa_challenge_zero_flash_in_splitshell"
       ]
     },
     "/marketplace": {
@@ -509,7 +546,8 @@
     },
     "/observability/:tab": {
       "tests": [
-        "tests/ui/test_otlp_observability.py"
+        "tests/ui/test_otlp_observability.py",
+        "tests/ui/test_spool_quick_syslog_otel_ui.py::test_spool_otlp_observability_traces_metrics_logs_ui"
       ]
     },
     "/platform/health": {
@@ -518,7 +556,8 @@
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/personas/test_siem_engineer.py",
         "tests/ui/test_siem_health.py",
-        "tests/ui/test_deep_admin_settings.py::test_health_backup_and_license_pages_match_their_apis"
+        "tests/ui/test_deep_admin_settings.py::test_health_backup_and_license_pages_match_their_apis",
+        "tests/ui/test_v25_home_dashboards_health.py::test_v25_platform_health_postgres_diagnostics_backend_agnostic"
       ],
       "edition": "enterprise"
     },
@@ -533,7 +572,8 @@
     "/playbooks/new": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_playbook_new_ocsf_dotted_template_and_repositories"
       ],
       "edition": "enterprise"
     },
@@ -541,7 +581,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/content_acceptance/test_playbook_library_autodelivery.py::test_official_playbooks_reach_the_library_without_a_click"
+        "tests/enterprise/content_acceptance/test_playbook_library_autodelivery.py::test_official_playbooks_reach_the_library_without_a_click",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_playbook_new_ocsf_dotted_template_and_repositories"
       ],
       "edition": "enterprise"
     },
@@ -549,20 +590,23 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_deep_search.py::test_prevalence_page_finds_the_rare_hash_and_pivots_to_its_events"
+        "tests/ui/test_deep_search.py::test_prevalence_page_finds_the_rare_hash_and_pivots_to_its_events",
+        "tests/ui/test_v25_reports_upload_prevalence.py::test_v25_upload_redirect_getting_started_and_prevalence_export"
       ]
     },
     "/reports": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_reports_upload_prevalence.py::test_v25_reports_create_run_history_expand_and_delete"
       ]
     },
     "/risk": {
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_risk_watchlists.py"
+        "tests/enterprise/ui/test_risk_watchlists.py",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_risk_index_and_watchlists_navigation"
       ],
       "edition": "enterprise"
     },
@@ -570,7 +614,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_risk_watchlists.py"
+        "tests/enterprise/ui/test_risk_watchlists.py",
+        "tests/enterprise/ui/test_v25_playbooks_enrichments.py::test_v25_risk_index_and_watchlists_navigation"
       ],
       "edition": "enterprise"
     },
@@ -585,7 +630,8 @@
     },
     "/rules/:id/matches": {
       "tests": [
-        "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches"
+        "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches",
+        "tests/ui/test_v25_rule_matches_and_editor.py::test_v25_aggregate_rule_matches_envelope_open_in_search_and_version_deeplink"
       ]
     },
     "/rules/coverage": {
@@ -595,7 +641,8 @@
         "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches",
         "tests/enterprise/ui/test_v2035_unified_mitre_coverage.py::test_v2035_unified_coverage_views_filters_gaps_and_panel",
         "tests/enterprise/ui/test_v2035_unified_mitre_coverage.py::test_v2035_unified_coverage_rbac",
-        "tests/ui/test_v2035_mitre_coverage_open_core.py::test_v2035_mitre_coverage_without_the_hunt_layer"
+        "tests/ui/test_v2035_mitre_coverage_open_core.py::test_v2035_mitre_coverage_without_the_hunt_layer",
+        "tests/enterprise/ui/test_v25_hunts_bindings_and_tuning.py::test_v25_hunts_telemetry_bindings_add_override_reset_and_viewer_lock"
       ]
     },
     "/rules/editor": {
@@ -613,7 +660,8 @@
         "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches",
         "tests/ui/test_deep_detection_engineering.py::test_automated_folder_convention_and_move",
         "tests/ui/test_v2035_rule_editor_menu_impact.py::test_v2035_rule_editor_overflow_menu_and_actions_divider",
-        "tests/ui/test_v2035_rule_editor_menu_impact.py::test_v2035_impact_card_seven_day_trend"
+        "tests/ui/test_v2035_rule_editor_menu_impact.py::test_v2035_impact_card_seven_day_trend",
+        "tests/ui/test_v25_rule_matches_and_editor.py::test_v25_aggregate_rule_matches_envelope_open_in_search_and_version_deeplink"
       ]
     },
     "/rules/editor/new": {
@@ -621,7 +669,9 @@
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/personas/test_detection_engineer.py",
-        "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches"
+        "tests/ui/test_deep_detection_engineering.py::test_author_validate_test_lifecycle_mitre_and_matches",
+        "tests/ui/test_v25_search_ux.py::test_v25_codemirror_autocomplete_field_type_glyphs",
+        "tests/ui/test_v25_rule_matches_and_editor.py::test_v25_informational_severity_and_test_drawer_signals_dataset"
       ]
     },
     "/rules/ideas": {
@@ -678,7 +728,8 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_deep_detection_engineering.py::test_retro_hunt_rule_from_the_form"
+        "tests/ui/test_deep_detection_engineering.py::test_retro_hunt_rule_from_the_form",
+        "tests/ui/test_v25_reports_upload_prevalence.py::test_v25_retro_hunt_new_author_and_cleanup"
       ]
     },
     "/rules/tuning": {
@@ -690,8 +741,10 @@
       "edition": "enterprise"
     },
     "/rules/tuning/:id": {
-      "skip": "rule tuning by rule id: no scenario seeds and opens one yet; the list page it is reached from is smoke-tested",
-      "edition": "enterprise"
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v25_hunts_bindings_and_tuning.py::test_v25_tuning_detail_ocsf_patterns_query_diff_and_actions"
+      ]
     },
     "/search": {
       "smoke": true,
@@ -703,7 +756,10 @@
         "tests/ui/test_auth.py",
         "tests/ui/test_signals_risk_dashboard.py",
         "tests/ui/test_deep_search.py",
-        "tests/ui/test_source_restricted_users.py"
+        "tests/ui/test_source_restricted_users.py",
+        "tests/ui/test_v25_search_ux.py::test_v25_search_sticky_bar_inline_expand_and_stats_formatting",
+        "tests/ui/test_v25_search_ux.py::test_v25_codemirror_autocomplete_field_type_glyphs",
+        "tests/ui/test_v25_search_ux.py::test_v25_migration_complete_banner_admin_dismiss_and_non_admin_denial"
       ]
     },
     "/settings": {
@@ -716,7 +772,8 @@
     "/settings/access-control": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_access_control_groups_audit_and_user"
       ]
     },
     "/settings/access-control?tab=api-keys": {
@@ -730,7 +787,8 @@
     "/settings/access-control?tab=groups": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_access_control_groups_audit_and_user"
       ]
     },
     "/settings/access-control?tab=roles": {
@@ -760,14 +818,16 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_v2036_agentlane_setup.py::test_agentlane_setup_from_the_page"
+        "tests/enterprise/ui/test_v2036_agentlane_setup.py::test_agentlane_setup_from_the_page",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_risk_evidence_pack_airgap_and_agentlane"
       ],
       "edition": "enterprise"
     },
     "/settings/ai": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
       ],
       "edition": "enterprise"
     },
@@ -775,28 +835,32 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_hunts_ui_walk.py"
+        "tests/enterprise/ui/test_hunts_ui_walk.py",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
       ],
       "edition": "enterprise"
     },
     "/settings/ai?tab=guidance": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
       ],
       "edition": "enterprise"
     },
     "/settings/ai?tab=models": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
       ],
       "edition": "enterprise"
     },
     "/settings/ai?tab=monitoring": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
       ],
       "edition": "enterprise"
     },
@@ -804,21 +868,24 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_deep_admin_enterprise.py::test_ai_provider_dummy_key_validation"
+        "tests/enterprise/ui/test_deep_admin_enterprise.py::test_ai_provider_dummy_key_validation",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
       ],
       "edition": "enterprise"
     },
     "/settings/ai?tab=usage": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
       ],
       "edition": "enterprise"
     },
     "/settings/airgap-import": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_risk_evidence_pack_airgap_and_agentlane"
       ],
       "edition": "enterprise"
     },
@@ -826,69 +893,79 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/personas/test_platform_admin.py"
+        "tests/personas/test_platform_admin.py",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_access_control_groups_audit_and_user"
       ]
     },
     "/settings/cases": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_case_settings_tabs_save_restore_and_queues_routing"
       ],
       "edition": "enterprise"
     },
     "/settings/cases/queues": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_case_settings_tabs_save_restore_and_queues_routing"
       ],
       "edition": "enterprise"
     },
     "/settings/cases/queues?tab=queues": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_case_settings_tabs_save_restore_and_queues_routing"
       ],
       "edition": "enterprise"
     },
     "/settings/cases/queues?tab=routing": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_case_settings_tabs_save_restore_and_queues_routing"
       ],
       "edition": "enterprise"
     },
     "/settings/cases?tab=general": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_case_settings_tabs_save_restore_and_queues_routing"
       ],
       "edition": "enterprise"
     },
     "/settings/cases?tab=grouping": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_case_settings_tabs_save_restore_and_queues_routing"
       ],
       "edition": "enterprise"
     },
     "/settings/cases?tab=sla": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_cases_ocsf_pivots.py::test_v25_case_settings_tabs_save_restore_and_queues_routing"
       ],
       "edition": "enterprise"
     },
     "/settings/compliance/evidence-pack": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_risk_evidence_pack_airgap_and_agentlane"
       ],
       "edition": "enterprise"
     },
     "/settings/gdpr": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_gdpr_webhooks_and_lookup_urls"
       ]
     },
     "/settings/hunts": {
@@ -930,7 +1007,8 @@
     "/settings/lookup-urls": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_gdpr_webhooks_and_lookup_urls"
       ]
     },
     "/settings/notifications": {
@@ -946,27 +1024,38 @@
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/enterprise/ui/test_sso_plan.py",
         "tests/personas/test_platform_admin.py",
-        "tests/ui/test_sso_entitlement.py"
+        "tests/ui/test_sso_entitlement.py",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_oidc_vendor_icons_and_provider_sheet"
       ]
     },
     "/settings/prevalence": {
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/personas/test_siem_engineer.py"
+        "tests/personas/test_siem_engineer.py",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_storage_search_and_prevalence"
       ]
     },
     "/settings/risk": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_risk_evidence_pack_airgap_and_agentlane"
       ],
       "edition": "enterprise"
+    },
+    "/settings/etch": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_etch_auto_heal_toggle_and_restore"
+      ]
     },
     "/settings/search": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_storage_search_and_prevalence"
       ]
     },
     "/settings/soar": {
@@ -982,56 +1071,65 @@
     "/settings/source-scopes": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_source_scopes_restrict_grant_and_remove"
       ],
       "edition": "enterprise"
     },
     "/settings/storage": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_storage_search_and_prevalence"
       ]
     },
-    "/settings/storage?tab=clickhouse": {
+    "/settings/storage?tab=nanostore": {
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_deep_admin_settings.py::test_retention_raise_and_restore"
+        "tests/ui/test_deep_admin_settings.py::test_retention_raise_and_restore",
+        "tests/ui/test_spool_onboarding_mtls_ui.py::test_storage_settings_spool_tab_ui"
       ]
     },
     "/settings/storage?tab=postgres": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_storage_search_and_prevalence"
       ]
     },
     "/settings/user": {
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_deep_admin_settings.py::test_mfa_totp_enrollment_and_second_factor"
+        "tests/ui/test_deep_admin_settings.py::test_mfa_totp_enrollment_and_second_factor",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_access_control_groups_audit_and_user"
       ]
     },
     "/settings/webhooks": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_gdpr_webhooks_and_lookup_urls"
       ]
     },
     "/setup": {
       "tests": [
-        "tests/ui/test_auth.py"
+        "tests/ui/test_auth.py",
+        "tests/ui/test_v25_auth_splitshell.py::test_v25_setup_and_auth_callback_splitshell_states"
       ]
     },
     "/trace/:traceId": {
       "tests": [
-        "tests/ui/test_otlp_observability.py"
+        "tests/ui/test_otlp_observability.py",
+        "tests/ui/test_spool_quick_syslog_otel_ui.py::test_spool_otlp_observability_traces_metrics_logs_ui"
       ]
     },
     "/upload": {
       "smoke": true,
       "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_reports_upload_prevalence.py::test_v25_upload_redirect_getting_started_and_prevalence_export"
       ]
     },
     "action:admin.ai-provider-dummy-key": {
@@ -1171,6 +1269,11 @@
     "action:alerts.grouping-into-existing-case": {
       "tests": [
         "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_to_case_and_grouping_into_the_existing_case"
+      ]
+    },
+    "action:alerts.links-rule-query-assignees-bulk-assign": {
+      "tests": [
+        "tests/enterprise/ui/test_deep_alert_triage.py::test_deep_alert_links_rule_query_assignees_and_bulk_assign"
       ]
     },
     "action:alerts.list-search-filter-sort": {
@@ -1346,9 +1449,17 @@
     "action:hunts.ai-sweep-findings": {
       "skip": "the investigator/reviewer sweep needs the AI stub plus the hunt lane injector; covered end to end by tests/enterprise/personas/test_threat_hunter.py, not by a browser walk"
     },
+    "action:hunts.binding-add": {
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v25_hunts_bindings_and_tuning.py::test_v25_hunts_telemetry_bindings_add_override_reset_and_viewer_lock"
+      ]
+    },
     "action:hunts.binding-override": {
-      "skip": "Map / Ignore / Reset call the existing source-capability-bindings PUT/reset API; covered by the web vitest coverage-recon.test.tsx (enterprise/components/coverage) and the API audit tests, not yet by a browser walk",
-      "edition": "enterprise"
+      "edition": "enterprise",
+      "tests": [
+        "tests/enterprise/ui/test_v25_hunts_bindings_and_tuning.py::test_v25_hunts_telemetry_bindings_add_override_reset_and_viewer_lock"
+      ]
     },
     "action:hunts.case-banner-mark-wrong": {
       "tests": [
@@ -2169,6 +2280,7 @@
       ],
       "launchers": [
         "dialog:components/layout/AppLayout.tsx:Navigation",
+        "dialog:components/layout/settings/SettingsLayout.tsx:Settings Navigation",
         "menu:components/layout/AppLayout.tsx:mobile-user-menu"
       ]
     },
@@ -2199,23 +2311,40 @@
       ],
       "launchers": [
         "menu:components/shared/CommandPalette.tsx:#1",
-        "menuitem:components/shared/CommandPalette.tsx:Go to Dashboard",
-        "menuitem:components/shared/CommandPalette.tsx:Go to Cases",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Home",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Dashboards",
         "menuitem:components/shared/CommandPalette.tsx:Go to Search",
-        "menuitem:components/shared/CommandPalette.tsx:Go to Rules",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Reports",
         "menuitem:components/shared/CommandPalette.tsx:Go to Alerts",
-        "menuitem:components/shared/CommandPalette.tsx:Go to Risk Scoring",
-        "menuitem:components/shared/CommandPalette.tsx:Go to Prevalence",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Observability",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Cases",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Playbooks",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Rules",
+        "menuitem:components/shared/CommandPalette.tsx:Go to MITRE Coverage",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Lookup Tables",
+        "menuitem:components/shared/CommandPalette.tsx:Go to IOC Lists",
+        "menuitem:components/shared/CommandPalette.tsx:Go to AI Tuning",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Hunts",
         "menuitem:components/shared/CommandPalette.tsx:Go to Notebooks",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Prevalence",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Risk Scoring",
+        "menuitem:components/shared/CommandPalette.tsx:Go to SIEM Health",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Marketplace",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Automation",
         "menuitem:components/shared/CommandPalette.tsx:Go to Log Sources",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Pipelines",
+        "menuitem:components/shared/CommandPalette.tsx:Open pivt Assistant",
         "menuitem:components/shared/CommandPalette.tsx:Create New Case",
         "menuitem:components/shared/CommandPalette.tsx:Create New Rule",
         "menuitem:components/shared/CommandPalette.tsx:Create New Notebook",
+        "menuitem:components/shared/CommandPalette.tsx:User Settings",
+        "menuitem:components/shared/CommandPalette.tsx:Notifications Settings",
         "menuitem:components/shared/CommandPalette.tsx:Case Settings",
+        "menuitem:components/shared/CommandPalette.tsx:AI & pivt Settings",
         "menuitem:components/shared/CommandPalette.tsx:Access Control",
         "menuitem:components/shared/CommandPalette.tsx:Storage Settings"
       ],
-      "note": "NAN-5864: every command opens its page; open core offers no Cases, Notebooks or Risk command."
+      "note": "NAN-5864: every command opens its page; open core offers no enterprise-only commands."
     },
     "action:shell.pivt-shortcuts": {
       "tests": [

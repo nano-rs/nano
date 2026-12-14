@@ -2,7 +2,7 @@
 /** NAN-4922: the first-event checklist from the source's connect status (main's NAN-2599 tests, re-backed). */
 import { describe, expect, it } from 'vitest';
 import type { LogSourceConnectDetail } from '@/lib/api/log-source-connect';
-import { firstEventFacts, firstEventSteps, formatElapsed, troubleshootingHints } from './first-event';
+import { firstEventFacts, firstEventSteps, formatElapsed, isCloudPullProtocol, troubleshootingHints } from './first-event';
 
 const ISSUED = '2026-11-03T10:00:00Z';
 function detail(partial: Partial<LogSourceConnectDetail> = {}): LogSourceConnectDetail {
@@ -47,6 +47,20 @@ describe('troubleshootingHints', () => {
     const waiting = { receivedAt: null, searchableAt: null, state: 'waiting' as const, events24h: 0, unparsed: false };
     expect(troubleshootingHints(waiting, 30_000)).toEqual([]);
     expect(troubleshootingHints(waiting, 90_000).map((h) => h.id)).toEqual(['nothing-yet']);
+    const vecHint = troubleshootingHints(waiting, 90_000, { tokenless: true, protocol: 'vector_native' });
+    expect(vecHint[0]?.title).toContain('Vector native');
+    expect(vecHint[0]?.detail).toContain('vector-client-cert');
+    expect(vecHint[0]?.detail).not.toContain('401');
+    const syslogHint = troubleshootingHints(waiting, 90_000, { tokenless: true, protocol: 'syslog' });
+    expect(syslogHint[0]?.title).not.toContain('token');
+    expect(syslogHint[0]?.detail).not.toContain('401');
+    expect(isCloudPullProtocol('gcp_pubsub')).toBe(true);
+    expect(isCloudPullProtocol('aws_s3')).toBe(true);
+    expect(isCloudPullProtocol('hec')).toBe(false);
+    const pullHint = troubleshootingHints(waiting, 90_000, { tokenless: true, protocol: 'gcp_pubsub' });
+    expect(pullHint[0]?.title).toContain('No pulled events');
+    expect(pullHint[0]?.detail).toContain('Peek & auto-parse');
+    expect(pullHint[0]?.detail).not.toContain('401');
     expect(troubleshootingHints({ ...waiting, state: 'received', receivedAt: ISSUED }, 3 * 60_000).map((h) => h.id)).toEqual(['accepted-not-searchable']);
     const unparsed = troubleshootingHints({ ...waiting, state: 'searchable', searchableAt: ISSUED, unparsed: true }, 1000);
     expect(unparsed).toMatchObject([{ id: 'unparsed', parserLink: true }]);

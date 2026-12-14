@@ -1,0 +1,25 @@
+{
+  "id": "silverfort",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Silverfort Authentication Platform",
+  "description": "Google SecOps [SILVERFORT] (CEF SYSLOG + KV, SYSLOG + JSON) — Silverfort Authentication Platform CEF syslog identity protection events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 13:40:00 sf-admin.corp.internal CEF:0|Silverfort|Authentication Platform|5.6|100|Kerberos Authentication|3|rt=Nov 15 2026 13:40:00 UTC suser=alice@corp.internal src=10.14.2.11 dst=10.10.0.10 dhost=dc01.corp.internal proto=Kerberos act=MFA_APPROVED cs1=Policy_Corp_MFA cs1Label=PolicyName outcome=Success",
+    "<134>Nov 15 13:43:00 sf-admin.corp.internal CEF:0|Silverfort|Authentication Platform|5.6|101|NTLM Authentication|6|rt=Nov 15 2026 13:43:00 UTC suser=bob@corp.internal src=10.14.2.12 dst=10.10.0.10 dhost=dc01.corp.internal proto=NTLM act=MFA_DENIED cs1=Policy_Corp_MFA cs1Label=PolicyName outcome=Blocked",
+    "<134>Nov 15 13:46:00 sf-admin.corp.internal CEF:0|Silverfort|Authentication Platform|5.6|102|LDAP Bind|3|rt=Nov 15 2026 13:46:00 UTC suser=carol@corp.internal src=10.14.2.13 dst=10.10.0.10 dhost=dc01.corp.internal proto=LDAP act=ALLOW cs1=Policy_Corp_MFA cs1Label=PolicyName outcome=Success",
+    "<134>Nov 15 13:49:00 sf-admin.corp.internal CEF:0|Silverfort|Authentication Platform|5.6|103|RDP Logon|5|rt=Nov 15 2026 13:49:00 UTC suser=dave@corp.internal src=10.14.2.14 dst=10.10.0.10 dhost=dc01.corp.internal proto=RDP act=MFA_APPROVED cs1=Policy_Corp_MFA cs1Label=PolicyName outcome=Success",
+    "<134>Nov 15 13:52:00 sf-admin.corp.internal CEF:0|Silverfort|Authentication Platform|5.6|104|Service Account Anomaly|8|rt=Nov 15 2026 13:52:00 UTC suser=eve@corp.internal src=10.14.2.15 dst=10.10.0.10 dhost=dc01.corp.internal proto=Kerberos act=BLOCK cs1=Policy_Corp_MFA cs1Label=PolicyName outcome=Blocked",
+    "<134>Nov 15 13:55:00 sf-admin.corp.internal CEF:0|Silverfort|Authentication Platform|5.6|105|RADIUS Authentication|3|rt=Nov 15 2026 13:55:00 UTC suser=frank@corp.internal src=10.14.2.16 dst=10.10.0.10 dhost=dc01.corp.internal proto=RADIUS act=MFA_APPROVED cs1=Policy_Corp_MFA cs1Label=PolicyName outcome=Success",
+    "<134>Nov 15 13:58:00 sf-admin.corp.internal CEF:0|Silverfort|Authentication Platform|5.6|106|PowerShell Remoting Auth|7|rt=Nov 15 2026 13:58:00 UTC suser=grace@corp.internal src=10.14.2.17 dst=10.10.0.10 dhost=dc01.corp.internal proto=Kerberos act=MFA_CHALLENGE cs1=Policy_Corp_MFA cs1Label=PolicyName outcome=Success"
+  ]
+}

@@ -16,11 +16,14 @@
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use parking_lot::Mutex;
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use tokio::time::{Duration as TokioDuration, Instant as TokioInstant};
 
 use event_core::entity::WorldState;
 use event_core::event::Event;
@@ -28,11 +31,14 @@ use event_core::generators::{
     ApacheGenerator, CloudTrailGenerator, LateralChainGenerator, ProxyGenerator, SysmonGenerator,
     WindowsEventGenerator,
 };
-use event_core::http::{send_batch_with_retry, Transport};
+use event_core::http::{send_batch_with_retry_bytes, Transport};
 
 /// `--tokens-file` key (and record `source_type`) for marker records. Bind it
 /// to a JSON log source (e.g. the first-party `json_generic` parser).
 pub const MARKER_SOURCE: &str = "bench_marker";
+
+/// Source type emitted for daily backfill needles (`--needle-id`).
+pub const NEEDLE_SOURCE: &str = "aws_cloudtrail";
 
 /// Per-source-type transports. Falls back to the default transport for any
 /// source type the tokens file does not name.
@@ -46,8 +52,11 @@ pub struct Router {
 pub struct SendOutcome {
     pub events_ok: u64,
     pub events_failed: u64,
+    pub wire_bytes_ok: u64,
+    pub wire_bytes_failed: u64,
     pub markers_ok: u64,
     pub markers_failed: u64,
+    pub cloudtrail_failed: bool,
 }
 
 impl Router {
@@ -113,15 +122,24 @@ impl Router {
             let group = &groups[key];
             let n = group.len() as u64;
             let marker = key == MARKER_SOURCE;
-            match send_batch_with_retry(client, self.transport_for(key), group, retries).await {
+            let outcome =
+                send_batch_with_retry_bytes(client, self.transport_for(key), group, retries).await;
+            if !marker {
+                out.wire_bytes_ok += outcome.wire_bytes_ok;
+                out.wire_bytes_failed += outcome.wire_bytes_failed;
+            }
+            match outcome.result {
                 Ok(()) if marker => out.markers_ok += n,
                 Ok(()) => out.events_ok += n,
                 Err(e) => {
                     tracing::error!("send {} x{} failed after retries: {}", key, n, e);
                     if marker {
-                        out.markers_failed += n
+                        out.markers_failed += n;
                     } else {
-                        out.events_failed += n
+                        out.events_failed += n;
+                        if key == NEEDLE_SOURCE {
+                            out.cloudtrail_failed = true;
+                        }
                     }
                 }
             }
@@ -149,6 +167,422 @@ pub fn marker_event(run_id: &str, worker: usize, seq: u64, ts: DateTime<Utc>) ->
     }
 }
 
+/// Deterministic searchable needle planted once per simulated UTC day during
+/// historical backfill (`--needle-id`), persisted in [`RunSummary`] so
+/// hot/cold tier benchmarks can assert exact recall across every day.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NeedleRecord {
+    pub day: String,
+    pub timestamp: String,
+    pub token: String,
+    pub user: String,
+    pub src_ip: String,
+}
+
+/// Build one realistic `aws_cloudtrail` needle event whose `eventTime`,
+/// `userIdentity.userName`, `sourceIPAddress`, and `requestParameters` carry
+/// deterministic per-day identifiers for structured OCSF (`actor.user.name`,
+/// `src_endpoint.ip`) and full-text needle benchmarks.
+///
+/// Allocates `sourceIPAddress` from RFC 2544 benchmarking space (`198.19.x.y`,
+/// `y` in `1..=254`, 65,024 unique IPs ≈ 178 years) keyed on the **absolute**
+/// UTC day so it never collides with `CloudTrailGenerator`, `ApacheGenerator`,
+/// `WorldState`, or disjoint multi-pod backfill shards.
+pub fn needle_event(needle_id: &str, ts: DateTime<Utc>) -> (Event, NeedleRecord) {
+    const NEEDLE_IP_BASE_DAY: i64 = 20_000; // 2024-10-04 UTC
+    const NEEDLE_IP_SPACE: i64 = 256 * 254; // 198.19.0.1 .. 198.19.255.254
+    let utc_day = ts.timestamp().div_euclid(86_400);
+    let ip_idx = (utc_day - NEEDLE_IP_BASE_DAY).rem_euclid(NEEDLE_IP_SPACE) as u32;
+    let hi = ip_idx / 254;
+    let lo = (ip_idx % 254) + 1;
+
+    let day = ts.format("%Y-%m-%d").to_string();
+    let token = format!("{needle_id}-day-{day}");
+    let user = token.clone();
+    let src_ip = format!("198.19.{hi}.{lo}");
+    // Match millisecond precision between `eventTime` (parsed by
+    // `aws_cloudtrail/parser.yaml` via `%+` to epoch ms) and `NeedleRecord.timestamp`.
+    let ts_millis = ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let request_id = format!("needle-req-{needle_id}-{day}");
+    let event_id = format!("needle-evt-{needle_id}-{day}");
+
+    let payload = serde_json::json!({
+        "eventVersion": "1.09",
+        "userIdentity": {
+            "type": "IAMUser",
+            "principalId": format!("AIDA{ip_idx:016}"),
+            "arn": format!("arn:aws:iam::123456789012:user/{user}"),
+            "accountId": "123456789012",
+            "userName": user,
+        },
+        "eventTime": ts_millis,
+        "eventSource": "sts.amazonaws.com",
+        "eventName": "AssumeRole",
+        "awsRegion": "us-central-1",
+        "sourceIPAddress": src_ip,
+        "userAgent": format!("nano-needle/{token}"),
+        "requestParameters": {
+            "roleArn": "arn:aws:iam::123456789012:role/nano-bench-audit",
+            "roleSessionName": token,
+        },
+        "responseElements": null,
+        "requestID": request_id,
+        "eventID": event_id,
+        "readOnly": false,
+        "eventType": "AwsApiCall",
+        "managementEvent": true,
+        "recipientAccountId": "123456789012",
+        "eventCategory": "Management",
+        "nano_needle_id": token,
+        "_nanosiem": {
+            "accountAlias": "nano-bench",
+            "cloudService": "sts",
+            "changeType": "auth",
+            "resourceName": "nano-bench-audit",
+            "resourceType": "role",
+            "mfaAuthenticated": true,
+            "callerType": "IAMUser",
+            "callerName": user,
+            "status": "Success",
+        },
+    });
+
+    let record = NeedleRecord {
+        day,
+        timestamp: ts_millis.clone(),
+        token: token.clone(),
+        user,
+        src_ip,
+    };
+    let event = Event {
+        message: payload.to_string(),
+        timestamp: ts_millis,
+        source_type: NEEDLE_SOURCE.to_string(),
+        display_label: format!("[needle] {token}"),
+    };
+    (event, record)
+}
+
+/// Decimal bytes per second for `--target-tb-per-day` (1 TB = 1e12 bytes) or
+/// `--target-mbps` (1 MB = 1e6 bytes). Validates both input and computed rate
+/// are finite and `>= 1.0` B/s so deadline pacing can never overflow `Duration`.
+pub fn resolve_target_bytes_per_sec(
+    target_tb_per_day: Option<f64>,
+    target_mbps: Option<f64>,
+) -> Result<Option<f64>> {
+    let bps = if let Some(tb) = target_tb_per_day {
+        if !tb.is_finite() || tb <= 0.0 {
+            bail!("--target-tb-per-day must be finite and > 0 (got {tb})");
+        }
+        tb * 1_000_000_000_000.0 / 86_400.0
+    } else if let Some(mbps) = target_mbps {
+        if !mbps.is_finite() || mbps <= 0.0 {
+            bail!("--target-mbps must be finite and > 0 (got {mbps})");
+        }
+        mbps * 1_000_000.0
+    } else {
+        return Ok(None);
+    };
+    if !bps.is_finite() || bps < 1.0 {
+        bail!("computed wire rate ({bps} B/s) must be finite and >= 1 B/s");
+    }
+    Ok(Some(bps))
+}
+
+/// Clamp batch size in wire-rate mode so each worker fires at least ~1 batch/s
+/// instead of multi-second megabyte bursts at low target rates or high thread
+/// counts. Uses a conservative 500 B/event lower bound.
+pub fn resolve_wire_batch_size(requested: usize, per_thread_bps: f64) -> usize {
+    const CONSERVATIVE_BYTES_PER_EVENT: f64 = 500.0;
+    let max_for_1s = (per_thread_bps / CONSERVATIVE_BYTES_PER_EVENT).floor();
+    let cap = if !max_for_1s.is_finite() || max_for_1s >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        (max_for_1s as usize).max(1)
+    };
+    requested.max(1).min(cap)
+}
+
+/// Per-worker panic-proof deadline pacer for wire-byte throughput targets.
+pub struct WirePacer {
+    per_thread_bps: f64,
+    next_deadline: TokioInstant,
+}
+
+impl WirePacer {
+    /// Upper bound on a single inter-batch sleep so pathological inputs cannot
+    /// overflow `Instant` addition.
+    const MAX_BATCH_SLEEP: TokioDuration = TokioDuration::from_secs(60);
+    const MAX_LAG: TokioDuration = TokioDuration::from_secs(1);
+
+    pub fn new(per_thread_bps: f64, start: TokioInstant) -> Self {
+        Self {
+            per_thread_bps: per_thread_bps.max(1.0),
+            next_deadline: start,
+        }
+    }
+
+    /// Advance the deadline for a batch of `paced_bytes` and return the instant
+    /// to sleep until (if ahead of `now`). Caps catch-up debt to 1 second so
+    /// downstream stalls never trigger unbounded bursts.
+    pub fn advance(&mut self, paced_bytes: f64, now: TokioInstant) -> Option<TokioInstant> {
+        let secs = (paced_bytes / self.per_thread_bps).max(0.0);
+        let batch_dur = TokioDuration::try_from_secs_f64(secs)
+            .unwrap_or(Self::MAX_BATCH_SLEEP)
+            .min(Self::MAX_BATCH_SLEEP);
+        self.next_deadline = self
+            .next_deadline
+            .checked_add(batch_dur)
+            .unwrap_or(now + batch_dur);
+        if self.next_deadline > now {
+            Some(self.next_deadline)
+        } else {
+            let floor = now.checked_sub(Self::MAX_LAG).unwrap_or(now);
+            if self.next_deadline < floor {
+                self.next_deadline = floor;
+            }
+            None
+        }
+    }
+}
+
+/// Chronological timestamp coordinator for historical backfill in `--blast` mode.
+///
+/// Advances event timestamps monotonically across the half-open window
+/// `[start, end)` (clamping final timestamps to `end - 1ms` when `span > 1ms`
+/// so adjacent midnight-aligned multi-pod shards never overlap on boundary days).
+/// Segments flushed during ingest remain tightly scoped to their UTC day and
+/// cold-tier cleanly by `max_event_time_ms`.
+pub struct BackfillSchedule {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    last_ts: DateTime<Utc>,
+    effective_span_ms: i64,
+    start_utc_day: i64,
+    total_events: Option<u64>,
+    total_duration_secs: Option<f64>,
+    dispatched_events: AtomicU64,
+    needle_id: Option<String>,
+    day_needle_planted: Vec<AtomicBool>,
+    next_unplanted_slot: AtomicUsize,
+    recorded_needles: Mutex<Vec<NeedleRecord>>,
+}
+
+impl BackfillSchedule {
+    /// Maximum span supported for per-day needle slot tracking (10 years).
+    pub const MAX_BACKFILL_DAYS: i64 = 3660;
+
+    pub fn new(
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        total_events: Option<u64>,
+        total_duration_secs: Option<f64>,
+        needle_id: Option<String>,
+    ) -> Result<Self> {
+        let span_ms = (end - start).num_milliseconds();
+        if span_ms <= 0 {
+            bail!(
+                "backfill end ({}) must be strictly after start ({})",
+                end.to_rfc3339(),
+                start.to_rfc3339()
+            );
+        }
+        if total_events.is_none() && total_duration_secs.is_none() {
+            bail!(
+                "backfill mode requires either --backfill-events or --duration/--duration-secs \
+                 so simulated timestamps span a finite run"
+            );
+        }
+        if let Some(n) = total_events {
+            if n == 0 {
+                bail!("--backfill-events must be > 0");
+            }
+        }
+        if let Some(secs) = total_duration_secs {
+            if !secs.is_finite() || secs <= 0.0 {
+                bail!("backfill duration must be finite and > 0");
+            }
+        }
+        let last_ts = if span_ms > 1 {
+            end - ChronoDuration::milliseconds(1)
+        } else {
+            start
+        };
+        let effective_span_ms = (last_ts - start).num_milliseconds().max(0);
+        let start_utc_day = start.timestamp().div_euclid(86_400);
+        let end_utc_day = last_ts.timestamp().div_euclid(86_400);
+        let day_slots = end_utc_day - start_utc_day + 1;
+        if day_slots > Self::MAX_BACKFILL_DAYS {
+            bail!(
+                "backfill span ({day_slots} UTC days) exceeds maximum supported {} days",
+                Self::MAX_BACKFILL_DAYS
+            );
+        }
+        let day_needle_planted = if needle_id.is_some() {
+            (0..day_slots).map(|_| AtomicBool::new(false)).collect()
+        } else {
+            Vec::new()
+        };
+        let initial_next = if needle_id.is_some() { 0 } else { usize::MAX };
+        Ok(Self {
+            start,
+            end,
+            last_ts,
+            effective_span_ms,
+            start_utc_day,
+            total_events,
+            total_duration_secs,
+            dispatched_events: AtomicU64::new(0),
+            needle_id,
+            day_needle_planted,
+            next_unplanted_slot: AtomicUsize::new(initial_next),
+            recorded_needles: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn start(&self) -> DateTime<Utc> {
+        self.start
+    }
+
+    pub fn end(&self) -> DateTime<Utc> {
+        self.end
+    }
+
+    pub fn is_event_bounded(&self) -> bool {
+        self.total_events.is_some()
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        match self.total_events {
+            Some(total) => self.dispatched_events.load(Ordering::Relaxed) >= total,
+            None => false,
+        }
+    }
+
+    /// Atomically claim the next slice of events when `--backfill-events` is set.
+    /// Returns `None` once all target events have been claimed (or if `requested == 0`).
+    pub fn claim_event_batch(&self, requested: usize) -> Option<(u64, usize)> {
+        if requested == 0 {
+            return None;
+        }
+        let total = self.total_events?;
+        let req = requested as u64;
+        let mut cur = self.dispatched_events.load(Ordering::Relaxed);
+        loop {
+            if cur >= total {
+                return None;
+            }
+            let take = (total - cur).min(req);
+            match self.dispatched_events.compare_exchange_weak(
+                cur,
+                cur + take,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some((cur, take as usize)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Compute the simulated timestamp for an event index in an event-bounded backfill.
+    pub fn timestamp_for_index(&self, idx: u64) -> DateTime<Utc> {
+        let total = self.total_events.unwrap_or(1);
+        let frac = if total <= 1 {
+            0.0
+        } else {
+            (idx as f64 / (total - 1) as f64).clamp(0.0, 1.0)
+        };
+        self.timestamp_for_fraction(frac)
+    }
+
+    /// Compute the simulated timestamp from wall-clock elapsed seconds in a
+    /// duration-bounded backfill.
+    pub fn timestamp_for_elapsed(&self, elapsed_secs: f64) -> DateTime<Utc> {
+        let dur = self.total_duration_secs.unwrap_or(1.0);
+        let frac = (elapsed_secs / dur).clamp(0.0, 1.0);
+        self.timestamp_for_fraction(frac)
+    }
+
+    fn timestamp_for_fraction(&self, frac: f64) -> DateTime<Utc> {
+        let offset_ms = (frac * self.effective_span_ms as f64).round() as i64;
+        self.start + ChronoDuration::milliseconds(offset_ms.clamp(0, self.effective_span_ms))
+    }
+
+    /// Claim any unplanted deterministic needle(s) for UTC days up to and
+    /// including `ts`'s day. Catching up skipped slots ensures duration-bounded
+    /// ramps never drop a day's needle during brief stalls.
+    ///
+    /// Callers MUST invoke [`Self::confirm_needles`] once the `aws_cloudtrail`
+    /// batch is accepted by the receiver, or [`Self::unclaim_needle_slots`] on
+    /// send failure so failed needles are never reported as landed.
+    pub fn claim_due_needles(&self, ts: DateTime<Utc>) -> Vec<(usize, Event, NeedleRecord)> {
+        let Some(needle_id) = self.needle_id.as_deref() else {
+            return Vec::new();
+        };
+        let utc_day = ts.timestamp().div_euclid(86_400);
+        let Ok(target_slot) = usize::try_from(utc_day - self.start_utc_day) else {
+            return Vec::new();
+        };
+        if self.day_needle_planted.is_empty() {
+            return Vec::new();
+        }
+        let target_slot = target_slot.min(self.day_needle_planted.len() - 1);
+        // Fast-path single relaxed load avoids per-event scanning on 99.999% of events.
+        let cursor = self.next_unplanted_slot.load(Ordering::Acquire);
+        if cursor > target_slot {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for slot in cursor..=target_slot {
+            let flag = &self.day_needle_planted[slot];
+            if !flag.load(Ordering::Relaxed) && !flag.swap(true, Ordering::AcqRel) {
+                let needle_ts = if slot == target_slot {
+                    ts.clamp(self.start, self.last_ts)
+                } else {
+                    let day_epoch = (self.start_utc_day + slot as i64) * 86_400;
+                    DateTime::from_timestamp(day_epoch, 0)
+                        .unwrap_or(self.start)
+                        .clamp(self.start, self.last_ts)
+                };
+                let (ev, rec) = needle_event(needle_id, needle_ts);
+                out.push((slot, ev, rec));
+            }
+        }
+        self.next_unplanted_slot
+            .fetch_max(target_slot + 1, Ordering::Release);
+        out
+    }
+
+    /// Record needles whose `aws_cloudtrail` batch was accepted by the receiver.
+    pub fn confirm_needles(&self, records: Vec<NeedleRecord>) {
+        if !records.is_empty() {
+            self.recorded_needles.lock().extend(records);
+        }
+    }
+
+    /// Release claimed needle day slots when the `aws_cloudtrail` batch failed
+    /// so no phantom needle enters [`RunSummary`] and later batches may retry.
+    pub fn unclaim_needle_slots(&self, slots: &[usize]) {
+        if let Some(&min_slot) = slots.iter().min() {
+            for &slot in slots {
+                if let Some(flag) = self.day_needle_planted.get(slot) {
+                    flag.store(false, Ordering::Release);
+                }
+            }
+            self.next_unplanted_slot
+                .fetch_min(min_slot, Ordering::Release);
+        }
+    }
+
+    /// Return all confirmed needle records sorted chronologically by UTC day.
+    pub fn needles(&self) -> Vec<NeedleRecord> {
+        let mut out = self.recorded_needles.lock().clone();
+        out.sort_by(|a, b| a.day.cmp(&b.day));
+        out
+    }
+}
+
 /// Sender-side view of a run, written by `--summary-json`.
 #[derive(Debug, Serialize, Default)]
 pub struct RunSummary {
@@ -166,9 +600,23 @@ pub struct RunSummary {
     pub elapsed_secs: f64,
     pub events_sent: u64,
     pub events_failed: u64,
+    pub wire_bytes_sent: u64,
+    pub wire_bytes_failed: u64,
     pub markers_sent: u64,
     pub markers_failed: u64,
     pub achieved_eps: f64,
+    pub achieved_mbps: f64,
+    pub projected_tb_per_day: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_mbps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_tb_per_day: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backfill_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backfill_end: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needles: Vec<NeedleRecord>,
 }
 
 impl RunSummary {
@@ -291,5 +739,138 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&m.message).unwrap();
         assert_eq!(v["nanobench_seq"], 42);
         assert_eq!(v["nanobench_run"], "r1");
+    }
+
+    #[test]
+    fn backfill_schedule_is_monotonic_half_open_and_confirms_or_unclaims_needles() {
+        let start = DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-11-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sched = BackfillSchedule::new(
+            start,
+            end,
+            Some(100),
+            None,
+            Some("coldbench".to_string()),
+        )
+        .unwrap();
+
+        // claim_event_batch(0) must never loop
+        assert!(sched.claim_event_batch(0).is_none());
+
+        let mut prev = start - ChronoDuration::seconds(1);
+        let mut total_claimed = 0usize;
+        let mut needle_events = Vec::new();
+        while let Some((first_idx, count)) = sched.claim_event_batch(17) {
+            total_claimed += count;
+            for offset in 0..count {
+                let ts = sched.timestamp_for_index(first_idx + offset as u64);
+                assert!(ts >= prev, "timestamps must advance monotonically");
+                assert!(ts >= start && ts < end, "half-open [start, end)");
+                prev = ts;
+                for (slot, ev, rec) in sched.claim_due_needles(ts) {
+                    // Simulate one failed send on day 0 -> unclaim -> verify not recorded yet, then confirm
+                    if slot == 0 && needle_events.is_empty() {
+                        sched.unclaim_needle_slots(&[slot]);
+                        assert!(sched.needles().is_empty());
+                        let retried = sched.claim_due_needles(ts);
+                        assert_eq!(retried.len(), 1);
+                        let (_, retry_ev, retry_rec) = retried.into_iter().next().unwrap();
+                        sched.confirm_needles(vec![retry_rec]);
+                        needle_events.push(retry_ev);
+                    } else {
+                        sched.confirm_needles(vec![rec]);
+                        needle_events.push(ev);
+                    }
+                }
+            }
+        }
+        assert!(sched.is_exhausted());
+        assert_eq!(total_claimed, 100);
+        assert_eq!(sched.timestamp_for_index(0), start);
+        assert_eq!(
+            sched.timestamp_for_index(99),
+            end - ChronoDuration::milliseconds(1)
+        );
+
+        // Half-open [Nov 10 00:00Z, Nov 15 00:00Z) -> exactly 5 days: Nov 10..=14
+        let needles = sched.needles();
+        assert_eq!(needles.len(), 5);
+        assert_eq!(needle_events.len(), 5);
+        assert_eq!(needles[0].day, "2026-11-10");
+        assert_eq!(needles[4].day, "2026-11-14");
+        assert!(needles[0].src_ip.starts_with("198.19."));
+        assert_ne!(needles[0].src_ip, needles[4].src_ip);
+
+        // Adjacent shard [Nov 15 00:00Z, Nov 20 00:00Z) has zero day or IP overlap
+        let shard2_end = DateTime::parse_from_rfc3339("2026-11-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (_, shard2_rec) = needle_event("coldbench", end);
+        assert_eq!(shard2_rec.day, "2026-11-15");
+        assert!(needles.iter().all(|n| n.src_ip != shard2_rec.src_ip));
+        assert!(shard2_end > end);
+
+        // Verify CloudTrail OCSF payload carries exact ms-matching eventTime + needle user/IP
+        let payload: serde_json::Value = serde_json::from_str(&needle_events[0].message).unwrap();
+        assert_eq!(needle_events[0].source_type, NEEDLE_SOURCE);
+        assert_eq!(payload["eventTime"], needles[0].timestamp);
+        assert_eq!(payload["userIdentity"]["userName"], "coldbench-day-2026-11-10");
+        assert_eq!(payload["sourceIPAddress"], needles[0].src_ip);
+        assert_eq!(payload["requestID"], "needle-req-coldbench-2026-11-10");
+        assert_eq!(payload["nano_needle_id"], "coldbench-day-2026-11-10");
+    }
+
+    #[test]
+    fn backfill_duration_mode_catches_up_skipped_days_and_rejects_invalid_configs() {
+        let t0 = DateTime::parse_from_rfc3339("2026-11-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = DateTime::parse_from_rfc3339("2026-11-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(BackfillSchedule::new(t1, t0, Some(10), None, None).is_err());
+        assert!(BackfillSchedule::new(t0, t0, Some(10), None, None).is_err());
+        assert!(BackfillSchedule::new(t0, t1, None, None, None).is_err());
+        assert!(BackfillSchedule::new(t0, t1, Some(0), None, None).is_err());
+
+        // Jump straight to day 3 -> must catch up days 0, 1, 2, 3 cleanly!
+        let dur_sched =
+            BackfillSchedule::new(t0, t1, None, Some(60.0), Some("dur".to_string())).unwrap();
+        let ts_day3 = dur_sched.timestamp_for_elapsed(45.0);
+        let due = dur_sched.claim_due_needles(ts_day3);
+        assert_eq!(due.len(), 4);
+        let recs: Vec<NeedleRecord> = due.into_iter().map(|(_, _, r)| r).collect();
+        dur_sched.confirm_needles(recs);
+        assert_eq!(dur_sched.needles()[0].day, "2026-11-15");
+        assert_eq!(dur_sched.needles()[3].day, "2026-11-18");
+    }
+
+    #[test]
+    fn target_bytes_per_sec_wire_batch_size_and_pacer_handle_extremes_without_panic() {
+        let bps = resolve_target_bytes_per_sec(Some(10.0), None)
+            .unwrap()
+            .unwrap();
+        assert!((bps - 115_740_740.74).abs() < 1.0);
+        assert!(resolve_target_bytes_per_sec(Some(1e305), None).is_err());
+        assert!(resolve_target_bytes_per_sec(Some(1e-300), None).is_err());
+        assert!(resolve_target_bytes_per_sec(Some(f64::NAN), None).is_err());
+        assert!(resolve_target_bytes_per_sec(None, Some(0.0)).is_err());
+
+        // Low wire rate clamps batch size so threads don't fire multi-second megabyte bursts
+        assert_eq!(resolve_wire_batch_size(1000, 125_000.0), 250);
+        assert_eq!(resolve_wire_batch_size(1000, 100.0), 1);
+        assert_eq!(resolve_wire_batch_size(1000, 20_000_000.0), 1000);
+
+        let t0 = TokioInstant::now();
+        let mut pacer = WirePacer::new(1_000_000.0, t0);
+        let d1 = pacer.advance(500_000.0, t0).expect("must pace 0.5s ahead");
+        assert_eq!(d1.duration_since(t0), TokioDuration::from_millis(500));
+        // Pathological huge bytes caps at MAX_BATCH_SLEEP without panicking
+        let d2 = pacer.advance(f64::INFINITY, t0).expect("must cap safely");
+        assert!(d2.duration_since(t0) <= TokioDuration::from_secs(61));
     }
 }

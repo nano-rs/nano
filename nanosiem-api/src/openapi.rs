@@ -56,6 +56,7 @@ use crate::handlers;
         (name = "source_configs", description = "Source infrastructure configuration and routing rules"),
         (name = "source_scopes", description = "Per-source RBAC scope registry (restricted source_types) and group grants"),
         (name = "credentials", description = "Cloud credential management"),
+        (name = "vector_native", description = "Vector native (:6000) mutual-TLS client certificate lifecycle"),
         (name = "dashboards", description = "Dashboard CRUD, panel queries, import/export"),
         (name = "artifacts", description = "Shared artifact-analysis store (specimen reports: verdict, deobfuscation, IOCs, MITRE)"),
         (name = "notebooks", description = "Investigation notebooks, entries, sharing, and tabs"),
@@ -69,6 +70,7 @@ use crate::handlers;
         (name = "lookup", description = "Lookup table management, queries, and ingestion"),
         (name = "rule_repositories", description = "First-party nPL rule repository syncing and import"),
         (name = "parser_repositories", description = "External parser repository syncing and import"),
+        (name = "parsers_forge", description = "Autonomous OCSF 1.10.0 Parser Forge synthesis, validation, drift repair, and lifecycle"),
         (name = "playbooks", description = "SOC investigation playbook library (markdown + slash-command format)"),
         (name = "hunts", description = "Active Hunter: scheduled autonomous threat hunts, sweeps, scored leads, and triage"),
         (name = "playbook_repositories", description = "External playbook repository syncing and import"),
@@ -196,6 +198,7 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         // Lookup URL allowlist (NAN-5443) — open core.
         handlers::inputlookup_allowlist::InputLookupAllowlistApiDoc::openapi(),
         handlers::ingest_tokens::IngestTokensApiDoc::openapi(),
+        handlers::vector_mtls::VectorMtlsApiDoc::openapi(),
         handlers::log_source_connect::LogSourceConnectApiDoc::openapi(),
         // NAN-6112: saved Add Feed progress (open core).
         handlers::add_feed_sessions::AddFeedSessionsApiDoc::openapi(),
@@ -203,6 +206,7 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::onboarding::OnboardingApiDoc::openapi(),
         handlers::siem_health::SiemHealthApiDoc::openapi(),
         handlers::siem_health_suppressions::SiemHealthSuppressionsApiDoc::openapi(),
+        handlers::system_health::SystemHeadroomApiDoc::openapi(),
         handlers::system_health_events::SystemHealthEventsApiDoc::openapi(),
         handlers::observability_slos::ObservabilitySlosApiDoc::openapi(),
         handlers::observability_synthetics::ObservabilitySyntheticsApiDoc::openapi(),
@@ -211,6 +215,9 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::vector_config_delivery::VectorConfigDeliveryApiDoc::openapi(),
         handlers::credential_keys::CredentialKeysApiDoc::openapi(),
         handlers::backup_status::BackupStatusApiDoc::openapi(),
+        // NAN-6099: Register Parser Forge and ClickHouse-to-nanostore storage migration sub-docs.
+        handlers::parsers_forge::ParsersForgeApiDoc::openapi(),
+        handlers::storage_migration::StorageMigrationApiDoc::openapi(),
     ];
 
     // Enterprise-only sub-docs. Their handler modules (`melod`, `notebooks`,
@@ -234,6 +241,7 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         sub_docs.push(handlers::hunts::ActorsApiDoc::openapi());
         sub_docs.push(handlers::playbook_repositories::PlaybookRepositoriesApiDoc::openapi());
         sub_docs.push(handlers::melod::MelodApiDoc::openapi());
+        sub_docs.push(handlers::settings::ai_providers::CliHarnessApiDoc::openapi());
         sub_docs.push(handlers::risk::RiskApiDoc::openapi());
         sub_docs.push(handlers::risk_watchlists::RiskWatchlistsApiDoc::openapi());
         sub_docs.push(handlers::entity_context::EntityContextApiDoc::openapi());
@@ -975,11 +983,30 @@ mod tests {
         // …/connection-test/{test_id}) and the gates' 2 internal ones
         // (/api/internal/agentlane/gate-config, …/gate-status): 799.
         // NAN-5903 adds /api/connector-feeds/plan to both editions: 800 / 429.
+        // NAN-6099 registers ParsersForgeApiDoc (10 templates), StorageMigrationApiDoc
+        // (5 templates), and POST /api/detections/{id}/circuit-breaker/reset (1 template)
+        // to both editions: +16 -> enterprise 816 / open 445.
+        // NAN-6107 adds /api/parsers/forge/profiles and /api/parsers/forge/profiles/sync:
+        // +2 -> enterprise 818 / open 447.
         // NAN-6112 adds the saved Add Feed session templates to both editions
-        // (/api/log-sources/add-feed-sessions and …/{id}): 802 / 431.
-        // NAN-6110 adds the enterprise agent-models recommended + reset: 804.
+        // (/api/log-sources/add-feed-sessions and …/{id}): +2 -> enterprise 820 / open 449.
+        // NAN-6110 adds the enterprise agent-models recommended + reset: +2 -> enterprise 822.
+        // Internal ClickHouse -> nanostore cutover backfill auto-start & rollback pause add
+        // POST /api/internal/storage-migration/{start,pause} to both editions: +2 -> enterprise 824 / open 451.
+        // Proactive 85% headroom report adds GET /api/system/headroom to both editions: +1 -> enterprise 825 / open 452.
+        // Persistent ClickHouse decommission-banner dismissal adds
+        // POST /api/admin/storage-migration/dismiss to both editions: +1 -> enterprise 826 / open 453.
+        // Escalation ELI5 adds ENTERPRISE POST /api/hunts/escalations/{lead_id}/eli5: +1 -> enterprise 827.
+        // Pillar 4 (Sandboxed CLI Harness & Hunt Query Guardrails) adds ENTERPRISE
+        // GET /api/settings/ai-providers/{provider}/harness-health (+1) and
+        // POST /api/hunts/runners/{id}/sweeps/{sweep_id}/query (+1): +2 -> enterprise 829.
+        // Enterprise hunt-runner extension action routes
+        // (/api/hunts/runners/{id}/sweeps/{sweep_id}/actions{,/run,/artifacts/{artifact_id},/propose}):
+        // +4 -> enterprise 833.
+        // Enterprise runner API key admin rebind endpoint (/api/hunts/runners/{id}/rebind-key):
+        // +1 -> enterprise 834.
         #[cfg(feature = "enterprise")]
-        let min_paths = 804;
+        let min_paths = 834;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -997,9 +1024,15 @@ mod tests {
         // NAN-5724's /api/system/deployment: 427.
         // NAN-5810 review P1-1's install-lease/v3 template: 428.
         // NAN-5903's /api/connector-feeds/plan: 429.
-        // NAN-6112's two saved Add Feed session templates: 431.
-        let min_paths = 431;
+        // NAN-6099 registers ParsersForgeApiDoc (+10), StorageMigrationApiDoc (+5),
+        // and /api/detections/{id}/circuit-breaker/reset (+1): 445.
+        // NAN-6107 registers /api/parsers/forge/profiles and /api/parsers/forge/profiles/sync (+2): 447.
+        // NAN-6112's two saved Add Feed session templates (+2): 449.
         // NAN-6110's agent-models recommended + reset are enterprise-only.
+        // Internal ClickHouse -> nanostore cutover backfill auto-start & rollback pause (+2): 451.
+        // Proactive 85% headroom report adds GET /api/system/headroom (+1): 452.
+        // POST /api/admin/storage-migration/dismiss (+1): 453.
+        let min_paths = 453;
 
         assert!(
             path_count >= min_paths,
@@ -1022,6 +1055,61 @@ mod tests {
             spec.paths.paths.contains_key("/api/mitre/quarantine"),
             "GET /api/mitre/quarantine must be registered in MitreApiDoc"
         );
+    }
+
+    #[test]
+    fn verify_system_headroom_path_is_documented() {
+        let spec = serde_json::to_value(build_openapi()).expect("serialize generated spec");
+        let op = &spec["paths"]["/api/system/headroom"]["get"];
+        assert!(
+            op.is_object(),
+            "GET /api/system/headroom must be registered in SystemHeadroomApiDoc"
+        );
+        assert!(
+            op["responses"]["403"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("settings:system")),
+            "GET /api/system/headroom must document admin settings:system 403"
+        );
+        for schema in ["HeadroomReport", "HeadroomItem", "HeadroomStatus", "HeadroomCategory"] {
+            assert!(
+                spec["components"]["schemas"].get(schema).is_some(),
+                "OpenAPI spec missing schema {schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_nan_6099_forge_migration_and_breaker_paths_are_documented() {
+        let spec = build_openapi();
+        for expected in [
+            "/api/parsers/forge/profile",
+            "/api/parsers/forge/synth",
+            "/api/parsers/forge/validate",
+            "/api/parsers/forge/promote",
+            "/api/parsers/forge/repair",
+            "/api/parsers/forge/status",
+            "/api/parsers/forge/profiles",
+            "/api/parsers/forge/profiles/sync",
+            "/api/parsers/forge/{name}/revisions",
+            "/api/parsers/forge/{name}/rollback",
+            "/api/parsers/forge/{name}/status",
+            "/api/parsers/forge/{name}",
+            "/api/admin/storage-migration/status",
+            "/api/admin/storage-migration/start",
+            "/api/admin/storage-migration/pause",
+            "/api/admin/storage-migration/prioritize",
+            "/api/admin/storage-migration/throttle",
+            "/api/admin/storage-migration/dismiss",
+            "/api/internal/storage-migration/start",
+            "/api/internal/storage-migration/pause",
+            "/api/detections/{id}/circuit-breaker/reset",
+        ] {
+            assert!(
+                spec.paths.paths.contains_key(expected),
+                "{expected} must be registered in build_openapi()"
+            );
+        }
     }
 
     /// A duplicated `#[test]` attribute on the test above had been absorbing

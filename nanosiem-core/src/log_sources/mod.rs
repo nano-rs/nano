@@ -33,10 +33,13 @@ mod tier_guard;
 mod types;
 mod version_repository;
 
-pub use repository::{LogSourceRepository, LogSourceRepositoryError};
-pub use service::pipe::{pipe_route_key, pipe_tap_component, MAX_PIPE_SAMPLES};
+pub use repository::{
+    LogSourceRepository, LogSourceRepositoryError, FORGED_VERSION_CHANGE_REASON,
+};
+pub use service::pipe::{pipe_route_key, pipe_route_keys, pipe_tap_component, MAX_PIPE_SAMPLES};
 pub use service::{
-    DeletedLogSource, LogSourceService, LogSourceServiceError, OcsfGateInput, OcsfGateOutcome, OcsfPrecheck,
+    DeletedLogSource, LogSourceService, LogSourceServiceError, NanostorePipelineBatchLockGuard,
+    NanostorePipelineLockGuard, OcsfGateInput, OcsfGateOutcome, OcsfPrecheck,
 };
 pub use service::ocsf_attestation::run_ocsf_samples;
 pub use tier_guard::{data_source_cap, enforce_data_source_limit, DataSourceCap};

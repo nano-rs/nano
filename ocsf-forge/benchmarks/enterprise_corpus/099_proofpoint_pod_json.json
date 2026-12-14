@@ -1,0 +1,22 @@
+{
+  "id": "proofpoint_pod_json",
+  "category": "email_mta",
+  "vendor": "Proofpoint Pod JSON",
+  "description": "Enterprise email mta telemetry (JSON) for Proofpoint Pod JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"guid\": \"pod-001\", \"ts\": \"2026-11-28T14:22:01.123Z\", \"type\": \"message\", \"connection\": {\"ip\": \"203.0.113.25\", \"host\": \"mail.vendor.example.org\", \"protocol\": \"smtp:esmtps\", \"tls\": {\"inbound\": {\"version\": \"TLSv1.3\"}}}, \"envelope\": {\"from\": \"partner@vendor.example.org\", \"rcpts\": [\"alice@corp.example.com\"]}, \"msg\": {\"sizeBytes\": 14820, \"header\": {\"subject\": [\"Q4 Contract Signed\"], \"message-id\": [\"<pod1@vendor.example.org>\"]}}, \"filter\": {\"disposition\": \"continue\", \"routeDirection\": \"inbound\", \"verified\": {\"spf\": \"pass\", \"dkim\": \"pass\", \"dmarc\": \"pass\"}}}",
+    "{\"guid\": \"pod-002\", \"ts\": \"2026-11-28T14:22:05.234Z\", \"type\": \"message\", \"connection\": {\"ip\": \"192.0.2.77\", \"host\": \"unknown\", \"protocol\": \"smtp:esmtp\"}, \"envelope\": {\"from\": \"spoof@phish.example.net\", \"rcpts\": [\"bob@corp.example.com\"]}, \"msg\": {\"sizeBytes\": 4210, \"header\": {\"subject\": [\"Reset Password Immediately\"], \"message-id\": [\"<pod2@phish.example.net>\"]}}, \"filter\": {\"disposition\": \"quarantine\", \"routeDirection\": \"inbound\", \"verified\": {\"spf\": \"fail\", \"dkim\": \"none\", \"dmarc\": \"fail\"}}}",
+    "{\"guid\": \"pod-003\", \"ts\": \"2026-11-28T14:22:10.345Z\", \"type\": \"message\", \"connection\": {\"ip\": \"198.51.100.30\", \"host\": \"mta-out.corp.example.com\", \"protocol\": \"smtp:esmtps\"}, \"envelope\": {\"from\": \"charlie@corp.example.com\", \"rcpts\": [\"client@external.example.com\"]}, \"msg\": {\"sizeBytes\": 8910, \"header\": {\"subject\": [\"Project Proposal\"], \"message-id\": [\"<pod3@corp.example.com>\"]}}, \"filter\": {\"disposition\": \"continue\", \"routeDirection\": \"outbound\", \"verified\": {\"spf\": \"pass\", \"dkim\": \"pass\", \"dmarc\": \"pass\"}}}",
+    "{\"guid\": \"pod-004\", \"ts\": \"2026-11-28T14:22:15.456Z\", \"type\": \"message\", \"connection\": {\"ip\": \"203.0.113.88\", \"host\": \"bad.example.net\", \"protocol\": \"smtp:esmtp\"}, \"envelope\": {\"from\": \"bad@malware.example.net\", \"rcpts\": [\"dave@corp.example.com\"]}, \"msg\": {\"sizeBytes\": 65400, \"header\": {\"subject\": [\"Invoice.zip\"], \"message-id\": [\"<pod4@malware.example.net>\"]}}, \"filter\": {\"disposition\": \"discard\", \"routeDirection\": \"inbound\", \"verified\": {\"spf\": \"softfail\", \"dkim\": \"none\", \"dmarc\": \"fail\"}}}",
+    "{\"guid\": \"pod-005\", \"ts\": \"2026-11-28T14:22:20.567Z\", \"type\": \"message\", \"connection\": {\"ip\": \"192.0.2.15\", \"host\": \"news.example.org\", \"protocol\": \"smtp:esmtps\"}, \"envelope\": {\"from\": \"digest@news.example.org\", \"rcpts\": [\"eve@corp.example.com\"]}, \"msg\": {\"sizeBytes\": 22400, \"header\": {\"subject\": [\"Weekly Industry News\"], \"message-id\": [\"<pod5@news.example.org>\"]}}, \"filter\": {\"disposition\": \"continue\", \"routeDirection\": \"inbound\", \"verified\": {\"spf\": \"pass\", \"dkim\": \"pass\", \"dmarc\": \"pass\"}}}",
+    "{\"guid\": \"pod-006\", \"ts\": \"2026-11-28T14:22:25.678Z\", \"type\": \"message\", \"connection\": {\"ip\": \"203.0.113.99\", \"host\": \"relay.example.net\", \"protocol\": \"smtp:esmtp\"}, \"envelope\": {\"from\": \"promo@bulk.example.net\", \"rcpts\": [\"frank@corp.example.com\"]}, \"msg\": {\"sizeBytes\": 9100, \"header\": {\"subject\": [\"Limited Offer\"], \"message-id\": [\"<pod6@bulk.example.net>\"]}}, \"filter\": {\"disposition\": \"reject\", \"routeDirection\": \"inbound\", \"verified\": {\"spf\": \"fail\", \"dkim\": \"fail\", \"dmarc\": \"fail\"}}}"
+  ]
+}

@@ -85,6 +85,7 @@ interface SyncHistoryProps {
   onClose: () => void;
   repo: ParserRepoView | null;
   syncing: boolean;
+  canSync?: boolean;
   onSyncNow: (id: string) => void;
 }
 
@@ -93,6 +94,7 @@ export function SyncHistoryDrawer({
   onClose,
   repo,
   syncing,
+  canSync = true,
   onSyncNow,
 }: SyncHistoryProps) {
   if (!repo) return null;
@@ -116,23 +118,25 @@ export function SyncHistoryDrawer({
               'auto-sync disabled'
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => onSyncNow(repo.id)}
-            disabled={syncing}
-            className={cn(
-              'h-[28px] px-3 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 border',
-              syncing
-                ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                : 'bg-primary border-primary text-primary-foreground hover:bg-primary/90',
-            )}
-          >
-            <RefreshCw
-              className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
-              strokeWidth={1.5}
-            />
-            {syncing ? 'Syncing' : 'Sync now'}
-          </button>
+          {canSync && (
+            <button
+              type="button"
+              onClick={() => onSyncNow(repo.id)}
+              disabled={syncing}
+              className={cn(
+                'h-[28px] px-3 rounded-md text-[11.5px] font-medium flex items-center gap-1.5 border',
+                syncing
+                  ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
+                  : 'bg-primary border-primary text-primary-foreground hover:bg-primary/90',
+              )}
+            >
+              <RefreshCw
+                className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
+                strokeWidth={1.5}
+              />
+              {syncing ? 'Syncing' : 'Sync now'}
+            </button>
+          )}
         </div>
       }
     >

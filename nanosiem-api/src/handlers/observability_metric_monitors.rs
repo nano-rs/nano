@@ -223,6 +223,61 @@ fn map_repo_err(e: MetricMonitorRepositoryError) -> ApiError {
     }
 }
 
+/// Evaluate enabled metric monitors live against `nanostore`'s native `OtelStore` (NAN-6022,
+/// tenant-scoped in NAN-6063 / W10-P0-2), zero ClickHouse calls. Mirrors the persisted evaluation
+/// summary + bounded series sample contract served by `GET /api/observability/metric-monitors`.
+pub(crate) async fn evaluate_monitors_nano_ocsf(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    monitors: &[MetricMonitor],
+    now: chrono::DateTime<chrono::Utc>,
+    tenant_id: &str,
+) -> (
+    Vec<MetricMonitorEvaluationSummary>,
+    Vec<MetricMonitorEvaluation>,
+) {
+    let proxy_target = crate::handlers::observability_search_proxy::resolve_otel_search_proxy(nano);
+    let mut summaries = Vec::new();
+    let mut evaluations = Vec::new();
+    for monitor in monitors {
+        if !monitor.enabled {
+            continue;
+        }
+        let eval_res = if let Some((ref base_url, ref token)) = proxy_target {
+            crate::handlers::observability_search_proxy::proxy_evaluate_metric_monitor(
+                base_url,
+                token,
+                Some(tenant_id),
+                monitor.clone(),
+                now,
+                false,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        } else {
+            nano.otel_evaluate_metric_monitor_for_tenant(Some(tenant_id), monitor, now)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        match eval_res {
+            Ok((summary, rows)) => {
+                summaries.push(summary);
+                evaluations.extend(rows);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    monitor_id = %monitor.id,
+                    metric_name = %monitor.metric_name,
+                    tenant_id = %tenant_id,
+                    "Native OTel metric-monitor evaluation failed"
+                );
+            }
+        }
+    }
+    summaries.sort_by_key(|s| s.monitor_id);
+    (summaries, evaluations)
+}
+
 /// List all metric monitors.
 #[utoipa::path(
     get,
@@ -246,11 +301,55 @@ pub async fn list_metric_monitors(
     // searches (NAN-2083), and a state-read failure never fails the list.
     let (evaluation_summaries, evaluations) =
         if check_permission(&auth, permissions::SEARCH_EXECUTE).is_ok() {
-            match list_current_metric_monitor_state(&state.pool).await {
-                Ok((summaries, sample)) => (Some(summaries), Some(sample)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "Metric-monitor evaluation state unavailable");
-                    (None, None)
+            if let Some(ref nano) = state.nano_ocsf {
+                // Carbon-28 P1-4: persisted monitor state is evaluated globally; when the
+                // caller has an explicit tenant or source deny scope, skip the unscoped cache
+                // and evaluate live against the tenant-scoped OtelStore.
+                let explicit_tenant = auth.explicit_tenant_id();
+                let caller_restricted =
+                    explicit_tenant.is_some() || auth.effective_viewer_scope().is_restricted();
+                let (mut summaries, mut sample) = if caller_restricted {
+                    (Vec::new(), Vec::new())
+                } else {
+                    match list_current_metric_monitor_state(&state.pool).await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                "Persisted metric-monitor state unavailable; evaluating live via OtelStore"
+                            );
+                            (Vec::new(), Vec::new())
+                        }
+                    }
+                };
+                let fresh_ids: std::collections::HashSet<uuid::Uuid> =
+                    summaries.iter().map(|s| s.monitor_id).collect();
+                let missing: Vec<MetricMonitor> = monitors
+                    .iter()
+                    .filter(|m| m.enabled && !fresh_ids.contains(&m.id))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    let tenant_id = crate::handlers::parsers_forge::derive_tenant_id(&auth);
+                    let (live_summaries, live_evals) = evaluate_monitors_nano_ocsf(
+                        nano,
+                        &missing,
+                        chrono::Utc::now(),
+                        &tenant_id,
+                    )
+                    .await;
+                    summaries.extend(live_summaries);
+                    sample.extend(live_evals);
+                    summaries.sort_by_key(|s| s.monitor_id);
+                }
+                (Some(summaries), Some(sample))
+            } else {
+                match list_current_metric_monitor_state(&state.pool).await {
+                    Ok((summaries, sample)) => (Some(summaries), Some(sample)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Metric-monitor evaluation state unavailable");
+                        (None, None)
+                    }
                 }
             }
         } else {
@@ -412,3 +511,200 @@ pub async fn delete_metric_monitor(
     ))
 )]
 pub struct ObservabilityMetricMonitorsApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+    use nano_spool::storage::otel_store::OtelMetricPoint;
+    use serde_json::json;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn nano_ocsf_metric_monitors_evaluate_live_with_zero_clickhouse() {
+        let dir = std::env::temp_dir().join(format!("nano_metric_mon_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let ts_ms = (now - Duration::seconds(30)).timestamp_millis();
+
+        let mk_pt = |host: &str, val: f64| OtelMetricPoint {
+            metric_name: "system.cpu.utilization".to_string(),
+            metric_type: "gauge".to_string(),
+            service_name: "checkout".to_string(),
+            host_name: Some(host.to_string()),
+            timestamp_ms: ts_ms,
+            value_f64: val,
+            count: 1,
+            sum: val,
+            unit: "1".to_string(),
+            attributes: json!({ "env": "prod" }).as_object().cloned().unwrap(),
+            resource_attributes: json!({ "host.name": host }).as_object().cloned().unwrap(),
+            aggregation_temporality: 0,
+            bucket_counts: Vec::new(),
+            explicit_bounds: Vec::new(),
+            tenant_id: "default".to_string(),
+        };
+
+        let otel = nano_spool::storage::otel_store::OtelStore::open_under_data_dir(&dir).unwrap();
+        otel.append_metrics(vec![mk_pt("node-hot", 0.95), mk_pt("node-cool", 0.35)])
+            .unwrap();
+        drop(otel);
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+
+        let breaching_mon = MetricMonitor {
+            id: Uuid::now_v7(),
+            name: "High CPU by host".to_string(),
+            metric_name: "system.cpu.utilization".to_string(),
+            agg: "avg".to_string(),
+            service_name: Some("checkout".to_string()),
+            group_by: Some("host.name".to_string()),
+            filters: vec![MonitorTagFilter {
+                key: "env".to_string(),
+                value: "prod".to_string(),
+            }],
+            comparator: MonitorComparator::Gt,
+            threshold: 0.80,
+            window_secs: 300,
+            eval_interval_secs: 60,
+            enabled: true,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let nodata_mon = MetricMonitor {
+            id: Uuid::now_v7(),
+            name: "Silent metric".to_string(),
+            metric_name: "nonexistent.metric".to_string(),
+            agg: "avg".to_string(),
+            service_name: None,
+            group_by: None,
+            filters: Vec::new(),
+            comparator: MonitorComparator::Lt,
+            threshold: 1.0,
+            window_secs: 300,
+            eval_interval_secs: 60,
+            enabled: true,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let disabled_mon = MetricMonitor {
+            id: Uuid::now_v7(),
+            name: "Disabled monitor".to_string(),
+            enabled: false,
+            ..breaching_mon.clone()
+        };
+
+        let (summaries, evals) = evaluate_monitors_nano_ocsf(
+            &nano,
+            &[breaching_mon.clone(), nodata_mon.clone(), disabled_mon],
+            now,
+            "default",
+        )
+        .await;
+
+        assert_eq!(summaries.len(), 2);
+        let cpu_sum = summaries
+            .iter()
+            .find(|s| s.monitor_id == breaching_mon.id)
+            .unwrap();
+        assert_eq!(cpu_sum.series, 2);
+        assert_eq!(cpu_sum.breaching, 1);
+        assert_eq!(cpu_sum.no_data, 0);
+
+        let cpu_evals: Vec<&MetricMonitorEvaluation> = evals
+            .iter()
+            .filter(|e| e.monitor_id == breaching_mon.id)
+            .collect();
+        assert_eq!(cpu_evals.len(), 2);
+        assert_eq!(cpu_evals[0].series_key, "node-hot");
+        assert!(cpu_evals[0].breaching);
+        assert_eq!(cpu_evals[1].series_key, "node-cool");
+        assert!(!cpu_evals[1].breaching);
+
+        // No-data monitor never breaches an `lt` threshold (O13).
+        let nd_sum = summaries
+            .iter()
+            .find(|s| s.monitor_id == nodata_mon.id)
+            .unwrap();
+        assert_eq!(nd_sum.breaching, 0);
+        assert_eq!(nd_sum.no_data, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nano_ocsf_metric_monitors_enforce_strict_tenant_isolation() {
+        let dir = std::env::temp_dir().join(format!("nano_metric_mon_tenant_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let ts_ms = (now - Duration::seconds(20)).timestamp_millis();
+
+        let mk_pt = |tenant: &str, host: &str, val: f64| OtelMetricPoint {
+            metric_name: "system.cpu.utilization".to_string(),
+            metric_type: "gauge".to_string(),
+            service_name: "checkout".to_string(),
+            host_name: Some(host.to_string()),
+            timestamp_ms: ts_ms,
+            value_f64: val,
+            count: 1,
+            sum: val,
+            unit: "1".to_string(),
+            attributes: serde_json::Map::new(),
+            resource_attributes: json!({ "host.name": host }).as_object().cloned().unwrap(),
+            aggregation_temporality: 0,
+            bucket_counts: Vec::new(),
+            explicit_bounds: Vec::new(),
+            tenant_id: tenant.to_string(),
+        };
+
+        let otel = nano_spool::storage::otel_store::OtelStore::open_under_data_dir(&dir).unwrap();
+        otel.append_metrics(vec![
+            mk_pt("tenant-alpha", "alpha-hot", 0.96),
+            mk_pt("tenant-beta", "beta-cool", 0.25),
+        ])
+        .unwrap();
+        drop(otel);
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+
+        let monitor = MetricMonitor {
+            id: Uuid::now_v7(),
+            name: "Tenant CPU".to_string(),
+            metric_name: "system.cpu.utilization".to_string(),
+            agg: "avg".to_string(),
+            service_name: Some("checkout".to_string()),
+            group_by: Some("host.name".to_string()),
+            filters: Vec::new(),
+            comparator: MonitorComparator::Gt,
+            threshold: 0.80,
+            window_secs: 300,
+            eval_interval_secs: 60,
+            enabled: true,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let (alpha_sums, alpha_evals) =
+            evaluate_monitors_nano_ocsf(&nano, &[monitor.clone()], now, "tenant-alpha").await;
+        assert_eq!(alpha_sums[0].series, 1);
+        assert_eq!(alpha_sums[0].breaching, 1);
+        assert_eq!(alpha_evals.len(), 1);
+        assert_eq!(alpha_evals[0].series_key, "alpha-hot");
+
+        let (beta_sums, beta_evals) =
+            evaluate_monitors_nano_ocsf(&nano, &[monitor.clone()], now, "tenant-beta").await;
+        assert_eq!(beta_sums[0].series, 1);
+        assert_eq!(beta_sums[0].breaching, 0);
+        assert_eq!(beta_evals.len(), 1);
+        assert_eq!(beta_evals[0].series_key, "beta-cool");
+
+        let (gamma_sums, _) =
+            evaluate_monitors_nano_ocsf(&nano, &[monitor], now, "tenant-gamma").await;
+        assert_eq!(gamma_sums[0].breaching, 0);
+        assert_eq!(gamma_sums[0].no_data, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

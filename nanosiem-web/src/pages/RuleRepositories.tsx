@@ -16,6 +16,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ArrowUpRight, GitPullRequest } from 'lucide-react';
 import { useSyncCompleteEffect } from '@/hooks/use-sync-complete';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { DetectionCodeTargetsDrawer } from '@/components/repositories/DetectionCodeTargetsDrawer';
 import { ImportBundleButton } from '@/components/airgap/ImportBundleButton';
 import { importRulesBundle } from '@/lib/api/airgap';
@@ -96,7 +97,7 @@ export function RuleRepositories() {
       className="h-[28px] px-3 rounded-md border border-border bg-card hover:bg-muted text-[11.5px] font-medium text-foreground/80 flex items-center gap-1.5 shrink-0"
     >
       <GitPullRequest className="w-[12px] h-[12px]" strokeWidth={1.5} />
-      <Term id="push-target" nested>Push targets</Term>
+      Push targets
     </button>
   ) : null;
 
@@ -238,6 +239,37 @@ export function RuleRepositories() {
     inCategory: (rule) => activeCat === 'all' || rule.status.toLowerCase() === activeCat,
   }), [ruleViews, activeCat, query, importStatus, selectedSourceTypes]);
 
+  const focusedRepoRule = selectedRuleId ? ruleViews.find((r) => r.id === selectedRuleId) ?? null : null;
+  usePivtPage({
+    icon: 'GitBranch',
+    getContext: () => ({
+      pageKey: 'rule-repositories',
+      title: activeRepo ? `Rule Repo · ${activeRepo.name}` : 'Rule Repositories',
+      entity: activeRepo ? { kind: 'rule_repository', id: activeRepo.id, name: activeRepo.name } : undefined,
+      facts: [
+        { label: 'repos', value: String(repositories.length) },
+        { label: 'showing', value: `${filtered.length} of ${ruleViews.length} rules` },
+        ...(activeRepo ? [{ label: 'active repo', value: `${activeRepo.name} · ${activeRepo.raw.last_sync_status ?? 'idle'}` }] : []),
+        ...(upstreamData?.total_count ? [{ label: 'updates', value: `${upstreamData.total_count} upstream updates` }] : []),
+      ],
+      data: {
+        active_repo: activeRepo
+          ? {
+              id: activeRepo.id,
+              name: activeRepo.name,
+              last_sync_status: activeRepo.raw.last_sync_status ?? null,
+              last_sync_error: activeRepo.raw.last_sync_error ?? null,
+              upstream_updates: upstreamData?.total_count ?? 0,
+            }
+          : null,
+        filters: { category: activeCat, import_status: importStatus, query: query || null },
+        selected_rule: focusedRepoRule ? { id: focusedRepoRule.id, name: focusedRepoRule.name, status: focusedRepoRule.status, mitre: focusedRepoRule.mitre.slice(0, 5) } : null,
+        rules: filtered.slice(0, 15).map((r) => ({ id: r.id, name: r.name, status: r.status, mitre: r.mitre.slice(0, 3) })),
+      },
+    }),
+    suggestions: ['Which rules in this repository have upstream updates or drift?', 'Which rules match our active log sources?'],
+  });
+
   const sourceCounts = useMemo(() => sourceTypeCounts(ruleViews, (rule) => ruleSourceTypes(rule.raw)), [ruleViews]);
   const importedCount = ruleViews.filter((rule) => rule.raw.is_imported).length;
 
@@ -317,12 +349,22 @@ export function RuleRepositories() {
     onSuccess: (repo: RuleRepository) => {
       queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
       setActiveRepoId(repo.id);
-      toast({ title: `${repo.name} added — syncing…` });
-      // Kick off the first sync immediately so the rule list populates.
-      api.ruleRepositories
-        .syncRepository(repo.id)
-        .then(() => queryClient.invalidateQueries({ queryKey: ['rule-repositories'] }))
-        .catch(() => {});
+      if (hasPermission('rule_repositories:sync')) {
+        toast({ title: `${repo.name} added — syncing…` });
+        // Kick off the first sync immediately so the rule list populates.
+        api.ruleRepositories
+          .syncRepository(repo.id)
+          .then(() => queryClient.invalidateQueries({ queryKey: ['rule-repositories'] }))
+          .catch((err: unknown) => {
+            toast({
+              title: 'Initial sync failed',
+              description: err instanceof Error ? err.message : 'Unable to start repository sync',
+              variant: 'destructive',
+            });
+          });
+      } else {
+        toast({ title: `${repo.name} added` });
+      }
     },
     onError: (err: Error) => {
       toast({

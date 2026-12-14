@@ -1,0 +1,36 @@
+{
+  "id": "08_buildkite_audit",
+  "vendor": "Buildkite",
+  "source_hint": "buildkite_blind",
+  "description": "Buildkite Audit Log — polymorphic 3002 SSO auth + 6003 pipeline/agent_token CRUD with actor.type and subject.uuid distractors.",
+  "semantic_assertions": {
+    "expected_classes": [3002, 6003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["USER", "API_TOKEN"],
+      "metadata.event_code": ["USER", "API_TOKEN"],
+      "metadata.original_event_uid": ["sub_tok_1", "sub_pipe_1"]
+    },
+    "expected_activities": [
+      {"raw_contains": "agent_token.created", "activity_id": 1},
+      {"raw_contains": "pipeline.deleted", "activity_id": 4},
+      {"raw_contains": "pipeline.updated", "activity_id": 3}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.58,
+    "min_coverage_live": 0.68,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"uuid\":\"bk_01\",\"occurred_at\":\"2026-11-30T21:00:01Z\",\"type\":\"user.sso_authenticated\",\"actor\":{\"uuid\":\"usr_bk_1\",\"type\":\"USER\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"auth\":{\"provider\":\"okta_saml\",\"mfa_verified\":true,\"outcome\":\"success\"},\"context\":{\"remote_address\":\"203.0.113.81\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_02\",\"occurred_at\":\"2026-11-30T21:00:02Z\",\"type\":\"user.sso_authenticated\",\"actor\":{\"uuid\":\"usr_bk_2\",\"type\":\"USER\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"auth\":{\"provider\":\"okta_saml\",\"mfa_verified\":true,\"outcome\":\"success\"},\"context\":{\"remote_address\":\"198.51.100.82\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_03\",\"occurred_at\":\"2026-11-30T21:00:03Z\",\"type\":\"user.sso_failed\",\"actor\":{\"uuid\":\"usr_bk_3\",\"type\":\"USER\",\"name\":\"Carol\",\"email\":\"carol@acme.example\"},\"auth\":{\"provider\":\"okta_saml\",\"mfa_verified\":false,\"outcome\":\"failure\",\"reason\":\"expired_assertion\"},\"context\":{\"remote_address\":\"192.0.2.83\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_04\",\"occurred_at\":\"2026-11-30T21:00:04Z\",\"type\":\"user.sso_failed\",\"actor\":{\"uuid\":\"usr_bk_4\",\"type\":\"USER\",\"name\":\"Dave\",\"email\":\"dave@acme.example\"},\"auth\":{\"provider\":\"okta_saml\",\"mfa_verified\":false,\"outcome\":\"failure\",\"reason\":\"unknown_user\"},\"context\":{\"remote_address\":\"192.0.2.84\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_05\",\"occurred_at\":\"2026-11-30T21:00:05Z\",\"type\":\"agent_token.created\",\"actor\":{\"uuid\":\"usr_bk_1\",\"type\":\"USER\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"subject\":{\"uuid\":\"sub_tok_1\",\"name\":\"prod-arm64-pool\",\"type\":\"AGENT_TOKEN\"},\"context\":{\"remote_address\":\"203.0.113.81\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_06\",\"occurred_at\":\"2026-11-30T21:00:06Z\",\"type\":\"agent_token.created\",\"actor\":{\"uuid\":\"usr_bk_2\",\"type\":\"USER\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"subject\":{\"uuid\":\"sub_tok_2\",\"name\":\"staging-pool\",\"type\":\"AGENT_TOKEN\"},\"context\":{\"remote_address\":\"198.51.100.82\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_07\",\"occurred_at\":\"2026-11-30T21:00:07Z\",\"type\":\"pipeline.updated\",\"actor\":{\"uuid\":\"usr_bk_1\",\"type\":\"USER\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"subject\":{\"uuid\":\"sub_pipe_1\",\"name\":\"nanosiem-release\",\"type\":\"PIPELINE\"},\"context\":{\"remote_address\":\"203.0.113.81\",\"user_agent\":\"terraform-provider-buildkite/1.9\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_08\",\"occurred_at\":\"2026-11-30T21:00:08Z\",\"type\":\"pipeline.updated\",\"actor\":{\"uuid\":\"usr_bk_2\",\"type\":\"USER\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"subject\":{\"uuid\":\"sub_pipe_2\",\"name\":\"nanosiem-nightly\",\"type\":\"PIPELINE\"},\"context\":{\"remote_address\":\"198.51.100.82\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_09\",\"occurred_at\":\"2026-11-30T21:00:09Z\",\"type\":\"pipeline.deleted\",\"actor\":{\"uuid\":\"usr_bk_1\",\"type\":\"USER\",\"name\":\"Alice\",\"email\":\"alice@acme.example\"},\"subject\":{\"uuid\":\"sub_pipe_3\",\"name\":\"legacy-canary\",\"type\":\"PIPELINE\"},\"context\":{\"remote_address\":\"203.0.113.81\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}",
+    "{\"uuid\":\"bk_10\",\"occurred_at\":\"2026-11-30T21:00:10Z\",\"type\":\"pipeline.deleted\",\"actor\":{\"uuid\":\"usr_bk_2\",\"type\":\"USER\",\"name\":\"Bob\",\"email\":\"bob@acme.example\"},\"subject\":{\"uuid\":\"sub_pipe_4\",\"name\":\"legacy-test\",\"type\":\"PIPELINE\"},\"context\":{\"remote_address\":\"198.51.100.82\",\"user_agent\":\"Mozilla/5.0\"},\"organization\":{\"id\":\"org_bk_1\"}}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "honeyd",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Honeyd",
+  "description": "Google SecOps [HONEYD] (SYSLOG) — Honeyd virtual honeypot deception daemon syslog TCP/UDP/ICMP decoy interaction logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 20 13:05:21 honeyd-sensor01.corp.internal honeyd[1842]: 2026-11-20-13:05:21.412 tcp(6) - 10.22.8.105 51924 10.22.8.250 445: S [48 bytes] (SMB decoy interaction - Windows Server 2019 personality)",
+    "<134>Nov 20 13:13:44 honeyd-sensor01.corp.internal honeyd[1842]: 2026-11-20-13:13:44.108 tcp(6) - 10.22.8.105 51940 10.22.8.251 3389: S [52 bytes] (RDP decoy probe - Domain Controller personality)",
+    "<134>Nov 20 13:22:09 honeyd-sensor02.corp.internal honeyd[2104]: 2026-11-20-13:22:09.819 tcp(6) - 10.60.2.88 49210 10.60.2.250 502: S [60 bytes] (Modbus TCP OT honeypot interaction - Siemens S7 personality)",
+    "<134>Nov 20 13:30:51 honeyd-sensor01.corp.internal honeyd[1842]: 2026-11-20-13:30:51.221 tcp(6) - 10.24.4.77 54120 10.24.4.250 22: S [60 bytes] (SSH decoy brute-force attempt - Ubuntu Linux personality)",
+    "<134>Nov 20 13:39:18 honeyd-sensor01.corp.internal honeyd[1842]: 2026-11-20-13:39:18.604 udp(17) - 10.20.6.62 58112 10.20.6.250 161: [84 bytes] (SNMP community string sweep against router decoy)",
+    "<134>Nov 20 13:47:44 honeyd-sensor02.corp.internal honeyd[2104]: 2026-11-20-13:47:44.908 tcp(6) - 10.30.4.18 47210 10.30.4.250 1433: S [52 bytes] (MSSQL decoy login probe from compromised app server)",
+    "<134>Nov 20 13:56:22 honeyd-sensor01.corp.internal honeyd[1842]: 2026-11-20-13:56:22.331 icmp(1) - 10.22.8.105 10.22.8.250: echo request (8) [84 bytes] (Reconnaissance sweep on deception subnet)"
+  ]
+}

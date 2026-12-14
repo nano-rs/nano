@@ -14,7 +14,7 @@ import type { ValidateDetectionResult } from '@/lib/api/types';
 const REQUIRED_YAML_FIELDS = ['title', 'description', 'author', 'severity', 'mitre_tactics', 'mitre_techniques'];
 
 // Valid field values
-const VALID_SEVERITIES = ['critical', 'high', 'medium', 'low'];
+const VALID_SEVERITIES = ['critical', 'high', 'medium', 'low', 'informational'];
 const VALID_MODES = ['staging', 'live', 'alerting', 'paused'];
 const VALID_DETECTION_MODES = ['realtime', 'scheduled'];
 

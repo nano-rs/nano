@@ -196,7 +196,7 @@ export function ParserUpstreamDiffModal({
       queryClient.invalidateQueries({ queryKey: ['log-source-deployments', logSourceId] });
       toastDeployResult(toast, (generation) => api.getDeliveryStatus(generation), result, {
         title: 'Deployed',
-        description: 'Parser updated and deployed to Vector.',
+        description: 'Parser updated and deployed to the ingest pipeline.',
       });
       setAppliedNeedsDeploy(false);
       onOpenChange(false);
@@ -211,6 +211,7 @@ export function ParserUpstreamDiffModal({
   };
 
   const vrlMatch = diff ? diff.current_vrl === diff.upstream_vrl : true;
+  const hasApplicableChanges = diff ? (!vrlMatch || Boolean(diff.has_changes)) : false;
 
   const btn = 'h-7 text-[11.5px]';
   const footer = !diffAccess.allowed ? (
@@ -279,7 +280,7 @@ export function ParserUpstreamDiffModal({
           disabled={
             applyMutation.isPending ||
             dismissMutation.isPending ||
-            vrlMatch ||
+            !hasApplicableChanges ||
             !applyAccess.allowed
           }
         >
@@ -321,7 +322,7 @@ export function ParserUpstreamDiffModal({
           <div className="text-[12px]">
             <p className="font-medium text-amber-700 dark:text-amber-400">Parser updated. Deploy it to apply the changes.</p>
             <p className="mt-1 text-amber-600/90 dark:text-amber-400/80">
-              Saved. Vector still runs the previous version until you deploy.
+              Saved. The ingest pipeline still runs the previous version until you deploy.
             </p>
           </div>
         </div>
@@ -334,12 +335,18 @@ export function ParserUpstreamDiffModal({
           {/* Summary */}
           <div className="flex flex-wrap items-center gap-3 text-[12px]">
             {vrlMatch ? (
-              <Badge variant="outline" className="border-green-600 text-green-600">
-                <Check className="mr-1 h-3 w-3" />
-                VRL matches
-              </Badge>
+              diff.has_changes ? (
+                <Badge variant="outline" className="border-amber-600 text-amber-700 dark:text-amber-400">
+                  Metadata / routing changed (VRL unchanged)
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="border-green-600 text-green-700 dark:text-green-400">
+                  <Check className="mr-1 h-3 w-3" />
+                  VRL matches
+                </Badge>
+              )
             ) : (
-              <Badge variant="outline" className="border-amber-600 text-amber-600">
+              <Badge variant="outline" className="border-amber-600 text-amber-700 dark:text-amber-400">
                 VRL changed
               </Badge>
             )}

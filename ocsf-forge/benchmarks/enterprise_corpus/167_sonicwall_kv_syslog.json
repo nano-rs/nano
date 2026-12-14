@@ -1,0 +1,22 @@
+{
+  "id": "sonicwall_kv_syslog",
+  "category": "firewalls_ngfw",
+  "vendor": "Sonicwall KV Syslog",
+  "description": "Enterprise firewalls ngfw telemetry (KV) for Sonicwall KV Syslog [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>id=firewall sn=C0EAE4123456 time=\"2026-11-28 14:22:01 UTC\" fw=198.51.100.1 pri=6 c=262144 m=98 msg=\"Connection Opened\" n=12345 src=10.20.1.15:51422:X0 dst=198.51.100.44:443:X1 proto=tcp/https sent=1220 rcvd=4800 spkt=8 rpkt=12 app=49173 sess=\"Auto\" usr=\"alice\"",
+    "<134>id=firewall sn=C0EAE4123456 time=\"2026-11-28 14:22:05 UTC\" fw=198.51.100.1 pri=4 c=32 m=36 msg=\"TCP connection dropped\" n=12346 src=203.0.113.77:44100:X1 dst=198.51.100.1:22:X1 proto=tcp/ssh sent=0 rcvd=0 spkt=1 rpkt=0 app=12 sess=\"None\" usr=\"unknown\"",
+    "<134>id=firewall sn=C0EAE4123456 time=\"2026-11-28 14:22:10 UTC\" fw=198.51.100.1 pri=6 c=1024 m=537 msg=\"Connection Closed\" n=12347 src=10.20.1.18:53011:X0 dst=192.0.2.53:53:X1 proto=udp/dns sent=96 rcvd=256 spkt=1 rpkt=1 app=10 sess=\"Auto\" usr=\"charlie\"",
+    "<134>id=firewall sn=C0EAE4123456 time=\"2026-11-28 14:22:15 UTC\" fw=198.51.100.1 pri=4 c=32 m=1154 msg=\"IPS Prevention Alert\" n=12348 src=203.0.113.99:55120:X1 dst=10.20.2.10:443:X0 proto=tcp/https sent=480 rcvd=0 spkt=4 rpkt=0 app=49173 sess=\"None\" usr=\"unknown\"",
+    "<134>id=firewall sn=C0EAE4123456 time=\"2026-11-28 14:22:20 UTC\" fw=198.51.100.1 pri=6 c=262144 m=98 msg=\"Connection Opened\" n=12349 src=10.20.1.25:55210:X0 dst=198.51.100.88:8443:X1 proto=tcp/8443 sent=2048 rcvd=8192 spkt=10 rpkt=14 app=49173 sess=\"Auto\" usr=\"bob\"",
+    "<134>id=firewall sn=C0EAE4123456 time=\"2026-11-28 14:22:25 UTC\" fw=198.51.100.1 pri=4 c=32 m=36 msg=\"UDP packet dropped\" n=12350 src=192.0.2.210:33445:X1 dst=198.51.100.1:161:X1 proto=udp/snmp sent=0 rcvd=0 spkt=1 rpkt=0 app=18 sess=\"None\" usr=\"unknown\""
+  ]
+}

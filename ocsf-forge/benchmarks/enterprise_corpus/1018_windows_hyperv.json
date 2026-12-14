@@ -1,0 +1,26 @@
+{
+  "id": "windows_hyperv",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Windows Hyper-V",
+  "description": "Google SecOps [WINDOWS_HYPERV] (JSON) — Microsoft Windows Hyper-V VMMS Operational/Admin event log JSON virtualization events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1008,
+    6002,
+    5001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"EventTime\":\"2026-11-17T22:25:11.312Z\",\"Hostname\":\"hv-host01.corp.internal\",\"HostIP\":\"10.15.1.11\",\"Channel\":\"Microsoft-Windows-Hyper-V-VMMS-Admin\",\"EventID\":13002,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-Hyper-V-VMMS\",\"VmName\":\"PROD-AD-DC02\",\"VmId\":\"65604f96-fa2d-4cf8-a31c-270546bc5bb6\",\"AccountName\":\"CORP\\\\hv_admin\",\"Action\":\"VirtualMachineStarted\",\"Message\":\"Virtual machine 'PROD-AD-DC02' was started successfully.\"}",
+    "{\"EventTime\":\"2026-11-17T22:32:44.108Z\",\"Hostname\":\"hv-host01.corp.internal\",\"HostIP\":\"10.15.1.11\",\"Channel\":\"Microsoft-Windows-Hyper-V-VMMS-Admin\",\"EventID\":13003,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-Hyper-V-VMMS\",\"VmName\":\"PROD-SQL-04\",\"VmId\":\"9d3c7281-5ecf-4f98-a939-335419ae5f12\",\"AccountName\":\"CORP\\\\hv_admin\",\"Action\":\"VirtualMachineStopped\",\"Message\":\"Virtual machine 'PROD-SQL-04' was turned off.\"}",
+    "{\"EventTime\":\"2026-11-17T22:40:19.814Z\",\"Hostname\":\"hv-host02.corp.internal\",\"HostIP\":\"10.15.1.12\",\"Channel\":\"Microsoft-Windows-Hyper-V-VMMS-Admin\",\"EventID\":18012,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-Hyper-V-VMMS\",\"VmName\":\"PROD-APP-07\",\"VmId\":\"a4374e48-75cc-4725-a35a-88aef5895da3\",\"AccountName\":\"CORP\\\\svc_vmm\",\"Action\":\"CheckpointCreated\",\"Message\":\"Production checkpoint created for virtual machine 'PROD-APP-07'.\"}",
+    "{\"EventTime\":\"2026-11-17T22:48:05.229Z\",\"Hostname\":\"hv-host02.corp.internal\",\"HostIP\":\"10.15.1.12\",\"Channel\":\"Microsoft-Windows-Hyper-V-VMMS-Admin\",\"EventID\":20406,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-Hyper-V-VMMS\",\"VmName\":\"PROD-WEB-03\",\"VmId\":\"60850119-db7b-436d-a984-950467ac33e7\",\"AccountName\":\"CORP\\\\svc_vmm\",\"Action\":\"LiveMigrationCompleted\",\"Message\":\"Live migration of 'PROD-WEB-03' to hv-host03.corp.internal completed.\"}",
+    "{\"EventTime\":\"2026-11-17T22:55:41.619Z\",\"Hostname\":\"hv-host03.corp.internal\",\"HostIP\":\"10.15.1.13\",\"Channel\":\"Microsoft-Windows-Hyper-V-VMMS-Admin\",\"EventID\":14098,\"Severity\":\"WARNING\",\"ProviderName\":\"Microsoft-Windows-Hyper-V-VMMS\",\"VmName\":\"DMZ-PROXY-01\",\"VmId\":\"a43cab95-70a2-41c6-a1e7-6a9d7c1f46c2\",\"AccountName\":\"CORP\\\\net_admin\",\"Action\":\"VirtualSwitchModified\",\"Message\":\"External virtual switch 'vSwitch-DMZ' VLAN configuration updated.\"}",
+    "{\"EventTime\":\"2026-11-17T23:03:18.902Z\",\"Hostname\":\"hv-host01.corp.internal\",\"HostIP\":\"10.15.1.11\",\"Channel\":\"Microsoft-Windows-Hyper-V-VMMS-Admin\",\"EventID\":13001,\"Severity\":\"INFO\",\"ProviderName\":\"Microsoft-Windows-Hyper-V-VMMS\",\"VmName\":\"TEMP-SANDBOX-09\",\"VmId\":\"2b89635f-2c09-4035-a312-11fb50066ee5\",\"AccountName\":\"CORP\\\\sec_eng\",\"Action\":\"VirtualMachineCreated\",\"Message\":\"New Generation 2 virtual machine 'TEMP-SANDBOX-09' created.\"}",
+    "{\"EventTime\":\"2026-11-17T23:11:02.331Z\",\"Hostname\":\"hv-host03.corp.internal\",\"HostIP\":\"10.15.1.13\",\"Channel\":\"Microsoft-Windows-Hyper-V-VMMS-Admin\",\"EventID\":32086,\"Severity\":\"ERROR\",\"ProviderName\":\"Microsoft-Windows-Hyper-V-VMMS\",\"VmName\":\"PROD-FILE-05\",\"VmId\":\"1f29cfc2-a504-4af5-ad48-19ab6b2f3cf8\",\"AccountName\":\"NT AUTHORITY\\\\SYSTEM\",\"Action\":\"ReplicaSyncFailed\",\"Message\":\"Hyper-V Replica failed to replicate changes for 'PROD-FILE-05' to DR host.\"}"
+  ]
+}

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useState } from 'react';
-import { Search, Filter, Bookmark, Share2, ChevronDown } from 'lucide-react';
+import { Search, Bookmark, Share2, ChevronDown } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import { RiskSheetLauncher } from '@/enterprise/components/risk/RiskSheetLauncher';
 import { AddToWatchlistMenu } from '@/enterprise/components/risk/watchlists/AddToWatchlistMenu';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -235,12 +236,6 @@ export function AssetIdentityHeader({
               }
               disabled={!onInvestigate}
             />
-            <HeaderAction
-              icon={<Filter className="w-[12px] h-[12px]" />}
-              label=""
-              title="Filters: coming soon"
-              disabled
-            />
             {/* NAN-3228: add / remove this entity on risk watchlists. */}
             {capabilities.risk && (
             <AddToWatchlistMenu
@@ -262,9 +257,12 @@ export function AssetIdentityHeader({
               label={shareCopied ? 'Copied' : ''}
               title={shareCopied ? 'Link copied' : 'Copy link'}
               onClick={() => {
-                void navigator.clipboard?.writeText(window.location.href);
-                setShareCopied(true);
-                window.setTimeout(() => setShareCopied(false), 1200);
+                void copyText(window.location.href).then((ok) => {
+                  if (ok) {
+                    setShareCopied(true);
+                    window.setTimeout(() => setShareCopied(false), 1200);
+                  }
+                });
               }}
             />
           </div>

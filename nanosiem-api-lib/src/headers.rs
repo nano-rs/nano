@@ -35,6 +35,10 @@ impl CidrRange {
 
     /// Check whether `addr` falls within this CIDR range.
     fn contains(&self, addr: IpAddr) -> bool {
+        let addr = match addr {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
         match (self.network, addr) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
                 if self.prefix_len == 0 {
@@ -208,21 +212,38 @@ pub fn extract_client_ip_with(
     peer_is_trusted_proxy: bool,
 ) -> Option<ClientIp> {
     if peer_is_trusted_proxy {
+        let mut saw_trusted_header = false;
         for header in trusted_headers {
-            let Some(value) = headers.get(header.name()).and_then(|v| v.to_str().ok()) else {
+            // Carbon-21 P0-1 / Carbon-39 P1-2: inspect the LAST header entry when proxies append
+            // duplicate header lines, and operate on raw bytes for `X-Forwarded-For` so leading
+            // client-controlled non-ASCII (`obs-text`) bytes cannot poison `to_str()` and trigger
+            // a `from_socket: true` fallback to a loopback proxy IP.
+            let Some(last_value) = headers.get_all(header.name()).iter().next_back() else {
                 continue;
             };
-            let candidate = match header {
-                ClientIpHeader::XForwardedFor => value.rsplit(',').next().unwrap_or(value),
-                _ => value,
+            saw_trusted_header = true;
+            let raw_slice: &[u8] = match header {
+                ClientIpHeader::XForwardedFor => last_value
+                    .as_bytes()
+                    .rsplit(|&b| b == b',')
+                    .map(|part| part.trim_ascii())
+                    .find(|part| !part.is_empty())
+                    .unwrap_or(&[]),
+                _ => last_value.as_bytes().trim_ascii(),
+            };
+            if let Ok(candidate) = std::str::from_utf8(raw_slice) {
+                if let Ok(parsed_ip) = candidate.parse::<IpAddr>() {
+                    return Some(ClientIp {
+                        ip: parsed_ip.to_string(),
+                        from_socket: false,
+                    });
+                }
             }
-            .trim();
-            if !candidate.is_empty() {
-                return Some(ClientIp {
-                    ip: candidate.to_string(),
-                    from_socket: false,
-                });
-            }
+        }
+        // Fail closed when a trusted proxy sent a forwarding header we could not parse as a valid
+        // IP address: never fall back to `connect_info` with `from_socket: true` (loopback bypass).
+        if saw_trusted_header {
+            return None;
         }
     } else {
         tracing::debug!(

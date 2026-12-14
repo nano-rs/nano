@@ -102,7 +102,7 @@ test('critical: amber (never red), snoozable for an hour', async () => {
   expect(until).toBeGreaterThan(Date.now() + 59 * 60_000);
 });
 
-test('the ClickHouse forecast counts to the ingest pause', async () => {
+test('the nanostore forecast counts to the ingest pause', async () => {
   mock.alert = alertOf({
     level: 'critical',
     disks: [disk({ level: 'critical', usage_fraction: 0.84, forecast: { growth_bytes_per_hour: 2, hours_to_full: 20, full_fraction: 0.92, samples: 30, span_hours: 6, escalated: true } })],
@@ -135,9 +135,27 @@ test('the Storage notice lists every disk at 80 % or more with its forecast', as
   renderWith(<DiskUsageNotice />);
   const notice = await screen.findByTestId('disk-usage-notice');
   expect(notice.textContent).toContain('2 data disks are above 80%');
-  expect(notice.textContent).toContain('ClickHouse disk default');
+  expect(notice.textContent).toContain('nano/spool disk default');
+  expect(notice.textContent).not.toContain('ClickHouse');
   expect(notice.textContent).toContain('full in about 3 days');
   expect(notice.textContent).toContain('PostgreSQL volume database');
+});
+
+test('nano/spool component and legacy nanostore/clickhouse names render clean nano/spool labels', async () => {
+  mock.alert = alertOf({
+    level: 'warning',
+    disks: [
+      disk({ component: 'nanostore', name: 'nano/spool', level: 'warning', usage_fraction: 0.86, forecast: undefined }),
+      disk({ component: 'nanostore', name: 'nanostore', level: 'warning', usage_fraction: 0.85, forecast: undefined }),
+      disk({ component: 'clickhouse', name: 'nanostore', level: 'warning', usage_fraction: 0.84, forecast: undefined }),
+    ],
+  });
+  renderWith(<DiskUsageNotice />);
+  const notice = await screen.findByTestId('disk-usage-notice');
+  expect(notice.textContent).toContain('nano/spool disk');
+  expect(notice.textContent).not.toContain('ClickHouse');
+  expect(notice.textContent).not.toContain('nano/spool disk nano/spool');
+  expect(notice.textContent).not.toContain('nano/spool disk nanostore');
 });
 
 test('hoursText matches the server wording', () => {

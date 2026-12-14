@@ -1,0 +1,27 @@
+{
+  "id": "mixed_garbage_and_truncated_json",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Noisy Collector Stream (Corrupt/Truncated JSON)",
+  "description": "Hostile mixed stream: 6 valid HTTP JSON records interleaved with truncated JSON, raw corrupt frame markers, ASCII control-character pollution, and whitespace/punctuation garbage (exercises SEM005 & Gate 2).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    0
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-27T13:35:01Z\", \"client_ip\": \"198.51.100.14\", \"host\": \"api.example.com\", \"method\": \"GET\", \"path\": \"/v1/status\", \"status_code\": 200, \"bytes_out\": 256}",
+    "{\"timestamp\": \"2026-11-27T13:35:02Z\", \"client_ip\": \"198.51.100.22\", \"host\": \"api.example.com\", \"method\": \"POST\", \"path\": \"/v1/orders\", \"status_code\": 201, \"bytes_out\": 512}",
+    "{\"timestamp\":\"2026-11-27T13:35:03Z\",\"client_ip\":\"203.0.113.",
+    "{\"timestamp\": \"2026-11-27T13:35:04Z\", \"client_ip\": \"203.0.113.55\", \"host\": \"api.example.com\", \"method\": \"DELETE\", \"path\": \"/v1/items/4\", \"status_code\": 403, \"bytes_out\": 128}",
+    "CORRUPT_FRAME_EOF::unexpected_disconnect",
+    "{\"timestamp\": \"2026-11-27T13:35:06Z\", \"client_ip\": \"192.0.2.44\", \"host\": \"shop.example.com\", \"method\": \"PUT\", \"path\": \"/v1/cart\", \"status_code\": 200, \"bytes_out\": 768}",
+    "\u0007\u001b[31mBROKEN_STREAM_SYNC\u0000\u0001",
+    "{\"timestamp\": \"2026-11-27T13:35:08Z\", \"client_ip\": \"198.51.100.33\", \"host\": \"api.example.com\", \"method\": \"GET\", \"path\": \"/v1/users\", \"status_code\": 200, \"bytes_out\": 4096}",
+    "   ---   ",
+    "{\"timestamp\": \"2026-11-27T13:35:10Z\", \"client_ip\": \"203.0.113.88\", \"host\": \"api.example.com\", \"method\": \"POST\", \"path\": \"/v1/login\", \"status_code\": 401, \"bytes_out\": 180}"
+  ]
+}

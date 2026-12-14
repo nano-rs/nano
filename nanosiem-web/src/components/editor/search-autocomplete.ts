@@ -20,6 +20,7 @@ import { nplQuotedBody } from '@/lib/npl-quote';
 import {
   FIELD_SECTION_LABELS,
   FIELD_SECTION_RANK,
+  fieldCompletionType,
   type FieldSection,
 } from '@/lib/field-suggestion-ranking';
 
@@ -163,7 +164,8 @@ function toCompletions(
         completion.type = 'function';
         break;
       case 'field':
-        completion.type = 'property';
+        // `#` numeric / `a` everything else, never CodeMirror's `property` square.
+        completion.type = fieldCompletionType(opt.dataType);
         if (opt.category) {
           completion.detail = opt.category;
         }
@@ -175,7 +177,7 @@ function toCompletions(
         completion.type = 'function';
         break;
       case 'parameter':
-        completion.type = 'property';
+        completion.type = 'field-param';
         break;
       case 'argument_value':
         // Plain value (span=1h, type=inner): never append `()` (NAN-3193).

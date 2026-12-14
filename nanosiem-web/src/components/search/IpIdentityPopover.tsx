@@ -6,12 +6,13 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Monitor } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { api } from '@/lib/api';
+import { formatUTC } from '@/lib/date-utils';
 import type { IdentityResolveResponse } from '@/lib/api/types';
 
 const CONFIDENCE_COLORS: Record<string, string> = {
-  high: 'bg-green-500/15 text-green-400 border-green-500/30',
-  medium: 'bg-yellow-500/15 text-yellow-400 border-yellow-500/30',
-  low: 'bg-orange-500/15 text-orange-400 border-orange-500/30',
+  high: 'bg-green-500/15 text-green-700 dark:text-green-400 border-green-500/30',
+  medium: 'bg-yellow-500/15 text-amber-700 dark:text-yellow-400 border-yellow-500/30',
+  low: 'bg-orange-500/15 text-orange-700 dark:text-orange-400 border-orange-500/30',
   stale: 'bg-muted text-muted-foreground border-border',
   none: 'bg-muted text-muted-foreground border-border',
 };
@@ -110,7 +111,7 @@ export function IpIdentityPopover({ ip }: IpIdentityPopoverProps) {
             {/* Last seen */}
             {match.last_seen && (
               <p className="text-[10px] font-mono text-muted-foreground">
-                Last seen {new Date(match.last_seen).toLocaleString()}
+                Last seen {formatUTC(match.last_seen)}
               </p>
             )}
           </div>

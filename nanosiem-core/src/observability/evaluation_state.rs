@@ -13,7 +13,7 @@
 //! invalidates it) and while it is fresh (a stopped evaluator ages out
 //! instead of reporting a stale "ok" forever).
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ use super::SloDefinition;
 pub const SLO_EVALUATION_FRESH_SECS: i64 = 600;
 
 /// One metric-monitor series result from the current evaluation.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema, sqlx::FromRow)]
 pub struct MetricMonitorEvaluation {
     #[serde(with = "crate::typeid::metric_monitor")]
     #[schema(value_type = String)]
@@ -40,12 +40,20 @@ pub struct MetricMonitorEvaluation {
     pub evaluated_at: DateTime<Utc>,
 }
 
-/// Series rows returned per monitor (breaching first). The status summary
-/// is computed over ALL of a monitor's current series, independent of it.
+/// Series rows returned per monitor (breaching first) for UI list previews.
+/// The status summary is computed over ALL of a monitor's current series,
+/// independent of it.
 pub const MONITOR_SERIES_SAMPLE: i64 = 100;
 
+/// Maximum series evaluated by the metric-monitor lifecycle scheduler per tick
+/// (matching ClickHouse `metric_scalar_sql`'s `LIMIT 100000`). The scheduler
+/// MUST NEVER truncate to [`MONITOR_SERIES_SAMPLE`] before calling
+/// `metric_alert_lifecycle::apply_evaluation`, or series #101+ would drop alerts
+/// and recoveries.
+pub const MONITOR_LIFECYCLE_SERIES_CAP: usize = 100_000;
+
 /// Complete status of one monitor's current evaluation generation.
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema, sqlx::FromRow)]
 pub struct MetricMonitorEvaluationSummary {
     #[serde(with = "crate::typeid::metric_monitor")]
     #[schema(value_type = String)]

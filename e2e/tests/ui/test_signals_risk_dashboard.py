@@ -184,6 +184,7 @@ def _settled_bar(page: uilib.UiPage) -> dict[str, Any]:
     }
 
 
+@pytest.mark.clickhouse_only("seeds historical real-time signals directly in ClickHouse signals table")
 def test_signals_and_risk_dashboard_is_scoped_and_renders(
     stack: Stack, nano: Nano, ui: uilib.Driver, page: uilib.UiPage, artifact_dir, timeline
 ) -> None:
@@ -205,8 +206,8 @@ def test_signals_and_risk_dashboard_is_scoped_and_renders(
 
         _realtime_signals(stack, tag, a_st, b_st, host_a, host_b)
 
-        rule_a = _rule(nano, f"e2e_nan5612_source_a_logons_{tag}", f'source_type="{a_st}" actor.user.name="alice-{tag}"', "high", 40)
-        rule_b = _rule(nano, f"e2e_nan5612_source_b_logons_{tag}", f'source_type="{b_st}" actor.user.name="bob-{tag}"', "critical", 70)
+        rule_a = _rule(nano, f"e2e_nan5612_source_a_logons_{tag}", f'metadata.log_source="{a_st}" actor.user.name="alice-{tag}"', "high", 40)
+        rule_b = _rule(nano, f"e2e_nan5612_source_b_logons_{tag}", f'metadata.log_source="{b_st}" actor.user.name="bob-{tag}"', "critical", 70)
         cleanup += [lambda: nano.api.delete(f"/api/rules/{rule_a['id']}"), lambda: nano.api.delete(f"/api/rules/{rule_b['id']}")]
         for rid in (rule_a["id"], rule_b["id"]):
             expect(nano.api.post(f"/api/rules/{rid}/trigger"), 200)

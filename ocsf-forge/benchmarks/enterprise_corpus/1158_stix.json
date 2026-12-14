@@ -1,0 +1,24 @@
+{
+  "id": "stix",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "STIX Threat Intelligence",
+  "description": "Google SecOps [STIX] (SYSLOG + KV (CEF), JSON) — STIX 2.1 Indicator SDO threat intelligence JSON objects",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"type\":\"indicator\",\"spec_version\":\"2.1\",\"id\":\"indicator--fcd72a7a-598f-4a96-a2b4-3823a6e4b84b\",\"created\":\"2026-11-15T19:00:05.042Z\",\"modified\":\"2026-11-15T20:00:05.042Z\",\"valid_from\":\"2026-11-15T19:00:05.042Z\",\"name\":\"Malicious C2 IPv4\",\"description\":\"STIX 2.1 threat indicator: Malicious C2 IPv4\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[ipv4-addr:value = '198.51.100.19']\",\"pattern_type\":\"stix\",\"confidence\":92,\"labels\":[\"c2\",\"apt\"]}",
+    "{\"type\":\"indicator\",\"spec_version\":\"2.1\",\"id\":\"indicator--14de4647-9376-4c22-a645-e0fddf927838\",\"created\":\"2026-11-16T19:12:18.179Z\",\"modified\":\"2026-11-16T20:12:18.179Z\",\"valid_from\":\"2026-11-16T19:12:18.179Z\",\"name\":\"Phishing Domain\",\"description\":\"STIX 2.1 threat indicator: Phishing Domain\",\"indicator_types\":[\"anomalous-activity\"],\"pattern\":\"[domain-name:value = 'login-verify-sso.bad.example']\",\"pattern_type\":\"stix\",\"confidence\":88,\"labels\":[\"phishing\"]}",
+    "{\"type\":\"indicator\",\"spec_version\":\"2.1\",\"id\":\"indicator--e04395cb-b79b-4fb6-a116-6d88b90cf980\",\"created\":\"2026-11-17T19:24:31.316Z\",\"modified\":\"2026-11-17T20:24:31.316Z\",\"valid_from\":\"2026-11-17T19:24:31.316Z\",\"name\":\"Ransomware SHA256\",\"description\":\"STIX 2.1 threat indicator: Ransomware SHA256\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[file:hashes.'SHA-256' = '3112fe81098940bbbda73a910baae6b93f2a31044d268e12cd1f6b5eda2ade12']\",\"pattern_type\":\"stix\",\"confidence\":97,\"labels\":[\"ransomware\"]}",
+    "{\"type\":\"indicator\",\"spec_version\":\"2.1\",\"id\":\"indicator--47498e1a-0c18-44b2-af1f-91ddcf713cbb\",\"created\":\"2026-11-18T19:36:44.453Z\",\"modified\":\"2026-11-18T20:36:44.453Z\",\"valid_from\":\"2026-11-18T19:36:44.453Z\",\"name\":\"Dropper URL\",\"description\":\"STIX 2.1 threat indicator: Dropper URL\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[url:value = 'https://telemetry-beacon.bad.example/drop.exe']\",\"pattern_type\":\"stix\",\"confidence\":90,\"labels\":[\"malware\"]}",
+    "{\"type\":\"indicator\",\"spec_version\":\"2.1\",\"id\":\"indicator--cd23eceb-0157-4d31-a1e7-368f9dc6a9a6\",\"created\":\"2026-11-19T19:48:57.590Z\",\"modified\":\"2026-11-19T20:48:57.590Z\",\"valid_from\":\"2026-11-19T19:48:57.590Z\",\"name\":\"Credential Harvester IP\",\"description\":\"STIX 2.1 threat indicator: Credential Harvester IP\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[ipv4-addr:value = '198.51.100.34']\",\"pattern_type\":\"stix\",\"confidence\":85,\"labels\":[\"phishing\",\"proxy\"]}",
+    "{\"type\":\"indicator\",\"spec_version\":\"2.1\",\"id\":\"indicator--be642805-8412-41ac-a63e-5286f7f08e15\",\"created\":\"2026-11-15T19:01:11.727Z\",\"modified\":\"2026-11-15T20:01:11.727Z\",\"valid_from\":\"2026-11-15T19:01:11.727Z\",\"name\":\"DNS Tunnel Domain\",\"description\":\"STIX 2.1 threat indicator: DNS Tunnel Domain\",\"indicator_types\":[\"anomalous-activity\"],\"pattern\":\"[domain-name:value = 'mail-relay-node.bad.example']\",\"pattern_type\":\"stix\",\"confidence\":86,\"labels\":[\"exfiltration\"]}",
+    "{\"type\":\"indicator\",\"spec_version\":\"2.1\",\"id\":\"indicator--1770e818-87d9-41f2-acf5-25ad30513558\",\"created\":\"2026-11-16T19:13:24.864Z\",\"modified\":\"2026-11-16T20:13:24.864Z\",\"valid_from\":\"2026-11-16T19:13:24.864Z\",\"name\":\"Webshell SHA256\",\"description\":\"STIX 2.1 threat indicator: Webshell SHA256\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[file:hashes.'SHA-256' = '0151e0a9a279e94a29a9b2d69f0d356f6dd45a10a01470d095789b5b8a57afb3']\",\"pattern_type\":\"stix\",\"confidence\":94,\"labels\":[\"webshell\"]}"
+  ]
+}

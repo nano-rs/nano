@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useId } from 'react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { Button } from '@/components/ui/button';
 import { NumberInput } from '@/components/ui/number-input';
 import { numberInputWidth } from '@/lib/number-input-width';
@@ -18,8 +19,6 @@ import { useToast } from '@/hooks/use-toast';
 import { Term } from '@/components/ui/term';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
 
-type Priority = 'realtime' | 'interactive' | 'analytics';
-
 /** nPL commands AI-written searches may not run unless allowed here. */
 const AI_RESTRICTED_COMMANDS: { name: string; label: string; hint: string }[] = [
   {
@@ -34,43 +33,28 @@ const AI_RESTRICTED_COMMANDS: { name: string; label: string; hint: string }[] = 
 const sameCommandSet = (a: string[], b: string[]) =>
   a.length === b.length && a.every((name) => b.includes(name));
 
-const PRIORITIES: Array<{
-  key: Priority;
-  label: string;
-  hint: string;
-  execMin: number;
-  execMax: number;
-  memMin: number;
-  memMax: number;
-}> = [
-  { key: 'realtime', label: 'Realtime', hint: 'Detection rules, NRT queries.', execMin: 5, execMax: 120, memMin: 1, memMax: 20 },
-  { key: 'interactive', label: 'Interactive', hint: 'Analyst searches.', execMin: 30, execMax: 3600, memMin: 1, memMax: 100 },
-  { key: 'analytics', label: 'Analytics', hint: 'Threat hunting, long-running queries.', execMin: 60, execMax: 7200, memMin: 5, memMax: 200 },
-];
-
 export function SearchSettings() {
   useDocumentTitle('Search');
 
   const { toast } = useToast();
   const { data: settings, loading: loadingSettings, error: loadError, refetch } = useSearchAdmissionConfig();
   const { mutate: updateSettings, loading: saving } = useUpdateSearchAdmissionConfig();
-  const { data: queryLimits, loading: loadingLimits, refetch: refetchLimits } = useSearchQueryLimits();
+  const {
+    data: queryLimits,
+    loading: loadingLimits,
+    error: limitsError,
+    refetch: refetchLimits,
+  } = useSearchQueryLimits();
   const { mutate: updateQueryLimits, loading: savingLimits } = useUpdateSearchQueryLimits();
 
-  // Admission config (concurrency + ClickHouse resources)
+  // Admission config (defaults match backend SearchAdmissionConfig::default())
   const [globalAdHocLimit, setGlobalAdHocLimit] = useState(30);
-  const [perUserLimit, setPerUserLimit] = useState(5);
+  const [perUserLimit, setPerUserLimit] = useState(10);
   const [maxQueueDepth, setMaxQueueDepth] = useState(100);
-  const [queueTimeoutSeconds, setQueueTimeoutSeconds] = useState(120);
-  const [interactiveMaxExecTime, setInteractiveMaxExecTime] = useState(300);
-  const [interactiveMaxMemory, setInteractiveMaxMemory] = useState(20);
-  const [analyticsMaxExecTime, setAnalyticsMaxExecTime] = useState(3600);
-  const [analyticsMaxMemory, setAnalyticsMaxMemory] = useState(50);
-  const [realtimeMaxExecTime, setRealtimeMaxExecTime] = useState(30);
-  const [realtimeMaxMemory, setRealtimeMaxMemory] = useState(5);
+  const [queueTimeoutSeconds, setQueueTimeoutSeconds] = useState(300);
 
-  // Query safety limits
-  const [maxGroupArraySize, setMaxGroupArraySize] = useState(10000);
+  // Query safety limits (defaults match backend SearchQueryLimitsConfig::default())
+  const [maxGroupArraySize, setMaxGroupArraySize] = useState(100);
   const [maxMvexpandRows, setMaxMvexpandRows] = useState(100000);
   const [maxPostProcessingGroups, setMaxPostProcessingGroups] = useState(1000000);
   const [maxStreamingCacheRows, setMaxStreamingCacheRows] = useState(50000);
@@ -85,12 +69,6 @@ export function SearchSettings() {
       setPerUserLimit(settings.per_user_limit);
       setMaxQueueDepth(settings.max_queue_depth);
       setQueueTimeoutSeconds(settings.queue_timeout_seconds);
-      setInteractiveMaxExecTime(settings.interactive_max_execution_time);
-      setInteractiveMaxMemory(settings.interactive_max_memory_gb);
-      setAnalyticsMaxExecTime(settings.analytics_max_execution_time);
-      setAnalyticsMaxMemory(settings.analytics_max_memory_gb);
-      setRealtimeMaxExecTime(settings.realtime_max_execution_time);
-      setRealtimeMaxMemory(settings.realtime_max_memory_gb);
     }
   }, [settings]);
 
@@ -113,13 +91,7 @@ export function SearchSettings() {
     (globalAdHocLimit !== settings.global_adhoc_limit ||
       perUserLimit !== settings.per_user_limit ||
       maxQueueDepth !== settings.max_queue_depth ||
-      queueTimeoutSeconds !== settings.queue_timeout_seconds ||
-      interactiveMaxExecTime !== settings.interactive_max_execution_time ||
-      interactiveMaxMemory !== settings.interactive_max_memory_gb ||
-      analyticsMaxExecTime !== settings.analytics_max_execution_time ||
-      analyticsMaxMemory !== settings.analytics_max_memory_gb ||
-      realtimeMaxExecTime !== settings.realtime_max_execution_time ||
-      realtimeMaxMemory !== settings.realtime_max_memory_gb);
+      queueTimeoutSeconds !== settings.queue_timeout_seconds);
 
   const hasLimitsChanges =
     queryLimits != null &&
@@ -131,23 +103,23 @@ export function SearchSettings() {
       !sameCommandSet(aiAllowedCommands, queryLimits.ai_search_allowed_commands ?? []));
 
   const handleSave = async () => {
-    if (validationError) return;
+    if (validationError || !settings) return;
     try {
       await updateSettings({
         global_adhoc_limit: globalAdHocLimit,
         per_user_limit: perUserLimit,
         max_queue_depth: maxQueueDepth,
         queue_timeout_seconds: queueTimeoutSeconds,
-        interactive_max_execution_time: interactiveMaxExecTime,
-        interactive_max_memory_gb: interactiveMaxMemory,
-        analytics_max_execution_time: analyticsMaxExecTime,
-        analytics_max_memory_gb: analyticsMaxMemory,
-        realtime_max_execution_time: realtimeMaxExecTime,
-        realtime_max_memory_gb: realtimeMaxMemory,
+        interactive_max_execution_time: settings.interactive_max_execution_time,
+        interactive_max_memory_gb: settings.interactive_max_memory_gb,
+        analytics_max_execution_time: settings.analytics_max_execution_time,
+        analytics_max_memory_gb: settings.analytics_max_memory_gb,
+        realtime_max_execution_time: settings.realtime_max_execution_time,
+        realtime_max_memory_gb: settings.realtime_max_memory_gb,
       });
       toast({
         title: 'Admission settings saved',
-        description: 'Concurrency and resource limits take effect immediately.',
+        description: 'Concurrency limits take effect within 60 seconds.',
       });
       refetch();
     } catch (err: unknown) {
@@ -157,6 +129,7 @@ export function SearchSettings() {
   };
 
   const handleSaveLimits = async () => {
+    if (!queryLimits) return;
     try {
       await updateQueryLimits({
         max_group_array_size: maxGroupArraySize,
@@ -166,7 +139,10 @@ export function SearchSettings() {
         block_on_cost_errors: blockOnCostErrors,
         ai_search_allowed_commands: aiAllowedCommands,
       });
-      toast({ title: 'Query limits saved', description: 'New caps apply to subsequent queries.' });
+      toast({
+        title: 'Query limits saved',
+        description: 'New caps take effect within 60 seconds.',
+      });
       refetchLimits();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to save query limits';
@@ -174,7 +150,38 @@ export function SearchSettings() {
     }
   };
 
-  if ((loadingSettings && !settings) || (loadingLimits && !queryLimits)) {
+  usePivtPage({
+    icon: 'Search',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'Search Settings',
+      facts: [
+        { label: 'concurrency', value: `${globalAdHocLimit} global · ${perUserLimit} per user` },
+        { label: 'queue', value: `max ${maxQueueDepth} · ${queueTimeoutSeconds}s timeout` },
+        { label: 'ai commands', value: aiAllowedCommands.length > 0 ? aiAllowedCommands.join(', ') : 'restricted only' },
+      ],
+      data: {
+        admission: {
+          global_adhoc_limit: globalAdHocLimit,
+          per_user_limit: perUserLimit,
+          max_queue_depth: maxQueueDepth,
+          queue_timeout_seconds: queueTimeoutSeconds,
+        },
+        query_limits: {
+          max_group_array_size: maxGroupArraySize,
+          max_mvexpand_rows: maxMvexpandRows,
+          max_post_processing_groups: maxPostProcessingGroups,
+          max_streaming_cache_rows: maxStreamingCacheRows,
+          block_on_cost_errors: blockOnCostErrors,
+          ai_search_allowed_commands: aiAllowedCommands,
+        },
+        unsaved_changes: hasChanges || hasLimitsChanges,
+      },
+    }),
+    suggestions: ['Are these search concurrency and safety limits well-tuned?', 'What do the AI-restricted nPL commands control?'],
+  });
+
+  if ((loadingSettings && !settings && !loadError) || (loadingLimits && !queryLimits && !limitsError)) {
     return (
       <div className="flex items-center justify-center py-12">
         <LoadingIcon className="w-5 h-5 text-muted-foreground" />
@@ -182,19 +189,23 @@ export function SearchSettings() {
     );
   }
 
-  if (loadError) {
+  const combinedError = loadError ?? limitsError;
+  if (combinedError && !settings && !queryLimits) {
     return (
-      <div className="px-6 py-5">
+      <div className="px-6 py-5" data-testid="search-settings-error">
         <div className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-4 flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-red-400 mt-0.5 shrink-0" />
+          <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
           <div className="flex-1 min-w-0">
-            <div className="text-[12.5px] font-medium text-red-400">Failed to load settings</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">{loadError.message}</div>
+            <div className="text-[12.5px] font-medium text-red-600 dark:text-red-400">Failed to load settings</div>
+            <div className="text-[11px] text-muted-foreground mt-0.5">{combinedError.message}</div>
             <Button
-              onClick={() => refetch()}
+              onClick={() => {
+                refetch();
+                refetchLimits();
+              }}
               variant="outline"
               size="sm"
-              className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-400"
+              className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-600 dark:text-red-400"
             >
               Try again
             </Button>
@@ -207,22 +218,12 @@ export function SearchSettings() {
   // ID factories for a11y
   const id = (suffix: string) => `${baseId}-${suffix}`;
 
-  // Per-priority resource state map
-  const priorityState: Record<Priority, {
-    exec: [number, (n: number) => void];
-    mem: [number, (n: number) => void];
-  }> = {
-    realtime: { exec: [realtimeMaxExecTime, setRealtimeMaxExecTime], mem: [realtimeMaxMemory, setRealtimeMaxMemory] },
-    interactive: { exec: [interactiveMaxExecTime, setInteractiveMaxExecTime], mem: [interactiveMaxMemory, setInteractiveMaxMemory] },
-    analytics: { exec: [analyticsMaxExecTime, setAnalyticsMaxExecTime], mem: [analyticsMaxMemory, setAnalyticsMaxMemory] },
-  };
-
   return (
     <div className="px-6 py-5 space-y-7">
       <div>
         <h1 className="text-[18px] font-semibold tracking-tight text-foreground">Search</h1>
         <p className="text-[11.5px] text-muted-foreground mt-0.5">
-          <Term id="admission-control">Admission control</Term>, query limits and resource limits
+          <Term id="admission-control">Admission control</Term> and query safety limits
         </p>
       </div>
 
@@ -232,171 +233,130 @@ export function SearchSettings() {
           Concurrency limits
         </div>
         <p className="text-[11.5px] text-muted-foreground mb-3 max-w-[720px]">
-          How many searches people can run at the same time. Detection rules are not limited.
+          How many searches people can run at the same time. Detection rules are not limited. Per-priority execution
+          time and memory budgets are configured at the search engine deployment layer.
         </p>
 
-        <div className="flex flex-col">
-          {[
-            {
-              key: 'global',
-              label: 'Global ad-hoc limit',
-              hint: 'Searches running at once across all users. (1–500)',
-              value: globalAdHocLimit,
-              onChange: setGlobalAdHocLimit,
-              min: 1,
-              max: 500,
-              suffix: '',
-            },
-            {
-              key: 'per-user',
-              label: 'Per-user limit',
-              hint: 'Searches one person can run at once. No more than the total. (1–50)',
-              value: perUserLimit,
-              onChange: setPerUserLimit,
-              min: 1,
-              max: 50,
-              suffix: '',
-            },
-            {
-              key: 'queue-depth',
-              label: 'Max queue depth',
-              hint: 'Searches that can wait in line. Past this, new ones are turned away. (10–1,000)',
-              value: maxQueueDepth,
-              onChange: setMaxQueueDepth,
-              min: 10,
-              max: 1000,
-              suffix: '',
-            },
-            {
-              key: 'queue-timeout',
-              label: 'Queue timeout',
-              hint: 'How long a search waits in line before it gives up. (10–600 sec)',
-              value: queueTimeoutSeconds,
-              onChange: setQueueTimeoutSeconds,
-              min: 10,
-              max: 600,
-              suffix: 'sec',
-            },
-          ].map((row) => {
-            const inputId = id(row.key);
-            const descId = id(`${row.key}-desc`);
-            return (
-              <div key={row.key} className="flex items-start justify-between gap-4 py-3 border-b border-border/60">
-                <div className="min-w-0 flex-1">
-                  <label htmlFor={inputId} className="text-[12.5px] font-medium text-foreground cursor-pointer">
-                    {row.label}
-                  </label>
-                  <div id={descId} className="text-[11px] text-muted-foreground mt-0.5">{row.hint}</div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <NumberInput
-                    id={inputId}
-                    value={row.value}
-                    onChange={row.onChange}
-                    min={row.min}
-                    max={row.max}
-                    aria-describedby={descId}
-                    className="h-8 text-center font-mono text-[12px]"
-                    style={{ width: numberInputWidth(row.max) }}
-                  />
-                  {row.suffix && (
-                    <span className="font-mono text-[10.5px] text-muted-foreground">{row.suffix}</span>
-                  )}
-                </div>
+        {loadError && !settings ? (
+          <div
+            className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-3 flex items-start gap-2.5"
+            data-testid="admission-load-error"
+          >
+            <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+            <div className="flex-1 min-w-0">
+              <div className="text-[12.5px] font-medium text-red-600 dark:text-red-400">
+                Failed to load admission settings
               </div>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* CLICKHOUSE RESOURCE LIMITS */}
-      <section>
-        <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1">
-          Resource budgets
-        </div>
-        <p className="text-[11.5px] text-muted-foreground mb-3 max-w-[720px]">
-          The most time and memory one search may use, by <Term id="priority-tier">priority tier</Term>.
-        </p>
-
-        <div className="flex flex-col">
-          <div className="grid grid-cols-[160px_1fr_1fr] gap-3 px-3 py-1.5 border-y border-border bg-card/50 text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">
-            <div>Priority</div>
-            <div>Max execution time</div>
-            <div>Max memory</div>
-          </div>
-          {PRIORITIES.map((p) => {
-            const { exec, mem } = priorityState[p.key];
-            const execId = id(`${p.key}-exec`);
-            const memId = id(`${p.key}-mem`);
-            const descId = id(`${p.key}-desc`);
-            return (
-              <div
-                key={p.key}
-                className="grid grid-cols-[160px_1fr_1fr] gap-3 items-center px-3 h-14 border-b border-border/60 hover:bg-foreground/[0.025] transition-colors"
+              <div className="text-[11px] text-muted-foreground mt-0.5">{loadError.message}</div>
+              <Button
+                onClick={() => refetch()}
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-600 dark:text-red-400"
               >
-                <div className="min-w-0">
-                  <div className="text-[12.5px] font-medium text-foreground">{p.label}</div>
-                  <div id={descId} className="text-[11px] text-muted-foreground mt-0.5">{p.hint}</div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <NumberInput
-                    id={execId}
-                    aria-label={`${p.label} max execution time`}
-                    aria-describedby={descId}
-                    value={exec[0]}
-                    onChange={exec[1]}
-                    min={p.execMin}
-                    max={p.execMax}
-                    className="h-8 w-[80px] text-center font-mono text-[12px]"
-                  />
-                  <span className="font-mono text-[10.5px] text-muted-foreground">sec</span>
-                  <span className="font-mono text-[10.5px] text-muted-foreground/70 ml-1">
-                    ({p.execMin}–{p.execMax.toLocaleString()})
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <NumberInput
-                    id={memId}
-                    aria-label={`${p.label} max memory`}
-                    aria-describedby={descId}
-                    value={mem[0]}
-                    onChange={mem[1]}
-                    min={p.memMin}
-                    max={p.memMax}
-                    className="h-8 w-[80px] text-center font-mono text-[12px]"
-                  />
-                  <span className="font-mono text-[10.5px] text-muted-foreground">GB</span>
-                  <span className="font-mono text-[10.5px] text-muted-foreground/70 ml-1">
-                    ({p.memMin}–{p.memMax})
-                  </span>
-                </div>
+                Retry
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-col">
+              {[
+                {
+                  key: 'global',
+                  label: 'Global ad-hoc limit',
+                  hint: 'Searches running at once across all users. (1–500)',
+                  value: globalAdHocLimit,
+                  onChange: setGlobalAdHocLimit,
+                  min: 1,
+                  max: 500,
+                  suffix: '',
+                },
+                {
+                  key: 'per-user',
+                  label: 'Per-user limit',
+                  hint: 'Searches one person can run at once. No more than the total. (1–50)',
+                  value: perUserLimit,
+                  onChange: setPerUserLimit,
+                  min: 1,
+                  max: 50,
+                  suffix: '',
+                },
+                {
+                  key: 'queue-depth',
+                  label: 'Max queue depth',
+                  hint: 'Searches that can wait in line. Past this, new ones are turned away. (10–1,000)',
+                  value: maxQueueDepth,
+                  onChange: setMaxQueueDepth,
+                  min: 10,
+                  max: 1000,
+                  suffix: '',
+                },
+                {
+                  key: 'queue-timeout',
+                  label: 'Queue timeout',
+                  hint: 'How long a search waits in line before it gives up. (10–600 sec)',
+                  value: queueTimeoutSeconds,
+                  onChange: setQueueTimeoutSeconds,
+                  min: 10,
+                  max: 600,
+                  suffix: 'sec',
+                },
+              ].map((row) => {
+                const inputId = id(row.key);
+                const descId = id(`${row.key}-desc`);
+                return (
+                  <div key={row.key} className="flex items-start justify-between gap-4 py-3 border-b border-border/60">
+                    <div className="min-w-0 flex-1">
+                      <label htmlFor={inputId} className="text-[12.5px] font-medium text-foreground cursor-pointer">
+                        {row.label}
+                      </label>
+                      <div id={descId} className="text-[11px] text-muted-foreground mt-0.5">{row.hint}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <NumberInput
+                        id={inputId}
+                        value={row.value}
+                        onChange={row.onChange}
+                        min={row.min}
+                        max={row.max}
+                        aria-describedby={descId}
+                        className="h-8 text-center font-mono text-[12px]"
+                        style={{ width: numberInputWidth(row.max) }}
+                      />
+                      {row.suffix && (
+                        <span className="font-mono text-[10.5px] text-muted-foreground">{row.suffix}</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {validationError && (
+              <div className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 mt-3">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="text-[11.5px] text-amber-600 dark:text-amber-400">{validationError}</span>
               </div>
-            );
-          })}
-        </div>
-      </section>
+            )}
 
-      {validationError && (
-        <div className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-1.5">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <span className="text-[11.5px] text-amber-400">{validationError}</span>
-        </div>
-      )}
-
-      <div className="flex justify-end items-center gap-2 pt-1">
-        {hasChanges && (
-          <span className="font-mono text-[10.5px] text-amber-400">Unsaved changes</span>
+            <div className="flex justify-end items-center gap-2 pt-3">
+              {hasChanges && (
+                <span className="font-mono text-[10.5px] text-amber-600 dark:text-amber-400">Unsaved changes</span>
+              )}
+              <Button
+                onClick={handleSave}
+                disabled={!hasChanges || saving || !!validationError}
+                size="sm"
+                className="h-7 text-[11.5px] px-2.5"
+              >
+                {saving ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
+                Save admission settings
+              </Button>
+            </div>
+          </>
         )}
-        <Button
-          onClick={handleSave}
-          disabled={!hasChanges || saving || !!validationError}
-          size="sm"
-          className="h-7 text-[11.5px] px-2.5"
-        >
-          {saving ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
-          Save admission settings
-        </Button>
-      </div>
+      </section>
 
       {/* QUERY SAFETY LIMITS */}
       <section className="pt-4 border-t border-border">
@@ -407,141 +367,172 @@ export function SearchSettings() {
           Limits on steps that use a lot of memory, so one search cannot run the server out of memory.
         </p>
 
-        <div className="flex flex-col">
-          {[
-            {
-              key: 'group-array',
-              label: 'Max array aggregation size',
-              hint: 'Most values kept per group by values() and list(). Extra values are cut. (100–1,000,000)',
-              value: maxGroupArraySize,
-              onChange: setMaxGroupArraySize,
-              min: 100,
-              max: 1000000,
-              suffix: 'elements',
-            },
-            {
-              key: 'mvexpand',
-              label: 'Max mvexpand rows',
-              hint: 'Most rows mvexpand can produce when the command sets no limit of its own. (1,000–10,000,000)',
-              value: maxMvexpandRows,
-              onChange: setMaxMvexpandRows,
-              min: 1000,
-              max: 10000000,
-              suffix: 'rows',
-            },
-            {
-              key: 'post-groups',
-              label: 'Max post-processing groups',
-              hint: 'Most groups stats, top and rare can build when they run outside the database. Extra groups are dropped. (10,000–10,000,000)',
-              value: maxPostProcessingGroups,
-              onChange: setMaxPostProcessingGroups,
-              min: 10000,
-              max: 10000000,
-              suffix: 'groups',
-            },
-            {
-              key: 'cache-rows',
-              label: 'Max streaming cache rows',
-              hint: 'Rows past this still show but are not kept in the cache. (1,000–1,000,000)',
-              value: maxStreamingCacheRows,
-              onChange: setMaxStreamingCacheRows,
-              min: 1000,
-              max: 1000000,
-              suffix: 'rows',
-            },
-          ].map((row) => {
-            const inputId = id(row.key);
-            const descId = id(`${row.key}-desc`);
-            return (
-              <div key={row.key} className="flex items-start justify-between gap-4 py-3 border-b border-border/60">
-                <div className="min-w-0 flex-1">
-                  <label htmlFor={inputId} className="text-[12.5px] font-medium text-foreground cursor-pointer">
-                    {row.label}
-                  </label>
-                  <div id={descId} className="text-[11px] text-muted-foreground mt-0.5">{row.hint}</div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <NumberInput
-                    id={inputId}
-                    value={row.value}
-                    onChange={row.onChange}
-                    min={row.min}
-                    max={row.max}
-                    aria-describedby={descId}
-                    className="h-8 text-center font-mono text-[12px]"
-                    style={{ width: numberInputWidth(row.max) }}
-                  />
-                  <span className="font-mono text-[10.5px] text-muted-foreground">{row.suffix}</span>
-                </div>
-              </div>
-            );
-          })}
-
-          <div className="flex items-center justify-between gap-4 py-3 border-b border-border/60">
-            <div className="min-w-0 flex-1">
-              <label htmlFor={id('block-cost')} className="text-[12.5px] font-medium text-foreground cursor-pointer">
-                Block queries with cost-analysis errors
-              </label>
-              <div className="text-[11px] text-muted-foreground mt-0.5">
-                Stop a search that the <Term id="cost-guard">cost check</Term> says is too expensive, instead of only warning. Best when many people share nano.
-              </div>
-            </div>
-            <Switch
-              id={id('block-cost')}
-              checked={blockOnCostErrors}
-              onCheckedChange={setBlockOnCostErrors}
-              className="h-4 w-7"
-            />
-          </div>
-
-          <div className="pt-3 pb-1">
-            <div className="text-[12.5px] font-medium text-foreground">Commands allowed in AI searches</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">
-              Searches written by AI (<EnterpriseTerm id="pivt">pivt</EnterpriseTerm>, the nano MCP and Desktop agents) cannot run these commands unless you allow them here. People's own searches are not affected.
-            </div>
-          </div>
-          {AI_RESTRICTED_COMMANDS.map((cmd) => (
-            <div
-              key={cmd.name}
-              className="flex items-center justify-between gap-4 py-2 border-b border-border/60"
-            >
-              <div className="min-w-0 flex-1">
-                <label
-                  htmlFor={id(`ai-cmd-${cmd.name}`)}
-                  className="font-mono text-[12px] text-foreground cursor-pointer"
-                >
-                  {cmd.label}
-                </label>
-                <div className="text-[11px] text-muted-foreground mt-0.5">{cmd.hint}</div>
-              </div>
-              <Switch
-                id={id(`ai-cmd-${cmd.name}`)}
-                checked={aiAllowedCommands.includes(cmd.name)}
-                onCheckedChange={(on) =>
-                  setAiAllowedCommands((current) =>
-                    on ? [...current.filter((n) => n !== cmd.name), cmd.name] : current.filter((n) => n !== cmd.name),
-                  )
-                }
-                className="h-4 w-7"
-              />
-            </div>
-          ))}
-        </div>
-
-        <div className="flex justify-end items-center gap-2 pt-4">
-          {hasLimitsChanges && (
-            <span className="font-mono text-[10.5px] text-amber-400">Unsaved changes</span>
-          )}
-          <Button
-            onClick={handleSaveLimits}
-            disabled={!hasLimitsChanges || savingLimits}
-            size="sm"
-            className="h-7 text-[11.5px] px-2.5"
+        {limitsError && !queryLimits ? (
+          <div
+            className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-3 flex items-start gap-2.5"
+            data-testid="query-limits-load-error"
           >
-            {savingLimits ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
-            Save query limits
-          </Button>
-        </div>
+            <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+            <div className="flex-1 min-w-0">
+              <div className="text-[12.5px] font-medium text-red-600 dark:text-red-400">
+                Failed to load query safety limits
+              </div>
+              <div className="text-[11px] text-muted-foreground mt-0.5">{limitsError.message}</div>
+              <Button
+                onClick={() => refetchLimits()}
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-600 dark:text-red-400"
+              >
+                Retry
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-col">
+              {[
+                {
+                  key: 'group-array',
+                  label: 'Max array aggregation size',
+                  hint: 'Most values kept per group by values() and list(). Extra values are cut. (100–1,000,000)',
+                  value: maxGroupArraySize,
+                  onChange: setMaxGroupArraySize,
+                  min: 100,
+                  max: 1000000,
+                  suffix: 'elements',
+                },
+                {
+                  key: 'mvexpand',
+                  label: 'Max mvexpand rows',
+                  hint: 'Most rows mvexpand can produce when the command sets no limit of its own. (1,000–10,000,000)',
+                  value: maxMvexpandRows,
+                  onChange: setMaxMvexpandRows,
+                  min: 1000,
+                  max: 10000000,
+                  suffix: 'rows',
+                },
+                {
+                  key: 'post-groups',
+                  label: 'Max post-processing groups',
+                  hint: 'Most groups stats, timechart, top and rare can build during post-processing. Extra groups are dropped. (10,000–10,000,000)',
+                  value: maxPostProcessingGroups,
+                  onChange: setMaxPostProcessingGroups,
+                  min: 10000,
+                  max: 10000000,
+                  suffix: 'groups',
+                },
+                {
+                  key: 'cache-rows',
+                  label: 'Max streaming cache rows',
+                  hint: 'Rows past this still show but are not kept in the cache. (1,000–1,000,000)',
+                  value: maxStreamingCacheRows,
+                  onChange: setMaxStreamingCacheRows,
+                  min: 1000,
+                  max: 1000000,
+                  suffix: 'rows',
+                },
+              ].map((row) => {
+                const inputId = id(row.key);
+                const descId = id(`${row.key}-desc`);
+                return (
+                  <div key={row.key} className="flex items-start justify-between gap-4 py-3 border-b border-border/60">
+                    <div className="min-w-0 flex-1">
+                      <label htmlFor={inputId} className="text-[12.5px] font-medium text-foreground cursor-pointer">
+                        {row.label}
+                      </label>
+                      <div id={descId} className="text-[11px] text-muted-foreground mt-0.5">{row.hint}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <NumberInput
+                        id={inputId}
+                        value={row.value}
+                        onChange={row.onChange}
+                        min={row.min}
+                        max={row.max}
+                        aria-describedby={descId}
+                        className="h-8 text-center font-mono text-[12px]"
+                        style={{ width: numberInputWidth(row.max) }}
+                      />
+                      <span className="font-mono text-[10.5px] text-muted-foreground">{row.suffix}</span>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div className="flex items-center justify-between gap-4 py-3 border-b border-border/60">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <label htmlFor={id('block-cost')} className="text-[12.5px] font-medium text-foreground cursor-pointer">
+                      Block queries with cost-analysis errors
+                    </label>
+                    <span className="font-mono text-[10px] uppercase tracking-[0.06em] px-1.5 py-0.5 rounded border border-border bg-muted text-muted-foreground">
+                      ClickHouse only
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                    Stop a search that the ClickHouse <Term id="cost-guard">cost check</Term> says is too expensive,
+                    instead of only warning. On nanostore, oversized queries escalate automatically via the pre-flight gate.
+                  </div>
+                </div>
+                <Switch
+                  id={id('block-cost')}
+                  checked={blockOnCostErrors}
+                  onCheckedChange={setBlockOnCostErrors}
+                  className="h-4 w-7"
+                />
+              </div>
+
+              <div className="pt-3 pb-1">
+                <div className="text-[12.5px] font-medium text-foreground">Commands allowed in AI searches</div>
+                <div className="text-[11px] text-muted-foreground mt-0.5">
+                  Searches written by AI (<EnterpriseTerm id="pivt">pivt</EnterpriseTerm>, the nano MCP and Desktop agents) cannot run these commands unless you allow them here. People's own searches are not affected.
+                </div>
+              </div>
+              {AI_RESTRICTED_COMMANDS.map((cmd) => (
+                <div
+                  key={cmd.name}
+                  className="flex items-center justify-between gap-4 py-2 border-b border-border/60"
+                >
+                  <div className="min-w-0 flex-1">
+                    <label
+                      htmlFor={id(`ai-cmd-${cmd.name}`)}
+                      className="font-mono text-[12px] text-foreground cursor-pointer"
+                    >
+                      {cmd.label}
+                    </label>
+                    <div className="text-[11px] text-muted-foreground mt-0.5">{cmd.hint}</div>
+                  </div>
+                  <Switch
+                    id={id(`ai-cmd-${cmd.name}`)}
+                    checked={aiAllowedCommands.includes(cmd.name)}
+                    onCheckedChange={(on) =>
+                      setAiAllowedCommands((current) =>
+                        on ? [...current.filter((n) => n !== cmd.name), cmd.name] : current.filter((n) => n !== cmd.name),
+                      )
+                    }
+                    className="h-4 w-7"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end items-center gap-2 pt-4">
+              {hasLimitsChanges && (
+                <span className="font-mono text-[10.5px] text-amber-600 dark:text-amber-400">Unsaved changes</span>
+              )}
+              <Button
+                onClick={handleSaveLimits}
+                disabled={!hasLimitsChanges || savingLimits}
+                size="sm"
+                className="h-7 text-[11.5px] px-2.5"
+              >
+                {savingLimits ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
+                Save query limits
+              </Button>
+            </div>
+          </>
+        )}
       </section>
     </div>
   );

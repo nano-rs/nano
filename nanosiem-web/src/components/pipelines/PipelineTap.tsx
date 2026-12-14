@@ -29,6 +29,7 @@ const ENDED: Record<string, string> = {
   max_events: 'event limit reached',
   max_bytes: 'byte limit reached',
   stream_closed: 'stream closed early',
+  partial_failure: 'partial capture (some ingest relays failed)',
 };
 
 function inputSummary(input: unknown): string {
@@ -77,14 +78,20 @@ export function PipelineTapPanel({
   const [title, fallback] = TAP_MESSAGES[state];
   const explanation = state === 'unavailable' ? (capabilities.tap.reason ?? tap.reason ?? fallback) : (tap.reason ?? fallback);
   const events = canTap ? tap.events : [];
+  const isSpoolTap = Boolean(tap.component?.startsWith('nano/spool:') || tap.component?.startsWith('nanostore:'));
+  const hasPartialFailure = tap.ended === 'partial_failure' || Boolean(tap.relayFailures && tap.relayFailures > 0);
   const progress = running && tap.seconds ? ((tap.seconds - (remaining ?? tap.seconds)) / tap.seconds) * 100 : 0;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="shrink-0 space-y-2 border-b border-border p-3">
         <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
           <span className="font-medium">{sourceName}</span>
-          <span className="font-mono text-[10px] text-muted-foreground">
-            {tap.component ? `tapped ${tap.component}` : 'pre-parse input · redacted · not stored'}
+          <span className="font-mono text-[10px] text-muted-foreground" data-testid="tap-source-label">
+            {isSpoolTap
+              ? `ingested events (${tap.component}) · redacted · not stored`
+              : tap.component
+                ? `tapped ${tap.component}`
+                : 'live events · redacted · not stored'}
           </span>
         </div>
         <div className="flex flex-wrap items-end gap-2">
@@ -127,15 +134,31 @@ export function PipelineTapPanel({
           </div>
         )}
         {!running && (
-          <PipelineNotice title={title} tone={state === 'failed' ? 'error' : state === 'busy' || state === 'unavailable' ? 'warning' : 'neutral'}>
-            {explanation}
+          <PipelineNotice
+            title={hasPartialFailure && state === 'completed' ? 'Tap completed with partial relay failure' : title}
+            tone={
+              state === 'failed'
+                ? 'error'
+                : state === 'busy' || state === 'unavailable' || hasPartialFailure
+                  ? 'warning'
+                  : 'neutral'
+            }
+          >
+            {hasPartialFailure
+              ? `${explanation} ${tap.relayFailures ? `${tap.relayFailures} ingest relay${tap.relayFailures === 1 ? '' : 's'} failed to respond.` : 'One or more ingest relays failed to respond.'}`
+              : explanation}
           </PipelineNotice>
         )}
         {state === 'completed' && (
           <div className="flex flex-wrap gap-3 font-mono text-[10.5px] text-muted-foreground">
             <span>{events.length} events</span>
             {tap.ended && <span>{ENDED[tap.ended] ?? tap.ended}</span>}
-            {!!tap.droppedOversize && <span className="text-warning">{tap.droppedOversize} skipped (over 64 KiB)</span>}
+            {!!tap.relayFailures && (
+              <span className="text-amber-600 dark:text-amber-400" data-testid="tap-relay-failures">
+                {tap.relayFailures} relay failure{tap.relayFailures === 1 ? '' : 's'}
+              </span>
+            )}
+            {!!tap.droppedOversize && <span className="text-amber-600 dark:text-amber-400">{tap.droppedOversize} skipped (over 64 KiB)</span>}
           </div>
         )}
       </div>

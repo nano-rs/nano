@@ -27,12 +27,13 @@ const ARTIFACT_BODY_LIMIT: usize = 12 * 1024 * 1024;
 /// every load so a rule mode change shows immediately.
 pub(crate) const MITRE_COVERAGE_CACHE_CONTROL: &str = "private, no-cache";
 
-/// Max size for an air-gap import bundle. The IPinfo-Lite enrichment payload is
-/// ~400MB uncompressed; the compressed `.tar.gz` is buffered before the
-/// streaming verify/parse, so the cap must comfortably exceed the 105MB upload
-/// limit. Enterprise-only — the import surface ships only in the enterprise edition.
+/// Max size for an air-gap import bundle (parser / rule / playbook archives).
+/// Matches the 64 MiB per-handler bundle caps plus 2 MiB of multipart framing
+/// headroom (large platform feed / IPinfo MMDB bundles use their own streaming
+/// `PLATFORM_FEED_IMPORT_BODY_LIMIT` route). Enterprise-only — the import
+/// surface ships only in the enterprise edition.
 #[cfg(feature = "enterprise")]
-const MAX_AIRGAP_BUNDLE_SIZE: usize = 1024 * 1024 * 1024;
+const MAX_AIRGAP_BUNDLE_SIZE: usize = 66 * 1024 * 1024;
 
 #[cfg(feature = "enterprise")]
 use crate::middleware::rate_limit::{
@@ -98,6 +99,10 @@ pub fn create_router(state: AppState) -> Router {
     // tokens on every request (fail-closed 503 on lookup error).
     .with_user_status_resolver(nanosiem_core::auth::UserStatusResolver::new(
         state.pool.clone(),
+    ))
+    // Mythos f010 review: API keys run in their owner's tenant scope on API routes too.
+    .with_owner_tenant_claims(Arc::new(
+        crate::middleware::auth::PgApiOwnerTenantClaims::new(state.pool.clone()),
     ));
 
     // Rate-limited login route
@@ -430,6 +435,19 @@ pub fn create_router(state: AppState) -> Router {
             "/api/internal/backup-status",
             post(handlers::backup_status::report_backup_status),
         )
+        // Automated ClickHouse -> nanostore cutover backfill handoff. Exempt
+        // from user-session auth (PUBLIC_ENDPOINTS), the IP allowlist and the
+        // backup mutation fence; the handler enforces X-Nano-Internal-Token
+        // against NANO_INTERNAL_CONTROL_TOKEN in constant time and 404s when
+        // unset. Every nginx edge also 404s /api/internal/*.
+        .route(
+            "/api/internal/storage-migration/start",
+            post(handlers::storage_migration::start_migration_internal),
+        )
+        .route(
+            "/api/internal/storage-migration/pause",
+            post(handlers::storage_migration::pause_migration_internal),
+        )
         // Setup endpoints (public - for first-run setup)
         .route("/api/setup/status", get(handlers::setup::get_setup_status))
         .route(
@@ -564,7 +582,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/audit", get(handlers::audit::query_audit_logs))
         .route(
             "/api/audit/export",
-            post(handlers::audit::export_audit_logs),
+            post(handlers::audit::export_audit_logs).layer(axum_middleware::from_fn_with_state(
+                state.pool.clone(),
+                export_rate_limit_middleware,
+            )),
         )
         // NOTE: Core search endpoints (/api/search, /api/search/sql, /api/search/explain,
         // /api/search/saved/*) moved to nanosiem-search service (port 3002) and are routed
@@ -652,6 +673,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/rules/{id}", delete(handlers::delete_detection))
         .route("/api/rules/{id}/pause", post(handlers::pause_detection))
         .route("/api/rules/{id}/resume", post(handlers::resume_detection))
+        .route(
+            "/api/detections/{id}/circuit-breaker/reset",
+            post(handlers::reset_detection_circuit_breaker),
+        )
         .route("/api/rules/{id}/test", post(handlers::test_detection))
         .route("/api/rules/{id}/promote", post(handlers::promote_detection))
         .route("/api/rules/{id}/demote", post(handlers::demote_detection))
@@ -700,6 +725,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/alerts", get(handlers::list_alerts))
         .route("/api/alerts/stream", get(handlers::stream_alerts))
         .route("/api/alerts/bulk", post(handlers::bulk_alerts))
+        .route("/api/alerts/assignees", get(handlers::list_alert_assignees))
         .route("/api/alerts/counts", get(handlers::alert_counts))
         .route("/api/alerts/velocity", get(handlers::alert_velocity))
         .route("/api/alerts/{id}", get(handlers::get_alert))
@@ -1305,6 +1331,13 @@ pub fn create_router(state: AppState) -> Router {
             "/api/log-sources/{id}/draft-status",
             get(handlers::log_sources::get_log_source_draft_status),
         )
+        // NAN-6107: slow-lane historical back-parse status, start, and cancel.
+        .route(
+            "/api/log-sources/{id}/backparse",
+            get(handlers::backparse_jobs::get_log_source_backparse)
+                .post(handlers::backparse_jobs::start_log_source_backparse)
+                .delete(handlers::backparse_jobs::cancel_log_source_backparse),
+        )
         // Nano Pipe (NAN-4919): authoring, sandboxed preview, samples.
         .route(
             "/api/log-sources/{id}/pipe-capabilities",
@@ -1341,6 +1374,18 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/source-configurations/types",
             get(handlers::source_configs::list_source_config_types),
+        )
+        // Non-destructive Cloud Pull connection test & live sample peek.
+        // Registered before `/{id}` so `test-pull` is never matched as a TypeIdParam.
+        .route(
+            "/api/source-configurations/test-pull",
+            post(handlers::source_configs::test_pull_source_config),
+        )
+        // D12: Cloud Pull replica ownership leases & runtime progress counters.
+        // Registered before `/{id}` so `cloud-pull` is never matched as a TypeIdParam.
+        .route(
+            "/api/source-configurations/cloud-pull/leases",
+            get(handlers::cloud_pull_leases::list_cloud_pull_leases),
         )
         .route(
             "/api/source-configurations/{id}",
@@ -2045,6 +2090,10 @@ pub fn create_router(state: AppState) -> Router {
                 "/api/settings/ai-providers/{provider}/discover-models",
                 post(handlers::discover_provider_models),
             )
+            .route(
+                "/api/settings/ai-providers/{provider}/harness-health",
+                get(handlers::get_cli_harness_health),
+            )
             // Agent model configuration
             .route(
                 "/api/settings/agent-models",
@@ -2136,6 +2185,15 @@ pub fn create_router(state: AppState) -> Router {
             "/api/settings/search/query-limits",
             put(handlers::update_search_query_limits),
         )
+        // nano/etch automatic parser self-healing settings (ON by default, toggleable)
+        .route(
+            "/api/settings/etch-auto-heal",
+            get(handlers::get_etch_auto_heal_settings),
+        )
+        .route(
+            "/api/settings/etch-auto-heal",
+            put(handlers::update_etch_auto_heal_settings),
+        )
         // Tier settings
         .route("/api/settings/tier", get(handlers::get_tier_status))
         .route("/api/settings/tier", put(handlers::set_tier))
@@ -2226,6 +2284,28 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/ingest-tokens/{credential_id}/revoke",
             post(handlers::ingest_tokens::revoke_ingest_token),
+        )
+        // Vector native (:6000) mTLS client certificate lifecycle (open + enterprise).
+        .route(
+            "/api/vector-native/status",
+            get(handlers::vector_mtls::get_vector_native_status),
+        )
+        .route(
+            "/api/vector-native/certs",
+            get(handlers::vector_mtls::list_vector_native_certs)
+                .post(handlers::vector_mtls::create_vector_native_cert),
+        )
+        .route(
+            "/api/vector-native/certs/{id}/renew",
+            post(handlers::vector_mtls::renew_vector_native_cert),
+        )
+        .route(
+            "/api/vector-native/certs/{id}/revoke",
+            post(handlers::vector_mtls::revoke_vector_native_cert),
+        )
+        .route(
+            "/api/vector-native/sync",
+            post(handlers::vector_mtls::sync_vector_native_certs),
         )
         // Lookup URL allowlist (NAN-5443)
         .route(
@@ -2412,7 +2492,12 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route(
             "/api/prevalence/export",
-            get(handlers::prevalence::export_prevalence),
+            get(handlers::prevalence::export_prevalence).layer(
+                axum_middleware::from_fn_with_state(
+                    state.pool.clone(),
+                    export_rate_limit_middleware,
+                ),
+            ),
         )
         .route(
             "/api/prevalence/scatter",
@@ -2613,6 +2698,80 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/parser-repositories/{id}/apply-all-upstream-updates",
             post(handlers::parser_repositories::apply_all_upstream_updates),
+        )
+        // Autonomous OCSF 1.10.0 Parser Forge (NAN-6021) — authenticated & RBAC-gated.
+        .route(
+            "/api/parsers/forge/profile",
+            post(handlers::parsers_forge::forge_profile),
+        )
+        .route(
+            "/api/parsers/forge/synth",
+            post(handlers::parsers_forge::forge_synth),
+        )
+        .route(
+            "/api/parsers/forge/validate",
+            post(handlers::parsers_forge::forge_validate),
+        )
+        .route(
+            "/api/parsers/forge/repair",
+            post(handlers::parsers_forge::forge_repair),
+        )
+        .route(
+            "/api/parsers/forge/status",
+            get(handlers::parsers_forge::forge_status),
+        )
+        .route(
+            "/api/parsers/forge/profiles",
+            get(handlers::parsers_forge::forge_list_profiles),
+        )
+        .route(
+            "/api/parsers/forge/profiles/sync",
+            post(handlers::parsers_forge::forge_sync_profiles),
+        )
+        .route(
+            "/api/parsers/forge/promote",
+            post(handlers::parsers_forge::forge_promote),
+        )
+        .route(
+            "/api/parsers/forge/{name}/revisions",
+            get(handlers::parsers_forge::forge_list_revisions),
+        )
+        .route(
+            "/api/parsers/forge/{name}/rollback",
+            post(handlers::parsers_forge::forge_rollback),
+        )
+        .route(
+            "/api/parsers/forge/{name}/status",
+            patch(handlers::parsers_forge::forge_update_status),
+        )
+        .route(
+            "/api/parsers/forge/{name}",
+            delete(handlers::parsers_forge::forge_delete),
+        )
+        // Zero-downtime ClickHouse -> nanostore background migration (NAN-6095)
+        .route(
+            "/api/admin/storage-migration/status",
+            get(handlers::storage_migration::get_migration_status),
+        )
+        .route(
+            "/api/admin/storage-migration/start",
+            post(handlers::storage_migration::start_migration),
+        )
+        .route(
+            "/api/admin/storage-migration/pause",
+            post(handlers::storage_migration::pause_migration),
+        )
+        .route(
+            "/api/admin/storage-migration/prioritize",
+            post(handlers::storage_migration::prioritize_migration_range),
+        )
+        .route(
+            "/api/admin/storage-migration/throttle",
+            post(handlers::storage_migration::update_migration_throttle),
+        )
+        .route(
+            "/api/admin/storage-migration/dismiss",
+            post(handlers::storage_migration::dismiss_migration_banner),
         );
 
     // Playbooks, their repository sync and Active Hunter share the playbook
@@ -2622,7 +2781,9 @@ pub fn create_router(state: AppState) -> Router {
         // NAN-5548: make the `hunt_escalation` webhook stream subscribable
         // (the open-core webhooks module's generic extension seam).
         nanosiem_core::hunts::handoff::register_webhook_stream();
-        app = app
+        // Carbon-18 P1-4: mount enterprise Playbooks, Active Hunter, and
+        // Playbook Repositories behind `licensed_surface_guard`.
+        licensed_app = licensed_app
             // NAN-474: rate-limited dry-resolve sub-router
             .merge(dry_resolve_routes)
             // Playbooks library
@@ -2758,6 +2919,10 @@ pub fn create_router(state: AppState) -> Router {
             .route("/api/hunts/runners", get(handlers::hunts::list_runners))
             .route("/api/hunts/runners", post(handlers::hunts::register_runner))
             .route(
+                "/api/hunts/runners/{id}/rebind-key",
+                post(handlers::hunts::rebind_runner_api_key),
+            )
+            .route(
                 "/api/hunts/runners/{id}/heartbeat",
                 post(handlers::hunts::runner_heartbeat),
             )
@@ -2769,6 +2934,12 @@ pub fn create_router(state: AppState) -> Router {
             .route(
                 "/api/hunts/runners/{id}/sweeps/{sweep_id}/renew",
                 post(handlers::hunts::renew_sweep_lease),
+            )
+            // Guarded nPL query proxy for headless CLI (`sdk`) and desktop runners
+            // with default process-exit noise filtering, watchdog, and cost telemetry.
+            .route(
+                "/api/hunts/runners/{id}/sweeps/{sweep_id}/query",
+                post(handlers::hunts::shim_query),
             )
             // The Antigravity sweep waiver (NAN-2264). `hunts:manage` on both
             // verbs — a runner cannot widen its own authority.
@@ -2846,6 +3017,10 @@ pub fn create_router(state: AppState) -> Router {
             .route(
                 "/api/hunts/escalations/{lead_id}/acknowledge",
                 post(handlers::hunts::acknowledge_escalation),
+            )
+            .route(
+                "/api/hunts/escalations/{lead_id}/eli5",
+                post(handlers::hunts::generate_escalation_eli5),
             )
             // NAN-5643: escalation scope and the held team / private queues.
             .route(
@@ -3171,6 +3346,11 @@ pub fn create_router(state: AppState) -> Router {
         )
         // NAN-5450: admin disk banner (settings:system).
         .route("/api/system/disk-alert", get(handlers::health::get_disk_alert))
+        // Proactive 85% capacity headroom report (admin-only, settings:system).
+        .route(
+            "/api/system/headroom",
+            get(handlers::system_health::get_system_headroom),
+        )
         // NAN-5204: automatic backup status (settings:system).
         .route(
             "/api/system/backup-status",
@@ -3202,8 +3382,14 @@ pub fn create_router(state: AppState) -> Router {
         // NAN-2064: rate-limited stored-credential GitHub probe
         .merge(detection_code_probe_routes)
         .route("/api/upload/history", get(handlers::get_upload_history))
-        // Lookup table endpoints
-        .route("/api/lookup-tables", post(handlers::create_lookup_table))
+        // Lookup table endpoints (POST creation is upload-rate-limited to prevent multipart spam)
+        .route(
+            "/api/lookup-tables",
+            post(handlers::create_lookup_table).layer(axum_middleware::from_fn_with_state(
+                (*rate_limit_state).clone(),
+                upload_rate_limit_middleware,
+            )),
+        )
         .route("/api/lookup-tables", get(handlers::list_lookup_tables))
         .route(
             "/api/lookup-tables/schema",
@@ -3536,7 +3722,8 @@ pub fn create_router(state: AppState) -> Router {
     // AI tuning reads the enterprise-only tuning tables.
     #[cfg(feature = "enterprise")]
     {
-        app = app
+        // Carbon-18 P1-4: mount enterprise AI Tuning behind `licensed_surface_guard`.
+        licensed_app = licensed_app
             // Tuning endpoints
             .route(
                 "/api/tuning/baselines/{rule_id}",
@@ -3827,6 +4014,10 @@ fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
             axum::http::header::HeaderName::from_static("x-request-id"),
             // NAN-5571: marks requests a pivt action made, for the audit log.
             axum::http::header::HeaderName::from_static("x-nano-origin"),
+        ])
+        .expose_headers([
+            // Fable P2-11: expose byte-budget pagination truncation hint to cross-origin UIs.
+            axum::http::header::HeaderName::from_static("x-nano-truncated"),
         ]);
 
     // Only allow wildcard CORS if explicitly configured with "*"
@@ -3871,4 +4062,71 @@ fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
     }
 
     cors
+}
+
+/// Per-principal sliding-window rate limiter for high-memory data export routes
+/// (`POST /api/audit/export`, `GET /api/prevalence/export`).
+///
+/// Uses the shared PostgreSQL `RateLimitRepository` keyed by API key ID or
+/// user ID (isolating API keys from their owner, matching `upload_bucket`).
+/// Defaults to 20 exports per 60 seconds per principal (overridable via
+/// `RATE_LIMIT_EXPORT_MAX` / `RATE_LIMIT_EXPORT_WINDOW_SECS`).
+async fn export_rate_limit_middleware(
+    axum::extract::State(pool): axum::extract::State<sqlx::PgPool>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::http::Response<axum::body::Body> {
+    let max_requests = std::env::var("RATE_LIMIT_EXPORT_MAX")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(20)
+        .max(1);
+    let window_secs = std::env::var("RATE_LIMIT_EXPORT_WINDOW_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60)
+        .max(1);
+
+    let (category, key) = match req.extensions().get::<crate::middleware::AuthContext>() {
+        Some(auth) if auth.is_api_key => (
+            "export_api_key",
+            auth.api_key_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| auth.user_id().to_string()),
+        ),
+        Some(auth) => ("export_user", auth.user_id().to_string()),
+        None => ("export_anon", "anonymous".to_string()),
+    };
+
+    let repo = nanosiem_core::db::repository::RateLimitRepository::new(pool);
+    match repo
+        .check_rate_limit(category, &key, window_secs as f64)
+        .await
+    {
+        Ok(tokens) if tokens as u32 >= max_requests => {
+            tracing::warn!(
+                category,
+                %key,
+                tokens,
+                limit = max_requests,
+                "Export rate limit exceeded"
+            );
+            let body = serde_json::json!({
+                "error": "Too many export requests. Please try again later.",
+                "retry_after_seconds": window_secs,
+            })
+            .to_string();
+            axum::http::Response::builder()
+                .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
+                .header("Content-Type", "application/json")
+                .header("Retry-After", window_secs.to_string())
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+        Ok(_) => next.run(req).await,
+        Err(e) => {
+            tracing::error!("Export rate limit check failed (allowing request): {}", e);
+            next.run(req).await
+        }
+    }
 }

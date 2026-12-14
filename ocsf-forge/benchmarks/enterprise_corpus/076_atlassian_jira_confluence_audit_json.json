@@ -1,0 +1,22 @@
+{
+  "id": "atlassian_jira_confluence_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Atlassian Jira Confluence",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Atlassian Jira Confluence [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"id\":\"atl-evt-0001\",\"type\":\"events\",\"attributes\":{\"time\":\"2026-11-28T14:22:01.112Z\",\"action\":\"user_added_to_group\",\"actor\":{\"id\":\"acc-01\",\"email\":\"alice@corp.example.com\",\"name\":\"Alice\"},\"location\":{\"ip\":\"203.0.113.10\",\"geo\":\"US\"},\"context\":[{\"type\":\"group\",\"attributes\":{\"name\":\"site-admins\"}}],\"container\":[{\"type\":\"product\",\"attributes\":{\"name\":\"jira\"}}]}}",
+    "{\"id\":\"atl-evt-0002\",\"type\":\"events\",\"attributes\":{\"time\":\"2026-11-28T14:22:05.224Z\",\"action\":\"space_permission_created\",\"actor\":{\"id\":\"acc-02\",\"email\":\"bob@corp.example.com\",\"name\":\"Bob\"},\"location\":{\"ip\":\"10.20.1.16\",\"geo\":\"US\"},\"context\":[{\"type\":\"space\",\"attributes\":{\"key\":\"SEC\",\"permission\":\"anonymous_view\"}}],\"container\":[{\"type\":\"product\",\"attributes\":{\"name\":\"confluence\"}}]}}",
+    "{\"id\":\"atl-evt-0003\",\"type\":\"events\",\"attributes\":{\"time\":\"2026-11-28T14:22:10.336Z\",\"action\":\"api_token_created\",\"actor\":{\"id\":\"acc-03\",\"email\":\"charlie@corp.example.com\",\"name\":\"Charlie\"},\"location\":{\"ip\":\"198.51.100.44\",\"geo\":\"US\"},\"context\":[{\"type\":\"token\",\"attributes\":{\"label\":\"jira-cli-export\"}}]}}",
+    "{\"id\":\"atl-evt-0004\",\"type\":\"events\",\"attributes\":{\"time\":\"2026-11-28T14:22:15.448Z\",\"action\":\"user_login_failed\",\"actor\":{\"id\":\"acc-05\",\"email\":\"eve@corp.example.com\",\"name\":\"Eve\"},\"location\":{\"ip\":\"203.0.113.77\",\"geo\":\"DE\"},\"context\":[{\"type\":\"auth\",\"attributes\":{\"reason\":\"INVALID_CREDENTIALS\"}}]}}",
+    "{\"id\":\"atl-evt-0005\",\"type\":\"events\",\"attributes\":{\"time\":\"2026-11-28T14:22:20.560Z\",\"action\":\"page_exported\",\"actor\":{\"id\":\"acc-05\",\"email\":\"eve@corp.example.com\",\"name\":\"Eve\"},\"location\":{\"ip\":\"203.0.113.77\",\"geo\":\"DE\"},\"context\":[{\"type\":\"page\",\"attributes\":{\"title\":\"Production Credentials Runbook\",\"format\":\"PDF\"}}],\"container\":[{\"type\":\"product\",\"attributes\":{\"name\":\"confluence\"}}]}}",
+    "{\"id\":\"atl-evt-0006\",\"type\":\"events\",\"attributes\":{\"time\":\"2026-11-28T14:22:25.672Z\",\"action\":\"project_permission_scheme_updated\",\"actor\":{\"id\":\"acc-01\",\"email\":\"alice@corp.example.com\",\"name\":\"Alice\"},\"location\":{\"ip\":\"203.0.113.10\",\"geo\":\"US\"},\"context\":[{\"type\":\"project\",\"attributes\":{\"key\":\"PAY\"}}],\"container\":[{\"type\":\"product\",\"attributes\":{\"name\":\"jira\"}}]}}"
+  ]
+}

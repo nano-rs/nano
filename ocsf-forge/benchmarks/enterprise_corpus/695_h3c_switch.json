@@ -1,0 +1,23 @@
+{
+  "id": "h3c_switch",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "H3C Comware Platform Switch",
+  "description": "Google SecOps [H3C_SWITCH] (SYSLOG) — H3C Comware Platform switch shell, SSH, 802.1X, and interface syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<189>Nov 15 13:00:01 h3c-sw01 %%10SHELL/5/SHELL_LOGIN(l): netops logged in from 10.10.2.30.",
+    "<188>Nov 15 13:00:29 h3c-sw01 %%10SSH/4/SSH_LOGIN_FAIL(l): Failed to log in from 198.51.100.88 via SSH for user admin.",
+    "<187>Nov 15 13:01:14 h3c-sw01 %%10IFNET/3/PHY_UPDOWN(l): Physical state on the interface GigabitEthernet1/0/12 changed to up.",
+    "<189>Nov 15 13:01:48 h3c-sw01 %%10DOT1X/6/DOT1X_LOGIN_SUCC(l): User jdoe passed 802.1X authentication on GigabitEthernet1/0/12.",
+    "<189>Nov 15 13:02:22 h3c-sw01 %%10SHELL/5/SHELL_CMD(l): -Line=vty0-IPAddr=10.10.2.30-User=netops; Command is display current-configuration.",
+    "<188>Nov 15 13:03:08 h3c-sw01 %%10ARP/4/ARP_RATE_LIMIT(l): ARP packet rate on GigabitEthernet1/0/20 exceeded threshold.",
+    "<189>Nov 15 13:03:45 h3c-sw01 %%10SHELL/5/SHELL_LOGOUT(l): netops logged out from 10.10.2.30."
+  ]
+}

@@ -14,6 +14,17 @@
 
 mod alerts;
 mod analysis;
+pub mod circuit_breaker;
+#[cfg(feature = "enterprise")]
+pub use circuit_breaker::PgStormRollupStore;
+pub use circuit_breaker::{
+    collect_alert_source_types, evaluate_storm_rollup_visibility, extract_alert_tenant_id,
+    resolve_alert_tenant_id, BreakerAdmission, BreakerTransition, BreakerTripReason,
+    CaseStormBreaker, CaseStormBreakerConfig, CaseStormDecision, CaseStormSnapshotEntry,
+    KeyedBreakerSnapshotEntry, KeyedRuleCircuitBreaker, RuleBreakerSnapshotEntry,
+    RuleBreakerState, RuleCircuitBreaker, RuleCircuitBreakerConfig, StormBreakerCaseGroupingHook,
+    StormRollupContext, StormRollupStore, StormRollupVisibilityDecision, StringRuleCircuitBreaker,
+};
 #[cfg(test)]
 mod cooldown_tests;
 mod execution;
@@ -269,6 +280,14 @@ pub struct DetectionService {
     /// same deny-all-restricted stamp the read side degrades to, instead of
     /// writing an empty (visible-to-everyone) stamp that can never be repaired.
     pub(super) source_scopes: crate::auth::source_scope_resolver::SourceScopeResolver,
+    /// NAN-6091 (Part B): per-rule auto-throttle circuit breaker for scheduled execution.
+    pub(super) rule_breaker: RuleCircuitBreaker,
+    /// NAN-6091 (Part B): per-(tenant, rule) rolling-window case storm roll-up breaker.
+    pub(super) case_storm_breaker: CaseStormBreaker,
+    /// Optional SystemHealth repository for publishing/resolving deduped breaker events.
+    pub(super) system_health: Option<crate::system_health::SystemHealthRepository>,
+    /// Optional explicit tenant context for multi-tenant case storm partitioning.
+    pub(super) default_tenant_id: Option<String>,
 }
 
 impl DetectionService {
@@ -346,11 +365,15 @@ impl DetectionService {
             score_calculator: ScoreCalculator::new().with_profile(profile.clone()),
             pg_pool: pg_pool.clone(),
             risk_weight_cache: Arc::new(RwLock::new(None)),
-            version_manager: RuleVersionManager::new(pg_pool),
+            version_manager: RuleVersionManager::new(pg_pool.clone()),
             case_grouping: Arc::new(NoopCaseGroupingHook),
             webhook_service: None,
             shadow_investigation: Arc::new(NoopShadowInvestigationHook),
             active_profile: profile,
+            rule_breaker: RuleCircuitBreaker::from_env(),
+            case_storm_breaker: CaseStormBreaker::from_env(),
+            system_health: Some(crate::system_health::SystemHealthRepository::new(pg_pool)),
+            default_tenant_id: None,
         }
     }
 
@@ -372,6 +395,20 @@ impl DetectionService {
         self.score_calculator = ScoreCalculator::new().with_profile(profile.clone());
         self.active_profile = profile;
         self
+    }
+
+    /// Replace the internal [`SearchService`] used by rule execution, historical
+    /// analysis, and meloD tuning/validation queries (e.g., so `nanostore` mode
+    /// inherits `NanoOcsfCoreSearchExecutor` instead of hitting dead ClickHouse).
+    pub fn with_search_service(mut self, search_service: SearchService) -> Self {
+        self.search_service = search_service;
+        self
+    }
+
+    /// Whether the internal [`SearchService`] is backed by a pluggable
+    /// [`crate::search::ExternalSearchExecutor`] (such as `NanoOcsfCoreSearchExecutor`).
+    pub fn has_external_search_executor(&self) -> bool {
+        self.search_service.has_external_executor()
     }
 
     /// Set the webhook service for alert notifications
@@ -459,5 +496,85 @@ impl DetectionService {
     pub fn with_max_matches_per_run(mut self, cap: usize) -> Self {
         self.config.max_matches_per_run = cap.max(1);
         self
+    }
+
+    /// Override the per-rule execution circuit breaker (NAN-6091).
+    pub fn with_rule_circuit_breaker(mut self, breaker: RuleCircuitBreaker) -> Self {
+        self.rule_breaker = breaker;
+        self
+    }
+
+    /// Override the rolling-window case storm roll-up breaker (NAN-6091).
+    pub fn with_case_storm_breaker(mut self, breaker: CaseStormBreaker) -> Self {
+        self.case_storm_breaker = breaker;
+        self
+    }
+
+    /// Attach an explicit [`crate::system_health::SystemHealthRepository`] for breaker notifications.
+    pub fn with_system_health(
+        mut self,
+        repo: crate::system_health::SystemHealthRepository,
+    ) -> Self {
+        self.system_health = Some(repo);
+        self
+    }
+
+    /// Detach [`crate::system_health::SystemHealthRepository`] so breaker events use tracing/metrics only.
+    pub fn without_system_health(mut self) -> Self {
+        self.system_health = None;
+        self
+    }
+
+    /// Set an explicit default tenant context for case storm breaker partitioning.
+    pub fn with_default_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        let trimmed = tenant_id.into().trim().to_string();
+        self.default_tenant_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Access the scheduled detection rule circuit breaker.
+    pub fn rule_circuit_breaker(&self) -> &RuleCircuitBreaker {
+        &self.rule_breaker
+    }
+
+    /// Access the rolling-window case storm roll-up breaker.
+    pub fn case_storm_breaker(&self) -> &CaseStormBreaker {
+        &self.case_storm_breaker
+    }
+
+    /// Snapshot of currently tracked/soft-paused rules for admin and health visibility.
+    pub fn circuit_breaker_snapshot(&self) -> Vec<RuleBreakerSnapshotEntry> {
+        self.rule_breaker.snapshot()
+    }
+
+    /// Manually resume a soft-paused detection rule and resolve its deduped `SystemHealth` event.
+    pub async fn resume_rule_circuit_breaker(&self, rule_id: Uuid) -> Option<RuleBreakerState> {
+        let previous = self.rule_breaker.resume_rule(rule_id);
+        if let Some(ref prev_state) = previous {
+            tracing::info!(
+                audit_event = circuit_breaker::AUDIT_RULE_BREAKER_RESUMED,
+                actor = "admin",
+                rule_id = %rule_id,
+                previous_state = ?prev_state,
+                "Detection rule circuit breaker manually resumed"
+            );
+            metrics::counter!(
+                "nanosiem_detection_circuit_breaker_recoveries_total",
+                "mode" => "manual"
+            )
+            .increment(1);
+            if let Some(ref health_repo) = self.system_health {
+                let dedup_key = circuit_breaker::rule_breaker_health_dedup_key(rule_id);
+                if let Err(err) = health_repo.resolve_by_dedup_key(&dedup_key).await {
+                    warn!(
+                        rule_id = %rule_id,
+                        dedup_key = %dedup_key,
+                        error = %err,
+                        "Failed to resolve SystemHealth event on manual rule circuit breaker resume"
+                    );
+                }
+            }
+        }
+        previous
     }
 }

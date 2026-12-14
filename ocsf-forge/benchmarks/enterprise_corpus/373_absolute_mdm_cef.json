@@ -1,0 +1,23 @@
+{
+  "id": "absolute_mdm_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Absolute Mobile Device Management",
+  "description": "Google SecOps [ABSOLUTE] (SYSLOG + CEF) — Absolute Mobile Device Management endpoint action SYSLOG+CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 abs-siem-01 CEF:0|Absolute Software|Absolute Platform|1.0|DEVICE_FREEZE|Device Freeze Requested|7|rt=Nov 28 2026 14:22:01 suser=secops_alice@example.com src=198.51.100.40 dhost=LAPTOP-LOST-07 cs1=abs-esn-991021 cs1Label=ESN act=Freeze outcome=Success msg=Remote device freeze issued",
+    "<132>Nov 28 14:22:07 abs-siem-01 CEF:0|Absolute Software|Absolute Platform|1.0|DEVICE_WIPE|Data Delete Executed|9|rt=Nov 28 2026 14:22:07 suser=secops_carol@example.com src=198.51.100.45 dhost=LAPTOP-STOLEN-02 cs1=abs-esn-991022 cs1Label=ESN act=Wipe outcome=Success msg=Remote data wipe confirmed",
+    "<134>Nov 28 14:22:13 abs-siem-01 CEF:0|Absolute Software|Absolute Platform|1.0|ENCRYPTION_STATUS|BitLocker Status Changed|6|rt=Nov 28 2026 14:22:13 suser=system src=10.20.2.21 dhost=LAPTOP-BOB02 cs1=abs-esn-991023 cs1Label=ESN act=PolicyCheck outcome=NonCompliant msg=Disk encryption suspended",
+    "<134>Nov 28 14:22:19 abs-siem-01 CEF:0|Absolute Software|Absolute Platform|1.0|GEOFENCE_ALERT|Device Exited Geofence|7|rt=Nov 28 2026 14:22:19 suser=dave@example.com src=203.0.113.55 dhost=LAPTOP-DAVE04 cs1=abs-esn-991024 cs1Label=ESN act=Alert outcome=Triggered msg=Endpoint exited authorized US region",
+    "<134>Nov 28 14:22:25 abs-siem-01 CEF:0|Absolute Software|Absolute Platform|1.0|APP_PERSISTENCE|Security Agent Repaired|5|rt=Nov 28 2026 14:22:25 suser=system src=10.20.1.18 dhost=LAPTOP-CAROL03 cs1=abs-esn-991025 cs1Label=ESN act=Heal outcome=Success msg=EDR agent automatically reinstalled",
+    "<134>Nov 28 14:22:31 abs-siem-01 CEF:0|Absolute Software|Absolute Platform|1.0|POLICY_ASSIGN|Policy Group Updated|4|rt=Nov 28 2026 14:22:31 suser=adm_alice@example.com src=10.20.0.40 dhost=LAPTOP-FRANK06 cs1=abs-esn-991026 cs1Label=ESN act=AssignPolicy outcome=Success msg=Moved to Executive Protection policy",
+    "<132>Nov 28 14:22:38 abs-siem-01 CEF:0|Absolute Software|Absolute Platform|1.0|DEVICE_UNFREEZE|Device Unfreeze Completed|5|rt=Nov 28 2026 14:22:38 suser=secops_grace@example.com src=10.20.0.42 dhost=LAPTOP-LOST-07 cs1=abs-esn-991021 cs1Label=ESN act=Unfreeze outcome=Success msg=Recovered device unlocked"
+  ]
+}

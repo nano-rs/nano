@@ -1,0 +1,22 @@
+{
+  "id": "box_shield_events_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Box Shield Events",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Box Shield Events [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "{\"event_id\":\"box-evt-0001\",\"event_type\":\"SHIELD_ALERT\",\"created_at\":\"2026-11-28T14:22:01-00:00\",\"created_by\":{\"id\":\"1005\",\"login\":\"eve@corp.example.com\",\"name\":\"Eve\"},\"ip_address\":\"203.0.113.77\",\"source\":{\"id\":\"f-9901\",\"type\":\"file\",\"name\":\"M&A_TermSheet_2026.pdf\"},\"additional_details\":{\"shield_alert\":{\"rule_category\":\"Anomalous Download\",\"priority\":\"High\",\"risk_score\":92,\"alert_summary\":\"User downloaded 412 files in 10 minutes\"}}}",
+    "{\"event_id\":\"box-evt-0002\",\"event_type\":\"SHIELD_ALERT\",\"created_at\":\"2026-11-28T14:22:05-00:00\",\"created_by\":{\"id\":\"1002\",\"login\":\"bob@corp.example.com\",\"name\":\"Bob\"},\"ip_address\":\"192.0.2.88\",\"source\":{\"id\":\"f-9902\",\"type\":\"file\",\"name\":\"invoice_macro.docm\"},\"additional_details\":{\"shield_alert\":{\"rule_category\":\"Malicious Content\",\"priority\":\"High\",\"risk_score\":96,\"alert_summary\":\"Malware detected on upload\"}}}",
+    "{\"event_id\":\"box-evt-0003\",\"event_type\":\"ITEM_SHARED_UPDATE\",\"created_at\":\"2026-11-28T14:22:10-00:00\",\"created_by\":{\"id\":\"1003\",\"login\":\"charlie@corp.example.com\",\"name\":\"Charlie\"},\"ip_address\":\"10.20.1.18\",\"source\":{\"id\":\"f-9903\",\"type\":\"file\",\"name\":\"Customer_Pricing.xlsx\",\"shared_link\":{\"access\":\"open\"}},\"additional_details\":{\"size\":184320}}",
+    "{\"event_id\":\"box-evt-0004\",\"event_type\":\"DOWNLOAD\",\"created_at\":\"2026-11-28T14:22:15-00:00\",\"created_by\":{\"id\":\"1001\",\"login\":\"alice@corp.example.com\",\"name\":\"Alice\"},\"ip_address\":\"203.0.113.15\",\"source\":{\"id\":\"f-9904\",\"type\":\"file\",\"name\":\"SOC2_Report_2026.pdf\"},\"additional_details\":{\"size\":2097152}}",
+    "{\"event_id\":\"box-evt-0005\",\"event_type\":\"SHIELD_ALERT\",\"created_at\":\"2026-11-28T14:22:20-00:00\",\"created_by\":{\"id\":\"1004\",\"login\":\"dave@corp.example.com\",\"name\":\"Dave\"},\"ip_address\":\"203.0.113.91\",\"source\":{\"id\":\"u-1004\",\"type\":\"user\",\"name\":\"Dave\"},\"additional_details\":{\"shield_alert\":{\"rule_category\":\"Suspicious Location\",\"priority\":\"Medium\",\"risk_score\":74,\"alert_summary\":\"Impossible travel between NYC and Singapore\"}}}",
+    "{\"event_id\":\"box-evt-0006\",\"event_type\":\"FAILED_LOGIN\",\"created_at\":\"2026-11-28T14:22:25-00:00\",\"created_by\":{\"id\":\"1005\",\"login\":\"eve@corp.example.com\",\"name\":\"Eve\"},\"ip_address\":\"203.0.113.199\",\"source\":{\"id\":\"u-1005\",\"type\":\"user\",\"name\":\"Eve\"},\"additional_details\":{\"reason\":\"invalid_credentials\"}}"
+  ]
+}

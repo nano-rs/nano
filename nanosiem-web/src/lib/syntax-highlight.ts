@@ -14,7 +14,6 @@ import {
   EVAL_FUNCTIONS_PATTERN,
   BOOLEAN_VALUES_PATTERN,
   ENRICHED_FIELDS_SET,
-  IOC_FIELDS_SET,
   COMPUTED_FIELDS_SET,
   FIELD_ALIASES_SET,
   COMPARISON_OPERATORS_SET,
@@ -34,8 +33,8 @@ export interface Token {
   value: string;
 }
 
-// Combined set for syntax highlighting (UDM + enriched + IOC + computed + aliases)
-const UDM_FIELD_NAMES = new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...IOC_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]);
+// Combined set for syntax highlighting (known + OCSF enriched + computed + aliases)
+const UDM_FIELD_NAMES = new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]);
 
 /**
  * Register additional field names for rendered code-block highlighting
@@ -167,8 +166,11 @@ export function tokenizeQuery(code: string): Token[] {
       continue;
     }
 
-    // Line comments //
-    const commentMatch = remaining.match(/^\/\/.*/);
+    // Line comments // — only at the start of input/line or after whitespace,
+    // so the `//` of an unquoted URL (`url=https://foo`) stays plain text.
+    const prevToken = tokens[tokens.length - 1];
+    const commentAllowed = !prevToken || /\s$/.test(prevToken.value);
+    const commentMatch = commentAllowed ? remaining.match(/^\/\/.*/) : null;
     if (commentMatch) {
       tokens.push({ type: 'comment', value: commentMatch[0] });
       remaining = remaining.slice(commentMatch[0].length);
@@ -207,8 +209,8 @@ export function tokenizeQuery(code: string): Token[] {
       continue;
     }
 
-    // Strings
-    const stringMatch = remaining.match(/^"[^"]*"/);
+    // Strings — double- or single-quoted.
+    const stringMatch = remaining.match(/^"[^"]*"|^'[^'\n]*'/);
     if (stringMatch) {
       tokens.push({ type: 'string', value: stringMatch[0] });
       remaining = remaining.slice(stringMatch[0].length);
@@ -434,11 +436,11 @@ export function QueryHighlight({ code, className }: { code: string; className?: 
     const querySection = yamlMatch[2];
 
     return React.createElement('span', { className }, [
-      React.createElement('span', { key: 'yaml-start', style: { color: '#6b7280' } }, '---'),
+      React.createElement('span', { key: 'yaml-start', style: { color: 'var(--syntax-comment)' } }, '---'),
       '\n',
       React.createElement(YamlHighlight, { key: 'yaml', code: yamlSection }),
       '\n',
-      React.createElement('span', { key: 'yaml-end', style: { color: '#6b7280' } }, '---'),
+      React.createElement('span', { key: 'yaml-end', style: { color: 'var(--syntax-comment)' } }, '---'),
       '\n',
       React.createElement(QueryTokensHighlight, { key: 'query', tokens: tokenizeQuery(querySection) }),
     ]);
@@ -761,7 +763,7 @@ export function highlightVrl(code: string): string {
  * Used for parser configurations in the editor view
  */
 export function highlightVrlWithLineNumbers(code: string): string {
-  if (!code) return '<span style="color:#6b7280"># No VRL code</span>';
+  if (!code) return '<span style="color:var(--syntax-comment)"># No VRL code</span>';
 
   const lines = code.split('\n');
   const lineCount = lines.length;

@@ -1,0 +1,24 @@
+{
+  "id": "net_suite",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Net Suite",
+  "description": "Google SecOps [NET_SUITE] (kv) — Oracle NetSuite login and application access bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    3002,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp=\"2026-11-15T18:35:01Z\" account=\"CORP_PROD_01\" user=\"finance_ops@corp.example\" role=\"Controller\" src_ip=\"10.14.12.18\" action=\"LOGIN\" uri=\"/app/login/nllogin.nl\" status=\"SUCCESS\" detail=\"2FA verified\" request_method=\"POST\"",
+    "timestamp=\"2026-11-15T18:35:29Z\" account=\"CORP_PROD_01\" user=\"ap_clerk@corp.example\" role=\"AP_Clerk\" src_ip=\"10.14.12.22\" action=\"EXPORT_REPORT\" uri=\"/app/reporting/reportrunner.nl\" status=\"SUCCESS\" detail=\"Vendor ledger exported\" request_method=\"GET\"",
+    "timestamp=\"2026-11-15T18:36:14Z\" account=\"CORP_PROD_01\" user=\"unknown@external.example\" role=\"None\" src_ip=\"198.51.100.91\" action=\"LOGIN\" uri=\"/app/login/nllogin.nl\" status=\"FAILURE\" detail=\"Invalid credentials\" request_method=\"POST\"",
+    "timestamp=\"2026-11-15T18:36:48Z\" account=\"CORP_PROD_01\" user=\"ns_admin@corp.example\" role=\"Administrator\" src_ip=\"10.10.2.40\" action=\"ROLE_UPDATE\" uri=\"/app/setup/role.nl\" status=\"SUCCESS\" detail=\"Updated permissions for Auditor\" request_method=\"POST\"",
+    "timestamp=\"2026-11-15T18:37:22Z\" account=\"CORP_PROD_01\" user=\"svc_erp_sync@corp.example\" role=\"Integration\" src_ip=\"10.20.4.12\" action=\"RESTLET_CALL\" uri=\"/app/site/hosting/restlet.nl\" status=\"SUCCESS\" detail=\"Journal sync completed\" request_method=\"POST\"",
+    "timestamp=\"2026-11-15T18:38:08Z\" account=\"CORP_PROD_01\" user=\"auditor@corp.example\" role=\"Auditor\" src_ip=\"10.14.12.30\" action=\"VIEW_RECORD\" uri=\"/app/accounting/transactions/vendbill.nl\" status=\"DENIED\" detail=\"Subsidiary restriction\" request_method=\"GET\"",
+    "timestamp=\"2026-11-15T18:38:45Z\" account=\"CORP_PROD_01\" user=\"finance_ops@corp.example\" role=\"Controller\" src_ip=\"10.14.12.18\" action=\"LOGOUT\" uri=\"/pages/logout.jsp\" status=\"SUCCESS\" detail=\"Session closed\" request_method=\"GET\""
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "netflow_otel",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "OpenTelemetry Netflow Receiver",
+  "description": "Google SecOps [NETFLOW_OTEL] (JSON) — OpenTelemetry NetFlow v9 / IPFIX receiver JSON flow records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T23:10:01Z\", \"exporter_ip\": \"10.1.0.1\", \"flow_type\": \"netflow_v9\", \"source\": {\"address\": \"10.14.2.21\", \"port\": 54102}, \"destination\": {\"address\": \"198.51.100.34\", \"port\": 443}, \"network\": {\"transport\": \"tcp\", \"bytes\": 18420, \"packets\": 24, \"direction\": \"egress\"}, \"input_snmp\": 12, \"output_snmp\": 24, \"tcp_flags\": 27, \"duration_ms\": 1420}",
+    "{\"timestamp\": \"2026-11-15T23:10:29Z\", \"exporter_ip\": \"10.1.0.1\", \"flow_type\": \"netflow_v9\", \"source\": {\"address\": \"10.14.3.19\", \"port\": 59011}, \"destination\": {\"address\": \"10.10.0.53\", \"port\": 53}, \"network\": {\"transport\": \"udp\", \"bytes\": 312, \"packets\": 2, \"direction\": \"internal\"}, \"input_snmp\": 12, \"output_snmp\": 24, \"tcp_flags\": 0, \"duration_ms\": 12}",
+    "{\"timestamp\": \"2026-11-15T23:11:14Z\", \"exporter_ip\": \"10.1.0.1\", \"flow_type\": \"netflow_v9\", \"source\": {\"address\": \"198.51.100.88\", \"port\": 49102}, \"destination\": {\"address\": \"203.0.113.10\", \"port\": 22}, \"network\": {\"transport\": \"tcp\", \"bytes\": 180, \"packets\": 3, \"direction\": \"ingress\"}, \"input_snmp\": 12, \"output_snmp\": 24, \"tcp_flags\": 2, \"duration_ms\": 3000}",
+    "{\"timestamp\": \"2026-11-15T23:11:48Z\", \"exporter_ip\": \"10.1.0.1\", \"flow_type\": \"netflow_v9\", \"source\": {\"address\": \"10.20.1.15\", \"port\": 52811}, \"destination\": {\"address\": \"10.20.5.10\", \"port\": 5432}, \"network\": {\"transport\": \"tcp\", \"bytes\": 48200, \"packets\": 56, \"direction\": \"internal\"}, \"input_snmp\": 12, \"output_snmp\": 24, \"tcp_flags\": 24, \"duration_ms\": 4810}",
+    "{\"timestamp\": \"2026-11-15T23:12:22Z\", \"exporter_ip\": \"10.1.0.1\", \"flow_type\": \"netflow_v9\", \"source\": {\"address\": \"10.14.6.32\", \"port\": 60211}, \"destination\": {\"address\": \"192.0.2.144\", \"port\": 8443}, \"network\": {\"transport\": \"tcp\", \"bytes\": 9420, \"packets\": 18, \"direction\": \"egress\"}, \"input_snmp\": 12, \"output_snmp\": 24, \"tcp_flags\": 27, \"duration_ms\": 6200}",
+    "{\"timestamp\": \"2026-11-15T23:13:08Z\", \"exporter_ip\": \"10.1.0.1\", \"flow_type\": \"netflow_v9\", \"source\": {\"address\": \"10.14.5.14\", \"port\": 51400}, \"destination\": {\"address\": \"198.51.100.70\", \"port\": 443}, \"network\": {\"transport\": \"tcp\", \"bytes\": 28410, \"packets\": 34, \"direction\": \"egress\"}, \"input_snmp\": 12, \"output_snmp\": 24, \"tcp_flags\": 27, \"duration_ms\": 2150}",
+    "{\"timestamp\": \"2026-11-15T23:13:45Z\", \"exporter_ip\": \"10.1.0.1\", \"flow_type\": \"netflow_v9\", \"source\": {\"address\": \"10.14.8.22\", \"port\": 55410}, \"destination\": {\"address\": \"198.51.100.123\", \"port\": 123}, \"network\": {\"transport\": \"udp\", \"bytes\": 96, \"packets\": 2, \"direction\": \"egress\"}, \"input_snmp\": 12, \"output_snmp\": 24, \"tcp_flags\": 0, \"duration_ms\": 18}"
+  ]
+}

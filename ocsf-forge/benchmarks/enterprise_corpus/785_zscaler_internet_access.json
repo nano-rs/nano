@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_internet_access",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Zscaler Internet Access Audit Logs",
+  "description": "Google SecOps [ZSCALER_INTERNET_ACCESS] (JSON) — Zscaler Internet Access (ZIA) admin audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3004,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"time\": \"2026-11-15T20:10:01Z\", \"recordid\": \"zia-aud-91020\", \"action\": \"UPDATE\", \"category\": \"URL Filtering\", \"subcategory\": \"Policy\", \"resource\": \"Corp-Default-Web-Policy\", \"adminid\": \"secadmin@corp.example\", \"clientip\": \"10.10.2.80\", \"interface\": \"UI\", \"result\": \"SUCCESS\"}",
+    "{\"time\": \"2026-11-15T20:10:29Z\", \"recordid\": \"zia-aud-91021\", \"action\": \"CREATE\", \"category\": \"Firewall\", \"subcategory\": \"Rule\", \"resource\": \"Block-Outbound-Quic-HighRisk\", \"adminid\": \"secadmin@corp.example\", \"clientip\": \"10.10.2.80\", \"interface\": \"API\", \"result\": \"SUCCESS\"}",
+    "{\"time\": \"2026-11-15T20:11:14Z\", \"recordid\": \"zia-aud-91022\", \"action\": \"LOGIN\", \"category\": \"Administration\", \"subcategory\": \"Session\", \"resource\": \"ZIA Admin Portal\", \"adminid\": \"netops@corp.example\", \"clientip\": \"10.10.2.30\", \"interface\": \"UI\", \"result\": \"SUCCESS\"}",
+    "{\"time\": \"2026-11-15T20:11:48Z\", \"recordid\": \"zia-aud-91023\", \"action\": \"ACTIVATE\", \"category\": \"Administration\", \"subcategory\": \"Activation\", \"resource\": \"Pending Configuration Changes\", \"adminid\": \"secadmin@corp.example\", \"clientip\": \"10.10.2.80\", \"interface\": \"UI\", \"result\": \"SUCCESS\"}",
+    "{\"time\": \"2026-11-15T20:12:22Z\", \"recordid\": \"zia-aud-91024\", \"action\": \"UPDATE\", \"category\": \"SSL Inspection\", \"subcategory\": \"Rule\", \"resource\": \"Bypass-Finance-Domains\", \"adminid\": \"secops@corp.example\", \"clientip\": \"10.10.2.42\", \"interface\": \"UI\", \"result\": \"SUCCESS\"}",
+    "{\"time\": \"2026-11-15T20:13:08Z\", \"recordid\": \"zia-aud-91025\", \"action\": \"DELETE\", \"category\": \"Locations\", \"subcategory\": \"VPN Credentials\", \"resource\": \"old-branch@corp.example\", \"adminid\": \"netops@corp.example\", \"clientip\": \"10.10.2.30\", \"interface\": \"API\", \"result\": \"SUCCESS\"}",
+    "{\"time\": \"2026-11-15T20:13:45Z\", \"recordid\": \"zia-aud-91026\", \"action\": \"LOGIN_FAILED\", \"category\": \"Administration\", \"subcategory\": \"Session\", \"resource\": \"ZIA Admin Portal\", \"adminid\": \"unknown@corp.example\", \"clientip\": \"198.51.100.91\", \"interface\": \"UI\", \"result\": \"FAILURE\"}"
+  ]
+}

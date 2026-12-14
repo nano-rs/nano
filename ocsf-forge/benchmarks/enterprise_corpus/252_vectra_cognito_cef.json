@@ -1,0 +1,22 @@
+{
+  "id": "vectra_cognito_cef",
+  "category": "ids_ips_ndr",
+  "vendor": "Vectra Cognito CEF",
+  "description": "Enterprise ids ips ndr telemetry (CEF) for Vectra Cognito CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 vectra-brain-01 CEF:0|Vectra Networks|X Series|8.4|Hidden HTTPS Tunnel|Command & Control|8|rt=1795875721000 dvchost=vectra-brain-01.corp.example.com shost=wks-eve.corp.example.com src=10.20.8.41 dst=203.0.113.199 dpt=443 proto=TCP cs1Label=ThreatScore cs1=88 cs2Label=CertaintyScore cs2=91 cat=COMMAND & CONTROL",
+    "<132>Nov 28 14:22:05 vectra-brain-01 CEF:0|Vectra Networks|X Series|8.4|SMB Brute-Force|Lateral Movement|9|rt=1795875725000 dvchost=vectra-brain-01.corp.example.com shost=wks-diana.corp.example.com src=10.20.5.33 dst=10.20.9.5 dpt=445 proto=TCP cs1Label=ThreatScore cs1=92 cs2Label=CertaintyScore cs2=85 cat=LATERAL MOVEMENT",
+    "<132>Nov 28 14:22:10 vectra-brain-01 CEF:0|Vectra Networks|X Series|8.4|Data Smuggler|Exfiltration|8|rt=1795875730000 dvchost=vectra-brain-01.corp.example.com shost=wks-bob.corp.example.com src=10.20.1.16 dst=203.0.113.88 dpt=443 proto=TCP cs1Label=ThreatScore cs1=82 cs2Label=CertaintyScore cs2=79 cat=EXFILTRATION",
+    "<132>Nov 28 14:22:15 vectra-brain-01 CEF:0|Vectra Networks|X Series|8.4|Port Sweep|Reconnaissance|6|rt=1795875735000 dvchost=vectra-brain-01.corp.example.com shost=unknown src=203.0.113.77 dst=198.51.100.10 dpt=22 proto=TCP cs1Label=ThreatScore cs1=60 cs2Label=CertaintyScore cs2=88 cat=RECONNAISSANCE",
+    "<132>Nov 28 14:22:20 vectra-brain-01 CEF:0|Vectra Networks|X Series|8.4|Kerberos Brute-Force|Lateral Movement|9|rt=1795875740000 dvchost=vectra-brain-01.corp.example.com shost=wks-diana.corp.example.com src=10.20.5.33 dst=10.20.0.10 dpt=88 proto=TCP cs1Label=ThreatScore cs1=90 cs2Label=CertaintyScore cs2=94 cat=LATERAL MOVEMENT",
+    "<132>Nov 28 14:22:25 vectra-brain-01 CEF:0|Vectra Networks|X Series|8.4|Suspicious LDAP Query|Reconnaissance|7|rt=1795875745000 dvchost=vectra-brain-01.corp.example.com shost=wks-eve.corp.example.com src=10.20.8.41 dst=10.20.0.10 dpt=389 proto=TCP cs1Label=ThreatScore cs1=71 cs2Label=CertaintyScore cs2=82 cat=RECONNAISSANCE"
+  ]
+}

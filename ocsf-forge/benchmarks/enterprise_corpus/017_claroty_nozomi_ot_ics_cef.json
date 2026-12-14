@@ -1,0 +1,22 @@
+{
+  "id": "claroty_nozomi_ot_ics_cef",
+  "category": "databases_storage_ot",
+  "vendor": "Claroty Nozomi OT",
+  "description": "Enterprise databases storage ot telemetry (CEF) for Claroty Nozomi OT [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 claroty-ctd-01 CEF:0|Claroty|CTD|4.5|OT_MODBUS_WRITE|Unauthorized Modbus Write Multiple Registers|9|rt=1795875721000 src=10.20.50.10 spt=51422 dst=10.20.60.20 dpt=502 proto=TCP shost=eng-ws-01.ot.example.com dhost=plc-turbine-01.ot.example.com app=Modbus cs1Label=Site cs1=Plant-East cs2Label=PurdueLevel cs2=Level1 act=alert",
+    "<132>Nov 28 14:22:05 claroty-ctd-01 CEF:0|Claroty|CTD|4.5|OT_S7_STOP_CPU|Siemens S7comm PLC Stop CPU Command|10|rt=1795875725000 src=10.20.50.15 spt=52110 dst=10.20.60.21 dpt=102 proto=TCP shost=hmi-02.ot.example.com dhost=plc-siemens-02.ot.example.com app=S7comm cs1Label=Site cs1=Plant-East cs2Label=PurdueLevel cs2=Level1 act=alert",
+    "<132>Nov 28 14:22:10 nozomi-grd-01 CEF:0|Nozomi Networks|Guardian|24.1|OT_DNP3_COLD_RESTART|DNP3 Cold Restart Command Detected|9|rt=1795875730000 src=10.20.50.22 spt=48112 dst=10.20.60.30 dpt=20000 proto=TCP shost=scada-01.ot.example.com dhost=rtu-substation-04.ot.example.com app=DNP3 cs1Label=Zone cs1=Substation-North act=alert",
+    "<132>Nov 28 14:22:15 nozomi-grd-01 CEF:0|Nozomi Networks|Guardian|24.1|OT_NEW_ASSET|Rogue Device Connected to OT Network|7|rt=1795875735000 src=10.20.60.99 dst=10.20.60.1 proto=TCP smac=de:ad:be:ef:11:22 app=OPC-UA cs1Label=Zone cs1=Assembly-Line-2 act=alert",
+    "<132>Nov 28 14:22:20 claroty-ctd-01 CEF:0|Claroty|CTD|4.5|OT_FIRMWARE_DOWNLOAD|Unexpected PLC Logic Download|9|rt=1795875740000 src=10.20.50.10 spt=53100 dst=10.20.60.22 dpt=44818 proto=TCP shost=eng-ws-01.ot.example.com dhost=plc-rockwell-03.ot.example.com app=EtherNet/IP cs1Label=Site cs1=Plant-East cs2Label=PurdueLevel cs2=Level1 act=alert",
+    "<132>Nov 28 14:22:25 nozomi-grd-01 CEF:0|Nozomi Networks|Guardian|24.1|OT_BACNET_REINIT|BACnet Reinitialize Device Command|8|rt=1795875745000 src=10.20.50.30 spt=47808 dst=10.20.60.40 dpt=47808 proto=UDP shost=bms-01.ot.example.com dhost=hvac-ctrl-01.ot.example.com app=BACnet cs1Label=Zone cs1=Facility-HVAC act=alert"
+  ]
+}

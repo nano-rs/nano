@@ -1,0 +1,26 @@
+{
+  "id": "dell_emc_nas",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Dell EMC Isilon NAS",
+  "description": "Google SecOps [DELL_EMC_NAS] (SYSLOG) — Dell EMC Isilon / PowerScale OneFS syslog SMB/NFS protocol file audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    4006,
+    4010
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "file.path"
+  ],
+  "samples": [
+    "<134>Nov 18 10:05:19 isilon-node01.corp.internal isi_audit_d[2190]: 2026-11-18T10:05:19Z | SMB | 10.24.2.66 | CORP\\k.wilson | S-1-5-21-1001-2002-3003-4112 | OPEN | SUCCESS | /ifs/corp/finance/q4_forecast.xlsx | Zone=System | Node=isilon-node01",
+    "<134>Nov 18 10:13:44 isilon-node01.corp.internal isi_audit_d[2190]: 2026-11-18T10:13:44Z | SMB | 10.20.4.41 | CORP\\m.chen | S-1-5-21-1001-2002-3003-4209 | WRITE | SUCCESS | /ifs/corp/engineering/firmware_v3.bin | Zone=System | Node=isilon-node01",
+    "<134>Nov 18 10:22:09 isilon-node01.corp.internal isi_audit_d[2190]: 2026-11-18T10:22:09Z | SMB | 10.22.3.18 | CORP\\s.davis | S-1-5-21-1001-2002-3003-4315 | DELETE | SUCCESS | /ifs/corp/hr/old_resumes_2024.zip | Zone=System | Node=isilon-node01",
+    "<134>Nov 18 10:30:51 isilon-node01.corp.internal isi_audit_d[2190]: 2026-11-18T10:30:51Z | SMB | 10.26.4.88 | CORP\\temp_user | S-1-5-21-1001-2002-3003-4490 | OPEN | STATUS_ACCESS_DENIED | /ifs/corp/executive/board_minutes.pdf | Zone=System | Node=isilon-node01",
+    "<134>Nov 18 10:39:18 isilon-node01.corp.internal isi_audit_d[2190]: 2026-11-18T10:39:18Z | NFS | 10.31.4.14 | svc_etl | UID:1042 | CREATE | SUCCESS | /ifs/corp/datalake/staging/batch_20261118.csv | Zone=System | Node=isilon-node01",
+    "<134>Nov 18 10:47:44 isilon-node01.corp.internal isi_audit_d[2190]: 2026-11-18T10:47:44Z | SMB | 10.24.4.88 | CORP\\t.walker | S-1-5-21-1001-2002-3003-4511 | RENAME | SUCCESS | /ifs/corp/finance/ledger.xlsx.locked | Zone=System | Node=isilon-node01",
+    "<134>Nov 18 10:56:22 isilon-node01.corp.internal isi_audit_d[2190]: 2026-11-18T10:56:22Z | SMB | 10.10.2.18 | CORP\\sec_admin | S-1-5-21-1001-2002-3003-4001 | SET_SECURITY | SUCCESS | /ifs/corp/legal/contracts | Zone=System | Node=isilon-node01"
+  ]
+}

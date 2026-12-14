@@ -1,0 +1,22 @@
+{
+  "id": "microsoft_o365_exchange_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Microsoft O365 Exchange",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Microsoft O365 Exchange [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"CreationTime\":\"2026-11-28T14:22:01Z\",\"Id\":\"ex-0001\",\"Operation\":\"New-InboxRule\",\"OrganizationId\":\"org-1111\",\"RecordType\":1,\"ResultStatus\":\"True\",\"UserId\":\"eve@corp.example.com\",\"ClientIP\":\"203.0.113.77:51422\",\"Workload\":\"Exchange\",\"ClientInfoString\":\"Client=OWA;Action=ViaProxy\",\"Parameters\":[{\"Name\":\"Name\",\"Value\":\"HideInvoices\"},{\"Name\":\"DeleteMessage\",\"Value\":\"True\"},{\"Name\":\"SubjectContainsWords\",\"Value\":\"Invoice;Wire\"}]}",
+    "{\"CreationTime\":\"2026-11-28T14:22:06Z\",\"Id\":\"ex-0002\",\"Operation\":\"MailItemsAccessed\",\"OrganizationId\":\"org-1111\",\"RecordType\":50,\"ResultStatus\":\"Succeeded\",\"UserId\":\"alice@corp.example.com\",\"ClientIP\":\"203.0.113.10\",\"Workload\":\"Exchange\",\"ClientInfoString\":\"Client=REST;Client=RESTSystem;;\",\"Folders\":[{\"Path\":\"\\\\Inbox\",\"FolderItems\":[{\"InternetMessageId\":\"<inv001@vendor.example.org>\",\"SizeInBytes\":18420}]}]}",
+    "{\"CreationTime\":\"2026-11-28T14:22:11Z\",\"Id\":\"ex-0003\",\"Operation\":\"Send\",\"OrganizationId\":\"org-1111\",\"RecordType\":2,\"ResultStatus\":\"Succeeded\",\"UserId\":\"dave@corp.example.com\",\"ClientIP\":\"203.0.113.55\",\"Workload\":\"Exchange\",\"ClientInfoString\":\"Client=MSExchangeRPC\",\"Item\":{\"Subject\":\"Architecture Design Review\",\"InternetMessageId\":\"<out004@corp.example.com>\"}}",
+    "{\"CreationTime\":\"2026-11-28T14:22:16Z\",\"Id\":\"ex-0004\",\"Operation\":\"Add-MailboxPermission\",\"OrganizationId\":\"org-1111\",\"RecordType\":1,\"ResultStatus\":\"True\",\"UserId\":\"secadmin@corp.example.com\",\"ClientIP\":\"10.20.0.5:54120\",\"Workload\":\"Exchange\",\"Parameters\":[{\"Name\":\"Identity\",\"Value\":\"finance@corp.example.com\"},{\"Name\":\"User\",\"Value\":\"alice@corp.example.com\"},{\"Name\":\"AccessRights\",\"Value\":\"FullAccess\"}]}",
+    "{\"CreationTime\":\"2026-11-28T14:22:21Z\",\"Id\":\"ex-0005\",\"Operation\":\"Set-Mailbox\",\"OrganizationId\":\"org-1111\",\"RecordType\":1,\"ResultStatus\":\"True\",\"UserId\":\"eve@corp.example.com\",\"ClientIP\":\"203.0.113.77:51428\",\"Workload\":\"Exchange\",\"Parameters\":[{\"Name\":\"Identity\",\"Value\":\"eve@corp.example.com\"},{\"Name\":\"ForwardingSmtpAddress\",\"Value\":\"smtp:exfil@drop.example.net\"}]}",
+    "{\"CreationTime\":\"2026-11-28T14:22:26Z\",\"Id\":\"ex-0006\",\"Operation\":\"SoftDelete\",\"OrganizationId\":\"org-1111\",\"RecordType\":2,\"ResultStatus\":\"Succeeded\",\"UserId\":\"bob@corp.example.com\",\"ClientIP\":\"203.0.113.44\",\"Workload\":\"Exchange\",\"ClientInfoString\":\"Client=OWA\",\"AffectedItems\":[{\"Subject\":\"URGENT Password Reset\",\"InternetMessageId\":\"<ph002@phish.example.org>\"}]}"
+  ]
+}

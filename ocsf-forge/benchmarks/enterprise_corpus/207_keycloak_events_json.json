@@ -1,0 +1,23 @@
+{
+  "id": "keycloak_events_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Keycloak Events JSON",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Keycloak Events JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"time\":1795875721120,\"type\":\"LOGIN\",\"realmId\":\"corp\",\"clientId\":\"portal-web\",\"userId\":\"kc-u-1001\",\"sessionId\":\"kc-s-9001\",\"ipAddress\":\"203.0.113.10\",\"details\":{\"username\":\"alice@corp.example.com\",\"auth_method\":\"openid-connect\",\"auth_type\":\"code\",\"redirect_uri\":\"https://portal.example.com/callback\"}}",
+    "{\"time\":1795875725230,\"type\":\"LOGIN_ERROR\",\"realmId\":\"corp\",\"clientId\":\"portal-web\",\"userId\":\"kc-u-1002\",\"sessionId\":\"\",\"ipAddress\":\"192.0.2.88\",\"error\":\"invalid_user_credentials\",\"details\":{\"username\":\"bob@corp.example.com\",\"auth_method\":\"openid-connect\",\"auth_type\":\"code\"}}",
+    "{\"time\":1795875730340,\"type\":\"CODE_TO_TOKEN\",\"realmId\":\"corp\",\"clientId\":\"portal-web\",\"userId\":\"kc-u-1001\",\"sessionId\":\"kc-s-9001\",\"ipAddress\":\"203.0.113.10\",\"details\":{\"username\":\"alice@corp.example.com\",\"grant_type\":\"authorization_code\",\"token_id\":\"tok-0001\"}}",
+    "{\"time\":1795875735450,\"type\":\"LOGIN_ERROR\",\"realmId\":\"corp\",\"clientId\":\"admin-cli\",\"userId\":\"\",\"sessionId\":\"\",\"ipAddress\":\"203.0.113.77\",\"error\":\"user_not_found\",\"details\":{\"username\":\"root\",\"auth_method\":\"openid-connect\",\"auth_type\":\"direct_grant\"}}",
+    "{\"time\":1795875740560,\"type\":\"UPDATE_PASSWORD\",\"realmId\":\"corp\",\"clientId\":\"account-console\",\"userId\":\"kc-u-1003\",\"sessionId\":\"kc-s-9003\",\"ipAddress\":\"10.20.1.18\",\"details\":{\"username\":\"charlie@corp.example.com\",\"auth_method\":\"openid-connect\"}}",
+    "{\"time\":1795875745670,\"type\":\"LOGIN\",\"realmId\":\"corp\",\"clientId\":\"gitlab-sso\",\"userId\":\"kc-u-1006\",\"sessionId\":\"kc-s-9006\",\"ipAddress\":\"203.0.113.120\",\"details\":{\"username\":\"frank@corp.example.com\",\"auth_method\":\"saml\",\"redirect_uri\":\"https://git.corp.example.com/users/auth/saml/callback\"}}",
+    "{\"time\":1795875750780,\"type\":\"LOGOUT\",\"realmId\":\"corp\",\"clientId\":\"portal-web\",\"userId\":\"kc-u-1001\",\"sessionId\":\"kc-s-9001\",\"ipAddress\":\"203.0.113.10\",\"details\":{\"username\":\"alice@corp.example.com\",\"redirect_uri\":\"https://portal.example.com/\"}}"
+  ]
+}

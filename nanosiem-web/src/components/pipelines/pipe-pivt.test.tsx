@@ -19,7 +19,10 @@ import {
   type PivtPipeSnapshot,
 } from '@/hooks/use-pipe-pivt-bridge';
 
-vi.mock('@/contexts/PageContext', () => ({ usePageContext: () => ({ pageKey: 'pipelines' }) }));
+vi.mock('@/contexts/PageContext', () => ({
+  usePageContext: () => ({ pageKey: 'pipelines', hereCard: null, setHereCard: () => {} }),
+  useHereCardOverride: () => {},
+}));
 
 import { PipelineEditor } from './PipelineEditor';
 import { pipePivtUnavailableReason } from './usePipePivt';

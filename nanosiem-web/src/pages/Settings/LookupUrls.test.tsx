@@ -120,3 +120,19 @@ test('search errors from the allowlist are recognized for the Settings link', ()
   expect(isLookupAllowlistRefusal('Syntax error near |')).toBe(false);
   expect(isLookupAllowlistRefusal(undefined)).toBe(false);
 });
+
+test('guards against adding duplicate normalized domains', async () => {
+  mock.get.mockResolvedValue(settings({ domains: ['feeds.example.com'] }));
+  renderPage();
+  await screen.findByText('feeds.example.com');
+  fireEvent.change(screen.getByLabelText('Host to allow'), { target: { value: ' *.FEEDS.EXAMPLE.COM. ' } });
+  fireEvent.click(screen.getByText('Add host'));
+  expect(mock.update).not.toHaveBeenCalled();
+  expect(mock.toast).toHaveBeenCalledWith(
+    expect.objectContaining({
+      title: 'Already listed',
+      description: expect.stringContaining('feeds.example.com is already in the allowlist'),
+      variant: 'destructive',
+    }),
+  );
+});

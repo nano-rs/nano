@@ -1,0 +1,23 @@
+{
+  "id": "freeipa_389ds_ldap_syslog",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Freeipa 389ds LDAP",
+  "description": "Enterprise identity sso pam directory telemetry (Syslog prose) for Freeipa 389ds LDAP [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ipa-01.corp.example.com ns-slapd[1402]: [28/Nov/2026:14:22:01.112000 +0000] conn=4182 fd=64 slot=64 SSL connection from 10.20.1.15 to 10.20.0.12",
+    "<134>Nov 28 14:22:01 ipa-01.corp.example.com ns-slapd[1402]: [28/Nov/2026:14:22:01.125000 +0000] conn=4182 op=1 BIND dn=\"uid=alice,cn=users,cn=accounts,dc=corp,dc=example,dc=com\" method=128 version=3",
+    "<134>Nov 28 14:22:01 ipa-01.corp.example.com ns-slapd[1402]: [28/Nov/2026:14:22:01.130000 +0000] conn=4182 op=1 RESULT err=0 tag=97 nentries=0 wtime=0.001 dn=\"uid=alice,cn=users,cn=accounts,dc=corp,dc=example,dc=com\"",
+    "<132>Nov 28 14:22:05 ipa-01.corp.example.com ns-slapd[1402]: [28/Nov/2026:14:22:05.224000 +0000] conn=4183 op=1 BIND dn=\"uid=admin,cn=users,cn=accounts,dc=corp,dc=example,dc=com\" method=128 version=3",
+    "<132>Nov 28 14:22:05 ipa-01.corp.example.com ns-slapd[1402]: [28/Nov/2026:14:22:05.230000 +0000] conn=4183 op=1 RESULT err=49 tag=97 nentries=0 wtime=0.002 notes=U",
+    "<134>Nov 28 14:22:10 ipa-01.corp.example.com ns-slapd[1402]: [28/Nov/2026:14:22:10.336000 +0000] conn=4184 op=2 SRCH base=\"cn=users,cn=accounts,dc=corp,dc=example,dc=com\" scope=2 filter=\"(memberOf=cn=admins,cn=groups,cn=accounts,dc=corp,dc=example,dc=com)\" attrs=\"uid mail\"",
+    "<134>Nov 28 14:22:15 ipa-01.corp.example.com ns-slapd[1402]: [28/Nov/2026:14:22:15.448000 +0000] conn=4185 op=3 MOD dn=\"cn=admins,cn=groups,cn=accounts,dc=corp,dc=example,dc=com\" result=0"
+  ]
+}

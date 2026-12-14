@@ -1,0 +1,24 @@
+{
+  "id": "imperva_attack_analytics",
+  "category": "gsec_w5_cdn_edge",
+  "vendor": "Imperva Attack Analytics",
+  "description": "Google SecOps [IMPERVA_ATTACK_ANALYTICS] (KV) — Imperva Attack Analytics SIEM key-value incident events",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2004,
+    2005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "event_type=AttackAnalytics timestamp=2026-11-12T08:14:22Z account_id=149281 incident_id=AA-2026-881201 attack_name=\"SQL Injection Campaign\" severity=CRITICAL domain=api.acme.example action=Blocked attack_vector=SQLi client_ip=198.51.100.14 country=US asn=64512 total_events=4281 blocked_events=4281 target_url=/v2/search tool=\"sqlmap/1.8\"",
+    "event_type=AttackAnalytics timestamp=2026-11-14T11:37:05Z account_id=149281 incident_id=AA-2026-881202 attack_name=\"Credential Stuffing Wave\" severity=HIGH domain=api.acme.example action=Blocked attack_vector=AccountTakeover client_ip=203.0.113.27 country=US asn=64512 total_events=18420 blocked_events=18420 target_url=/v2/auth/login tool=\"SentryMBA\"",
+    "event_type=AttackAnalytics timestamp=2026-11-15T14:22:41Z account_id=149281 incident_id=AA-2026-881203 attack_name=\"API Scraping Burst\" severity=MEDIUM domain=api.acme.example action=Blocked attack_vector=BotAbuse client_ip=192.0.2.45 country=US asn=64512 total_events=9120 blocked_events=9120 target_url=/v2/catalog tool=\"python-httpx/0.27\"",
+    "event_type=AttackAnalytics timestamp=2026-11-17T16:48:19Z account_id=149281 incident_id=AA-2026-881204 attack_name=\"Remote Code Execution Probe\" severity=CRITICAL domain=api.acme.example action=Blocked attack_vector=RCE client_ip=198.51.100.88 country=US asn=64512 total_events=312 blocked_events=312 target_url=/cgi-bin/exec tool=\"nuclei/3.3\"",
+    "event_type=AttackAnalytics timestamp=2026-11-19T09:05:33Z account_id=149281 incident_id=AA-2026-881205 attack_name=\"Cross-Site Scripting Flood\" severity=HIGH domain=api.acme.example action=Blocked attack_vector=XSS client_ip=203.0.113.104 country=US asn=64512 total_events=1420 blocked_events=1420 target_url=/comments/post tool=\"dalfox/2.9\"",
+    "event_type=AttackAnalytics timestamp=2026-11-21T19:51:12Z account_id=149281 incident_id=AA-2026-881206 attack_name=\"DDoS Application Layer Flood\" severity=CRITICAL domain=api.acme.example action=Mitigated attack_vector=DDoS client_ip=192.0.2.163 country=US asn=64512 total_events=248000 blocked_events=248000 target_url=/ tool=\"CustomHTTPFlood\"",
+    "event_type=AttackAnalytics timestamp=2026-11-24T22:18:47Z account_id=149281 incident_id=AA-2026-881207 attack_name=\"Path Traversal Enumeration\" severity=MEDIUM domain=api.acme.example action=Blocked attack_vector=LFI client_ip=198.51.100.219 country=US asn=64512 total_events=684 blocked_events=684 target_url=/assets/download tool=\"ffuf/2.1\""
+  ]
+}

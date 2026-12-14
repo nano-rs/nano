@@ -1,0 +1,24 @@
+{
+  "id": "openssh",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "OpenSSH",
+  "description": "Google SecOps [OPENSSH] (SYSLOG) — OpenSSH daemon (sshd) RFC3164 authentication and session syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<38>Nov 15 16:00:05 bastion01.corp.internal sshd[18420]: Accepted publickey for a.morgan from 192.0.2.14 port 53218 ssh2: ED25519 SHA256:SynthKeyFp001Example",
+    "<38>Nov 16 16:13:18 bastion01.corp.internal sshd[18421]: Failed password for b.patel from 192.0.2.131 port 48912 ssh2",
+    "<38>Nov 17 16:26:31 bastion01.corp.internal sshd[18422]: Accepted password for c.rivera from 10.15.8.21 port 60144 ssh2",
+    "<38>Nov 18 16:39:44 bastion01.corp.internal sshd[18423]: Invalid user admin_root from 192.0.2.149 port 41209",
+    "<38>Nov 19 16:52:57 bastion01.corp.internal sshd[18424]: Connection closed by authenticating user e.vance 192.0.2.162 port 55102 [preauth]",
+    "<38>Nov 15 16:06:11 bastion01.corp.internal sshd[18425]: Accepted keyboard-interactive/pam for f.okonkwo from 10.28.4.19 port 51920 ssh2",
+    "<38>Nov 16 16:19:24 bastion01.corp.internal sshd[18426]: Disconnected from user g.chen 10.30.1.22 port 58411"
+  ]
+}

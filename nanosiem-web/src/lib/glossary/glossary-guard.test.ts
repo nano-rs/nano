@@ -34,7 +34,30 @@ const ENTERPRISE_BASELINE = join(SRC, 'enterprise', 'lib', 'glossary', 'glossary
 const isEnterpriseRow = (row: string) => row.startsWith('enterprise/');
 
 /** `path::termId` pairs that are fine without a Term, each with a reason. */
-const ALLOWLIST: Record<string, string> = {};
+const ALLOWLIST: Record<string, string> = {
+  'components/add-data/QuickConnectFlow.tsx::vrl':
+    'Finish in VRL editor label sits inside an action button; keep action buttons cleanly clickable without inline Term helpers.',
+  'components/repositories/RepoPreview.tsx::rule-drift':
+    'DRIFT badge sits inside the Diff tab trigger; keep tabs cleanly clickable without inline Term helpers.',
+  'components/search/TimelineVisualization.tsx::rarity':
+    'Rarity label sits inside a TabsTrigger; keep tabs cleanly clickable without inline Term helpers.',
+  'pages/IngestCredentials.tsx::hec':
+    'HEC sits inside an InfoTip tooltip body; keep non-interactive tooltips free of nested interactive Term popovers.',
+  'pages/IngestCredentials.tsx::otlp':
+    'OTLP sits inside an InfoTip tooltip body; keep non-interactive tooltips free of nested interactive Term popovers.',
+  'pages/ParserRepositories.tsx::ocsf':
+    'OCSF Forge label sits inside a role="tab" trigger; keep tabs cleanly clickable without inline Term helpers.',
+  'pages/RuleRepositories.tsx::push-target':
+    'Push targets label sits inside a header action button; keep action buttons cleanly clickable.',
+  'pages/Rules.tsx::retro-hunt':
+    'Retro-hunt label sits inside a header navigation button; keep action buttons cleanly clickable.',
+  'pages/Search.tsx::rarity':
+    'Rarity filter pill sits inside a compact dismissible button; keep action buttons cleanly clickable without nested interactive Term popovers.',
+  'pages/Search.tsx::saved-query':
+    'Saved queries label sits inside a compact search toolbar chip button; keep toolbar buttons cleanly clickable.',
+  'pages/Search.tsx::tail':
+    'tail -f label sits inside a compact search toolbar chip button; keep toolbar buttons cleanly clickable.',
+};
 
 const SKIP_DIRS = new Set(['__tests__', 'node_modules']);
 const SKIP_PREFIXES = ['components/ui/', 'lib/glossary/'];

@@ -1,0 +1,22 @@
+{
+  "id": "netapp_ontap_ems_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Netapp Ontap Ems",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Netapp Ontap Ems [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "{\"index\":900101,\"time\":\"2026-11-28T14:22:01+00:00\",\"node\":{\"name\":\"ontap-node-01\"},\"source\":\"mgwd\",\"svm\":\"svm-finance\",\"message\":{\"name\":\"security.anti_ransomware.suspect\",\"severity\":\"alert\"},\"log_message\":\"security.anti_ransomware.suspect: Suspected ransomware activity on volume vol_finance (high extension change rate) from client 10.20.5.33\",\"client_ip\":\"10.20.5.33\",\"user\":\"CORP\\\\eve\"}",
+    "{\"index\":900102,\"time\":\"2026-11-28T14:22:05+00:00\",\"node\":{\"name\":\"ontap-node-01\"},\"source\":\"mgwd\",\"svm\":\"svm-finance\",\"message\":{\"name\":\"wafl.snap.delete\",\"severity\":\"notice\"},\"log_message\":\"wafl.snap.delete: Snapshot daily.2026-11-27 deleted on volume vol_finance by user alice\",\"client_ip\":\"10.20.0.15\",\"user\":\"alice\"}",
+    "{\"index\":900103,\"time\":\"2026-11-28T14:22:10+00:00\",\"node\":{\"name\":\"ontap-node-02\"},\"source\":\"secd\",\"svm\":\"svm-corp\",\"message\":{\"name\":\"secd.cifsAuth.problem\",\"severity\":\"error\"},\"log_message\":\"secd.cifsAuth.problem: CIFS authentication failed for user CORP\\\\eve from client 10.20.5.33\",\"client_ip\":\"10.20.5.33\",\"user\":\"CORP\\\\eve\"}",
+    "{\"index\":900104,\"time\":\"2026-11-28T14:22:15+00:00\",\"node\":{\"name\":\"ontap-node-01\"},\"source\":\"mgwd\",\"svm\":\"cluster-admin\",\"message\":{\"name\":\"security.invalid.login\",\"severity\":\"error\"},\"log_message\":\"security.invalid.login: Failed SSH login for user admin from 203.0.113.77\",\"client_ip\":\"203.0.113.77\",\"user\":\"admin\"}",
+    "{\"index\":900105,\"time\":\"2026-11-28T14:22:20+00:00\",\"node\":{\"name\":\"ontap-node-02\"},\"source\":\"mgwd\",\"svm\":\"svm-corp\",\"message\":{\"name\":\"nfs.export.policy.modified\",\"severity\":\"notice\"},\"log_message\":\"nfs.export.policy.modified: Export policy prod-nfs modified by bob from 10.20.0.18\",\"client_ip\":\"10.20.0.18\",\"user\":\"bob\"}",
+    "{\"index\":900106,\"time\":\"2026-11-28T14:22:25+00:00\",\"node\":{\"name\":\"ontap-node-01\"},\"source\":\"mgwd\",\"svm\":\"svm-finance\",\"message\":{\"name\":\"security.tamperproof.blocked\",\"severity\":\"alert\"},\"log_message\":\"security.tamperproof.blocked: Blocked attempt to delete tamperproof snapshot on vol_finance by eve\",\"client_ip\":\"10.20.5.33\",\"user\":\"eve\"}"
+  ]
+}

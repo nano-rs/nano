@@ -1,0 +1,23 @@
+{
+  "id": "sap_webdisp",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "SAP Webdispatcher",
+  "description": "Google SecOps [SAP_WEBDISP] (SYSLOG) — SAP Web Dispatcher HTTP reverse-proxy access syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:01 sap-wd01.corp.internal sapwebdisp: [15/Nov/2026:19:00:01 +0000] 10.14.15.20 - - \"GET /sap/bc/gui/sap/its/webgui HTTP/1.1\" 200 28410 14200 backend=10.20.8.10:8000",
+    "<134>Nov 15 19:00:29 sap-wd01.corp.internal sapwebdisp: [15/Nov/2026:19:00:29 +0000] 10.14.15.24 - - \"POST /sap/opu/odata/sap/API_SALES_ORDER HTTP/1.1\" 201 4820 28100 backend=10.20.8.10:8000",
+    "<134>Nov 15 19:01:14 sap-wd01.corp.internal sapwebdisp: [15/Nov/2026:19:01:14 +0000] 198.51.100.91 - - \"GET /sap/bc/webdynpro/sap/admin HTTP/1.1\" 403 512 1200 backend=10.20.8.10:8000",
+    "<134>Nov 15 19:01:48 sap-wd01.corp.internal sapwebdisp: [15/Nov/2026:19:01:48 +0000] 10.14.15.31 - - \"GET /sap/bc/ui5_ui5/ui2/ushell/shells/abap/FioriLaunchpad.html HTTP/1.1\" 200 94200 32100 backend=10.20.8.11:8000",
+    "<134>Nov 15 19:02:22 sap-wd01.corp.internal sapwebdisp: [15/Nov/2026:19:02:22 +0000] 10.14.15.18 - - \"POST /sap/bc/soap/rfc HTTP/1.1\" 200 14280 18400 backend=10.20.8.11:8000",
+    "<134>Nov 15 19:03:08 sap-wd01.corp.internal sapwebdisp: [15/Nov/2026:19:03:08 +0000] 192.0.2.74 - - \"GET /sap/public/icman HTTP/1.1\" 401 480 900 backend=10.20.8.10:8000",
+    "<134>Nov 15 19:03:45 sap-wd01.corp.internal sapwebdisp: [15/Nov/2026:19:03:45 +0000] 10.14.15.42 - - \"GET /sap/bc/ping HTTP/1.1\" 200 128 800 backend=10.20.8.10:8000"
+  ]
+}

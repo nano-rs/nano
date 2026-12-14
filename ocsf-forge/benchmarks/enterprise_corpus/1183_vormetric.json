@@ -1,0 +1,26 @@
+{
+  "id": "vormetric",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Thales Vormetric",
+  "description": "Google SecOps [VORMETRIC] (SYSLOG, SYSLOG+JSON) — Thales Vormetric Transparent Encryption (CTE) access enforcement syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    2006,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 21:00:05 dsm01.corp.internal Vormetric: 2026-11-15T21:00:05Z CG2542I: [CTE] Policy=PCI_GuardPoint Host=db-prod01.corp.internal User=a.morgan Process=/usr/bin/oracle File=/var/lib/oradata/cards.dbf Action=READ Effect=PERMITTED SrcIP=10.28.4.19",
+    "<134>Nov 16 21:08:18 dsm01.corp.internal Vormetric: 2026-11-16T21:08:18Z CG2543W: [CTE] Policy=PCI_GuardPoint Host=db-prod01.corp.internal User=b.patel Process=/bin/cat File=/var/lib/oradata/cards.dbf Action=READ Effect=DENIED SrcIP=10.30.1.22",
+    "<134>Nov 17 21:16:31 dsm01.corp.internal Vormetric: 2026-11-17T21:16:31Z CG2542I: [CTE] Policy=HR_PII_Guard Host=app-hr01.corp.internal User=c.rivera Process=/usr/bin/java File=/data/hr/ssn_vault.enc Action=WRITE Effect=PERMITTED SrcIP=10.34.2.55",
+    "<134>Nov 18 21:24:44 dsm01.corp.internal Vormetric: 2026-11-18T21:24:44Z CG2543W: [CTE] Policy=HR_PII_Guard Host=app-hr01.corp.internal User=d.kim Process=/usr/bin/scp File=/data/hr/ssn_vault.enc Action=READ Effect=DENIED SrcIP=10.40.8.23",
+    "<134>Nov 19 21:32:57 dsm01.corp.internal Vormetric: 2026-11-19T21:32:57Z CG2542I: [CTE] Policy=Backup_Vault Host=backup01.corp.internal User=e.vance Process=/usr/sbin/tar File=/mnt/vault/daily_20261115.tar Action=WRITE Effect=PERMITTED SrcIP=10.44.2.18",
+    "<134>Nov 15 21:40:11 dsm01.corp.internal Vormetric: 2026-11-15T21:40:11Z CG2544I: [CTE] Policy=DSM_Admin Host=dsm01.corp.internal User=f.okonkwo Process=/opt/vormetric/cli File=/policy/PCI_GuardPoint Action=POLICY_UPDATE Effect=PERMITTED SrcIP=10.50.2.14",
+    "<134>Nov 16 21:48:24 dsm01.corp.internal Vormetric: 2026-11-16T21:48:24Z CG2543W: [CTE] Policy=FIN_Keys_Guard Host=fin-app02.corp.internal User=g.chen Process=/usr/bin/python3 File=/opt/fin/keys/keystore.jks Action=READ Effect=DENIED SrcIP=10.60.4.12"
+  ]
+}

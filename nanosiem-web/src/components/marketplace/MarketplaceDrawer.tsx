@@ -71,6 +71,7 @@ export function MarketplaceDrawer({
   const { toast } = useToast();
   const { hasPermission } = useAuth();
   const canPreview = hasPermission('enrichments:configure');
+  const canViewConnections = hasPermission('log_sources:view');
   // Collector connections (`/api/integrations/*`) and the sandbox preview
   // (`POST /api/marketplace/catalog/{slug}/preview`) exist only in enterprise
   // builds, behind the same `customEnrichment` capability the catalog uses to
@@ -112,6 +113,8 @@ export function MarketplaceDrawer({
   const [updating, setUpdating] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [uninstallOpen, setUninstallOpen] = useState(false);
+  const [uninstalling, setUninstalling] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [checkingDelete, setCheckingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -125,13 +128,31 @@ export function MarketplaceDrawer({
     setPristineCredentials({});
     setShowSecrets({});
     setCredsDirty(false);
+    setUninstallOpen(false);
     setDeleteOpen(false);
-    setTab(initialTab === 'connections' && !sandboxAvailable ? 'config' : initialTab);
+    setTab(initialTab === 'connections' && (!sandboxAvailable || !canViewConnections) ? 'config' : initialTab);
     api.marketplace.getCatalogEntry(slug)
-      .then(loaded => setEntry(loaded))
-      .catch(() => toast({ title: 'Error', description: 'Failed to load details', variant: 'destructive' }))
+      .then(loaded => {
+        setEntry(loaded);
+        const initialReadable: Record<string, string> = {};
+        for (const field of loaded.credential_fields ?? []) {
+          if (field.field_type !== 'secret') {
+            const existing = loaded.config?.[field.name];
+            initialReadable[field.name] = typeof existing === 'string' ? existing : '';
+          }
+        }
+        setPristineCredentials(initialReadable);
+        setCredentials(initialReadable);
+      })
+      .catch(err =>
+        toast({
+          title: 'Error',
+          description: err instanceof Error && err.message ? err.message : 'Failed to load details',
+          variant: 'destructive',
+        }),
+      )
       .finally(() => setLoading(false));
-  }, [slug, open, toast, initialTab, sandboxAvailable]);
+  }, [slug, open, toast, initialTab, sandboxAvailable, canViewConnections]);
 
   // Re-read this drawer's own entry. `onUpdated()` only refreshes the parent
   // catalog list, which the drawer does not read from (NAN-2343).
@@ -220,8 +241,12 @@ export function MarketplaceDrawer({
       setEntry(updated);
       onUpdated();
       toast({ title: enabled ? 'Enabled' : 'Disabled', description: `${entry.name} has been ${enabled ? 'enabled' : 'disabled'}` });
-    } catch {
-      toast({ title: 'Error', description: 'Failed to update', variant: 'destructive' });
+    } catch (err) {
+      toast({
+        title: 'Error',
+        description: err instanceof Error && err.message ? err.message : 'Failed to update',
+        variant: 'destructive',
+      });
     }
   };
 
@@ -244,8 +269,12 @@ export function MarketplaceDrawer({
       // screen indefinitely while the failure was already recorded.
       setSyncWatchToken(t => t + 1);
       await refreshEntry();
-    } catch {
-      toast({ title: 'Error', description: 'Failed to trigger sync', variant: 'destructive' });
+    } catch (err) {
+      toast({
+        title: 'Error',
+        description: err instanceof Error && err.message ? err.message : 'Failed to trigger sync',
+        variant: 'destructive',
+      });
     } finally {
       setSyncing(false);
     }
@@ -253,13 +282,21 @@ export function MarketplaceDrawer({
 
   const handleUninstall = async () => {
     if (!entry) return;
+    setUninstalling(true);
     try {
       await api.marketplace.uninstallEnrichment(entry.slug);
+      setUninstallOpen(false);
       toast({ title: 'Uninstalled', description: `${entry.name} has been uninstalled` });
       onUpdated();
       onOpenChange(false);
-    } catch {
-      toast({ title: 'Error', description: 'Failed to uninstall', variant: 'destructive' });
+    } catch (err) {
+      toast({
+        title: 'Error',
+        description: err instanceof Error && err.message ? err.message : 'Failed to uninstall',
+        variant: 'destructive',
+      });
+    } finally {
+      setUninstalling(false);
     }
   };
 
@@ -320,8 +357,12 @@ export function MarketplaceDrawer({
       setEntry(updated);
       onUpdated();
       toast({ title: 'Updated', description: `${entry.name} updated to v${updated.manifest_version}` });
-    } catch {
-      toast({ title: 'Error', description: 'Failed to update', variant: 'destructive' });
+    } catch (err) {
+      toast({
+        title: 'Error',
+        description: err instanceof Error && err.message ? err.message : 'Failed to update',
+        variant: 'destructive',
+      });
     } finally {
       setUpdating(false);
     }
@@ -346,8 +387,12 @@ export function MarketplaceDrawer({
         URL.revokeObjectURL(url);
       }
       toast({ title: 'Exported', description: `Place files in ${exported.directory} and submit a PR` });
-    } catch {
-      toast({ title: 'Error', description: 'Failed to export enrichment', variant: 'destructive' });
+    } catch (err) {
+      toast({
+        title: 'Error',
+        description: err instanceof Error && err.message ? err.message : 'Failed to export enrichment',
+        variant: 'destructive',
+      });
     } finally {
       setExporting(false);
     }
@@ -369,11 +414,22 @@ export function MarketplaceDrawer({
       const updated = await api.marketplace.configureEnrichment(entry.slug, { credentials: changed });
       setEntry(updated);
       setCredsDirty(false);
-      // Keep readable values on screen after saving; what was just written is
-      // now the pristine baseline. Write-only secrets stay cleared.
-      setPristineCredentials(prev => ({ ...prev, ...changed }));
+      // Keep readable (non-secret) values on screen after saving; what was just
+      // written is now the pristine baseline. Write-only secrets stay cleared.
+      const readableNames = new Set(
+        (updated.credential_fields ?? entry.credential_fields ?? [])
+          .filter(f => f.field_type !== 'secret')
+          .map(f => f.name),
+      );
+      setPristineCredentials(prev => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(changed)) {
+          if (readableNames.has(k)) next[k] = v;
+        }
+        return next;
+      });
       setCredentials(prev =>
-        Object.fromEntries(Object.entries(prev).filter(([k]) => k in pristineCredentials)),
+        Object.fromEntries(Object.entries(prev).filter(([k]) => readableNames.has(k))),
       );
       onUpdated();
       toast({ title: 'Credentials saved', description: 'Credentials have been encrypted and stored' });
@@ -419,9 +475,10 @@ export function MarketplaceDrawer({
               generateToken={generateToken}
               handleToggleEnabled={handleToggleEnabled}
               handleSync={handleSync}
-              handleUninstall={handleUninstall}
+              onRequestUninstall={() => setUninstallOpen(true)}
               prepareCustomCollectorDelete={prepareCustomCollectorDelete}
               canDeleteCustomCollector={canDeleteCustomCollector}
+              canViewConnections={canViewConnections}
               checkingDelete={checkingDelete}
               handleUpdate={handleUpdate}
               handleExport={handleExport}
@@ -438,6 +495,23 @@ export function MarketplaceDrawer({
           )}
         </SheetContent>
       </Sheet>
+      <ConfirmDialog
+        open={uninstallOpen}
+        onOpenChange={setUninstallOpen}
+        title="Uninstall this integration?"
+        description={
+          <>
+            <span className="font-medium text-foreground">{entry?.name}</span> will be disabled and
+            its stored credentials removed. You can reinstall it from the Marketplace at any time.
+          </>
+        }
+        confirmLabel="Uninstall"
+        loadingLabel="Uninstalling…"
+        variant="danger"
+        loading={uninstalling}
+        confirmIcon={<Trash2 className="h-3 w-3" />}
+        onConfirm={() => void handleUninstall()}
+      />
       <ConfirmDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
@@ -481,9 +555,10 @@ interface DrawerInnerProps {
   generateToken: () => void;
   handleToggleEnabled: (enabled: boolean) => Promise<void>;
   handleSync: () => Promise<void>;
-  handleUninstall: () => Promise<void>;
+  onRequestUninstall: () => void;
   prepareCustomCollectorDelete: () => Promise<void>;
   canDeleteCustomCollector: boolean;
+  canViewConnections: boolean;
   checkingDelete: boolean;
   handleUpdate: () => Promise<void>;
   handleExport: () => Promise<void>;
@@ -505,10 +580,10 @@ function DrawerInner(props: DrawerInnerProps) {
     entry, canViewCode, airGap, tab, setTab,
     credentials, setCredentials, credsDirty, markCredsDirty,
     showSecrets, setShowSecrets, generateToken,
-    handleToggleEnabled, handleSync, handleUninstall, prepareCustomCollectorDelete,
+    handleToggleEnabled, handleSync, onRequestUninstall, prepareCustomCollectorDelete,
     handleUpdate, handleExport, handleSaveCredentials,
     syncing, updating, exporting, savingCreds,
-    canPreview, canDeleteCustomCollector, checkingDelete, sandboxAvailable,
+    canPreview, canDeleteCustomCollector, canViewConnections, checkingDelete, sandboxAvailable,
     onOpenPreview, bundleProvision,
   } = props;
 
@@ -544,7 +619,7 @@ function DrawerInner(props: DrawerInnerProps) {
       <div className="border-b border-border flex items-center px-2 bg-muted/20">
         {TABS
           .filter(t => t.id !== 'code' || canViewCode)
-          .filter(t => t.id !== 'connections' || (entry.execution_backend === 'collector' && sandboxAvailable))
+          .filter(t => t.id !== 'connections' || (entry.execution_backend === 'collector' && sandboxAvailable && canViewConnections))
           .map(t => {
           const Tg = t.icon;
           return (
@@ -600,11 +675,12 @@ function DrawerInner(props: DrawerInnerProps) {
             generateToken={generateToken}
             handleToggleEnabled={handleToggleEnabled}
             handleSync={handleSync}
-            handleUninstall={handleUninstall}
+            onRequestUninstall={onRequestUninstall}
             prepareCustomCollectorDelete={prepareCustomCollectorDelete}
             canDeleteCustomCollector={canDeleteCustomCollector}
             checkingDelete={checkingDelete}
             handleSaveCredentials={handleSaveCredentials}
+            canConfigure={canPreview}
             syncing={syncing}
             savingCreds={savingCreds}
             hasUpdate={hasUpdate}
@@ -612,7 +688,7 @@ function DrawerInner(props: DrawerInnerProps) {
             updating={updating}
           />
         )}
-        {tab === 'connections' && entry.execution_backend === 'collector' && sandboxAvailable && (
+        {tab === 'connections' && entry.execution_backend === 'collector' && sandboxAvailable && canViewConnections && (
           <ConnectionsTab entry={entry} />
         )}
         {tab === 'code' && canViewCode && (
@@ -661,13 +737,30 @@ function Eyebrow({ children, className }: { children: React.ReactNode; className
 
 function AboutTab({ entry }: { entry: MarketplaceCatalogEntry }) {
   const installedVersion = entry.installed_version ?? entry.manifest_version;
+  const manifestLicense =
+    typeof entry.config?.license === 'string' && entry.config.license.trim()
+      ? entry.config.license.trim()
+      : isIpInfoEntry(entry)
+        ? 'CC BY-SA 4.0'
+        : null;
+  const runtimeLabel =
+    entry.execution_backend === 'deno' ? 'wasm sandbox' : entry.execution_backend;
+  const usageCopy =
+    entry.execution_backend === 'collector'
+      ? 'Pulls scheduled vendor events into Log Sources through configured tenant connections.'
+      : entry.category === 'identity'
+        ? 'Synchronizes user and group directory context into identity lookup tables.'
+        : isDataFeed(entry)
+          ? 'Refreshes enrichment feeds on a schedule and stamps matching OCSF events at ingest.'
+          : 'Runs on demand during alert triage and artifact lookups for supported indicator types.';
+
   return (
     <div className="p-5 space-y-5 text-[13px] leading-[1.55] text-muted-foreground" style={{ textWrap: 'pretty' }}>
       <p className="text-foreground">{entry.description || 'No description.'}</p>
       <div className="grid grid-cols-2 gap-3">
         {[
           ['version', `v${installedVersion}`],
-          ['license', 'MIT'],
+          manifestLicense ? ['license', manifestLicense] : ['runtime', runtimeLabel],
           ['publisher', entry.author || 'core-enrichments'],
           ['source', entry.source_type],
         ].map(([k, v]) => (
@@ -689,13 +782,7 @@ function AboutTab({ entry }: { entry: MarketplaceCatalogEntry }) {
           </div>
         </div>
       )}
-      <p>
-        Called by rules and notebooks via{' '}
-        <code className="font-mono text-primary text-[12px] px-1 bg-primary/10 rounded">
-          {`enrich(ev, {provider:"${entry.slug}"})`}
-        </code>{' '}
-        on matching artifact types.
-      </p>
+      <p>{usageCopy}</p>
       {/* CC BY-SA 4.0 redistribution credit for the IPinfo Lite feed (platform feed bundle). */}
       {isIpInfoEntry(entry) && (
         <div className="pt-1 border-t border-border/60">
@@ -718,11 +805,12 @@ interface ConfigTabProps {
   generateToken: () => void;
   handleToggleEnabled: (enabled: boolean) => Promise<void>;
   handleSync: () => Promise<void>;
-  handleUninstall: () => Promise<void>;
+  onRequestUninstall: () => void;
   prepareCustomCollectorDelete: () => Promise<void>;
   canDeleteCustomCollector: boolean;
   checkingDelete: boolean;
   handleSaveCredentials: () => Promise<void>;
+  canConfigure: boolean;
   syncing: boolean;
   savingCreds: boolean;
   hasUpdate: boolean;
@@ -734,8 +822,8 @@ function ConfigTab(props: ConfigTabProps) {
   const {
     entry, airGap, credentials, setCredentials, credsDirty, markCredsDirty,
     showSecrets, setShowSecrets, generateToken,
-    handleToggleEnabled, handleSync, handleUninstall, prepareCustomCollectorDelete,
-    handleSaveCredentials, canDeleteCustomCollector, checkingDelete,
+    handleToggleEnabled, handleSync, onRequestUninstall, prepareCustomCollectorDelete,
+    handleSaveCredentials, canConfigure, canDeleteCustomCollector, checkingDelete,
     syncing, savingCreds, hasUpdate, handleUpdate, updating,
   } = props;
 
@@ -762,7 +850,7 @@ function ConfigTab(props: ConfigTabProps) {
               <p className="text-[11px] text-muted-foreground mt-1" style={{ textWrap: 'pretty' }}>{entry.changelog}</p>
             )}
           </div>
-          <Button size="sm" className="h-7 rounded-md flex-shrink-0" onClick={handleUpdate} disabled={updating}>
+          <Button size="sm" className="h-7 rounded-md flex-shrink-0" onClick={handleUpdate} disabled={!canConfigure || updating}>
             {updating ? <LoadingIcon className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />}
             Update
           </Button>
@@ -776,7 +864,7 @@ function ConfigTab(props: ConfigTabProps) {
             <Label className="text-[12px] text-foreground">Enabled</Label>
             <div className="text-[11px] text-muted-foreground">When off, the enrichment is installed but not invoked.</div>
           </div>
-          <Switch checked={entry.enabled} onCheckedChange={handleToggleEnabled} />
+          <Switch checked={entry.enabled} onCheckedChange={handleToggleEnabled} disabled={!canConfigure} />
         </div>
       )}
 
@@ -891,7 +979,7 @@ function ConfigTab(props: ConfigTabProps) {
               {credentialFields.find(f => f.help)?.help}
             </p>
           )}
-          {credsDirty && (
+          {credsDirty && canConfigure && (
             <Button size="sm" className="mt-3 h-8 rounded-md" onClick={handleSaveCredentials} disabled={savingCreds}>
               {savingCreds ? <LoadingIcon className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
               Save credentials
@@ -964,7 +1052,7 @@ function ConfigTab(props: ConfigTabProps) {
                 size="sm"
                 className="h-8 rounded-md"
                 onClick={() => handleToggleEnabled(true)}
-                disabled={entry.requires_credential === 'required' && !entry.has_credentials}
+                disabled={!canConfigure || (entry.requires_credential === 'required' && !entry.has_credentials)}
               >
                 <Zap className="w-[12px] h-[12px]" />
                 Activate
@@ -983,7 +1071,7 @@ function ConfigTab(props: ConfigTabProps) {
                   </Button>
                 </Link>
               ) : (
-                <Button variant="outline" size="sm" className="h-8 rounded-md" onClick={handleSync} disabled={syncing}>
+                <Button variant="outline" size="sm" className="h-8 rounded-md" onClick={handleSync} disabled={!canConfigure || syncing}>
                   {syncing ? <LoadingIcon className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />}
                   Sync now
                 </Button>
@@ -1010,12 +1098,12 @@ function ConfigTab(props: ConfigTabProps) {
               : <Trash2 className="w-3.5 h-3.5" />}
             Delete integration
           </Button>
-        ) : entry.installed && !isSystem ? (
+        ) : entry.installed && !isSystem && canConfigure ? (
           <Button
             variant="ghost"
             size="sm"
             className="h-8 rounded-md text-muted-foreground hover:text-red-500"
-            onClick={handleUninstall}
+            onClick={onRequestUninstall}
           >
             <Trash2 className="w-3.5 h-3.5" /> Uninstall
           </Button>

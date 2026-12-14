@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_panos_traffic_csv",
+  "category": "firewalls_ngfw",
+  "vendor": "Palo Alto PAN-OS Traffic",
+  "description": "Enterprise firewalls ngfw telemetry (TSV/CSV/Pipe/ELFF) for Palo Alto PAN-OS Traffic [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "1,2026/11/28 14:22:01,013101000123,TRAFFIC,end,2561,2026/11/28 14:22:01,10.20.1.15,198.51.100.44,192.0.2.10,198.51.100.44,\"Allow Web, Outbound\",corp\\alice,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:01,88101,1,51422,443,41422,443,0x400019,tcp,allow,6020,1220,4800,20,2026/11/28 14:21:49,12,business-and-economy,,740001,0x8000000000000000,10.0.0.0-10.255.255.255,US,,8,12,tcp-fin,0,0,0,0,,pa-5220-01,from-policy,,,0,,0,,N/A,0,0,0,0",
+    "1,2026/11/28 14:22:05,013101000123,TRAFFIC,drop,2561,2026/11/28 14:22:05,203.0.113.77,198.51.100.10,0.0.0.0,0.0.0.0,\"Deny Inbound SSH\",,,ssh,vsys1,untrust,dmz,ethernet1/1,ethernet1/3,LogForward,2026/11/28 14:22:05,88102,1,44100,22,0,0,0x0,tcp,drop,60,60,0,1,2026/11/28 14:22:05,0,any,,740002,0x8000000000000000,US,US,,1,0,policy-deny,0,0,0,0,,pa-5220-01,from-policy,,,0,,0,,N/A,0,0,0,0",
+    "1,2026/11/28 14:22:10,013101000123,TRAFFIC,end,2561,2026/11/28 14:22:10,10.20.1.18,192.0.2.53,192.0.2.10,192.0.2.53,\"Allow Corporate DNS\",corp\\charlie,,dns,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:10,88103,1,53011,53,43011,53,0x400019,udp,allow,288,96,192,2,2026/11/28 14:22:09,1,any,,740003,0x8000000000000000,10.0.0.0-10.255.255.255,US,,1,1,aged-out,0,0,0,0,,pa-5220-01,from-policy,,,0,,0,,N/A,0,0,0,0",
+    "1,2026/11/28 14:22:15,013101000123,TRAFFIC,deny,2561,2026/11/28 14:22:15,10.20.5.33,10.20.9.5,0.0.0.0,0.0.0.0,\"Block Lateral SMB\",corp\\diana,,ms-ds-smb,vsys1,corp-lan,db-zone,ethernet1/2,ethernet1/4,LogForward,2026/11/28 14:22:15,88104,1,49880,445,0,0,0x0,tcp,reset-both,180,120,60,3,2026/11/28 14:22:15,0,any,,740004,0x8000000000000000,10.0.0.0-10.255.255.255,10.0.0.0-10.255.255.255,,2,1,policy-deny,0,0,0,0,,pa-5220-01,from-policy,,,0,,0,,N/A,0,0,0,0",
+    "1,2026/11/28 14:22:20,013101000123,TRAFFIC,end,2561,2026/11/28 14:22:20,10.20.1.25,198.51.100.88,192.0.2.10,198.51.100.88,\"Allow CI Runners\",corp\\bob,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:20,88105,1,55210,8443,45210,8443,0x400019,tcp,allow,10240,2048,8192,34,2026/11/28 14:21:35,45,computer-and-internet-info,,740005,0x8000000000000000,10.0.0.0-10.255.255.255,US,,14,20,tcp-fin,0,0,0,0,,pa-5220-01,from-policy,,,0,,0,,N/A,0,0,0,0",
+    "1,2026/11/28 14:22:25,013101000123,TRAFFIC,drop,2561,2026/11/28 14:22:25,10.20.8.41,203.0.113.199,192.0.2.10,203.0.113.199,\"Sinkhole C2 Egress\",corp\\eve,,unknown-tcp,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:25,88106,1,50100,8080,40100,8080,0x400000,tcp,drop,120,120,0,2,2026/11/28 14:22:25,0,command-and-control,,740006,0x8000000000000000,10.0.0.0-10.255.255.255,US,,2,0,threat,0,0,0,0,,pa-5220-01,from-policy,,,0,,0,,N/A,0,0,0,0",
+    "1,2026/11/28 14:22:30,013101000123,TRAFFIC,end,2561,2026/11/28 14:22:30,10.20.3.12,10.20.9.20,0.0.0.0,0.0.0.0,\"Allow App to DB\",corp\\svc_app,,postgresql,vsys1,app-zone,db-zone,ethernet1/3,ethernet1/4,LogForward,2026/11/28 14:22:30,88107,1,47210,5432,0,0,0x19,tcp,allow,42180,10240,31940,68,2026/11/28 14:22:10,20,any,,740007,0x8000000000000000,10.0.0.0-10.255.255.255,10.0.0.0-10.255.255.255,,28,40,tcp-rst-from-client,0,0,0,0,,pa-5220-01,from-policy,,,0,,0,,N/A,0,0,0,0"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "aws_apigateway_access_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "AWS Apigateway Access",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for AWS Apigateway Access [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"requestId\":\"apigw-req-0001\",\"extendedRequestId\":\"ext0001=\",\"ip\":\"203.0.113.15\",\"caller\":\"AIDAEXAMPLE001\",\"user\":\"alice@corp.example.com\",\"requestTime\":\"28/Nov/2026:14:22:01 +0000\",\"requestTimeEpoch\":1795875721100,\"httpMethod\":\"GET\",\"resourcePath\":\"/v2/orders/{id}\",\"path\":\"/prod/v2/orders/98412\",\"status\":\"200\",\"protocol\":\"HTTP/1.1\",\"responseLength\":\"2048\",\"domainName\":\"api.example.com\",\"stage\":\"prod\",\"integrationStatus\":\"200\",\"integrationLatency\":\"34\",\"wafStatus\":\"ALLOW\",\"userAgent\":\"Mozilla/5.0\"}",
+    "{\"requestId\":\"apigw-req-0002\",\"extendedRequestId\":\"ext0002=\",\"ip\":\"203.0.113.77\",\"caller\":\"-\",\"user\":\"-\",\"requestTime\":\"28/Nov/2026:14:22:05 +0000\",\"requestTimeEpoch\":1795875725200,\"httpMethod\":\"POST\",\"resourcePath\":\"/v2/auth/login\",\"path\":\"/prod/v2/auth/login\",\"status\":\"401\",\"protocol\":\"HTTP/1.1\",\"responseLength\":\"118\",\"domainName\":\"api.example.com\",\"stage\":\"prod\",\"integrationStatus\":\"401\",\"integrationLatency\":\"22\",\"wafStatus\":\"ALLOW\",\"errorMessage\":\"Unauthorized\",\"userAgent\":\"python-requests/2.32.3\"}",
+    "{\"requestId\":\"apigw-req-0003\",\"extendedRequestId\":\"ext0003=\",\"ip\":\"192.0.2.88\",\"caller\":\"-\",\"user\":\"-\",\"requestTime\":\"28/Nov/2026:14:22:10 +0000\",\"requestTimeEpoch\":1795875730300,\"httpMethod\":\"GET\",\"resourcePath\":\"/v2/users\",\"path\":\"/prod/v2/users\",\"status\":\"403\",\"protocol\":\"HTTP/1.1\",\"responseLength\":\"42\",\"domainName\":\"api.example.com\",\"stage\":\"prod\",\"integrationStatus\":\"-\",\"integrationLatency\":\"0\",\"wafStatus\":\"BLOCK\",\"errorMessage\":\"Forbidden by WAF\",\"userAgent\":\"sqlmap/1.8\"}",
+    "{\"requestId\":\"apigw-req-0004\",\"extendedRequestId\":\"ext0004=\",\"ip\":\"198.51.100.44\",\"caller\":\"AROAEXAMPLE004\",\"user\":\"svc_partner\",\"requestTime\":\"28/Nov/2026:14:22:15 +0000\",\"requestTimeEpoch\":1795875735400,\"httpMethod\":\"PUT\",\"resourcePath\":\"/v2/inventory/{sku}\",\"path\":\"/prod/v2/inventory/SKU-902\",\"status\":\"200\",\"protocol\":\"HTTP/1.1\",\"responseLength\":\"512\",\"domainName\":\"api.example.com\",\"stage\":\"prod\",\"integrationStatus\":\"200\",\"integrationLatency\":\"48\",\"wafStatus\":\"ALLOW\",\"userAgent\":\"PartnerSDK/4.2\"}",
+    "{\"requestId\":\"apigw-req-0005\",\"extendedRequestId\":\"ext0005=\",\"ip\":\"203.0.113.199\",\"caller\":\"-\",\"user\":\"-\",\"requestTime\":\"28/Nov/2026:14:22:20 +0000\",\"requestTimeEpoch\":1795875740500,\"httpMethod\":\"POST\",\"resourcePath\":\"/v2/export\",\"path\":\"/prod/v2/export\",\"status\":\"429\",\"protocol\":\"HTTP/1.1\",\"responseLength\":\"64\",\"domainName\":\"api.example.com\",\"stage\":\"prod\",\"integrationStatus\":\"-\",\"integrationLatency\":\"0\",\"wafStatus\":\"COUNT\",\"errorMessage\":\"Too Many Requests\",\"userAgent\":\"curl/8.7.1\"}",
+    "{\"requestId\":\"apigw-req-0006\",\"extendedRequestId\":\"ext0006=\",\"ip\":\"2001:db8:10::15\",\"caller\":\"AIDAEXAMPLE006\",\"user\":\"bob@corp.example.com\",\"requestTime\":\"28/Nov/2026:14:22:25 +0000\",\"requestTimeEpoch\":1795875745600,\"httpMethod\":\"DELETE\",\"resourcePath\":\"/v2/apikeys/{id}\",\"path\":\"/prod/v2/apikeys/key-41\",\"status\":\"204\",\"protocol\":\"HTTP/1.1\",\"responseLength\":\"0\",\"domainName\":\"api.example.com\",\"stage\":\"prod\",\"integrationStatus\":\"204\",\"integrationLatency\":\"19\",\"wafStatus\":\"ALLOW\",\"userAgent\":\"aws-cli/2.18.0\"}"
+  ]
+}

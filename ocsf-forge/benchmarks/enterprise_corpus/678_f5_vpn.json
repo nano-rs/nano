@@ -1,0 +1,23 @@
+{
+  "id": "f5_vpn",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "F5 VPN",
+  "description": "Google SecOps [F5_VPN] (SYSLOG, KV) — F5 BIG-IP APM SSL-VPN session and authentication syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4014,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 15:00:01 apm-vpn01.corp.internal notice tmm1[12841]: 01490500:5: /Common/corp_vpn:Common:8a4f2c10: New session from client IP 198.51.100.34 (ST=CA/CC=US/C=NA) at VIP 203.0.113.20 Listener /Common/vpn_vs",
+    "<134>Nov 15 15:00:04 apm-vpn01.corp.internal notice apmd[7102]: 01490010:5: /Common/corp_vpn:Common:8a4f2c10: Username 'alvarez' assigned PPP Dynamic IPv4: 10.250.1.42",
+    "<134>Nov 15 15:00:12 apm-vpn01.corp.internal notice apmd[7102]: 01490102:5: /Common/corp_vpn:Common:8a4f2c10: Access policy result: Network_Access",
+    "<132>Nov 15 15:01:14 apm-vpn01.corp.internal warning apmd[7102]: 01490106:4: /Common/corp_vpn:Common:8a4f2c11: AD module: authentication with 'baduser' failed from client IP 198.51.100.91",
+    "<134>Nov 15 15:02:22 apm-vpn01.corp.internal notice tmm1[12841]: 01490500:5: /Common/corp_vpn:Common:8a4f2c12: New session from client IP 203.0.113.48 (ST=NY/CC=US/C=NA) at VIP 203.0.113.20 Listener /Common/vpn_vs",
+    "<134>Nov 15 15:02:26 apm-vpn01.corp.internal notice apmd[7102]: 01490010:5: /Common/corp_vpn:Common:8a4f2c12: Username 'mchen' assigned PPP Dynamic IPv4: 10.250.1.43",
+    "<134>Nov 15 15:03:45 apm-vpn01.corp.internal notice tmm1[12841]: 01490501:5: /Common/corp_vpn:Common:8a4f2c10: Session deleted due to user logout (bytes_in=148200 bytes_out=892400)"
+  ]
+}

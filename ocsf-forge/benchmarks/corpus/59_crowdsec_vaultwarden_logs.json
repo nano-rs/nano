@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_vaultwarden_logs",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Vaultwarden (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (Dominic-Wagner/vaultwarden-logs): Parse vaultwarden logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/Dominic-Wagner/vaultwarden-logs.yaml",
+  "samples": [
+    "[2024-03-07 21:19:30.450-0700][vaultwarden::api::admin][ERROR] Invalid admin token. IP: 192.168.41.1",
+    "[2024-03-07 21:16:33.743-0700][vaultwarden::api::core::two_factor::authenticator][ERROR] Invalid TOTP code! Server time: 2024-03-08 04:16:33 UTC IP: 192.168.43.14",
+    "[2024-03-02 17:38:19.023-0700][vaultwarden::api::identity][ERROR] Username or password is incorrect. Try again. IP: 192.168.1.2. Username: user-972a65@corp-591b.example.com.",
+    "[2022-02-05 11:55:04.725][vaultwarden::api::admin][ERROR] Invalid admin token. IP: ::1",
+    "[2022-02-05 12:01:51.892][vaultwarden::api::core::two_factor::authenticator][ERROR] Invalid TOTP code! Server time: 2022-02-05 12:01:51 UTC IP: ::1",
+    "[2024-02-05 12:01:51.892][vaultwarden::api::core::two_factor::email][ERROR] Token is invalid! IP: 192.168.45.12",
+    "[2022-02-03 16:10:11.219][vaultwarden::api::identity][ERROR] Username or password is incorrect. Try again. IP: ::1. Username: test@example.com.",
+    "[2021-02-03 16:10:59.955][vaultwarden::api::identity][ERROR] Username or password is incorrect. Try again. IP: 192.168.1.1. Username: test@example.com."
+  ]
+}

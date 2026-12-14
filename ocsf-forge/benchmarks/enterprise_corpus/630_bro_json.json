@@ -1,0 +1,25 @@
+{
+  "id": "bro_json",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Zeek JSON",
+  "description": "Google SecOps [BRO_JSON] (JSON) — Zeek (Bro) DNS protocol telemetry in JSON format",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "{\"ts\": 1794730801.145, \"uid\": \"C9A8B701\", \"id.orig_h\": \"10.14.2.15\", \"id.orig_p\": 52104, \"id.resp_h\": \"10.14.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"trans_id\": 41201, \"rtt\": 0.0041, \"query\": \"api.partner.example\", \"qclass\": 1, \"qclass_name\": \"C_INTERNET\", \"qtype\": 1, \"qtype_name\": \"A\", \"rcode\": 0, \"rcode_name\": \"NOERROR\", \"AA\": false, \"TC\": false, \"RD\": true, \"RA\": true, \"Z\": 0, \"answers\": [\"198.51.100.32\"], \"TTLs\": [300.0], \"rejected\": false}",
+    "{\"ts\": 1794730819.145, \"uid\": \"C9A8B702\", \"id.orig_h\": \"10.14.2.22\", \"id.orig_p\": 54811, \"id.resp_h\": \"10.14.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"trans_id\": 41202, \"rtt\": 0.0124, \"query\": \"cdn.assets.example\", \"qclass\": 1, \"qclass_name\": \"C_INTERNET\", \"qtype\": 28, \"qtype_name\": \"AAAA\", \"rcode\": 0, \"rcode_name\": \"NOERROR\", \"AA\": false, \"TC\": false, \"RD\": true, \"RA\": true, \"Z\": 0, \"answers\": [\"2001:db8:1::10\"], \"TTLs\": [120.0], \"rejected\": false}",
+    "{\"ts\": 1794730865.145, \"uid\": \"C9A8B703\", \"id.orig_h\": \"10.14.3.18\", \"id.orig_p\": 59012, \"id.resp_h\": \"10.14.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"trans_id\": 41203, \"rtt\": 0.0088, \"query\": \"nonexistent.bad.example\", \"qclass\": 1, \"qclass_name\": \"C_INTERNET\", \"qtype\": 1, \"qtype_name\": \"A\", \"rcode\": 3, \"rcode_name\": \"NXDOMAIN\", \"AA\": false, \"TC\": false, \"RD\": true, \"RA\": true, \"Z\": 0, \"answers\": [], \"TTLs\": [], \"rejected\": false}",
+    "{\"ts\": 1794730893.145, \"uid\": \"C9A8B704\", \"id.orig_h\": \"10.14.4.41\", \"id.orig_p\": 51400, \"id.resp_h\": \"10.14.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"trans_id\": 41204, \"rtt\": 0.0052, \"query\": \"corp.example\", \"qclass\": 1, \"qclass_name\": \"C_INTERNET\", \"qtype\": 16, \"qtype_name\": \"TXT\", \"rcode\": 0, \"rcode_name\": \"NOERROR\", \"AA\": false, \"TC\": false, \"RD\": true, \"RA\": true, \"Z\": 0, \"answers\": [\"v=spf1 include:_spf.corp.example -all\"], \"TTLs\": [3600.0], \"rejected\": false}",
+    "{\"ts\": 1794730930.145, \"uid\": \"C9A8B705\", \"id.orig_h\": \"10.14.5.12\", \"id.orig_p\": 53921, \"id.resp_h\": \"10.14.0.53\", \"id.resp_p\": 53, \"proto\": \"tcp\", \"trans_id\": 41205, \"rtt\": 0.0195, \"query\": \"mail.partner.example\", \"qclass\": 1, \"qclass_name\": \"C_INTERNET\", \"qtype\": 15, \"qtype_name\": \"MX\", \"rcode\": 0, \"rcode_name\": \"NOERROR\", \"AA\": false, \"TC\": false, \"RD\": true, \"RA\": true, \"Z\": 0, \"answers\": [\"10 mx1.partner.example\"], \"TTLs\": [600.0], \"rejected\": false}",
+    "{\"ts\": 1794730967.145, \"uid\": \"C9A8B706\", \"id.orig_h\": \"10.14.6.29\", \"id.orig_p\": 60114, \"id.resp_h\": \"10.14.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"trans_id\": 41206, \"rtt\": 0.0031, \"query\": \"broken.upstream.example\", \"qclass\": 1, \"qclass_name\": \"C_INTERNET\", \"qtype\": 1, \"qtype_name\": \"A\", \"rcode\": 2, \"rcode_name\": \"SERVFAIL\", \"AA\": false, \"TC\": false, \"RD\": true, \"RA\": true, \"Z\": 0, \"answers\": [], \"TTLs\": [], \"rejected\": false}",
+    "{\"ts\": 1794731001.145, \"uid\": \"C9A8B707\", \"id.orig_h\": \"10.14.7.14\", \"id.orig_p\": 49812, \"id.resp_h\": \"10.14.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"trans_id\": 41207, \"rtt\": 0.0029, \"query\": \"10.113.0.203.in-addr.arpa\", \"qclass\": 1, \"qclass_name\": \"C_INTERNET\", \"qtype\": 12, \"qtype_name\": \"PTR\", \"rcode\": 0, \"rcode_name\": \"NOERROR\", \"AA\": false, \"TC\": false, \"RD\": true, \"RA\": true, \"Z\": 0, \"answers\": [\"edge01.partner.example\"], \"TTLs\": [900.0], \"rejected\": false}"
+  ]
+}

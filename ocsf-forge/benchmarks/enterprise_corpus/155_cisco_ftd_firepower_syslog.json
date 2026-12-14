@@ -1,0 +1,22 @@
+{
+  "id": "cisco_ftd_firepower_syslog",
+  "category": "firewalls_ngfw",
+  "vendor": "Cisco FTD Firepower",
+  "description": "Enterprise firewalls ngfw telemetry (Syslog prose) for Cisco FTD Firepower [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ftd-01 %FTD-6-430002: EventPriority: Low, DeviceUUID: 11111111-2222-3333-4444-555555555555, InstanceID: 1, FirstPacketSecond: 2026-11-28T14:22:01Z, ConnectionID: 1001, AccessControlRuleAction: Allow, AccessControlRuleReason: IP Allow, SrcIP: 10.20.1.15, DstIP: 198.51.100.44, SrcPort: 51422, DstPort: 443, Protocol: tcp, IngressInterface: inside, EgressInterface: outside, IngressZone: InsideZone, EgressZone: OutsideZone, ACPolicy: Corp-ACP, AccessControlRuleName: Allow-HTTPS, User: alice, ApplicationProtocol: HTTPS, InitiatorPackets: 8, ResponderPackets: 12, InitiatorBytes: 1220, ResponderBytes: 4800",
+    "<132>Nov 28 14:22:05 ftd-01 %FTD-6-430003: EventPriority: High, DeviceUUID: 11111111-2222-3333-4444-555555555555, InstanceID: 1, FirstPacketSecond: 2026-11-28T14:22:05Z, ConnectionID: 1002, AccessControlRuleAction: Block, AccessControlRuleReason: Threat Defense, SrcIP: 203.0.113.77, DstIP: 198.51.100.10, SrcPort: 44100, DstPort: 22, Protocol: tcp, IngressInterface: outside, EgressInterface: dmz, IngressZone: OutsideZone, EgressZone: DMZZone, ACPolicy: Corp-ACP, AccessControlRuleName: Block-Inbound-SSH, User: No Authentication Required, ApplicationProtocol: SSH, InitiatorPackets: 1, ResponderPackets: 0, InitiatorBytes: 60, ResponderBytes: 0",
+    "<134>Nov 28 14:22:10 ftd-01 %FTD-6-430002: EventPriority: Low, DeviceUUID: 11111111-2222-3333-4444-555555555555, InstanceID: 1, FirstPacketSecond: 2026-11-28T14:22:10Z, ConnectionID: 1003, AccessControlRuleAction: Allow, AccessControlRuleReason: DNS Policy, SrcIP: 10.20.1.18, DstIP: 192.0.2.53, SrcPort: 53011, DstPort: 53, Protocol: udp, IngressInterface: inside, EgressInterface: outside, IngressZone: InsideZone, EgressZone: OutsideZone, ACPolicy: Corp-ACP, AccessControlRuleName: Allow-DNS, User: charlie, ApplicationProtocol: DNS, InitiatorPackets: 1, ResponderPackets: 1, InitiatorBytes: 96, ResponderBytes: 192",
+    "<132>Nov 28 14:22:15 ftd-02 %FTD-6-430003: EventPriority: Medium, DeviceUUID: 22222222-3333-4444-5555-666666666666, InstanceID: 2, FirstPacketSecond: 2026-11-28T14:22:15Z, ConnectionID: 1004, AccessControlRuleAction: Block, AccessControlRuleReason: East-West Deny, SrcIP: 10.20.5.33, DstIP: 10.20.9.5, SrcPort: 49880, DstPort: 445, Protocol: tcp, IngressInterface: prod, EgressInterface: db, IngressZone: ProdZone, EgressZone: DBZone, ACPolicy: Corp-ACP, AccessControlRuleName: Deny-Lateral-SMB, User: diana, ApplicationProtocol: SMB, InitiatorPackets: 2, ResponderPackets: 0, InitiatorBytes: 120, ResponderBytes: 0",
+    "<134>Nov 28 14:22:20 ftd-02 %FTD-6-430002: EventPriority: Low, DeviceUUID: 22222222-3333-4444-5555-666666666666, InstanceID: 2, FirstPacketSecond: 2026-11-28T14:22:20Z, ConnectionID: 1005, AccessControlRuleAction: Allow, AccessControlRuleReason: CI Policy, SrcIP: 10.20.1.25, DstIP: 198.51.100.88, SrcPort: 55210, DstPort: 8443, Protocol: tcp, IngressInterface: inside, EgressInterface: outside, IngressZone: InsideZone, EgressZone: OutsideZone, ACPolicy: Corp-ACP, AccessControlRuleName: Allow-CI-API, User: bob, ApplicationProtocol: HTTPS, InitiatorPackets: 12, ResponderPackets: 16, InitiatorBytes: 2048, ResponderBytes: 8192",
+    "<132>Nov 28 14:22:25 ftd-01 %FTD-6-430003: EventPriority: Critical, DeviceUUID: 11111111-2222-3333-4444-555555555555, InstanceID: 1, FirstPacketSecond: 2026-11-28T14:22:25Z, ConnectionID: 1006, AccessControlRuleAction: Block, AccessControlRuleReason: URL Block, SrcIP: 10.20.8.41, DstIP: 203.0.113.199, SrcPort: 50100, DstPort: 8080, Protocol: tcp, IngressInterface: inside, EgressInterface: outside, IngressZone: InsideZone, EgressZone: OutsideZone, ACPolicy: Corp-ACP, AccessControlRuleName: Sinkhole-C2, User: eve, ApplicationProtocol: HTTP, InitiatorPackets: 3, ResponderPackets: 0, InitiatorBytes: 180, ResponderBytes: 0"
+  ]
+}

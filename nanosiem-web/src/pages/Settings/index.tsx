@@ -19,6 +19,7 @@ export { DeveloperSettings } from './DeveloperSettings';
 // Feedback page lifted to @/enterprise/pages/Settings/Feedback (NAN-745).
 
 export { SearchSettings } from './SearchSettings';
+export { EtchSettings } from './EtchSettings';
 // QueueSettings lifted to @/enterprise/pages/Settings/QueueSettings (NAN-745).
 // Re-import directly from there if needed.
 

@@ -1,0 +1,23 @@
+{
+  "id": "ops_genie",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Ops Genie",
+  "description": "Google SecOps [OPS_GENIE] (JSON) — Atlassian Opsgenie incident alert and audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2005,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T18:40:01Z\", \"eventId\": \"og-901280\", \"action\": \"AlertCreated\", \"alertId\": \"al-88411\", \"message\": \"High 5xx rate on edge-waf-01\", \"priority\": \"P1\", \"team\": \"SecOps-OnCall\", \"actor\": \"monitoring-bot@corp.example\", \"source\": \"Datadog\", \"sourceIp\": \"198.51.100.11\", \"status\": \"open\", \"tags\": [\"production\", \"secops\"]}",
+    "{\"timestamp\": \"2026-11-15T18:40:29Z\", \"eventId\": \"og-901281\", \"action\": \"AlertAcknowledged\", \"alertId\": \"al-88411\", \"message\": \"High 5xx rate on edge-waf-01\", \"priority\": \"P1\", \"team\": \"SecOps-OnCall\", \"actor\": \"kpatel@corp.example\", \"source\": \"WebUI\", \"sourceIp\": \"10.14.6.31\", \"status\": \"acked\", \"tags\": [\"production\", \"secops\"]}",
+    "{\"timestamp\": \"2026-11-15T18:41:14Z\", \"eventId\": \"og-901282\", \"action\": \"AlertCreated\", \"alertId\": \"al-88412\", \"message\": \"DDoS SYN flood detected on 203.0.113.50\", \"priority\": \"P1\", \"team\": \"NetOps-OnCall\", \"actor\": \"arbor-alert@corp.example\", \"source\": \"ArborSightline\", \"sourceIp\": \"10.10.0.40\", \"status\": \"open\", \"tags\": [\"production\", \"secops\"]}",
+    "{\"timestamp\": \"2026-11-15T18:41:48Z\", \"eventId\": \"og-901283\", \"action\": \"AlertEscalated\", \"alertId\": \"al-88412\", \"message\": \"DDoS SYN flood detected on 203.0.113.50\", \"priority\": \"P1\", \"team\": \"NetOps-Lead\", \"actor\": \"escalation-engine@corp.example\", \"source\": \"Opsgenie\", \"sourceIp\": \"198.51.100.12\", \"status\": \"open\", \"tags\": [\"production\", \"secops\"]}",
+    "{\"timestamp\": \"2026-11-15T18:42:22Z\", \"eventId\": \"og-901284\", \"action\": \"AlertCreated\", \"alertId\": \"al-88413\", \"message\": \"BGP peer down on rtr-edge01\", \"priority\": \"P2\", \"team\": \"NetOps-OnCall\", \"actor\": \"dnac-bot@corp.example\", \"source\": \"CiscoDNAC\", \"sourceIp\": \"10.1.0.10\", \"status\": \"open\", \"tags\": [\"production\", \"secops\"]}",
+    "{\"timestamp\": \"2026-11-15T18:43:08Z\", \"eventId\": \"og-901285\", \"action\": \"AlertClosed\", \"alertId\": \"al-88411\", \"message\": \"High 5xx rate on edge-waf-01\", \"priority\": \"P1\", \"team\": \"SecOps-OnCall\", \"actor\": \"kpatel@corp.example\", \"source\": \"WebUI\", \"sourceIp\": \"10.14.6.31\", \"status\": \"closed\", \"tags\": [\"production\", \"secops\"]}",
+    "{\"timestamp\": \"2026-11-15T18:43:45Z\", \"eventId\": \"og-901286\", \"action\": \"PolicyUpdated\", \"alertId\": \"pol-201\", \"message\": \"Updated P1 escalation timeout to 5m\", \"priority\": \"P3\", \"team\": \"SecOps-OnCall\", \"actor\": \"secadmin@corp.example\", \"source\": \"API\", \"sourceIp\": \"10.10.2.40\", \"status\": \"active\", \"tags\": [\"production\", \"secops\"]}"
+  ]
+}

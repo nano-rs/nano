@@ -1,0 +1,23 @@
+{
+  "id": "ms_xdr_device_logon_json",
+  "category": "microsoft_defender_xdr",
+  "vendor": "Microsoft XDR Device",
+  "description": "Enterprise microsoft defender xdr telemetry (JSON) for Microsoft XDR Device [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"Timestamp\":\"2026-11-28T14:22:01.300Z\",\"DeviceId\":\"a1b2c3d4e5f60001\",\"DeviceName\":\"wkstn-alice.corp.example.com\",\"ActionType\":\"LogonSuccess\",\"AccountDomain\":\"CORP\",\"AccountName\":\"alice\",\"AccountSid\":\"S-1-5-21-1001-2002-3003-1104\",\"LogonType\":\"Interactive\",\"LogonId\":4182910,\"RemoteIP\":\"10.20.1.15\",\"RemotePort\":0,\"RemoteDeviceName\":\"wkstn-alice.corp.example.com\",\"Protocol\":\"Kerberos\",\"FailureReason\":\"\",\"IsLocalAdmin\":false,\"InitiatingProcessFileName\":\"winlogon.exe\",\"ReportId\":930001}",
+    "{\"Timestamp\":\"2026-11-28T14:22:05.410Z\",\"DeviceId\":\"a1b2c3d4e5f60002\",\"DeviceName\":\"srv-dc-01.corp.example.com\",\"ActionType\":\"LogonFailed\",\"AccountDomain\":\"CORP\",\"AccountName\":\"administrator\",\"AccountSid\":\"S-1-5-21-1001-2002-3003-500\",\"LogonType\":\"Network\",\"LogonId\":0,\"RemoteIP\":\"10.20.5.33\",\"RemotePort\":49880,\"RemoteDeviceName\":\"wkstn-diana\",\"Protocol\":\"Ntlm\",\"FailureReason\":\"InvalidUserNameOrPassword\",\"IsLocalAdmin\":true,\"InitiatingProcessFileName\":\"lsass.exe\",\"ReportId\":930002}",
+    "{\"Timestamp\":\"2026-11-28T14:22:10.520Z\",\"DeviceId\":\"a1b2c3d4e5f60006\",\"DeviceName\":\"srv-web-01.corp.example.com\",\"ActionType\":\"LogonSuccess\",\"AccountDomain\":\"CORP\",\"AccountName\":\"svc_deploy\",\"AccountSid\":\"S-1-5-21-1001-2002-3003-2100\",\"LogonType\":\"RemoteInteractive\",\"LogonId\":5192044,\"RemoteIP\":\"10.20.0.5\",\"RemotePort\":54120,\"RemoteDeviceName\":\"jump-01.corp.example.com\",\"Protocol\":\"Negotiate\",\"FailureReason\":\"\",\"IsLocalAdmin\":true,\"InitiatingProcessFileName\":\"svchost.exe\",\"ReportId\":930003}",
+    "{\"Timestamp\":\"2026-11-28T14:22:15.630Z\",\"DeviceId\":\"a1b2c3d4e5f60004\",\"DeviceName\":\"srv-app-02.corp.example.com\",\"ActionType\":\"LogonFailed\",\"AccountDomain\":\"\",\"AccountName\":\"root\",\"AccountSid\":\"0\",\"LogonType\":\"Network\",\"LogonId\":0,\"RemoteIP\":\"203.0.113.77\",\"RemotePort\":44100,\"RemoteDeviceName\":\"\",\"Protocol\":\"Ssh\",\"FailureReason\":\"InvalidPassword\",\"IsLocalAdmin\":true,\"InitiatingProcessFileName\":\"sshd\",\"ReportId\":930004}",
+    "{\"Timestamp\":\"2026-11-28T14:22:20.740Z\",\"DeviceId\":\"a1b2c3d4e5f60002\",\"DeviceName\":\"srv-dc-01.corp.example.com\",\"ActionType\":\"LogonSuccess\",\"AccountDomain\":\"CORP\",\"AccountName\":\"svc_ad_admin\",\"AccountSid\":\"S-1-5-21-1001-2002-3003-500\",\"LogonType\":\"Network\",\"LogonId\":6201888,\"RemoteIP\":\"10.20.0.8\",\"RemotePort\":5985,\"RemoteDeviceName\":\"admin-ws-01.corp.example.com\",\"Protocol\":\"Kerberos\",\"FailureReason\":\"\",\"IsLocalAdmin\":true,\"InitiatingProcessFileName\":\"lsass.exe\",\"ReportId\":930005}",
+    "{\"Timestamp\":\"2026-11-28T14:22:25.850Z\",\"DeviceId\":\"a1b2c3d4e5f60003\",\"DeviceName\":\"wkstn-bob.corp.example.com\",\"ActionType\":\"LogonFailed\",\"AccountDomain\":\"CORP\",\"AccountName\":\"bob\",\"AccountSid\":\"S-1-5-21-1001-2002-3003-1105\",\"LogonType\":\"Unlock\",\"LogonId\":0,\"RemoteIP\":\"10.20.1.16\",\"RemotePort\":0,\"RemoteDeviceName\":\"wkstn-bob.corp.example.com\",\"Protocol\":\"Kerberos\",\"FailureReason\":\"AccountLockedOut\",\"IsLocalAdmin\":false,\"InitiatingProcessFileName\":\"winlogon.exe\",\"ReportId\":930006}",
+    "{\"Timestamp\":\"2026-11-28T14:22:30.960Z\",\"DeviceId\":\"a1b2c3d4e5f60004\",\"DeviceName\":\"srv-app-02.corp.example.com\",\"ActionType\":\"LogonSuccess\",\"AccountDomain\":\"\",\"AccountName\":\"alice\",\"AccountSid\":\"1001\",\"LogonType\":\"Network\",\"LogonId\":7201112,\"RemoteIP\":\"10.20.0.5\",\"RemotePort\":53210,\"RemoteDeviceName\":\"jump-01.corp.example.com\",\"Protocol\":\"Ssh\",\"FailureReason\":\"\",\"IsLocalAdmin\":false,\"InitiatingProcessFileName\":\"sshd\",\"ReportId\":930007}"
+  ]
+}

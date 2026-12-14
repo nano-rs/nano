@@ -109,6 +109,14 @@ pub enum ApiError {
     /// [`ExpectedServerError`] so the request log does not report it either.
     #[error("{message}")]
     NotConfigured { code: &'static str, message: String },
+
+    /// NANO-SERVER-V / NANO-SERVER-K: a 503 for transient capacity backpressure (scratch
+    /// quota busy, query lane / view memory budget busy). It is retryable, not a fault: logged
+    /// at WARN, never ERROR; the response carries [`ExpectedServerError`] so the request log
+    /// does not report it, and a `Retry-After` header. The client-facing code stays
+    /// `SERVICE_UNAVAILABLE`. Real outages (500s, low disk) must NOT use this variant.
+    #[error("Service unavailable: {message}")]
+    Backpressure { message: String, retry_after_secs: u64 },
 }
 
 /// NAN-5877: response extension marking a 5xx as an expected state (a
@@ -117,10 +125,22 @@ pub enum ApiError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedServerError;
 
+/// `Retry-After` seconds on a [`ApiError::Backpressure`] 503.
+pub const DEFAULT_BACKPRESSURE_RETRY_AFTER_SECS: u64 = 5;
+
 /// NAN-5877: the code for an AI feature called while AI is not set up.
 pub const AI_NOT_CONFIGURED: &str = "AI_NOT_CONFIGURED";
 
 impl ApiError {
+    /// Retryable capacity backpressure 503 (see [`ApiError::Backpressure`]),
+    /// with a `Retry-After` of [`DEFAULT_BACKPRESSURE_RETRY_AFTER_SECS`].
+    pub fn backpressure(message: impl Into<String>) -> Self {
+        ApiError::Backpressure {
+            message: message.into(),
+            retry_after_secs: DEFAULT_BACKPRESSURE_RETRY_AFTER_SECS,
+        }
+    }
+
     /// NAN-5877: the 503 an AI endpoint returns when this install has no AI
     /// provider set up. Plain English, the same for every AI feature.
     pub fn ai_not_configured() -> Self {
@@ -170,6 +190,7 @@ impl ApiError {
             ApiError::BadRequestWithDetails { code, .. } => code,
             ApiError::ConflictWithDetails { code, .. } => code,
             ApiError::NotConfigured { code, .. } => code,
+            ApiError::Backpressure { .. } => "SERVICE_UNAVAILABLE",
         }
     }
 
@@ -196,6 +217,7 @@ impl ApiError {
             ApiError::BadRequestWithDetails { .. } => StatusCode::BAD_REQUEST,
             ApiError::ConflictWithDetails { .. } => StatusCode::CONFLICT,
             ApiError::NotConfigured { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Backpressure { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -230,8 +252,22 @@ impl IntoResponse for ApiError {
         // limits) are deliberately NOT logged here: they are the caller's
         // mistake, not ours, and logging them at ERROR would bury the real
         // faults under noise.
-        let expected = matches!(self, ApiError::NotConfigured { .. });
-        if expected {
+        let expected = matches!(
+            self,
+            ApiError::NotConfigured { .. } | ApiError::Backpressure { .. }
+        );
+        let retry_after = match &self {
+            ApiError::Backpressure { retry_after_secs, .. } => Some(*retry_after_secs),
+            _ => None,
+        };
+        if matches!(self, ApiError::Backpressure { .. }) {
+            tracing::warn!(
+                status = status.as_u16(),
+                code = self.code(),
+                error = %self,
+                "request refused: transient capacity backpressure, client should retry"
+            );
+        } else if expected {
             tracing::info!(
                 status = status.as_u16(),
                 code = self.code(),
@@ -285,6 +321,13 @@ impl IntoResponse for ApiError {
         if expected {
             response.extensions_mut().insert(ExpectedServerError);
         }
+        if let Some(secs) = retry_after {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
+            }
+        }
         response
     }
 }
@@ -322,7 +365,7 @@ impl From<nanosiem_core::SearchError> for ApiError {
                 ApiError::DatabaseError("A database error occurred".to_string())
             }
             nanosiem_core::SearchError::Timeout(ms) => {
-                ApiError::InternalError(format!("Query timeout after {}ms", ms))
+                ApiError::Timeout(format!("Query timeout after {}ms", ms))
             }
             nanosiem_core::SearchError::InvalidTimeRange => ApiError::ValidationError(
                 "Invalid time range: start must be before end".to_string(),
@@ -352,9 +395,7 @@ impl From<nanosiem_core::SearchError> for ApiError {
             }
             nanosiem_core::SearchError::ViewMemoryBusy { view, waited_ms } => {
                 tracing::warn!(view = %view, waited_ms, "product view memory budget busy");
-                ApiError::ServiceUnavailable(
-                    "Search is busy assembling other views; retry shortly".to_string(),
-                )
+                ApiError::backpressure("Search is busy assembling other views; retry shortly")
             }
             // NAN-5424: typed ClickHouse classes. Same envelopes as before the
             // split (transport → database error, size → validation).
@@ -581,7 +622,8 @@ impl From<nanosiem_core::LogSourceServiceError> for ApiError {
                     ApiError::DatabaseError("A database error occurred".to_string())
                 }
                 nanosiem_core::log_sources::LogSourceRepositoryError::ClickHouseError(e) => {
-                    ApiError::DatabaseError(format!("ClickHouse error: {}", e))
+                    tracing::error!(error = %e, "Log source repository storage error");
+                    ApiError::DatabaseError("A storage error occurred".to_string())
                 }
             },
             nanosiem_core::LogSourceServiceError::InvalidVrl(msg) => {
@@ -736,7 +778,8 @@ impl From<nanosiem_core::SourceConfigServiceError> for ApiError {
                 )
             }
             nanosiem_core::SourceConfigServiceError::IoError(e) => {
-                ApiError::InternalError(format!("IO error: {}", e))
+                tracing::error!(error = %e, "Source config IO error");
+                ApiError::InternalError("An internal error occurred".to_string())
             }
             nanosiem_core::SourceConfigServiceError::CredsBackendError(e) => {
                 tracing::error!(error = %e, "Source-config credentials backend error");
@@ -846,7 +889,8 @@ impl From<nanosiem_core::identity::IdentityServiceError> for ApiError {
                 ApiError::ValidationError(format!("Invalid provider type: {}", t))
             }
             IdentityServiceError::Repository(IdentityRepositoryError::EncryptionError(e)) => {
-                ApiError::InternalError(format!("Encryption error: {}", e))
+                tracing::error!(error = %e, "Identity repository encryption error");
+                ApiError::InternalError("An internal error occurred".to_string())
             }
             IdentityServiceError::Repository(IdentityRepositoryError::DatabaseError(e)) => {
                 // NAN-2266: log the driver detail, keep it out of the body.
@@ -854,7 +898,8 @@ impl From<nanosiem_core::identity::IdentityServiceError> for ApiError {
                 ApiError::DatabaseError("A database error occurred".to_string())
             }
             IdentityServiceError::Repository(IdentityRepositoryError::ClickHouse(e)) => {
-                ApiError::DatabaseError(format!("ClickHouse error: {}", e))
+                tracing::error!(error = %e, "Identity repository storage error");
+                ApiError::DatabaseError("A storage error occurred".to_string())
             }
             IdentityServiceError::Sync(e) => ApiError::InternalError(format!("Sync error: {}", e)),
             // NAN-3483: a provider whose records cannot be normalized is a
@@ -946,7 +991,14 @@ impl From<nanosiem_core::MarketplaceError> for ApiError {
             }
             // NAN-4959: served by nano's signed platform feed bundle.
             MarketplaceError::ProvidedByPlatformFeed(_) => ApiError::Conflict(err.to_string()),
-            _ => ApiError::InternalError(err.to_string()),
+            MarketplaceError::Database(e) => {
+                tracing::error!(error = %error_chain(e), "Marketplace database error");
+                ApiError::DatabaseError("A database error occurred".to_string())
+            }
+            other => {
+                tracing::error!(error = %other, "Marketplace internal error");
+                ApiError::InternalError("An internal error occurred".to_string())
+            }
         }
     }
 }
@@ -1009,7 +1061,14 @@ impl From<nanosiem_core::ParserRepositoryError> for ApiError {
             ParserRepositoryError::TierLimitExceeded(msg) => {
                 ApiError::Forbidden(format!("Tier limit exceeded: {}", msg))
             }
-            _ => ApiError::InternalError(err.to_string()),
+            ParserRepositoryError::Database(e) => {
+                tracing::error!(error = %error_chain(&e), "Parser repository database error");
+                ApiError::DatabaseError("A database error occurred".to_string())
+            }
+            other => {
+                tracing::error!(error = %other, "Parser repository internal error");
+                ApiError::InternalError("An internal error occurred".to_string())
+            }
         }
     }
 }
@@ -1060,7 +1119,14 @@ impl From<nanosiem_core::PlaybookRepositoryError> for ApiError {
             // text, so a denied repository alias is byte-identical to a denied
             // direct call.
             PlaybookRepositoryError::Forbidden(msg) => ApiError::Forbidden(msg),
-            _ => ApiError::InternalError(err.to_string()),
+            PlaybookRepositoryError::Database(e) => {
+                tracing::error!(error = %error_chain(&e), "Playbook repository database error");
+                ApiError::DatabaseError("A database error occurred".to_string())
+            }
+            other => {
+                tracing::error!(error = %other, "Playbook repository internal error");
+                ApiError::InternalError("An internal error occurred".to_string())
+            }
         }
     }
 }
@@ -1138,7 +1204,14 @@ impl From<nanosiem_core::playbooks::PlaybookError> for ApiError {
             }
             PlaybookError::Forbidden(msg) => ApiError::Forbidden(msg),
             PlaybookError::Validation(msg) => ApiError::BadRequest(msg),
-            _ => ApiError::InternalError(err.to_string()),
+            PlaybookError::Database(e) => {
+                tracing::error!(error = %error_chain(&e), "Playbook database error");
+                ApiError::DatabaseError("A database error occurred".to_string())
+            }
+            other => {
+                tracing::error!(error = %other, "Playbook internal error");
+                ApiError::InternalError("An internal error occurred".to_string())
+            }
         }
     }
 }
@@ -1236,7 +1309,14 @@ impl From<nanosiem_core::RuleRepositoryError> for ApiError {
             RuleRepositoryError::GitHubApi(msg) => {
                 ApiError::ServiceUnavailable(format!("GitHub API error: {}", msg))
             }
-            _ => ApiError::InternalError(err.to_string()),
+            RuleRepositoryError::Database(e) => {
+                tracing::error!(error = %error_chain(&e), "Rule repository database error");
+                ApiError::DatabaseError("A database error occurred".to_string())
+            }
+            other => {
+                tracing::error!(error = %other, "Rule repository internal error");
+                ApiError::InternalError("An internal error occurred".to_string())
+            }
         }
     }
 }

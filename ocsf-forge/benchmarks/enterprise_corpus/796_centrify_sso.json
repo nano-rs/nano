@@ -1,0 +1,25 @@
+{
+  "id": "centrify_sso",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Centrify",
+  "description": "Google SecOps [CENTRIFY_SSO] (JSON) — Centrify Identity Services JSON SSO authentication and lifecycle events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"EventType\":\"Cloud.Core.Login\",\"EventID\":\"cnf-9100\",\"WhenOccurred\":\"2026-11-15T08:40:00.125Z\",\"NormalizedUser\":\"alice@corp.example\",\"FromIPAddress\":\"198.51.100.11\",\"ApplicationName\":\"Workday\",\"Mechanism\":\"FIDO2\",\"Outcome\":\"Success\",\"Severity\":\"Info\",\"EventMessage\":\"User logged in via SSO\",\"OrgID\":\"ORG-CORP-01\"}",
+    "{\"EventType\":\"Cloud.Core.LoginFail\",\"EventID\":\"cnf-9101\",\"WhenOccurred\":\"2026-11-15T08:43:00.125Z\",\"NormalizedUser\":\"bob@corp.example\",\"FromIPAddress\":\"198.51.100.12\",\"ApplicationName\":\"Salesforce\",\"Mechanism\":\"Password\",\"Outcome\":\"Failure\",\"Severity\":\"Medium\",\"EventMessage\":\"Invalid password supplied\",\"OrgID\":\"ORG-CORP-01\"}",
+    "{\"EventType\":\"Cloud.Core.MfaChallenge\",\"EventID\":\"cnf-9102\",\"WhenOccurred\":\"2026-11-15T08:46:00.125Z\",\"NormalizedUser\":\"carol@corp.example\",\"FromIPAddress\":\"198.51.100.13\",\"ApplicationName\":\"GitHub Enterprise\",\"Mechanism\":\"Push\",\"Outcome\":\"Success\",\"Severity\":\"Info\",\"EventMessage\":\"MFA challenge approved\",\"OrgID\":\"ORG-CORP-01\"}",
+    "{\"EventType\":\"Cloud.Core.AppLaunch\",\"EventID\":\"cnf-9103\",\"WhenOccurred\":\"2026-11-15T08:49:00.125Z\",\"NormalizedUser\":\"dave@corp.example\",\"FromIPAddress\":\"198.51.100.14\",\"ApplicationName\":\"AWS Console\",\"Mechanism\":\"SAML2\",\"Outcome\":\"Success\",\"Severity\":\"Info\",\"EventMessage\":\"SAML assertion issued\",\"OrgID\":\"ORG-CORP-01\"}",
+    "{\"EventType\":\"Cloud.Core.PasswordReset\",\"EventID\":\"cnf-9104\",\"WhenOccurred\":\"2026-11-15T08:52:00.125Z\",\"NormalizedUser\":\"eve@corp.example\",\"FromIPAddress\":\"198.51.100.15\",\"ApplicationName\":\"Identity Portal\",\"Mechanism\":\"SelfService\",\"Outcome\":\"Success\",\"Severity\":\"Info\",\"EventMessage\":\"User reset password\",\"OrgID\":\"ORG-CORP-01\"}",
+    "{\"EventType\":\"Cloud.Core.UserLocked\",\"EventID\":\"cnf-9105\",\"WhenOccurred\":\"2026-11-15T08:55:00.125Z\",\"NormalizedUser\":\"frank@corp.example\",\"FromIPAddress\":\"198.51.100.16\",\"ApplicationName\":\"Identity Portal\",\"Mechanism\":\"Policy\",\"Outcome\":\"Blocked\",\"Severity\":\"High\",\"EventMessage\":\"Account locked after failed attempts\",\"OrgID\":\"ORG-CORP-01\"}",
+    "{\"EventType\":\"Cloud.Core.Logout\",\"EventID\":\"cnf-9106\",\"WhenOccurred\":\"2026-11-15T08:58:00.125Z\",\"NormalizedUser\":\"grace@corp.example\",\"FromIPAddress\":\"198.51.100.17\",\"ApplicationName\":\"Workday\",\"Mechanism\":\"Session\",\"Outcome\":\"Success\",\"Severity\":\"Info\",\"EventMessage\":\"User session terminated\",\"OrgID\":\"ORG-CORP-01\"}"
+  ]
+}

@@ -5,7 +5,7 @@
    `.dark`. Without `.matte` here, the ~395 `dark:` classes across the app would
    silently fall back to their LIGHT styling on a black window — light text on
    light backgrounds, invisible. Add any future dark-family theme to this list. */
-@custom-variant dark (:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber) &);
+@custom-variant dark (:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) &);
 
 @theme inline {
   /* Colors — all map to CSS vars in :root/.dark */
@@ -165,22 +165,90 @@
   100% { width: 10%; margin-left: 90%; }
 }
 
-/* LoadingIcon (src/components/icons/LoadingIcon.tsx, NAN-2585): eight dot
-   clusters fade 1 -> 0.2 over one 1s cycle; negative, staggered delays put
-   each cluster 1/8 of a cycle behind its clockwise neighbour so the bright
-   head chases around the ring from the first frame. */
-.nano-loading-icon path {
-  animation: nano-loading-fade 1s linear infinite;
-  animation-delay: calc(-1s * (8 - var(--nano-loading-step, 0)) / 8);
+/* LoadingIcon (src/components/icons/LoadingIcon.tsx — Slide Shift):
+   three 24×24 tiles on a 52×52 grid (stride 28, gap 4) chasing clockwise with
+   0.55s cubic-bezier(0.65, 0, 0.35, 1) slides and 0.1s holds (7s full cycle).
+   Uses fill="currentColor" so it follows light/dark and semantic theme colors. */
+.nano-loading-icon rect {
+  will-change: transform, opacity;
 }
-@keyframes nano-loading-fade {
-  from { opacity: 1; }
-  to { opacity: 0.2; }
+.nano-loading-icon .nano-ss-b0 {
+  animation:
+    nano-ss-m0 7s linear infinite,
+    nano-ss-l0 7s linear infinite;
+}
+.nano-loading-icon .nano-ss-b1 {
+  animation:
+    nano-ss-m1 7s linear infinite,
+    nano-ss-l1 7s linear infinite;
+}
+.nano-loading-icon .nano-ss-b2 {
+  animation:
+    nano-ss-m2 7s linear infinite,
+    nano-ss-l2 7s linear infinite;
+}
+@keyframes nano-ss-m0 {
+  0% { transform: translate(0px, 0px); animation-timing-function: step-end; }
+  15.714% { transform: translate(0px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  23.571% { transform: translate(28px, 0px); animation-timing-function: step-end; }
+  40.714% { transform: translate(28px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  48.571% { transform: translate(28px, 28px); animation-timing-function: step-end; }
+  65.714% { transform: translate(28px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  73.571% { transform: translate(0px, 28px); animation-timing-function: step-end; }
+  90.714% { transform: translate(0px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  98.571% { transform: translate(0px, 0px); animation-timing-function: step-end; }
+  100% { transform: translate(0px, 0px); }
+}
+@keyframes nano-ss-l0 {
+  0%, 15.714%, 23.571%, 40.714%, 48.571%, 65.714%, 73.571%, 90.714%, 98.571%, 100% { opacity: 0.35; }
+  19.643%, 44.643%, 69.643%, 94.643% { opacity: 1; }
+}
+@keyframes nano-ss-m1 {
+  0% { transform: translate(28px, 0px); animation-timing-function: step-end; }
+  7.857% { transform: translate(28px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  15.714% { transform: translate(28px, 28px); animation-timing-function: step-end; }
+  32.857% { transform: translate(28px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  40.714% { transform: translate(0px, 28px); animation-timing-function: step-end; }
+  57.857% { transform: translate(0px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  65.714% { transform: translate(0px, 0px); animation-timing-function: step-end; }
+  82.857% { transform: translate(0px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  90.714% { transform: translate(28px, 0px); animation-timing-function: step-end; }
+  100% { transform: translate(28px, 0px); }
+}
+@keyframes nano-ss-l1 {
+  0%, 7.857%, 15.714%, 32.857%, 40.714%, 57.857%, 65.714%, 82.857%, 90.714%, 100% { opacity: 0.35; }
+  11.786%, 36.786%, 61.786%, 86.786% { opacity: 1; }
+}
+@keyframes nano-ss-m2 {
+  0% { transform: translate(28px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  7.857% { transform: translate(0px, 28px); animation-timing-function: step-end; }
+  25% { transform: translate(0px, 28px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  32.857% { transform: translate(0px, 0px); animation-timing-function: step-end; }
+  50% { transform: translate(0px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  57.857% { transform: translate(28px, 0px); animation-timing-function: step-end; }
+  75% { transform: translate(28px, 0px); animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1); }
+  82.857% { transform: translate(28px, 28px); animation-timing-function: step-end; }
+  100% { transform: translate(28px, 28px); }
+}
+@keyframes nano-ss-l2 {
+  0%, 7.857%, 25%, 32.857%, 50%, 57.857%, 75%, 82.857%, 100% { opacity: 0.35; }
+  3.929%, 28.929%, 53.929%, 78.929% { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .nano-loading-icon path {
+  .nano-loading-icon rect {
     animation: none;
-    opacity: 0.6;
+  }
+  .nano-loading-icon .nano-ss-b0 {
+    transform: translate(0px, 0px);
+    opacity: 0.35;
+  }
+  .nano-loading-icon .nano-ss-b1 {
+    transform: translate(28px, 0px);
+    opacity: 0.65;
+  }
+  .nano-loading-icon .nano-ss-b2 {
+    transform: translate(28px, 28px);
+    opacity: 1;
   }
 }
 
@@ -200,11 +268,15 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  /* PIVT (ambient AI assistant) accent tokens. Violet is deliberately off the
-     cyan brand so PIVT's voice reads as distinct. Hue 300° approximates the
-     mockup's #A78BFA. */
-  --pivt-accent: oklch(74% 0.16 300);
-  --pivt-accent-dim: oklch(58% 0.12 300);
+  /* PIVT (ambient AI assistant) accent tokens. They follow the active theme's
+     brand colour (--primary) so pivt reads native in all 9 themes instead of
+     a fixed violet that clashed with most of them. next-themes puts the theme
+     class on <html> (= :root), so var(--primary) resolves per theme here. */
+  --pivt-accent: var(--primary);
+  /* Text / icons ON the accent. --primary is light in most dark themes, so a
+     hardcoded white would vanish; each theme's --primary-foreground fits. */
+  --pivt-accent-foreground: var(--primary-foreground);
+  --pivt-accent-dim: color-mix(in srgb, var(--primary) 70%, var(--muted-foreground));
   --pivt-accent-bg: color-mix(in srgb, var(--pivt-accent) 10%, transparent);
   --pivt-accent-border: color-mix(in srgb, var(--pivt-accent) 28%, transparent);
 }
@@ -244,6 +316,68 @@ body {
 
 .search-console-page {
   position: relative;
+  /* Top offset for anything else sticky on the page (fields panel, event
+     inspector) so it stacks 0.5rem below the pinned search bar.
+     --search-bar-height is measured live by Search.tsx (ResizeObserver).
+     The bar pins at `-top-3` (flush with the scroller edge, cancelling
+     AppLayout's 0.75rem p-3 padding), while a sibling with `top: T` pins at
+     0.75rem + T. So T = H - 0.25rem puts it at H + 0.5rem. Below md the bar
+     isn't sticky and H is 0px: max() keeps T at 0px. */
+  --search-sticky-top: max(0px, calc(var(--search-bar-height, 0px) - 0.25rem));
+}
+
+/* Pinned search console bar (Search.tsx). Opaque so scrolling rows never
+   show through the card's translucent AI-state gradient or rounded corners. */
+.search-console-sticky {
+  background: var(--background);
+  /* Progressive enhancement: browsers with scroll-state container queries
+     get a crisp edge only while the bar is actually stuck; others keep the
+     card's normal border. */
+  container-type: scroll-state;
+  container-name: search-bar;
+}
+
+@container search-bar scroll-state(stuck: top) {
+  /* :root prefix out-specifies the base `:root .search-console-card` shadow.
+     AI mode keeps its own border-ai-border. */
+  :root .search-console-sticky .search-console-card {
+    box-shadow: 0 1px 0 0 var(--border);
+  }
+  :root .search-console-sticky .search-console-card:not(.border-ai-border) {
+    border-color: var(--border);
+  }
+  /* Docked flush against the scroller's top edge: square the top corners so
+     no rounded-corner gaps show rows scrolling behind. Browsers without
+     scroll-state keep the rounded card over the opaque .search-console-sticky
+     background, so nothing shows through there either. */
+  :root .search-console-sticky .search-console-card {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+}
+
+@media (min-width: 768px) {
+  /* Without scroll-state queries (Safari / Firefox today) the pinned card
+     can't know it is stuck: give it a permanent crisp edge so it still
+     separates from rows scrolling under it. */
+  @supports not (container-type: scroll-state) {
+    :root .search-console-sticky .search-console-card:not(.border-ai-border) {
+      border-color: var(--border);
+    }
+  }
+  /* Dragging the query box taller / long multi-line SQL must never let the
+     pinned bar eat the viewport. The history dropdown is a sibling of the
+     shell, so this doesn't clip it. */
+  .search-console-sticky .search-console-input-shell {
+    max-height: 200px;
+    overflow-y: auto;
+  }
+}
+
+/* Expanding a row / detail pane in the results must not make the browser
+   re-anchor the scroll position (jump-flicker under the sticky bar). */
+.search-results-area {
+  overflow-anchor: none;
 }
 
 .search-console-page::before {
@@ -348,7 +482,7 @@ body {
     0 1px 3px rgba(2, 6, 23, 0.04);
 }
 
-:is(.dark, .matte) .search-workspace-panel {
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .search-workspace-panel {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.02),
     0 2px 8px rgba(2, 6, 23, 0.12);
@@ -386,8 +520,88 @@ body {
 /* Reserve room on the right of the search-console input for the always-
    visible keyboard hint overlay ("⌘↵ run · ↓ history") so typed content
    doesn't overlap it. */
+.search-console-input-shell .cm-editor {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.search-console-input-shell .cm-scroller {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
 .search-console-input-shell .cm-content {
   padding-right: 160px;
+}
+
+.search-console-input-shell .cm-gutters {
+  min-height: 100%;
+  background-color: color-mix(in srgb, var(--foreground) 2.5%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  color: color-mix(in srgb, var(--muted-foreground) 60%, transparent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.search-console-input-shell .cm-lineNumbers .cm-gutterElement {
+  box-sizing: border-box;
+  min-width: 32px;
+  padding: 0 8px;
+  line-height: 19px;
+  text-align: right;
+  color: color-mix(in srgb, var(--muted-foreground) 60%, transparent);
+  transition: color 140ms ease-out;
+}
+
+.search-console-input-shell .cm-lineNumbers .cm-activeLineGutter {
+  background-color: transparent;
+  color: color-mix(in srgb, var(--primary) 82%, var(--foreground));
+  font-weight: 600;
+}
+
+.search-editor-ghost-num {
+  box-sizing: border-box;
+  height: 19px;
+  line-height: 19px;
+  padding: 0 8px;
+  text-align: right;
+  font-family: "Geist Mono", Menlo, Courier, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--muted-foreground) 34%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .search-console-input-shell .cm-lineNumbers .cm-gutterElement {
+    opacity: 1;
+    translate: 0 0;
+    transition:
+      opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      translate 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 140ms ease-out;
+
+    @starting-style {
+      opacity: 0;
+      translate: 0 -4px;
+    }
+  }
+
+  .search-editor-ghost-num {
+    opacity: 1;
+    translate: 0 0;
+    transition:
+      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      translate 160ms cubic-bezier(0.22, 1, 0.36, 1);
+
+    @starting-style {
+      opacity: 0;
+      translate: 0 -3px;
+    }
+  }
 }
 
 /* Natural-language mode — when the shell is in aiMode (bg-ai-bg-subtle),
@@ -499,8 +713,8 @@ body {
     /* Destructive / warning */
     --destructive: #B91C1C;
     --destructive-foreground: #FFFFFF;
-    --warning: #CA8A04;
-    --warning-foreground: #422006;
+    --warning: #B45309;
+    --warning-foreground: #FFFFFF;
     --warning-muted: #FEF9C3;
     --warning-border: #FDE68A;
 
@@ -574,7 +788,7 @@ body {
     --tracking-normal: 0em;
 
     /* Syntax highlighting — light mode (preserved; CodeMirror-specific, not part of kit) */
-    --syntax-comment: #6a737d;
+    --syntax-comment: #57606a;
     --syntax-string: #c2185b;
     --syntax-regex: #c2185b;
     --syntax-regex-delim: #9c1453;
@@ -951,7 +1165,7 @@ body {
 
     /* Syntax highlighting — near-monochrome with amber carrying the emphasis;
        pipe stays the loud structural token, as in dark. */
-    --syntax-comment: #555555;
+    --syntax-comment: #8A8A8D;
     --syntax-string: #BEBEBE;
     --syntax-regex: #D35F5F;
     --syntax-regex-delim: #C63D3D;
@@ -1125,7 +1339,7 @@ body {
 
     /* Syntax highlighting — near-monochrome with amber carrying the emphasis;
        pipe stays the loud structural token, as in dark. */
-    --syntax-comment: #555555;
+    --syntax-comment: #8A8A8D;
     --syntax-string: #BEBEBE;
     --syntax-regex: #D35F5F;
     --syntax-regex-delim: #C63D3D;
@@ -1929,8 +2143,8 @@ body {
     /* Destructive / warning */
     --destructive: #B91C1C;
     --destructive-foreground: #FFFFFF;
-    --warning: #CA8A04;
-    --warning-foreground: #422006;
+    --warning: #B45309;
+    --warning-foreground: #FFFFFF;
     --warning-muted: #FEF9C3;
     --warning-border: #FDE68A;
 
@@ -2004,7 +2218,7 @@ body {
     --tracking-normal: 0em;
 
     /* Syntax highlighting — light mode (preserved; CodeMirror-specific, not part of kit) */
-    --syntax-comment: #8a8a8a;
+    --syntax-comment: #666666;
     --syntax-string: #444444;
     --syntax-regex: #444444;
     --syntax-regex-delim: #9c1453;
@@ -2066,6 +2280,355 @@ body {
     --alpha-white-700: rgba(15, 23, 42, 0.70);
     --alpha-white-800: rgba(15, 23, 42, 0.80);
     --alpha-white-900: rgba(15, 23, 42, 0.90);
+  }
+
+  /* ===========================================================================
+     Catppuccin Latte — official pastel light palette (Base #EFF1F5, Mantle
+     #E6E9EF, Crust #DCE0E8, Text #4C4F69, Mauve #8839EF accent).
+     Subtext1 (#5C5F77) carries muted text and code comments for >= 4.5:1 AA
+     contrast on Base/Card; warning deepens Latte Yellow (#DF8E1D -> #9A6008)
+     so warning badges and text meet WCAG AA on light panels.
+     =========================================================================== */
+  .catppuccin-latte {
+    color-scheme: light;
+
+    /* Surfaces — Catppuccin Latte Base/Mantle/Crust with crisp white cards */
+    --background: #EFF1F5;
+    --foreground: #4C4F69;
+    --card: #FFFFFF;
+    --card-foreground: #4C4F69;
+    --popover: #FFFFFF;
+    --popover-foreground: #4C4F69;
+
+    /* Brand (Mauve) */
+    --primary: #8839EF;
+    --primary-foreground: #FFFFFF;
+
+    /* Secondary = Mantle */
+    --secondary: #E6E9EF;
+    --secondary-foreground: #4C4F69;
+
+    /* Muted = elevated panel between Base and Card; Subtext1 for AA legibility */
+    --muted: #F6F7FA;
+    --muted-foreground: #5C5F77;
+    --fg-2: #545770;
+    --fg-4: #8C8FA1;
+
+    /* Accent = Mantle (hover/selected states) */
+    --accent: #E6E9EF;
+    --accent-foreground: #4C4F69;
+
+    /* Destructive (Red) / warning (AA-deepened Yellow) */
+    --destructive: #D20F39;
+    --destructive-foreground: #FFFFFF;
+    --warning: #9A6008;
+    --warning-foreground: #FFFFFF;
+    --warning-muted: #FAF0D7;
+    --warning-border: #EDD193;
+
+    /* Borders + input — Surface0 / Surface1 for crisp 1px hairlines */
+    --border: #CCD0DA;
+    --input: #FFFFFF;
+    --input-border: #BCC0CC;
+    --ring: #8839EF;
+
+    /* Chart palette — 10 authentic Catppuccin Latte hues */
+    --chart-1: #8839EF;
+    --chart-2: #40A02B;
+    --chart-3: #DF8E1D;
+    --chart-4: #1E66F5;
+    --chart-5: #179299;
+    --chart-6: #D20F39;
+    --chart-7: #FE640B;
+    --chart-8: #EA76CB;
+    --chart-9: #209FB5;
+    --chart-10: #7287FD;
+
+    --radius: 6px;
+
+    /* Sidebar — Mantle rail with Crust active surface and Surface0 border */
+    --sidebar: #E6E9EF;
+    --sidebar-foreground: #4C4F69;
+    --sidebar-primary: #8839EF;
+    --sidebar-primary-foreground: #FFFFFF;
+    --sidebar-accent: #DCE0E8;
+    --sidebar-accent-foreground: #4C4F69;
+    --sidebar-border: #CCD0DA;
+    --sidebar-ring: #8839EF;
+
+    /* Design-kit specific tokens */
+    --outer: #DCE0E8;
+    --card-2: #EFF1F5;
+    --panel: #F6F7FA;
+    --inspector: #F6F7FA;
+    --border-2: #BCC0CC;
+    --rule: #E6E9EF;
+    --brand: #8839EF;
+    --brand-2: #7328D6;
+    --brand-ink: #FFFFFF;
+    --str: #40A02B;
+    --success: #40A02B;
+
+    /* Fonts (same across themes) */
+    --font-sans: Geist, system-ui, sans-serif;
+    --font-serif: Georgia, serif;
+    --font-mono: 'Geist Mono', Menlo, Courier, monospace;
+
+    /* Shadows — restrained; reserved for modals/popovers */
+    --shadow-color: rgba(76, 79, 105, 0.10);
+    --shadow-opacity: 0;
+    --shadow-blur: 0px;
+    --shadow-spread: 0px;
+    --shadow-offset-x: 0px;
+    --shadow-offset-y: 2px;
+    --letter-spacing: 0em;
+    --spacing: 0.25rem;
+    --shadow-2xs: 0 1px 2px 0 rgba(76, 79, 105, 0.04);
+    --shadow-xs: 0 1px 2px 0 rgba(76, 79, 105, 0.06);
+    --shadow-sm: 0 1px 3px 0 rgba(76, 79, 105, 0.08);
+    --shadow: 0 2px 4px 0 rgba(76, 79, 105, 0.08);
+    --shadow-md: 0 4px 8px -2px rgba(76, 79, 105, 0.10);
+    --shadow-lg: 0 10px 20px -4px rgba(76, 79, 105, 0.12);
+    --shadow-xl: 0 20px 40px -8px rgba(76, 79, 105, 0.16);
+    --shadow-2xl: 0 28px 60px -12px rgba(76, 79, 105, 0.24);
+    --tracking-normal: 0em;
+
+    /* Syntax highlighting — Catppuccin Latte code tokens */
+    --syntax-comment: #5C5F77;
+    --syntax-string: #40A02B;
+    --syntax-regex: #E64553;
+    --syntax-regex-delim: #D20F39;
+    --syntax-regex-bg: rgba(210, 15, 57, 0.08);
+    --syntax-wildcard: #FE640B;
+    --syntax-wildcard-bg: rgba(254, 100, 11, 0.08);
+    --syntax-keyword: #8839EF;
+    --syntax-function: #1E66F5;
+    --syntax-eval-function: #179299;
+    --syntax-udm-field: #209FB5;
+    --syntax-field: #179299;
+    --syntax-operator: #5C5F77;
+    --syntax-pipe: #8839EF;
+    --syntax-arithmetic: #FE640B;
+    --syntax-number: #FE640B;
+
+    /* Heatmap empty cell color — Crust */
+    --heatmap-empty: #DCE0E8;
+
+    /* Accent colors (status chips, legends) — Catppuccin Latte */
+    --accent-purple: #8839EF;
+    --accent-green: #40A02B;
+    --accent-blue: #1E66F5;
+    --accent-orange: #FE640B;
+    --accent-cyan: #179299;
+    --accent-yellow: #DF8E1D;
+    --accent-light-blue: #04A5E5;
+
+    /* AI / pivt theme — harmonized with Latte Mauve */
+    --ai: #8839EF;
+    --ai-foreground: #FFFFFF;
+    --ai-muted: #7328D6;
+    --ai-border: rgba(136, 57, 239, 0.35);
+    --ai-bg: rgba(136, 57, 239, 0.10);
+    --ai-bg-subtle: rgba(136, 57, 239, 0.06);
+    --ai-shadow: rgba(136, 57, 239, 0.15);
+
+    /* Brand alpha scale — Mauve #8839EF = rgb(136, 57, 239) */
+    --brand-50: rgba(136, 57, 239, 0.05);
+    --brand-100: rgba(136, 57, 239, 0.10);
+    --brand-200: rgba(136, 57, 239, 0.20);
+    --brand-300: rgba(136, 57, 239, 0.30);
+    --brand-400: rgba(136, 57, 239, 0.40);
+    --brand-500: rgba(136, 57, 239, 0.50);
+    --brand-600: rgba(136, 57, 239, 0.60);
+    --brand-700: rgba(136, 57, 239, 0.70);
+    --brand-800: rgba(136, 57, 239, 0.80);
+    --brand-900: rgba(136, 57, 239, 0.90);
+    --brand-1000: #8839EF;
+
+    /* Alpha white scale (inverted for light mode using Latte Text #4C4F69) */
+    --alpha-white-50: rgba(76, 79, 105, 0.05);
+    --alpha-white-100: rgba(76, 79, 105, 0.10);
+    --alpha-white-200: rgba(76, 79, 105, 0.20);
+    --alpha-white-300: rgba(76, 79, 105, 0.30);
+    --alpha-white-400: rgba(76, 79, 105, 0.40);
+    --alpha-white-500: rgba(76, 79, 105, 0.50);
+    --alpha-white-600: rgba(76, 79, 105, 0.60);
+    --alpha-white-700: rgba(76, 79, 105, 0.70);
+    --alpha-white-800: rgba(76, 79, 105, 0.80);
+    --alpha-white-900: rgba(76, 79, 105, 0.90);
+  }
+
+  /* ===========================================================================
+     Catppuccin Mocha — official dark pastel palette (Base #1E1E2E, Mantle
+     #181825, Crust #11111B, Surface0 #313244, Surface1 #45475A, Text #CDD6F4,
+     Mauve #CBA6F7 accent with Crust #11111B ink for >9:1 contrast).
+     =========================================================================== */
+  .catppuccin-mocha {
+    color-scheme: dark;
+
+    /* Surfaces — Base canvas, Mantle cards/popovers/sidebar, Crust inputs */
+    --background: #1E1E2E;
+    --foreground: #CDD6F4;
+    --card: #181825;
+    --card-foreground: #CDD6F4;
+    --popover: #181825;
+    --popover-foreground: #CDD6F4;
+
+    /* Brand (Mauve) with Crust foreground (>9.2:1 contrast) */
+    --primary: #CBA6F7;
+    --primary-foreground: #11111B;
+
+    /* Secondary = Surface0 */
+    --secondary: #313244;
+    --secondary-foreground: #CDD6F4;
+
+    /* Muted = Mantle, muted-fg = Subtext0 (7.37:1 on Base, 7.89:1 on Mantle) */
+    --muted: #181825;
+    --muted-foreground: #A6ADC8;
+    --fg-2: #BAC2DE;
+    --fg-4: #6C7086;
+
+    /* Accent = Surface0 (hover/selected) */
+    --accent: #313244;
+    --accent-foreground: #CDD6F4;
+
+    /* Destructive (Red) / warning (Yellow) with Crust ink (>8:1 contrast) */
+    --destructive: #F38BA8;
+    --destructive-foreground: #11111B;
+    --warning: #F9E2AF;
+    --warning-foreground: #11111B;
+    --warning-muted: rgba(249, 226, 175, 0.15);
+    --warning-border: rgba(249, 226, 175, 0.35);
+
+    /* Borders + input — Surface0 / Surface1 over Crust inputs */
+    --border: #313244;
+    --input: #11111B;
+    --input-border: #45475A;
+    --ring: #CBA6F7;
+
+    /* Chart palette — 10 authentic Catppuccin Mocha hues */
+    --chart-1: #CBA6F7;
+    --chart-2: #A6E3A1;
+    --chart-3: #F9E2AF;
+    --chart-4: #89B4FA;
+    --chart-5: #94E2D5;
+    --chart-6: #F38BA8;
+    --chart-7: #FAB387;
+    --chart-8: #F5C2E7;
+    --chart-9: #74C7EC;
+    --chart-10: #B4BEFE;
+
+    --radius: 6px;
+
+    /* Sidebar — Mantle rail with Surface0 active surface and borders */
+    --sidebar: #181825;
+    --sidebar-foreground: #CDD6F4;
+    --sidebar-primary: #CBA6F7;
+    --sidebar-primary-foreground: #11111B;
+    --sidebar-accent: #313244;
+    --sidebar-accent-foreground: #CDD6F4;
+    --sidebar-border: #313244;
+    --sidebar-ring: #CBA6F7;
+
+    /* Design-kit specific tokens */
+    --outer: #11111B;
+    --card-2: #313244;
+    --panel: #181825;
+    --inspector: #181825;
+    --border-2: #45475A;
+    --rule: #292A3C;
+    --brand: #CBA6F7;
+    --brand-2: #B4BEFE;
+    --brand-ink: #11111B;
+    --str: #A6E3A1;
+    --success: #A6E3A1;
+
+    /* Fonts (same across themes) */
+    --font-sans: Geist, system-ui, sans-serif;
+    --font-serif: Georgia, serif;
+    --font-mono: 'Geist Mono', Menlo, Courier, monospace;
+
+    /* Shadows — restrained; reserved for modals/popovers */
+    --shadow-color: rgba(17, 17, 27, 0.45);
+    --shadow-opacity: 0;
+    --shadow-blur: 0px;
+    --shadow-spread: 0px;
+    --shadow-offset-x: 0px;
+    --shadow-offset-y: 2px;
+    --letter-spacing: 0em;
+    --spacing: 0.25rem;
+    --shadow-2xs: 0 1px 2px 0 rgba(17, 17, 27, 0.30);
+    --shadow-xs: 0 1px 2px 0 rgba(17, 17, 27, 0.40);
+    --shadow-sm: 0 1px 3px 0 rgba(17, 17, 27, 0.50);
+    --shadow: 0 2px 4px 0 rgba(17, 17, 27, 0.50);
+    --shadow-md: 0 4px 8px -2px rgba(17, 17, 27, 0.55);
+    --shadow-lg: 0 10px 20px -4px rgba(17, 17, 27, 0.60);
+    --shadow-xl: 0 20px 40px -8px rgba(17, 17, 27, 0.70);
+    --shadow-2xl: 0 28px 60px -12px rgba(17, 17, 27, 0.80);
+
+    /* Syntax highlighting — Catppuccin Mocha code tokens (Overlay2 comment >= 5.8:1) */
+    --syntax-comment: #9399B2;
+    --syntax-string: #A6E3A1;
+    --syntax-regex: #F5C2E7;
+    --syntax-regex-delim: #EBA0AC;
+    --syntax-regex-bg: rgba(245, 194, 231, 0.08);
+    --syntax-wildcard: #FAB387;
+    --syntax-wildcard-bg: rgba(250, 179, 135, 0.08);
+    --syntax-keyword: #CBA6F7;
+    --syntax-function: #89B4FA;
+    --syntax-eval-function: #94E2D5;
+    --syntax-udm-field: var(--foreground);
+    --syntax-field: #89DCEB;
+    --syntax-operator: #74C7EC;
+    --syntax-pipe: #CBA6F7;
+    --syntax-arithmetic: #FAB387;
+    --syntax-number: #FAB387;
+
+    /* AI / pivt theme — harmonized with Mocha Mauve */
+    --ai: #CBA6F7;
+    --ai-foreground: #11111B;
+    --ai-muted: #B4BEFE;
+    --ai-border: rgba(203, 166, 247, 0.30);
+    --ai-bg: rgba(203, 166, 247, 0.10);
+    --ai-bg-subtle: rgba(203, 166, 247, 0.05);
+    --ai-shadow: rgba(203, 166, 247, 0.20);
+
+    /* Heatmap empty cell color — Surface0 */
+    --heatmap-empty: #313244;
+
+    /* Brand alpha scale — Mauve #CBA6F7 = rgb(203, 166, 247) */
+    --brand-50: rgba(203, 166, 247, 0.05);
+    --brand-100: rgba(203, 166, 247, 0.10);
+    --brand-200: rgba(203, 166, 247, 0.20);
+    --brand-300: rgba(203, 166, 247, 0.30);
+    --brand-400: rgba(203, 166, 247, 0.40);
+    --brand-500: rgba(203, 166, 247, 0.50);
+    --brand-600: rgba(203, 166, 247, 0.60);
+    --brand-700: rgba(203, 166, 247, 0.70);
+    --brand-800: rgba(203, 166, 247, 0.80);
+    --brand-900: rgba(203, 166, 247, 0.90);
+    --brand-1000: #CBA6F7;
+
+    /* Accent colors (status chips, legends) — Catppuccin Mocha */
+    --accent-purple: #CBA6F7;
+    --accent-green: #A6E3A1;
+    --accent-blue: #89B4FA;
+    --accent-orange: #FAB387;
+    --accent-cyan: #94E2D5;
+    --accent-yellow: #F9E2AF;
+    --accent-light-blue: #89DCEB;
+
+    /* Alpha white scale — Mocha Text #CDD6F4 */
+    --alpha-white-50: rgba(205, 214, 244, 0.05);
+    --alpha-white-100: rgba(205, 214, 244, 0.10);
+    --alpha-white-200: rgba(205, 214, 244, 0.20);
+    --alpha-white-300: rgba(205, 214, 244, 0.30);
+    --alpha-white-400: rgba(205, 214, 244, 0.40);
+    --alpha-white-500: rgba(205, 214, 244, 0.50);
+    --alpha-white-600: rgba(205, 214, 244, 0.60);
+    --alpha-white-700: rgba(205, 214, 244, 0.70);
+    --alpha-white-800: rgba(205, 214, 244, 0.80);
+    --alpha-white-900: rgba(205, 214, 244, 0.90);
   }
 }
 
@@ -2209,7 +2772,7 @@ body {
   @apply text-xs font-medium uppercase tracking-wide mb-1;
   color: oklch(0.45 0 0); /* Gray-500 equivalent for light mode */
 }
-:is(.dark, .matte) .field-label {
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .field-label {
   color: oklch(0.65 0 0); /* Gray-400 equivalent for dark mode */
 }
 
@@ -2242,7 +2805,7 @@ body {
 .recharts-cartesian-axis-tick-value {
   fill: oklch(0.5 0 0) !important; /* Neutral gray that works in both modes */
 }
-:is(.dark, .matte) .recharts-cartesian-axis-tick-value {
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .recharts-cartesian-axis-tick-value {
   fill: oklch(0.65 0 0) !important; /* Lighter for dark mode */
 }
 
@@ -2251,8 +2814,8 @@ body {
 .recharts-cartesian-grid-vertical line {
   stroke: oklch(0.85 0 0) !important; /* Light gray for light mode */
 }
-:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber) .recharts-cartesian-grid-horizontal line,
-:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber) .recharts-cartesian-grid-vertical line {
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .recharts-cartesian-grid-horizontal line,
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .recharts-cartesian-grid-vertical line {
   stroke: oklch(0.25 0 0) !important; /* Dark gray for dark mode */
 }
 
@@ -2422,11 +2985,57 @@ body {
   padding: 8px 12px;
 }
 
-/* Completion icons */
-.cm-completionIcon {
+/* Completion type glyphs: one crisp fixed-width mono character per row.
+   `:root .cm-tooltip-autocomplete` out-specifies CodeMirror's injected base
+   theme (`.ͼ1 .cm-completionIcon`, 0-2-0), which the search bar relies on
+   since it doesn't load editorTheme (codemirror-theme.ts mirrors these). */
+:root .cm-tooltip-autocomplete .cm-completionIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
   width: 16px;
   height: 16px;
-  opacity: 0.7;
+  margin-right: 6px;
+  padding: 0;
+  font-family: "Geist Mono", Menlo, Courier, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--muted-foreground);
+  opacity: 0.85;
+}
+
+/* Fields: `a` text-like, `#` numeric (fieldCompletionType). Command params
+   get `=`; `property` is covered too so CodeMirror's hollow square never
+   renders anywhere in our popups. */
+:root .cm-tooltip-autocomplete .cm-completionIcon-field-alpha {
+  color: var(--syntax-field);
+}
+:root .cm-tooltip-autocomplete .cm-completionIcon-field-alpha::after {
+  content: "a";
+}
+:root .cm-tooltip-autocomplete .cm-completionIcon-field-number {
+  color: var(--syntax-number);
+}
+:root .cm-tooltip-autocomplete .cm-completionIcon-field-number::after {
+  content: "#";
+}
+:root .cm-tooltip-autocomplete .cm-completionIcon-field-param,
+:root .cm-tooltip-autocomplete .cm-completionIcon-property {
+  color: var(--syntax-field);
+}
+:root .cm-tooltip-autocomplete .cm-completionIcon-field-param::after,
+:root .cm-tooltip-autocomplete .cm-completionIcon-property::after {
+  content: "=";
+}
+
+/* Selected row: glyphs follow --primary-foreground so they stay legible on
+   every theme's --primary (light themes / Matte Black use dark-on-light). */
+:root .cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionIcon {
+  color: var(--primary-foreground);
+  opacity: 1;
 }
 
 /* Lint gutter styling */
@@ -2517,16 +3126,16 @@ body {
 }
 
 /* Dark mode adjustments for CodeMirror */
-:is(.dark, .matte) .cm-selectionBackground,
-:is(.dark, .matte) .cm-focused .cm-selectionBackground {
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .cm-selectionBackground,
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .cm-focused .cm-selectionBackground {
   background-color: rgba(59, 130, 246, 0.25) !important;
 }
 
-:is(.dark, .matte) .cm-activeLine {
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .cm-activeLine {
   background-color: rgba(255, 255, 255, 0.03) !important;
 }
 
-:is(.dark, .matte) .cm-activeLineGutter {
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .cm-activeLineGutter {
   background-color: rgba(255, 255, 255, 0.03) !important;
 }
 

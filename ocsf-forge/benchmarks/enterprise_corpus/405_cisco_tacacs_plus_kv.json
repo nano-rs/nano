@@ -1,0 +1,23 @@
+{
+  "id": "cisco_tacacs_plus_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Cisco TACACS+",
+  "description": "Google SecOps [CISCO_TACACS] (SYSLOG + KV) — Cisco TACACS+ network device AAA authentication and command syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 tacacs-01.corp.example.com tac_plus[2140]: timestamp=\"2026-11-28T14:22:01Z\" event=\"TACACS_AUTH\" user=\"netadm_alice\" src_ip=\"10.20.0.40\" nas_ip=\"10.10.0.1\" port=\"vty0\" service=\"shell\" priv_lvl=\"15\" cmd=\"login\" action=\"permit\" result=\"PASS\"",
+    "<132>Nov 28 14:22:07 tacacs-01.corp.example.com tac_plus[2140]: timestamp=\"2026-11-28T14:22:07Z\" event=\"TACACS_AUTH\" user=\"bob\" src_ip=\"203.0.113.77\" nas_ip=\"10.10.0.1\" port=\"vty1\" service=\"shell\" priv_lvl=\"1\" cmd=\"login\" action=\"deny\" result=\"FAIL\"",
+    "<134>Nov 28 14:22:13 tacacs-01.corp.example.com tac_plus[2140]: timestamp=\"2026-11-28T14:22:13Z\" event=\"TACACS_CMD\" user=\"netadm_alice\" src_ip=\"10.20.0.40\" nas_ip=\"10.10.0.1\" port=\"vty0\" service=\"shell\" priv_lvl=\"15\" cmd=\"show running-config\" action=\"permit\" result=\"PASS\"",
+    "<132>Nov 28 14:22:19 tacacs-01.corp.example.com tac_plus[2140]: timestamp=\"2026-11-28T14:22:19Z\" event=\"TACACS_CMD\" user=\"netops_eve\" src_ip=\"10.20.8.41\" nas_ip=\"10.10.0.2\" port=\"vty2\" service=\"shell\" priv_lvl=\"7\" cmd=\"configure terminal\" action=\"deny\" result=\"FAIL\"",
+    "<134>Nov 28 14:22:25 tacacs-02.corp.example.com tac_plus[2141]: timestamp=\"2026-11-28T14:22:25Z\" event=\"TACACS_CMD\" user=\"netadm_dave\" src_ip=\"10.20.0.42\" nas_ip=\"10.10.0.3\" port=\"vty0\" service=\"shell\" priv_lvl=\"15\" cmd=\"write memory\" action=\"permit\" result=\"PASS\"",
+    "<134>Nov 28 14:22:31 tacacs-02.corp.example.com tac_plus[2141]: timestamp=\"2026-11-28T14:22:31Z\" event=\"TACACS_AUTH\" user=\"netadm_carol\" src_ip=\"10.20.0.45\" nas_ip=\"10.10.0.4\" port=\"vty0\" service=\"shell\" priv_lvl=\"15\" cmd=\"enable\" action=\"permit\" result=\"PASS\"",
+    "<132>Nov 28 14:22:38 tacacs-01.corp.example.com tac_plus[2140]: timestamp=\"2026-11-28T14:22:38Z\" event=\"TACACS_AUTH\" user=\"admin\" src_ip=\"192.0.2.88\" nas_ip=\"10.10.0.1\" port=\"vty3\" service=\"shell\" priv_lvl=\"1\" cmd=\"login\" action=\"deny\" result=\"FAIL\""
+  ]
+}

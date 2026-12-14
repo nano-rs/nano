@@ -4,6 +4,7 @@ import { useState, useCallback } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { formatDistanceToNow } from 'date-fns';
+import { toast } from 'sonner';
 import {
   Bell,
   BookOpen,
@@ -22,6 +23,7 @@ import {
   RefreshCw,
   FileText,
   ShieldAlert,
+  HardDrive,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
@@ -32,18 +34,24 @@ import {
   notificationCountQueryOptions,
   notificationListQueryOptions,
 } from '@/components/notification-query-policy';
+import { SETTINGS_LANDING_PERMISSIONS } from '@/components/layout/settings/sections';
 import { useAuth } from '@/contexts/AuthContext';
+import { useCapabilities, type Capabilities } from '@/hooks/use-capabilities';
+import { formatUTC } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
 import { api, Notification, NotificationType } from '@/lib/api';
 
-const NOTIFICATION_ICONS: Record<NotificationType, typeof Bell> = {
+export const NOTIFICATION_ICONS: Record<NotificationType, typeof Bell> = {
   case_mention: MessageSquare,
   case_assigned: UserPlus,
   case_status_change: AlertTriangle,
   case_shared: Share2,
+  case_escalated: ShieldAlert,
   alert_assigned: AlertTriangle,
   ai_provider_down: ServerCrash,
   data_feed_stale: Database,
+  disk_pressure_warning: HardDrive,
+  disk_pressure_partition_dropped: HardDrive,
   search_access_removed: Info,
   case_access_removed: Info,
   system: Info,
@@ -54,6 +62,7 @@ const NOTIFICATION_ICONS: Record<NotificationType, typeof Bell> = {
   tuning_reverted: AlertTriangle,
   search_completed: Search,
   search_failed: XCircle,
+  stuck_query_detected: Clock,
   notebook_mention: BookOpen,
   // NAN-1793: a scheduled report finished — link points at the /reports list.
   report_ready: FileText,
@@ -65,16 +74,20 @@ const NOTIFICATION_ICONS: Record<NotificationType, typeof Bell> = {
 // Tone bucket per notification kind. Drives the icon-tile colour so the
 // row's purpose reads at a glance without leaning on the title text.
 type Tone = 'attention' | 'warn' | 'danger' | 'good' | 'neutral';
-const NOTIFICATION_TONE: Partial<Record<NotificationType, Tone>> = {
+export const NOTIFICATION_TONE: Partial<Record<NotificationType, Tone>> = {
   case_status_change: 'warn',
+  case_escalated: 'danger',
   alert_assigned: 'danger',
   ai_provider_down: 'danger',
   data_feed_stale: 'warn',
+  disk_pressure_warning: 'warn',
+  disk_pressure_partition_dropped: 'danger',
   tuning_validation_complete: 'good',
   tuning_promoted: 'good',
   tuning_reverted: 'warn',
   search_completed: 'good',
   search_failed: 'danger',
+  stuck_query_detected: 'warn',
   search_access_removed: 'warn',
   case_access_removed: 'warn',
   report_ready: 'good',
@@ -90,10 +103,102 @@ const TONE_TILE: Record<Tone, string> = {
   neutral: 'bg-foreground/8 text-muted-foreground',
 };
 
+interface LinkGate {
+  prefix: string;
+  permissions?: string | readonly string[];
+  capability?: keyof Capabilities;
+}
+
+// Ordered most-specific prefix first so sub-routes match before parents.
+const NOTIFICATION_LINK_GATES: LinkGate[] = [
+  { prefix: '/rules/tuning', permissions: 'detections:view', capability: 'aiTuning' },
+  { prefix: '/rules/ioc-lists', permissions: 'enrichments:view', capability: 'iocLists' },
+  { prefix: '/rules/lookup-tables', permissions: 'lookup:view' },
+  { prefix: '/rules/repositories', permissions: 'rule_repositories:view' },
+  { prefix: '/rules', permissions: 'detections:view' },
+  { prefix: '/settings/storage', permissions: 'settings:retention' },
+  { prefix: '/settings/ai', permissions: ['settings:ai', 'settings:ai_providers', 'settings:agent_models'], capability: 'melod' },
+  { prefix: '/settings/notifications', permissions: 'settings:webhooks' },
+  { prefix: '/settings/webhooks', permissions: 'settings:webhooks' },
+  { prefix: '/settings/access-control', permissions: ['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'sessions:admin'] },
+  { prefix: '/settings/audit', permissions: 'audit:view' },
+  { prefix: '/settings/cases', permissions: 'settings:system', capability: 'cases' },
+  { prefix: '/settings/soar', permissions: ['settings:system', 'soar:view'], capability: 'soar' },
+  { prefix: '/settings/hunts', permissions: 'hunts:view', capability: 'hunts' },
+  { prefix: '/settings/risk', permissions: 'risk:configure', capability: 'risk' },
+  { prefix: '/settings/prevalence', permissions: 'prevalence:configure' },
+  { prefix: '/settings/source-scopes', permissions: 'source_scopes:view' },
+  { prefix: '/settings/compliance', permissions: 'compliance:export', capability: 'complianceExport' },
+  { prefix: '/settings/gdpr', permissions: 'gdpr:anonymize' },
+  { prefix: '/settings/search', permissions: 'settings:system' },
+  { prefix: '/settings/user' },
+  { prefix: '/settings', permissions: SETTINGS_LANDING_PERMISSIONS },
+  { prefix: '/inbox', permissions: 'cases:view', capability: 'cases' },
+  { prefix: '/cases', permissions: 'cases:view', capability: 'cases' },
+  { prefix: '/alerts', permissions: 'alerts:view' },
+  { prefix: '/search', permissions: 'search:view' },
+  { prefix: '/reports', permissions: 'search:view' },
+  { prefix: '/dashboards', permissions: 'dashboards:view' },
+  { prefix: '/observability', permissions: 'search:execute' },
+  { prefix: '/trace', permissions: 'search:execute' },
+  { prefix: '/notebooks', permissions: 'notebooks:view', capability: 'notebooks' },
+  { prefix: '/hunts', permissions: 'hunts:view', capability: 'hunts' },
+  { prefix: '/playbooks', permissions: 'playbooks:view', capability: 'playbooks' },
+  { prefix: '/automation', permissions: 'soar:view', capability: 'soar' },
+  { prefix: '/risk', permissions: 'risk:view', capability: 'risk' },
+  { prefix: '/prevalence', permissions: 'prevalence:view' },
+  { prefix: '/platform/health', permissions: 'settings:system' },
+  { prefix: '/ingestion/pipelines', permissions: 'parsers:view' },
+  { prefix: '/ingestion/log-sources', permissions: ['log_sources:view', 'source_configs:view', 'credentials:view'] },
+  { prefix: '/marketplace', permissions: 'enrichments:view' },
+  { prefix: '/enrichments', permissions: 'enrichments:view' },
+];
+
+/**
+ * Validate a notification link before navigating:
+ * 1. Must be an internal relative path (starts with `/` and not `//`, no scheme).
+ * 2. Viewer must hold the target surface's capability and permission(s) so
+ *    revoked or open-core users aren't dumped onto Access Denied or a stub.
+ */
+export function resolveSafeNotificationLink(
+  link: string | null | undefined,
+  hasPermission: (p: string) => boolean,
+  hasAnyPermission: (ps: string[]) => boolean,
+  capabilities: Partial<Capabilities> | null | undefined,
+): string | null {
+  if (!link) return null;
+  const trimmed = link.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\') || /[\r\n]/.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, 'https://nano.local');
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== 'https://nano.local') return null;
+  const pathname = parsed.pathname;
+  const gate = NOTIFICATION_LINK_GATES.find(
+    (g) => pathname === g.prefix || pathname.startsWith(`${g.prefix}/`),
+  );
+  if (gate) {
+    if (gate.capability && !capabilities?.[gate.capability]) return null;
+    if (gate.permissions) {
+      const ok = Array.isArray(gate.permissions)
+        ? hasAnyPermission([...gate.permissions])
+        : hasPermission(gate.permissions as string);
+      if (!ok) return null;
+    }
+  }
+  return `${pathname}${parsed.search}${parsed.hash}`;
+}
+
 export function NotificationBell() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { hasPermission } = useAuth();
+  const { hasPermission, hasAnyPermission } = useAuth();
+  const { capabilities } = useCapabilities();
   const [open, setOpen] = useState(false);
   const canView = canViewNotifications(hasPermission);
 
@@ -101,7 +206,14 @@ export function NotificationBell() {
     notificationCountQueryOptions(canView, () => api.getUnreadNotificationCount()),
   );
 
-  const { data: notificationsData, isLoading } = useQuery(
+  const {
+    data: notificationsData,
+    isLoading,
+    isError,
+    error,
+    refetch,
+    isFetching,
+  } = useQuery(
     notificationListQueryOptions(canView && open, () => api.getNotifications(20)),
   );
 
@@ -111,6 +223,9 @@ export function NotificationBell() {
       queryClient.invalidateQueries({ queryKey: ['notifications'] });
       queryClient.invalidateQueries({ queryKey: ['notifications-count'] });
     },
+    onError: () => {
+      toast.error('Failed to mark notification as read');
+    },
   });
 
   const markAllReadMutation = useMutation({
@@ -119,6 +234,9 @@ export function NotificationBell() {
       queryClient.invalidateQueries({ queryKey: ['notifications'] });
       queryClient.invalidateQueries({ queryKey: ['notifications-count'] });
     },
+    onError: () => {
+      toast.error('Failed to mark all notifications as read');
+    },
   });
 
   const handleNotificationClick = useCallback(
@@ -126,12 +244,18 @@ export function NotificationBell() {
       if (!notification.read_at) {
         markReadMutation.mutate(notification.id);
       }
-      if (notification.link) {
+      const safeLink = resolveSafeNotificationLink(
+        notification.link,
+        hasPermission,
+        hasAnyPermission,
+        capabilities,
+      );
+      if (safeLink) {
         setOpen(false);
-        navigate(notification.link);
+        navigate(safeLink);
       }
     },
-    [markReadMutation, navigate],
+    [markReadMutation, navigate, hasPermission, hasAnyPermission, capabilities],
   );
 
   const unreadCount = countData?.count ?? 0;
@@ -210,6 +334,25 @@ export function NotificationBell() {
             <div className="flex items-center justify-center py-12">
               <LoadingIcon className="w-4 h-4 text-muted-foreground" />
             </div>
+          ) : isError ? (
+            <div role="alert" className="flex flex-col items-center justify-center py-10 px-4 text-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-destructive" />
+              <p className="text-[12px] font-medium text-foreground">
+                Failed to load notifications
+              </p>
+              <p className="text-[11px] font-mono text-muted-foreground break-words">
+                {error instanceof Error ? error.message : 'Unable to reach notification service.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => void refetch()}
+                disabled={isFetching}
+                className="mt-1 h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md border border-border bg-card text-[11px] font-mono text-foreground hover:bg-foreground/5 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={cn('w-3 h-3', isFetching && 'animate-spin')} />
+                Retry
+              </button>
+            </div>
           ) : notifications.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 gap-2">
               <Bell className="w-5 h-5 text-muted-foreground/40" />
@@ -263,7 +406,10 @@ export function NotificationBell() {
                             {notification.message}
                           </p>
                         )}
-                        <p className="text-[10.5px] font-mono text-muted-foreground/70 mt-1 tabular-nums">
+                        <p
+                          className="text-[10.5px] font-mono text-muted-foreground/70 mt-1 tabular-nums"
+                          title={formatUTC(notification.created_at)}
+                        >
                           {formatDistanceToNow(new Date(notification.created_at), {
                             addSuffix: true,
                           })}

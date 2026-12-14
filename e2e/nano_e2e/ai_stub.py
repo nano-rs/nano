@@ -370,12 +370,15 @@ def hunt_tool_calls(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | s
         lead = named if named else _LEAD_ID.search(prompt)
         entity = re.search(r"entity_value: (\S+)", prompt)
         host = entity.group(1) if entity else ""
-        # The finding's own evidence pointers (`<id> source_type=... at ...`
-        # lines in the claim fence): fetched first and cited first, so the
+        # The finding's own evidence pointers (`<id> metadata.log_source=...` or legacy
+        # `source_type=...` lines in the claim fence): fetched first and cited first, so the
         # verdict's citations verify (other UUIDs in the context are memory).
         pointers = list(dict.fromkeys(
             m.group(1) for m in re.finditer(
-                r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) source_type=", prompt, re.MULTILINE)))
+                r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) (?:metadata\.log_source|source_type)=",
+                prompt,
+                re.MULTILINE,
+            )))
         if "get_events" not in made:
             ids = (pointers + [i for i in _ANY_UUID.findall(prompt) if i not in pointers])[:10]
             return "hunt_reviewer", [_call("get_events", {"ids": ids})]

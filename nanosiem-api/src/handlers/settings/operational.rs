@@ -864,6 +864,10 @@ pub async fn update_search_query_limits(
         _ => ApiError::InternalError(e.to_string()),
     })?;
 
+    if let Some(ref nano) = state.nano_ocsf {
+        nano.set_query_limits(&updated);
+    }
+
     state.emit_audit(
         AuditEvent::builder(AuditSource::Settings, SEARCH_SETTINGS_UPDATED)
             .actor(Some(auth.user_id()), None)

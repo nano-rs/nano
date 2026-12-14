@@ -1,0 +1,24 @@
+{
+  "id": "bluecat_edge",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Bluecat Edge DNS Resolver",
+  "description": "Google SecOps [BLUECAT_EDGE] (JSON, KV, SYSLOG) — BlueCat Edge Service Point DNS resolver query JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "{\"time\": 1794730501120, \"source\": \"10.30.1.22\", \"query\": \"portal.vendor.example\", \"queryType\": \"A\", \"action\": \"ALLOW\", \"response\": \"NOERROR\", \"policyName\": \"Corp-Default\", \"siteName\": \"US-East-HQ\", \"siteId\": \"site-us-east-01\", \"answers\": [\"198.51.100.42\"], \"threatIndicator\": null, \"latencyMs\": 4}",
+    "{\"time\": 1794730522120, \"source\": \"10.30.1.35\", \"query\": \"c2-drop.malicious.example\", \"queryType\": \"A\", \"action\": \"BLOCK\", \"response\": \"NXDOMAIN\", \"policyName\": \"Threat-Block\", \"siteName\": \"US-East-HQ\", \"siteId\": \"site-us-east-01\", \"answers\": [], \"threatIndicator\": \"Botnet_C2\", \"latencyMs\": 2}",
+    "{\"time\": 1794730565120, \"source\": \"10.30.2.14\", \"query\": \"api.saas.example\", \"queryType\": \"AAAA\", \"action\": \"ALLOW\", \"response\": \"NOERROR\", \"policyName\": \"Corp-Default\", \"siteName\": \"US-East-HQ\", \"siteId\": \"site-us-east-01\", \"answers\": [\"2001:db8::42\"], \"threatIndicator\": null, \"latencyMs\": 6}",
+    "{\"time\": 1794730608120, \"source\": \"10.30.3.19\", \"query\": \"dga-8a9b7c.suspicious.example\", \"queryType\": \"TXT\", \"action\": \"BLOCK\", \"response\": \"NXDOMAIN\", \"policyName\": \"DGA-Defense\", \"siteName\": \"US-East-HQ\", \"siteId\": \"site-us-east-01\", \"answers\": [], \"threatIndicator\": \"Algorithmic_Domain\", \"latencyMs\": 3}",
+    "{\"time\": 1794730639120, \"source\": \"10.30.4.11\", \"query\": \"internal-git.corp.internal\", \"queryType\": \"A\", \"action\": \"ALLOW\", \"response\": \"NOERROR\", \"policyName\": \"Internal-Split\", \"siteName\": \"US-East-HQ\", \"siteId\": \"site-us-east-01\", \"answers\": [\"10.20.2.15\"], \"threatIndicator\": null, \"latencyMs\": 1}",
+    "{\"time\": 1794730710120, \"source\": \"10.30.2.55\", \"query\": \"unresolvable.missing.example\", \"queryType\": \"A\", \"action\": \"MONITOR\", \"response\": \"SERVFAIL\", \"policyName\": \"Corp-Monitor\", \"siteName\": \"US-East-HQ\", \"siteId\": \"site-us-east-01\", \"answers\": [], \"threatIndicator\": null, \"latencyMs\": 142}",
+    "{\"time\": 1794730752120, \"source\": \"10.30.5.80\", \"query\": \"phish-login.bad.example\", \"queryType\": \"A\", \"action\": \"REDIRECT\", \"response\": \"NOERROR\", \"policyName\": \"Phishing-Sinkhole\", \"siteName\": \"US-East-HQ\", \"siteId\": \"site-us-east-01\", \"answers\": [\"192.0.2.250\"], \"threatIndicator\": \"Phishing\", \"latencyMs\": 3}"
+  ]
+}

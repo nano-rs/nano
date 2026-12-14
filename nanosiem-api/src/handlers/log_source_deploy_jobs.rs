@@ -13,6 +13,7 @@
 //! - GET /api/log-sources/deploy-jobs/{job_id} - Poll one job
 //! - GET /api/log-sources/{id}/deploy-jobs - Recent jobs for a source
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -24,10 +25,11 @@ use axum::{
 };
 use futures::FutureExt;
 use nanosiem_core::log_sources::deploy_jobs::{
-    DeployJob, DeployJobKind, DeployJobState, DeployPhase, DeployProgress, JobOutcome,
-    NewDeployJob,
+    DeployJob, DeployJobError, DeployJobKind, DeployJobState, DeployPhase, DeployProgress,
+    JobOutcome, NewDeployJob,
 };
-use nanosiem_core::log_sources::DeploymentResult;
+use nanosiem_core::log_sources::health_series::source_route_keys;
+use nanosiem_core::log_sources::{DeploymentResult, LogSource};
 use nanosiem_core::typeid::{self, TypeIdParam};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -222,7 +224,12 @@ where
             },
         )
         .await
-        .map_err(|e| ApiError::InternalError(format!("Could not start the deploy job: {e}")))?;
+        .map_err(|e| match e {
+            DeployJobError::LogSourceNotFound => {
+                ApiError::NotFound("Log source not found".to_string())
+            }
+            other => ApiError::InternalError(format!("Could not start the deploy job: {other}")),
+        })?;
 
     if submitted.coalesced {
         audit.emit(
@@ -262,6 +269,41 @@ where
     }
 }
 
+/// Returns true when any route key of `source` is in the viewer's per-source
+/// deny set (fail-closed: restricted viewers cannot inspect deploy jobs or
+/// validation diagnostics for denied log sources).
+pub(crate) fn is_log_source_denied(source: &LogSource, deny_set: &BTreeSet<String>) -> bool {
+    if deny_set.is_empty() {
+        return false;
+    }
+    source_route_keys(source)
+        .iter()
+        .any(|key| deny_set.contains(key))
+}
+
+/// Filter a deploy job against the caller's per-source deny set.
+/// - Per-source jobs (`log_source_id = Some(id)`): permitted only when the
+///   loaded source is NOT denied. If the source cannot be resolved, fail closed.
+/// - Global `DeployAll` jobs (`log_source_id = None`): fail closed whenever the
+///   caller has a non-empty deny set, since deploy-all progress and validation
+///   messages span every log source including denied ones.
+fn deploy_job_visible_to_viewer(
+    job: &DeployJob,
+    source: Option<&LogSource>,
+    deny_set: &BTreeSet<String>,
+) -> bool {
+    if deny_set.is_empty() {
+        return true;
+    }
+    if job.log_source_id.is_none() {
+        return false;
+    }
+    match source {
+        Some(src) => !is_log_source_denied(src, deny_set),
+        None => false,
+    }
+}
+
 /// Poll one deploy job.
 #[utoipa::path(
     get,
@@ -291,6 +333,20 @@ pub async fn get_deploy_job(
         .await
         .map_err(|e| ApiError::InternalError(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("Deploy job not found: {job_id}")))?;
+
+    let deny_set = auth.effective_source_deny_set();
+    if !deny_set.is_empty() {
+        let source = match job.log_source_id {
+            Some(source_id) => state.log_source_service.get(source_id).await.ok(),
+            None => None,
+        };
+        if !deploy_job_visible_to_viewer(&job, source.as_ref(), &deny_set) {
+            return Err(ApiError::NotFound(format!(
+                "Deploy job not found: {job_id}"
+            )));
+        }
+    }
+
     Ok(Json(with_reload_status(job)))
 }
 
@@ -314,6 +370,7 @@ pub struct DeployJobListQuery {
     responses(
         (status = 200, description = "Recent deploy jobs", body = Vec<DeployJob>),
         (status = 403, description = "Forbidden"),
+        (status = 404, description = "Not found"),
     ),
     security(("api_key" = []))
 )]
@@ -324,12 +381,34 @@ pub async fn list_log_source_deploy_jobs(
     Query(query): Query<DeployJobListQuery>,
 ) -> Result<Json<Vec<DeployJob>>, ApiError> {
     ensure_permission(&auth, LOG_SOURCES_VIEW)?;
+
+    let deny_set = auth.effective_source_deny_set();
+    let source = if !deny_set.is_empty() {
+        let src = state
+            .log_source_service
+            .get(*id)
+            .await
+            .map_err(|_| ApiError::NotFound(format!("Log source not found: {}", *id)))?;
+        if is_log_source_denied(&src, &deny_set) {
+            return Err(ApiError::NotFound(format!("Log source not found: {}", *id)));
+        }
+        Some(src)
+    } else {
+        None
+    };
+
     let jobs = state
         .log_source_deploy_jobs
         .list_for_source(*id, query.limit.unwrap_or(10))
         .await
         .map_err(|e| ApiError::InternalError(e.to_string()))?;
-    Ok(Json(jobs.into_iter().map(with_reload_status).collect()))
+
+    let visible = jobs
+        .into_iter()
+        .filter(|job| deploy_job_visible_to_viewer(job, source.as_ref(), &deny_set))
+        .map(with_reload_status)
+        .collect();
+    Ok(Json(visible))
 }
 
 #[derive(utoipa::OpenApi)]
@@ -362,5 +441,89 @@ mod job_message_tests {
         assert!(!message.starts_with("Validation error"));
         let other = ApiError::InternalError("boom".into());
         assert_eq!(job_error_message(&other), other.to_string());
+    }
+
+    #[test]
+    fn deploy_job_visibility_enforces_per_source_deny_set() {
+        use chrono::Utc;
+
+        let now = Utc::now();
+        let make_source = |name: &str, match_values: Option<Vec<&str>>| LogSource {
+            id: Uuid::now_v7(),
+            name: name.to_string(),
+            description: None,
+            namespace: "default".to_string(),
+            timezone: "UTC".to_string(),
+            source_type: "routed".to_string(),
+            dispatch_source_config_id: None,
+            dispatch_source_config_type: None,
+            parser_vrl: String::new(),
+            output_fields: None,
+            extension_vrl: None,
+            extension_enabled: false,
+            category: None,
+            vendor: None,
+            product: None,
+            icon: None,
+            color: None,
+            match_field: None,
+            match_pattern: None,
+            match_values: match_values.map(|vs| vs.into_iter().map(String::from).collect()),
+            validated: true,
+            validation_error: None,
+            deployed: true,
+            deployed_at: Some(now),
+            enabled: true,
+            lifecycle_status: "active".to_string(),
+            stale_alert_enabled: false,
+            stale_threshold_minutes: 60,
+            sampling_ratio: None,
+            sampling_exclude_condition: None,
+            kind: "log".to_string(),
+            enrich_kind: None,
+            enrich_source: None,
+            target_table: None,
+            normalize_vrl: None,
+            source_parser_repository_id: None,
+            source_parser_path: None,
+            source_parser_linked: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let make_job = |source_id: Option<Uuid>, kind: DeployJobKind| DeployJob {
+            id: Uuid::now_v7(),
+            kind,
+            log_source_id: source_id,
+            state: DeployJobState::Running,
+            phase: DeployPhase::Validating,
+            message: None,
+            result: None,
+            error_status: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: None,
+            heartbeat_at: now,
+            coalesced: false,
+            status_path: "/api/log-sources/deploy-jobs/djob_test".to_string(),
+        };
+
+        let allowed_src = make_source("VPC Flow", Some(vec!["aws_vpc_flow"]));
+        let denied_src = make_source("Audit Logs", Some(vec!["audit_logs", "corp_audit"]));
+        let allowed_job = make_job(Some(allowed_src.id), DeployJobKind::Deploy);
+        let denied_job = make_job(Some(denied_src.id), DeployJobKind::Deploy);
+        let deploy_all_job = make_job(None, DeployJobKind::DeployAll);
+
+        let mut deny_set = BTreeSet::new();
+        deny_set.insert("audit_logs".to_string());
+
+        // Unrestricted viewer sees all jobs.
+        assert!(deploy_job_visible_to_viewer(&denied_job, Some(&denied_src), &BTreeSet::new()));
+        assert!(deploy_job_visible_to_viewer(&deploy_all_job, None, &BTreeSet::new()));
+
+        // Restricted viewer sees allowed source job, but NOT denied source, missing source, or deploy-all jobs.
+        assert!(deploy_job_visible_to_viewer(&allowed_job, Some(&allowed_src), &deny_set));
+        assert!(!deploy_job_visible_to_viewer(&denied_job, Some(&denied_src), &deny_set));
+        assert!(!deploy_job_visible_to_viewer(&allowed_job, None, &deny_set));
+        assert!(!deploy_job_visible_to_viewer(&deploy_all_job, Some(&allowed_src), &deny_set));
     }
 }

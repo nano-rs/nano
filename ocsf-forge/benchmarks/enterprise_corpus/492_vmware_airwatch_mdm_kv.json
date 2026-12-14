@@ -1,0 +1,23 @@
+{
+  "id": "vmware_airwatch_mdm_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "VMware AirWatch",
+  "description": "Google SecOps [AIRWATCH] (SYSLOG + KV) — VMware Workspace ONE AirWatch MDM enrollment and compliance syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ws1-uem-01.corp.example.com AirWatch: timestamp=\"2026-11-28T14:22:01Z\" Event=\"DeviceEnrolled\" EventType=\"Device\" User=\"alice@example.com\" DeviceFriendlyName=\"iPhone-Alice-MDM\" SrcIP=\"198.51.100.44\" OrganizationGroup=\"Corp-Global\" Severity=\"Notice\" Action=\"Enroll\" Result=\"Success\"",
+    "<132>Nov 28 14:22:07 ws1-uem-01.corp.example.com AirWatch: timestamp=\"2026-11-28T14:22:07Z\" Event=\"CompromisedDetected\" EventType=\"Compliance\" User=\"eve@example.com\" DeviceFriendlyName=\"Pixel-Eve-MDM\" SrcIP=\"198.51.100.77\" OrganizationGroup=\"Corp-Global\" Severity=\"Critical\" Action=\"Quarantine\" Result=\"Triggered\"",
+    "<134>Nov 28 14:22:13 ws1-uem-01.corp.example.com AirWatch: timestamp=\"2026-11-28T14:22:13Z\" Event=\"EnterpriseWipeRequested\" EventType=\"Admin\" User=\"adm_carol@example.com\" DeviceFriendlyName=\"iPad-Lost-04\" SrcIP=\"10.20.0.45\" OrganizationGroup=\"Corp-Sales\" Severity=\"Warning\" Action=\"Wipe\" Result=\"Success\"",
+    "<134>Nov 28 14:22:19 ws1-uem-01.corp.example.com AirWatch: timestamp=\"2026-11-28T14:22:19Z\" Event=\"ProfileInstalled\" EventType=\"Device\" User=\"bob@example.com\" DeviceFriendlyName=\"MacBook-Bob-MDM\" SrcIP=\"10.20.2.21\" OrganizationGroup=\"Corp-Finance\" Severity=\"Info\" Action=\"InstallProfile\" Result=\"Success\"",
+    "<132>Nov 28 14:22:25 ws1-uem-01.corp.example.com AirWatch: timestamp=\"2026-11-28T14:22:25Z\" Event=\"ComplianceViolation\" EventType=\"Compliance\" User=\"dave@example.com\" DeviceFriendlyName=\"iPhone-Dave-MDM\" SrcIP=\"198.51.100.55\" OrganizationGroup=\"Corp-Eng\" Severity=\"Warning\" Action=\"BlockEmail\" Result=\"Triggered\"",
+    "<134>Nov 28 14:22:31 ws1-uem-01.corp.example.com AirWatch: timestamp=\"2026-11-28T14:22:31Z\" Event=\"ApplicationInstalled\" EventType=\"Device\" User=\"frank@example.com\" DeviceFriendlyName=\"MacBook-Frank-MDM\" SrcIP=\"10.20.4.12\" OrganizationGroup=\"Corp-Eng\" Severity=\"Info\" Action=\"InstallApp\" Result=\"Success\"",
+    "<134>Nov 28 14:22:38 ws1-uem-01.corp.example.com AirWatch: timestamp=\"2026-11-28T14:22:38Z\" Event=\"DeviceUnenrolled\" EventType=\"Admin\" User=\"adm_alice@example.com\" DeviceFriendlyName=\"iPhone-Old-09\" SrcIP=\"10.20.0.40\" OrganizationGroup=\"Corp-Global\" Severity=\"Notice\" Action=\"Unenroll\" Result=\"Success\""
+  ]
+}

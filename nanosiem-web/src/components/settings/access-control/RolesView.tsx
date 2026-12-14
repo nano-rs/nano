@@ -26,6 +26,7 @@ import {
   } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
+import { formatUTCDate } from '@/lib/date-utils';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import {
@@ -34,6 +35,7 @@ import {
   type PermissionInfo,
   type UserDetail,
 } from '@/lib/api';
+import { fetchAllUsers } from './pagination';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { CreateRoleDialog } from './CreateRoleDialog';
@@ -243,7 +245,7 @@ function RoleDetailView({
           </Labeled>
           <Labeled label="Type">{locked ? 'System' : 'Custom'}</Labeled>
           <Labeled label="Last modified" mono>
-            {locked ? '—' : new Date(role.updated_at).toLocaleDateString()}
+            {locked ? '—' : formatUTCDate(role.updated_at)}
           </Labeled>
         </div>
 
@@ -419,7 +421,7 @@ export function RolesView() {
       // independently and only with users:view, so a refused /api/users can
       // never discard the role list.
       const usersPromise = canViewUsers
-        ? api.listUsers().then(res => res.users, () => null)
+        ? fetchAllUsers().then(res => res.users, () => null)
         : Promise.resolve(null);
       const [rolesRes, permsRes, usersRes] = await Promise.all([
         api.listRoles(),

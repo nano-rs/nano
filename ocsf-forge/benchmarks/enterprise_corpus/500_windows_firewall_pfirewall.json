@@ -1,0 +1,27 @@
+{
+  "id": "windows_firewall_pfirewall",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Windows Firewall",
+  "description": "Google SecOps [WINDOWS_FIREWALL] (Space Separated) — Windows Defender Firewall pfirewall.log W3C space-separated packet log",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#Version: 1.5",
+    "#Software: Microsoft Windows Firewall",
+    "#Time Format: Local",
+    "#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path",
+    "2026-11-28 14:22:01 ALLOW TCP 10.20.1.15 198.51.100.44 51422 443 60 S 1849201122 0 64240 - - - SEND",
+    "2026-11-28 14:22:06 DROP TCP 203.0.113.77 10.20.2.10 49102 3389 52 S 99123456 0 65535 - - - RECEIVE",
+    "2026-11-28 14:22:11 ALLOW UDP 10.20.1.18 10.20.0.10 53011 53 74 - - - - - - - SEND",
+    "2026-11-28 14:22:17 DROP TCP 192.0.2.88 10.20.2.10 55812 445 52 S 77412009 0 64240 - - - RECEIVE",
+    "2026-11-28 14:22:23 ALLOW ICMP 10.20.0.40 10.20.2.10 - - 60 - - - - 8 0 - RECEIVE",
+    "2026-11-28 14:22:29 DROP UDP 203.0.113.199 10.20.3.12 44120 161 88 - - - - - - - RECEIVE",
+    "2026-11-28 14:22:35 ALLOW TCP 10.20.5.33 10.20.9.10 52110 1433 60 S 221904411 0 64240 - - - SEND"
+  ]
+}

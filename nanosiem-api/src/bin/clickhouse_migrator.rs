@@ -675,10 +675,23 @@ async fn run_drop_ocsf_legacy(confirm: bool) -> Result<bool> {
 }
 
 async fn run() -> Result<()> {
-    tracing::info!("Starting ClickHouse schema migration");
+    let nano_ocsf_mode = std::env::var("NANO_OCSF_DATA_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if nano_ocsf_mode {
+        tracing::info!(
+            "NANO_OCSF_DATA_DIR set — starting PostgreSQL-only schema migration (ClickHouse skipped)"
+        );
+    } else {
+        tracing::info!("Starting ClickHouse schema migration");
+    }
 
-    let config =
-        DualPoolConfig::from_env().context("loading DualPool configuration from environment")?;
+    let config = if nano_ocsf_mode {
+        DualPoolConfig::from_env_with_clickhouse_url("http://127.0.0.1:1".to_string())
+            .context("loading PostgreSQL configuration from environment")?
+    } else {
+        DualPoolConfig::from_env().context("loading DualPool configuration from environment")?
+    };
     // NAN-5359: validate the Agent Lane settings before any DDL, so a bad
     // value fails in the first second instead of after the schema work.
     let agentlane_caps = agentlane_settings()?;
@@ -702,7 +715,7 @@ async fn run() -> Result<()> {
     // UDM (an install whose .env never recorded the profile). install.sh and
     // `nano upgrade` pin `udm` for those installs; this catches every path
     // that skips them. An explicit value is always respected.
-    {
+    if !nano_ocsf_mode {
         let schema_raw =
             std::env::var(nanosiem_core::schema::SCHEMA_PROFILE_ENV).unwrap_or_default();
         let (probe_client, _) = config.create_admin_clickhouse_client();
@@ -779,6 +792,10 @@ async fn run() -> Result<()> {
     }
     pg_db.close().await;
     tracing::info!("PostgreSQL migrations complete");
+    if nano_ocsf_mode {
+        tracing::info!("Skipping ClickHouse migrations (NANO_OCSF_DATA_DIR mode)");
+        return Ok(());
+    }
 
     let (admin_client, is_admin) = config.create_admin_clickhouse_client();
     if !is_admin {

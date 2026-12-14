@@ -1,0 +1,24 @@
+{
+  "id": "sonicwall_sma",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Sonicwall Secure Mobile Access",
+  "description": "Google SecOps [SONICWALL_SMA] (SYSLOG + KV, JSON) — SonicWall Secure Mobile Access (SMA) SSL-VPN syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4014,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 15:55:01 sma-vpn01.corp.internal id=sslvpn sn=C0EAE4110002 time=\"2026-11-15 15:55:01\" vp_time=\"2026-11-15 15:55:01 UTC\" fw=203.0.113.35 pri=6 m=401 c=10 src=198.51.100.84 dst=203.0.113.35 user=\"lpatel@corp.example\" usr=\"lpatel\" msg=\"User login successful\" agent=\"NetExtender 10.2.337\"",
+    "<134>Nov 15 15:55:29 sma-vpn01.corp.internal id=sslvpn sn=C0EAE4110002 time=\"2026-11-15 15:55:29\" vp_time=\"2026-11-15 15:55:29 UTC\" fw=203.0.113.35 pri=4 m=402 c=10 src=198.51.100.91 dst=203.0.113.35 user=\"admin@corp.example\" usr=\"admin\" msg=\"User authentication failed\" agent=\"Mozilla/5.0\"",
+    "<134>Nov 15 15:56:14 sma-vpn01.corp.internal id=sslvpn sn=C0EAE4110002 time=\"2026-11-15 15:56:14\" vp_time=\"2026-11-15 15:56:14 UTC\" fw=203.0.113.35 pri=6 m=405 c=10 src=198.51.100.84 dst=203.0.113.35 user=\"lpatel@corp.example\" usr=\"lpatel\" msg=\"NetExtender tunnel established assigned_ip=10.253.1.14\" agent=\"NetExtender 10.2.337\"",
+    "<134>Nov 15 15:56:48 sma-vpn01.corp.internal id=sslvpn sn=C0EAE4110002 time=\"2026-11-15 15:56:48\" vp_time=\"2026-11-15 15:56:48 UTC\" fw=203.0.113.35 pri=6 m=401 c=10 src=203.0.113.52 dst=203.0.113.35 user=\"alvarez@corp.example\" usr=\"alvarez\" msg=\"User login successful\" agent=\"MobileConnect 5.0\"",
+    "<134>Nov 15 15:57:22 sma-vpn01.corp.internal id=sslvpn sn=C0EAE4110002 time=\"2026-11-15 15:57:22\" vp_time=\"2026-11-15 15:57:22 UTC\" fw=203.0.113.35 pri=4 m=412 c=10 src=192.0.2.74 dst=203.0.113.35 user=\"rjohnson@corp.example\" usr=\"rjohnson\" msg=\"Endpoint Control posture denied\" agent=\"NetExtender 10.2.337\"",
+    "<134>Nov 15 15:58:08 sma-vpn01.corp.internal id=sslvpn sn=C0EAE4110002 time=\"2026-11-15 15:58:08\" vp_time=\"2026-11-15 15:58:08 UTC\" fw=203.0.113.35 pri=6 m=408 c=10 src=198.51.100.84 dst=203.0.113.35 user=\"lpatel@corp.example\" usr=\"lpatel\" msg=\"User logout completed\" agent=\"NetExtender 10.2.337\"",
+    "<134>Nov 15 15:58:45 sma-vpn01.corp.internal id=sslvpn sn=C0EAE4110002 time=\"2026-11-15 15:58:45\" vp_time=\"2026-11-15 15:58:45 UTC\" fw=203.0.113.35 pri=6 m=401 c=10 src=198.51.100.63 dst=203.0.113.35 user=\"mchen@corp.example\" usr=\"mchen\" msg=\"User login successful\" agent=\"NetExtender 10.2.337\""
+  ]
+}

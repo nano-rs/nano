@@ -1,0 +1,22 @@
+{
+  "id": "zendesk_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Zendesk Audit JSON",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Zendesk Audit JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"id\":770001,\"action\":\"update\",\"action_label\":\"Updated\",\"actor_id\":1001,\"actor_name\":\"alice@corp.example.com\",\"source_id\":1002,\"source_type\":\"user\",\"source_label\":\"bob@corp.example.com\",\"change_description\":\"Role changed from Agent to Administrator\",\"ip_address\":\"203.0.113.10\",\"created_at\":\"2026-11-28T14:22:01Z\",\"url\":\"https://support.example.com/api/v2/audit_logs/770001.json\"}",
+    "{\"id\":770002,\"action\":\"export\",\"action_label\":\"Exported\",\"actor_id\":1005,\"actor_name\":\"eve@corp.example.com\",\"source_id\":5001,\"source_type\":\"export\",\"source_label\":\"Full XML Ticket Export\",\"change_description\":\"Exported 12400 customer tickets\",\"ip_address\":\"203.0.113.77\",\"created_at\":\"2026-11-28T14:22:05Z\",\"url\":\"https://support.example.com/api/v2/audit_logs/770002.json\"}",
+    "{\"id\":770003,\"action\":\"create\",\"action_label\":\"Created\",\"actor_id\":1003,\"actor_name\":\"charlie@corp.example.com\",\"source_id\":8801,\"source_type\":\"api_token\",\"source_label\":\"siem-connector-token\",\"change_description\":\"Created new API token\",\"ip_address\":\"10.20.1.18\",\"created_at\":\"2026-11-28T14:22:10Z\",\"url\":\"https://support.example.com/api/v2/audit_logs/770003.json\"}",
+    "{\"id\":770004,\"action\":\"update\",\"action_label\":\"Updated\",\"actor_id\":1001,\"actor_name\":\"alice@corp.example.com\",\"source_id\":101,\"source_type\":\"account_setting\",\"source_label\":\"IP Restrictions\",\"change_description\":\"Added 198.51.100.0/24 to allowlist\",\"ip_address\":\"203.0.113.10\",\"created_at\":\"2026-11-28T14:22:15Z\",\"url\":\"https://support.example.com/api/v2/audit_logs/770004.json\"}",
+    "{\"id\":770005,\"action\":\"login_failed\",\"action_label\":\"Login Failed\",\"actor_id\":1005,\"actor_name\":\"eve@corp.example.com\",\"source_id\":1005,\"source_type\":\"user\",\"source_label\":\"eve@corp.example.com\",\"change_description\":\"Failed sign-in via password\",\"ip_address\":\"192.0.2.88\",\"created_at\":\"2026-11-28T14:22:20Z\",\"url\":\"https://support.example.com/api/v2/audit_logs/770005.json\"}",
+    "{\"id\":770006,\"action\":\"destroy\",\"action_label\":\"Deleted\",\"actor_id\":1004,\"actor_name\":\"dave@corp.example.com\",\"source_id\":9912,\"source_type\":\"webhook\",\"source_label\":\"Legacy Slack Hook\",\"change_description\":\"Deleted webhook target\",\"ip_address\":\"10.20.1.25\",\"created_at\":\"2026-11-28T14:22:25Z\",\"url\":\"https://support.example.com/api/v2/audit_logs/770006.json\"}"
+  ]
+}

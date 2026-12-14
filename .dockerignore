@@ -53,6 +53,12 @@ Dockerfile*
 # Node / frontend (not needed for Rust builds)
 nanosiem-web/
 deploy/
+# NAN-6052: bundle the 64 canonical OCSF 1.10.0 parsers into the `ocsf` and `api`
+# runtime images (/etc/nanosiem/parsers). Keep per-parser sample fixtures excluded
+# from container layers while including every `parser.yaml` in the build context.
+!deploy/parsers-ocsf/
+!deploy/parsers-ocsf/**
+deploy/parsers-ocsf/**/samples/
 
 # Database
 *.db

@@ -1,0 +1,22 @@
+{
+  "id": "cohesity_audit_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Cohesity Audit JSON",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Cohesity Audit JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"timestampUsecs\":1795875721112000,\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"clusterName\":\"cohesity-prod-01\",\"username\":\"alice\",\"domain\":\"corp.example.com\",\"ip\":\"10.20.0.15\",\"action\":\"Create\",\"entityType\":\"ProtectionGroup\",\"entityName\":\"Prod-VMware-Immutable\",\"details\":\"Created DataLock WORM protection group\",\"impersonation\":false}",
+    "{\"timestampUsecs\":1795875725224000,\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"clusterName\":\"cohesity-prod-01\",\"username\":\"eve\",\"domain\":\"corp.example.com\",\"ip\":\"10.20.5.33\",\"action\":\"Delete\",\"entityType\":\"Snapshot\",\"entityName\":\"pg-prod-01-snap-20261127\",\"details\":\"Attempted snapshot deletion blocked by DataLock\",\"status\":\"Denied\",\"impersonation\":false}",
+    "{\"timestampUsecs\":1795875730336000,\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"clusterName\":\"cohesity-prod-01\",\"username\":\"admin\",\"domain\":\"LOCAL\",\"ip\":\"203.0.113.77\",\"action\":\"Login\",\"entityType\":\"User\",\"entityName\":\"admin\",\"details\":\"Authentication failed: bad credentials\",\"status\":\"Failed\",\"impersonation\":false}",
+    "{\"timestampUsecs\":1795875735448000,\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"clusterName\":\"cohesity-prod-01\",\"username\":\"bob\",\"domain\":\"corp.example.com\",\"ip\":\"10.20.0.18\",\"action\":\"Recover\",\"entityType\":\"VMware\",\"entityName\":\"srv-app-02.corp.example.com\",\"details\":\"Initiated instant mass restore\",\"impersonation\":false}",
+    "{\"timestampUsecs\":1795875740560000,\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"clusterName\":\"cohesity-prod-01\",\"username\":\"alice\",\"domain\":\"corp.example.com\",\"ip\":\"10.20.0.15\",\"action\":\"Modify\",\"entityType\":\"Role\",\"entityName\":\"COHESITY_ADMIN\",\"details\":\"Added user charlie@corp.example.com to COHESITY_ADMIN\",\"impersonation\":false}",
+    "{\"timestampUsecs\":1795875745672000,\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"clusterName\":\"cohesity-prod-01\",\"username\":\"system\",\"domain\":\"LOCAL\",\"ip\":\"127.0.0.1\",\"action\":\"Alert\",\"entityType\":\"RansomwareDetection\",\"entityName\":\"srv-file-01.corp.example.com\",\"details\":\"Anomalous file entropy and change rate detected in snapshot\",\"impersonation\":false}"
+  ]
+}

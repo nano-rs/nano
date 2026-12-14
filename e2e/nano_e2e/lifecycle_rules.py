@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
-from nano_e2e import lifecycle
+from nano_e2e import ingest, lifecycle
 from nano_e2e import soar_ui as s
 from nano_e2e import soc_team as t
 from nano_e2e import ui as uilib
@@ -87,8 +87,29 @@ def _ch(stack: Stack, sql: str) -> str:
     return r.text.strip()
 
 
-def _noisy_events(stack: Stack, source_type: str, rows: int) -> None:
+def _noisy_events(stack: Stack, nano: Nano, source_type: str, rows: int) -> None:
     """`rows` OCSF events of `source_type` within the last 4 minutes."""
+    if stack.backend == "spool" or not stack.ch_url:
+        from datetime import UTC, datetime
+
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        events = [
+            {
+                "time": now_ms - i * 200,
+                "class_uid": 3002,
+                "category_uid": 3,
+                "activity_id": 1,
+                "severity_id": 1,
+                "metadata": {
+                    "version": "1.8.0",
+                    "log_source": source_type,
+                    "product": {"name": "e2e"},
+                },
+            }
+            for i in range(rows)
+        ]
+        ingest.direct_ocsf_seed(stack, nano, source_type, events)
+        return
     _ch(
         stack,
         f"""INSERT INTO nanosiem.ocsf_logs_raw (event, source_type)
@@ -152,7 +173,7 @@ def deleted_rules(
                        desc=f"{name}: events searchable", ok=lambda n: n >= 2)
             rule = expect(nano.api.post("/api/rules", json={
                 "name": name, "description": "nano-e2e lifecycle (NAN-5765)",
-                "query": f'source_type="{ocsf_lane.lane}" "{mark}" "{name}"', "severity": "high",
+                "query": f'metadata.log_source="{ocsf_lane.lane}" "{mark}" "{name}"', "severity": "high",
                 "schedule_cron": t.IDLE_CRON, "mode": "alerting", "detection_mode": "scheduled",
                 "lookback_minutes": 15, "folder": FOLDER, "mitre_tactics": [tactic],
                 "mitre_techniques": [technique],
@@ -166,9 +187,9 @@ def deleted_rules(
         # A live rule with enough matches today to be noisy everywhere.
         noisy = f"lifecycle_rule_noisy_{tag}"
         key = f"e2e_nan5765_noisy_{tag}"
-        _noisy_events(stack, key, NOISY_EVENTS)
+        _noisy_events(stack, nano, key, NOISY_EVENTS)
         rule = expect(nano.api.post("/api/rules", json={
-            "name": noisy, "description": "nano-e2e lifecycle (NAN-5765)", "query": f'source_type="{key}"',
+            "name": noisy, "description": "nano-e2e lifecycle (NAN-5765)", "query": f'metadata.log_source="{key}"',
             "severity": "low", "schedule_cron": t.IDLE_CRON, "mode": "live", "detection_mode": "scheduled",
             "lookback_minutes": 15, "folder": FOLDER, "mitre_tactics": [tactic], "mitre_techniques": [technique],
         }), 200, 201)

@@ -41,7 +41,22 @@ vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/lib/api', () => ({
   api: {
     ingestTokens: calls,
-    getIngestEndpoint: () => Promise.reject(new Error('not under test')),
+    getIngestEndpoint: async () => ({
+      base_url: 'https://siem.example.com',
+      hostname: 'siem.example.com',
+      scheme: 'https',
+      hec_url: 'https://siem.example.com:18080',
+      hec_event_url: 'https://siem.example.com:18080/services/collector/event',
+      hec_health_url: 'https://siem.example.com:18080/services/collector/health',
+      nano_https_url: 'https://siem.example.com/ingest',
+      direct_ocsf_url: 'https://siem.example.com/v1/direct-ocsf',
+      otlp_logs_url: 'https://siem.example.com/otlp/v1/logs',
+      otlp_traces_url: 'https://siem.example.com/otlp/v1/traces',
+      otlp_metrics_url: 'https://siem.example.com/otlp/v1/metrics',
+      configured: true,
+    }),
+    listCredentials: async () => ({ credentials: [] }),
+    listSourceConfigs: async () => [],
   },
 }));
 
@@ -188,22 +203,39 @@ async function pick(container: HTMLElement, label: string, option: RegExp) {
 
 // Kept ahead of the dialog tests: under jsdom a Radix Select opened after an
 // earlier test's issue dialog reports expanded but never mounts its listbox.
-it('shows per-source snippets and a Vector aggregator with one sink and token per log type', async () => {
+it('keeps send snippets and the external forwarder config tucked behind the Snippets drawer', async () => {
   renderPage();
+  await screen.findByTestId('ingest-tokens-panel');
+  // Neither the Send data block nor the external HEC forwarder TOML pollutes the main page.
+  expect(screen.queryByTestId('send-data-section')).toBeNull();
+  expect(screen.queryByTestId('snippet-vector-aggregator')).toBeNull();
+
+  fireEvent.click(screen.getByTestId('open-send-snippets'));
   const section = await screen.findByTestId('send-data-section');
+  // Even inside the Snippets drawer, the multi-source forwarder TOML stays collapsed until asked.
+  expect(within(section).queryByTestId('snippet-vector-aggregator')).toBeNull();
+
   await pick(section, 'Send data to', /apache_access/);
   expect(within(section).getByTestId('send-data-tokens').textContent).toContain('lab-steady-blaster (nit_AbCd1234…)');
   const hec = within(section).getByTestId('snippet-hec').textContent ?? '';
-  expect(hec).toContain(':8088/services/collector/event');
+  expect(hec).toContain('https://siem.example.com:18080/services/collector/event');
+  expect(hec).not.toContain(':8088');
   expect(hec).toContain('Authorization: Splunk $NANO_TOKEN_APACHE_ACCESS');
   // The HEC listener has acknowledgements on: a request without a channel is refused (code 10).
   expect(hec).toContain('X-Splunk-Request-Channel:');
   // The token decides the source: no snippet declares a sourcetype.
   expect(hec).not.toContain('"sourcetype"');
   const http = within(section).getByTestId('snippet-http').textContent ?? '';
+  expect(http).toContain('https://siem.example.com/ingest');
+  expect(http).not.toContain(':8080');
   expect(http).toContain('Authorization: Bearer $NANO_TOKEN_APACHE_ACCESS');
   expect(http).not.toContain('X-Source-Type');
-  const vector = within(section).getByTestId('snippet-vector-aggregator').textContent ?? '';
+  const directOcsf = within(section).getByTestId('snippet-direct-ocsf').textContent ?? '';
+  expect(directOcsf).toContain('https://siem.example.com/v1/direct-ocsf');
+  expect(directOcsf).toContain('Authorization: Bearer $NANO_TOKEN_APACHE_ACCESS');
+
+  fireEvent.click(within(section).getByTestId('toggle-external-forwarder-snippet'));
+  const vector = (await within(section).findByTestId('snippet-vector-aggregator')).textContent ?? '';
   expect(vector.match(/type = "splunk_hec_logs"/g)).toHaveLength(2);
   expect(vector).toContain('default_token = "${NANO_TOKEN_APACHE_ACCESS}"');
   expect(vector).toContain('default_token = "${NANO_TOKEN_PAN_TRAFFIC}"');
@@ -214,6 +246,57 @@ it('shows per-source snippets and a Vector aggregator with one sink and token pe
   fireEvent.click(within(section).getByRole('button', { name: /Token for apache_access/ }));
   const dialog = await screen.findByTestId('issue-ingest-token-dialog');
   expect(within(dialog).getByRole('combobox', { name: 'Source' }).textContent).toContain('apache_access');
+});
+
+it('paginates, filters by state, and searches large ingest token lists', async () => {
+  const manyTokens = Array.from({ length: 23 }, (_, i) => ({
+    ...ACTIVE,
+    credential_id: `tok-${i + 1}`,
+    name: `sender-${String(i + 1).padStart(2, '0')}`,
+    token_prefix: `nit_Tok${String(i + 1).padStart(4, '0')}`,
+    state: i >= 20 ? 'revoked' : 'active',
+    revoked_at: i >= 20 ? '2026-10-13T16:10:00Z' : null,
+  }));
+  calls.list.mockResolvedValue({
+    tokens: manyTokens,
+    install_token: {
+      name: 'Install token (legacy)',
+      enabled: true,
+      mode: 'strict',
+      deprecated: false,
+      state: 'active',
+      source_id: APACHE.source_id,
+      source_name: APACHE.name,
+      route_key: APACHE.route_key,
+    },
+    sources: [APACHE, FIREWALL],
+  });
+
+  renderPage();
+  const panel = await screen.findByTestId('ingest-tokens-panel');
+  expect(within(panel).getAllByTestId('ingest-token-row')).toHaveLength(10);
+  expect(within(panel).getByTestId('tokens-page-indicator').textContent).toBe('1 / 3');
+  expect(within(panel).getByText('sender-01')).toBeTruthy();
+  expect(within(panel).queryByText('sender-11')).toBeNull();
+
+  // Next page shows items 11–20 and hides the legacy install row from page 2.
+  fireEvent.click(within(panel).getByTestId('tokens-page-next'));
+  expect(within(panel).getByTestId('tokens-page-indicator').textContent).toBe('2 / 3');
+  expect(within(panel).getByText('sender-11')).toBeTruthy();
+  expect(within(panel).queryByTestId('install-token-row')).toBeNull();
+
+  // State filter resets to page 1 and scopes cleanly to revoked tokens.
+  fireEvent.click(within(panel).getByRole('button', { name: /Revoked/ }));
+  expect(within(panel).getAllByTestId('ingest-token-row')).toHaveLength(3);
+  expect(within(panel).getByText('sender-21')).toBeTruthy();
+
+  // Search narrows directly to a single token across all states.
+  fireEvent.click(within(panel).getByRole('button', { name: /^All/ }));
+  fireEvent.change(within(panel).getByLabelText('Search ingest tokens'), {
+    target: { value: 'sender-19' },
+  });
+  expect(within(panel).getAllByTestId('ingest-token-row')).toHaveLength(1);
+  expect(within(panel).getByText('sender-19')).toBeTruthy();
 });
 
 it('issues a token bound to a source and shows its value once', async () => {
@@ -405,4 +488,59 @@ it('discards the rotated value from mutation state when the dialog closes', asyn
   // Re-opening the confirm never resurfaces the previous value.
   fireEvent.click(within(screen.getAllByTestId('ingest-token-row')[0]).getByRole('button', { name: 'Rotate' }));
   expect(document.body.textContent).not.toContain('nit_ROTATED');
+});
+
+it('supports issuing direct_ocsf tokens, shows direct ocsf badge, and uses live URLs + OCSF metadata.log_source', async () => {
+  calls.list.mockResolvedValue({
+    tokens: [{ ...ACTIVE, ingest_mode: 'direct_ocsf', skip_enrichment: true, skip_pipelines: true }],
+    install_token: {
+      name: 'Install token (legacy)',
+      enabled: true,
+      mode: 'strict',
+      deprecated: false,
+      state: 'active',
+      source_id: APACHE.source_id,
+      source_name: APACHE.name,
+      route_key: APACHE.route_key,
+    },
+    sources: [APACHE, FIREWALL],
+  });
+  calls.create.mockResolvedValueOnce({
+    credential: {
+      ...ACTIVE,
+      credential_id: '0b8f6a52-6f1e-4c55-9a3e-2f1d7c9b1a10',
+      name: 'tenzir-ocsf',
+      route_key: 'pan_traffic',
+      ingest_mode: 'direct_ocsf',
+      skip_enrichment: true,
+      skip_pipelines: true,
+    },
+    token: 'nit_DIRECTOCSF1234567890',
+    ingest_ready: { ready: true, delivery: 'http', waited_ms: 0 },
+  });
+
+  renderPage();
+  const row = (await screen.findAllByTestId('ingest-token-row'))[0];
+  expect(within(row).getByTestId('ingest-mode-badge').textContent).toBe('direct ocsf');
+
+  fireEvent.click(screen.getByRole('button', { name: /New token/ }));
+  const dialog = await screen.findByTestId('issue-ingest-token-dialog');
+  fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'tenzir-ocsf' } });
+  await pick(dialog, 'Source', /pan_traffic/);
+  await pick(dialog, 'Ingest mode', /Direct OCSF/);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Issue token' }));
+
+  await waitFor(() =>
+    expect(calls.create).toHaveBeenCalledWith('tenzir-ocsf', FIREWALL.source_id, {
+      ingest_mode: 'direct_ocsf',
+      skip_enrichment: true,
+      skip_pipelines: true,
+    }),
+  );
+  const guidance = await screen.findByTestId('issued-token-guidance');
+  expect(guidance.textContent).toContain('https://siem.example.com/v1/direct-ocsf');
+  expect(guidance.textContent).toContain('metadata.log_source=pan_traffic');
+  expect(guidance.textContent).not.toContain('source_type=');
+  expect(guidance.textContent).not.toContain(':8088');
+  expect(guidance.textContent).not.toContain(':8080');
 });

@@ -1,0 +1,25 @@
+{
+  "id": "ibm_safenet",
+  "category": "gsec_w9_security_infra",
+  "vendor": "IBM Safenet",
+  "description": "Google SecOps [IBM_SAFENET] (SYSLOG) — IBM / Thales SafeNet HSM cryptographic partition audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:00:05 safenet01.corp.internal safenet-hsm: 2026-11-15T23:00:05Z severity=INFO partition=PROD_PAYMENTS user=a.morgan src_ip=10.22.5.14 operation=KEY_WRAP key_label=kek_2026_q4 status=CKR_OK",
+    "<134>Nov 16 23:11:18 safenet01.corp.internal safenet-hsm: 2026-11-16T23:11:18Z severity=INFO partition=PROD_PAYMENTS user=b.patel src_ip=10.28.4.19 operation=SIGN_DATA key_label=pin_verify_key status=CKR_OK",
+    "<134>Nov 17 23:22:31 safenet01.corp.internal safenet-hsm: 2026-11-17T23:22:31Z severity=WARN partition=PROD_PKI user=c.rivera src_ip=10.30.1.22 operation=LOGIN_FAILED key_label=ca_root_part status=CKR_PIN_INCORRECT",
+    "<134>Nov 18 23:33:44 safenet01.corp.internal safenet-hsm: 2026-11-18T23:33:44Z severity=INFO partition=PROD_PKI user=d.kim src_ip=10.34.2.55 operation=GENERATE_KEYPAIR key_label=tls_issuing_2027 status=CKR_OK",
+    "<134>Nov 19 23:44:57 safenet01.corp.internal safenet-hsm: 2026-11-19T23:44:57Z severity=INFO partition=PROD_DB user=e.vance src_ip=10.40.8.23 operation=UNWRAP_KEY key_label=tde_master_01 status=CKR_OK",
+    "<134>Nov 15 23:55:11 safenet01.corp.internal safenet-hsm: 2026-11-15T23:55:11Z severity=WARN partition=PROD_PAYMENTS user=f.okonkwo src_ip=10.44.2.18 operation=PARTITION_LOCKED key_label=hsm_slot_02 status=CKR_PIN_LOCKED",
+    "<134>Nov 16 23:07:24 safenet01.corp.internal safenet-hsm: 2026-11-16T23:07:24Z severity=INFO partition=PROD_DB user=g.chen src_ip=10.50.2.14 operation=BACKUP_PARTITION key_label=hsm_backup_01 status=CKR_OK"
+  ]
+}

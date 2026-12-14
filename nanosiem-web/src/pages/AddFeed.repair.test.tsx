@@ -86,6 +86,7 @@ vi.mock('@/lib/api', () => ({
 }));
 
 import { AddFeed } from './AddFeed';
+import { clearRecentIssuedTokens } from '@/lib/recent-issued-tokens';
 
 function renderAddFeed() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -130,6 +131,7 @@ beforeEach(() => {
   mocks.melodEditParser.mockReset().mockResolvedValue({ job_id: 'job-1' });
   mocks.pivt.mockReset();
   mocks.cancel.mockReset();
+  clearRecentIssuedTokens();
   localStorage.removeItem('add-feed-side-pane-collapsed');
 });
 afterEach(cleanup);
@@ -140,6 +142,7 @@ const editRequests = () => mocks.melodEditParser.mock.calls.map((c) => c[0] as M
 /** Source → Details → Transport → Connect → Parse, with one sample and a broken parser. */
 async function reachBrokenParser() {
   renderAddFeed();
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
   fireEvent.change(screen.getByLabelText('Source name'), { target: { value: 'Vercel' } });
   fireEvent.click(screen.getByTestId('source-continue'));
   await screen.findByTestId('feed-identifier');
@@ -292,6 +295,7 @@ it('warns before a chat suggestion overwrites edits made after asking', async ()
 it('without melod:parser there is no repair at all', async () => {
   access.permissions = new Set(['settings:system']);
   renderAddFeed();
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
   fireEvent.change(screen.getByLabelText('Source name'), { target: { value: 'Vercel' } });
   fireEvent.click(screen.getByTestId('source-continue'));
   await screen.findByTestId('feed-identifier');

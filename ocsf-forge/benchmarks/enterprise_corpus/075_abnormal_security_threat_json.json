@@ -1,0 +1,22 @@
+{
+  "id": "abnormal_security_threat_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Abnormal Security Threat",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Abnormal Security Threat [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"threatId\":\"abx-thr-0001\",\"abxMessageId\":8801001,\"internetMessageId\":\"<msg001@phish.example.org>\",\"receivedTime\":\"2026-11-28T14:22:01Z\",\"remediationTimestamp\":\"2026-11-28T14:22:03Z\",\"fromAddress\":\"ceo.office@lookalike.example.org\",\"fromName\":\"CEO Office\",\"toAddresses\":[\"finance@corp.example.com\"],\"recipientAddress\":\"alice@corp.example.com\",\"subject\":\"Confidential Wire Instruction\",\"senderIpAddress\":\"192.0.2.66\",\"attackType\":\"Invoice/Payment Fraud (BEC)\",\"attackStrategy\":\"Executive Impersonation\",\"attackVector\":\"Text\",\"remediationStatus\":\"Auto-Remediated\",\"summaryInsights\":[\"Unusual Sender Domain\",\"Financial Request Urgency\"]}",
+    "{\"threatId\":\"abx-thr-0002\",\"abxMessageId\":8801002,\"internetMessageId\":\"<msg002@drop.example.net>\",\"receivedTime\":\"2026-11-28T14:22:06Z\",\"remediationTimestamp\":\"2026-11-28T14:22:08Z\",\"fromAddress\":\"noreply@drop.example.net\",\"fromName\":\"DocShare\",\"toAddresses\":[\"bob@corp.example.com\"],\"recipientAddress\":\"bob@corp.example.com\",\"subject\":\"Shared Document: Q4_Bonus.pdf\",\"senderIpAddress\":\"203.0.113.199\",\"attackType\":\"Phishing: Credential\",\"attackStrategy\":\"Brand Impersonation\",\"attackVector\":\"Link\",\"remediationStatus\":\"Auto-Remediated\",\"urls\":[\"https://phish.example.org/oauth/login\"]}",
+    "{\"threatId\":\"abx-thr-0003\",\"abxMessageId\":8801003,\"internetMessageId\":\"<msg003@vendor.example.net>\",\"receivedTime\":\"2026-11-28T14:22:11Z\",\"remediationTimestamp\":\"2026-11-28T14:22:13Z\",\"fromAddress\":\"ap@vendor.example.net\",\"fromName\":\"Vendor AP\",\"toAddresses\":[\"ap@corp.example.com\"],\"recipientAddress\":\"charlie@corp.example.com\",\"subject\":\"Updated ACH Banking Details\",\"senderIpAddress\":\"203.0.113.77\",\"attackType\":\"Vendor Email Compromise\",\"attackStrategy\":\"Compromised Vendor Account\",\"attackVector\":\"Attachment\",\"remediationStatus\":\"Auto-Remediated\",\"attachments\":[\"ACH_Form_Updated.pdf\"]}",
+    "{\"threatId\":\"abx-thr-0004\",\"abxMessageId\":8801004,\"internetMessageId\":\"<msg004@drop.example.net>\",\"receivedTime\":\"2026-11-28T14:22:16Z\",\"remediationTimestamp\":\"2026-11-28T14:22:18Z\",\"fromAddress\":\"support@helpdesk.example.net\",\"fromName\":\"IT Helpdesk\",\"toAddresses\":[\"dave@corp.example.com\"],\"recipientAddress\":\"dave@corp.example.com\",\"subject\":\"Mandatory MFA Reset Required\",\"senderIpAddress\":\"192.0.2.88\",\"attackType\":\"Phishing: Credential\",\"attackStrategy\":\"Internal Impersonation\",\"attackVector\":\"QR Code\",\"remediationStatus\":\"Auto-Remediated\"}",
+    "{\"threatId\":\"abx-thr-0005\",\"abxMessageId\":8801005,\"internetMessageId\":\"<msg005@corp.example.com>\",\"receivedTime\":\"2026-11-28T14:22:21Z\",\"remediationTimestamp\":\"2026-11-28T14:22:23Z\",\"fromAddress\":\"eve@corp.example.com\",\"fromName\":\"Eve\",\"toAddresses\":[\"all-staff@corp.example.com\"],\"recipientAddress\":\"alice@corp.example.com\",\"subject\":\"Check this shared file\",\"senderIpAddress\":\"203.0.113.77\",\"attackType\":\"Account Takeover\",\"attackStrategy\":\"Lateral Phishing\",\"attackVector\":\"Link\",\"remediationStatus\":\"Auto-Remediated\"}",
+    "{\"threatId\":\"abx-thr-0006\",\"abxMessageId\":8801006,\"internetMessageId\":\"<msg006@drop.example.org>\",\"receivedTime\":\"2026-11-28T14:22:26Z\",\"remediationTimestamp\":\"2026-11-28T14:22:28Z\",\"fromAddress\":\"invoices@drop.example.org\",\"fromName\":\"Billing\",\"toAddresses\":[\"frank@corp.example.com\"],\"recipientAddress\":\"frank@corp.example.com\",\"subject\":\"Overdue Invoice #88412\",\"senderIpAddress\":\"203.0.113.91\",\"attackType\":\"Malware\",\"attackStrategy\":\"HTML Smuggling\",\"attackVector\":\"Attachment\",\"remediationStatus\":\"Auto-Remediated\",\"attachments\":[\"invoice_88412.html\"]}"
+  ]
+}

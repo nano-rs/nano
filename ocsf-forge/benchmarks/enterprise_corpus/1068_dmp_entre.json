@@ -1,0 +1,24 @@
+{
+  "id": "dmp_entre",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "DMP",
+  "description": "Google SecOps [DMP_ENTRE] (SYSLOG) — DMP Entré physical access control panel event syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 18:00:05 entre01.corp.internal DMP-Entre: 2026-11-15 18:00:05 Panel=XR550-HQ1 Zone=Door-04-DataCenter Event=\"Access Granted\" Credential=884210 User=\"Alex Morgan\" Area=SecureCore Status=OK",
+    "<134>Nov 16 18:08:18 entre01.corp.internal DMP-Entre: 2026-11-16 18:08:18 Panel=XR550-HQ1 Zone=Door-01-MainLobby Event=\"Access Granted\" Credential=884211 User=\"Bina Patel\" Area=PublicLobby Status=OK",
+    "<134>Nov 17 18:16:31 entre01.corp.internal DMP-Entre: 2026-11-17 18:16:31 Panel=XR550-DC2 Zone=Door-09-ServerCage Event=\"Access Denied - Invalid Code\" Credential=884212 User=\"Carlos Rivera\" Area=CageB Status=DENIED",
+    "<134>Nov 18 18:24:44 entre01.corp.internal DMP-Entre: 2026-11-18 18:24:44 Panel=XR550-HQ2 Zone=Zone-12-Vault Event=\"Area Armed\" Credential=884213 User=\"Dana Kim\" Area=TreasuryVault Status=OK",
+    "<134>Nov 19 18:32:57 entre01.corp.internal DMP-Entre: 2026-11-19 18:32:57 Panel=XR550-DC2 Zone=Door-09-ServerCage Event=\"Door Held Open Alarm\" Credential=884214 User=\"Elena Vance\" Area=CageB Status=ALARM",
+    "<134>Nov 15 18:40:11 entre01.corp.internal DMP-Entre: 2026-11-15 18:40:11 Panel=XR550-HQ1 Zone=Door-06-ITCloset Event=\"Access Granted\" Credential=884215 User=\"Femi Okonkwo\" Area=MDFRoom Status=OK",
+    "<134>Nov 16 18:48:24 entre01.corp.internal DMP-Entre: 2026-11-16 18:48:24 Panel=XR550-HQ2 Zone=Zone-12-Vault Event=\"Area Disarmed\" Credential=884216 User=\"Grace Chen\" Area=TreasuryVault Status=OK"
+  ]
+}

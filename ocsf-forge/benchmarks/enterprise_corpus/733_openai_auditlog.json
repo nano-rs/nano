@@ -1,0 +1,23 @@
+{
+  "id": "openai_auditlog",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "OpenAI AuditLog",
+  "description": "Google SecOps [OPENAI_AUDITLOG] (JSON) — OpenAI Enterprise Audit Log API JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\": \"audit_log-90128370\", \"type\": \"api_key.created\", \"effective_at\": 1794784801, \"project\": {\"id\": \"proj_corp01\", \"name\": \"SecOps-Automation\"}, \"actor\": {\"type\": \"session\", \"session\": {\"user\": {\"id\": \"user-8192\", \"email\": \"ekim@corp.example\"}, \"ip_address\": \"10.14.3.15\", \"user_agent\": \"Mozilla/5.0\"}}, \"details\": {\"id\": \"key_prod_001\", \"scopes\": [\"model.read\"]}}",
+    "{\"id\": \"audit_log-90128371\", \"type\": \"login.succeeded\", \"effective_at\": 1794784829, \"project\": {\"id\": \"proj_corp01\", \"name\": \"SecOps-Automation\"}, \"actor\": {\"type\": \"session\", \"session\": {\"user\": {\"id\": \"user-8193\", \"email\": \"alvarez@corp.example\"}, \"ip_address\": \"10.14.2.50\", \"user_agent\": \"Mozilla/5.0\"}}, \"details\": {\"method\": \"saml_sso\"}}",
+    "{\"id\": \"audit_log-90128372\", \"type\": \"login.failed\", \"effective_at\": 1794784874, \"project\": {\"id\": \"proj_corp01\", \"name\": \"SecOps-Automation\"}, \"actor\": {\"type\": \"session\", \"session\": {\"user\": {\"id\": \"user-8199\", \"email\": \"unknown@corp.example\"}, \"ip_address\": \"198.51.100.91\", \"user_agent\": \"Mozilla/5.0\"}}, \"details\": {\"error_code\": \"invalid_assertion\"}}",
+    "{\"id\": \"audit_log-90128373\", \"type\": \"project.updated\", \"effective_at\": 1794784908, \"project\": {\"id\": \"proj_corp01\", \"name\": \"SecOps-Automation\"}, \"actor\": {\"type\": \"session\", \"session\": {\"user\": {\"id\": \"user-8100\", \"email\": \"secadmin@corp.example\"}, \"ip_address\": \"10.10.2.40\", \"user_agent\": \"Mozilla/5.0\"}}, \"details\": {\"title\": \"SecOps-Automation\", \"ip_allowlist_enabled\": true}}",
+    "{\"id\": \"audit_log-90128374\", \"type\": \"service_account.created\", \"effective_at\": 1794784942, \"project\": {\"id\": \"proj_corp01\", \"name\": \"SecOps-Automation\"}, \"actor\": {\"type\": \"session\", \"session\": {\"user\": {\"id\": \"user-8100\", \"email\": \"secadmin@corp.example\"}, \"ip_address\": \"10.10.2.40\", \"user_agent\": \"Mozilla/5.0\"}}, \"details\": {\"id\": \"sa_siem_triage\", \"role\": \"member\"}}",
+    "{\"id\": \"audit_log-90128375\", \"type\": \"api_key.deleted\", \"effective_at\": 1794784988, \"project\": {\"id\": \"proj_corp01\", \"name\": \"SecOps-Automation\"}, \"actor\": {\"type\": \"session\", \"session\": {\"user\": {\"id\": \"user-8192\", \"email\": \"ekim@corp.example\"}, \"ip_address\": \"10.14.3.15\", \"user_agent\": \"Mozilla/5.0\"}}, \"details\": {\"id\": \"key_legacy_009\"}}",
+    "{\"id\": \"audit_log-90128376\", \"type\": \"user.role.updated\", \"effective_at\": 1794785025, \"project\": {\"id\": \"proj_corp01\", \"name\": \"SecOps-Automation\"}, \"actor\": {\"type\": \"session\", \"session\": {\"user\": {\"id\": \"user-8100\", \"email\": \"secadmin@corp.example\"}, \"ip_address\": \"10.10.2.40\", \"user_agent\": \"Mozilla/5.0\"}}, \"details\": {\"target_user\": \"kpatel@corp.example\", \"role\": \"owner\"}}"
+  ]
+}

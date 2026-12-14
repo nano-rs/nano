@@ -24,8 +24,16 @@
 //! have no DB group assignments, so they can never hold a grant.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
+
+struct ScopeEvictionGuard<'a>(&'a AtomicBool);
+impl Drop for ScopeEvictionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 use dashmap::DashMap;
 use sqlx::PgPool;
@@ -56,6 +64,10 @@ const RESTRICTED_TTL_SECS: u64 = 30;
 /// TTL for per-user denied-set cache entries (mirrors `PermissionResolver`).
 const USER_TTL_SECS: u64 = 60;
 
+/// Maximum number of per-user entries retained in `SourceScopeResolver::user_cache` (`D30-17`).
+const MAX_USER_CACHE_ENTRIES: usize = 10_000;
+const USER_CACHE_EVICTION_SAMPLE_SIZE: usize = 128;
+
 /// Last-known global restricted set. The value is retained PAST its TTL:
 /// expiry only forces a refresh attempt, it never evicts, so a stale value is
 /// always available as the fail-closed (deny-all-restricted) fallback.
@@ -73,6 +85,8 @@ struct CachedDenied {
     cached_at: Instant,
     /// `users.authz_generation` the entry was computed at (NAN-3904).
     generation: Option<i64>,
+    /// Monotonic insertion sequence for O(1)-sampled quantile eviction (`M-1`).
+    seq: u64,
 }
 
 /// How often each resolver re-reads the cross-process invalidation counter.
@@ -117,6 +131,8 @@ pub struct SourceScopeResolver {
     pool: PgPool,
     restricted: Arc<RwLock<RestrictedCache>>,
     user_cache: Arc<DashMap<Uuid, CachedDenied>>,
+    user_cache_seq: Arc<AtomicU64>,
+    user_cache_evicting: Arc<AtomicBool>,
     version: Arc<RwLock<VersionSync>>,
 }
 
@@ -126,8 +142,61 @@ impl SourceScopeResolver {
             pool,
             restricted: Arc::new(RwLock::new(RestrictedCache::default())),
             user_cache: Arc::new(DashMap::new()),
+            user_cache_seq: Arc::new(AtomicU64::new(1)),
+            user_cache_evicting: Arc::new(AtomicBool::new(false)),
             version: Arc::new(RwLock::new(VersionSync::default())),
         }
+    }
+
+    fn insert_user_cache_bounded(
+        &self,
+        user_id: Uuid,
+        mut entry: CachedDenied,
+        max_entries: usize,
+    ) {
+        let cap = max_entries.max(1);
+        entry.seq = self.user_cache_seq.fetch_add(1, Ordering::Relaxed);
+        if self.user_cache.len() >= cap && !self.user_cache.contains_key(&user_id) {
+            // Single-flight sampled-quantile eviction avoids concurrent full-map O(N log N) sorts (M-1).
+            if self
+                .user_cache_evicting
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let _guard = ScopeEvictionGuard(&self.user_cache_evicting);
+                self.user_cache
+                    .retain(|_, v| v.cached_at.elapsed().as_secs() < USER_TTL_SECS);
+                if self.user_cache.len() >= cap {
+                    let mut sample: Vec<u64> = self
+                        .user_cache
+                        .iter()
+                        .take(USER_CACHE_EVICTION_SAMPLE_SIZE)
+                        .map(|e| e.value().seq)
+                        .collect();
+                    if !sample.is_empty() {
+                        sample.sort_unstable();
+                        let cutoff_idx = (sample.len() / 5).min(sample.len() - 1);
+                        let cutoff_seq = sample[cutoff_idx];
+                        self.user_cache.retain(|_, v| v.seq > cutoff_seq);
+                    }
+                    while self.user_cache.len() >= cap {
+                        let victim = self
+                            .user_cache
+                            .iter()
+                            .take(USER_CACHE_EVICTION_SAMPLE_SIZE)
+                            .min_by_key(|e| e.value().seq)
+                            .map(|e| *e.key());
+                        match victim {
+                            Some(k) => {
+                                self.user_cache.remove(&k);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        self.user_cache.insert(user_id, entry);
     }
 
     /// Resolve the [`ScopeSet`] for a user.
@@ -157,6 +226,22 @@ impl SourceScopeResolver {
         user_id: Uuid,
         roles: &[String],
         permissions: &[String],
+    ) -> Result<ScopeSet, SourceScopeError> {
+        self.resolve_with_generation(user_id, roles, permissions, None)
+            .await
+    }
+
+    /// Like [`Self::resolve`], optionally reusing a freshly-fetched
+    /// `users.authz_generation` from the same request (e.g. from
+    /// `UserStatusResolver::resolve`) so per-request source-scope lookup avoids
+    /// a duplicate `users.authz_generation` round-trip while preserving 100% of
+    /// NAN-3904 instant revocation and fail-closed error behavior.
+    pub async fn resolve_with_generation(
+        &self,
+        user_id: Uuid,
+        roles: &[String],
+        permissions: &[String],
+        known_generation: Option<i64>,
     ) -> Result<ScopeSet, SourceScopeError> {
         // ADMIN / full-visibility bypass — POSITIVE permission check, evaluated
         // FIRST and WITHOUT any PostgreSQL access. An admin is therefore never
@@ -199,7 +284,10 @@ impl SourceScopeResolver {
 
         // Per-user cache, valid only at the user's current authorization
         // generation (a group change by any process invalidates it, NAN-3904).
-        let generation = super::authz_generation::current_authz_generation(&self.pool, user_id).await;
+        let generation = match known_generation {
+            Some(g) => Ok(Some(g)),
+            None => super::authz_generation::current_authz_generation(&self.pool, user_id).await,
+        };
         if let Some(cached) = self.user_cache.get(&user_id) {
             if cached.cached_at.elapsed().as_secs() < USER_TTL_SECS
                 && super::authz_generation::generation_still_current(cached.generation, &generation)
@@ -235,13 +323,15 @@ impl SourceScopeResolver {
 
         let denied = compute_denied(&restricted, &granted);
 
-        self.user_cache.insert(
+        self.insert_user_cache_bounded(
             user_id,
             CachedDenied {
                 denied: denied.clone(),
                 cached_at: Instant::now(),
                 generation: generation.ok().flatten(),
+                seq: 0,
             },
+            MAX_USER_CACHE_ENTRIES,
         );
 
         Ok(ScopeSet::from_denied(denied))
@@ -701,5 +791,90 @@ mod tests {
             resolver.any_restricted(&[" Audit ".to_string()]).await,
             "registry unavailable must still fail closed for any source"
         );
+    }
+
+    #[tokio::test]
+    async fn cp10_resolve_with_generation_reuses_known_generation_and_invalidates_on_bump() {
+        let resolver = SourceScopeResolver::new(unreachable_pool());
+        let uid = Uuid::now_v7();
+
+        // Prime fresh version sync, global restricted set, and per-user cache at generation 42.
+        {
+            let mut v = resolver.version.write().unwrap();
+            v.last = Some(1);
+            v.checked_at = Some(Instant::now());
+        }
+        {
+            let mut r = resolver.restricted.write().unwrap();
+            r.set = Some(set(&["hr_feed", "insider_threat"]));
+            r.fetched_at = Some(Instant::now());
+        }
+        resolver.user_cache.insert(
+            uid,
+            CachedDenied {
+                denied: set(&["insider_threat"]),
+                cached_at: Instant::now(),
+                generation: Some(42),
+                seq: 0,
+            },
+        );
+
+        // Matching generation: 0 PG queries, serves cached deny set (`insider_threat` only).
+        let hit = resolver
+            .resolve_with_generation(uid, &[], &["search:execute".to_string()], Some(42))
+            .await
+            .expect("warm cache hit with matching generation must succeed without Postgres");
+        assert_eq!(hit.deny_set(), &set(&["insider_threat"]));
+
+        // NAN-3904 generation bump: cache invalidated immediately; DB unreachable degrades fail-closed
+        // to deny-ALL-restricted (`hr_feed` + `insider_threat`).
+        let bumped = resolver
+            .resolve_with_generation(uid, &[], &["search:execute".to_string()], Some(43))
+            .await
+            .expect("known registry degrades fail-closed to deny-all-restricted on DB error");
+        assert_eq!(bumped.deny_set(), &set(&["hr_feed", "insider_threat"]));
+    }
+
+    #[tokio::test]
+    async fn d30_17_source_scope_user_cache_stays_bounded_under_user_churn() {
+        let resolver = SourceScopeResolver::new(unreachable_pool());
+        let cap = 25;
+        let now = Instant::now();
+        let expired_ts = now
+            .checked_sub(std::time::Duration::from_secs(USER_TTL_SECS + 5))
+            .unwrap_or(now);
+
+        for i in 0..10 {
+            resolver.user_cache.insert(
+                Uuid::now_v7(),
+                CachedDenied {
+                    denied: set(&["hr_feed"]),
+                    cached_at: expired_ts,
+                    generation: Some(1),
+                    seq: i as u64,
+                },
+            );
+        }
+        let mut latest = Uuid::now_v7();
+        for _ in 0..60 {
+            latest = Uuid::now_v7();
+            resolver.insert_user_cache_bounded(
+                latest,
+                CachedDenied {
+                    denied: set(&["insider_threat"]),
+                    cached_at: Instant::now(),
+                    generation: Some(2),
+                    seq: 0,
+                },
+                cap,
+            );
+            assert!(
+                resolver.user_cache.len() <= cap,
+                "source-scope user_cache len {} exceeded cap {cap}",
+                resolver.user_cache.len()
+            );
+        }
+        assert!(resolver.user_cache.contains_key(&latest));
+        assert_eq!(MAX_USER_CACHE_ENTRIES, 10_000);
     }
 }

@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useId } from 'react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { Button } from '@/components/ui/button';
 import { NumberInput } from '@/components/ui/number-input';
 import { Switch } from '@/components/ui/switch';
@@ -24,7 +25,7 @@ const DEFAULTS = {
   enable_hash_tracking: true,
   enable_domain_tracking: true,
   enable_ip_tracking: true,
-  retention_days: 90,
+  retention_days: 30,
   cache_ttl_seconds: 60,
 } as const;
 
@@ -34,21 +35,21 @@ const TRACKING_OPTIONS = [
     icon: Hash,
     color: 'text-primary',
     label: 'Hash tracking',
-    hint: 'Track MD5 and SHA256 file hashes.',
+    hint: 'Track MD5 and SHA256 file hashes across file and process events.',
   },
   {
     key: 'domain' as const,
     icon: Globe,
-    color: 'text-emerald-400',
-    label: 'Domain tracking',
-    hint: 'Track domains and subdomains.',
+    color: 'text-emerald-600 dark:text-emerald-400',
+    label: 'Domain & eTLD+1 tracking',
+    hint: 'Track full domains, subdomains, and eTLD+1 registered domains across DNS, HTTP, and network events.',
   },
   {
     key: 'ip' as const,
     icon: Network,
-    color: 'text-purple-400',
+    color: 'text-purple-600 dark:text-purple-400',
     label: 'IP address tracking',
-    hint: 'Track source and destination IP addresses.',
+    hint: 'Track public destination IPs, source IPs, and web/HTTP client IPs (including X-Forwarded-For).',
   },
 ];
 
@@ -63,7 +64,6 @@ export function PrevalenceSettings() {
   const [enableHashTracking, setEnableHashTracking] = useState<boolean>(DEFAULTS.enable_hash_tracking);
   const [enableDomainTracking, setEnableDomainTracking] = useState<boolean>(DEFAULTS.enable_domain_tracking);
   const [enableIpTracking, setEnableIpTracking] = useState<boolean>(DEFAULTS.enable_ip_tracking);
-  const [retentionDays, setRetentionDays] = useState<number>(DEFAULTS.retention_days);
   const [cacheTtlSeconds, setCacheTtlSeconds] = useState<number>(DEFAULTS.cache_ttl_seconds);
 
   const baseId = useId();
@@ -74,7 +74,6 @@ export function PrevalenceSettings() {
       setEnableHashTracking(settings.enable_hash_tracking);
       setEnableDomainTracking(settings.enable_domain_tracking);
       setEnableIpTracking(settings.enable_ip_tracking ?? true);
-      setRetentionDays(settings.retention_days);
       setCacheTtlSeconds(settings.cache_ttl_seconds);
     }
   }, [settings]);
@@ -85,7 +84,6 @@ export function PrevalenceSettings() {
       enableHashTracking !== settings.enable_hash_tracking ||
       enableDomainTracking !== settings.enable_domain_tracking ||
       enableIpTracking !== (settings.enable_ip_tracking ?? true) ||
-      retentionDays !== settings.retention_days ||
       cacheTtlSeconds !== settings.cache_ttl_seconds);
 
   const handleSave = async () => {
@@ -95,7 +93,6 @@ export function PrevalenceSettings() {
         enable_hash_tracking: enableHashTracking,
         enable_domain_tracking: enableDomainTracking,
         enable_ip_tracking: enableIpTracking,
-        retention_days: retentionDays,
         cache_ttl_seconds: cacheTtlSeconds,
       });
       toast({
@@ -114,9 +111,36 @@ export function PrevalenceSettings() {
     setEnableHashTracking(DEFAULTS.enable_hash_tracking);
     setEnableDomainTracking(DEFAULTS.enable_domain_tracking);
     setEnableIpTracking(DEFAULTS.enable_ip_tracking);
-    setRetentionDays(DEFAULTS.retention_days);
     setCacheTtlSeconds(DEFAULTS.cache_ttl_seconds);
   };
+
+  usePivtPage({
+    icon: 'Grid',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'Prevalence Settings',
+      facts: [
+        { label: 'rarity threshold', value: `<= ${rarityThreshold} hosts` },
+        {
+          label: 'tracking',
+          value: [enableHashTracking && 'hash', enableDomainTracking && 'domain', enableIpTracking && 'ip']
+            .filter(Boolean)
+            .join(', ') || 'none',
+        },
+        { label: 'cache ttl', value: `${cacheTtlSeconds}s` },
+      ],
+      data: {
+        rarity_threshold: rarityThreshold,
+        enable_hash_tracking: enableHashTracking,
+        enable_domain_tracking: enableDomainTracking,
+        enable_ip_tracking: enableIpTracking,
+        retention_days: settings?.retention_days ?? DEFAULTS.retention_days,
+        cache_ttl_seconds: cacheTtlSeconds,
+        unsaved_changes: hasChanges,
+      },
+    }),
+    suggestions: ['What rarity threshold should I pick for our fleet size?', 'Explain what each prevalence tracking family covers'],
+  });
 
   if (loadingSettings && !settings) {
     return (
@@ -130,15 +154,15 @@ export function PrevalenceSettings() {
     return (
       <div className="px-6 py-5">
         <div className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-4 flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-red-400 mt-0.5 shrink-0" />
+          <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
           <div className="flex-1 min-w-0">
-            <div className="text-[12.5px] font-medium text-red-400">Failed to load settings</div>
+            <div className="text-[12.5px] font-medium text-red-600 dark:text-red-400">Failed to load settings</div>
             <div className="text-[11px] text-muted-foreground mt-0.5">{loadError.message}</div>
             <Button
               onClick={() => refetch()}
               variant="outline"
               size="sm"
-              className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-400"
+              className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-600 dark:text-red-400"
             >
               Try again
             </Button>
@@ -150,7 +174,6 @@ export function PrevalenceSettings() {
 
   const rarityInputId = `${baseId}-rarity`;
   const rarityDescId = `${baseId}-rarity-desc`;
-  const retentionInputId = `${baseId}-retention`;
   const retentionDescId = `${baseId}-retention-desc`;
   const cacheInputId = `${baseId}-cache`;
   const cacheDescId = `${baseId}-cache-desc`;
@@ -200,7 +223,7 @@ export function PrevalenceSettings() {
 
       <SettingsGroup
         title="Tracking scope"
-        description="Turning off a category stops tracking it and frees up database space."
+        description="Turning off a category disables prevalence lookups and rarity discovery for that artifact type. On nanostore (nano-spool), process basenames and parent→child process pairs are tracked automatically alongside hashes, domains/eTLD+1, and public destination, source, and web client IPs."
       >
         <div className="flex flex-col">
           {TRACKING_OPTIONS.map(({ key, icon: Icon, color, label, hint }) => {
@@ -231,28 +254,28 @@ export function PrevalenceSettings() {
 
       <SettingsGroup title="Retention & performance">
         <div className="flex flex-col">
+          {/* Read-only: nanostore maintains a 30-day rolling prevalence window in nano-spool
+              snapshots; ClickHouse deployments use fixed schema TTLs. */}
           <SettingsRow
-            label="Data retention period"
-            hint="Counts older than this are deleted. (1–365 days)"
+            label="Baseline window"
+            hint="Rolling retention window for prevalence host counts, managed by the storage engine (30 days on nanostore)."
             hintId={retentionDescId}
-            htmlFor={retentionInputId}
           >
-            <NumberInput
-              id={retentionInputId}
-              min={1}
-              max={365}
-              value={retentionDays}
-              onChange={setRetentionDays}
+            <span
+              data-testid="prevalence-retention-days"
               aria-describedby={retentionDescId}
-              className="h-8 w-[80px] text-center font-mono text-[12px]"
-            />
+              className="font-mono text-[12px] tabular-nums text-foreground"
+            >
+              {settings?.retention_days ?? DEFAULTS.retention_days}
+            </span>
             <span className="font-mono text-[10.5px] text-muted-foreground">days</span>
           </SettingsRow>
           <SettingsRow
             label="Cache TTL"
             hint={
               <>
-                How long a lookup answer is reused (<Term id="cache-ttl">TTL</Term>). 0 turns the cache off. (0–3600 s)
+                How long a ClickHouse lookup answer is reused (<Term id="cache-ttl">TTL</Term>). 0 turns the cache off.
+                nanostore serves lookups directly from in-memory snapshots. (0–3600 s)
               </>
             }
             hintId={cacheDescId}
@@ -274,7 +297,7 @@ export function PrevalenceSettings() {
 
       <div className="flex justify-end items-center gap-2 pt-1">
         {hasChanges && (
-          <span className="font-mono text-[10.5px] text-amber-400">Unsaved changes</span>
+          <span className="font-mono text-[10.5px] text-amber-600 dark:text-amber-400">Unsaved changes</span>
         )}
         <Button
           variant="ghost"

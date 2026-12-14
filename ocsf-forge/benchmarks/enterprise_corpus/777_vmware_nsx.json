@@ -1,0 +1,24 @@
+{
+  "id": "vmware_nsx",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "VMware NSX",
+  "description": "Google SecOps [VMWARE_NSX] (KV) — VMware NSX-T Distributed Firewall (dfwpktlogs) bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp=\"2026-11-15T11:05:01Z\" host=\"esxi-04.corp.internal\" module=\"dfwpktlogs\" vnic=\"52319420\" action=\"PASS\" rule_id=\"2048\" direction=\"IN\" proto=\"TCP\" src_ip=\"10.44.1.12\" src_port=\"50214\" dst_ip=\"10.44.2.20\" dst_port=\"443\" len=\"60\" domain=\"default\" policy=\"Web-To-App\"",
+    "timestamp=\"2026-11-15T11:05:29Z\" host=\"esxi-04.corp.internal\" module=\"dfwpktlogs\" vnic=\"52319421\" action=\"DROP\" rule_id=\"2099\" direction=\"IN\" proto=\"TCP\" src_ip=\"10.44.1.15\" src_port=\"54102\" dst_ip=\"10.44.5.10\" dst_port=\"3306\" len=\"60\" domain=\"default\" policy=\"Block-Web-To-DB\"",
+    "timestamp=\"2026-11-15T11:06:14Z\" host=\"esxi-04.corp.internal\" module=\"dfwpktlogs\" vnic=\"52319422\" action=\"PASS\" rule_id=\"2050\" direction=\"OUT\" proto=\"TCP\" src_ip=\"10.44.2.20\" src_port=\"51920\" dst_ip=\"10.44.5.10\" dst_port=\"5432\" len=\"60\" domain=\"default\" policy=\"App-To-DB\"",
+    "timestamp=\"2026-11-15T11:06:48Z\" host=\"esxi-04.corp.internal\" module=\"dfwpktlogs\" vnic=\"52319423\" action=\"DROP\" rule_id=\"2105\" direction=\"IN\" proto=\"TCP\" src_ip=\"10.44.9.18\" src_port=\"59011\" dst_ip=\"10.44.2.20\" dst_port=\"22\" len=\"60\" domain=\"default\" policy=\"Deny-Lateral-SSH\"",
+    "timestamp=\"2026-11-15T11:07:22Z\" host=\"esxi-04.corp.internal\" module=\"dfwpktlogs\" vnic=\"52319424\" action=\"PASS\" rule_id=\"2010\" direction=\"OUT\" proto=\"UDP\" src_ip=\"10.44.2.21\" src_port=\"52811\" dst_ip=\"10.44.0.53\" dst_port=\"53\" len=\"78\" domain=\"default\" policy=\"Allow-Infra-DNS\"",
+    "timestamp=\"2026-11-15T11:08:08Z\" host=\"esxi-04.corp.internal\" module=\"dfwpktlogs\" vnic=\"52319425\" action=\"REJECT\" rule_id=\"2110\" direction=\"OUT\" proto=\"TCP\" src_ip=\"10.44.5.10\" src_port=\"60211\" dst_ip=\"192.0.2.144\" dst_port=\"4444\" len=\"60\" domain=\"default\" policy=\"Deny-DB-Egress\"",
+    "timestamp=\"2026-11-15T11:08:45Z\" host=\"esxi-04.corp.internal\" module=\"dfwpktlogs\" vnic=\"52319426\" action=\"PASS\" rule_id=\"2049\" direction=\"IN\" proto=\"TCP\" src_ip=\"10.44.1.18\" src_port=\"55410\" dst_ip=\"10.44.2.21\" dst_port=\"8443\" len=\"60\" domain=\"default\" policy=\"Web-To-App\""
+  ]
+}

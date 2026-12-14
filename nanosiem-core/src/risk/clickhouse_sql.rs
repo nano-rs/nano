@@ -24,8 +24,10 @@
 //!
 //! - `round()` (not truncating `toInt64`) on decayed sums so headline scores
 //!   match the per-rule contribution breakdown (NAN-1658 / R3).
-//! - Cleared-entity boundary via `arrayElement(?, indexOf(?, entity))`
-//!   parallel arrays with a trailing `''`/0 sentinel (R4).
+//! - Cleared-entity boundary via `arrayElement(?, indexOf(?, lower(entity)))`
+//!   parallel arrays with a trailing `''`/0 sentinel (R4). The clear keys are
+//!   ASCII-lowercased ([`risk_entity_key`]) so a clear matches the entity
+//!   whatever case a rule stamped it in (NAN-6140).
 //! - Entity type: [`ENTITY_TYPE_SQL`] (NAN-5615). An `@` value is `email`;
 //!   otherwise the write-side stamp (`risk_entity_type`, NAN-1806) when it is
 //!   one of `ip` / `hostname` / `user` / `hash` / `cloud_account`; otherwise
@@ -205,17 +207,20 @@ const ENTITY_FINDINGS_WHERE: &str = r#"                FROM __LOGS_TBL__
                   AND __RISK_ENTITY__ != ''
                   AND __RISK_ENTITY__ != 'unknown'
                   AND toUnixTimestamp64Micro(timestamp) >= ?
-                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, __RISK_ENTITY__))__RISK_SOURCE_SCOPE__
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))__RISK_SOURCE_SCOPE__
             ),
 "#;
 
 /// Findings WHERE for the contribution breakdown: restricted to the supplied
-/// entity values (no cleared boundary — the caller already resolved the
-/// entity set). Binds: `(entities[], cutoff_7d_us)`.
+/// entity values, matched case-insensitively on `lower(entity)` against
+/// [`risk_entity_key`]-lowered values, and applying the cleared-entity
+/// boundary so the breakdown sums to the (cleared) headline (NAN-6140).
+/// Binds: `(entities_lowered[], cutoff_7d_us, boundaries_micros[], entities[])`.
 const CONTRIB_FINDINGS_WHERE: &str = r#"                FROM __LOGS_TBL__
                 WHERE source_type = 'findings'
-                  AND __RISK_ENTITY__ IN ?
-                  AND toUnixTimestamp64Micro(timestamp) >= ?__RISK_SOURCE_SCOPE__
+                  AND lower(__RISK_ENTITY__) IN ?
+                  AND toUnixTimestamp64Micro(timestamp) >= ?
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))__RISK_SOURCE_SCOPE__
             )
 "#;
 
@@ -352,10 +357,10 @@ const TAIL_TOP_BY_DECAYED_7D: &str = r#"            ORDER BY decayed_score_7d DE
         "#;
 
 /// Findings WHERE for entity-grain queries restricted to an identity-resolved
-/// entity set (dossier badge): [`ENTITY_FINDINGS_WHERE`] plus a verbatim
-/// `entity IN` filter — the same matching the old PG reader's
-/// `entity = ANY($1)` performed. Binds: `(entities[], cutoff_7d_us,
-/// boundaries_micros[], entities[])`.
+/// entity set (dossier badge): [`ENTITY_FINDINGS_WHERE`] plus a
+/// case-insensitive `lower(entity) IN` filter over [`risk_entity_key`]-lowered
+/// values (NAN-6140; the same matching the contribution breakdown uses).
+/// Binds: `(entities_lowered[], cutoff_7d_us, boundaries_micros[], entities[])`.
 /// The cleared-entity boundary: for a cleared entity keep only post-clear
 /// findings (ts > its boundary); every other entity falls through
 /// `indexOf = 0` -> `arrayElement(_, 0) = 0` -> `ts > 0` (R4).
@@ -363,9 +368,9 @@ const ENTITY_FINDINGS_WHERE_IN: &str = r#"                FROM __LOGS_TBL__
                 WHERE source_type = 'findings'
                   AND __RISK_ENTITY__ != ''
                   AND __RISK_ENTITY__ != 'unknown'
-                  AND __RISK_ENTITY__ IN ?
+                  AND lower(__RISK_ENTITY__) IN ?
                   AND toUnixTimestamp64Micro(timestamp) >= ?
-                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, __RISK_ENTITY__))__RISK_SOURCE_SCOPE__
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))__RISK_SOURCE_SCOPE__
             ),
 "#;
 
@@ -379,7 +384,7 @@ const ENTITY_FINDINGS_WHERE_LOWER_IN: &str = r#"                FROM __LOGS_TBL_
                   AND __RISK_ENTITY__ != 'unknown'
                   AND lower(__RISK_ENTITY__) IN ?
                   AND toUnixTimestamp64Micro(timestamp) >= ?
-                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, __RISK_ENTITY__))__RISK_SOURCE_SCOPE__
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))__RISK_SOURCE_SCOPE__
             ),
 "#;
 
@@ -402,7 +407,7 @@ const LATERAL_FINDINGS_WHERE: &str = r#"                FROM __LOGS_TBL__
                   AND __RISK_ENTITY__ != ''
                   AND __RISK_ENTITY__ != 'unknown'
                   AND toUnixTimestamp64Micro(timestamp) >= ?
-                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, __RISK_ENTITY__))
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))
                   AND (
                       lower(__RISK_ENTITY__) IN ?
                       OR lower(arrayElement(splitByChar('.', __RISK_ENTITY__), 1)) IN ?
@@ -829,6 +834,60 @@ impl RiskFindingsSource {
     }
 }
 
+/// The case-folded key a risk entity VALUE is matched on (clears, contributions,
+/// timeline buckets, recent signals, activity): ASCII-lowercased, exactly as
+/// ClickHouse `lower()` folds (it is ASCII-only, so Rust's Unicode
+/// `to_lowercase` would produce keys `lower(entity)` can never equal).
+pub fn risk_entity_key(entity: &str) -> String {
+    entity.to_ascii_lowercase()
+}
+
+/// [`risk_entity_key`] over a value list, de-duplicated (order kept).
+pub fn lowered_entity_keys(entities: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(entities.len());
+    entities
+        .iter()
+        .map(|e| risk_entity_key(e))
+        .filter(|k| seen.insert(k.clone()))
+        .collect()
+}
+
+/// Fold a value-keyed clear map onto [`risk_entity_key`] keys, keeping the most
+/// recent `cleared_at` when several stored values differ only in case.
+pub fn normalize_cleared_map(
+    cleared: &HashMap<String, DateTime<Utc>>,
+) -> HashMap<String, DateTime<Utc>> {
+    let mut out: HashMap<String, DateTime<Utc>> = HashMap::with_capacity(cleared.len());
+    for (entity, cleared_at) in cleared {
+        out.entry(risk_entity_key(entity))
+            .and_modify(|at| {
+                if *cleared_at > *at {
+                    *at = *cleared_at;
+                }
+            })
+            .or_insert(*cleared_at);
+    }
+    out
+}
+
+/// Look up a clear boundary for `entity` case-insensitively. Works whether the
+/// map was normalized ([`normalize_cleared_map`]) or still carries the stored
+/// values verbatim (an exact hit is tried first, then the folded key).
+pub fn cleared_at_for<'a>(
+    cleared: &'a HashMap<String, DateTime<Utc>>,
+    entity: &str,
+) -> Option<&'a DateTime<Utc>> {
+    if cleared.is_empty() {
+        return None;
+    }
+    let exact = cleared.get(entity);
+    let folded = cleared.get(&risk_entity_key(entity));
+    match (exact, folded) {
+        (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The `(entities, boundary_micros)` parallel arrays that drive the in-SQL
 /// cleared-boundary filter. A trailing sentinel (the empty entity, already
 /// excluded by `risk_entity != ''`) guarantees the arrays are non-empty so
@@ -847,11 +906,19 @@ pub struct ClearedBoundaries {
 
 impl ClearedBoundaries {
     /// Build from the value-keyed clear map (`get_cleared_entities`).
+    ///
+    /// Keys are folded with [`risk_entity_key`] (the SQL looks them up by
+    /// `lower(entity)`); clears whose values differ only in case collapse to
+    /// the most recent boundary (NAN-6140).
     pub fn from_map(cleared: &HashMap<String, DateTime<Utc>>) -> Self {
-        let mut entities = Vec::with_capacity(cleared.len() + 1);
-        let mut boundaries_micros = Vec::with_capacity(cleared.len() + 1);
-        for (entity, cleared_at) in cleared {
-            entities.push(entity.clone());
+        let normalized = normalize_cleared_map(cleared);
+        let mut entities = Vec::with_capacity(normalized.len() + 1);
+        let mut boundaries_micros = Vec::with_capacity(normalized.len() + 1);
+        for (entity, cleared_at) in normalized {
+            if entity.is_empty() {
+                continue;
+            }
+            entities.push(entity);
             boundaries_micros.push(cleared_at.timestamp_micros());
         }
         entities.push(String::new());
@@ -1106,9 +1173,9 @@ pub fn risk_for_entities_query(
 
     let cutoffs = DecayCutoffs::at(now);
     let mut binds = decay_factor_binds(&cutoffs, decay);
-    // ENTITY_FINDINGS_WHERE_IN: entity set precedes the 7d horizon, then the
-    // boundary/entity arrays in `arrayElement(?, indexOf(?, …))` order.
-    binds.push(RiskSqlBind::StrList(entities.to_vec()));
+    // ENTITY_FINDINGS_WHERE_IN: lowered entity set precedes the 7d horizon,
+    // then the boundary/entity arrays in `arrayElement(?, indexOf(?, …))` order.
+    binds.push(RiskSqlBind::StrList(lowered_entity_keys(entities)));
     binds.push(RiskSqlBind::I64(cutoffs.cutoff_7d_us));
     binds.push(RiskSqlBind::I64List(cleared.boundaries_micros.clone()));
     binds.push(RiskSqlBind::StrList(cleared.entities.clone()));
@@ -1374,13 +1441,15 @@ fn overview_statement(
 }
 
 /// Exact per-rule contributions to the given entities' decayed scores
-/// (NAN-1658): same source, window, and decay curve as
-/// [`entity_scores_query`], grouped by rule. No cleared-boundary or
-/// empty/`unknown` filters — the caller supplies the resolved entity set.
+/// (NAN-1658): same source, window, decay curve and cleared-entity boundary
+/// as [`entity_scores_query`], grouped by rule, so the breakdown sums to the
+/// headline even after a clear (NAN-6140). Entities match case-insensitively.
+/// No empty/`unknown` filters — the caller supplies the resolved entity set.
 pub fn rule_contributions_query(
     source: &RiskFindingsSource,
     now: DateTime<Utc>,
     decay: &RiskDecayConfig,
+    cleared: &ClearedBoundaries,
     entities: &[String],
 ) -> RiskChQuery {
     let mut sql = String::new();
@@ -1392,9 +1461,12 @@ pub fn rule_contributions_query(
 
     let cutoffs = DecayCutoffs::at(now);
     let mut binds = decay_factor_binds(&cutoffs, decay);
-    // CONTRIB_FINDINGS_WHERE: entity IN-set precedes the 7d horizon.
-    binds.push(RiskSqlBind::StrList(entities.to_vec()));
+    // CONTRIB_FINDINGS_WHERE: lowered entity IN-set, the 7d horizon, then the
+    // boundary/entity arrays in `arrayElement(?, indexOf(?, …))` order.
+    binds.push(RiskSqlBind::StrList(lowered_entity_keys(entities)));
     binds.push(RiskSqlBind::I64(cutoffs.cutoff_7d_us));
+    binds.push(RiskSqlBind::I64List(cleared.boundaries_micros.clone()));
+    binds.push(RiskSqlBind::StrList(cleared.entities.clone()));
     source.push_scope_bind(&mut binds);
     // CONTRIB_FINAL_SELECT: 24h bounds for fire count and decayed sum.
     binds.push(RiskSqlBind::I64(cutoffs.cutoff_24h_us));

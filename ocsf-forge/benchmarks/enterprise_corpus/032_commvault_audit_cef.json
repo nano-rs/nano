@@ -1,0 +1,22 @@
+{
+  "id": "commvault_audit_cef",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Commvault Audit CEF",
+  "description": "Enterprise db storage backup dataplane ot telemetry (CEF) for Commvault Audit CEF [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 commserve-01 CEF:0|Commvault|CommServe|11.32|AUDIT-401|Backup Job Deleted|9|rt=2026-11-28T14:22:01Z src=10.20.5.33 suser=CORP\\eve act=Delete msg=Deleted backup job 99412 from storage policy Prod-Immutable cs1=Critical cs1Label=SeverityLevel",
+    "<132>Nov 28 14:22:05 commserve-01 CEF:0|Commvault|CommServe|11.32|AUDIT-402|Retention Reduced|9|rt=2026-11-28T14:22:05Z src=10.20.5.33 suser=CORP\\eve act=Modify msg=Reduced retention period on copy Primary from 90 days to 1 day cs1=Critical cs1Label=SeverityLevel",
+    "<134>Nov 28 14:22:10 commserve-01 CEF:0|Commvault|CommServe|11.32|AUDIT-101|User Login Succeeded|3|rt=2026-11-28T14:22:10Z src=10.20.0.15 suser=CORP\\alice act=Login msg=Admin logged into Command Center via SAML cs1=Low cs1Label=SeverityLevel",
+    "<132>Nov 28 14:22:15 commserve-01 CEF:0|Commvault|CommServe|11.32|AUDIT-102|User Login Failed|6|rt=2026-11-28T14:22:15Z src=203.0.113.77 suser=admin act=LoginFailed msg=Invalid password attempt on WebConsole cs1=Medium cs1Label=SeverityLevel",
+    "<130>Nov 28 14:22:20 commserve-01 CEF:0|Commvault|CommServe|11.32|ANOMALY-901|File Activity Anomaly Detected|10|rt=2026-11-28T14:22:20Z src=10.20.9.5 dhost=srv-file-01.corp.example.com act=Alert msg=Suspected ransomware encryption spike on client srv-file-01 cs1=Critical cs1Label=SeverityLevel",
+    "<134>Nov 28 14:22:25 commserve-01 CEF:0|Commvault|CommServe|11.32|AUDIT-205|Restore Job Started|5|rt=2026-11-28T14:22:25Z src=10.20.0.18 suser=CORP\\bob act=Restore msg=Started out-of-place restore for pg-prod-01 cs1=Medium cs1Label=SeverityLevel"
+  ]
+}

@@ -347,42 +347,100 @@ def test_session_revoked_from_sessions_tab(stack: Stack, admin, artifact_dir, ti
         timeline.step("session revoked", session=sid)
 
 
-def _ttl(client: Nano) -> int:
-    return int(expect(client.api.get("/api/settings/storage/overview"), 200)["clickhouse"]["ttl_days"])
+def _ttl(client: Nano, backend: str = "clickhouse") -> int | None:
+    overview = expect(client.api.get("/api/settings/storage/overview"), 200)
+    store = overview.get("nanostore") or overview.get("clickhouse") or {}
+    val = store.get("ttl_days")
+    if val is None and backend == "spool":
+        val = store.get("effective_retention_days")
+        if val is None:
+            val = store.get("pending_retention_days")
+    return int(val) if val is not None else None
+
+
+def _retention_endpoint(backend: str) -> str:
+    # Both clickhouse and nanostore/spool currently write retention through the
+    # shared storage retention route (which persists the nanostore policy file
+    # and syncs to nano-spool when running on spool).
+    return "/api/settings/storage/clickhouse/retention"
 
 
 def test_retention_raise_and_restore(stack: Stack, nano: Nano, admin, timeline) -> None:
     page, client, _ = admin
-    original = _ttl(client)
-    page.goto("/settings/storage?tab=clickhouse")
+    backend = stack.backend
+    original = _ttl(client, backend)
+    page.goto("/settings/storage?tab=nanostore")
     page.wait_for({"testid": "retention-current"}, timeout_ms=30_000)
     shown = page.texts({"testid": "retention-current"})[0]
-    assert int("".join(ch for ch in shown if ch.isdigit()) or 0) == original, (shown, original)
+    if original is not None:
+        assert int("".join(ch for ch in shown if ch.isdigit()) or 0) == original, (shown, original)
+    else:
+        assert "unknown" in shown.lower(), (shown, original)
     box = {"role": "textbox", "name": "Retention in days", "exact": True}
     if not page.count(box):
         box = {"css": 'input[aria-label="Retention in days"]'}
+    save = {"role": "button", "name": "Save", "exact": True}
     try:
         page.fill(uilib.field(box, "0"))
-        save = {"role": "button", "name": "Save", "exact": True}
         assert page.attr(save, "disabled") is not None, "Save is offered for a 0-day retention"
-        page.fill(uilib.field(box, str(original + 1)))
-        page.click(save)
-        page.wait_text("Retention updated", exact=False, timeout_ms=60_000)
-        eventually(lambda: _ttl(client), timeout=30, desc="retention persisted", ok=lambda t: t == original + 1)
-        timeline.step("retention raised", to=original + 1)
-        # Reducing goes through the confirm dialog.
-        page.fill(uilib.field(box, str(original)))
-        page.click(save)
-        page.click({"role": "button", "name": "Reduce retention", "exact": True})
-        page.wait_text("Retention updated", exact=False, timeout_ms=60_000)
-        eventually(lambda: _ttl(client), timeout=30, desc="retention reduced back", ok=lambda t: t == original)
-        timeline.step("retention reduced", to=original)
+        if original is not None:
+            raised = original + 1
+            page.fill(uilib.field(box, str(raised)))
+            page.click(save)
+            page.wait_text("Retention updated", exact=False, timeout_ms=60_000)
+            eventually(
+                lambda: _ttl(client, backend),
+                timeout=30,
+                desc="retention persisted",
+                ok=lambda t: t == raised,
+            )
+            timeline.step("retention raised", to=raised, backend=backend)
+            # Reducing goes through the confirm dialog.
+            page.fill(uilib.field(box, str(original)))
+            page.click(save)
+            page.click({"role": "button", "name": "Reduce retention", "exact": True})
+            page.wait_text("Retention updated", exact=False, timeout_ms=60_000)
+            eventually(
+                lambda: _ttl(client, backend),
+                timeout=30,
+                desc="retention reduced back",
+                ok=lambda t: t == original,
+            )
+            timeline.step("retention reduced", to=original, backend=backend)
+        else:
+            # Fresh unconfigured nanostore: saving from unknown asks to confirm
+            # because the UI treats unknown current TTL as a possible reduction.
+            initial_set = 365
+            page.fill(uilib.field(box, str(initial_set)))
+            page.click(save)
+            page.click({"role": "button", "name": "Reduce retention", "exact": True})
+            page.wait_text("Retention updated", exact=False, timeout_ms=60_000)
+            eventually(
+                lambda: _ttl(client, backend),
+                timeout=30,
+                desc="initial nanostore retention persisted",
+                ok=lambda t: t == initial_set,
+            )
+            timeline.step("nanostore retention initialized", to=initial_set)
+            page.fill(uilib.field(box, str(initial_set + 1)))
+            page.click(save)
+            page.wait_text("Retention updated", exact=False, timeout_ms=60_000)
+            eventually(
+                lambda: _ttl(client, backend),
+                timeout=30,
+                desc="nanostore retention raised",
+                ok=lambda t: t == initial_set + 1,
+            )
+            timeline.step("nanostore retention raised", to=initial_set + 1)
     finally:
-        # Whatever happened in the browser, the global setting goes back (API).
-        if _ttl(nano) != original:
-            expect(client.api.put("/api/settings/storage/clickhouse/retention",
-                                  json={"retention_days": original}), 200, 204)
-        assert _ttl(nano) == original, "retention was not restored"
+        # Whatever happened in the browser, restore an existing retention value via API.
+        if original is not None and _ttl(nano, backend) != original:
+            expect(
+                client.api.put(_retention_endpoint(backend), json={"retention_days": original}),
+                200,
+                204,
+            )
+            assert _ttl(nano, backend) == original, "retention was not restored"
 
 
 def test_health_backup_and_license_pages_match_their_apis(stack: Stack, nano: Nano, page: uilib.UiPage, timeline) -> None:

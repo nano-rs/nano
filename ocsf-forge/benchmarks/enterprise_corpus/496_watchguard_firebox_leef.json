@@ -1,0 +1,23 @@
+{
+  "id": "watchguard_firebox_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "WatchGuard",
+  "description": "Google SecOps [WATCHGUARD] (LEEF) — WatchGuard Firebox UTM firewall traffic LEEF 1.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 firebox-hq-01 LEEF:1.0|WatchGuard|Firebox|12.10.2|3000-0148|devTime=Nov 28 2026 14:22:01\tcat=Traffic\tsev=3\tsrc=10.20.1.15\tsrcPort=51422\tdst=198.51.100.44\tdstPort=443\tproto=TCP\taction=Allow\tpolicy=HTTPS-Outbound\tsentBytes=1240\trcvdBytes=14820\tsrcIntf=Trusted\tdstIntf=External",
+    "<132>Nov 28 14:22:07 firebox-hq-01 LEEF:1.0|WatchGuard|Firebox|12.10.2|3000-0148|devTime=Nov 28 2026 14:22:07\tcat=Traffic\tsev=6\tsrc=203.0.113.77\tsrcPort=49102\tdst=198.51.100.10\tdstPort=3389\tproto=TCP\taction=Deny\tpolicy=Unhandled-External-Packet\tsentBytes=52\trcvdBytes=0\tsrcIntf=External\tdstIntf=Trusted",
+    "<134>Nov 28 14:22:13 firebox-hq-01 LEEF:1.0|WatchGuard|Firebox|12.10.2|3000-0148|devTime=Nov 28 2026 14:22:13\tcat=Traffic\tsev=3\tsrc=10.20.1.18\tsrcPort=53011\tdst=192.0.2.53\tdstPort=53\tproto=UDP\taction=Allow\tpolicy=DNS-Outbound\tsentBytes=84\trcvdBytes=248\tsrcIntf=Trusted\tdstIntf=External",
+    "<132>Nov 28 14:22:19 firebox-hq-01 LEEF:1.0|WatchGuard|Firebox|12.10.2|3000-0151|devTime=Nov 28 2026 14:22:19\tcat=IPS\tsev=8\tsrc=192.0.2.88\tsrcPort=55812\tdst=10.20.2.10\tdstPort=80\tproto=TCP\taction=Drop\tpolicy=HTTP-Inbound-Proxy\tsentBytes=612\trcvdBytes=0\tsrcIntf=External\tdstIntf=DMZ",
+    "<134>Nov 28 14:22:25 firebox-br-02 LEEF:1.0|WatchGuard|Firebox|12.10.2|3000-0148|devTime=Nov 28 2026 14:22:25\tcat=Traffic\tsev=3\tsrc=10.20.10.25\tsrcPort=47210\tdst=10.20.9.10\tdstPort=5432\tproto=TCP\taction=Allow\tpolicy=BOVPN-DB-Access\tsentBytes=4210\trcvdBytes=38400\tsrcIntf=Trusted\tdstIntf=VPN",
+    "<132>Nov 28 14:22:31 firebox-br-02 LEEF:1.0|WatchGuard|Firebox|12.10.2|3000-0148|devTime=Nov 28 2026 14:22:31\tcat=Traffic\tsev=7\tsrc=10.20.8.41\tsrcPort=54112\tdst=203.0.113.199\tdstPort=4444\tproto=TCP\taction=Deny\tpolicy=Block-Botnet-Sites\tsentBytes=60\trcvdBytes=0\tsrcIntf=Trusted\tdstIntf=External",
+    "<134>Nov 28 14:22:38 firebox-hq-01 LEEF:1.0|WatchGuard|Firebox|12.10.2|3000-0148|devTime=Nov 28 2026 14:22:38\tcat=Traffic\tsev=3\tsrc=10.20.0.40\tsrcPort=50214\tdst=10.20.2.10\tdstPort=22\tproto=TCP\taction=Allow\tpolicy=Admin-SSH\tsentBytes=2840\trcvdBytes=6410\tsrcIntf=Mgmt\tdstIntf=DMZ"
+  ]
+}

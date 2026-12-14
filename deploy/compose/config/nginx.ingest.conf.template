@@ -1,0 +1,317 @@
+worker_processes auto;
+error_log /var/log/nginx/error.log warn;
+pid /var/run/nginx.pid;
+
+events { worker_connections 8192; }
+
+http {
+    # NAN-5217: ingestion pause admission. Each ingest request asks nano-api
+    # whether ingestion is paused; the answer is cached here for 2 s (one
+    # lookup per 2 s per edge, not per request).
+    proxy_cache_path /tmp/nano_ingest_admission levels=1 keys_zone=nano_ingest_admission:1m max_size=1m inactive=10m use_temp_path=off;
+
+    # NAN-5004: overload is rejected before Vector decodes the request. A
+    # Vector throttle would silently finalize discarded events as delivered.
+    limit_req_zone $binary_remote_addr zone=ingest_limit:10m rate=1000r/s;
+    limit_req_status 429;
+@@TRUSTED_PROXY_DIRECTIVES@@
+    # Vector keys HEC acknowledgement state from the request channel before
+    # transforms run. Canonicalize the header/query representations here so a
+    # header event followed by a ?channel= acknowledgement poll reaches the
+    # same in-memory namespace. A non-empty header takes precedence, matching
+    # the public load-balancer contract.
+    map $http_x_splunk_request_channel $nano_hec_channel {
+        ""      $arg_channel;
+        default $http_x_splunk_request_channel;
+    }
+    # Enrichment owns a separate source/backpressure domain. A request that
+    # declares nano_enrich on the log endpoint is a contract error, not a
+    # candidate for Vector's Dropped => Delivered acknowledgement fold.
+    map $http_x_source_type $nano_enrichment_on_log_endpoint {
+        default 0;
+        ~*^nano_enrich$ 1;
+    }
+    # Admission happens before proxying to Vector, so a rejected request can
+    # never allocate an indexer ackId. The limit_req module hashes zone keys
+    # internally; Authorization is never included in either access or error
+    # log formats. Empty/invalid credentials still consume client/node budget
+    # and Vector remains the authentication authority.
+    limit_req_zone $http_authorization zone=nano_hec_credential:10m rate=100r/s;
+    limit_req_zone $binary_remote_addr zone=nano_hec_client:10m rate=50r/s;
+    map $request_id $nano_hec_node_key { default "hec-node"; }
+
+    # NAN-5285 (F7): a token issued a few seconds ago may not have reached this
+    # ingest host yet (the config consumer pulls the token list every 2 s and
+    # Vector re-reads it every 2 s). Say so on a 401, so a sender (or the
+    # operator pasting a new token) retries instead of assuming the token is
+    # wrong. Empty for every other status: nginx then sends no header.
+    map $status $nano_token_retry_hint {
+        401     "A newly issued ingest token is accepted within about 10 seconds; retry before treating it as invalid.";
+        default "";
+    }
+    limit_req_zone $nano_hec_node_key zone=nano_hec_node:1m rate=1000r/s;
+    limit_conn_zone $binary_remote_addr zone=nano_hec_client_conn:10m;
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    sendfile on;
+    keepalive_timeout 65;
+    server_tokens off;
+    @@TRUSTED_LB_REAL_IP@@
+
+    server {
+        listen 80 default_server;
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        # The renderer-derived alias is unique to this inventory host. It keeps
+        # every data and readiness hop node-local even when several host
+        # projects share one overlay network. The alias belongs to the stable
+        # namespace anchor, so a Vector-only replacement does not change its IP.
+        set $nano_vector http://nano-vector-@@HOST_ID@@:8080;
+        set $nano_enrichment http://nano-vector-@@HOST_ID@@:8090;
+        set $nano_hec http://nano-vector-@@HOST_ID@@:8088;
+        set $nano_otlp http://nano-vector-@@HOST_ID@@:4318;
+        set $nano_readiness http://nano-vector-@@HOST_ID@@:8687;
+        set $nano_api @@API_SCHEME@@://@@API_ADDRESS@@:@@API_PORT@@;
+
+        client_max_body_size 100m;
+        # NAN-5285 (F7): see $nano_token_retry_hint. Server level, so every
+        # ingest location inherits it (none sets its own add_header).
+        add_header X-Nano-Retry-Hint $nano_token_retry_hint always;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # NAN-5015: CDN client-IP headers are client-controlled unless a CDN
+        # really fronts this edge, so they never reach the apps from here. A
+        # CDN-fronted install uses nginx real_ip (set_real_ip_from <CDN ranges>;
+        # real_ip_header CF-Connecting-IP;) so $remote_addr is the real client.
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header True-Client-IP "";
+        # Private edge-to-Vector assertion. The role renderer first resolves
+        # remote_addr through only its exact trusted proxy/LB CIDR, then this
+        # edge replaces any sender value. Vector accepts it only in the
+        # internal-only role-split topology.
+        proxy_set_header X-Nano-Edge-Client-IP $remote_addr;
+        # Forwarding headers are a hop-by-hop assertion. Never append a
+        # sender-supplied chain; $remote_addr has already been resolved through
+        # only the inventory's trusted proxies above.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Readiness is served by the local tap relay. It checks Vector's own
+        # loopback /health API plus the config consumer's fresh generation/token
+        # marker; it is deliberately not a static nginx liveness response.
+        location = /healthz {
+            access_log off;
+            # NAN-5488: not ready for new events while an upgrade has the edge
+            # closed, so a load balancer and `docker ps` both show it.
+            error_page 418 = @nano_ingest_closed_health;
+            if (-f /run/nano-ingest/closed) { return 418; }
+            proxy_pass $nano_readiness/healthz;
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 3s;
+        }
+
+        location /ingest/ {
+            # NAN-5488: closed while an upgrade drains this host's Vector.
+            error_page 418 = @nano_ingest_closed;
+            if (-f /run/nano-ingest/closed) { return 418; }
+            auth_request /_nano_ingest_admission;
+            error_page 403 = @nano_ingest_paused;
+            # NAN-5885: Vector unreachable (stopped or restarting) -> 503 + Retry-After.
+            error_page 502 504 = @nano_ingest_unavailable;
+            if ($nano_enrichment_on_log_endpoint) { return 409 "nano_enrich requires /enrichment\n"; }
+            limit_req zone=ingest_limit burst=500 nodelay;
+            rewrite ^/ingest/(.*)$ /$1 break;
+            proxy_pass $nano_vector;
+        }
+        location = /ingest {
+            # NAN-5488: closed while an upgrade drains this host's Vector.
+            error_page 418 = @nano_ingest_closed;
+            if (-f /run/nano-ingest/closed) { return 418; }
+            auth_request /_nano_ingest_admission;
+            error_page 403 = @nano_ingest_paused;
+            # NAN-5885: Vector unreachable (stopped or restarting) -> 503 + Retry-After.
+            error_page 502 504 = @nano_ingest_unavailable;
+            if ($nano_enrichment_on_log_endpoint) { return 409 "nano_enrich requires /enrichment\n"; }
+            limit_req zone=ingest_limit burst=500 nodelay;
+            rewrite ^/ingest$ / break;
+            proxy_pass $nano_vector;
+        }
+
+        # Dedicated enrichment backpressure domain. A 2xx means every record
+        # reached a blocking disk buffer, independent of the shared log source.
+        location = /enrichment {
+            # NAN-5488: closed while an upgrade drains this host's Vector.
+            error_page 418 = @nano_ingest_closed;
+            if (-f /run/nano-ingest/closed) { return 418; }
+            auth_request /_nano_ingest_admission;
+            error_page 403 = @nano_ingest_paused;
+            # NAN-5885: Vector unreachable (stopped or restarting) -> 503 + Retry-After.
+            error_page 502 504 = @nano_ingest_unavailable;
+            limit_req zone=ingest_limit burst=500 nodelay;
+            rewrite ^/enrichment$ / break;
+            proxy_pass $nano_enrichment;
+        }
+
+        # HEC event/raw admission. These are request rates, not event rates: a
+        # sender can batch events within the 8 MiB request cap. The global
+        # ceiling is per ingest node; N nodes admit at most N x 1000 requests/s.
+        # nginx buffers and validates the full wire body before Vector can
+        # register an ackId. A single event cannot exceed its enclosing body.
+        # NAN-5488: /event/1.0 and /raw/1.0 are the same data routes; only
+        # ack and health fall through to the unadmitted location below.
+        location ~ ^/services/collector(?:/(?:event|raw))?(?:/1\.0)?/?$ {
+            # NAN-5488: closed while an upgrade drains this host's Vector.
+            error_page 418 = @nano_ingest_closed;
+            if (-f /run/nano-ingest/closed) { return 418; }
+            auth_request /_nano_ingest_admission;
+            error_page 403 = @nano_ingest_paused;
+            # NAN-5885: Vector unreachable (stopped or restarting) -> 503 + Retry-After.
+            error_page 502 504 = @nano_ingest_unavailable;
+            access_log off;
+            client_max_body_size 8m;
+            client_body_buffer_size 256k;
+            proxy_request_buffering on;
+            # NAN-5251: HEC senders post back-to-back batches. Without a burst
+            # nginx spaces requests at 1/rate (20 ms per client), so a second
+            # request 10 ms later got 429 at a few events per second. The burst
+            # absorbs about two seconds at each rate; sustained limits are unchanged.
+            limit_req zone=nano_hec_credential burst=200 nodelay;
+            limit_req zone=nano_hec_client burst=100 nodelay;
+            limit_req zone=nano_hec_node burst=2000 nodelay;
+            limit_req_status 429;
+            limit_conn nano_hec_client_conn 16;
+            limit_conn_status 429;
+            proxy_set_header X-Splunk-Request-Channel "$nano_hec_channel;nano-client=$remote_addr";
+            proxy_pass $nano_hec;
+        }
+
+        # Acknowledgement and health endpoints remain outside admission so an
+        # accepted request can always resolve. The Vector HEC source lets an
+        # envelope `host` override X-Forwarded-For, so carry the edge-verified
+        # client through the canonical channel suffix on every HEC request.
+        location /services/collector {
+            access_log off;
+            proxy_set_header X-Splunk-Request-Channel "$nano_hec_channel;nano-client=$remote_addr";
+            proxy_pass $nano_hec;
+        }
+
+        # NAN-5217: ingestion pause. 204 admits; 423 (an answer no older API gives
+        # this path) = paused, answered as 503 + Retry-After so senders keep the
+        # data and retry (nothing enters Vector, so a resumed sender delivers each
+        # event once). Every other answer admits: an older API during a rolling
+        # upgrade or rollback (404), an IP allowlist (403), an outage (5xx or no
+        # connection, after any cached answer). The ClickHouse guard on the ingest
+        # users still enforces a pause; ingestion must not depend on the API.
+        location = /_nano_ingest_admission {
+            internal;
+            proxy_pass $nano_api/api/internal/ingest-admission;
+            @@API_TLS_DIRECTIVES@@
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header Authorization "";
+            proxy_cache nano_ingest_admission;
+            proxy_cache_key nano_ingest_admission;
+            proxy_cache_valid any 2s;
+            proxy_cache_lock on;
+            proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+            proxy_ignore_headers Cache-Control Expires Set-Cookie;
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 3s;
+            proxy_intercept_errors on;
+            error_page 423 = @nano_ingest_paused_answer;
+            error_page 400 401 403 404 405 408 429 500 502 503 504 = @nano_ingest_admit;
+        }
+        # The admit fallback also catches the 404 `internal` gives a direct request
+        # for /_nano_ingest_admission; keep that a 404 (only subrequests admit).
+        location @nano_ingest_admit {
+            if ($request_uri ~ "^/_nano_ingest_admission") { return 404; }
+            return 204;
+        }
+        location @nano_ingest_paused_answer { return 403; }
+        # NAN-5488: `nano upgrade` closes the edge to NEW events while it
+        # drains Vector to zero before restarting it (one ingest host has no
+        # load balancer to drain). Nothing enters Vector from a refused
+        # request. HEC acknowledgement polls stay open; /healthz answers 503.
+        # The upgrade removes the marker when Vector is back; it lives on a
+        # tmpfs (/run/nano-ingest), so any restart of this container clears it.
+        location @nano_ingest_closed {
+            default_type application/json;
+            add_header Retry-After 5 always;
+            add_header X-Nano-Ingest closed always;
+            return 503 '{"text":"Ingest is closed for a few seconds while nano upgrades this host; retry","code":9}\n';
+        }
+        location @nano_ingest_closed_health {
+            default_type application/json;
+            add_header X-Nano-Ingest closed always;
+            return 503 '{"status":"closed","detail":"nano upgrade closed this ingest edge to new events while Vector restarts. With no upgrade running, reopen it in the install folder: docker compose --env-file .env --env-file .nano-role.env -f deploy/compose/docker-compose.enterprise.yml exec ingest-edge rm -f /run/nano-ingest/closed"}\n';
+        }
+        location @nano_ingest_paused {
+            default_type application/json;
+            add_header Retry-After 30 always;
+            return 503 '{"text":"Ingestion is paused","code":9}\n';
+        }
+        # NAN-5885: nginx could not reach Vector (502) or Vector did not answer in time
+        # (504). Senders retry a 503 with Retry-After (a 504 retry can at worst duplicate);
+        # no X-Nano-Ingest: closed header, which scripts/nano reads as its own close
+        # marker.
+        location @nano_ingest_unavailable {
+            default_type application/json;
+            add_header Retry-After 5 always;
+            return 503 '{"text":"The collector is restarting; retry","code":9}\n';
+        }
+
+        # NAN-5269: auth_request turns any otlp-auth answer other than 2xx/401/403
+        # (nano-api restarting or unready during a PostgreSQL failover: 502/503/504,
+        # refused, timeout) into a 500. OTLP/HTTP senders drop a 500 but retry a
+        # 503 (OTLP spec: 429/502/503/504 are retryable), so answer that instead.
+        location @nano_otlp_auth_unavailable {
+            default_type application/json;
+            add_header Retry-After 5 always;
+            return 503 '{"error":"auth_unavailable","message":"The OTLP credential check could not reach nano-api (restarting, or a PostgreSQL failover). Retry: nothing was accepted."}\n';
+        }
+        location = /_nano_otlp_auth {
+            internal;
+            proxy_pass $nano_api/api/internal/otlp-auth;
+            @@API_TLS_DIRECTIVES@@
+            # NAN-5269: bounded. With several app hosts app-api-proxy retries a
+            # draining host's answer on another one within this budget.
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 20s;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header Authorization $http_authorization;
+        }
+        location ~ ^/otlp(/v1/(logs|traces|metrics))$ {
+            set $otlp_path $1;
+            # NAN-5488: after the `set`, which reads this location's $1.
+            error_page 418 = @nano_ingest_closed;
+            if (-f /run/nano-ingest/closed) { return 418; }
+            # nano's OTLP/HTTP receiver (Vector) decodes protobuf only. Answer anything else
+            # with a clear 415 here instead of the receiver's opaque 500. This `if` must come
+            # after `set $otlp_path $1`: its own regex resets $1.
+            default_type application/json;
+            if ($content_type !~* "^application/x-protobuf$") {
+                return 415 '{"error":"unsupported_media_type","message":"OTLP/HTTP accepts protobuf only: send Content-Type: application/x-protobuf. OTLP/JSON is not supported; set your exporter to the http/protobuf protocol."}\n';
+            }
+            auth_request /_nano_otlp_auth;
+            # NAN-5217: otlp-auth answers 403 for a valid credential while paused.
+            error_page 403 = @nano_ingest_paused;
+            # NAN-5885: Vector unreachable (stopped or restarting) -> 503 + Retry-After.
+            error_page 502 504 = @nano_ingest_unavailable;
+            # NAN-5269: auth backend unavailable -> retryable 503 (see @nano_otlp_auth_unavailable).
+            error_page 500 = @nano_otlp_auth_unavailable;
+            auth_request_set $otlp_credential_id $upstream_http_x_nano_credential_id;
+            auth_request_set $otlp_source_route $upstream_http_x_nano_source_route;
+            auth_request_set $otlp_identity_assertion $upstream_http_x_nano_identity_assertion;
+            rewrite ^ $otlp_path break;
+            proxy_set_header Authorization "";
+            proxy_set_header X-Nano-Credential-Id $otlp_credential_id;
+            proxy_set_header X-Nano-Source-Route $otlp_source_route;
+            proxy_set_header X-Nano-Identity-Assertion $otlp_identity_assertion;
+            proxy_pass $nano_otlp;
+        }
+
+        location / { return 404; }
+    }
+}

@@ -22,6 +22,20 @@ pub enum UploadRepositoryError {
     UploadNotFound(Uuid),
 }
 
+/// Default maximum upload history records returned when `limit` is omitted.
+pub const DEFAULT_UPLOAD_HISTORY_LIMIT: i64 = 100;
+/// Hard ceiling on upload history page size to prevent unbounded queries.
+pub const MAX_UPLOAD_HISTORY_LIMIT: i64 = 500;
+
+/// Clamp pagination inputs so `limit` is in `1..=MAX_UPLOAD_HISTORY_LIMIT` and `offset >= 0`.
+pub fn normalize_upload_history_pagination(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
+    let effective_limit = limit
+        .unwrap_or(DEFAULT_UPLOAD_HISTORY_LIMIT)
+        .clamp(1, MAX_UPLOAD_HISTORY_LIMIT);
+    let effective_offset = offset.unwrap_or(0).max(0);
+    (effective_limit, effective_offset)
+}
+
 /// Repository for upload history operations
 #[derive(Clone)]
 pub struct UploadRepository {
@@ -175,25 +189,19 @@ impl UploadRepository {
         }
         if filter.end_date.is_some() {
             query.push_str(&format!(" AND created_at <= ${}", param_idx));
-            #[allow(unused_assignments)]
-            {
-                param_idx += 1;
-            }
+            param_idx += 1;
         }
 
-        query.push_str(" ORDER BY created_at DESC");
+        let (effective_limit, effective_offset) =
+            normalize_upload_history_pagination(filter.limit, filter.offset);
 
-        if let Some(limit) = filter.limit {
-            query.push_str(&format!(" LIMIT {}", limit));
-        } else {
-            query.push_str(" LIMIT 100"); // Default limit
-        }
+        query.push_str(&format!(
+            " ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
+            param_idx,
+            param_idx + 1
+        ));
 
-        if let Some(offset) = filter.offset {
-            query.push_str(&format!(" OFFSET {}", offset));
-        }
-
-        // Build and execute query with bindings
+        // Build and execute query with parameterized bindings (never raw interpolation).
         let mut q = sqlx::query_as::<_, UploadRecord>(sqlx::AssertSqlSafe(query.as_str()));
 
         if let Some(ref dest_type) = filter.destination_type {
@@ -211,6 +219,7 @@ impl UploadRepository {
         if let Some(ref end_date) = filter.end_date {
             q = q.bind(end_date);
         }
+        q = q.bind(effective_limit).bind(effective_offset);
 
         let records = q.fetch_all(&self.pool).await?;
         Ok(records)
@@ -263,5 +272,23 @@ mod tests {
         };
         assert_eq!(lookup_dest.destination_type(), "lookup");
         assert_eq!(lookup_dest.destination_name(), "assets");
+    }
+
+    #[test]
+    fn normalize_upload_history_pagination_clamps_bounds() {
+        assert_eq!(
+            normalize_upload_history_pagination(None, None),
+            (DEFAULT_UPLOAD_HISTORY_LIMIT, 0)
+        );
+        assert_eq!(normalize_upload_history_pagination(Some(0), Some(-50)), (1, 0));
+        assert_eq!(
+            normalize_upload_history_pagination(Some(-10), Some(-1)),
+            (1, 0)
+        );
+        assert_eq!(
+            normalize_upload_history_pagination(Some(10_000), Some(25)),
+            (MAX_UPLOAD_HISTORY_LIMIT, 25)
+        );
+        assert_eq!(normalize_upload_history_pagination(Some(50), Some(100)), (50, 100));
     }
 }

@@ -1,0 +1,22 @@
+{
+  "id": "sailpoint_idn_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Sailpoint Idn JSON",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Sailpoint Idn JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":\"sp-1001\",\"created\":\"2026-11-28T14:22:01.120Z\",\"name\":\"Add Entitlement Passed\",\"action\":\"PROVISIONING\",\"type\":\"PROVISIONING\",\"actor\":{\"name\":\"secadmin@corp.example.com\",\"id\":\"id-001\"},\"target\":{\"name\":\"alice@corp.example.com\",\"id\":\"id-101\"},\"status\":\"PASSED\",\"ipAddress\":\"10.20.0.5\",\"attributes\":{\"sourceName\":\"Active Directory\",\"accountName\":\"CN=Alice Smith,OU=Eng,DC=corp,DC=example,DC=com\",\"entitlement\":\"Prod-K8s-Admins\",\"operation\":\"Add\"}}",
+    "{\"id\":\"sp-1002\",\"created\":\"2026-11-28T14:22:06.230Z\",\"name\":\"Create Account Passed\",\"action\":\"PROVISIONING\",\"type\":\"PROVISIONING\",\"actor\":{\"name\":\"iam_sync@corp.example.com\",\"id\":\"id-002\"},\"target\":{\"name\":\"grace@corp.example.com\",\"id\":\"id-107\"},\"status\":\"PASSED\",\"ipAddress\":\"10.20.0.12\",\"attributes\":{\"sourceName\":\"Entra ID\",\"accountName\":\"grace@corp.example.com\",\"operation\":\"Create\"}}",
+    "{\"id\":\"sp-1003\",\"created\":\"2026-11-28T14:22:11.340Z\",\"name\":\"Disable Account Passed\",\"action\":\"PROVISIONING\",\"type\":\"PROVISIONING\",\"actor\":{\"name\":\"secadmin@corp.example.com\",\"id\":\"id-001\"},\"target\":{\"name\":\"eve@corp.example.com\",\"id\":\"id-105\"},\"status\":\"PASSED\",\"ipAddress\":\"10.20.0.5\",\"attributes\":{\"sourceName\":\"Active Directory\",\"accountName\":\"CN=Eve Adams,OU=Mktg,DC=corp,DC=example,DC=com\",\"operation\":\"Disable\"}}",
+    "{\"id\":\"sp-1004\",\"created\":\"2026-11-28T14:22:16.450Z\",\"name\":\"Password Change Passed\",\"action\":\"PASSWORD_MANAGEMENT\",\"type\":\"PASSWORD\",\"actor\":{\"name\":\"bob@corp.example.com\",\"id\":\"id-102\"},\"target\":{\"name\":\"bob@corp.example.com\",\"id\":\"id-102\"},\"status\":\"PASSED\",\"ipAddress\":\"10.20.1.16\",\"attributes\":{\"sourceName\":\"Active Directory\",\"accountName\":\"bob\",\"operation\":\"ChangePassword\"}}",
+    "{\"id\":\"sp-1005\",\"created\":\"2026-11-28T14:22:21.560Z\",\"name\":\"Remove Entitlement Passed\",\"action\":\"CERTIFICATION\",\"type\":\"ACCESS_REVIEW\",\"actor\":{\"name\":\"manager@corp.example.com\",\"id\":\"id-009\"},\"target\":{\"name\":\"dave@corp.example.com\",\"id\":\"id-104\"},\"status\":\"PASSED\",\"ipAddress\":\"10.20.1.35\",\"attributes\":{\"sourceName\":\"AWS Prod\",\"accountName\":\"dave@corp.example.com\",\"entitlement\":\"PowerUserAccess\",\"operation\":\"Remove\"}}",
+    "{\"id\":\"sp-1006\",\"created\":\"2026-11-28T14:22:26.670Z\",\"name\":\"Access Request Failed\",\"action\":\"ACCESS_REQUEST\",\"type\":\"PROVISIONING\",\"actor\":{\"name\":\"charlie@corp.example.com\",\"id\":\"id-103\"},\"target\":{\"name\":\"charlie@corp.example.com\",\"id\":\"id-103\"},\"status\":\"FAILED\",\"ipAddress\":\"10.20.1.18\",\"attributes\":{\"sourceName\":\"Prod-Postgres\",\"accountName\":\"charlie\",\"entitlement\":\"DBA-Role\",\"operation\":\"Add\"}}"
+  ]
+}

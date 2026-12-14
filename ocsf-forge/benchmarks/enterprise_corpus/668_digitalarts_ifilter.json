@@ -1,0 +1,23 @@
+{
+  "id": "digitalarts_ifilter",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "DigitalArts i-Filter",
+  "description": "Google SecOps [DIGITALARTS_IFILTER] (SYSLOG) — DigitalArts i-FILTER web proxy access and filtering syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:01 ifilter01.corp.internal i-FILTER: 2026/11/15 17:00:01 client_ip=10.15.2.31 user=sato.t method=GET url=\"https://portal.partner.example/dashboard\" status=200 bytes=14280 category=\"Business\" action=PASS rule=\"Corp-Standard\"",
+    "<134>Nov 15 17:00:29 ifilter01.corp.internal i-FILTER: 2026/11/15 17:00:29 client_ip=10.15.2.35 user=tanaka.k method=GET url=\"http://phish-bank.bad.example/verify\" status=403 bytes=512 category=\"Phishing\" action=BLOCK rule=\"Threat-Deny\"",
+    "<134>Nov 15 17:01:14 ifilter01.corp.internal i-FILTER: 2026/11/15 17:01:14 client_ip=10.15.3.12 user=suzuki.a method=POST url=\"https://api.cloud.example/v1/upload\" status=200 bytes=28410 category=\"Cloud_Storage\" action=PASS rule=\"Corp-Standard\"",
+    "<134>Nov 15 17:01:48 ifilter01.corp.internal i-FILTER: 2026/11/15 17:01:48 client_ip=10.15.3.44 user=watanabe.r method=GET url=\"https://anonymizer.proxy.example/go\" status=403 bytes=480 category=\"Proxy_Avoidance\" action=BLOCK rule=\"AUP-Deny\"",
+    "<134>Nov 15 17:02:22 ifilter01.corp.internal i-FILTER: 2026/11/15 17:02:22 client_ip=10.15.4.18 user=takahashi.m method=GET url=\"https://docs.vendor.example/manual.pdf\" status=200 bytes=94200 category=\"Technology\" action=PASS rule=\"Corp-Standard\"",
+    "<134>Nov 15 17:03:08 ifilter01.corp.internal i-FILTER: 2026/11/15 17:03:08 client_ip=10.15.5.22 user=ito.y method=POST url=\"https://webmail.personal.example/send\" status=403 bytes=620 category=\"Webmail\" action=BLOCK rule=\"DLP-Webmail-Deny\"",
+    "<134>Nov 15 17:03:45 ifilter01.corp.internal i-FILTER: 2026/11/15 17:03:45 client_ip=10.15.6.15 user=sato.t method=GET url=\"https://news.business.example/markets\" status=200 bytes=18940 category=\"News\" action=PASS rule=\"Corp-Standard\""
+  ]
+}

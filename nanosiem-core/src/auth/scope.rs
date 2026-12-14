@@ -210,6 +210,50 @@ pub struct ScopeSet {
     /// `effective_scope`). Enforced by the search service at the same point as
     /// the source gate (`query_processing::enforce_viewer_scope`).
     signals_denied: bool,
+    /// Fable rc15 P2-1: the caller's explicit `tenant:<id>` role (see
+    /// [`explicit_tenant_from_roles`]), so tenant-keyed read-time policy (the
+    /// risk watchlist weights) resolves the SAME tenant on every surface: the
+    /// Risk page, `dataset=risk`, and the cloud risk provider. `None` for SYSTEM
+    /// callers and dedicated (non-tenant) principals. Not an access boundary:
+    /// it never widens or narrows which rows a caller may read.
+    watch_tenant: Option<String>,
+}
+
+/// Fail-closed sentinel for a `tenant:` role claim that is present but
+/// malformed: it never matches a real tenant, and it never falls back to the
+/// dedicated (no-tenant) scope.
+pub const INVALID_TENANT_SENTINEL: &str = "__invalid_tenant__";
+
+/// The caller's explicit tenant from its `tenant:<id>` role claims
+/// (case-insensitive prefix, `[A-Za-z0-9._-]` up to 64 bytes, not `.`/`..`).
+/// `None` when no `tenant:` claim is present; [`INVALID_TENANT_SENTINEL`]
+/// when one is present but malformed. Same contract as the api-lib
+/// `AuthContext::explicit_tenant_id`; this is the ONE definition every
+/// surface keys tenant-scoped risk watchlists on.
+pub fn explicit_tenant_from_roles<'a, I>(roles: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    let mut saw_tenant_claim = false;
+    for role in roles {
+        let trimmed = role.trim();
+        if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("tenant:")) {
+            continue;
+        }
+        saw_tenant_claim = true;
+        let tenant = trimmed[7..].trim();
+        if !tenant.is_empty()
+            && tenant != "."
+            && tenant != ".."
+            && tenant.len() <= 64
+            && tenant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Some(tenant.to_string());
+        }
+    }
+    saw_tenant_claim.then(|| INVALID_TENANT_SENTINEL.to_string())
 }
 
 impl ScopeSet {
@@ -229,6 +273,7 @@ impl ScopeSet {
             artifact_denied: denied.clone(),
             denied,
             signals_denied: false,
+            watch_tenant: None,
         }
     }
 
@@ -251,6 +296,7 @@ impl ScopeSet {
             denied,
             artifact_denied,
             signals_denied: false,
+            watch_tenant: None,
         }
     }
 
@@ -260,6 +306,19 @@ impl ScopeSet {
     pub fn with_signals_denied(mut self, denied: bool) -> Self {
         self.signals_denied = denied;
         self
+    }
+
+    /// Fable rc15 P2-1: carry the caller's explicit tenant (from
+    /// [`explicit_tenant_from_roles`]) for tenant-keyed read-time policy.
+    #[must_use]
+    pub fn with_watch_tenant(mut self, tenant: Option<String>) -> Self {
+        self.watch_tenant = tenant;
+        self
+    }
+
+    /// The caller's explicit tenant, if any (see [`Self::with_watch_tenant`]).
+    pub fn watch_tenant(&self) -> Option<&str> {
+        self.watch_tenant.as_deref()
     }
 
     /// NAN-5612: the caller may not read `dataset=signals`.
@@ -345,6 +404,30 @@ mod tests {
 
     fn set(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn explicit_tenant_from_roles_matches_the_api_lib_contract() {
+        let roles = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(explicit_tenant_from_roles(&roles(&["analyst"])), None);
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&["analyst", "Tenant: Acme "])).as_deref(),
+            Some("Acme")
+        );
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&["tenant:a/b"])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL),
+            "a malformed claim fails closed, never to the dedicated scope"
+        );
+        assert_eq!(explicit_tenant_from_roles(&roles(&["tenant:.."])).as_deref(), Some(INVALID_TENANT_SENTINEL));
+    }
+
+    #[test]
+    fn watch_tenant_rides_on_the_scope() {
+        let scope = ScopeSet::unrestricted().with_watch_tenant(Some("acme".into()));
+        assert_eq!(scope.watch_tenant(), Some("acme"));
+        assert!(!scope.is_restricted(), "a tenant is not a source restriction");
+        assert_eq!(ScopeSet::unrestricted().watch_tenant(), None);
     }
 
     #[test]

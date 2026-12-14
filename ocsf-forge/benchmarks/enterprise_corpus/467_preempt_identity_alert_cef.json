@@ -1,0 +1,23 @@
+{
+  "id": "preempt_identity_alert_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Preempt Alert",
+  "description": "Google SecOps [PREEMPT] (SYSLOG + CEF) — Preempt Identity Protection threat detection SYSLOG+CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 preempt-01.corp.example.com CEF:0|Preempt|Preempt|4.4|INC-8821|Kerberoasting Activity Detected|9|rt=Nov 28 2026 14:22:01 src=10.20.8.41 dst=10.20.0.10 suser=eve sntdom=CORP cat=Credential Access act=Alert cs1=T1558.003 cs1Label=MITRE msg=Abnormal volume of RC4 TGS requests",
+    "<130>Nov 28 14:22:07 preempt-01.corp.example.com CEF:0|Preempt|Preempt|4.4|INC-8822|Pass-the-Hash Lateral Movement|10|rt=Nov 28 2026 14:22:07 src=10.20.8.41 dst=10.20.9.10 suser=adm_bob sntdom=CORP cat=Lateral Movement act=Block cs1=T1550.002 cs1Label=MITRE msg=NTLM authentication without prior TGT",
+    "<132>Nov 28 14:22:13 preempt-01.corp.example.com CEF:0|Preempt|Preempt|4.4|INC-8823|AS-REP Roasting Attempt|8|rt=Nov 28 2026 14:22:13 src=10.20.2.21 dst=10.20.0.10 suser=svc_legacy sntdom=CORP cat=Credential Access act=Alert cs1=T1558.004 cs1Label=MITRE msg=Kerberos AS-REQ without pre-authentication",
+    "<130>Nov 28 14:22:19 preempt-01.corp.example.com CEF:0|Preempt|Preempt|4.4|INC-8824|Golden Ticket Anomaly|10|rt=Nov 28 2026 14:22:19 src=10.20.8.41 dst=10.20.0.11 suser=Administrator sntdom=CORP cat=Persistence act=Alert cs1=T1558.001 cs1Label=MITRE msg=Forged PAC lifetime mismatch detected",
+    "<132>Nov 28 14:22:25 preempt-01.corp.example.com CEF:0|Preempt|Preempt|4.4|INC-8825|Brute Force Against Privileged Account|8|rt=Nov 28 2026 14:22:25 src=203.0.113.77 dst=10.20.0.10 suser=adm_dave sntdom=CORP cat=Credential Access act=MFA_Challenge cs1=T1110.001 cs1Label=MITRE msg=24 rapid authentication failures",
+    "<132>Nov 28 14:22:31 preempt-01.corp.example.com CEF:0|Preempt|Preempt|4.4|INC-8826|LDAP Reconnaissance Sweep|7|rt=Nov 28 2026 14:22:31 src=10.20.4.12 dst=10.20.0.10 suser=frank sntdom=CORP cat=Discovery act=Alert cs1=T1087.002 cs1Label=MITRE msg=Full domain user and SPN enumeration",
+    "<130>Nov 28 14:22:38 preempt-01.corp.example.com CEF:0|Preempt|Preempt|4.4|INC-8827|DCSync Replication From Non-DC|10|rt=Nov 28 2026 14:22:38 src=10.20.2.25 dst=10.20.0.10 suser=dave sntdom=CORP cat=Credential Access act=Block cs1=T1003.006 cs1Label=MITRE msg=DRS GetNCChanges invoked from workstation"
+  ]
+}

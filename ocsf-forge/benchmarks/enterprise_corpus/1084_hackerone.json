@@ -1,0 +1,24 @@
+{
+  "id": "hackerone",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "Hackerone",
+  "description": "Google SecOps [HACKERONE] (JSON) — HackerOne Enterprise vulnerability report API JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"2841900\",\"type\":\"report\",\"attributes\":{\"title\":\"SQL Injection in Partner Order Search\",\"state\":\"triaged\",\"severity_rating\":\"critical\",\"created_at\":\"2026-11-15T22:00:05Z\",\"triaged_at\":\"2026-11-15T23:00:05Z\",\"weakness_name\":\"SQL Injection\",\"cwe_id\":\"CWE-89\",\"cvss_score\":9.8,\"structured_scope\":\"api.corp.example\",\"reporter_username\":\"researcher_101\",\"program_handle\":\"corp_security_bbp\"}}",
+    "{\"id\":\"2841901\",\"type\":\"report\",\"attributes\":{\"title\":\"Stored XSS in Support Ticket Comment\",\"state\":\"new\",\"severity_rating\":\"high\",\"created_at\":\"2026-11-16T22:06:18Z\",\"triaged_at\":\"2026-11-16T23:06:18Z\",\"weakness_name\":\"Cross-site Scripting (XSS) - Stored\",\"cwe_id\":\"CWE-79\",\"cvss_score\":7.6,\"structured_scope\":\"support.corp.example\",\"reporter_username\":\"researcher_102\",\"program_handle\":\"corp_security_bbp\"}}",
+    "{\"id\":\"2841902\",\"type\":\"report\",\"attributes\":{\"title\":\"IDOR Exposing Invoice PDF Metadata\",\"state\":\"triaged\",\"severity_rating\":\"high\",\"created_at\":\"2026-11-17T22:12:31Z\",\"triaged_at\":\"2026-11-17T23:12:31Z\",\"weakness_name\":\"Insecure Direct Object Reference (IDOR)\",\"cwe_id\":\"CWE-639\",\"cvss_score\":8.1,\"structured_scope\":\"billing.corp.example\",\"reporter_username\":\"researcher_103\",\"program_handle\":\"corp_security_bbp\"}}",
+    "{\"id\":\"2841903\",\"type\":\"report\",\"attributes\":{\"title\":\"SSRF via Webhook Verification Endpoint\",\"state\":\"resolved\",\"severity_rating\":\"critical\",\"created_at\":\"2026-11-18T22:18:44Z\",\"triaged_at\":\"2026-11-18T23:18:44Z\",\"weakness_name\":\"Server-Side Request Forgery (SSRF)\",\"cwe_id\":\"CWE-918\",\"cvss_score\":9.1,\"structured_scope\":\"hooks.corp.example\",\"reporter_username\":\"researcher_104\",\"program_handle\":\"corp_security_bbp\"}}",
+    "{\"id\":\"2841904\",\"type\":\"report\",\"attributes\":{\"title\":\"Missing Rate Limiting on MFA Recovery\",\"state\":\"triaged\",\"severity_rating\":\"medium\",\"created_at\":\"2026-11-19T22:24:57Z\",\"triaged_at\":\"2026-11-19T23:24:57Z\",\"weakness_name\":\"Improper Restriction of Excessive Authentication Attempts\",\"cwe_id\":\"CWE-307\",\"cvss_score\":5.9,\"structured_scope\":\"auth.corp.example\",\"reporter_username\":\"researcher_105\",\"program_handle\":\"corp_security_bbp\"}}",
+    "{\"id\":\"2841905\",\"type\":\"report\",\"attributes\":{\"title\":\"Subdomain Takeover on Legacy Docs Host\",\"state\":\"resolved\",\"severity_rating\":\"medium\",\"created_at\":\"2026-11-15T22:30:11Z\",\"triaged_at\":\"2026-11-15T23:30:11Z\",\"weakness_name\":\"Improper Access Control - Generic\",\"cwe_id\":\"CWE-284\",\"cvss_score\":6.5,\"structured_scope\":\"docs-old.corp.example\",\"reporter_username\":\"researcher_106\",\"program_handle\":\"corp_security_bbp\"}}",
+    "{\"id\":\"2841906\",\"type\":\"report\",\"attributes\":{\"title\":\"Information Disclosure in GraphQL Introspection\",\"state\":\"informative\",\"severity_rating\":\"low\",\"created_at\":\"2026-11-16T22:36:24Z\",\"triaged_at\":\"2026-11-16T23:36:24Z\",\"weakness_name\":\"Information Exposure\",\"cwe_id\":\"CWE-200\",\"cvss_score\":3.7,\"structured_scope\":\"gql.corp.example\",\"reporter_username\":\"researcher_107\",\"program_handle\":\"corp_security_bbp\"}}"
+  ]
+}

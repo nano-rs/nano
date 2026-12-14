@@ -38,13 +38,13 @@ export function phaseLabel(phase: DeployJobPhase): string {
     case 'validating':
       return 'Checking the parser';
     case 'rendering':
-      return 'Building the Vector config';
+      return 'Building the ingest config';
     case 'validating_config':
-      return 'Checking the Vector config';
+      return 'Checking the ingest config';
     case 'promoting':
       return 'Saving the new config';
     case 'reloading':
-      return 'Reloading Vector';
+      return 'Reloading ingest pipeline';
     case 'activating':
       return 'Switching events to the new config';
     case 'rolling_back':

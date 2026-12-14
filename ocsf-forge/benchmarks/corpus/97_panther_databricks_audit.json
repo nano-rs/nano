@@ -1,0 +1,28 @@
+{
+  "id": "panther_databricks_audit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Databricks Audit (Panther Analysis)",
+  "description": "Sanitized authentic Databricks.Audit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/databricks_rules",
+  "samples": [
+    "{\"accountId\":\"12345678-1234-1234-1234-123456789012\",\"actionName\":\"login\",\"auditLevel\":\"WORKSPACE_LEVEL\",\"requestId\":\"req-123\",\"requestParams\":{\"authentication_method\":\"GENIE_AUTH\"},\"response\":{\"statusCode\":200},\"serviceName\":\"accounts\",\"sessionId\":\"session-123\",\"sourceIPAddress\":\"198.51.100.1\",\"timestamp\":1234567890000,\"userAgent\":\"Mozilla/5.0\",\"userIdentity\":{\"email\":\"user-726464@corp-505a.example.com\"},\"version\":\"2.0\",\"workspaceId\":\"1234567890123456\"}",
+    "{\"accountId\":\"12345678-1234-1234-1234-123456789012\",\"actionName\":\"setAccountAdmin\",\"auditLevel\":\"ACCOUNT_LEVEL\",\"requestParams\":{\"targetUserName\":\"user-69895b@example.com\"},\"response\":{\"statusCode\":200},\"serviceName\":\"accounts\",\"sourceIPAddress\":\"198.51.100.1\",\"timestamp\":1234567890000,\"userIdentity\":{\"email\":\"user-186cf7@example.com\"}}",
+    "{\"accountId\":\"12345678-1234-1234-1234-123456789012\",\"actionName\":\"login\",\"auditLevel\":\"WORKSPACE_LEVEL\",\"requestParams\":{\"authentication_method\":\"SAML\"},\"response\":{\"statusCode\":200},\"serviceName\":\"accounts\",\"sourceIPAddress\":\"198.51.100.1\",\"timestamp\":1234567890000,\"userIdentity\":{\"email\":\"user-04f899@example.com\"},\"version\":\"2.0\",\"workspaceId\":\"1234567890123456\"}",
+    "{\"accountId\":\"12345678-1234-1234-1234-123456789012\",\"actionName\":\"login\",\"auditLevel\":\"WORKSPACE_LEVEL\",\"requestParams\":{\"authentication_method\":\"GENIE_AUTH\"},\"response\":{\"statusCode\":403},\"serviceName\":\"accounts\",\"timestamp\":1234567890000,\"version\":\"2.0\"}",
+    "{\"actionName\":\"workspaceConfEdit\",\"auditLevel\":\"WORKSPACE_LEVEL\",\"requestParams\":{\"workspaceConfKeys\":\"enableVerboseAuditLogs\",\"workspaceConfValues\":\"false\"},\"response\":{\"statusCode\":200},\"serviceName\":\"workspace\",\"sourceIPAddress\":\"198.51.100.1\",\"timestamp\":1234567890000,\"userAgent\":\"Mozilla/5.0\",\"userIdentity\":{\"email\":\"admin@example.com\"}}",
+    "{\"actionName\":\"updateAccountSettings\",\"auditLevel\":\"ACCOUNT_LEVEL\",\"requestParams\":{\"setting\":\"defaultWorkspaceRegion\",\"value\":\"us-west-2\"},\"response\":{\"statusCode\":200},\"serviceName\":\"accounts\",\"sourceIPAddress\":\"198.51.100.1\",\"timestamp\":1234567890000,\"userIdentity\":{\"email\":\"admin@example.com\"}}",
+    "{\"actionName\":\"workspaceConfEdit\",\"auditLevel\":\"WORKSPACE_LEVEL\",\"requestParams\":{\"workspaceConfKeys\":\"defaultClusterVersion\",\"workspaceConfValues\":\"12.2.x-scala2.12\"},\"response\":{\"statusCode\":200},\"serviceName\":\"workspace\",\"sourceIPAddress\":\"198.51.100.1\",\"timestamp\":1234567890000,\"userIdentity\":{\"email\":\"admin@example.com\"},\"workspaceId\":\"1234567890123456\"}",
+    "{\"actionName\":\"changeAccountOwner\",\"auditLevel\":\"ACCOUNT_LEVEL\",\"requestParams\":{\"targetUserName\":\"user-47273d@example.com\"},\"response\":{\"statusCode\":200},\"serviceName\":\"accounts\",\"timestamp\":1234567890000,\"userIdentity\":{\"email\":\"user-4c1029@example.com\"}}"
+  ]
+}

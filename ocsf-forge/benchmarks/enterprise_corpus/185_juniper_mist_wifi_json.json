@@ -1,0 +1,23 @@
+{
+  "id": "juniper_mist_wifi_json",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Juniper Mist Wifi",
+  "description": "Enterprise firewalls ngfw network telemetry (JSON) for Juniper Mist Wifi [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"topic\":\"client-join\",\"timestamp\":1795875721,\"org_id\":\"org-1111\",\"site_id\":\"site-hq-01\",\"site_name\":\"HQ-East\",\"ap\":\"5c5b35000001\",\"ap_name\":\"ap-fl2-01\",\"mac\":\"001122334455\",\"client_ip\":\"10.20.6.14\",\"client_username\":\"alice@corp.example.com\",\"ssid\":\"Corp-8021X\",\"band\":\"5\",\"wlan_id\":\"wlan-01\",\"rssi\":-52,\"type\":\"CLIENT_DNS_OK\",\"auth_result\":\"success\"}",
+    "{\"topic\":\"client-join\",\"timestamp\":1795875725,\"org_id\":\"org-1111\",\"site_id\":\"site-hq-01\",\"site_name\":\"HQ-East\",\"ap\":\"5c5b35000001\",\"ap_name\":\"ap-fl2-01\",\"mac\":\"001122334466\",\"client_ip\":\"10.20.6.15\",\"client_username\":\"bob@corp.example.com\",\"ssid\":\"Corp-8021X\",\"band\":\"5\",\"wlan_id\":\"wlan-01\",\"rssi\":-64,\"type\":\"CLIENT_EAP_FAILURE\",\"reason\":\"RADIUS Access-Reject\",\"auth_result\":\"failure\"}",
+    "{\"topic\":\"client-sessions\",\"timestamp\":1795875730,\"org_id\":\"org-1111\",\"site_id\":\"site-hq-01\",\"site_name\":\"HQ-East\",\"ap\":\"5c5b35000002\",\"ap_name\":\"ap-fl2-02\",\"mac\":\"001122334455\",\"client_ip\":\"10.20.6.14\",\"client_username\":\"alice@corp.example.com\",\"ssid\":\"Corp-8021X\",\"band\":\"6\",\"wlan_id\":\"wlan-01\",\"rssi\":-49,\"type\":\"CLIENT_ROAM\",\"auth_result\":\"success\",\"duration\":1820}",
+    "{\"topic\":\"client-join\",\"timestamp\":1795875735,\"org_id\":\"org-1111\",\"site_id\":\"site-hq-01\",\"site_name\":\"HQ-East\",\"ap\":\"5c5b35000002\",\"ap_name\":\"ap-fl2-02\",\"mac\":\"001122334477\",\"client_ip\":\"10.20.6.22\",\"client_username\":\"charlie@corp.example.com\",\"ssid\":\"Corp-8021X\",\"band\":\"5\",\"wlan_id\":\"wlan-01\",\"rssi\":-58,\"type\":\"CLIENT_AUTH_SUCCESS\",\"auth_result\":\"success\"}",
+    "{\"topic\":\"client-join\",\"timestamp\":1795875740,\"org_id\":\"org-1111\",\"site_id\":\"site-west-01\",\"site_name\":\"Branch-West\",\"ap\":\"5c5b35000010\",\"ap_name\":\"ap-west-01\",\"mac\":\"001122334488\",\"client_ip\":\"172.16.40.22\",\"client_username\":\"guest-dave\",\"ssid\":\"Corp-Guest\",\"band\":\"24\",\"wlan_id\":\"wlan-02\",\"rssi\":-68,\"type\":\"CLIENT_PSK_FAILURE\",\"reason\":\"Wrong Pre-Shared Key\",\"auth_result\":\"failure\"}",
+    "{\"topic\":\"client-sessions\",\"timestamp\":1795875745,\"org_id\":\"org-1111\",\"site_id\":\"site-hq-01\",\"site_name\":\"HQ-East\",\"ap\":\"5c5b35000001\",\"ap_name\":\"ap-fl2-01\",\"mac\":\"001122334499\",\"client_ip\":\"10.20.6.31\",\"client_username\":\"eve@corp.example.com\",\"ssid\":\"Corp-8021X\",\"band\":\"5\",\"wlan_id\":\"wlan-01\",\"rssi\":-61,\"type\":\"CLIENT_DISCONNECT\",\"auth_result\":\"success\",\"duration\":3610}",
+    "{\"topic\":\"client-join\",\"timestamp\":1795875750,\"org_id\":\"org-1111\",\"site_id\":\"site-hq-01\",\"site_name\":\"HQ-East\",\"ap\":\"5c5b35000003\",\"ap_name\":\"ap-fl3-01\",\"mac\":\"0011223344AA\",\"client_ip\":\"10.20.6.40\",\"client_username\":\"frank@corp.example.com\",\"ssid\":\"Corp-8021X\",\"band\":\"6\",\"wlan_id\":\"wlan-01\",\"rssi\":-46,\"type\":\"CLIENT_AUTH_SUCCESS\",\"auth_result\":\"success\"}"
+  ]
+}

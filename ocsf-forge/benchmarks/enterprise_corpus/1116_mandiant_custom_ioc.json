@@ -1,0 +1,23 @@
+{
+  "id": "mandiant_custom_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "Mandiant Custom IOC",
+  "description": "Google SecOps [MANDIANT_CUSTOM_IOC] (JSON) — Mandiant Threat Intelligence Indicator API v4 custom IOC JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\":\"ipv4--705b6446-cc8a-4ab0-aaad-cb7150d3db6e\",\"type\":\"ipv4\",\"value\":\"198.51.100.118\",\"mscore\":96,\"first_seen\":\"2026-11-15T15:00:05Z\",\"last_seen\":\"2026-11-15T22:00:05Z\",\"last_updated\":\"2026-11-15T23:00:05Z\",\"attributed_associations\":[{\"name\":\"UNC4920\",\"type\":\"threat-actor\"}],\"campaigns\":[{\"name\":\"Operation Quiet Ledger\"}],\"sources\":[{\"source_name\":\"Mandiant Advantage\"}],\"is_publishable\":true,\"threat_rating\":{\"severity_level\":\"high\",\"confidence_level\":\"high\"}}",
+    "{\"id\":\"fqdn--98ff67b4-7e6d-4fa9-a455-779ed9c08960\",\"type\":\"fqdn\",\"value\":\"cdn-sync-update.bad.example\",\"mscore\":92,\"first_seen\":\"2026-11-16T15:10:18Z\",\"last_seen\":\"2026-11-16T22:10:18Z\",\"last_updated\":\"2026-11-16T23:10:18Z\",\"attributed_associations\":[{\"name\":\"APT41\",\"type\":\"threat-actor\"}],\"campaigns\":[{\"name\":\"Shadow Supply\"}],\"sources\":[{\"source_name\":\"Mandiant Advantage\"}],\"is_publishable\":true,\"threat_rating\":{\"severity_level\":\"high\",\"confidence_level\":\"high\"}}",
+    "{\"id\":\"md5--59373099-dd3e-4e29-a48a-9091bc445e7c\",\"type\":\"md5\",\"value\":\"faaafeca0e4f209a704cc1ca426feac1\",\"mscore\":98,\"first_seen\":\"2026-11-17T15:20:31Z\",\"last_seen\":\"2026-11-17T22:20:31Z\",\"last_updated\":\"2026-11-17T23:20:31Z\",\"attributed_associations\":[{\"name\":\"FIN11\",\"type\":\"threat-actor\"}],\"campaigns\":[{\"name\":\"Clop Wave 2026\"}],\"sources\":[{\"source_name\":\"Mandiant Advantage\"}],\"is_publishable\":true,\"threat_rating\":{\"severity_level\":\"high\",\"confidence_level\":\"high\"}}",
+    "{\"id\":\"url--83ca4839-f8ed-466b-a98f-d1dece18aa4c\",\"type\":\"url\",\"value\":\"https://api-dropper.bad.example/gate.php\",\"mscore\":89,\"first_seen\":\"2026-11-18T15:30:44Z\",\"last_seen\":\"2026-11-18T22:30:44Z\",\"last_updated\":\"2026-11-18T23:30:44Z\",\"attributed_associations\":[{\"name\":\"UNC5122\",\"type\":\"threat-actor\"}],\"campaigns\":[{\"name\":\"Credential Harvest Q4\"}],\"sources\":[{\"source_name\":\"Mandiant Advantage\"}],\"is_publishable\":true,\"threat_rating\":{\"severity_level\":\"high\",\"confidence_level\":\"high\"}}",
+    "{\"id\":\"ipv4--b4bdebe8-c0f4-496f-a6c9-3c612ad9b278\",\"type\":\"ipv4\",\"value\":\"198.51.100.140\",\"mscore\":84,\"first_seen\":\"2026-11-19T15:40:57Z\",\"last_seen\":\"2026-11-19T22:40:57Z\",\"last_updated\":\"2026-11-19T23:40:57Z\",\"attributed_associations\":[{\"name\":\"UNC4811\",\"type\":\"threat-actor\"}],\"campaigns\":[{\"name\":\"Edge VPN Exploit\"}],\"sources\":[{\"source_name\":\"Mandiant Advantage\"}],\"is_publishable\":true,\"threat_rating\":{\"severity_level\":\"medium\",\"confidence_level\":\"high\"}}",
+    "{\"id\":\"sha256--02ee7ecf-c59c-487d-a682-6a6e2d6eeda7\",\"type\":\"sha256\",\"value\":\"31526570983e77db19b7aeb2a44e3cf80e865e404a19db65dce4dd4d4b6bccfb\",\"mscore\":95,\"first_seen\":\"2026-11-15T15:50:11Z\",\"last_seen\":\"2026-11-15T22:50:11Z\",\"last_updated\":\"2026-11-15T23:50:11Z\",\"attributed_associations\":[{\"name\":\"TEMP.Hex\",\"type\":\"threat-actor\"}],\"campaigns\":[{\"name\":\"Backdoor Loader\"}],\"sources\":[{\"source_name\":\"Mandiant Advantage\"}],\"is_publishable\":true,\"threat_rating\":{\"severity_level\":\"high\",\"confidence_level\":\"high\"}}",
+    "{\"id\":\"fqdn--126d73ec-69a1-4eb0-a4df-2311db981a9e\",\"type\":\"fqdn\",\"value\":\"patch-mirror-01.bad.example\",\"mscore\":88,\"first_seen\":\"2026-11-16T15:01:24Z\",\"last_seen\":\"2026-11-16T22:01:24Z\",\"last_updated\":\"2026-11-16T23:01:24Z\",\"attributed_associations\":[{\"name\":\"UNC4920\",\"type\":\"threat-actor\"}],\"campaigns\":[{\"name\":\"Operation Quiet Ledger\"}],\"sources\":[{\"source_name\":\"Mandiant Advantage\"}],\"is_publishable\":true,\"threat_rating\":{\"severity_level\":\"high\",\"confidence_level\":\"high\"}}"
+  ]
+}

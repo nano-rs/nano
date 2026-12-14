@@ -214,34 +214,54 @@ impl ScoreCalculator {
 
     /// Check if an event has a query-derived risk score.
     ///
-    /// Audit D10: a JSON `null` `raw_risk_score` (e.g. from `| risk
-    /// score=if(cond, X, null)` when `cond` is false) counts as ABSENT, not
-    /// present. Counting null as present made a null-scored batch look like it
-    /// had query scores, then `calculate_from_query_result` dropped every null
-    /// row (`filter_map`) → empty groups → the grouped path misread that as
-    /// "already alerted" and suppressed the whole alert.
+    /// Audit D10 / NAN-6078 F-08: a JSON `null`, empty string `""`, or non-numeric
+    /// `raw_risk_score` (e.g. from `| risk score=if(cond, X, null)` when `cond` is
+    /// false, including Gear-2 DuckDB `""` null materialization) counts as ABSENT,
+    /// not present. Counting non-numeric values as present made a null-scored batch
+    /// look like it had query scores, then `calculate_from_query_result` dropped
+    /// every null row (`filter_map`) → empty groups → the grouped path misread that
+    /// as "already alerted" and suppressed the whole alert.
     pub fn has_query_risk_score(event: &Value) -> bool {
-        event
-            .get("raw_risk_score")
-            .is_some_and(|v| !v.is_null())
+        Self::get_numeric_field(event, "raw_risk_score").is_some()
     }
 
     /// Get a numeric field value from an event
     fn get_numeric_field(event: &Value, field: &str) -> Option<f64> {
         event.get(field).and_then(|v| match v {
-            Value::Number(n) => n.as_f64(),
-            Value::String(s) => s.parse().ok(),
+            Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+            Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
             _ => None,
         })
     }
 
-    /// Get a string array field value from an event
+    /// Get a string array field value from an event.
+    ///
+    /// Accepts both JSON string arrays (Tier-0 / ClickHouse) and scalar strings
+    /// (Gear-1 / Gear-2 DuckDB `| risk`, including `\u{1f}`-delimited chained
+    /// risk factors), filtering empty entries (NAN-6078 F-07).
     fn get_string_array_field(event: &Value, field: &str) -> Option<Vec<String>> {
         event.get(field).and_then(|v| match v {
             Value::Array(arr) => {
                 let strings: Vec<String> = arr
                     .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .filter_map(|item| item.as_str())
+                    .flat_map(|s| s.split('\u{1f}'))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if strings.is_empty() {
+                    None
+                } else {
+                    Some(strings)
+                }
+            }
+            Value::String(s) => {
+                let strings: Vec<String> = s
+                    .split('\u{1f}')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string)
                     .collect();
                 if strings.is_empty() {
                     None
@@ -432,3 +452,89 @@ impl ScoreCalculator {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod f07_f08_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn f07_get_string_array_field_accepts_scalar_and_unit_separator() {
+        let calc = ScoreCalculator::new();
+
+        // Scalar string factor from Gear-1 / Gear-2 `| risk`
+        let scalar_ev = json!({
+            "raw_risk_score": 85,
+            "risk_entity": "WIN-01",
+            "risk_factors": "Cobalt Strike indicators"
+        });
+        let r1 = calc.calculate_from_query_result(&scalar_ev, 1.0).unwrap();
+        assert_eq!(r1.factors, vec!["Cobalt Strike indicators".to_string()]);
+
+        // Chained `\u{1f}`-delimited scalar factors with blank/whitespace entries filtered
+        let chained_ev = json!({
+            "raw_risk_score": 90,
+            "risk_entity": "WIN-01",
+            "risk_factors": "Encoded command\u{1f}Escalated\u{1f}   \u{1f}Third factor"
+        });
+        let r2 = calc.calculate_from_query_result(&chained_ev, 1.0).unwrap();
+        assert_eq!(
+            r2.factors,
+            vec![
+                "Encoded command".to_string(),
+                "Escalated".to_string(),
+                "Third factor".to_string()
+            ]
+        );
+
+        // Whitespace-only scalar string -> empty factors
+        let blank_ev = json!({
+            "raw_risk_score": 50,
+            "risk_entity": "WIN-01",
+            "risk_factors": "   \u{1f}  "
+        });
+        let r3 = calc.calculate_from_query_result(&blank_ev, 1.0).unwrap();
+        assert!(r3.factors.is_empty());
+
+        // Array factors (Tier-0 / ClickHouse) with embedded `\u{1f}` and blanks cleaned
+        let arr_ev = json!({
+            "raw_risk_score": 75,
+            "risk_entity": "alice",
+            "risk_factors": ["Factor A", "", "Factor B\u{1f}Factor C"]
+        });
+        let r4 = calc.calculate_from_query_result(&arr_ev, 1.0).unwrap();
+        assert_eq!(
+            r4.factors,
+            vec![
+                "Factor A".to_string(),
+                "Factor B".to_string(),
+                "Factor C".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn f08_has_query_risk_score_rejects_empty_string_and_non_numeric_junk() {
+        assert!(ScoreCalculator::has_query_risk_score(&json!({"raw_risk_score": 0})));
+        assert!(ScoreCalculator::has_query_risk_score(&json!({"raw_risk_score": 88.5})));
+        assert!(ScoreCalculator::has_query_risk_score(&json!({"raw_risk_score": "75"})));
+        assert!(ScoreCalculator::has_query_risk_score(&json!({"raw_risk_score": " 42.5 "})));
+
+        // Audit D10 / F-08: empty string (Gear-2 SQL NULL), null, bool, non-numeric junk, NaN/inf
+        for absent in [
+            json!({"raw_risk_score": null}),
+            json!({"raw_risk_score": ""}),
+            json!({"raw_risk_score": "   "}),
+            json!({"raw_risk_score": "not_a_number"}),
+            json!({"raw_risk_score": "NaN"}),
+            json!({"raw_risk_score": "inf"}),
+            json!({"raw_risk_score": true}),
+            json!({"other": 42}),
+        ] {
+            assert!(
+                !ScoreCalculator::has_query_risk_score(&absent),
+                "expected absent for {absent}"
+            );
+        }
+    }
+}

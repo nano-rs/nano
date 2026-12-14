@@ -9,12 +9,13 @@
 
 use axum::{
     extract::{Path, Query, State},
+    http::{HeaderMap, HeaderName, HeaderValue},
     Extension, Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, ALERT_ACKNOWLEDGED, ALERT_ASSIGNED,
-    ALERT_BULK_ACKNOWLEDGED, ALERT_BULK_CLOSED, ALERT_CLOSED,
+    ALERT_BULK_ACKNOWLEDGED, ALERT_BULK_ASSIGNED, ALERT_BULK_CLOSED, ALERT_CLOSED,
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::typeid::TypeIdParam;
@@ -106,29 +107,163 @@ async fn resolve_assignee_names(state: &AppState, alerts: &mut [Alert]) {
     }
 }
 
+/// Inject the canonical `_match_*` envelope (event time, label, kind, entity)
+/// on every stored matched event, the same envelope the detection-match
+/// surfaces carry. With the rule's query the declared `| risk` subject wins
+/// over the row heuristics; without one (deleted rule, non-detection alert)
+/// each event is normalized on its own. Stored alerts predate the envelope or
+/// were persisted by producers that never ran it, so this runs on read.
+fn normalize_alert_events(alert: &mut Alert) {
+    normalize_alert_events_cached(alert, &mut RiskEntityFieldCache::new());
+}
+
+/// Per-request memo of each rule query's `| risk` entity field (Fable rc15
+/// P2-7): a page of 1,000 alerts from 3 rules parses 3 queries, not 1,000.
+/// Keyed by the query text, so two rules (or two versions) never share an
+/// entry by accident.
+type RiskEntityFieldCache = std::collections::HashMap<String, Option<String>>;
+
+fn normalize_alert_events_cached(alert: &mut Alert, cache: &mut RiskEntityFieldCache) {
+    let Some(events) = alert.matched_events.as_array_mut() else {
+        return;
+    };
+    let entity_field = match alert.rule_query.as_deref().filter(|q| !q.trim().is_empty()) {
+        Some(query) => {
+            if !cache.contains_key(query) {
+                let field = nanosiem_core::detection::risk_entity_field_for_query(query);
+                cache.insert(query.to_string(), field);
+            }
+            cache.get(query).and_then(|field| field.as_deref())
+        }
+        None => None,
+    };
+    nanosiem_core::detection::normalize_match_events_with_entity_field(events, entity_field);
+}
+
+/// [`normalize_alert_events`] over a page, parsing each distinct rule query
+/// once. Returns how many distinct queries were parsed.
+fn normalize_alert_page(alerts: &mut [Alert]) -> usize {
+    let mut cache = RiskEntityFieldCache::new();
+    for alert in alerts.iter_mut() {
+        normalize_alert_events_cached(alert, &mut cache);
+    }
+    cache.len()
+}
+
+/// Fable rc15 P2-5: `Alert.rule_query` is the source rule's detection logic,
+/// which `GET /api/rules/{id}` guards with `detections:view`. Alert reads only
+/// require `alerts:view`, so the query is withheld from a caller without
+/// `detections:view` (a custom role or API key). Call AFTER
+/// [`normalize_alert_events`], which needs the query to pick the `| risk`
+/// subject.
+fn withhold_rule_query_without_detections_view(auth: &AuthContext, alerts: &mut [Alert]) {
+    if !auth.has_permission(permissions::DETECTIONS_VIEW) {
+        for alert in alerts {
+            alert.rule_query = None;
+        }
+    }
+}
+
+/// Demo isolation: the rule ids a `demo_analyst` must not see (other demo
+/// users' rules). Empty for every other caller.
+async fn demo_excluded_rule_ids(state: &AppState, auth: &AuthContext) -> Vec<Uuid> {
+    if !auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+        return Vec::new();
+    }
+    state
+        .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
+        .await
+        .into_iter()
+        .collect()
+}
+
+/// Maximum cumulative JSON payload budget for `list_alerts` and `stream_alerts`
+/// responses (16 MiB). Always includes at least one alert so pagination advances
+/// cleanly without OOMing 4 GiB API replicas on large `matched_events` pages.
+const MAX_ALERTS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Zero-allocation `std::io::Write` sink that counts serialized JSON bytes.
+struct CountingWriter {
+    bytes: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_bytes<T: Serialize>(value: &T) -> usize {
+    let mut writer = CountingWriter { bytes: 0 };
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        writer.bytes
+    } else {
+        0
+    }
+}
+
+/// Response header set to `"true"` when `GET /api/alerts` caps a page at
+/// `MAX_ALERTS_RESPONSE_BYTES` before reaching the caller's requested `limit`.
+/// Keeping the signal in a response header preserves the `Vec<Alert>` JSON
+/// array body for all existing API clients.
+const ALERTS_TRUNCATED_HEADER: &str = "x-nano-truncated";
+
+fn list_alerts_response_headers(truncated_by_budget: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if truncated_by_budget {
+        headers.insert(
+            HeaderName::from_static(ALERTS_TRUNCATED_HEADER),
+            HeaderValue::from_static("true"),
+        );
+    }
+    headers
+}
+
+/// Cap a page of alerts to `max_bytes` of serialized JSON, always retaining at
+/// least one alert so cursor/offset pagination makes forward progress. Returns
+/// `(kept_alerts, truncated_by_budget)`.
+fn enforce_alert_response_byte_budget(
+    alerts: Vec<Alert>,
+    max_bytes: usize,
+) -> (Vec<Alert>, bool) {
+    let mut kept = Vec::with_capacity(alerts.len().min(64));
+    let mut total_bytes: usize = 2; // "[]" framing
+    let mut truncated = false;
+
+    for alert in alerts {
+        let entry_bytes = serialized_json_bytes(&alert).saturating_add(1); // comma separator
+        if !kept.is_empty() && total_bytes.saturating_add(entry_bytes) > max_bytes {
+            truncated = true;
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(entry_bytes);
+        kept.push(alert);
+    }
+
+    (kept, truncated)
+}
+
 /// Recursively remove null, empty strings, and empty arrays/objects from JSON
-fn strip_empty_values(value: serde_json::Value) -> serde_json::Value {
+/// in place without cloning the `serde_json::Value` tree.
+fn strip_empty_values_in_place(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
-            let filtered: serde_json::Map<String, serde_json::Value> = map
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    let cleaned = strip_empty_values(v);
-                    if is_empty_value(&cleaned) {
-                        None
-                    } else {
-                        Some((k, cleaned))
-                    }
-                })
-                .collect();
-            serde_json::Value::Object(filtered)
+            map.retain(|_, v| {
+                strip_empty_values_in_place(v);
+                !is_empty_value(v)
+            });
         }
         serde_json::Value::Array(arr) => {
-            let filtered: Vec<serde_json::Value> =
-                arr.into_iter().map(strip_empty_values).collect();
-            serde_json::Value::Array(filtered)
+            for elem in arr.iter_mut() {
+                strip_empty_values_in_place(elem);
+            }
         }
-        other => other,
+        _ => {}
     }
 }
 
@@ -160,10 +295,44 @@ pub struct ListAlertsQuery {
     /// Alerts view passes the monitor kinds.
     #[serde(default)]
     pub kinds: Option<String>,
+    /// Only alerts created at or after this time (RFC 3339).
+    #[serde(default)]
+    #[param(value_type = Option<String>, format = DateTime)]
+    pub created_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only alerts created before this time (RFC 3339).
+    #[serde(default)]
+    #[param(value_type = Option<String>, format = DateTime)]
+    pub created_before: Option<chrono::DateTime<chrono::Utc>>,
+    /// Free-text search over the rule name, the producer id and the matched
+    /// event text; an alert id (`alert_…` or UUID) matches that alert.
+    #[serde(default)]
+    pub q: Option<String>,
+    /// `newest` (default): newest first. `severity`: critical first, then
+    /// newest first.
+    #[serde(default)]
+    pub sort: Option<AlertListSort>,
     #[serde(default = "default_limit")]
     pub limit: i64,
     #[serde(default)]
     pub offset: i64,
+}
+
+/// Sort order of `GET /api/alerts`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertListSort {
+    #[default]
+    Newest,
+    Severity,
+}
+
+impl From<AlertListSort> for nanosiem_core::db::repository::AlertSort {
+    fn from(sort: AlertListSort) -> Self {
+        match sort {
+            AlertListSort::Newest => Self::Newest,
+            AlertListSort::Severity => Self::Severity,
+        }
+    }
 }
 
 fn default_limit() -> i64 {
@@ -248,15 +417,43 @@ pub struct BulkRequest {
     #[schema(value_type = Vec<String>)]
     pub ids: Vec<Uuid>,
     pub action: BulkAction,
+    /// Required for `close`.
+    #[serde(default)]
     pub disposition: Option<Disposition>,
+    /// Required for `assign`: the assignee's user id (`user_…` or UUID).
+    #[serde(default)]
+    pub assigned_to: Option<String>,
 }
 
 /// Bulk action type
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BulkAction {
     Acknowledge,
     Close,
+    Assign,
+}
+
+impl BulkAction {
+    /// The permission a bulk action needs (same as its single-alert form).
+    fn permission(self) -> &'static str {
+        match self {
+            BulkAction::Acknowledge => permissions::ALERTS_ACKNOWLEDGE,
+            BulkAction::Close => permissions::ALERTS_CLOSE,
+            BulkAction::Assign => permissions::ALERTS_ASSIGN,
+        }
+    }
+}
+
+/// A user an alert can be assigned to (`GET /api/alerts/assignees`).
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AlertAssignee {
+    /// User typeid (`user_…`), the value `assigned_to` takes.
+    pub id: String,
+    /// The user's login (email).
+    pub username: String,
+    /// Display name; the email when the user has no name.
+    pub display_name: String,
 }
 
 /// Alert counts by status
@@ -266,6 +463,8 @@ pub struct AlertCounts {
     pub new: i64,
     pub acknowledged: i64,
     pub closed: i64,
+    /// Counts per severity (`critical`, `high`, `medium`, `low`,
+    /// `informational`) under the same scoping as the status counts.
     pub by_severity: std::collections::HashMap<String, i64>,
 }
 
@@ -276,7 +475,11 @@ pub struct AlertCounts {
     tag = "alerts",
     params(ListAlertsQuery),
     responses(
-        (status = 200, description = "List of alerts", body = Vec<Alert>),
+        (status = 200, description = "List of alerts", body = Vec<Alert>,
+            headers(
+                ("X-Nano-Truncated" = String, description = "Set to \"true\" when the page was capped at the response JSON byte budget before reaching the requested limit; fetch the next page at offset + returned_len")
+            )
+        ),
         (status = 403, description = "Forbidden", body = ErrorResponse),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
@@ -285,7 +488,7 @@ pub async fn list_alerts(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Query(query): Query<ListAlertsQuery>,
-) -> Result<Json<Vec<Alert>>, ApiError> {
+) -> Result<(HeaderMap, Json<Vec<Alert>>), ApiError> {
     ensure_permission(&auth, permissions::ALERTS_VIEW)?;
 
     let kinds = parse_kinds(&query.kinds);
@@ -293,61 +496,43 @@ pub async fn list_alerts(
     let offset = clamp_offset(query.offset);
     // NAN-1800: per-source viewer scope, enforced inside the repository SQL.
     let scope = effective_viewer_scope(&auth);
-    // A4 (NAN-1747): route the `rule_id` filter through the same unified list as
-    // every other filter, so status/severity/kinds + limit/offset all apply. The
-    // old `list_alerts_by_rule` short-circuit hard-capped at 100 and silently
-    // dropped every other query param (a `status=new` filter would still return
-    // closed alerts; alerts past the first 100 were unreachable). DetectionService
-    // exposes no rule-scoped *filtered* list and is outside this fix's edit
-    // scope, so build the repo from the shared pool directly (same pattern as
-    // NotificationRepository in `assign_alert`).
-    let alerts = if let Some(rule_id) = query.rule_id {
-        nanosiem_core::db::repository::AlertRepository::new(state.pool.clone())
-            .list_filtered(
-                query.status,
-                query.severity,
-                Some(rule_id),
-                kinds.as_deref(),
-                limit,
-                offset,
-                scope.deny_set(),
-            )
-            .await
-            .map_err(|e| ApiError::DatabaseError(e.to_string()))?
-    } else {
-        state
-            .detection_service
-            .list_alerts(
-                query.status,
-                query.severity,
-                kinds.as_deref(),
-                limit,
-                offset,
-                scope.deny_set(),
-            )
-            .await?
+    // Demo isolation (other demo users' rules) is part of the SQL WHERE, so
+    // LIMIT / OFFSET paging never loses rows to a filter applied after it.
+    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    // A4 (NAN-1747): one unified filtered list — status / severity / rule /
+    // kinds / time range / search all apply with paging.
+    let filter = nanosiem_core::db::repository::AlertListFilter {
+        status: query.status,
+        severity: query.severity,
+        rule_id: query.rule_id,
+        kinds: kinds.as_deref(),
+        exclude_rule_ids: &exclude_rule_ids,
+        created_after: query.created_after,
+        created_before: query.created_before,
+        q: query.q.as_deref(),
+        sort: query.sort.unwrap_or_default().into(),
     };
-
-    // Demo isolation: hide alerts from rules created by other demo users
-    let alerts = if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if exclude_rule_ids.is_empty() {
-            alerts
-        } else {
-            alerts
-                .into_iter()
-                .filter(|a| a.rule_id.map_or(true, |rid| !exclude_rule_ids.contains(&rid)))
-                .collect()
-        }
-    } else {
-        alerts
-    };
-    let mut alerts = alerts;
+    let mut alerts = state
+        .detection_service
+        .list_alerts_with(&filter, limit, offset, scope.deny_set())
+        .await?;
+    normalize_alert_page(&mut alerts);
+    withhold_rule_query_without_detections_view(&auth, &mut alerts);
+    let (mut alerts, truncated_by_budget) =
+        enforce_alert_response_byte_budget(alerts, MAX_ALERTS_RESPONSE_BYTES);
+    if truncated_by_budget {
+        tracing::warn!(
+            kept = alerts.len(),
+            budget_bytes = MAX_ALERTS_RESPONSE_BYTES,
+            "list_alerts response capped at JSON byte budget"
+        );
+    }
     resolve_assignee_names(&state, &mut alerts).await;
 
-    Ok(Json(alerts))
+    Ok((
+        list_alerts_response_headers(truncated_by_budget),
+        Json(alerts),
+    ))
 }
 
 /// Stream alerts using cursor-based pagination for external systems (SOAR)
@@ -407,45 +592,49 @@ pub async fn stream_alerts(
     // NAN-1800: per-source viewer scope — the SOAR stream must not leak
     // alerts derived from sources the caller can't see.
     let scope = effective_viewer_scope(&auth);
-    let alerts = state
+    // Demo isolation runs in SQL so `has_more` / `next_cursor` describe the
+    // rows the caller actually receives.
+    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    let mut alerts = state
         .detection_service
-        .list_alerts_after(after_timestamp, after_id, limit, scope.deny_set(), query.include_hunt_findings)
+        .list_alerts_after(
+            after_timestamp,
+            after_id,
+            limit,
+            scope.deny_set(),
+            query.include_hunt_findings,
+            &exclude_rule_ids,
+        )
         .await?;
 
-    let has_more = alerts.len() == limit as usize;
+    let fetched_full_page = alerts.len() == limit as usize;
+
+    // Strip empty values from matched_events in place to reduce payload size,
+    // then add the canonical match envelope.
+    for alert in &mut alerts {
+        strip_empty_values_in_place(&mut alert.matched_events);
+    }
+    normalize_alert_page(&mut alerts);
+    withhold_rule_query_without_detections_view(&auth, &mut alerts);
+
+    let (mut alerts, truncated_by_budget) =
+        enforce_alert_response_byte_budget(alerts, MAX_ALERTS_RESPONSE_BYTES);
+    if truncated_by_budget {
+        tracing::warn!(
+            kept = alerts.len(),
+            budget_bytes = MAX_ALERTS_RESPONSE_BYTES,
+            "stream_alerts page capped at JSON byte budget; client will continue via next_cursor"
+        );
+    }
+
+    // NAN-5774: the same assignee display as list / get ("deleted user").
+    resolve_assignee_names(&state, &mut alerts).await;
+
+    let has_more = fetched_full_page || truncated_by_budget;
     let next_cursor = alerts.last().map(|last| {
         let s = format!("{}|{}", last.created_at.to_rfc3339(), last.id);
         BASE64.encode(s)
     });
-
-    // Strip empty values from matched_events to reduce payload size
-    let alerts: Vec<Alert> = alerts
-        .into_iter()
-        .map(|mut alert| {
-            alert.matched_events = strip_empty_values(alert.matched_events);
-            alert
-        })
-        .collect();
-
-    // Demo isolation: hide alerts from rules created by other demo users
-    let mut alerts = if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if exclude_rule_ids.is_empty() {
-            alerts
-        } else {
-            alerts
-                .into_iter()
-                .filter(|a| a.rule_id.map_or(true, |rid| !exclude_rule_ids.contains(&rid)))
-                .collect()
-        }
-    } else {
-        alerts
-    };
-
-    // NAN-5774: the same assignee display as list / get ("deleted user").
-    resolve_assignee_names(&state, &mut alerts).await;
 
     Ok(Json(AlertStreamResponse {
         alerts,
@@ -495,6 +684,8 @@ pub async fn get_alert(
     }
 
     let mut alert = alert;
+    normalize_alert_events(&mut alert);
+    withhold_rule_query_without_detections_view(&auth, std::slice::from_mut(&mut alert));
     resolve_assignee_names(&state, std::slice::from_mut(&mut alert)).await;
 
     Ok(Json(alert))
@@ -547,6 +738,8 @@ pub async fn acknowledge_alert(
         .detection_service
         .acknowledge_alert(*id, &actor, scope.deny_set())
         .await?;
+    normalize_alert_events(&mut alert);
+    withhold_rule_query_without_detections_view(&auth, std::slice::from_mut(&mut alert));
     resolve_assignee_names(&state, std::slice::from_mut(&mut alert)).await;
 
     state.emit_audit(
@@ -608,6 +801,8 @@ pub async fn close_alert(
         .detection_service
         .close_alert(*id, &actor, request.disposition, scope.deny_set())
         .await?;
+    normalize_alert_events(&mut alert);
+    withhold_rule_query_without_detections_view(&auth, std::slice::from_mut(&mut alert));
     resolve_assignee_names(&state, std::slice::from_mut(&mut alert)).await;
 
     state.emit_audit(
@@ -684,6 +879,8 @@ pub async fn assign_alert(
         .detection_service
         .assign_alert(*id, &request.assigned_to, &actor, scope.deny_set())
         .await?;
+    normalize_alert_events(&mut alert);
+    withhold_rule_query_without_detections_view(&auth, std::slice::from_mut(&mut alert));
     resolve_assignee_names(&state, std::slice::from_mut(&mut alert)).await;
 
     // Send notification to assignee if assigned to someone other than self.
@@ -705,16 +902,11 @@ pub async fn assign_alert(
                 .map(|u| u.name)
                 .unwrap_or_else(|_| "Unknown User".to_string());
 
-            // The `assign_alert` return is a bare `RETURNING *` with no joined
-            // `rule_name`, so it was always None here — every assignment
-            // notification rendered "Unknown Rule". Resolve the rule name via
-            // the joined fetch (only on the notify path) (NAN-1754).
-            let rule_display = state
-                .detection_service
-                .get_alert(*id, scope.deny_set())
-                .await
-                .ok()
-                .and_then(|a| a.rule_name)
+            // NAN-1754: the repository re-reads the assigned alert through
+            // the joined SELECT, so `rule_name` is present here.
+            let rule_display = alert
+                .rule_name
+                .clone()
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "an alert".to_string());
 
@@ -794,14 +986,38 @@ pub async fn bulk_alerts(
         ));
     }
 
-    // Check appropriate permission based on action
-    match request.action {
-        BulkAction::Acknowledge => {
-            ensure_permission(&auth, permissions::ALERTS_ACKNOWLEDGE)?;
+    // Same permission as the single-alert form of the action.
+    ensure_permission(&auth, request.action.permission())?;
+
+    // Validate the action's argument before touching anything.
+    let assignee = match request.action {
+        BulkAction::Assign => {
+            let assigned_to = request
+                .assigned_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    ApiError::ValidationError("assigned_to required for assign action".to_string())
+                })?;
+            // NAN-5774: never assign to a user account that no longer exists.
+            if let Some(uid) = assigned_user_id(assigned_to) {
+                if let Err(nanosiem_core::auth::UserRepositoryError::NotFound(_)) =
+                    state.user_repo.get_user_by_id(uid).await
+                {
+                    return Err(ApiError::BadRequest(
+                        "Cannot assign to a deleted or unknown user".into(),
+                    ));
+                }
+            }
+            Some(assigned_to.to_string())
         }
-        BulkAction::Close => {
-            ensure_permission(&auth, permissions::ALERTS_CLOSE)?;
-        }
+        _ => None,
+    };
+    if request.action == BulkAction::Close && request.disposition.is_none() {
+        return Err(ApiError::ValidationError(
+            "Disposition required for close action".to_string(),
+        ));
     }
 
     // NAN-1800: deny-scoped — the bulk UPDATE itself excludes source-denied
@@ -809,33 +1025,27 @@ pub async fn bulk_alerts(
     let scope = effective_viewer_scope(&auth);
 
     // Demo isolation: filter out alerts from other demo users' rules
-    let ids = if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if exclude_rule_ids.is_empty() {
-            request.ids.clone()
-        } else {
-            let mut allowed = Vec::new();
-            for id in &request.ids {
-                // A14 (NAN-1747): distinguish "not found" (skip this id) from a
-                // transient DB error (fail the whole bulk op). The old
-                // `if let Ok(..)` swallowed every error, silently shrinking the
-                // affected set with no signal to the caller.
-                match state.detection_service.get_alert(*id, scope.deny_set()).await {
-                    Ok(alert) => {
-                        if alert.rule_id.map_or(true, |rid| !exclude_rule_ids.contains(&rid)) {
-                            allowed.push(*id);
-                        }
-                    }
-                    Err(nanosiem_core::DetectionError::AlertNotFound(_)) => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            allowed
-        }
-    } else {
+    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    let ids = if exclude_rule_ids.is_empty() {
         request.ids.clone()
+    } else {
+        let mut allowed = Vec::new();
+        for id in &request.ids {
+            // A14 (NAN-1747): distinguish "not found" (skip this id) from a
+            // transient DB error (fail the whole bulk op). The old
+            // `if let Ok(..)` swallowed every error, silently shrinking the
+            // affected set with no signal to the caller.
+            match state.detection_service.get_alert(*id, scope.deny_set()).await {
+                Ok(alert) => {
+                    if alert.rule_id.map_or(true, |rid| !exclude_rule_ids.contains(&rid)) {
+                        allowed.push(*id);
+                    }
+                }
+                Err(nanosiem_core::DetectionError::AlertNotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        allowed
     };
 
     let actor = resolve_actor_display(&state, auth.user_id()).await;
@@ -855,11 +1065,30 @@ pub async fn bulk_alerts(
                 .bulk_close_alerts(&ids, &actor, disposition, scope.deny_set())
                 .await?
         }
+        BulkAction::Assign => {
+            let assignee = assignee.as_deref().ok_or_else(|| {
+                ApiError::ValidationError("assigned_to required for assign action".to_string())
+            })?;
+            state
+                .detection_service
+                .bulk_assign_alerts(&ids, assignee, &actor, scope.deny_set())
+                .await?
+        }
     };
+
+    // One summary notification to the assignee (not one per alert).
+    if let (BulkAction::Assign, Some(assignee)) = (request.action, assignee.as_deref()) {
+        if let Some(assignee_id) = assigned_user_id(assignee).filter(|u| *u != auth.user_id()) {
+            if affected > 0 {
+                notify_bulk_assignment(&state, &auth, assignee_id, affected).await;
+            }
+        }
+    }
 
     let audit_action = match request.action {
         BulkAction::Acknowledge => ALERT_BULK_ACKNOWLEDGED,
         BulkAction::Close => ALERT_BULK_CLOSED,
+        BulkAction::Assign => ALERT_BULK_ASSIGNED,
     };
     // A7 (NAN-1747): record WHICH alerts were operated on (the post-demo-filter
     // set) plus the disposition, so a bulk close/ack is reconstructable from the
@@ -879,11 +1108,104 @@ pub async fn bulk_alerts(
                 "affected": affected,
                 "alert_ids": affected_typeids,
                 "disposition": request.disposition.map(|d| format!("{:?}", d)),
+                "assigned_to": assignee,
             }))
             .build(),
     );
 
     Ok(Json(BulkResponse { affected }))
+}
+
+/// Tell `assignee_id` that `count` alerts were assigned to them in one bulk
+/// action. Best effort: a failed notification never fails the assignment.
+async fn notify_bulk_assignment(state: &AppState, auth: &AuthContext, assignee_id: Uuid, count: usize) {
+    use nanosiem_core::db::repository::NotificationRepository;
+    use nanosiem_core::models::notification::{NewNotification, NotificationType};
+
+    let assigner_name = state
+        .user_repo
+        .get_user_by_id(auth.user_id())
+        .await
+        .map(|u| u.name)
+        .unwrap_or_else(|_| "Unknown User".to_string());
+    let plural = if count == 1 { "alert" } else { "alerts" };
+    let notification = NewNotification {
+        user_id: assignee_id,
+        notification_type: NotificationType::AlertAssigned,
+        title: format!("{count} {plural} assigned to you"),
+        message: Some(format!("{assigner_name} assigned you {count} {plural}")),
+        link: Some("/alerts".to_string()),
+        metadata: serde_json::json!({
+            "count": count,
+            "assigner_id": auth.user_id().to_string(),
+            "assigner_name": assigner_name,
+        }),
+    };
+    if let Err(e) = NotificationRepository::new(state.pool.clone()).create(&notification).await {
+        tracing::warn!(user_id = %assignee_id, error = %e, "Failed to create bulk alert assignment notification");
+    }
+}
+
+/// Users an alert can be assigned to
+///
+/// The Assign picker's source. Gated on `alerts:assign` (not `users:view`),
+/// so an analyst who may assign alerts can pick an assignee. Active users
+/// only. A `demo_analyst` sees only themself (demo isolation).
+#[utoipa::path(
+    get,
+    path = "/api/alerts/assignees",
+    tag = "alerts",
+    responses(
+        (status = 200, description = "Assignable users", body = Vec<AlertAssignee>),
+        (status = 403, description = "Forbidden", body = ErrorResponse),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn list_alert_assignees(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Json<Vec<AlertAssignee>>, ApiError> {
+    ensure_permission(&auth, permissions::ALERTS_ASSIGN)?;
+
+    let users = if auth.claims.roles.iter().any(|r| r == "demo_analyst") {
+        state
+            .user_repo
+            .get_user_by_id(auth.user_id())
+            .await
+            .map(|u| vec![u])
+            .map_err(|e| ApiError::DatabaseError(e.to_string()))?
+    } else {
+        state
+            .user_repo
+            .list_users(MAX_ASSIGNEES, 0)
+            .await
+            .map_err(|e| ApiError::DatabaseError(e.to_string()))?
+    };
+    Ok(Json(to_assignees(users)))
+}
+
+/// Upper bound on the assignee list (the users table is small; this only
+/// keeps a pathological install from returning an unbounded payload).
+const MAX_ASSIGNEES: i64 = 5000;
+
+/// Active users → assignee picker entries, sorted by display name.
+fn to_assignees(users: Vec<nanosiem_core::auth::User>) -> Vec<AlertAssignee> {
+    let mut out: Vec<AlertAssignee> = users
+        .into_iter()
+        .filter(|u| u.status == "active")
+        .map(|u| AlertAssignee {
+            id: nanosiem_core::typeid::encode(nanosiem_core::typeid::user::PREFIX, &u.id),
+            display_name: if u.name.trim().is_empty() { u.email.clone() } else { u.name.clone() },
+            username: u.email,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.username.cmp(&b.username))
+    });
+    out
 }
 
 /// Query parameters for alert counts (NAN-1541: optional kind filter).
@@ -917,55 +1239,39 @@ pub async fn alert_counts(
     // NAN-1800: counts must agree with the deny-scoped list.
     let scope = effective_viewer_scope(&auth);
 
-    // Demo isolation: compute filtered counts for demo users
-    if auth.claims.roles.contains(&"demo_analyst".to_string()) {
-        let exclude_rule_ids = state
-            .get_demo_exclude_ids(auth.user_id(), nanosiem_core::demo::DemoResourceType::Rule)
-            .await;
-        if !exclude_rule_ids.is_empty() {
-            // A12 (NAN-1747): count with a single SQL aggregate (exclusion in the
-            // WHERE) instead of materializing a 10k-row list and counting in Rust
-            // — the old path also silently capped the demo total at 10k. NULL
-            // rule_id rows (observability alerts) are kept, matching the
-            // non-demo filter semantics.
-            let exclude_vec: Vec<Uuid> = exclude_rule_ids.iter().copied().collect();
-            let counts = nanosiem_core::db::repository::AlertRepository::new(state.pool.clone())
-                .count_by_status_excluding_rules(kinds.as_deref(), &exclude_vec, scope.deny_set())
-                .await
-                .map_err(|e| ApiError::DatabaseError(e.to_string()))?;
-
-            let mut total = 0i64;
-            let mut new = 0i64;
-            let mut acknowledged = 0i64;
-            let mut closed = 0i64;
-            for (status, count) in counts {
-                total += count;
-                match status {
-                    AlertStatus::New => new = count,
-                    AlertStatus::Acknowledged => acknowledged = count,
-                    AlertStatus::Closed => closed = count,
-                }
-            }
-            return Ok(Json(AlertCounts {
-                total,
-                new,
-                acknowledged,
-                closed,
-                by_severity: std::collections::HashMap::new(),
-            }));
-        }
-    }
-
-    let counts = state
+    // Demo isolation: other demo users' rules are excluded in the SQL
+    // aggregate itself (A12, NAN-1747: no 10k-row list counted in Rust). NULL
+    // rule_id rows (observability alerts) are kept.
+    let exclude_rule_ids = demo_excluded_rule_ids(&state, &auth).await;
+    let counts = if exclude_rule_ids.is_empty() {
+        state
+            .detection_service
+            .get_alert_counts(kinds.as_deref(), scope.deny_set())
+            .await?
+    } else {
+        nanosiem_core::db::repository::AlertRepository::new(state.pool.clone())
+            .count_by_status_excluding_rules(kinds.as_deref(), &exclude_rule_ids, scope.deny_set())
+            .await
+            .map_err(|e| ApiError::DatabaseError(e.to_string()))?
+    };
+    let severity_counts = state
         .detection_service
-        .get_alert_counts(kinds.as_deref(), scope.deny_set())
+        .get_alert_severity_counts(kinds.as_deref(), &exclude_rule_ids, scope.deny_set())
         .await?;
 
+    Ok(Json(build_alert_counts(counts, severity_counts)))
+}
+
+/// Fold the status and severity aggregates into the response. Every
+/// severity key is present (zero when no alert has it).
+fn build_alert_counts(
+    counts: Vec<(AlertStatus, i64)>,
+    severity_counts: Vec<(String, i64)>,
+) -> AlertCounts {
     let mut total = 0i64;
     let mut new = 0i64;
     let mut acknowledged = 0i64;
     let mut closed = 0i64;
-
     for (status, count) in counts {
         total += count;
         match status {
@@ -974,17 +1280,21 @@ pub async fn alert_counts(
             AlertStatus::Closed => closed = count,
         }
     }
-
-    // TODO: Add by_severity counts from a separate query
-    let by_severity = std::collections::HashMap::new();
-
-    Ok(Json(AlertCounts {
+    let mut by_severity: std::collections::HashMap<String, i64> =
+        ["critical", "high", "medium", "low", "informational"]
+            .into_iter()
+            .map(|k| (k.to_string(), 0))
+            .collect();
+    for (severity, count) in severity_counts {
+        *by_severity.entry(severity.to_lowercase()).or_insert(0) += count;
+    }
+    AlertCounts {
         total,
         new,
         acknowledged,
         closed,
         by_severity,
-    }))
+    }
 }
 
 /// Velocity histogram point — one hourly bucket from /api/alerts/velocity.
@@ -1126,10 +1436,169 @@ pub async fn alert_velocity(
 #[path = "alerts_nan1747_tests.rs"]
 mod alerts_nan1747_tests;
 
+// Alerts OCSF audit: match-event normalization, counts, bulk assign.
+#[cfg(test)]
+#[path = "alerts_ocsf_audit_tests.rs"]
+mod alerts_ocsf_audit_tests;
+
 // NAN-5314: assignee typeid → user id resolution, in a sibling file.
 #[cfg(test)]
 #[path = "alerts_nan5314_tests.rs"]
 mod alerts_nan5314_tests;
+
+#[cfg(test)]
+mod nano_alerts_tests {
+    use super::*;
+    use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
+    use nanosiem_core::auth::{ScopeSet, TokenClaims};
+    use nanosiem_core::db::repository::alerts::distinct_source_types_of;
+    use serde_json::json;
+
+    #[test]
+    fn nanostore_matched_events_preserve_provenance_for_fail_closed_alert_rbac() {
+        let matched = vec![json!({
+            "class_uid": 1007,
+            "source_type": "windows_sysmon",
+            "device": { "hostname": "wkstn-01" },
+            "process": { "name": "powershell.exe" },
+            "_nano_source_types": ["windows_sysmon", "hr_payroll"]
+        })];
+        let sources = distinct_source_types_of(&matched);
+        assert!(sources.contains(&"windows_sysmon".to_string()));
+        assert!(sources.contains(&"hr_payroll".to_string()));
+
+        // Restricted viewer without audit:view gets audit + denied sources composed fail-closed.
+        let mut auth = AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: DEFAULT_TOKEN_ISSUER.to_string(),
+            aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+            sub: Uuid::now_v7(),
+            roles: vec!["analyst".to_string()],
+            permissions: vec![permissions::ALERTS_VIEW.to_string()],
+            exp: chrono::Utc::now().timestamp() + 3600,
+            iat: chrono::Utc::now().timestamp(),
+            jti: Uuid::now_v7(),
+            purpose: "access".to_string(),
+        });
+        auth.denied_sources =
+            ScopeSet::from_denied(["hr_payroll".to_string()].into_iter().collect());
+
+        let scope = effective_viewer_scope(&auth);
+        assert!(scope.deny_set().contains("hr_payroll"));
+        assert!(scope.deny_set().contains("audit"));
+    }
+
+    #[test]
+    fn strip_empty_values_in_place_prunes_empty_fields_and_keeps_zeroes() {
+        let mut val = json!({
+            "keep_zero": 0,
+            "keep_false": false,
+            "drop_null": null,
+            "drop_empty_str": "",
+            "drop_empty_arr": [],
+            "drop_empty_obj": { "nested_null": null, "nested_empty": "" },
+            "arr": [
+                { "a": "ok", "b": "", "c": null },
+                { "d": 42 }
+            ]
+        });
+        strip_empty_values_in_place(&mut val);
+        assert_eq!(
+            val,
+            json!({
+                "keep_zero": 0,
+                "keep_false": false,
+                "arr": [
+                    { "a": "ok" },
+                    { "d": 42 }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn alert_response_byte_budget_caps_page_and_always_keeps_first_alert() {
+        let make_alert = |payload_len: usize| -> Alert {
+            serde_json::from_value(json!({
+                "id": nanosiem_core::typeid::encode(nanosiem_core::typeid::alert::PREFIX, &Uuid::now_v7()),
+                "severity": "high",
+                "status": "new",
+                "matched_events": [{ "blob": "a".repeat(payload_len) }],
+                "created_at": "2026-12-01T00:00:00Z",
+                "case_id": null,
+                "kind": "detection",
+                "source_types": [],
+            }))
+            .expect("alert fixture")
+        };
+
+        let a1 = make_alert(1024);
+        let a2 = make_alert(1024);
+        let a3 = make_alert(1024);
+        let one_size = serialized_json_bytes(&a1);
+
+        // Budget allows 2 alerts, truncates 3rd.
+        let (kept, truncated) =
+            enforce_alert_response_byte_budget(vec![a1, a2, a3], one_size * 2 + 16);
+        assert_eq!(kept.len(), 2);
+        assert!(truncated);
+
+        // Even if the first alert alone exceeds the budget, it is still kept for forward progress.
+        let big1 = make_alert(2048);
+        let big2 = make_alert(2048);
+        let (kept_big, truncated_big) = enforce_alert_response_byte_budget(vec![big1, big2], 64);
+        assert_eq!(kept_big.len(), 1);
+        assert!(truncated_big);
+    }
+
+    #[test]
+    fn list_alerts_truncated_header_set_only_when_budget_truncates() {
+        use axum::response::IntoResponse;
+
+        let make_alert = |payload_len: usize| -> Alert {
+            serde_json::from_value(json!({
+                "id": nanosiem_core::typeid::encode(nanosiem_core::typeid::alert::PREFIX, &Uuid::now_v7()),
+                "severity": "high",
+                "status": "new",
+                "matched_events": [{ "blob": "x".repeat(payload_len) }],
+                "created_at": "2026-12-01T00:00:00Z",
+                "case_id": null,
+                "kind": "detection",
+                "source_types": [],
+            }))
+            .expect("alert fixture")
+        };
+
+        let a1 = make_alert(1024);
+        let a2 = make_alert(1024);
+        let one_size = serialized_json_bytes(&a1);
+
+        // Truncated page sets `X-Nano-Truncated: true` while keeping the JSON array body.
+        let (kept_trunc, is_trunc) =
+            enforce_alert_response_byte_budget(vec![a1.clone(), a2.clone()], one_size + 16);
+        assert!(is_trunc);
+        assert_eq!(kept_trunc.len(), 1);
+        let resp_trunc = (list_alerts_response_headers(is_trunc), Json(kept_trunc)).into_response();
+        assert_eq!(resp_trunc.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp_trunc
+                .headers()
+                .get(ALERTS_TRUNCATED_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // Full non-truncated page omits `X-Nano-Truncated`.
+        let (kept_full, is_full_trunc) =
+            enforce_alert_response_byte_budget(vec![a1, a2], one_size * 4 + 64);
+        assert!(!is_full_trunc);
+        assert_eq!(kept_full.len(), 2);
+        let resp_full =
+            (list_alerts_response_headers(is_full_trunc), Json(kept_full)).into_response();
+        assert_eq!(resp_full.status(), axum::http::StatusCode::OK);
+        assert!(resp_full.headers().get(ALERTS_TRUNCATED_HEADER).is_none());
+    }
+}
 
 /// OpenAPI documentation for alerts endpoints
 pub struct AlertsApiDoc;
@@ -1143,6 +1612,7 @@ impl utoipa::OpenApi for AlertsApiDoc {
             paths(
                 list_alerts,
                 stream_alerts,
+                list_alert_assignees,
                 bulk_alerts,
                 alert_counts,
                 alert_velocity,
@@ -1157,6 +1627,8 @@ impl utoipa::OpenApi for AlertsApiDoc {
                 AssignRequest,
                 BulkRequest,
                 BulkAction,
+                AlertAssignee,
+                AlertListSort,
                 AlertCounts,
                 VelocityBucket,
             ))

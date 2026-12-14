@@ -56,6 +56,7 @@ import {
 import { formatRelativeUTC } from '@/lib/date-utils';
 import type { PanelConfig, VisualizationType } from '@/lib/api';
 import type { TimeRangeValue } from '@/hooks/use-api';
+import { useAuth } from '@/contexts/AuthContext';
 import { Term } from '@/components/ui/term';
 
 // Panel data state interface
@@ -234,14 +235,22 @@ export function Panel({
     navigator.clipboard.writeText(config.query);
   };
 
+  const { hasPermission } = useAuth();
+  const effectiveSearchQuery = (resolvedQuery ?? config.query ?? '').trim();
+  const canOpenInSearch =
+    hasPermission('search:view') &&
+    !(config.visualizationType === 'obs_metric' && effectiveSearchQuery.length === 0);
+
   const handleOpenInSearch = () => {
     // DSH52: open Search with the SUBSTITUTED query (so `$variables` are resolved
     // to what the panel actually ran) and the panel's effective absolute window,
     // rather than raw `config.query` with unresolved `$vars` and no time range.
     const params = new URLSearchParams({
       q: resolvedQuery ?? config.query,
-      mode: config.queryMode,
     });
+    if (config.queryMode === 'sql') {
+      params.set('mode', 'sql');
+    }
     if (effectiveTimeRange) {
       params.set('start', effectiveTimeRange.start);
       params.set('end', effectiveTimeRange.end);
@@ -338,7 +347,7 @@ export function Panel({
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
                       onClick={() => setShowDeleteConfirm(true)}
-                      className="text-[12px] text-rose-400 focus:bg-rose-500/10 focus:text-rose-400 cursor-pointer"
+                      className="text-[12px] text-rose-700 dark:text-rose-400 focus:bg-rose-500/10 focus:text-rose-700 dark:focus:text-rose-400 cursor-pointer"
                     >
                       <Trash2 className="w-[12px] h-[12px] mr-2" />
                       Delete
@@ -434,10 +443,12 @@ export function Panel({
               <Copy className="w-[12px] h-[12px]" />
               Copy query
             </Button>
-            <Button size="sm" className="h-[28px] gap-1.5" onClick={handleOpenInSearch}>
-              <ExternalLink className="w-[12px] h-[12px]" />
-              Open in Search
-            </Button>
+            {canOpenInSearch && (
+              <Button size="sm" className="h-[28px] gap-1.5" onClick={handleOpenInSearch}>
+                <ExternalLink className="w-[12px] h-[12px]" />
+                Open in Search
+              </Button>
+            )}
           </div>
         </SheetContent>
       </Sheet>
@@ -481,15 +492,17 @@ export function Panel({
               <Code className="w-[12px] h-[12px]" />
               View query
             </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-[28px] gap-1.5"
-              onClick={handleOpenInSearch}
-            >
-              <ExternalLink className="w-[12px] h-[12px]" />
-              Open in Search
-            </Button>
+            {canOpenInSearch && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-[28px] gap-1.5"
+                onClick={handleOpenInSearch}
+              >
+                <ExternalLink className="w-[12px] h-[12px]" />
+                Open in Search
+              </Button>
+            )}
           </div>
 
           <div className="flex-1 min-h-0 p-4 overflow-hidden">
@@ -513,7 +526,7 @@ export function Panel({
               {isTruncated && (
                 <>
                   <span className="text-muted-foreground/50">·</span>
-                  <span className="text-amber-400">truncated at panel cap</span>
+                  <span className="text-amber-700 dark:text-amber-400">truncated at panel cap</span>
                 </>
               )}
               {cached && (
@@ -523,7 +536,7 @@ export function Panel({
                     type="button"
                     onClick={() => onRefresh(true)}
                     title="These results were saved from an earlier run. Click to run the search again."
-                    className="text-amber-400 hover:underline cursor-pointer"
+                    className="text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
                   >
                     cached {formatCacheAge(cacheAgeSecs)} ago · refresh
                   </button>
@@ -537,7 +550,7 @@ export function Panel({
               )}
               <span className="flex-1" />
               {config.drilldownEnabled !== false && (
-                <span className="text-emerald-400">
+                <span className="text-emerald-700 dark:text-emerald-400">
                   click data points to <Term id="drilldown">drill down</Term>
                 </span>
               )}
@@ -700,7 +713,7 @@ function PanelContent({ data, config, hasRunOnce, children }: PanelContentProps)
         : [];
     return (
       <div className="h-full flex flex-col items-center justify-center text-center px-4 gap-1.5">
-        <Search className="w-5 h-5 text-amber-400 mb-0.5" />
+        <Search className="w-5 h-5 text-amber-700 dark:text-amber-400 mb-0.5" />
         <p className="text-[12px] font-semibold text-foreground">Apply a filter to load this panel</p>
         <p className="text-[11px] text-muted-foreground max-w-md leading-[1.45]">
           <code className="font-mono text-foreground">| prevalence</code> needs a scope. Set{' '}
@@ -724,8 +737,8 @@ function PanelContent({ data, config, hasRunOnce, children }: PanelContentProps)
   if (data.status === 'error') {
     return (
       <div className="h-full flex flex-col items-center justify-center text-center px-3">
-        <CircleAlert className="w-5 h-5 text-rose-400 mb-1.5" />
-        <p data-testid="panel-error" className="text-[12px] font-semibold text-rose-400">Failed to load data</p>
+        <CircleAlert className="w-5 h-5 text-rose-700 dark:text-rose-400 mb-1.5" />
+        <p data-testid="panel-error" className="text-[12px] font-semibold text-rose-700 dark:text-rose-400">Failed to load data</p>
         {data.error && (
           <p data-testid="panel-error-message" className="font-mono text-[10.5px] text-muted-foreground mt-1.5 max-w-full break-words leading-[1.45]">
             {data.error}
@@ -797,7 +810,7 @@ function FullscreenPanelContent({ data, config, hasRunOnce, children }: Fullscre
         : [];
     return (
       <div className="h-full flex flex-col items-center justify-center text-center p-8 gap-2">
-        <Search className="w-8 h-8 text-amber-400 mb-1.5" />
+        <Search className="w-8 h-8 text-amber-700 dark:text-amber-400 mb-1.5" />
         <p className="text-[14px] font-semibold text-foreground">
           Apply a filter to load this panel
         </p>
@@ -821,8 +834,8 @@ function FullscreenPanelContent({ data, config, hasRunOnce, children }: Fullscre
   if (data.status === 'error') {
     return (
       <div className="h-full flex flex-col items-center justify-center text-center p-8">
-        <CircleAlert className="w-8 h-8 text-rose-400 mb-3" />
-        <p className="text-[14px] font-semibold text-rose-400 mb-1.5">Failed to load data</p>
+        <CircleAlert className="w-8 h-8 text-rose-700 dark:text-rose-400 mb-3" />
+        <p className="text-[14px] font-semibold text-rose-700 dark:text-rose-400 mb-1.5">Failed to load data</p>
         {data.error && (
           <p className="font-mono text-[12px] text-muted-foreground max-w-md leading-[1.5]">{data.error}</p>
         )}

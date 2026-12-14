@@ -12,11 +12,12 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpCircle, CloudDownload, KeyRound, Pause, Play, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { useToast } from '@/hooks/use-toast';
 import { api, ApiClientError } from '@/lib/api';
 import { LOG_SOURCES_MISSING } from '@/components/connector-feeds/pull-links';
@@ -45,10 +46,9 @@ import type { CloudCredential } from '@/lib/api/types';
 import { LogSourcesPageHeader, LogSourcesPageShell } from '@/components/add-data/LogSourcesPageShell';
 import {
   CredentialInspectorSheet,
-  CredentialsManager,
   useCredentialUsage,
 } from '@/components/credentials/CredentialsManager';
-import { CONNECTOR_CREDENTIAL_PROVIDERS } from '@/components/credentials/connector-credentials';
+import { INGEST_CREDENTIALS_PATH } from '@/lib/ingestion-paths';
 import {
   AllowShrinkField,
   hasAllowShrink,
@@ -77,6 +77,13 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function formatUtcTimestamp(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+}
+
 function relative(iso: string | null): string {
   if (!iso) return '—';
   const diff = Date.now() - new Date(iso).getTime();
@@ -89,11 +96,11 @@ function StatusPill({ feed }: { feed: ConnectorFeed }) {
   const [label, cls] = !feed.enabled
     ? ['paused', 'text-muted-foreground border-border']
     : feed.running
-      ? ['running', 'text-sky-600 border-sky-600/40']
+      ? ['running', 'text-sky-600 dark:text-sky-400 border-sky-600/40']
       : feed.last_status === 'success'
-        ? ['healthy', 'text-emerald-600 border-emerald-600/40']
+        ? ['healthy', 'text-emerald-600 dark:text-emerald-400 border-emerald-600/40']
         : feed.last_status
-          ? [feed.last_status, 'text-red-600 border-red-600/40']
+          ? [feed.last_status, 'text-red-600 dark:text-red-400 border-red-600/40']
           : ['pending', 'text-muted-foreground border-border'];
   return (
     <span className={cn('inline-flex items-center rounded border px-1.5 py-px font-mono text-[10.5px] uppercase tracking-wider', cls)}>
@@ -103,7 +110,7 @@ function StatusPill({ feed }: { feed: ConnectorFeed }) {
 }
 
 export function ConnectorFeeds() {
-  useDocumentTitle('Pull feeds');
+  useDocumentTitle('3rd-Party Feeds');
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const { hasPermission } = useAuth();
@@ -148,6 +155,41 @@ export function ConnectorFeeds() {
   const feeds = feedsQuery.data ?? [];
   const specs = specsQuery.data ?? [];
   const specByName = useMemo(() => new Map(specs.map((s) => [s.name, s])), [specs]);
+
+  // Never include connector secrets/credentials — feed status & errors only.
+  usePivtPage({
+    icon: 'Package',
+    getContext: () => {
+      const enabledCount = feeds.filter((f) => f.enabled).length;
+      const errorCount = feeds.filter((f) => f.enabled && f.last_status && f.last_status !== 'success').length;
+      return {
+        pageKey: 'pull-feeds',
+        title: '3rd-Party Pull Feeds',
+        facts: [
+          { label: 'feeds', value: `${feeds.length} (${enabledCount} enabled)` },
+          ...(errorCount > 0 ? [{ label: 'errors', value: String(errorCount) }] : []),
+          { label: 'connectors', value: `${specs.length} available specs` },
+        ],
+        data: {
+          counts: { total: feeds.length, enabled: enabledCount, errors: errorCount, available_specs: specs.length },
+          feeds: feeds.slice(0, 15).map((f) => ({
+            id: f.id,
+            name: f.name,
+            connector: f.connector,
+            enabled: f.enabled,
+            running: f.running,
+            last_status: f.last_status ?? null,
+            last_error: f.last_error ? f.last_error.slice(0, 240) : null,
+            last_run_at: f.last_run_at ?? null,
+          })),
+        },
+      };
+    },
+    suggestions: [
+      'Which 3rd-party pull feeds are failing and why?',
+      'Which connector specs are available to onboard?',
+    ],
+  });
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ['connectorFeeds'] });
 
@@ -210,7 +252,7 @@ export function ConnectorFeeds() {
     onSuccess: (r) => {
       invalidate();
       setResetTarget(null);
-      toast({ title: 'Stream re-anchored', description: `${r.stream} resumes at ${new Date(r.anchor).toLocaleString()}` });
+      toast({ title: 'Stream re-anchored', description: `${r.stream} resumes at ${formatUtcTimestamp(r.anchor)}` });
     },
     onError: (e) => toast({ title: 'Could not reset the stream', description: errorText(e), variant: 'destructive' }),
   });
@@ -263,20 +305,46 @@ export function ConnectorFeeds() {
     <LogSourcesPageShell active="pull-feeds" testId="pull-feeds-page">
       <LogSourcesPageHeader
         icon={CloudDownload}
-        title={<Term id="pull-feed">Pull feeds</Term>}
-        actions={canViewFeeds ? <>
-          <Button size="sm" variant="outline" className="h-7 gap-1.5 text-[11.5px]" onClick={() => feedsQuery.refetch()}>
-            <RefreshCw className="h-3 w-3" strokeWidth={1.5} /> Refresh
-          </Button>
-          {canCreate && (
-            <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={() => setCreateOpen(true)} disabled={specs.length === 0}>
-              <Plus className="h-3 w-3" strokeWidth={1.5} /> New pull feed
-            </Button>
-          )}
-        </> : undefined}
+        title={<Term id="pull-feed">3rd-Party Feeds</Term>}
+        actions={
+          <>
+            {canViewFeeds && (
+              <Button size="sm" variant="outline" className="h-7 gap-1.5 text-[11.5px]" onClick={() => feedsQuery.refetch()}>
+                <RefreshCw className="h-3 w-3" strokeWidth={1.5} /> Refresh
+              </Button>
+            )}
+            {canViewCredentials && (
+              <Button size="sm" variant="outline" className="h-7 gap-1.5 text-[11.5px]" asChild>
+                <Link to={`${INGEST_CREDENTIALS_PATH}?tab=secrets`}>
+                  <KeyRound className="h-3 w-3" strokeWidth={1.5} /> Saved credentials
+                </Link>
+              </Button>
+            )}
+            {canCreate && (
+              <Button
+                size="sm"
+                className="h-7 gap-1.5 text-[11.5px]"
+                onClick={() => setCreateOpen(true)}
+                disabled={specsQuery.isLoading || specsQuery.isError || specs.length === 0}
+                title={
+                  specsQuery.isLoading
+                    ? 'Loading connector catalog…'
+                    : specsQuery.isError
+                      ? 'Connector catalog failed to load'
+                      : specs.length === 0
+                        ? 'No connector specs available'
+                        : undefined
+                }
+              >
+                <Plus className="h-3 w-3" strokeWidth={1.5} />
+                {specsQuery.isLoading ? 'Loading…' : 'New pull feed'}
+              </Button>
+            )}
+          </>
+        }
         meta={canViewFeeds ? <>
           <span>{feeds.length} feeds</span>
-          <span className={cn(failing > 0 && 'text-red-600')}>{failing} failing</span>
+          <span className={cn(failing > 0 && 'text-red-600 dark:text-red-400')}>{failing} failing</span>
           <InfoTip label="About pull feeds" side="bottom" contentClassName="max-w-[300px]">
             Each feed fetches one SaaS app&apos;s audit logs on a schedule. A new feed starts at current activity, and it
             only moves forward once nano has safely received the events.
@@ -285,11 +353,33 @@ export function ConnectorFeeds() {
       />
 
       <div className="px-5 py-4 space-y-4">
+      {canViewFeeds && specsQuery.isError && (
+        <div
+          role="alert"
+          data-testid="connector-specs-error"
+          className="flex items-center justify-between gap-3 rounded-md border border-red-600/40 bg-red-500/[0.06] px-3 py-2 text-[12px]"
+        >
+          <div className="min-w-0">
+            <span className="font-medium text-red-600 dark:text-red-400">
+              Could not load connector catalog:
+            </span>{' '}
+            <span className="text-muted-foreground">{errorText(specsQuery.error)}</span>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-[11.5px] shrink-0"
+            onClick={() => void specsQuery.refetch()}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
       {fix && (
         <div
           role="alert"
           data-testid="feed-fix-setup"
-          className="flex items-center gap-3 rounded-md border border-red-600/40 px-3 py-2 text-[12px]"
+          className="flex items-center gap-3 rounded-md border border-red-600/40 bg-red-500/[0.06] px-3 py-2 text-[12px]"
         >
           <div className="min-w-0 flex-1">
             <div className="font-medium text-foreground">Some log sources this feed needs are missing</div>
@@ -313,7 +403,7 @@ export function ConnectorFeeds() {
         {feedsQuery.isLoading ? (
           <div className="p-5 text-[12px] text-muted-foreground">Loading…</div>
         ) : feedsQuery.isError ? (
-          <div className="p-5 text-[12px] text-red-600">{errorText(feedsQuery.error)}</div>
+          <div className="p-5 text-[12px] text-red-600 dark:text-red-400">{errorText(feedsQuery.error)}</div>
         ) : feeds.length === 0 ? (
           <div className="p-5 text-[12px] text-muted-foreground">
             No pull feeds yet. Create one with New pull feed; nano sets up the log sources it needs.
@@ -344,7 +434,7 @@ export function ConnectorFeeds() {
                       )}
                     </div>
                     {feed.last_error && feed.enabled && (
-                      <div className="font-mono text-[10.5px] text-red-600 truncate max-w-[420px]" title={feed.last_error}>
+                      <div className="font-mono text-[10.5px] text-red-600 dark:text-red-400 truncate max-w-[420px]" title={feed.last_error}>
                         {feed.last_error}
                       </div>
                     )}
@@ -374,8 +464,12 @@ export function ConnectorFeeds() {
                     ) : '—'}
                   </td>
                   <td className="px-3 font-mono text-[11px]">{feed.effective_schedule}</td>
-                  <td className="px-3 font-mono text-[11px]">{relative(feed.last_success_at)}</td>
-                  <td className="px-3 font-mono text-[11px]">{feed.enabled ? relative(feed.next_run_at) : '—'}</td>
+                  <td className="px-3 font-mono text-[11px]" title={formatUtcTimestamp(feed.last_success_at)}>
+                    {relative(feed.last_success_at)}
+                  </td>
+                  <td className="px-3 font-mono text-[11px]" title={feed.enabled ? formatUtcTimestamp(feed.next_run_at) : undefined}>
+                    {feed.enabled ? relative(feed.next_run_at) : '—'}
+                  </td>
                   <td className="px-3 text-right whitespace-nowrap">
                     {canEdit && (!feed.enabled ? canDeploy : true) && (
                       <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => toggle.mutate(feed)} disabled={toggle.isPending}>
@@ -393,7 +487,7 @@ export function ConnectorFeeds() {
                       </Button>
                     )}
                     {canDelete && (
-                      <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px] text-red-600" onClick={() => setRemoveTarget(feed)}>
+                      <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px] text-red-600 dark:text-red-400" onClick={() => setRemoveTarget(feed)}>
                         <Trash2 className="h-3 w-3 mr-1" />Remove
                       </Button>
                     )}
@@ -406,12 +500,22 @@ export function ConnectorFeeds() {
       </div>
       )}
 
-      {canViewCredentials && (
-        <CredentialsManager
-          providers={CONNECTOR_CREDENTIAL_PROVIDERS}
-          title="Connector credentials"
-          description="Encrypted at rest and never returned by the API. Rotation keeps prior versions."
-        />
+      {!canViewFeeds && (
+        <div className="text-[12px] text-muted-foreground">
+          You need <code className="font-mono">log_sources:view</code> to manage 3rd-Party Feeds.
+          {canViewCredentials && (
+            <>
+              {' '}Manage connector secrets on the{' '}
+              <Link
+                to={`${INGEST_CREDENTIALS_PATH}?tab=secrets`}
+                className="text-primary hover:underline"
+              >
+                Credentials
+              </Link>{' '}
+              tab.
+            </>
+          )}
+        </div>
       )}
       </div>
 
@@ -445,7 +549,7 @@ export function ConnectorFeeds() {
         description={
           <>
             Remove <span className="text-foreground font-medium">{removeTarget?.name}</span> with its cursors and run
-            history. The bound credential stays under Connector credentials.
+            history. The bound credential stays on the Credentials tab.
           </>
         }
         confirmLabel="Remove"
@@ -505,21 +609,47 @@ function ResetDialog({
       confirmLabel="Reset"
       variant="warning"
       loading={loading}
-      confirmDisabled={!stream}
+      confirmDisabled={!stream || detail.isLoading || detail.isError}
       onConfirm={() => onReset(stream)}
     >
       <div className="space-y-1.5">
         <Label className={FIELD_LABEL}>Stream</Label>
-        <Select value={stream} onValueChange={setStream}>
-          <SelectTrigger className="h-8 text-[12px] font-mono"><SelectValue placeholder={streams.length ? 'Pick a stream' : 'No checkpoints yet'} /></SelectTrigger>
-          <SelectContent>
-            {streams.map((s) => (
-              <SelectItem key={s.stream_id} value={s.stream_id} className="text-[12px] font-mono">
-                {s.stream_id} · {s.kind} · {s.commits} commits
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        {detail.isLoading ? (
+          <div className="text-[12px] text-muted-foreground py-1.5" data-testid="reset-dialog-loading">
+            Loading checkpoints…
+          </div>
+        ) : detail.isError ? (
+          <div
+            role="alert"
+            data-testid="reset-dialog-error"
+            className="flex items-center justify-between gap-2 rounded-md border border-red-600/40 bg-red-500/[0.06] px-2.5 py-2 text-[11.5px]"
+          >
+            <span className="text-red-600 dark:text-red-400">
+              Could not load checkpoints: {errorText(detail.error)}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 text-[11px] shrink-0"
+              onClick={() => void detail.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <Select value={stream} onValueChange={setStream}>
+            <SelectTrigger className="h-8 text-[12px] font-mono">
+              <SelectValue placeholder={streams.length ? 'Pick a stream' : 'No checkpoints yet'} />
+            </SelectTrigger>
+            <SelectContent>
+              {streams.map((s) => (
+                <SelectItem key={s.stream_id} value={s.stream_id} className="text-[12px] font-mono">
+                  {s.stream_id} · {s.kind} · {s.commits} commits
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
       </div>
     </ConfirmDialog>
   );
@@ -717,7 +847,7 @@ function CreateFeedSheet({
                       />
                     </div>
                   ))}
-                <p className={HELP_TEXT}>Stored encrypted under Connector credentials. Never shown again.</p>
+                <p className={HELP_TEXT}>Stored encrypted on the Credentials tab. Never shown again.</p>
               </div>
             )}
             {hasShrinkGuard && (

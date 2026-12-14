@@ -1,0 +1,24 @@
+{
+  "id": "snare_solutions",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "Snare System Diagnostic Logs",
+  "description": "Google SecOps [SNARE_SOLUTIONS] (SYSLOG + KV , SYSLOG + JSON) — Snare Enterprise Agent system diagnostic syslog-wrapped JSON",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1008,
+    6002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 23:00:05 win-web01.corp.internal SnareAgent: {\"timestamp\":\"2026-11-15T23:00:05Z\",\"agent_version\":\"5.9.2\",\"hostname\":\"win-web01.corp.internal\",\"ip\":\"10.30.1.22\",\"event_type\":\"HEARTBEAT\",\"status\":\"OK\",\"eps\":142,\"dropped_events\":0,\"destination\":\"siem-collector01.corp.internal:514\"}",
+    "<134>Nov 16 23:06:18 win-web02.corp.internal SnareAgent: {\"timestamp\":\"2026-11-16T23:06:18Z\",\"agent_version\":\"5.9.2\",\"hostname\":\"win-web02.corp.internal\",\"ip\":\"10.34.2.55\",\"event_type\":\"CONFIG_RELOAD\",\"status\":\"OK\",\"eps\":118,\"dropped_events\":0,\"destination\":\"siem-collector01.corp.internal:514\"}",
+    "<134>Nov 17 23:12:31 win-web03.corp.internal SnareAgent: {\"timestamp\":\"2026-11-17T23:12:31Z\",\"agent_version\":\"5.9.2\",\"hostname\":\"win-web03.corp.internal\",\"ip\":\"10.40.8.23\",\"event_type\":\"BUFFER_HIGH\",\"status\":\"WARNING\",\"eps\":890,\"dropped_events\":12,\"destination\":\"siem-collector01.corp.internal:514\"}",
+    "<134>Nov 18 23:18:44 win-web04.corp.internal SnareAgent: {\"timestamp\":\"2026-11-18T23:18:44Z\",\"agent_version\":\"5.9.2\",\"hostname\":\"win-web04.corp.internal\",\"ip\":\"10.44.2.18\",\"event_type\":\"DESTINATION_RECONNECT\",\"status\":\"OK\",\"eps\":204,\"dropped_events\":0,\"destination\":\"siem-collector01.corp.internal:514\"}",
+    "<134>Nov 19 23:24:57 win-web05.corp.internal SnareAgent: {\"timestamp\":\"2026-11-19T23:24:57Z\",\"agent_version\":\"5.9.2\",\"hostname\":\"win-web05.corp.internal\",\"ip\":\"10.50.2.14\",\"event_type\":\"AGENT_STARTED\",\"status\":\"OK\",\"eps\":55,\"dropped_events\":0,\"destination\":\"siem-collector01.corp.internal:514\"}",
+    "<134>Nov 15 23:30:11 win-web06.corp.internal SnareAgent: {\"timestamp\":\"2026-11-15T23:30:11Z\",\"agent_version\":\"5.9.2\",\"hostname\":\"win-web06.corp.internal\",\"ip\":\"10.60.4.12\",\"event_type\":\"TLS_HANDSHAKE_OK\",\"status\":\"OK\",\"eps\":310,\"dropped_events\":0,\"destination\":\"siem-collector01.corp.internal:514\"}",
+    "<134>Nov 16 23:36:24 win-web07.corp.internal SnareAgent: {\"timestamp\":\"2026-11-16T23:36:24Z\",\"agent_version\":\"5.9.2\",\"hostname\":\"win-web07.corp.internal\",\"ip\":\"10.64.9.31\",\"event_type\":\"LOG_ROTATION\",\"status\":\"OK\",\"eps\":164,\"dropped_events\":0,\"destination\":\"siem-collector01.corp.internal:514\"}"
+  ]
+}

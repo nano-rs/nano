@@ -98,9 +98,10 @@ export interface PipelineTap {
   /** Capture window of the running/last tap. */
   seconds?: number;
   startedAt?: number;
-  /** `deadline`, `max_events`, `max_bytes` or `stream_closed`. */
+  /** `deadline`, `max_events`, `max_bytes`, `stream_closed`, or `partial_failure`. */
   ended?: string;
   droppedOversize?: number;
+  relayFailures?: number;
   component?: string;
   reason?: string;
   /** 429: seconds until a retry can be admitted. */

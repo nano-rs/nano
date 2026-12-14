@@ -43,6 +43,26 @@ export const OCSF_ASSET_SEED_FIELDS: ReadonlySet<string> = new Set([
   'user',
 ]);
 
+/**
+ * NAN-6140: OCSF identity columns that name a host or a user but are not
+ * `| asset` seed columns (the backend entity tables do not resolve them, so
+ * they stay out of `OCSF_ASSET_SEED_FIELDS`). Pivots that search an entity's
+ * events (Retro "open asset/user", the asset view's kind detection) still
+ * read them, so a device IP, a user id or an email address is recognized.
+ */
+export const OCSF_EXTRA_HOST_IDENTITY_FIELDS: readonly string[] = ['device.hostname', 'device.ip'];
+export const OCSF_EXTRA_USER_IDENTITY_FIELDS: readonly string[] = [
+  'user.uid',
+  'actor.user.uid',
+  'user.email_addr',
+  'actor.user.email_addr',
+];
+
+/** True when `field` is an OCSF user id / email column (not a user name). */
+export function isOcsfUserIdentityField(field: string): boolean {
+  return OCSF_EXTRA_USER_IDENTITY_FIELDS.includes(field.trim());
+}
+
 /** UDM: entity type → the canonical field `| asset` resolves (NAN-1452). */
 const UDM_ENTITY_TYPE_TO_ASSET_FIELD: Record<string, string> = {
   ip: 'src_ip',
@@ -120,12 +140,17 @@ export function primaryIdentityKind(field: string): 'hostname' | 'ip' | 'user' |
     case 'dest_ip':
     case 'src_endpoint.ip':
     case 'dst_endpoint.ip':
+    case 'device.ip':
       return 'ip';
     case 'user':
     case 'src_user':
     case 'user.name':
     case 'actor.user.name':
     case 'user_unified':
+    case 'user.uid':
+    case 'actor.user.uid':
+    case 'user.email_addr':
+    case 'actor.user.email_addr':
       return 'user';
     default:
       return null;

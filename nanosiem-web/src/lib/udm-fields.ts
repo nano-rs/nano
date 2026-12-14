@@ -123,7 +123,14 @@ export const UDM_COLUMNS = new Set([
 
   // === Additional system/computed fields ===
   '_time', '_inserted_at', 'first_seen', 'last_seen', 'count', 'raw_risk_score',
-  'domain_prevalence', 'domain_first_seen', 'domain_last_seen',
+  'prevalence_domain', 'prevalence_registered_domain', 'prevalence_dst_ip',
+  'prevalence_src_ip', 'prevalence_web_src_ip', 'prevalence_process_name',
+  'prevalence_parent_child', 'prevalence_host_count', 'prevalence_rarity',
+  'prevalence_is_exact', 'hash_prevalence', 'hash_first_seen', 'domain_prevalence',
+  'domain_first_seen', 'domain_last_seen', 'registered_domain_prevalence',
+  'registered_domain_first_seen', 'ip_prevalence', 'ip_first_seen', 'src_ip_prevalence',
+  'src_ip_first_seen', 'web_src_ip_prevalence', 'web_src_ip_first_seen', 'process_prevalence',
+  'process_first_seen', 'parent_child_prevalence', 'parent_child_first_seen',
 ]);
 
 /**

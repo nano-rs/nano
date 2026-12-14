@@ -1,0 +1,22 @@
+{
+  "id": "openvpn_server_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Openvpn Server Syslog",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Openvpn Server Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ovpn-gw-01 openvpn[3120]: 203.0.113.10:51422 TLS: Initial packet from [AF_INET]203.0.113.10:51422, sid=a1b2c3d4 e5f60708",
+    "<134>Nov 28 14:22:02 ovpn-gw-01 openvpn[3120]: 203.0.113.10:51422 VERIFY OK: depth=0, CN=alice.corp.example.com",
+    "<134>Nov 28 14:22:03 ovpn-gw-01 openvpn[3120]: alice/203.0.113.10:51422 MULTI_sva: pool returned IPv4=10.20.99.14, IPv6=(Not enabled)",
+    "<132>Nov 28 14:22:10 ovpn-gw-01 openvpn[3120]: 192.0.2.88:48811 TLS Auth Error: Auth Username/Password verification failed for peer 'bob'",
+    "<132>Nov 28 14:22:15 ovpn-gw-01 openvpn[3120]: 203.0.113.77:44100 VERIFY ERROR: depth=0, error=certificate revoked: CN=revoked-user.corp.example.com",
+    "<134>Nov 28 14:22:25 ovpn-gw-01 openvpn[3120]: charlie/203.0.113.44:52110 SIGTERM[soft,remote-exit] received, client-instance exiting"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "lacework_alert_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Lacework Alert JSON",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Lacework Alert JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"EVENT_ID\":550001,\"EVENT_NAME\":\"New External Server Bad IP\",\"EVENT_TYPE\":\"NewViolation\",\"EVENT_SEVERITY\":\"Critical\",\"EVENT_ACTOR\":\"svc_app\",\"EVENT_MODEL\":\"LW_Polygraph_Network\",\"START_TIME\":\"2026-11-28T14:22:01Z\",\"END_TIME\":\"2026-11-28T14:22:02Z\",\"ACCOUNT\":\"corp-prod\",\"ENTITY_MAP\":{\"Machine\":[{\"HOSTNAME\":\"srv-app-01.corp.example.com\",\"EXTERNAL_IP\":\"198.51.100.15\"}],\"IpAddress\":[{\"IP_ADDRESS\":\"203.0.113.199\",\"THREAT_TAGS\":[\"C2\"]}]},\"SUMMARY\":\"Host srv-app-01 connected to known malicious IP 203.0.113.199\"}",
+    "{\"EVENT_ID\":550002,\"EVENT_NAME\":\"AWS IAM User Created Access Key for Another User\",\"EVENT_TYPE\":\"CloudActivity\",\"EVENT_SEVERITY\":\"High\",\"EVENT_ACTOR\":\"eve@corp.example.com\",\"EVENT_MODEL\":\"LW_CloudTrail_IAM\",\"START_TIME\":\"2026-11-28T14:22:05Z\",\"END_TIME\":\"2026-11-28T14:22:06Z\",\"ACCOUNT\":\"111122223333\",\"ENTITY_MAP\":{\"SourceIpAddress\":[{\"IP_ADDRESS\":\"203.0.113.77\"}],\"API\":[{\"SERVICE\":\"iam.example.com\",\"API\":\"CreateAccessKey\"}]},\"SUMMARY\":\"IAM user eve created access key for svc_ci_deploy\"}",
+    "{\"EVENT_ID\":550003,\"EVENT_NAME\":\"New Binary Executed from /tmp\",\"EVENT_TYPE\":\"NewViolation\",\"EVENT_SEVERITY\":\"High\",\"EVENT_ACTOR\":\"www-data\",\"EVENT_MODEL\":\"LW_Polygraph_Process\",\"START_TIME\":\"2026-11-28T14:22:10Z\",\"END_TIME\":\"2026-11-28T14:22:11Z\",\"ACCOUNT\":\"corp-prod\",\"ENTITY_MAP\":{\"Machine\":[{\"HOSTNAME\":\"srv-web-02.corp.example.com\"}],\"Process\":[{\"EXE_PATH\":\"/tmp/agent\",\"CMDLINE\":\"/tmp/agent --beacon\"}]},\"SUMMARY\":\"Suspicious binary executed from /tmp on srv-web-02\"}",
+    "{\"EVENT_ID\":550004,\"EVENT_NAME\":\"S3 Bucket Policy Changed to Public\",\"EVENT_TYPE\":\"CloudActivity\",\"EVENT_SEVERITY\":\"Critical\",\"EVENT_ACTOR\":\"bob@corp.example.com\",\"EVENT_MODEL\":\"LW_CloudTrail_S3\",\"START_TIME\":\"2026-11-28T14:22:15Z\",\"END_TIME\":\"2026-11-28T14:22:16Z\",\"ACCOUNT\":\"111122223333\",\"ENTITY_MAP\":{\"SourceIpAddress\":[{\"IP_ADDRESS\":\"192.0.2.88\"}],\"API\":[{\"SERVICE\":\"s3.example.com\",\"API\":\"PutBucketPolicy\"}]},\"SUMMARY\":\"Bucket corp-prod-finance policy modified\"}",
+    "{\"EVENT_ID\":550005,\"EVENT_NAME\":\"Kubernetes Privileged Pod Deployed\",\"EVENT_TYPE\":\"K8sActivity\",\"EVENT_SEVERITY\":\"High\",\"EVENT_ACTOR\":\"charlie@corp.example.com\",\"EVENT_MODEL\":\"LW_K8s_Audit\",\"START_TIME\":\"2026-11-28T14:22:20Z\",\"END_TIME\":\"2026-11-28T14:22:21Z\",\"ACCOUNT\":\"prod-eks-use1\",\"ENTITY_MAP\":{\"SourceIpAddress\":[{\"IP_ADDRESS\":\"10.20.1.18\"}],\"Resource\":[{\"NAMESPACE\":\"kube-system\",\"POD\":\"node-debugger-1\"}]},\"SUMMARY\":\"Privileged pod deployed in kube-system\"}",
+    "{\"EVENT_ID\":550006,\"EVENT_NAME\":\"Login from Unusual Country\",\"EVENT_TYPE\":\"CloudActivity\",\"EVENT_SEVERITY\":\"Medium\",\"EVENT_ACTOR\":\"alice@corp.example.com\",\"EVENT_MODEL\":\"LW_CloudTrail_Auth\",\"START_TIME\":\"2026-11-28T14:22:25Z\",\"END_TIME\":\"2026-11-28T14:22:26Z\",\"ACCOUNT\":\"111122223333\",\"ENTITY_MAP\":{\"SourceIpAddress\":[{\"IP_ADDRESS\":\"203.0.113.91\"}]},\"SUMMARY\":\"ConsoleLogin from new IP 203.0.113.91\"}"
+  ]
+}

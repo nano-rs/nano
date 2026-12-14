@@ -1,0 +1,22 @@
+{
+  "id": "aruba_wireless_wlc_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Aruba Wireless Wlc",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Aruba Wireless Wlc [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 wlc-aruba-01 authmgr[2140]: <522008> <NOTI> <wlc-aruba-01 10.20.0.26> User Authentication Successful: username=alice@corp.example.com MAC=00:11:22:33:44:55 IP=10.20.6.20 role=employee VLAN=60 AP=AP-HQ-FL3-01 SSID=CorpWiFi AAA profile=corp-aaa auth method=802.1x auth server=cpp-01",
+    "<132>Nov 28 14:22:05 wlc-aruba-01 authmgr[2140]: <522006> <WARN> <wlc-aruba-01 10.20.0.26> User Authentication Failed: username=bob@corp.example.com MAC=aa:bb:cc:dd:ee:01 IP=10.20.6.21 auth method=802.1x auth server=cpp-01 reason=RADIUS Reject",
+    "<134>Nov 28 14:22:10 wlc-aruba-01 stm[1920]: <501095> <NOTI> <wlc-aruba-01 10.20.0.26> Assoc request @ 14:22:10.345: 00:11:22:33:44:77 (SN 412): AP 10.20.6.5-aa:bb:cc:11:22:33-AP-HQ-FL3-02",
+    "<134>Nov 28 14:22:15 wlc-aruba-01 authmgr[2140]: <522008> <NOTI> <wlc-aruba-01 10.20.0.26> User Authentication Successful: username=charlie@corp.example.com MAC=00:11:22:33:44:77 IP=10.20.6.25 role=employee VLAN=60 AP=AP-HQ-FL3-02 SSID=CorpWiFi AAA profile=corp-aaa auth method=802.1x auth server=cpp-01",
+    "<132>Nov 28 14:22:20 wlc-aruba-01 wms[2310]: <126005> <WARN> <wlc-aruba-01 10.20.0.26> Rogue AP detected: BSSID=de:ad:be:ef:00:01 SSID=FreeCorpWiFi channel=6 detected by AP-HQ-FL2-04",
+    "<134>Nov 28 14:22:25 wlc-aruba-01 authmgr[2140]: <522005> <NOTI> <wlc-aruba-01 10.20.0.26> User Entry Deleted: reason=user request MAC=00:11:22:33:44:55 IP=10.20.6.20 username=alice@corp.example.com"
+  ]
+}

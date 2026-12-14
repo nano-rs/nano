@@ -61,3 +61,32 @@ fn configured_response_carries_staleness() {
     assert_eq!(r.enabled, Some(true));
     assert_eq!(r.consecutive_failures, Some(1));
 }
+
+#[test]
+fn nano_ocsf_backup_status_response_needs_no_clickhouse() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 27, 4, 0, 0).unwrap();
+    let status = BackupStatus {
+        enabled: true,
+        enabled_since: Some(now - Duration::days(2)),
+        last_attempt_at: Some(now - Duration::hours(2)),
+        last_outcome: Some("success".into()),
+        last_success_at: Some(now - Duration::hours(2)),
+        last_success_backup_id: Some("nano-ocsf-20261127".into()),
+        last_success_size_bytes: Some(4096),
+        last_failure_at: None,
+        last_failure_error: None,
+        consecutive_failures: 0,
+        destination_kind: Some("path".into()),
+        destination: Some("/var/backups/nano".into()),
+        clickhouse_data: Some("excluded".into()),
+        schedule: Some("03:00".into()),
+        keep: Some(14),
+        next_run_at: Some(now + Duration::hours(22)),
+        updated_at: now,
+    };
+    let r = BackupStatusResponse::from_status(Some(status), now);
+    assert!(r.configured);
+    assert!(!r.stale);
+    assert_eq!(r.clickhouse_data.as_deref(), Some("excluded"));
+    assert_eq!(r.last_outcome.as_deref(), Some("success"));
+}

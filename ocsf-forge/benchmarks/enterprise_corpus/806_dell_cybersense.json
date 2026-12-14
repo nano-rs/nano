@@ -1,0 +1,24 @@
+{
+  "id": "dell_cybersense",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Dell CyberSense",
+  "description": "Google SecOps [DELL_CYBERSENSE] (SYSLOG) — Dell PowerProtect CyberSense syslog backup integrity and corruption alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:52:00 cybersense01.corp.internal CyberSense[3310]: timestamp=\"2026-11-15T08:52:00Z\" alert_id=\"CS-8801\" severity=\"CRITICAL\" vault=\"Vault-US-East\" host=\"filesrv-01.corp.internal\" ip=\"10.20.9.14\" event=\"MassEncryptionDetected\" files_affected=412 entropy_score=7.94 status=\"ALERT\"",
+    "<134>Nov 15 08:56:00 cybersense01.corp.internal CyberSense[3311]: timestamp=\"2026-11-15T08:56:00Z\" alert_id=\"CS-8802\" severity=\"HIGH\" vault=\"Vault-US-East\" host=\"filesrv-02.corp.internal\" ip=\"10.20.9.15\" event=\"MassDeletionDetected\" files_affected=285 entropy_score=4.1 status=\"ALERT\"",
+    "<134>Nov 15 09:00:00 cybersense01.corp.internal CyberSense[3312]: timestamp=\"2026-11-15T09:00:00Z\" alert_id=\"CS-8803\" severity=\"MEDIUM\" vault=\"Vault-US-East\" host=\"filesrv-03.corp.internal\" ip=\"10.20.9.16\" event=\"FileExtensionAnomaly\" files_affected=64 entropy_score=6.22 status=\"INVESTIGATE\"",
+    "<134>Nov 15 09:04:00 cybersense01.corp.internal CyberSense[3313]: timestamp=\"2026-11-15T09:04:00Z\" alert_id=\"CS-8804\" severity=\"INFO\" vault=\"Vault-US-East\" host=\"filesrv-04.corp.internal\" ip=\"10.20.9.17\" event=\"VaultAnalysisCompleted\" files_affected=0 entropy_score=3.85 status=\"CLEAN\"",
+    "<134>Nov 15 09:08:00 cybersense01.corp.internal CyberSense[3314]: timestamp=\"2026-11-15T09:08:00Z\" alert_id=\"CS-8805\" severity=\"HIGH\" vault=\"Vault-US-East\" host=\"filesrv-05.corp.internal\" ip=\"10.20.9.18\" event=\"DatabaseHeaderCorruption\" files_affected=18 entropy_score=7.6 status=\"ALERT\"",
+    "<134>Nov 15 09:12:00 cybersense01.corp.internal CyberSense[3315]: timestamp=\"2026-11-15T09:12:00Z\" alert_id=\"CS-8806\" severity=\"LOW\" vault=\"Vault-US-East\" host=\"filesrv-06.corp.internal\" ip=\"10.20.9.19\" event=\"BackupSizeSpike\" files_affected=120 entropy_score=4.5 status=\"NOTICE\"",
+    "<134>Nov 15 09:16:00 cybersense01.corp.internal CyberSense[3316]: timestamp=\"2026-11-15T09:16:00Z\" alert_id=\"CS-8807\" severity=\"INFO\" vault=\"Vault-US-East\" host=\"filesrv-07.corp.internal\" ip=\"10.20.9.20\" event=\"SnapshotVerified\" files_affected=0 entropy_score=3.9 status=\"CLEAN\""
+  ]
+}

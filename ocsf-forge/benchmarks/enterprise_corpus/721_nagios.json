@@ -1,0 +1,23 @@
+{
+  "id": "nagios",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Nagios Infrastructure Monitoring",
+  "description": "Google SecOps [NAGIOS] (CSV) — Nagios Infrastructure Monitoring host and service state CSV logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2001,
+    5001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "timestamp,host_name,host_address,service_description,state,state_type,attempt,plugin_output",
+    "2026-11-15T23:05:01Z,fw-edge-01.corp.internal,10.1.0.1,BGP_Peer_Status,CRITICAL,HARD,3,CRITICAL - BGP neighbor 198.51.100.1 state Idle",
+    "2026-11-15T23:05:29Z,srv-web-01.corp.internal,10.20.1.10,HTTPS_Check,WARNING,SOFT,1,HTTP WARNING: HTTP/1.1 200 OK - response time 4.82s",
+    "2026-11-15T23:06:14Z,dns-01.corp.internal,10.10.0.53,DNS_Query_Latency,OK,HARD,1,DNS OK: 0.008 seconds response time",
+    "2026-11-15T23:06:48Z,sw-core-02.corp.internal,10.1.0.4,SNMP_Interface_Errors,CRITICAL,HARD,3,CRITICAL - Ethernet1/48 CRC errors 142/sec",
+    "2026-11-15T23:07:22Z,vpn-gw-01.corp.internal,203.0.113.20,IPSec_Tunnels,WARNING,HARD,2,WARNING - Branch-Austin tunnel down",
+    "2026-11-15T23:08:08Z,fw-edge-01.corp.internal,10.1.0.1,BGP_Peer_Status,OK,HARD,1,OK - BGP neighbor 198.51.100.1 state Established"
+  ]
+}

@@ -55,6 +55,18 @@ pub struct FieldValue {
     pub count: u64,
 }
 
+fn map_nano_field_error(err: nanosiem_search::SearchError) -> ApiError {
+    match err {
+        nanosiem_search::SearchError::BadRequest(msg) => ApiError::BadRequest(msg),
+        nanosiem_search::SearchError::ParseError(msg) => ApiError::ParseError(msg),
+        nanosiem_search::SearchError::StructuredParseError { formatted, .. } => {
+            ApiError::ParseError(formatted)
+        }
+        nanosiem_search::SearchError::Forbidden(msg) => ApiError::Forbidden(msg),
+        other => ApiError::InternalError(other.to_string()),
+    }
+}
+
 /// Get top values for a specific field
 #[utoipa::path(
     get,
@@ -92,6 +104,34 @@ pub async fn get_field_values(
     let scope = auth.effective_viewer_scope();
 
     let time_range = query.time_range();
+    if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.for_tenant(auth.explicit_tenant_id());
+        let req = nanosiem_search::handlers::FieldValuesRequest {
+            field: field_name.clone(),
+            query: "*".to_string(),
+            start: time_range.start,
+            end: time_range.end,
+            limit: query.limit.unwrap_or(50).clamp(1, 1000),
+            dataset: None,
+        };
+        let resp = nano
+            .field_values(&req, &scope)
+            .await
+            .map_err(map_nano_field_error)?;
+        let values = resp
+            .values
+            .into_iter()
+            .map(|v| FieldValue {
+                value: v.value,
+                count: v.count,
+            })
+            .collect();
+        return Ok(Json(FieldValuesResponse {
+            field: field_name,
+            values,
+        }));
+    }
+
     let values = state
         .user_search_service
         .get_named_field_values(&field_name, &time_range, query.limit, &scope)
@@ -186,6 +226,16 @@ pub async fn get_source_types(
     nanosiem_api_lib::ensure_source_inventory_access(&auth)?;
 
     let time_range = query.time_range();
+
+    if let Some(ref nano) = state.nano_ocsf {
+        let scope = auth.effective_viewer_scope();
+        let rows = nano
+            .for_tenant(auth.explicit_tenant_id())
+            .source_type_counts(&time_range, &scope)
+            .await
+            .map_err(map_nano_field_error)?;
+        return Ok(Json(rows));
+    }
 
     {
         let ch_client = state.dual_pool.clickhouse_search();
@@ -363,6 +413,45 @@ async fn ext_field_names(
     // the caller can't see. The service injects the deny-set into its predicate.
     let scope = auth.effective_viewer_scope();
 
+    if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.for_tenant(auth.explicit_tenant_id());
+        let eff_bucket = params.bucket.unwrap_or_default();
+        let unrestricted_query = params
+            .query
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|q| q.is_empty() || q == "*");
+        // Fast O(segments) header-only path when no explicit time window or filter query
+        // was supplied (e.g. syntax highlighter & global field discovery).
+        if time_range.is_none() && unrestricted_query {
+            let discovered = nano.discover_live_fields(&scope);
+            let names = extract_bucket_field_names(&discovered, eff_bucket);
+            return Ok(Json(names));
+        }
+
+        let end = time_range
+            .as_ref()
+            .map(|tr| tr.end)
+            .unwrap_or_else(Utc::now);
+        let start = time_range
+            .as_ref()
+            .map(|tr| tr.start)
+            .unwrap_or_else(|| end - Duration::hours(24));
+        let req = nanosiem_search::handlers::FieldInventoryRequest {
+            query: params.query.unwrap_or_else(|| "*".to_string()),
+            start,
+            end,
+            bucket: Some(eff_bucket),
+            request_id: None,
+            dataset: None,
+        };
+        let inv = nano
+            .field_inventory(&req, &scope)
+            .await
+            .map_err(map_nano_field_error)?;
+        return Ok(Json(inv.names));
+    }
+
     let names = state
         .user_search_service
         .get_dynamic_field_names(
@@ -434,9 +523,104 @@ pub async fn get_schema_fields(
     // search:view, matching GET /api/source-types. Was authenticated-only.
     ensure_permission(&auth, permissions::SEARCH_VIEW)?;
 
+    if let Some(ref nano) = state.nano_ocsf {
+        let mut resp = build_schema_fields_response(&nanosiem_core::schema::OcsfProfile::new());
+        // Always include the 9 nano-spool stamped prevalence scalar fields so Search &
+        // Detection Editor autocomplete exposes all 8 prevalence kinds even on fresh stacks
+        // before segments have been stamped (deduplicated against OCSF profile & live fields).
+        ensure_nano_spool_prevalence_schema_fields(&mut resp);
+        // NAN-2055: only callers holding `search:execute` may read live segment headers
+        // (prevents exposing live log schema presence to `search:view`-only principals).
+        if ensure_permission(&auth, permissions::SEARCH_EXECUTE).is_ok() {
+            let scope = auth.effective_viewer_scope();
+            let discovered = nano
+                .for_tenant(auth.explicit_tenant_id())
+                .discover_live_fields(&scope);
+            merge_live_ocsf_schema_fields(&mut resp, &discovered);
+        }
+        return Ok(Json(resp));
+    }
+
     Ok(Json(build_schema_fields_response(
         state.config.schema_profile().as_ref(),
     )))
+}
+
+fn extract_bucket_field_names(
+    discovered: &[nanosiem_search::nano_ocsf::prevalence_cutover::LiveOcsfFieldInfo],
+    bucket: DynamicFieldBucket,
+) -> Vec<String> {
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for field in discovered {
+        match bucket {
+            DynamicFieldBucket::Spill => {
+                if let Some(bare) = field.name.strip_prefix("unmapped.") {
+                    if !bare.is_empty() {
+                        names.insert(bare.to_string());
+                    }
+                }
+            }
+            DynamicFieldBucket::Extended => {
+                if !field.is_unmapped {
+                    names.insert(field.name.clone());
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Ingest-stamped prevalence scalar columns emitted by `nano-spool` (all 8 entity kinds + min).
+/// Added only on `state.nano_ocsf.is_some()` responses (never in ClickHouse `OCSF_DERIVED_COLUMNS`).
+const NANO_SPOOL_PREVALENCE_SCALAR_FIELDS: &[&str] = &[
+    "prevalence_file_hash",
+    "prevalence_domain",
+    "prevalence_registered_domain",
+    "prevalence_dst_ip",
+    "prevalence_src_ip",
+    "prevalence_web_src_ip",
+    "prevalence_process_name",
+    "prevalence_parent_child",
+    "prevalence_min",
+];
+
+fn ensure_nano_spool_prevalence_schema_fields(resp: &mut SchemaFieldsResponse) {
+    let existing: std::collections::HashSet<String> =
+        resp.fields.iter().map(|f| f.name.clone()).collect();
+    for &name in NANO_SPOOL_PREVALENCE_SCALAR_FIELDS {
+        if existing.contains(name) {
+            continue;
+        }
+        resp.fields.push(SchemaFieldInfo {
+            name: name.to_string(),
+            r#type: "integer".to_string(),
+            category: "enrichment".to_string(),
+            entity_type: None,
+            prewhere: false,
+            search: false,
+        });
+    }
+}
+
+fn merge_live_ocsf_schema_fields(
+    resp: &mut SchemaFieldsResponse,
+    discovered: &[nanosiem_search::nano_ocsf::prevalence_cutover::LiveOcsfFieldInfo],
+) {
+    let existing: std::collections::HashSet<String> =
+        resp.fields.iter().map(|f| f.name.clone()).collect();
+    for field in discovered {
+        if field.is_unmapped || existing.contains(&field.name) {
+            continue;
+        }
+        resp.fields.push(SchemaFieldInfo {
+            name: field.name.clone(),
+            r#type: field.field_type.clone(),
+            category: field.category.clone(),
+            entity_type: field.entity_type.clone(),
+            prewhere: false,
+            search: false,
+        });
+    }
 }
 
 /// Build the `/api/schema/fields` response from a schema profile.
@@ -837,5 +1021,96 @@ mod tests {
         let scope_at = sql.find("lower(source_type)").expect("scope predicate present");
         let group_at = sql.find("GROUP BY").expect("group clause present");
         assert!(scope_at < group_at, "got: {sql}");
+    }
+
+    #[test]
+    fn live_field_discovery_buckets_and_schema_merge_are_clean() {
+        use nanosiem_search::nano_ocsf::prevalence_cutover::LiveOcsfFieldInfo;
+
+        let discovered = vec![
+            LiveOcsfFieldInfo {
+                name: "device.hostname".to_string(),
+                field_type: "string".to_string(),
+                category: "device".to_string(),
+                entity_type: Some("host".to_string()),
+                segment_count: 2,
+                row_count: 100,
+                frequency: 1.0,
+                is_unmapped: false,
+                is_array: false,
+            },
+            LiveOcsfFieldInfo {
+                name: "cloud.custom_ocsf20_tag".to_string(),
+                field_type: "string".to_string(),
+                category: "cloud".to_string(),
+                entity_type: None,
+                segment_count: 1,
+                row_count: 50,
+                frequency: 0.5,
+                is_unmapped: false,
+                is_array: false,
+            },
+            LiveOcsfFieldInfo {
+                name: "unmapped.vendor_trace_id".to_string(),
+                field_type: "string".to_string(),
+                category: "unmapped".to_string(),
+                entity_type: None,
+                segment_count: 1,
+                row_count: 25,
+                frequency: 0.25,
+                is_unmapped: true,
+                is_array: false,
+            },
+        ];
+
+        let spill = extract_bucket_field_names(&discovered, DynamicFieldBucket::Spill);
+        assert_eq!(spill, vec!["vendor_trace_id".to_string()]);
+
+        let extended = extract_bucket_field_names(&discovered, DynamicFieldBucket::Extended);
+        assert_eq!(
+            extended,
+            vec![
+                "cloud.custom_ocsf20_tag".to_string(),
+                "device.hostname".to_string()
+            ]
+        );
+
+        let mut schema_resp = build_schema_fields_response(&OcsfProfile::new());
+        let before_count = schema_resp.fields.len();
+        merge_live_ocsf_schema_fields(&mut schema_resp, &discovered);
+        assert_eq!(schema_resp.fields.len(), before_count + 1);
+        assert!(schema_resp
+            .fields
+            .iter()
+            .any(|f| f.name == "cloud.custom_ocsf20_tag" && f.category == "cloud"));
+        assert!(!schema_resp
+            .fields
+            .iter()
+            .any(|f| f.name == "unmapped.vendor_trace_id"));
+
+        // Nano-spool stamped prevalence scalar columns are always advertised and deduplicated
+        // cleanly against both OCSF profile fields and live discovered segment fields.
+        let mut nano_resp = build_schema_fields_response(&OcsfProfile::new());
+        ensure_nano_spool_prevalence_schema_fields(&mut nano_resp);
+        let live_with_dup = vec![LiveOcsfFieldInfo {
+            name: "prevalence_process_name".to_string(),
+            field_type: "integer".to_string(),
+            category: "enrichment".to_string(),
+            entity_type: None,
+            segment_count: 1,
+            row_count: 10,
+            frequency: 1.0,
+            is_unmapped: false,
+            is_array: false,
+        }];
+        merge_live_ocsf_schema_fields(&mut nano_resp, &live_with_dup);
+        for expected in NANO_SPOOL_PREVALENCE_SCALAR_FIELDS {
+            let count = nano_resp
+                .fields
+                .iter()
+                .filter(|f| f.name == *expected)
+                .count();
+            assert_eq!(count, 1, "expected exactly 1 entry for {expected}");
+        }
     }
 }

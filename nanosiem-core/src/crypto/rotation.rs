@@ -223,6 +223,14 @@ pub const TARGETS: &[Target] = &[
         "key_enc",
         "Agent Lane certificate private key",
     ),
+    // Vector native (:6000) mTLS per-sender CA private keys (open + enterprise).
+    json(
+        "vector_native_client_certs.ca_key_enc",
+        "vector_native_client_certs",
+        "id",
+        "ca_key_enc",
+        "Vector native mTLS sender CA private key",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1042,8 +1050,13 @@ impl CredentialKeyRepository {
                 count,
             });
         }
-        let in_ring = cipher.ring_keys().iter().any(|k| k.id == key_id);
-        if !in_ring && report.undecryptable > 0 {
+        // Carbon-24 P1-3: a `KeyRole::V2Only` key is NOT tried against legacy v1 ciphertext during
+        // `scan_on`, so it must NOT count as proving 0 references when undecryptable rows exist.
+        let legacy_in_ring = cipher
+            .ring_keys()
+            .iter()
+            .any(|k| k.id == key_id && k.role != super::KeyRole::V2Only);
+        if !legacy_in_ring && report.undecryptable > 0 {
             return Err(RotationError::Unprovable {
                 key_id: key_id.into(),
                 count: report.undecryptable,

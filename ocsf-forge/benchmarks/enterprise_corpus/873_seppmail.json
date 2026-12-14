@@ -1,0 +1,24 @@
+{
+  "id": "seppmail",
+  "category": "gsec_w7_email_sec",
+  "vendor": "SEPPmail Secure Email",
+  "description": "Google SecOps [SEPPMAIL] (SYSLOG + KV) — SEPPmail Secure Email Gateway syslog KV encryption and signature audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<22>Nov 15 11:30:00 seppmail01.corp.internal seppmail: timestamp=\"2026-11-15T11:30:00Z\" qid=\"SM99100\" direction=\"outbound\" from=\"alice@corp.example\" to=\"partner@vendor-co.example\" src_ip=\"10.10.5.18\" action=\"SMIME_ENCRYPT_SIGN\" cert_cn=\"alice@corp.example\" result=\"SUCCESS\" size=52400",
+    "<22>Nov 15 11:33:00 seppmail01.corp.internal seppmail: timestamp=\"2026-11-15T11:33:00Z\" qid=\"SM99101\" direction=\"inbound\" from=\"bob@corp.example\" to=\"ceo-urgent@spoof-mail.example\" src_ip=\"10.10.5.19\" action=\"SMIME_DECRYPT_VERIFY\" cert_cn=\"bob@corp.example\" result=\"SUCCESS\" size=31200",
+    "<22>Nov 15 11:36:00 seppmail01.corp.internal seppmail: timestamp=\"2026-11-15T11:36:00Z\" qid=\"SM99102\" direction=\"outbound\" from=\"carol@corp.example\" to=\"billing@invoice-portal.example\" src_ip=\"10.10.5.20\" action=\"GINA_PORTAL_ENCRYPT\" cert_cn=\"carol@corp.example\" result=\"SUCCESS\" size=48900",
+    "<22>Nov 15 11:39:00 seppmail01.corp.internal seppmail: timestamp=\"2026-11-15T11:39:00Z\" qid=\"SM99103\" direction=\"inbound\" from=\"dave@corp.example\" to=\"hr-alerts@benefits-hub.example\" src_ip=\"10.10.5.21\" action=\"PGP_DECRYPT\" cert_cn=\"dave@corp.example\" result=\"SUCCESS\" size=18400",
+    "<22>Nov 15 11:42:00 seppmail01.corp.internal seppmail: timestamp=\"2026-11-15T11:42:00Z\" qid=\"SM99104\" direction=\"outbound\" from=\"eve@corp.example\" to=\"pm@client-org.example\" src_ip=\"10.10.5.22\" action=\"SMIME_SIGN\" cert_cn=\"eve@corp.example\" result=\"SUCCESS\" size=14200",
+    "<22>Nov 15 11:45:00 seppmail01.corp.internal seppmail: timestamp=\"2026-11-15T11:45:00Z\" qid=\"SM99105\" direction=\"inbound\" from=\"frank@corp.example\" to=\"updates@saas-notify.example\" src_ip=\"10.10.5.23\" action=\"SMIME_VERIFY_FAIL\" cert_cn=\"frank@corp.example\" result=\"FAILURE\" size=21500",
+    "<22>Nov 15 11:48:00 seppmail01.corp.internal seppmail: timestamp=\"2026-11-15T11:48:00Z\" qid=\"SM99106\" direction=\"outbound\" from=\"grace@corp.example\" to=\"counsel@law-firm.example\" src_ip=\"10.10.5.24\" action=\"TLS_FORCED_DELIVER\" cert_cn=\"grace@corp.example\" result=\"SUCCESS\" size=63100"
+  ]
+}

@@ -19,9 +19,61 @@ use crate::shutdown::ShutdownToken;
 use super::repository::{JobStats, SchedulerRepository, SchedulerRepositoryError};
 use super::types::*;
 
-/// Maximum response size for scheduled fetches (500MB)
-/// Larger than upload limit since threat feeds can be large
+/// Maximum response size for scheduled fetches on large (>10 GiB) hosts (500 MiB).
+/// Scaled down automatically on smaller containers (`64 MiB` on `<= 5_120 MiB`,
+/// `256 MiB` on `<= 10_240 MiB`) and overridable via `NANO_SCHEDULER_MAX_RESPONSE_BYTES`.
 const SCHEDULER_MAX_RESPONSE_SIZE: usize = 500 * 1024 * 1024;
+const SCHEDULER_MAX_RESPONSE_SIZE_SMALL: usize = 64 * 1024 * 1024;
+const SCHEDULER_MAX_RESPONSE_SIZE_MEDIUM: usize = 256 * 1024 * 1024;
+
+fn detect_effective_container_memory_mib() -> Option<u64> {
+    const MIB: u64 = 1024 * 1024;
+    let cgroup_bytes = crate::system_health::read_local_process_memory().cgroup_limit_bytes;
+    let host_bytes = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|raw| {
+            raw.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                Some(kb.saturating_mul(1024))
+            })
+        });
+    let effective = match (cgroup_bytes, host_bytes) {
+        (Some(cg), Some(host)) => Some(cg.min(host)),
+        (Some(cg), None) => Some(cg),
+        (None, Some(host)) => Some(host),
+        (None, None) => None,
+    }?;
+    Some((effective / MIB).max(1))
+}
+
+fn default_scheduler_max_response_bytes_for_mem_mib(mem_mib: Option<u64>) -> usize {
+    match mem_mib {
+        Some(mib) if mib <= 5_120 => SCHEDULER_MAX_RESPONSE_SIZE_SMALL,
+        Some(mib) if mib <= 10_240 => SCHEDULER_MAX_RESPONSE_SIZE_MEDIUM,
+        _ => SCHEDULER_MAX_RESPONSE_SIZE,
+    }
+}
+
+fn resolve_scheduler_max_response_size<F>(lookup: F, mem_mib: Option<u64>) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup("NANO_SCHEDULER_MAX_RESPONSE_BYTES") {
+        if let Some(bytes) = crate::system_health::parse_human_byte_size(&raw) {
+            if bytes > 0 {
+                return usize::try_from(bytes).unwrap_or(usize::MAX).max(1);
+            }
+        }
+    }
+    default_scheduler_max_response_bytes_for_mem_mib(mem_mib)
+}
+
+fn scheduler_max_response_size() -> usize {
+    static EFFECTIVE_MEM_MIB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let mem_mib = *EFFECTIVE_MEM_MIB.get_or_init(detect_effective_container_memory_mib);
+    resolve_scheduler_max_response_size(|key| std::env::var(key).ok(), mem_mib)
+}
 
 /// Request timeout for scheduled fetches (30 minutes)
 /// Longer than typical since large feeds may take time to download
@@ -57,6 +109,9 @@ pub enum SchedulerError {
 
     #[error("URL blocked by SSRF protection: {0}")]
     SsrfBlocked(String),
+
+    #[error("Outbound scheduled fetches are disabled in air-gapped mode (AIRGAP_MODE=true)")]
+    AirGapDisabled,
 }
 
 /// Scheduler service for managing scheduled data fetch jobs
@@ -297,7 +352,14 @@ impl SchedulerService {
                     }
                     return Ok(result);
                 }
-                Err(e) if matches!(e, SchedulerError::ClaimLost) => return Err(e),
+                Err(e)
+                    if matches!(
+                        e,
+                        SchedulerError::ClaimLost | SchedulerError::AirGapDisabled
+                    ) =>
+                {
+                    return Err(e)
+                }
                 Err(e) => {
                     let error_msg = e.to_string();
                     last_error = Some(e);
@@ -338,53 +400,54 @@ impl SchedulerService {
         run_id: Uuid,
         claim: Option<(&str, i64)>,
     ) -> Result<(usize, usize), SchedulerError> {
+        // Air-gap transport chokepoint: refuse outbound scheduled fetches before
+        // any DNS resolution or TCP connect when AIRGAP_MODE=true.
+        ensure_scheduler_egress_allowed(crate::ai_provider::airgap_mode_enabled())?;
+
         info!(job_id = %job.id, url = %job.url, "Fetching data from URL");
 
-        // NAN-2018: SSRF-validate AND resolve, then PIN the client to the
-        // validated IP so a DNS rebind between check and connect can't reach an
-        // internal/metadata address. Redirects now use the shared restricted
-        // policy (previously the default policy blindly followed redirects,
-        // including to IP literals). allow_http for internal/legacy feeds;
-        // private/metadata ranges stay blocked.
-        let builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(SCHEDULER_FETCH_TIMEOUT_SECS))
-            .redirect(crate::inputlookup::restricted_redirect_policy());
-        let (client, url) = SsrfValidator::http_allowed_validator()
-            .build_pinned_client(&job.url, builder, crate::inputlookup::ProxyPolicy::Direct)
+        // NAN-2018 + WS4: SSRF-validate, resolve, and DNS-pin EVERY hop
+        // (including redirects), refuse HTTPS -> HTTP downgrades, and strip
+        // `job.auth_headers` whenever a redirect crosses origin boundaries.
+        let auth_headers: Option<Vec<(String, String)>> = job
+            .auth_headers
+            .as_ref()
+            .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        let response = SsrfValidator::http_allowed_validator()
+            .get_with_pinned_redirects(
+                &job.url,
+                std::time::Duration::from_secs(SCHEDULER_FETCH_TIMEOUT_SECS),
+                crate::inputlookup::ProxyPolicy::Direct,
+                4,
+                auth_headers.as_deref(),
+            )
             .await
-            .map_err(|e| SchedulerError::SsrfBlocked(e.to_string()))?;
-
-        let mut request = client.get(url);
-
-        // Add authentication headers if provided
-        if let Some(ref headers) = job.auth_headers {
-            for (key, value) in headers {
-                request = request.header(key, value);
-            }
-        }
-
-        // Fetch the data
-        let response = request.send().await.map_err(|e| {
-            if e.is_timeout() {
-                SchedulerError::FetchError("Request timed out".to_string())
-            } else if e.is_connect() {
-                SchedulerError::FetchError(format!("Connection failed: {}", e))
-            } else {
-                SchedulerError::FetchError(e.to_string())
-            }
-        })?;
+            .map_err(|e| match e {
+                crate::inputlookup::PinnedFetchError::Ssrf(ssrf) => {
+                    SchedulerError::SsrfBlocked(ssrf.to_string())
+                }
+                crate::inputlookup::PinnedFetchError::Http(he) if he.is_timeout() => {
+                    SchedulerError::FetchError("Request timed out".to_string())
+                }
+                crate::inputlookup::PinnedFetchError::Http(he) if he.is_connect() => {
+                    SchedulerError::FetchError(format!("Connection failed: {}", he))
+                }
+                other => SchedulerError::FetchError(other.to_string()),
+            })?;
 
         let status = response.status();
         if !status.is_success() {
             return Err(http_status_error(status, response).await);
         }
 
+        let max_response_size = scheduler_max_response_size();
+
         // Check Content-Length header before downloading (if available)
         if let Some(content_length) = response.content_length() {
-            if content_length > SCHEDULER_MAX_RESPONSE_SIZE as u64 {
+            if content_length > max_response_size as u64 {
                 return Err(SchedulerError::FetchError(format!(
                     "Response too large: Content-Length {} bytes exceeds maximum of {} bytes",
-                    content_length, SCHEDULER_MAX_RESPONSE_SIZE
+                    content_length, max_response_size
                 )));
             }
         }
@@ -408,7 +471,7 @@ impl SchedulerService {
 
         // Stream with a running byte count: the Content-Length check above
         // does nothing for a chunked response (security review 2026-11-08).
-        let content = crate::http_body::read_capped(response, SCHEDULER_MAX_RESPONSE_SIZE)
+        let content = crate::http_body::read_capped(response, max_response_size)
             .await
             .map_err(|e| match e {
                 crate::http_body::BodyReadError::TooLarge { limit, .. } => {
@@ -434,11 +497,11 @@ impl SchedulerService {
             ));
         }
 
-        if content.len() > SCHEDULER_MAX_RESPONSE_SIZE {
+        if content.len() > max_response_size {
             return Err(SchedulerError::FetchError(format!(
                 "Response too large: {} bytes exceeds maximum of {} bytes",
                 content.len(),
-                SCHEDULER_MAX_RESPONSE_SIZE
+                max_response_size
             )));
         }
 
@@ -467,11 +530,11 @@ impl SchedulerService {
             None
         };
 
-        // Process through upload service
+        // Process through upload service (move `content` directly to avoid doubling peak RAM).
         let upload_service = crate::upload::UploadService::new(self.pool.clone());
         let upload_request = crate::upload::UploadRequest {
             filename: format!("scheduled_{}_{}.data", job.name, Utc::now().timestamp()),
-            content: content.to_vec(),
+            content,
             destination: job.destination.clone(),
             config: parser_config,
             idempotency_key: Some(run_id),
@@ -1067,6 +1130,63 @@ mod tests {
     }
 }
 
+/// Refuse outbound scheduled feed fetches when `AIRGAP_MODE=true`.
+pub(crate) fn ensure_scheduler_egress_allowed(air_gapped: bool) -> Result<(), SchedulerError> {
+    if air_gapped {
+        return Err(SchedulerError::AirGapDisabled);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "service_error_excerpt_tests.rs"]
 mod error_excerpt_tests;
+
+#[cfg(test)]
+mod airgap_tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_egress_guard_refuses_when_air_gapped() {
+        assert!(ensure_scheduler_egress_allowed(false).is_ok());
+        assert!(matches!(
+            ensure_scheduler_egress_allowed(true),
+            Err(SchedulerError::AirGapDisabled)
+        ));
+    }
+
+    #[test]
+    fn scheduler_max_response_bytes_scales_with_container_ram_and_env_override() {
+        assert_eq!(
+            resolve_scheduler_max_response_size(|_| None, Some(4_096)),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_scheduler_max_response_size(|_| None, Some(5_120)),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_scheduler_max_response_size(|_| None, Some(8_192)),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_scheduler_max_response_size(|_| None, Some(10_240)),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_scheduler_max_response_size(|_| None, Some(16_384)),
+            500 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_scheduler_max_response_size(|_| None, None),
+            500 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_scheduler_max_response_size(
+                |k| (k == "NANO_SCHEDULER_MAX_RESPONSE_BYTES").then(|| "128MiB".to_string()),
+                Some(4_096),
+            ),
+            128 * 1024 * 1024
+        );
+    }
+}

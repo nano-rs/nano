@@ -1,0 +1,22 @@
+{
+  "id": "proofpoint_tap_json",
+  "category": "email_mta",
+  "vendor": "Proofpoint Tap JSON",
+  "description": "Enterprise email mta telemetry (JSON) for Proofpoint Tap JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"eventType\": \"messagesBlocked\", \"GUID\": \"pp-guid-0001\", \"QID\": \"q1001\", \"messageID\": \"<msg001@phish.example.net>\", \"messageTime\": \"2026-11-28T14:22:01.000Z\", \"sender\": \"billing@phish.example.net\", \"senderIP\": \"203.0.113.88\", \"recipient\": [\"alice@corp.example.com\"], \"subject\": \"Urgent Invoice Overdue\", \"spamScore\": 95, \"phishScore\": 99, \"malwareScore\": 0, \"impostorScore\": 80, \"threatsInfoMap\": [{\"threatType\": \"url\", \"classification\": \"phish\", \"threat\": \"http://phish.example.org/pay\", \"threatStatus\": \"active\"}]}",
+    "{\"eventType\": \"messagesDelivered\", \"GUID\": \"pp-guid-0002\", \"QID\": \"q1002\", \"messageID\": \"<msg002@vendor.example.org>\", \"messageTime\": \"2026-11-28T14:22:05.000Z\", \"sender\": \"partner@vendor.example.org\", \"senderIP\": \"203.0.113.25\", \"recipient\": [\"bob@corp.example.com\"], \"subject\": \"Q4 Partnership Deck\", \"spamScore\": 5, \"phishScore\": 0, \"malwareScore\": 0, \"impostorScore\": 0, \"threatsInfoMap\": []}",
+    "{\"eventType\": \"messagesBlocked\", \"GUID\": \"pp-guid-0003\", \"QID\": \"q1003\", \"messageID\": \"<msg003@malware.example.net>\", \"messageTime\": \"2026-11-28T14:22:10.000Z\", \"sender\": \"shipping@malware.example.net\", \"senderIP\": \"192.0.2.77\", \"recipient\": [\"charlie@corp.example.com\"], \"subject\": \"Delivery Manifest\", \"spamScore\": 40, \"phishScore\": 20, \"malwareScore\": 100, \"impostorScore\": 0, \"threatsInfoMap\": [{\"threatType\": \"attachment\", \"classification\": \"malware\", \"threat\": \"manifest.xlsm\", \"threatStatus\": \"active\"}]}",
+    "{\"eventType\": \"clicksBlocked\", \"GUID\": \"pp-guid-0004\", \"QID\": \"q1004\", \"messageID\": \"<msg004@phish.example.org>\", \"clickTime\": \"2026-11-28T14:22:15.000Z\", \"messageTime\": \"2026-11-28T14:20:00.000Z\", \"sender\": \"hr@phish.example.org\", \"senderIP\": \"192.0.2.66\", \"clickIP\": \"10.20.1.16\", \"recipient\": \"dave@corp.example.com\", \"url\": \"https://phish.example.org/reset\", \"classification\": \"phish\", \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"eventType\": \"clicksPermitted\", \"GUID\": \"pp-guid-0005\", \"QID\": \"q1005\", \"messageID\": \"<msg005@vendor.example.org>\", \"clickTime\": \"2026-11-28T14:22:20.000Z\", \"messageTime\": \"2026-11-28T14:21:00.000Z\", \"sender\": \"docs@vendor.example.org\", \"senderIP\": \"203.0.113.25\", \"clickIP\": \"10.20.1.15\", \"recipient\": \"alice@corp.example.com\", \"url\": \"https://docs.example.org/q4\", \"classification\": \"toad\", \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"eventType\": \"messagesBlocked\", \"GUID\": \"pp-guid-0006\", \"QID\": \"q1006\", \"messageID\": \"<msg006@spoof.example.net>\", \"messageTime\": \"2026-11-28T14:22:25.000Z\", \"sender\": \"ceo@spoof.example.net\", \"senderIP\": \"192.0.2.99\", \"recipient\": [\"finance@corp.example.com\"], \"subject\": \"Wire Transfer Approval\", \"spamScore\": 80, \"phishScore\": 92, \"malwareScore\": 0, \"impostorScore\": 98, \"threatsInfoMap\": [{\"threatType\": \"impostor\", \"classification\": \"impostor\", \"threat\": \"BEC\", \"threatStatus\": \"active\"}]}"
+  ]
+}

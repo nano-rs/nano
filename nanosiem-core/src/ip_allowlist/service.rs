@@ -749,13 +749,18 @@ fn instance_identity() -> String {
 /// allowlist is inactive (allow everything) — that is only ever concluded
 /// from a SUCCESSFUL load.
 fn rules_match(rules: &RuleSet, ip: &IpAddr, scope: IpAllowlistScope) -> bool {
-    if !rules.has_any_rules {
-        return true;
+    // Carbon-21 P1-7: evaluate allowlist activation PER SCOPE so creating a `search` or
+    // `frontend` rule never locks out `api` (and vice versa) when no Global/Api rules exist.
+    let mut has_scope_rules = false;
+    for entry in &rules.entries {
+        if entry.scope == IpAllowlistScope::Global || entry.scope == scope {
+            has_scope_rules = true;
+            if entry.network.contains(ip) {
+                return true;
+            }
+        }
     }
-    rules.entries.iter().any(|entry| {
-        (entry.scope == IpAllowlistScope::Global || entry.scope == scope)
-            && entry.network.contains(ip)
-    })
+    !has_scope_rules
 }
 
 /// Loopback literal as the allowlist has always recognised it.

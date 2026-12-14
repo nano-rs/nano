@@ -1,0 +1,23 @@
+{
+  "id": "bitdefender_gravityzone_json",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Bitdefender Gravityzone JSON",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (JSON) for Bitdefender Gravityzone JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"module\":\"av\",\"timestamp\":\"2026-11-28T14:22:01Z\",\"computer_name\":\"wkstn-alice\",\"computer_fqdn\":\"wkstn-alice.corp.example.com\",\"computer_ip\":\"10.20.1.15\",\"company_name\":\"CorpExample\",\"malware_name\":\"Trojan.GenericKD.44120\",\"malware_type\":\"malware\",\"file_path\":\"C:\\\\Users\\\\alice\\\\Downloads\\\\invoice.exe\",\"hash\":\"1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001\",\"final_status\":\"quarantined\",\"user\":\"CORP\\\\alice\",\"process_name\":\"msedge.exe\",\"command_line\":\"msedge.exe\",\"severity\":\"high\"}",
+    "{\"module\":\"atc\",\"timestamp\":\"2026-11-28T14:22:06Z\",\"computer_name\":\"wkstn-charlie\",\"computer_fqdn\":\"wkstn-charlie.corp.example.com\",\"computer_ip\":\"10.20.1.18\",\"company_name\":\"CorpExample\",\"malware_name\":\"ATC4.Detection.LSASSDump\",\"malware_type\":\"behavior\",\"file_path\":\"C:\\\\Windows\\\\System32\\\\rundll32.exe\",\"hash\":\"6666666666666666666666666666666666666666666666666666666666660006\",\"final_status\":\"blocked\",\"user\":\"CORP\\\\charlie\",\"process_name\":\"rundll32.exe\",\"command_line\":\"rundll32.exe comsvcs.dll, MiniDump 612 C:\\\\Temp\\\\lsass.dmp full\",\"severity\":\"critical\"}",
+    "{\"module\":\"antiexploit\",\"timestamp\":\"2026-11-28T14:22:11Z\",\"computer_name\":\"wkstn-bob\",\"computer_fqdn\":\"wkstn-bob.corp.example.com\",\"computer_ip\":\"10.20.1.16\",\"company_name\":\"CorpExample\",\"malware_name\":\"Exploit.Office.MacroSpawn\",\"malware_type\":\"exploit\",\"file_path\":\"C:\\\\Program Files\\\\Microsoft Office\\\\root\\\\Office16\\\\WINWORD.EXE\",\"hash\":\"2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002\",\"final_status\":\"blocked\",\"user\":\"CORP\\\\bob\",\"process_name\":\"WINWORD.EXE\",\"command_line\":\"WINWORD.EXE /n Q4_Invoice.docm\",\"severity\":\"high\"}",
+    "{\"module\":\"ransomware\",\"timestamp\":\"2026-11-28T14:22:16Z\",\"computer_name\":\"wkstn-dave\",\"computer_fqdn\":\"wkstn-dave.corp.example.com\",\"computer_ip\":\"10.20.2.25\",\"company_name\":\"CorpExample\",\"malware_name\":\"Ransom.LockBit.Gen\",\"malware_type\":\"ransomware\",\"file_path\":\"C:\\\\Users\\\\dave\\\\AppData\\\\Local\\\\Temp\\\\enc.exe\",\"hash\":\"6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006\",\"final_status\":\"restored\",\"user\":\"CORP\\\\dave\",\"process_name\":\"enc.exe\",\"command_line\":\"enc.exe --encrypt\",\"severity\":\"critical\"}",
+    "{\"module\":\"network-monitor\",\"timestamp\":\"2026-11-28T14:22:21Z\",\"computer_name\":\"wkstn-eve\",\"computer_fqdn\":\"wkstn-eve.corp.example.com\",\"computer_ip\":\"10.20.8.41\",\"company_name\":\"CorpExample\",\"malware_name\":\"Network.C2.CobaltStrike\",\"malware_type\":\"network\",\"file_path\":\"C:\\\\Users\\\\Public\\\\beacon.exe\",\"hash\":\"5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee55550005\",\"final_status\":\"blocked\",\"user\":\"CORP\\\\eve\",\"process_name\":\"beacon.exe\",\"command_line\":\"beacon.exe\",\"remote_ip\":\"203.0.113.199\",\"remote_port\":443,\"severity\":\"high\"}",
+    "{\"module\":\"av\",\"timestamp\":\"2026-11-28T14:22:26Z\",\"computer_name\":\"srv-app-02\",\"computer_fqdn\":\"srv-app-02.corp.example.com\",\"computer_ip\":\"10.20.3.12\",\"company_name\":\"CorpExample\",\"malware_name\":\"Application.BitCoinMiner.XMR\",\"malware_type\":\"malware\",\"file_path\":\"/tmp/.cache/xmrig\",\"hash\":\"3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003\",\"final_status\":\"deleted\",\"user\":\"root\",\"process_name\":\"xmrig\",\"command_line\":\"/tmp/.cache/xmrig\",\"severity\":\"high\"}",
+    "{\"module\":\"aph\",\"timestamp\":\"2026-11-28T14:22:31Z\",\"computer_name\":\"wkstn-frank\",\"computer_fqdn\":\"wkstn-frank.corp.example.com\",\"computer_ip\":\"10.20.1.40\",\"company_name\":\"CorpExample\",\"malware_name\":\"Phishing.URL.Blocked\",\"malware_type\":\"phishing\",\"file_path\":\"https://phish.example.org/oauth/login\",\"hash\":\"\",\"final_status\":\"blocked\",\"user\":\"CORP\\\\frank\",\"process_name\":\"chrome.exe\",\"command_line\":\"chrome.exe\",\"remote_ip\":\"192.0.2.66\",\"remote_port\":443,\"severity\":\"medium\"}"
+  ]
+}

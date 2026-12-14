@@ -38,8 +38,9 @@ pub enum VectorIngestError {
     Serialize(#[from] serde_json::Error),
 }
 
-/// Posts NDJSON batches to the Vector HTTP ingest source under a caller-chosen
-/// `source_type`.
+/// Posts NDJSON batches to the HTTP ingest source (`nanostore` `/ingest` in
+/// `nano_ocsf` mode, or Vector `:8080` in legacy dual mode) under a
+/// caller-chosen `source_type`.
 ///
 /// Cheap to clone (wraps a connection-pooling `reqwest::Client`). Construct
 /// once and share.
@@ -47,13 +48,10 @@ pub enum VectorIngestError {
 pub struct VectorIngestClient {
     http: reqwest::Client,
     ingest_url: String,
-    /// Bearer tokens for the Vector ingest source, tried in order on a 401:
-    /// the platform pull credential, then the install token. Empty posts
-    /// unauthenticated, which only succeeds against a Vector that is *also*
-    /// tokenless **and** has explicitly opted into unauthenticated ingest
-    /// (`VECTOR_ALLOW_UNAUTHENTICATED_INGEST=true`); otherwise the source
-    /// refuses the push (NAN-1351).
+    /// Bearer / `X-Nano-Ingest-Token` credentials tried in order on a 401.
     auth_tokens: Vec<String>,
+    /// True when targeting `nanostore` (`{NANO_OCSF_URL}/ingest`).
+    nano_ocsf: bool,
 }
 
 impl VectorIngestClient {
@@ -81,6 +79,36 @@ impl VectorIngestClient {
                 crate::ingest_tokens::secret_from_env(crate::ingest_tokens::PLATFORM_TOKEN_ENV),
                 auth_token,
             ),
+            nano_ocsf: false,
+        }
+    }
+
+    /// Construct a client explicitly targeting `nanostore` (`{base}/ingest`)
+    /// with the supplied ingest token(s).
+    pub fn for_nanostore(
+        ingest_url: impl Into<String>,
+        auth_tokens: Vec<String>,
+        timeout: std::time::Duration,
+    ) -> Self {
+        let deduped = auth_tokens
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .fold(Vec::new(), |mut acc, t| {
+                if !acc.contains(&t) {
+                    acc.push(t);
+                }
+                acc
+            });
+        Self {
+            // Wave 6B (a6-5): nanostore may serve the internal CA.
+            http: crate::internal_tls_client::nanostore_client_builder()
+                .timeout(timeout)
+                .build()
+                .unwrap_or_default(),
+            ingest_url: ingest_url.into(),
+            auth_tokens: deduped,
+            nano_ocsf: true,
         }
     }
 
@@ -107,22 +135,106 @@ impl VectorIngestClient {
             })
     }
 
-    /// Build from the environment: `VECTOR_INGEST_URL` (default
-    /// `http://vector:8080/`) and `VECTOR_AUTH_TOKEN`.
+    /// Pure endpoint resolver: in `nano_ocsf` mode, routes to
+    /// `{nano_ocsf_base_url}/ingest`; otherwise falls back to
+    /// `VECTOR_INGEST_URL` / `http://vector:8080/`.
+    pub fn resolve_endpoint_from(
+        nano_ocsf_base_url: Option<&str>,
+        vector_ingest_url: Option<&str>,
+    ) -> (String, bool) {
+        if let Some(base) = nano_ocsf_base_url
+            .and_then(crate::enrichment::nano_feeds::normalize_nano_ocsf_base_url)
+        {
+            return (format!("{base}/ingest"), true);
+        }
+        let url = vector_ingest_url
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(DEFAULT_INGEST_URL)
+            .to_string();
+        (url, false)
+    }
+
+    /// Pure token resolver: in `nano_ocsf` mode prefers `NANO_OCSF_INGEST_TOKEN` /
+    /// `NANO_INGEST_TOKEN`, then `NANO_PLATFORM_INGEST_TOKEN`, then
+    /// `VECTOR_AUTH_TOKEN`.
+    pub fn resolve_tokens_from(
+        nano_ocsf: bool,
+        nano_ingest_token: Option<String>,
+        platform_token: Option<String>,
+        vector_auth_token: Option<String>,
+    ) -> Vec<String> {
+        let ordered: Vec<Option<String>> = if nano_ocsf {
+            vec![nano_ingest_token, platform_token, vector_auth_token]
+        } else {
+            vec![platform_token, vector_auth_token]
+        };
+        ordered
+            .into_iter()
+            .flatten()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .fold(Vec::with_capacity(3), |mut acc, t| {
+                if !acc.contains(&t) {
+                    acc.push(t);
+                }
+                acc
+            })
+    }
+
+    /// Build from the environment with the default 30s timeout.
+    ///
+    /// In `nano_ocsf` mode (`NANO_OCSF_URL` / `NANO_OCSF_INGEST_URL(S)` /
+    /// `NANO_OCSF_DATA_DIR`), routes to `{NANO_OCSF_URL}/ingest` with
+    /// `NANO_INGEST_TOKEN` instead of dead Vector.
     pub fn from_env() -> Self {
-        Self::new(Self::url_from_env(), std::env::var("VECTOR_AUTH_TOKEN").ok())
+        Self::from_env_with_timeout(std::time::Duration::from_secs(30))
+    }
+
+    /// Build from the environment with an explicit request timeout.
+    pub fn from_env_with_timeout(timeout: std::time::Duration) -> Self {
+        let nano_base = crate::enrichment::nano_feeds::resolve_nano_ocsf_base_url();
+        let vector_url = std::env::var("VECTOR_INGEST_URL").ok();
+        let (url, nano_ocsf) =
+            Self::resolve_endpoint_from(nano_base.as_deref(), vector_url.as_deref());
+        let tokens = Self::resolve_tokens_from(
+            nano_ocsf,
+            crate::enrichment::nano_feeds::resolve_nano_ingest_token(),
+            crate::ingest_tokens::secret_from_env(crate::ingest_tokens::PLATFORM_TOKEN_ENV),
+            std::env::var("VECTOR_AUTH_TOKEN").ok(),
+        );
+        if nano_ocsf {
+            Self::for_nanostore(url, tokens, timeout)
+        } else {
+            Self {
+                http: reqwest::Client::builder()
+                    .timeout(timeout)
+                    .build()
+                    .unwrap_or_default(),
+                ingest_url: url,
+                auth_tokens: tokens,
+                nano_ocsf: false,
+            }
+        }
     }
 
     pub fn url_from_env() -> String {
-        std::env::var("VECTOR_INGEST_URL")
-            .ok()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| DEFAULT_INGEST_URL.to_string())
+        let nano_base = crate::enrichment::nano_feeds::resolve_nano_ocsf_base_url();
+        let vector_url = std::env::var("VECTOR_INGEST_URL").ok();
+        Self::resolve_endpoint_from(nano_base.as_deref(), vector_url.as_deref()).0
     }
 
-    /// Whether a bearer token is present. A token-protected Vector rejects
-    /// unauthenticated pushes, so callers should check this before relying on
-    /// the lane in a deployment where Vector enforces auth.
+    /// Target ingest URL.
+    pub fn ingest_url(&self) -> &str {
+        &self.ingest_url
+    }
+
+    /// Whether this client is targeting `nanostore` (`nano_ocsf` mode).
+    pub fn is_nano_ocsf(&self) -> bool {
+        self.nano_ocsf
+    }
+
+    /// Whether an ingest credential is present.
     pub fn is_configured(&self) -> bool {
         !self.auth_tokens.is_empty()
     }
@@ -159,7 +271,17 @@ impl VectorIngestClient {
                 .header("X-Source-Type", source_type)
                 .body(body.clone());
             match token {
-                Some(token) => req.bearer_auth(token),
+                Some(token) => {
+                    let req = req.bearer_auth(token);
+                    if self.nano_ocsf {
+                        req.header(
+                            crate::enrichment::nano_feeds::NANO_INGEST_TOKEN_HEADER,
+                            token,
+                        )
+                    } else {
+                        req
+                    }
+                }
                 None => req,
             }
         };
@@ -226,5 +348,58 @@ mod tests {
             !client.is_configured(),
             "a blank VECTOR_AUTH_TOKEN must not produce `Authorization: Bearer `"
         );
+    }
+
+    #[test]
+    fn resolve_endpoint_and_tokens_prefer_nanostore_in_nano_ocsf_mode() {
+        let (url, is_nano) = VectorIngestClient::resolve_endpoint_from(
+            Some("http://127.0.0.1:18080/"),
+            Some("http://vector:8080/"),
+        );
+        assert!(is_nano);
+        assert_eq!(url, "http://127.0.0.1:18080/ingest");
+
+        let (url, is_nano) =
+            VectorIngestClient::resolve_endpoint_from(None, Some("http://vector:8080/"));
+        assert!(!is_nano);
+        assert_eq!(url, "http://vector:8080/");
+
+        let tokens = VectorIngestClient::resolve_tokens_from(
+            true,
+            Some("nano-tok".into()),
+            Some("plat-tok".into()),
+            Some("vec-tok".into()),
+        );
+        assert_eq!(tokens, vec!["nano-tok", "plat-tok", "vec-tok"]);
+    }
+
+    #[tokio::test]
+    async fn nanostore_client_posts_ndjson_with_nano_ingest_token_and_source_type() {
+        use wiremock::matchers::{body_string, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ingest"))
+            .and(header("X-Source-Type", "okta"))
+            .and(header("X-Nano-Ingest-Token", "nano-secret"))
+            .and(header("Authorization", "Bearer nano-secret"))
+            .and(body_string("{\"event\":\"login\"}"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = VectorIngestClient::for_nanostore(
+            format!("{}/ingest", server.uri()),
+            vec!["nano-secret".into()],
+            std::time::Duration::from_secs(5),
+        );
+        assert!(client.is_nano_ocsf());
+        assert!(client.is_configured());
+        client
+            .push("okta", &[json!({"event": "login"})])
+            .await
+            .unwrap();
     }
 }

@@ -1,0 +1,23 @@
+{
+  "id": "fidelis_network_ndr_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Fidelis Network",
+  "description": "Google SecOps [FIDELIS_NETWORK] (SYSLOG + KV) — Fidelis Network NDR deep packet inspection alert syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 fidelis-cmd-01.corp.example.com FidelisXPS: alert_id=\"FID-902101\" timestamp=\"2026-11-28T14:22:01Z\" severity=\"Critical\" rule=\"C2_Beacon_HTTP_CobaltStrike\" threat_name=\"CobaltStrike.HTTP.Beacon\" src_ip=\"10.20.8.41\" src_port=\"53112\" dst_ip=\"203.0.113.199\" dst_port=\"443\" proto=\"TCP\" action=\"Alert\" sensor=\"sensor-hq-01\" summary=\"Suspected C2 beacon payload detected\"",
+    "<132>Nov 28 14:22:07 fidelis-cmd-01.corp.example.com FidelisXPS: alert_id=\"FID-902102\" timestamp=\"2026-11-28T14:22:07Z\" severity=\"High\" rule=\"DNS_Tunneling_HighEntropy\" threat_name=\"DNS.Exfiltration.Tunnel\" src_ip=\"10.20.2.21\" src_port=\"54120\" dst_ip=\"192.0.2.53\" dst_port=\"53\" proto=\"UDP\" action=\"Alert\" sensor=\"sensor-hq-01\" summary=\"High-entropy TXT queries indicative of DNS tunnel\"",
+    "<130>Nov 28 14:22:13 fidelis-cmd-01.corp.example.com FidelisXPS: alert_id=\"FID-902103\" timestamp=\"2026-11-28T14:22:13Z\" severity=\"Critical\" rule=\"SMB_EternalBlue_Exploit\" threat_name=\"Exploit.SMB.MS17-010\" src_ip=\"10.20.8.41\" src_port=\"51422\" dst_ip=\"10.20.3.12\" dst_port=\"445\" proto=\"TCP\" action=\"Block\" sensor=\"sensor-dc-02\" summary=\"SMBv1 Trans2 exploit pattern blocked\"",
+    "<132>Nov 28 14:22:19 fidelis-cmd-01.corp.example.com FidelisXPS: alert_id=\"FID-902104\" timestamp=\"2026-11-28T14:22:19Z\" severity=\"High\" rule=\"Malware_Download_PE_XOR\" threat_name=\"Trojan.Dropper.XOR\" src_ip=\"198.51.100.88\" src_port=\"443\" dst_ip=\"10.20.1.18\" dst_port=\"52401\" proto=\"TCP\" action=\"Alert\" sensor=\"sensor-hq-01\" summary=\"XOR-obfuscated PE executable extracted from HTTP stream\"",
+    "<132>Nov 28 14:22:25 fidelis-cmd-01.corp.example.com FidelisXPS: alert_id=\"FID-902105\" timestamp=\"2026-11-28T14:22:25Z\" severity=\"Medium\" rule=\"Suspicious_TLS_SelfSigned\" threat_name=\"Anomalous.TLS.JA3\" src_ip=\"10.20.2.25\" src_port=\"51990\" dst_ip=\"203.0.113.88\" dst_port=\"8443\" proto=\"TCP\" action=\"Alert\" sensor=\"sensor-hq-01\" summary=\"Outbound TLS matched Sliver C2 JA3 fingerprint\"",
+    "<130>Nov 28 14:22:31 fidelis-cmd-01.corp.example.com FidelisXPS: alert_id=\"FID-902106\" timestamp=\"2026-11-28T14:22:31Z\" severity=\"High\" rule=\"Data_Exfil_Archive_FTP\" threat_name=\"Exfil.Cleartext.FTP\" src_ip=\"10.20.4.12\" src_port=\"50214\" dst_ip=\"198.51.100.99\" dst_port=\"21\" proto=\"TCP\" action=\"Block\" sensor=\"sensor-br-01\" summary=\"Large encrypted ZIP transferred over cleartext FTP\"",
+    "<132>Nov 28 14:22:38 fidelis-cmd-01.corp.example.com FidelisXPS: alert_id=\"FID-902107\" timestamp=\"2026-11-28T14:22:38Z\" severity=\"High\" rule=\"WebShell_HTTP_Post\" threat_name=\"WebShell.ASPX.Cmd\" src_ip=\"203.0.113.77\" src_port=\"55102\" dst_ip=\"10.20.2.10\" dst_port=\"443\" proto=\"TCP\" action=\"Alert\" sensor=\"sensor-dmz-01\" summary=\"Base64 command payload posted to ASPX webshell\""
+  ]
+}

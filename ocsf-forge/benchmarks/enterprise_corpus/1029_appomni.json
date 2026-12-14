@@ -1,0 +1,26 @@
+{
+  "id": "appomni",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "AppOmni",
+  "description": "Google SecOps [APPOMNI] (JSON) — AppOmni SSPM posture and SaaS security alert JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2003,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"9810e63b-a8c2-49bd-a124-277ce640b97e\",\"event_time\":\"2026-11-15T18:00:05Z\",\"event_type\":\"POLICY_VIOLATION\",\"severity\":\"HIGH\",\"service_type\":\"salesforce\",\"monitored_service\":\"CRM-Prod\",\"policy_name\":\"OAuth App High-Risk Scope Granted\",\"rule_id\":\"AO-RULE-2100\",\"actor_email\":\"a.morgan@corp.example\",\"actor_ip\":\"192.0.2.27\",\"resource\":\"ThirdParty_Connector_X\",\"status\":\"OPEN\",\"organization\":\"corp.example\"}",
+    "{\"event_id\":\"2f9b22ae-841a-482f-a601-88d76e659367\",\"event_time\":\"2026-11-16T18:08:18Z\",\"event_type\":\"POLICY_VIOLATION\",\"severity\":\"CRITICAL\",\"service_type\":\"m365\",\"monitored_service\":\"Corp-M365\",\"policy_name\":\"Global Admin MFA Disabled\",\"rule_id\":\"AO-RULE-2101\",\"actor_email\":\"b.patel@corp.example\",\"actor_ip\":\"192.0.2.48\",\"resource\":\"admin_breakglass@corp.example\",\"status\":\"OPEN\",\"organization\":\"corp.example\"}",
+    "{\"event_id\":\"8eb96827-222b-49ef-a5b4-4d59ef696000\",\"event_time\":\"2026-11-17T18:16:31Z\",\"event_type\":\"POLICY_VIOLATION\",\"severity\":\"MEDIUM\",\"service_type\":\"servicenow\",\"monitored_service\":\"SNOW-Prod\",\"policy_name\":\"Public Table ACL Exposed\",\"rule_id\":\"AO-RULE-2102\",\"actor_email\":\"c.rivera@corp.example\",\"actor_ip\":\"192.0.2.63\",\"resource\":\"sys_user_grmember\",\"status\":\"ACKNOWLEDGED\",\"organization\":\"corp.example\"}",
+    "{\"event_id\":\"de7e2d5a-edb0-43ed-a643-9e03b7d379ec\",\"event_time\":\"2026-11-18T18:24:44Z\",\"event_type\":\"POLICY_VIOLATION\",\"severity\":\"HIGH\",\"service_type\":\"github\",\"monitored_service\":\"Corp-GitHub\",\"policy_name\":\"Repository Visibility Changed to Public\",\"rule_id\":\"AO-RULE-2103\",\"actor_email\":\"d.kim@corp.example\",\"actor_ip\":\"192.0.2.77\",\"resource\":\"corp/internal-sdk\",\"status\":\"RESOLVED\",\"organization\":\"corp.example\"}",
+    "{\"event_id\":\"cc10a5e3-dbcd-4e36-a26f-29ef891ace67\",\"event_time\":\"2026-11-19T18:32:57Z\",\"event_type\":\"POLICY_VIOLATION\",\"severity\":\"LOW\",\"service_type\":\"workday\",\"monitored_service\":\"WD-Prod\",\"policy_name\":\"Inactive Integration System User Detected\",\"rule_id\":\"AO-RULE-2104\",\"actor_email\":\"e.vance@corp.example\",\"actor_ip\":\"192.0.2.91\",\"resource\":\"ISU_Legacy_Payroll\",\"status\":\"OPEN\",\"organization\":\"corp.example\"}",
+    "{\"event_id\":\"ede38143-bb58-4bb4-adbe-be7183e6e4f8\",\"event_time\":\"2026-11-15T18:40:11Z\",\"event_type\":\"POLICY_VIOLATION\",\"severity\":\"MEDIUM\",\"service_type\":\"slack\",\"monitored_service\":\"Corp-Slack\",\"policy_name\":\"External Workspace Connect Enabled\",\"rule_id\":\"AO-RULE-2105\",\"actor_email\":\"f.okonkwo@corp.example\",\"actor_ip\":\"192.0.2.104\",\"resource\":\"partner-collab-channel\",\"status\":\"OPEN\",\"organization\":\"corp.example\"}",
+    "{\"event_id\":\"b00d9fc1-3df1-411c-a819-8bc35a591369\",\"event_time\":\"2026-11-16T18:48:24Z\",\"event_type\":\"POLICY_VIOLATION\",\"severity\":\"HIGH\",\"service_type\":\"zoom\",\"monitored_service\":\"Corp-Zoom\",\"policy_name\":\"Cloud Recording Auto-Share Public\",\"rule_id\":\"AO-RULE-2106\",\"actor_email\":\"g.chen@corp.example\",\"actor_ip\":\"192.0.2.118\",\"resource\":\"Sales_Q4_Review\",\"status\":\"RESOLVED\",\"organization\":\"corp.example\"}"
+  ]
+}

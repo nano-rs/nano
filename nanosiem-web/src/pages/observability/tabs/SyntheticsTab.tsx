@@ -25,6 +25,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { UptimeBar } from '@/components/observability/UptimeBar';
 import { SyntheticEditorDialog } from '@/components/observability/SyntheticEditorDialog';
 import { cn } from '@/lib/utils';
+import { useAuth } from '@/contexts/AuthContext';
 import type { ObservabilityTabProps } from '../types';
 import { Term } from '@/components/ui/term';
 
@@ -62,6 +63,8 @@ const fmtMs = (v: number | null): string =>
 const fmtUptime = (v: number | null): string => (v == null ? '–' : `${v.toFixed(2)}%`);
 
 export function SyntheticsTab(_props: ObservabilityTabProps) {
+  const { hasPermission } = useAuth();
+  const canManage = hasPermission('settings:system');
   const [checks, setChecks] = useState<SyntheticCheck[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -104,10 +107,13 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
   const handleDelete = useCallback(async () => {
     if (deleting == null) return;
     setDeleteBusy(true);
+    setError(null);
     try {
       await api.observability.deleteSynthetic(deleting.id);
       setDeleting(null);
       await load();
+    } catch (e) {
+      setError(e instanceof ApiClientError ? e.message : e instanceof Error ? e.message : String(e));
     } finally {
       setDeleteBusy(false);
     }
@@ -170,10 +176,12 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
         {down > 0 && <span className="font-mono text-[11px] text-danger">{down} down</span>}
         <span className="text-[11px] text-fg-4">· sorted by uptime</span>
         <div className="flex-1" />
-        <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
-          <Plus className="h-[13px] w-[13px]" />
-          New check
-        </Button>
+        {canManage && (
+          <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+            <Plus className="h-[13px] w-[13px]" />
+            New check
+          </Button>
+        )}
       </div>
 
       {error != null && (
@@ -223,10 +231,12 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
           <span className="text-[12.5px] text-fg-3">
             No <Term id="synthetic-check">synthetic checks</Term> defined yet.
           </span>
-          <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
-            <Plus className="h-[13px] w-[13px]" />
-            Create your first check
-          </Button>
+          {canManage && (
+            <Button size="sm" className="h-7 gap-1.5 text-[11.5px]" onClick={openCreate}>
+              <Plus className="h-[13px] w-[13px]" />
+              Create your first check
+            </Button>
+          )}
         </div>
       ) : sorted.length > 0 ? (
         <div className="rounded-lg border border-border bg-card overflow-hidden">
@@ -297,30 +307,34 @@ export function SyntheticsTab(_props: ObservabilityTabProps) {
                       {fmtMs(c.p50_latency_ms)}
                     </div>
                   </div>
-                  <Switch
-                    className="h-4 w-7"
-                    checked={c.enabled}
-                    disabled={togglingId === c.id}
-                    onCheckedChange={(v) => void handleToggle(c, v)}
-                    aria-label={c.enabled ? 'Pause check' : 'Resume check'}
-                    title={c.enabled ? 'Pause check' : 'Resume check'}
-                  />
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => openEdit(c)}
-                      className="inline-flex items-center rounded p-1 text-fg-3 hover:bg-fg/5 hover:text-fg"
-                      title="Edit check"
-                    >
-                      <Pencil className="h-[12px] w-[12px]" />
-                    </button>
-                    <button
-                      onClick={() => setDeleting(c)}
-                      className="inline-flex items-center rounded p-1 text-fg-3 hover:bg-danger/10 hover:text-danger"
-                      title="Delete check"
-                    >
-                      <Trash2 className="h-[12px] w-[12px]" />
-                    </button>
-                  </div>
+                  {canManage && (
+                    <>
+                      <Switch
+                        className="h-4 w-7"
+                        checked={c.enabled}
+                        disabled={togglingId === c.id}
+                        onCheckedChange={(v) => void handleToggle(c, v)}
+                        aria-label={c.enabled ? 'Pause check' : 'Resume check'}
+                        title={c.enabled ? 'Pause check' : 'Resume check'}
+                      />
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => openEdit(c)}
+                          className="inline-flex items-center rounded p-1 text-fg-3 hover:bg-fg/5 hover:text-fg"
+                          title="Edit check"
+                        >
+                          <Pencil className="h-[12px] w-[12px]" />
+                        </button>
+                        <button
+                          onClick={() => setDeleting(c)}
+                          className="inline-flex items-center rounded p-1 text-fg-3 hover:bg-danger/10 hover:text-danger"
+                          title="Delete check"
+                        >
+                          <Trash2 className="h-[12px] w-[12px]" />
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             );

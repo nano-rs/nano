@@ -87,21 +87,32 @@ impl<S: Socket> Socket for RustlsSocket<S> {
     }
 }
 
-pub async fn handshake<S>(socket: S, tls_config: TlsConfig<'_>) -> Result<RustlsSocket<S>, Error>
-where
-    S: Socket,
-{
+fn resolve_crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(installed) = CryptoProvider::get_default() {
+        return installed.clone();
+    }
     #[cfg(all(
         feature = "_tls-rustls-aws-lc-rs",
         not(feature = "_tls-rustls-ring-webpki"),
         not(feature = "_tls-rustls-ring-native-roots")
     ))]
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
     #[cfg(any(
         feature = "_tls-rustls-ring-webpki",
         feature = "_tls-rustls-ring-native-roots"
     ))]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+}
+
+pub async fn handshake<S>(socket: S, tls_config: TlsConfig<'_>) -> Result<RustlsSocket<S>, Error>
+where
+    S: Socket,
+{
+    let provider = resolve_crypto_provider();
 
     // Unwrapping is safe here because we use a default provider.
     let config = ClientConfig::builder_with_provider(provider.clone())
@@ -152,9 +163,10 @@ where
         }
 
         if tls_config.accept_invalid_hostnames {
-            let verifier = WebPkiServerVerifier::builder(Arc::new(cert_store))
-                .build()
-                .map_err(|err| Error::Tls(err.into()))?;
+            let verifier =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(cert_store), provider.clone())
+                    .build()
+                    .map_err(|err| Error::Tls(err.into()))?;
 
             if let Some(user_auth) = user_auth {
                 config

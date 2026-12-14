@@ -1,0 +1,24 @@
+{
+  "id": "thales_mfa",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Thales MFA",
+  "description": "Google SecOps [THALES_MFA] (SYSLOG + KV (CEF)) — Thales SafeNet Trusted Access (STA) MFA CEF events over syslog",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 21:00:05 sta01.corp.internal CEF:0|Thales|SafeNet Trusted Access|2.4|AUTH_SUCCESS|MFA Push Authentication Succeeded|3|rt=Nov 15 2026 21:00:05 UTC src=192.0.2.188 suser=a.morgan app=CorporateVPN cs1=PushOTP cs1Label=AuthMethod outcome=SUCCESS",
+    "<134>Nov 16 21:08:18 sta01.corp.internal CEF:0|Thales|SafeNet Trusted Access|2.4|AUTH_FAILURE|MFA OTP Verification Failed|7|rt=Nov 16 2026 21:08:18 UTC src=192.0.2.201 suser=b.patel app=CorporateVPN cs1=MobilePASS cs1Label=AuthMethod outcome=FAILURE",
+    "<134>Nov 17 21:16:31 sta01.corp.internal CEF:0|Thales|SafeNet Trusted Access|2.4|TOKEN_PROVISIONED|Hardware Token Assigned|4|rt=Nov 17 2026 21:16:31 UTC src=192.0.2.219 suser=c.rivera app=SafeNetAdmin cs1=FIDO2 cs1Label=AuthMethod outcome=SUCCESS",
+    "<134>Nov 18 21:24:44 sta01.corp.internal CEF:0|Thales|SafeNet Trusted Access|2.4|AUTH_SUCCESS|SAML SSO Authentication Succeeded|3|rt=Nov 18 2026 21:24:44 UTC src=198.51.100.19 suser=d.kim app=Office365 cs1=PushOTP cs1Label=AuthMethod outcome=SUCCESS",
+    "<134>Nov 19 21:32:57 sta01.corp.internal CEF:0|Thales|SafeNet Trusted Access|2.4|POLICY_MODIFIED|Access Policy Rule Changed|6|rt=Nov 19 2026 21:32:57 UTC src=198.51.100.34 suser=e.vance app=SafeNetAdmin cs1=AdminPolicy cs1Label=AuthMethod outcome=SUCCESS",
+    "<134>Nov 15 21:40:11 sta01.corp.internal CEF:0|Thales|SafeNet Trusted Access|2.4|AUTH_DENIED|MFA Push Denied By User|8|rt=Nov 15 2026 21:40:11 UTC src=198.51.100.52 suser=f.okonkwo app=CitrixGateway cs1=PushOTP cs1Label=AuthMethod outcome=DENIED",
+    "<134>Nov 16 21:48:24 sta01.corp.internal CEF:0|Thales|SafeNet Trusted Access|2.4|USER_LOCKED|Account Locked After Failed Attempts|7|rt=Nov 16 2026 21:48:24 UTC src=198.51.100.74 suser=g.chen app=CorporateVPN cs1=MobilePASS cs1Label=AuthMethod outcome=LOCKED"
+  ]
+}

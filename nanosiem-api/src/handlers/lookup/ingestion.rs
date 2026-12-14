@@ -148,6 +148,12 @@ pub async fn upsert_lookup_ingestion(
 ) -> Result<Json<ScheduledJob>, ApiError> {
     ensure_permission(&auth, permissions::LOOKUP_EDIT)?;
 
+    // Air-gap enforcement: refuse outbound lookup ingestion configuration before
+    // live DNS resolution in `validate_ingestion_url`.
+    enforce_lookup_ingestion_airgap(
+        state.config.airgap || nanosiem_core::ai_provider::airgap_mode_enabled(),
+    )?;
+
     validate_ingestion_url(&request.url).await?;
 
     let scheduler_service = SchedulerService::new(state.pool.clone());
@@ -308,6 +314,11 @@ pub async fn trigger_lookup_ingestion(
     Path(name): Path<String>,
 ) -> Result<Json<JobExecution>, ApiError> {
     ensure_permission(&auth, permissions::LOOKUP_EDIT)?;
+
+    // Air-gap enforcement: refuse manual outbound ingestion triggers early with 409 Conflict.
+    enforce_lookup_ingestion_airgap(
+        state.config.airgap || nanosiem_core::ai_provider::airgap_mode_enabled(),
+    )?;
 
     let scheduler_service = SchedulerService::new(state.pool.clone());
 
@@ -524,6 +535,16 @@ fn ssrf_error_to_api(err: SsrfError) -> ApiError {
     }
 }
 
+/// Refuse lookup URL ingestion configuration/trigger with `409 Conflict` when air-gapped.
+pub(crate) fn enforce_lookup_ingestion_airgap(air_gapped: bool) -> Result<(), ApiError> {
+    if air_gapped {
+        return Err(ApiError::Conflict(
+            "air_gapped: outbound lookup ingestion is unavailable in air-gapped mode".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Convert SchedulerError to ApiError
 fn scheduler_error_to_api(err: SchedulerError) -> ApiError {
     match err {
@@ -547,6 +568,9 @@ fn scheduler_error_to_api(err: SchedulerError) -> ApiError {
         SchedulerError::SsrfBlocked(msg) => {
             ApiError::ValidationError(format!("URL blocked by security policy: {}", msg))
         }
+        SchedulerError::AirGapDisabled => ApiError::Conflict(
+            "air_gapped: outbound lookup ingestion is unavailable in air-gapped mode".to_string(),
+        ),
     }
 }
 
@@ -653,6 +677,20 @@ mod tests {
                 "all IP-class rejections must produce the same message"
             );
         }
+    }
+
+    #[test]
+    fn airgap_mode_returns_409_conflict_for_lookup_ingestion_and_scheduler_error() {
+        use axum::response::IntoResponse;
+
+        assert!(enforce_lookup_ingestion_airgap(false).is_ok());
+        let err = enforce_lookup_ingestion_airgap(true).unwrap_err();
+        assert!(matches!(err, ApiError::Conflict(ref m) if m.contains("air_gapped")));
+        assert_eq!(err.into_response().status(), axum::http::StatusCode::CONFLICT);
+
+        let mapped = scheduler_error_to_api(SchedulerError::AirGapDisabled);
+        assert!(matches!(mapped, ApiError::Conflict(ref m) if m.contains("air_gapped")));
+        assert_eq!(mapped.into_response().status(), axum::http::StatusCode::CONFLICT);
     }
 }
 

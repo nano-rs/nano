@@ -90,6 +90,8 @@ pub enum NotebookEntryType {
     AiChatMessage,
     AiChatResponse,
     AiSearchResult,
+    /// Server-generated chronological investigation timeline (enterprise migration 9000187).
+    InvestigationTimeline,
 }
 
 /// Share permission levels

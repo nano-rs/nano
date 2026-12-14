@@ -1,0 +1,26 @@
+{
+  "id": "rippling_activitylogs",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Rippling Activity Logs",
+  "description": "Google SecOps [RIPPLING_ACTIVITYLOGS] (JSON) — Rippling Workforce Platform activity and security audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"dcb65a28-0438-4174-a4d3-9ef0b94d98ad\",\"timestamp\":\"2026-11-15T23:00:05Z\",\"company_id\":\"comp_corp_884\",\"event_type\":\"USER_LOGIN\",\"action\":\"user_login\",\"actor_id\":\"emp_2001\",\"actor_name\":\"Alex Morgan\",\"actor_email\":\"a.morgan@corp.example\",\"target_type\":\"user\",\"target_id\":\"tgt_4001\",\"target_name\":\"Bina Patel\",\"ip_address\":\"192.0.2.48\",\"user_agent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"changes\":\"SSO login completed\"}",
+    "{\"id\":\"1750f1fb-5ac7-47ac-a924-91ba6d07866b\",\"timestamp\":\"2026-11-16T23:06:18Z\",\"company_id\":\"comp_corp_884\",\"event_type\":\"ROLE_PERMISSION_GRANTED\",\"action\":\"role_permission_granted\",\"actor_id\":\"emp_2002\",\"actor_name\":\"Bina Patel\",\"actor_email\":\"b.patel@corp.example\",\"target_type\":\"employee\",\"target_id\":\"tgt_4002\",\"target_name\":\"Carlos Rivera\",\"ip_address\":\"192.0.2.63\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"changes\":\"Granted Super Admin access to Payroll\"}",
+    "{\"id\":\"bf8514c5-57a4-4f45-adca-9dabd2a536e5\",\"timestamp\":\"2026-11-17T23:12:31Z\",\"company_id\":\"comp_corp_884\",\"event_type\":\"APP_ASSIGNED\",\"action\":\"app_assigned\",\"actor_id\":\"emp_2003\",\"actor_name\":\"Carlos Rivera\",\"actor_email\":\"c.rivera@corp.example\",\"target_type\":\"application\",\"target_id\":\"tgt_4003\",\"target_name\":\"Dana Kim\",\"ip_address\":\"192.0.2.77\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"changes\":\"Provisioned AWS Production SSO app\"}",
+    "{\"id\":\"37e9218c-7857-4c6d-a86a-38687d3c1299\",\"timestamp\":\"2026-11-18T23:18:44Z\",\"company_id\":\"comp_corp_884\",\"event_type\":\"DEVICE_WIPED\",\"action\":\"device_wiped\",\"actor_id\":\"emp_2004\",\"actor_name\":\"Dana Kim\",\"actor_email\":\"d.kim@corp.example\",\"target_type\":\"device\",\"target_id\":\"tgt_4004\",\"target_name\":\"Elena Vance\",\"ip_address\":\"192.0.2.91\",\"user_agent\":\"curl/8.9.1\",\"changes\":\"Triggered remote wipe on lost MacBook Pro\"}",
+    "{\"id\":\"dd3f2c46-c1ab-40cd-a714-89065dfb3814\",\"timestamp\":\"2026-11-19T23:24:57Z\",\"company_id\":\"comp_corp_884\",\"event_type\":\"BANK_ACCOUNT_UPDATED\",\"action\":\"bank_account_updated\",\"actor_id\":\"emp_2005\",\"actor_name\":\"Elena Vance\",\"actor_email\":\"e.vance@corp.example\",\"target_type\":\"payroll\",\"target_id\":\"tgt_4005\",\"target_name\":\"Femi Okonkwo\",\"ip_address\":\"192.0.2.104\",\"user_agent\":\"Python-urllib/3.12\",\"changes\":\"Employee updated direct deposit routing\"}",
+    "{\"id\":\"4f57e1d8-3b66-4a9f-af8c-dacbd15c01ed\",\"timestamp\":\"2026-11-15T23:30:11Z\",\"company_id\":\"comp_corp_884\",\"event_type\":\"EMPLOYEE_TERMINATED\",\"action\":\"employee_terminated\",\"actor_id\":\"emp_2006\",\"actor_name\":\"Femi Okonkwo\",\"actor_email\":\"f.okonkwo@corp.example\",\"target_type\":\"employee\",\"target_id\":\"tgt_4006\",\"target_name\":\"Grace Chen\",\"ip_address\":\"192.0.2.118\",\"user_agent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"changes\":\"Offboarding workflow revoked 14 SaaS sessions\"}",
+    "{\"id\":\"b58b590f-b27a-4f07-af49-402ae3fcf057\",\"timestamp\":\"2026-11-16T23:36:24Z\",\"company_id\":\"comp_corp_884\",\"event_type\":\"API_TOKEN_CREATED\",\"action\":\"api_token_created\",\"actor_id\":\"emp_2007\",\"actor_name\":\"Grace Chen\",\"actor_email\":\"g.chen@corp.example\",\"target_type\":\"token\",\"target_id\":\"tgt_4007\",\"target_name\":\"Alex Morgan\",\"ip_address\":\"192.0.2.131\",\"user_agent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"changes\":\"Generated read-only SCIM sync token\"}"
+  ]
+}

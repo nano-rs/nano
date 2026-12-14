@@ -48,7 +48,7 @@ export function MiniStats({ events24h, openAlerts, activeRules, eventsPerSec, lo
       value: openAlerts,
       displayValue: openAlerts.toString(),
       icon: <AlertTriangle className="w-5 h-5" />,
-      color: openAlerts > 0 ? 'text-amber-400' : 'text-green-400',
+      color: openAlerts > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-green-700 dark:text-green-400',
       glowColor: openAlerts > 0 ? 'shadow-amber-500/20' : 'shadow-green-500/20',
     },
     {
@@ -56,7 +56,7 @@ export function MiniStats({ events24h, openAlerts, activeRules, eventsPerSec, lo
       value: activeRules,
       displayValue: activeRules.toString(),
       icon: <Shield className="w-5 h-5" />,
-      color: 'text-purple-400',
+      color: 'text-purple-700 dark:text-purple-400',
       glowColor: 'shadow-purple-500/20',
     },
     {
@@ -66,7 +66,7 @@ export function MiniStats({ events24h, openAlerts, activeRules, eventsPerSec, lo
         ? eventsPerSec < 1 ? '<1/s' : `${Math.round(eventsPerSec)}/s`
         : '-',
       icon: <Zap className="w-5 h-5" />,
-      color: 'text-cyan-400',
+      color: 'text-cyan-700 dark:text-cyan-400',
       glowColor: 'shadow-cyan-500/20',
     },
   ];

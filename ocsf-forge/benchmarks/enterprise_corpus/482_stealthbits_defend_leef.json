@@ -1,0 +1,23 @@
+{
+  "id": "stealthbits_defend_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "Stealthbits Defend",
+  "description": "Google SecOps [STEALTHBITS_DEFEND] (SYSLOG + LEEF) — Netwrix StealthDEFEND Active Directory threat detection SYSLOG+LEEF 2.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 stealthdefend-01.corp.example.com LEEF:2.0|Stealthbits|StealthDEFEND|3.6|DCSYNC_ATTACK|0x09|devTime=2026-11-28T14:22:01Z\tsev=10\tcat=Active Directory\tsrc=10.20.8.41\tdst=10.20.0.10\tusrName=CORP\\eve\tdomain=corp.example.com\tact=ALERT\tthreatName=Active Directory DCSync Replication\tmsg=Unauthorized Directory Replication Service request",
+    "<130>Nov 28 14:22:07 stealthdefend-01.corp.example.com LEEF:2.0|Stealthbits|StealthDEFEND|3.6|KERBEROASTING|0x09|devTime=2026-11-28T14:22:07Z\tsev=9\tcat=Kerberos\tsrc=10.20.2.21\tdst=10.20.0.10\tusrName=CORP\\bob\tdomain=corp.example.com\tact=ALERT\tthreatName=Kerberoasting RC4 TGS Spike\tmsg=18 RC4 service tickets requested within 30 seconds",
+    "<132>Nov 28 14:22:13 stealthdefend-01.corp.example.com LEEF:2.0|Stealthbits|StealthDEFEND|3.6|HONEY_TOKEN_AUTH|0x09|devTime=2026-11-28T14:22:13Z\tsev=10\tcat=Deception\tsrc=10.20.8.41\tdst=10.20.0.11\tusrName=CORP\\svc_decoy_admin\tdomain=corp.example.com\tact=BLOCK\tthreatName=Honeytoken Account Authentication Attempt\tmsg=Authentication attempted against deception account",
+    "<132>Nov 28 14:22:19 stealthdefend-01.corp.example.com LEEF:2.0|Stealthbits|StealthDEFEND|3.6|LDAP_RECON|0x09|devTime=2026-11-28T14:22:19Z\tsev=7\tcat=Discovery\tsrc=10.20.2.25\tdst=10.20.0.10\tusrName=CORP\\dave\tdomain=corp.example.com\tact=ALERT\tthreatName=Suspicious BloodHound LDAP Enumeration\tmsg=High volume adminSDHolder and ACL LDAP queries",
+    "<130>Nov 28 14:22:25 stealthdefend-01.corp.example.com LEEF:2.0|Stealthbits|StealthDEFEND|3.6|PASSWORD_SPRAY|0x09|devTime=2026-11-28T14:22:25Z\tsev=9\tcat=CredentialAccess\tsrc=203.0.113.77\tdst=10.20.0.10\tusrName=CORP\\multiple\tdomain=corp.example.com\tact=ALERT\tthreatName=Horizontal Password Spray Attack\tmsg=42 distinct accounts failed NTLM logon from single source",
+    "<132>Nov 28 14:22:31 stealthdefend-01.corp.example.com LEEF:2.0|Stealthbits|StealthDEFEND|3.6|ADMIN_GROUP_CHANGE|0x09|devTime=2026-11-28T14:22:31Z\tsev=8\tcat=PrivilegeEscalation\tsrc=10.20.0.40\tdst=10.20.0.10\tusrName=CORP\\adm_alice\tdomain=corp.example.com\tact=ALERT\tthreatName=Domain Admins Membership Modified\tmsg=Member added to privileged Active Directory group",
+    "<132>Nov 28 14:22:38 stealthdefend-01.corp.example.com LEEF:2.0|Stealthbits|StealthDEFEND|3.6|ACL_BACKDOOR|0x09|devTime=2026-11-28T14:22:38Z\tsev=9\tcat=Persistence\tsrc=10.20.8.41\tdst=10.20.0.10\tusrName=CORP\\eve\tdomain=corp.example.com\tact=ALERT\tthreatName=Suspicious WriteDACL Permission Added\tmsg=Non-admin granted GenericAll on AdminSDHolder"
+  ]
+}

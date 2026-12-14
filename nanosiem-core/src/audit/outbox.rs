@@ -38,6 +38,91 @@ pub const INLINE_GRACE_SECS: i64 = 30;
 /// Longest retry backoff between drainer attempts for one row.
 pub const MAX_BACKOFF_SECS: i64 = 300;
 
+/// Quarantine sentinel attempt count for a single security-audit outbox row
+/// proven to fail deterministically after per-row isolation (e.g. HTTP 400/413
+/// schema/serialization poison).
+///
+/// Transient storage outages (`5xx`, `429`, `MEMORY_LIMIT_EXCEEDED`, timeouts,
+/// connection errors) NEVER reach `MAX_OUTBOX_ATTEMPTS` — they clamp at
+/// `MAX_OUTBOX_ATTEMPTS - 1` and continue retrying at capped backoff until
+/// storage recovers. Quarantined poison rows remain durably in PostgreSQL
+/// (`delivered_at IS NULL`, never pruned) so degraded `/api/audit` reads and
+/// compliance exports continue to see them.
+pub const MAX_OUTBOX_ATTEMPTS: i32 = 50;
+
+/// Returns `true` when `attempts` has reached [`MAX_OUTBOX_ATTEMPTS`].
+pub const fn is_dead_letter_attempt(attempts: i32) -> bool {
+    attempts >= MAX_OUTBOX_ATTEMPTS
+}
+
+/// Returns `true` ONLY when an audit delivery error indicates a deterministic
+/// payload/schema rejection (`400`, `413`, parse/type/serialization error) that
+/// should trigger single-row isolation rather than transient batch retry.
+///
+/// Explicitly returns `false` for transient infrastructure/backpressure errors
+/// (`5xx`, `429`, `MEMORY_LIMIT_EXCEEDED`, timeouts, transport errors).
+pub fn is_deterministic_poison_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("memory_limit_exceeded")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("too many requests")
+        || lower.contains("500 ")
+        || lower.contains("502 ")
+        || lower.contains("503 ")
+        || lower.contains("504 ")
+        || lower.contains("http 500")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("status=429")
+    {
+        return false;
+    }
+    lower.contains("http 400")
+        || lower.contains("status 400")
+        || lower.contains("status=400")
+        || lower.contains("400 bad request")
+        || lower.contains("http 413")
+        || lower.contains("status 413")
+        || lower.contains("status=413")
+        || lower.contains("413 payload too large")
+        || lower.contains("cannot_parse")
+        || lower.contains("cannot parse")
+        || lower.contains("type_mismatch")
+        || lower.contains("unknown_identifier")
+        || lower.contains("invalid json")
+        || lower.contains("serialization")
+}
+
+const CLAIM_DUE_SQL: &str = r#"
+SELECT event_id, event, udm_delivered_at, ocsf_delivered_at, attempts
+FROM security_audit_events
+WHERE delivered_at IS NULL
+  AND attempts < $2
+  AND next_attempt_at <= NOW()
+ORDER BY next_attempt_at, occurred_at
+LIMIT $1
+FOR UPDATE SKIP LOCKED
+"#;
+
+const RECORD_TRANSIENT_RETRY_SQL: &str = r#"
+UPDATE security_audit_events
+SET attempts = LEAST(attempts + 1, $4),
+    last_error = $2,
+    last_attempt_at = NOW(),
+    next_attempt_at = NOW() + make_interval(
+        secs => LEAST(power(2, LEAST(attempts + 1, 16))::float8, $3::float8))
+WHERE event_id = ANY($1) AND delivered_at IS NULL
+"#;
+
 /// How long delivered rows are kept in PostgreSQL. Pending rows are never
 /// pruned.
 pub const DELIVERED_RETENTION_DAYS: i64 = 90;
@@ -75,6 +160,10 @@ pub struct AuditOutboxStats {
     /// Of those, how many needed at least one retry (the inline ClickHouse
     /// write failed) — the audit-write failure count.
     pub deferred_24h: i64,
+    /// Pending rows that exhausted [`MAX_OUTBOX_ATTEMPTS`] and are quarantined
+    /// from automatic drainer retries (retained durably in PostgreSQL).
+    #[serde(default)]
+    pub dead_lettered: i64,
 }
 
 impl AuditOutboxStats {
@@ -272,24 +361,19 @@ impl SecurityAuditOutbox {
 
     /// Lock up to `limit` due pending rows for delivery (`FOR UPDATE SKIP
     /// LOCKED`, so every jobs replica can drain concurrently without
-    /// double-delivering). The rows stay locked until `tx` commits.
+    /// double-delivering). Rows that have exhausted [`MAX_OUTBOX_ATTEMPTS`] are
+    /// excluded so a poison row cannot spin forever; they stay durable in
+    /// PostgreSQL and surface via [`AuditOutboxStats::dead_lettered`].
+    /// The rows stay locked until `tx` commits.
     pub async fn claim_due(
         tx: &mut Transaction<'_, Postgres>,
         limit: i64,
     ) -> Result<Vec<PendingAuditEvent>, sqlx::Error> {
-        let rows: Vec<PendingRow> = sqlx::query_as(
-            r#"
-            SELECT event_id, event, udm_delivered_at, ocsf_delivered_at, attempts
-            FROM security_audit_events
-            WHERE delivered_at IS NULL AND next_attempt_at <= NOW()
-            ORDER BY next_attempt_at, occurred_at
-            LIMIT $1
-            FOR UPDATE SKIP LOCKED
-            "#,
-        )
-        .bind(limit)
-        .fetch_all(&mut **tx)
-        .await?;
+        let rows: Vec<PendingRow> = sqlx::query_as(CLAIM_DUE_SQL)
+            .bind(limit)
+            .bind(MAX_OUTBOX_ATTEMPTS)
+            .fetch_all(&mut **tx)
+            .await?;
         Ok(rows
             .into_iter()
             .map(|r| PendingAuditEvent {
@@ -364,8 +448,12 @@ impl SecurityAuditOutbox {
         Ok(done.rows_affected())
     }
 
-    /// Record a failed drainer attempt and schedule the retry with exponential
-    /// backoff (2^attempts seconds, capped at [`MAX_BACKOFF_SECS`]).
+    /// Record a transient failed drainer attempt and schedule the retry with
+    /// capped exponential backoff (`2^attempts` seconds, capped at
+    /// [`MAX_BACKOFF_SECS`]).
+    ///
+    /// Clamps `attempts` at `MAX_OUTBOX_ATTEMPTS - 1` so prolonged transient
+    /// storage outages NEVER stop automatic recovery once storage returns.
     pub async fn record_retry(
         tx: &mut Transaction<'_, Postgres>,
         ids: &[Uuid],
@@ -374,41 +462,77 @@ impl SecurityAuditOutbox {
         if ids.is_empty() {
             return Ok(());
         }
+        sqlx::query(RECORD_TRANSIENT_RETRY_SQL)
+            .bind(ids)
+            .bind(truncate_error(error))
+            .bind(MAX_BACKOFF_SECS as f64)
+            .bind(MAX_OUTBOX_ATTEMPTS - 1)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Quarantine a single audit outbox row that failed deterministically even
+    /// after per-row isolation (`attempts = MAX_OUTBOX_ATTEMPTS`), leaving it
+    /// durably stored in PostgreSQL (`delivered_at IS NULL`) without blocking
+    /// healthy sibling rows or retrying forever.
+    pub async fn quarantine_poison_row(
+        tx: &mut Transaction<'_, Postgres>,
+        event_id: Uuid,
+        error: &str,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
             UPDATE security_audit_events
-            SET attempts = attempts + 1,
+            SET attempts = $3,
                 last_error = $2,
                 last_attempt_at = NOW(),
-                next_attempt_at = NOW() + make_interval(
-                    secs => LEAST(power(2, LEAST(attempts + 1, 16))::float8, $3::float8))
-            WHERE event_id = ANY($1) AND delivered_at IS NULL
+                next_attempt_at = NOW() + make_interval(secs => $4::float8)
+            WHERE event_id = $1 AND delivered_at IS NULL
             "#,
         )
-        .bind(ids)
+        .bind(event_id)
         .bind(truncate_error(error))
+        .bind(MAX_OUTBOX_ATTEMPTS)
         .bind(MAX_BACKOFF_SECS as f64)
         .execute(&mut **tx)
         .await?;
+        tracing::error!(
+            event_id = %event_id,
+            max_attempts = MAX_OUTBOX_ATTEMPTS,
+            "Isolated security audit outbox row failed deterministically; quarantined in PostgreSQL without blocking sibling rows"
+        );
+        metrics::counter!(
+            "nano_poison_batch_dead_letter_total",
+            "queue" => "security_audit_outbox",
+        )
+        .increment(1);
         Ok(())
     }
 
     /// Backlog / failure snapshot.
     pub async fn stats(&self) -> Result<AuditOutboxStats, sqlx::Error> {
-        let (pending, overdue, oldest, max_attempts): (i64, i64, Option<f64>, Option<i32>) =
-            sqlx::query_as(
-                r#"
-                SELECT COUNT(*),
-                       COUNT(*) FILTER (WHERE created_at < NOW() - make_interval(secs => $1)),
-                       EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::float8,
-                       MAX(attempts)
-                FROM security_audit_events
-                WHERE delivered_at IS NULL
-                "#,
-            )
-            .bind(INLINE_GRACE_SECS as f64)
-            .fetch_one(&self.pool)
-            .await?;
+        let (pending, overdue, oldest, max_attempts, dead_lettered): (
+            i64,
+            i64,
+            Option<f64>,
+            Option<i32>,
+            i64,
+        ) = sqlx::query_as(
+            r#"
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE created_at < NOW() - make_interval(secs => $1)),
+                   EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::float8,
+                   MAX(attempts),
+                   COUNT(*) FILTER (WHERE attempts >= $2)
+            FROM security_audit_events
+            WHERE delivered_at IS NULL
+            "#,
+        )
+        .bind(INLINE_GRACE_SECS as f64)
+        .bind(MAX_OUTBOX_ATTEMPTS)
+        .fetch_one(&self.pool)
+        .await?;
 
         let last: Option<(Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
             r#"
@@ -442,6 +566,7 @@ impl SecurityAuditOutbox {
             last_error_at,
             recorded_24h,
             deferred_24h,
+            dead_lettered,
         })
     }
 

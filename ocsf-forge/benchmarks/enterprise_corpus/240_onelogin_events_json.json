@@ -1,0 +1,22 @@
+{
+  "id": "onelogin_events_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Onelogin Events JSON",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Onelogin Events JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"id\":980001,\"created_at\":\"2026-11-28T14:22:01.112Z\",\"account_id\":1001,\"user_id\":501,\"user_name\":\"alice@corp.example.com\",\"event_type_id\":5,\"notes\":\"User logged into OneLogin\",\"ipaddr\":\"203.0.113.15\",\"otp_device_name\":\"OneLogin Protect\",\"policy_name\":\"Corp-MFA\",\"risk_score\":12}",
+    "{\"id\":980002,\"created_at\":\"2026-11-28T14:22:05.224Z\",\"account_id\":1001,\"user_id\":502,\"user_name\":\"bob@corp.example.com\",\"event_type_id\":6,\"notes\":\"Failed login - invalid password\",\"ipaddr\":\"203.0.113.77\",\"policy_name\":\"Corp-MFA\",\"risk_score\":85}",
+    "{\"id\":980003,\"created_at\":\"2026-11-28T14:22:10.336Z\",\"account_id\":1001,\"user_id\":501,\"user_name\":\"alice@corp.example.com\",\"event_type_id\":8,\"notes\":\"User logged into app Salesforce Prod\",\"ipaddr\":\"203.0.113.15\",\"app_id\":201,\"app_name\":\"Salesforce Prod\",\"risk_score\":10}",
+    "{\"id\":980004,\"created_at\":\"2026-11-28T14:22:15.448Z\",\"account_id\":1001,\"user_id\":505,\"user_name\":\"eve@corp.example.com\",\"event_type_id\":19,\"notes\":\"User locked out due to excessive failed attempts\",\"ipaddr\":\"192.0.2.88\",\"risk_score\":95}",
+    "{\"id\":980005,\"created_at\":\"2026-11-28T14:22:20.560Z\",\"account_id\":1001,\"user_id\":503,\"user_name\":\"charlie@corp.example.com\",\"event_type_id\":3,\"actor_user_id\":501,\"actor_user_name\":\"alice@corp.example.com\",\"notes\":\"Alice assumed Charlie\",\"ipaddr\":\"203.0.113.10\",\"risk_score\":40}",
+    "{\"id\":980006,\"created_at\":\"2026-11-28T14:22:25.672Z\",\"account_id\":1001,\"user_id\":504,\"user_name\":\"dave@corp.example.com\",\"event_type_id\":21,\"actor_user_id\":501,\"actor_user_name\":\"alice@corp.example.com\",\"role_id\":99,\"role_name\":\"Super User\",\"notes\":\"Role assigned\",\"ipaddr\":\"203.0.113.10\",\"risk_score\":55}"
+  ]
+}

@@ -30,7 +30,7 @@ import {
   percentText,
 } from '@/lib/disk-alert';
 
-/** NAN-5450: the ClickHouse forecast counts to the ingest pause, not to 100 %. */
+/** NAN-5450: the storage forecast counts to the ingest pause, not to 100 %. */
 function untilText(fullFraction: number | undefined): string {
   return fullFraction !== undefined && fullFraction < 1
     ? `until ingestion pauses at ${Math.round(fullFraction * 100)}%`
@@ -130,9 +130,11 @@ export function DiskSpaceBanner() {
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-3">
-        <Link to="/settings/storage" className="text-primary hover:underline">
-          Storage
-        </Link>
+        {hasPermission('settings:retention') && (
+          <Link to="/settings/storage" className="text-primary hover:underline">
+            Storage
+          </Link>
+        )}
         <a href={DISK_FULL_RUNBOOK_URL} target="_blank" rel="noopener noreferrer" className="font-medium text-primary hover:underline">
           Disk-full runbook
         </a>

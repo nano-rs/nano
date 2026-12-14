@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_proxmox_logs",
+  "category": "cat1_syslog_network",
+  "vendor": "Proxmox (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (fulljackz/proxmox-logs): Parse proxmox logs for bruteforce attempts.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/fulljackz/proxmox-logs.yaml",
+  "samples": [
+    "Jan  4 17:34:03 hypervisor pvedaemon[2891825]: <root@pam> successful auth for user 'root@pam'",
+    "Jan  4 17:34:07 hypervisor pvedaemon[3483744]: authentication failure; rhost=::ffff:172.21.10.2 user=root@pam msg=Authentication failure",
+    "Jan  4 17:34:08 hypervisor pvedaemon[3663339]: authentication failure; rhost=::ffff:172.21.10.2 user=toor@pam msg=no such user ('toor@pam')",
+    "Jan  4 17:34:04 hypervisor pvedaemon[3663339]: authentication failure; rhost=198.51.100.66 user=toor@pam msg=no such user ('toor@pam')",
+    "Jan  4 17:34:02 hypervisor pvedaemon[3483744]: authentication failure; rhost=2001:db8:8084:7f8f::d012 user=root@pam msg=Authentication failure",
+    "Jan  4 17:34:01 hypervisor pvedaemon[3663339]: authentication failure; rhost=2001:db8:8084:7f8f::d012 user=toor@pam msg=no such user ('toor@pam')",
+    "Jan  4 17:34:02 hypervsior pvedaemon[3483744]: authentication failure; rhost=2001:db8:8084:7f8f::d012 user=root@pam msg=Authentication failure",
+    "Jan  4 17:34:08 hypervisor pvedaemon[2891825]: <root@pam> successful auth for user 'root@pam'"
+  ]
+}

@@ -72,28 +72,9 @@ pub async fn update_onboarding_progress(
 ) -> Result<Json<OnboardingProgress>, ApiError> {
     // NAN-2099: interactive-session only (see get_onboarding_progress).
     ensure_interactive_session(&auth)?;
-    let mut progress = state
+    let progress = state
         .onboarding_repo
-        .get_progress(auth.user_id())
-        .await
-        .map_err(|e| ApiError::InternalError(e.to_string()))?
-        .unwrap_or_else(|| OnboardingProgress {
-            user_id: auth.user_id(),
-            current_step: OnboardingStep::AiSetup,
-            completed_steps: vec![],
-            skipped_steps: vec![],
-            step_data: serde_json::json!({}),
-            dismissed: false,
-            completed_at: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        });
-
-    progress.current_step = body.current_step;
-
-    state
-        .onboarding_repo
-        .upsert_progress(&progress)
+        .set_current_step(auth.user_id(), body.current_step)
         .await
         .map_err(|e| ApiError::InternalError(e.to_string()))?;
 

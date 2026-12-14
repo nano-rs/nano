@@ -1,0 +1,23 @@
+{
+  "id": "vitalqip",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Nokia VitalQIP",
+  "description": "Google SecOps [VITALQIP] (SYSLOG) — Nokia VitalQIP DDI DNS and DHCP syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003,
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 09:10:02 qip-ddi01.corp.internal qip-dhcpd[3188]: DHCPACK on 10.72.14.21 to 00:0c:29:ab:12:01 (dev-host-01) via eth0 subnet=10.72.14.0/24",
+    "<134>Nov 15 09:10:15 qip-ddi01.corp.internal named[3195]: client 10.72.14.21#50112 (git.corp.internal): query: git.corp.internal IN A + (10.72.0.53)",
+    "<134>Nov 15 09:11:04 qip-ddi01.corp.internal qip-dhcpd[3188]: DHCPREQUEST for 10.72.14.22 (10.72.0.10) from 00:0c:29:ab:12:02 (dev-host-02) via eth0 subnet=10.72.14.0/24",
+    "<134>Nov 15 09:11:38 qip-ddi01.corp.internal named[3195]: client 10.72.14.25#54920 (ci.partner.example): query: ci.partner.example IN AAAA +E (10.72.0.53)",
+    "<134>Nov 15 09:12:11 qip-ddi01.corp.internal qip-dhcpd[3188]: DHCPRELEASE of 10.72.14.19 from 00:0c:29:ab:12:03 (dev-host-03) via eth0",
+    "<134>Nov 15 09:13:05 qip-ddi01.corp.internal named[3195]: client 10.72.14.30#60214 (mail.corp.example): query: mail.corp.example IN MX + (10.72.0.53)",
+    "<134>Nov 15 09:13:44 qip-ddi01.corp.internal qip-dhcpd[3188]: DHCPNAK on 10.72.19.99 to 00:0c:29:ab:12:04 via eth0 subnet=10.72.14.0/24"
+  ]
+}

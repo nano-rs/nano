@@ -1,0 +1,23 @@
+{
+  "id": "csv_custom_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "CSV Custom IOC",
+  "description": "Google SecOps [CSV_CUSTOM_IOC] (CSV) — Google SecOps Custom IOC headered CSV indicator feed",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "indicator,indicator_type,threat_category,severity,confidence,first_seen,last_seen,source,description",
+    "192.0.2.149,IPV4,C2_SERVER,HIGH,90,2026-11-15T16:00:05Z,2026-11-15T20:00:05Z,Internal_CTI,\"Observed C2 beacon endpoint\"",
+    "invoice-download.bad.example,DOMAIN,PHISHING,HIGH,85,2026-11-16T16:05:18Z,2026-11-16T20:05:18Z,Internal_CTI,\"Lookalike corporate SSO domain\"",
+    "3652fd0129472ec4f22773e9d3cef70e0de53472a931f382b6d7f9c7aa432d77,SHA256,RANSOMWARE,CRITICAL,95,2026-11-17T16:10:31Z,2026-11-17T20:10:31Z,IR_Team,\"Encryptor payload hash from sandbox\"",
+    "https://api-dropper.bad.example/stage2.bin,URL,MALWARE_DELIVERY,HIGH,88,2026-11-18T16:15:44Z,2026-11-18T20:15:44Z,SOC_Hunting,\"Stage-2 loader download URI\"",
+    "192.0.2.162,IPV4,SCANNER,MEDIUM,70,2026-11-19T16:20:57Z,2026-11-19T20:20:57Z,Honeypot_Feed,\"Aggressive credential stuffing host\"",
+    "22984e981e2e95d0454f5dc619ceb354,MD5,TROJAN,HIGH,82,2026-11-15T16:25:11Z,2026-11-15T20:25:11Z,Partner_ISAC,\"Info-stealer DLL artifact\""
+  ]
+}

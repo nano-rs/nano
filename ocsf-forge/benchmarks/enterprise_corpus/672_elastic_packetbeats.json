@@ -1,0 +1,26 @@
+{
+  "id": "elastic_packetbeats",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Elastic Packet Beats",
+  "description": "Google SecOps [ELASTIC_PACKETBEATS] (SYSLOG + JSON , JSON) — Elastic Packetbeat ECS network flow JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    4002,
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"@timestamp\": \"2026-11-15T22:25:01.214Z\", \"agent\": {\"type\": \"packetbeat\", \"version\": \"8.15.2\"}, \"host\": {\"name\": \"sensor-dmz-01\"}, \"event\": {\"category\": [\"network\"], \"type\": [\"connection\", \"end\"], \"dataset\": \"network.flow\", \"outcome\": \"success\"}, \"source\": {\"ip\": \"10.20.1.14\", \"port\": 51204, \"bytes\": 1420, \"packets\": 12}, \"destination\": {\"ip\": \"198.51.100.45\", \"port\": 443, \"bytes\": 18420, \"packets\": 18}, \"network\": {\"transport\": \"tcp\", \"protocol\": \"tls\", \"bytes\": 19840}}",
+    "{\"@timestamp\": \"2026-11-15T22:25:29.214Z\", \"agent\": {\"type\": \"packetbeat\", \"version\": \"8.15.2\"}, \"host\": {\"name\": \"sensor-dmz-01\"}, \"event\": {\"category\": [\"network\"], \"type\": [\"connection\", \"end\"], \"dataset\": \"network.flow\", \"outcome\": \"success\"}, \"source\": {\"ip\": \"10.20.1.18\", \"port\": 59011, \"bytes\": 88, \"packets\": 1}, \"destination\": {\"ip\": \"10.10.0.53\", \"port\": 53, \"bytes\": 192, \"packets\": 1}, \"network\": {\"transport\": \"udp\", \"protocol\": \"dns\", \"bytes\": 280}}",
+    "{\"@timestamp\": \"2026-11-15T22:26:14.214Z\", \"agent\": {\"type\": \"packetbeat\", \"version\": \"8.15.2\"}, \"host\": {\"name\": \"sensor-dmz-01\"}, \"event\": {\"category\": [\"network\"], \"type\": [\"connection\", \"end\"], \"dataset\": \"network.flow\", \"outcome\": \"failure\"}, \"source\": {\"ip\": \"198.51.100.88\", \"port\": 49102, \"bytes\": 180, \"packets\": 3}, \"destination\": {\"ip\": \"10.20.1.10\", \"port\": 22, \"bytes\": 0, \"packets\": 0}, \"network\": {\"transport\": \"tcp\", \"protocol\": \"ssh\", \"bytes\": 180}}",
+    "{\"@timestamp\": \"2026-11-15T22:26:48.214Z\", \"agent\": {\"type\": \"packetbeat\", \"version\": \"8.15.2\"}, \"host\": {\"name\": \"sensor-dmz-01\"}, \"event\": {\"category\": [\"network\"], \"type\": [\"connection\", \"end\"], \"dataset\": \"network.flow\", \"outcome\": \"success\"}, \"source\": {\"ip\": \"10.20.2.15\", \"port\": 52811, \"bytes\": 2410, \"packets\": 14}, \"destination\": {\"ip\": \"10.20.5.10\", \"port\": 5432, \"bytes\": 48200, \"packets\": 32}, \"network\": {\"transport\": \"tcp\", \"protocol\": \"pgsql\", \"bytes\": 50610}}",
+    "{\"@timestamp\": \"2026-11-15T22:27:22.214Z\", \"agent\": {\"type\": \"packetbeat\", \"version\": \"8.15.2\"}, \"host\": {\"name\": \"sensor-dmz-01\"}, \"event\": {\"category\": [\"network\"], \"type\": [\"connection\", \"end\"], \"dataset\": \"network.flow\", \"outcome\": \"success\"}, \"source\": {\"ip\": \"10.20.1.14\", \"port\": 54120, \"bytes\": 840, \"packets\": 6}, \"destination\": {\"ip\": \"198.51.100.65\", \"port\": 80, \"bytes\": 9420, \"packets\": 10}, \"network\": {\"transport\": \"tcp\", \"protocol\": \"http\", \"bytes\": 10260}}",
+    "{\"@timestamp\": \"2026-11-15T22:28:08.214Z\", \"agent\": {\"type\": \"packetbeat\", \"version\": \"8.15.2\"}, \"host\": {\"name\": \"sensor-dmz-01\"}, \"event\": {\"category\": [\"network\"], \"type\": [\"connection\", \"end\"], \"dataset\": \"network.flow\", \"outcome\": \"success\"}, \"source\": {\"ip\": \"10.20.3.20\", \"port\": 60211, \"bytes\": 4120, \"packets\": 22}, \"destination\": {\"ip\": \"10.20.5.11\", \"port\": 6379, \"bytes\": 14280, \"packets\": 24}, \"network\": {\"transport\": \"tcp\", \"protocol\": \"redis\", \"bytes\": 18400}}",
+    "{\"@timestamp\": \"2026-11-15T22:28:45.214Z\", \"agent\": {\"type\": \"packetbeat\", \"version\": \"8.15.2\"}, \"host\": {\"name\": \"sensor-dmz-01\"}, \"event\": {\"category\": [\"network\"], \"type\": [\"connection\", \"end\"], \"dataset\": \"network.flow\", \"outcome\": \"failure\"}, \"source\": {\"ip\": \"10.20.4.12\", \"port\": 55410, \"bytes\": 512, \"packets\": 4}, \"destination\": {\"ip\": \"192.0.2.144\", \"port\": 4444, \"bytes\": 0, \"packets\": 0}, \"network\": {\"transport\": \"tcp\", \"protocol\": \"unknown\", \"bytes\": 512}}"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "xiting_xams",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "XAMS by Xiting",
+  "description": "Google SecOps [XITING_XAMS] (SYSLOG) — Xiting Authorizations Management Suite (XAMS) SAP security syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3005,
+    3001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:00:05 sap-xams01.corp.internal XAMS: 2026-11-15T08:00:05Z SID=PRD CLIENT=100 USER=FIN_ADMIN TCODE=SU01 SRC_IP=10.44.2.18 EVENT=CRITICAL_AUTH_CHANGE SEVERITY=HIGH MSG=\"Assigned role Z_SAP_ALL_TEMP to user FIN_AUDIT\"",
+    "<134>Nov 16 08:06:18 sap-xams01.corp.internal XAMS: 2026-11-16T08:06:18Z SID=PRD CLIENT=100 USER=BASIS_OPS TCODE=PFCG SRC_IP=10.50.2.14 EVENT=ROLE_MODIFIED SEVERITY=MEDIUM MSG=\"Added authorization object S_DEVELOP to Z_DEV_SUPPORT\"",
+    "<134>Nov 17 08:12:31 sap-xams01.corp.internal XAMS: 2026-11-17T08:12:31Z SID=PRD CLIENT=100 USER=SEC_AUDIT TCODE=SM20 SRC_IP=10.60.4.12 EVENT=AUDIT_LOG_EXPORT SEVERITY=LOW MSG=\"Exported SAP Security Audit Log window\"",
+    "<134>Nov 18 08:18:44 sap-xams01.corp.internal XAMS: 2026-11-18T08:18:44Z SID=QAS CLIENT=200 USER=DEV_LEAD TCODE=SE38 SRC_IP=10.64.9.31 EVENT=PROGRAM_EXECUTION SEVERITY=MEDIUM MSG=\"Executed sensitive report RSUSR003\"",
+    "<134>Nov 19 08:24:57 sap-xams01.corp.internal XAMS: 2026-11-19T08:24:57Z SID=PRD CLIENT=100 USER=BATCH_RFC TCODE=SM59 SRC_IP=10.70.4.19 EVENT=RFC_DEST_CHANGED SEVERITY=HIGH MSG=\"Modified trusted RFC destination EXT_PARTNER_GW\"",
+    "<134>Nov 15 08:30:11 sap-xams01.corp.internal XAMS: 2026-11-15T08:30:11Z SID=PRD CLIENT=100 USER=EXT_USER TCODE=LOGIN SRC_IP=10.75.6.27 EVENT=FAILED_LOGON SEVERITY=HIGH MSG=\"Multiple failed SAP GUI password attempts\"",
+    "<134>Nov 16 08:36:24 sap-xams01.corp.internal XAMS: 2026-11-16T08:36:24Z SID=PRD CLIENT=100 USER=BASIS_OPS TCODE=SCC4 SRC_IP=10.80.12.44 EVENT=CLIENT_OPENED SEVERITY=CRITICAL MSG=\"Changed production client 100 to modifiable\""
+  ]
+}

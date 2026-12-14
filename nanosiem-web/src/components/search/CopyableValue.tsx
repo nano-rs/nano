@@ -2,6 +2,7 @@
 
 import React, { useState, useCallback } from 'react';
 import { Copy, Check } from 'lucide-react';
+import { copyText } from '@/lib/clipboard';
 
 interface CopyableValueProps {
   /** The value to copy to clipboard */
@@ -21,9 +22,12 @@ export function CopyableValue({ value, onClick, className, children, truncate: s
 
   const handleCopy = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(value);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    void copyText(value).then((ok) => {
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1200);
+      }
+    });
   }, [value]);
 
   return (

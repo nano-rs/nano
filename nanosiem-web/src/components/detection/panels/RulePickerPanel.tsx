@@ -178,10 +178,10 @@ export function RulePickerPanel({ onLoadRule }: RulePickerPanelProps) {
 
   const severityColor = (severity: string | null) => {
     switch (severity) {
-      case 'critical': return 'text-red-400 bg-red-500/10 border-red-500/20';
-      case 'high': return 'text-orange-400 bg-orange-500/10 border-orange-500/20';
-      case 'medium': return 'text-yellow-400 bg-yellow-500/10 border-yellow-500/20';
-      case 'low': return 'text-blue-400 bg-blue-500/10 border-blue-500/20';
+      case 'critical': return 'text-red-700 dark:text-red-400 bg-red-500/10 border-red-500/20';
+      case 'high': return 'text-orange-700 dark:text-orange-400 bg-orange-500/10 border-orange-500/20';
+      case 'medium': return 'text-amber-700 dark:text-yellow-400 bg-yellow-500/10 border-yellow-500/20';
+      case 'low': return 'text-blue-700 dark:text-blue-400 bg-blue-500/10 border-blue-500/20';
       default: return 'text-muted-foreground bg-muted border-border';
     }
   };

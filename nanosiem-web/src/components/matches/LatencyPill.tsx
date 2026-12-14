@@ -25,12 +25,12 @@ export function LatencyPill({ latency, label, className }: LatencyPillProps) {
     return (
       <span
         className={cn(
-          'inline-flex items-center gap-1 h-[16px] px-1.5 rounded-sm font-mono text-[10px]',
+          'inline-flex items-center gap-1 h-[16px] leading-none px-1.5 rounded-sm font-mono text-[10px]',
           className,
         )}
         style={{ color: 'var(--muted-foreground)' }}
       >
-        <Timer className="w-3 h-3" strokeWidth={2} />
+        <Timer className="w-3 h-3 shrink-0" strokeWidth={2} />
         —
       </span>
     );
@@ -40,7 +40,7 @@ export function LatencyPill({ latency, label, className }: LatencyPillProps) {
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 h-[16px] px-1.5 rounded-sm font-mono text-[10px] font-medium tabular-nums',
+        'inline-flex items-center gap-1 h-[16px] leading-none px-1.5 rounded-sm font-mono text-[10px] font-medium tabular-nums',
         className,
       )}
       style={{
@@ -49,7 +49,7 @@ export function LatencyPill({ latency, label, className }: LatencyPillProps) {
       }}
       title={`Detection latency: ${latency.formatted}`}
     >
-      <Icon className="w-3 h-3" strokeWidth={2} />
+      <Icon className="w-3 h-3 shrink-0" strokeWidth={2} />
       {label && <span className="text-muted-foreground mr-0.5">lat</span>}
       {latency.formatted}
     </span>

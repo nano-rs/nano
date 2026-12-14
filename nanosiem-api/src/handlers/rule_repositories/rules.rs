@@ -181,6 +181,18 @@ pub async fn preview_import(
     let access = live_inventory_access(&auth, &scope);
 
     let service = get_rule_repo_service(&state)?;
+    if let Some(ref nano) = state.nano_ocsf {
+        if access.permits_live_data() {
+            let scoped_nano = nano.for_tenant(auth.explicit_tenant_id());
+            match super::load_nanostore_coverage_inventory(&scoped_nano, false).await {
+                Ok(inventory) => service.set_coverage_inventory(inventory).await,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to load nanostore coverage inventory for preview");
+                    service.set_coverage_inventory(std::collections::HashMap::new()).await;
+                }
+            }
+        }
+    }
     let preview = service.preview_import(*id, &path, &access).await?;
 
     Ok(Json(preview))
@@ -279,6 +291,10 @@ pub async fn import_rule(
             mv_gen,
         )
         .await?;
+
+    if state.nano_ocsf.is_some() {
+        state.spawn_nano_tier0_rules_sync();
+    }
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::RuleRepo, RULE_IMPORTED)

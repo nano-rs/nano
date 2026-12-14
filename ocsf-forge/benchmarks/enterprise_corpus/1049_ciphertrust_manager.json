@@ -1,0 +1,26 @@
+{
+  "id": "ciphertrust_manager",
+  "category": "gsec_w9_security_infra",
+  "vendor": "CipherTrust Manager",
+  "description": "Google SecOps [CIPHERTRUST_MANAGER] (SYSLOG + CEF + JSON, SYSLOG + JSON) — Thales CipherTrust Manager RFC5424 syslog-wrapped JSON key management logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    3002,
+    2006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-15T18:00:05Z ct-mgr01.corp.internal ciphertrust 4120 - - {\"timestamp\":\"2026-11-15T18:00:05Z\",\"service\":\"keymanager\",\"severity\":\"INFO\",\"user\":\"a.morgan\",\"clientIP\":\"10.22.5.14\",\"action\":\"CreateKey\",\"keyName\":\"prod-db-tde-2026\",\"algorithm\":\"AES256\",\"success\":true,\"domain\":\"root\"}",
+    "<134>1 2026-11-16T18:07:18Z ct-mgr01.corp.internal ciphertrust 4121 - - {\"timestamp\":\"2026-11-16T18:07:18Z\",\"service\":\"keymanager\",\"severity\":\"INFO\",\"user\":\"b.patel\",\"clientIP\":\"10.28.4.19\",\"action\":\"RotateKey\",\"keyName\":\"payments-kek-01\",\"algorithm\":\"AES256\",\"success\":true,\"domain\":\"root\"}",
+    "<134>1 2026-11-17T18:14:31Z ct-mgr01.corp.internal ciphertrust 4122 - - {\"timestamp\":\"2026-11-17T18:14:31Z\",\"service\":\"auth\",\"severity\":\"INFO\",\"user\":\"c.rivera\",\"clientIP\":\"10.30.1.22\",\"action\":\"Login\",\"keyName\":\"web-console\",\"algorithm\":\"JWT\",\"success\":true,\"domain\":\"root\"}",
+    "<134>1 2026-11-18T18:21:44Z ct-mgr01.corp.internal ciphertrust 4123 - - {\"timestamp\":\"2026-11-18T18:21:44Z\",\"service\":\"keymanager\",\"severity\":\"WARN\",\"user\":\"d.kim\",\"clientIP\":\"10.34.2.55\",\"action\":\"ExportKey\",\"keyName\":\"legacy-app-key\",\"algorithm\":\"RSA2048\",\"success\":false,\"domain\":\"root\"}",
+    "<134>1 2026-11-19T18:28:57Z ct-mgr01.corp.internal ciphertrust 4124 - - {\"timestamp\":\"2026-11-19T18:28:57Z\",\"service\":\"cte\",\"severity\":\"INFO\",\"user\":\"e.vance\",\"clientIP\":\"10.40.8.23\",\"action\":\"ApplyPolicy\",\"keyName\":\"guardpoint-pci-01\",\"algorithm\":\"AES256\",\"success\":true,\"domain\":\"root\"}",
+    "<134>1 2026-11-15T18:35:11Z ct-mgr01.corp.internal ciphertrust 4125 - - {\"timestamp\":\"2026-11-15T18:35:11Z\",\"service\":\"auth\",\"severity\":\"ERROR\",\"user\":\"f.okonkwo\",\"clientIP\":\"10.44.2.18\",\"action\":\"LoginFailed\",\"keyName\":\"rest-api\",\"algorithm\":\"PASSWORD\",\"success\":false,\"domain\":\"root\"}",
+    "<134>1 2026-11-16T18:42:24Z ct-mgr01.corp.internal ciphertrust 4126 - - {\"timestamp\":\"2026-11-16T18:42:24Z\",\"service\":\"keymanager\",\"severity\":\"WARN\",\"user\":\"g.chen\",\"clientIP\":\"10.50.2.14\",\"action\":\"DestroyKey\",\"keyName\":\"retired-staging-2024\",\"algorithm\":\"AES256\",\"success\":true,\"domain\":\"root\"}"
+  ]
+}

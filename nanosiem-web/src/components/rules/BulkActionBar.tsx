@@ -7,13 +7,16 @@ import { useLiftToasts } from '@/lib/toast-lift';
 
 interface BulkActionBarProps {
   count: number;
-  onEnable: () => void;
-  onDisable: () => void;
+  /** Omitted when the user can't change rule modes (detections:promote). */
+  onEnable?: () => void;
+  onDisable?: () => void;
   onTag?: () => void;
   onExport?: () => void;
-  onDelete: () => void;
+  /** Omitted when the user can't delete rules (detections:delete). */
+  onDelete?: () => void;
   onClear: () => void;
   disabled?: boolean;
+  ariaLabel?: string;
 }
 
 export function BulkActionBar({
@@ -25,20 +28,22 @@ export function BulkActionBar({
   onDelete,
   onClear,
   disabled,
+  ariaLabel = 'Bulk rule actions',
 }: BulkActionBarProps) {
   // NAN-5834: bottom-center toasts move above this bar while it is up.
   useLiftToasts();
   return (
     <div
       role="toolbar"
-      aria-label="Bulk rule actions"
+      aria-label={ariaLabel}
       className="absolute bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-1 rounded-lg border border-border bg-card shadow-[0_8px_24px_rgba(0,0,0,0.4)] px-2 py-1.5"
       style={{ animation: 'slideIn 0.18s ease' }}
     >
       <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums px-2">
         {count} selected
       </span>
-      <div className="w-px h-5 bg-border mx-1" />
+      {(onEnable || onDisable) && <div className="w-px h-5 bg-border mx-1" />}
+      {onEnable && (
       <button
         type="button"
         disabled={disabled}
@@ -48,6 +53,8 @@ export function BulkActionBar({
         <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={2} />
         Enable
       </button>
+      )}
+      {onDisable && (
       <button
         type="button"
         disabled={disabled}
@@ -57,6 +64,7 @@ export function BulkActionBar({
         <MinusCircle className="w-3.5 h-3.5" strokeWidth={2} />
         Disable
       </button>
+      )}
       {onTag && (
         <button
           type="button"
@@ -79,6 +87,8 @@ export function BulkActionBar({
           Export
         </button>
       )}
+      {onDelete && (
+      <>
       <div className="w-px h-5 bg-border mx-1" />
       <button
         type="button"
@@ -89,6 +99,8 @@ export function BulkActionBar({
         <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
         Delete
       </button>
+      </>
+      )}
       <button
         type="button"
         onClick={onClear}

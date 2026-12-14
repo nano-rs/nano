@@ -1,0 +1,22 @@
+{
+  "id": "envoy_json_access",
+  "category": "enterprise_blind30",
+  "vendor": "Envoy JSON Access",
+  "description": "Enterprise enterprise blind30 telemetry (JSON) for Envoy JSON Access [blind30]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"start_time\": \"2026-11-28T14:22:01.123Z\", \"method\": \"GET\", \"path\": \"/api/v2/items?limit=20\", \"protocol\": \"HTTP/1.1\", \"response_code\": 200, \"response_flags\": \"-\", \"bytes_received\": 256, \"bytes_sent\": 4821, \"duration\": 14, \"upstream_host\": \"10.20.9.10:8080\", \"downstream_remote_address\": \"203.0.113.10:51234\", \"authority\": \"api.example.com\", \"user_agent\": \"curl/8.7.1\", \"x_forwarded_for\": \"203.0.113.10\", \"request_id\": \"a1b2c3d4-0001\"}",
+    "{\"start_time\": \"2026-11-28T14:22:05.234Z\", \"method\": \"POST\", \"path\": \"/api/v2/orders\", \"protocol\": \"HTTP/2\", \"response_code\": 201, \"response_flags\": \"-\", \"bytes_received\": 1024, \"bytes_sent\": 512, \"duration\": 23, \"upstream_host\": \"10.20.9.11:8080\", \"downstream_remote_address\": \"203.0.113.44:44321\", \"authority\": \"api.example.com\", \"user_agent\": \"Mozilla/5.0\", \"x_forwarded_for\": \"203.0.113.44\", \"request_id\": \"a1b2c3d4-0002\"}",
+    "{\"start_time\": \"2026-11-28T14:22:10.345Z\", \"method\": \"GET\", \"path\": \"/admin/secrets\", \"protocol\": \"HTTP/1.1\", \"response_code\": 403, \"response_flags\": \"UAEX\", \"bytes_received\": 180, \"bytes_sent\": 92, \"duration\": 2, \"upstream_host\": \"-\", \"downstream_remote_address\": \"192.0.2.88:48811\", \"authority\": \"api.example.com\", \"user_agent\": \"python-requests/2.31.0\", \"x_forwarded_for\": \"192.0.2.88\", \"request_id\": \"a1b2c3d4-0003\"}",
+    "{\"start_time\": \"2026-11-28T14:22:15.456Z\", \"method\": \"DELETE\", \"path\": \"/api/v2/sessions/99\", \"protocol\": \"HTTP/2\", \"response_code\": 204, \"response_flags\": \"-\", \"bytes_received\": 120, \"bytes_sent\": 0, \"duration\": 8, \"upstream_host\": \"10.20.9.10:8080\", \"downstream_remote_address\": \"10.20.1.15:55901\", \"authority\": \"internal.example.com\", \"user_agent\": \"Go-http-client/2.0\", \"x_forwarded_for\": \"10.20.1.15\", \"request_id\": \"a1b2c3d4-0004\"}",
+    "{\"start_time\": \"2026-11-28T14:22:20.567Z\", \"method\": \"GET\", \"path\": \"/api/v2/reports\", \"protocol\": \"HTTP/1.1\", \"response_code\": 503, \"response_flags\": \"UF,URX\", \"bytes_received\": 210, \"bytes_sent\": 195, \"duration\": 5001, \"upstream_host\": \"10.20.9.12:8080\", \"downstream_remote_address\": \"203.0.113.99:39912\", \"authority\": \"api.example.com\", \"user_agent\": \"Mozilla/5.0\", \"x_forwarded_for\": \"203.0.113.99\", \"request_id\": \"a1b2c3d4-0005\"}",
+    "{\"start_time\": \"2026-11-28T14:22:25.678Z\", \"method\": \"PUT\", \"path\": \"/api/v2/profile\", \"protocol\": \"HTTP/2\", \"response_code\": 200, \"response_flags\": \"-\", \"bytes_received\": 640, \"bytes_sent\": 320, \"duration\": 19, \"upstream_host\": \"10.20.9.11:8080\", \"downstream_remote_address\": \"203.0.113.120:60112\", \"authority\": \"api.example.com\", \"user_agent\": \"okhttp/4.12.0\", \"x_forwarded_for\": \"203.0.113.120\", \"request_id\": \"a1b2c3d4-0006\"}"
+  ]
+}

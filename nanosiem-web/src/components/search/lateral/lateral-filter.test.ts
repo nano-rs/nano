@@ -16,7 +16,7 @@ describe('lateral pivots', () => {
     const ocsf = schemaFieldMap('ocsf');
     expect(lateralFilter(ocsf, lateralNodeKey('ip'), '10.0.0.1')).toBe('src_endpoint.ip=10.0.0.1');
     expect(rewriteLateralSeed('', 'user', 'bob smith', ocsf)).toBe(
-      '(actor.user.name="bob smith" OR user.name="bob smith") | lateral seed=user',
+      '(actor.user.name="bob smith" OR user.name="bob smith" OR actor.user.email_addr="bob smith" OR user.email_addr="bob smith" OR actor.user.uid="bob smith" OR user.uid="bob smith") | lateral seed=user',
     );
     expect(lateralFilter(ocsf, lateralNodeKey('host', 'destHost'), 'dc01')).toBe('dst_endpoint.hostname=dc01');
   });

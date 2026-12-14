@@ -1,0 +1,23 @@
+{
+  "id": "sap_netweaver_audit_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "SAP Netweaver",
+  "description": "Google SecOps [SAP_NETWEAVER] (JSON) — SAP NetWeaver Security Audit Log (SAL) transaction and logon JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01Z\",\"system_id\":\"PRD\",\"client\":\"100\",\"event_id\":\"AU1\",\"event_class\":\"LOGON\",\"severity\":\"INFO\",\"user\":\"ALICE\",\"terminal\":\"WKSTN-ALICE\",\"source_ip\":\"10.20.1.15\",\"transaction_code\":\"SU01\",\"program\":\"SAPMSUU0\",\"action\":\"User Maintenance\",\"message\":\"Dialog logon successful\",\"result\":\"Success\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:07Z\",\"system_id\":\"PRD\",\"client\":\"100\",\"event_id\":\"AU2\",\"event_class\":\"LOGON\",\"severity\":\"HIGH\",\"user\":\"BOB\",\"terminal\":\"WKSTN-BOB\",\"source_ip\":\"203.0.113.77\",\"transaction_code\":\"SESSION\",\"program\":\"SAPMSYST\",\"action\":\"Dialog Logon\",\"message\":\"Dialog logon failed due to invalid password\",\"result\":\"Failure\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:13Z\",\"system_id\":\"PRD\",\"client\":\"100\",\"event_id\":\"AU3\",\"event_class\":\"TRANSACTION\",\"severity\":\"MEDIUM\",\"user\":\"ADM_CAROL\",\"terminal\":\"JUMP-01\",\"source_ip\":\"10.20.0.45\",\"transaction_code\":\"PFCG\",\"program\":\"SAPLPRGN_TREE\",\"action\":\"Role Maintenance\",\"message\":\"Authorization profile SAP_ALL assigned\",\"result\":\"Success\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:19Z\",\"system_id\":\"PRD\",\"client\":\"100\",\"event_id\":\"AUK\",\"event_class\":\"RFC\",\"severity\":\"INFO\",\"user\":\"SVC_ERP\",\"terminal\":\"APP-02\",\"source_ip\":\"10.20.3.12\",\"transaction_code\":\"RFC\",\"program\":\"RFC_READ_TABLE\",\"action\":\"RFC Call\",\"message\":\"Successful RFC function call RFC_READ_TABLE\",\"result\":\"Success\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:25Z\",\"system_id\":\"PRD\",\"client\":\"100\",\"event_id\":\"AUC\",\"event_class\":\"USER_CHANGE\",\"severity\":\"HIGH\",\"user\":\"ADM_DAVE\",\"terminal\":\"JUMP-02\",\"source_ip\":\"10.20.0.42\",\"transaction_code\":\"SU01\",\"program\":\"SAPMSUU0\",\"action\":\"Create User\",\"message\":\"Created dialog user TEMP_AUDIT\",\"result\":\"Success\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:31Z\",\"system_id\":\"PRD\",\"client\":\"100\",\"event_id\":\"AUM\",\"event_class\":\"SYSTEM\",\"severity\":\"CRITICAL\",\"user\":\"EVE\",\"terminal\":\"WKSTN-EVE\",\"source_ip\":\"10.20.8.41\",\"transaction_code\":\"SM19\",\"program\":\"SAPMSM19\",\"action\":\"Audit Config Change\",\"message\":\"Unauthorized attempt to disable Security Audit Log\",\"result\":\"Denied\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:38Z\",\"system_id\":\"PRD\",\"client\":\"100\",\"event_id\":\"AU5\",\"event_class\":\"REPORT\",\"severity\":\"MEDIUM\",\"user\":\"FRANK\",\"terminal\":\"WKSTN-FRANK\",\"source_ip\":\"10.20.4.12\",\"transaction_code\":\"SE16N\",\"program\":\"SAPLSE16N\",\"action\":\"Table Display\",\"message\":\"Executed table download on USR02\",\"result\":\"Success\"}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "informix",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "IBM Informix",
+  "description": "Google SecOps [INFORMIX] (JSON + SYSLOG, SYSLOG + CSV) — IBM Informix database audit RFC 5424 syslog with JSON SQL and privilege payloads",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-19T06:05:14.210Z ifx-db01.corp.internal informix 4210 - - {\"timestamp\":\"2026-11-19T06:05:14.210Z\",\"server\":\"ol_prod_ifx01\",\"database\":\"core_banking\",\"event_code\":\"SLCT\",\"user\":\"app_ledger\",\"client_ip\":\"10.32.4.18\",\"session_id\":84120,\"table\":\"accounts_master\",\"status\":\"SUCCESS\",\"sql\":\"SELECT acct_id, balance FROM accounts_master WHERE region = 'EAST'\",\"rows\":124}",
+    "<134>1 2026-11-19T06:13:29.408Z ifx-db01.corp.internal informix 4210 - - {\"timestamp\":\"2026-11-19T06:13:29.408Z\",\"server\":\"ol_prod_ifx01\",\"database\":\"core_banking\",\"event_code\":\"UPDT\",\"user\":\"svc_settlement\",\"client_ip\":\"10.32.4.22\",\"session_id\":84121,\"table\":\"wire_transfers\",\"status\":\"SUCCESS\",\"sql\":\"UPDATE wire_transfers SET status = 'CLEARED' WHERE batch_id = 4412\",\"rows\":18}",
+    "<134>1 2026-11-19T06:22:05.814Z ifx-db01.corp.internal informix 4210 - - {\"timestamp\":\"2026-11-19T06:22:05.814Z\",\"server\":\"ol_prod_ifx01\",\"database\":\"core_banking\",\"event_code\":\"CRDB\",\"user\":\"informix_dba\",\"client_ip\":\"10.10.2.15\",\"session_id\":84122,\"table\":\"audit_archive_2026\",\"status\":\"SUCCESS\",\"sql\":\"CREATE TABLE audit_archive_2026 (evt_id SERIAL, payload LVARCHAR)\",\"rows\":0}",
+    "<134>1 2026-11-19T06:30:41.119Z ifx-db01.corp.internal informix 4210 - - {\"timestamp\":\"2026-11-19T06:30:41.119Z\",\"server\":\"ol_prod_ifx01\",\"database\":\"core_banking\",\"event_code\":\"GRDB\",\"user\":\"informix_dba\",\"client_ip\":\"10.10.2.15\",\"session_id\":84123,\"table\":\"accounts_master\",\"status\":\"SUCCESS\",\"sql\":\"GRANT SELECT ON accounts_master TO fin_auditor\",\"rows\":0}",
+    "<134>1 2026-11-19T06:39:18.602Z ifx-db01.corp.internal informix 4210 - - {\"timestamp\":\"2026-11-19T06:39:18.602Z\",\"server\":\"ol_prod_ifx01\",\"database\":\"core_banking\",\"event_code\":\"AUTH\",\"user\":\"unknown_etl\",\"client_ip\":\"10.22.5.88\",\"session_id\":84124,\"table\":\"sysmaster\",\"status\":\"FAILURE\",\"sql\":\"CONNECT TO core_banking USER unknown_etl\",\"rows\":0}",
+    "<134>1 2026-11-19T06:47:55.908Z ifx-db01.corp.internal informix 4210 - - {\"timestamp\":\"2026-11-19T06:47:55.908Z\",\"server\":\"ol_prod_ifx01\",\"database\":\"core_banking\",\"event_code\":\"DLRW\",\"user\":\"app_purge\",\"client_ip\":\"10.32.4.25\",\"session_id\":84125,\"table\":\"temp_staging\",\"status\":\"SUCCESS\",\"sql\":\"DELETE FROM temp_staging WHERE created_at < '2026-10-01'\",\"rows\":4812}",
+    "<134>1 2026-11-19T06:56:32.331Z ifx-db01.corp.internal informix 4210 - - {\"timestamp\":\"2026-11-19T06:56:32.331Z\",\"server\":\"ol_prod_ifx01\",\"database\":\"core_banking\",\"event_code\":\"DRTB\",\"user\":\"dev_temp\",\"client_ip\":\"10.20.8.41\",\"session_id\":84126,\"table\":\"customer_pii\",\"status\":\"DENIED\",\"sql\":\"DROP TABLE customer_pii\",\"rows\":0}"
+  ]
+}

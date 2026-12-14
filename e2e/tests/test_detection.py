@@ -39,7 +39,7 @@ def test_alerting_rule_creates_alert_live_rule_does_not(
     eventually(lambda: nano.rows(f'"{mark}"', limit=5), timeout=INGEST_VISIBLE, desc="event searchable")
     timeline.step("event searchable")
 
-    query = f'source_type="{src.route_key}" "{mark}"'
+    query = f'metadata.log_source="{src.route_key}" "{mark}"'
     alerting = _rule(nano, f"e2e alerting {mark}", query, "alerting")
     live = _rule(nano, f"e2e live {mark}", query, "live")
     rule_ids = [alerting["id"], live["id"]]

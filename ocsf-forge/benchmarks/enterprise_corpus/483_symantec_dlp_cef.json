@@ -1,0 +1,23 @@
+{
+  "id": "symantec_dlp_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Symantec DLP",
+  "description": "Google SecOps [SYMANTEC_DLP] (SYSLOG + CEF) — Symantec DLP Enforce policy incident alert SYSLOG+CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 dlp-enforce-01.corp.example.com CEF:0|Symantec|DLP|16.0|2001|DLP Policy Violation|8|rt=Nov 28 2026 14:22:01 src=10.20.2.21 suser=bob@example.com dst=198.51.100.90 duser=partner@example.net fname=customer_export.csv act=Blocked cs1=PCI-DSS Credit Card Numbers cs1Label=PolicyName cn1=42 cn1Label=MatchCount",
+    "<130>Nov 28 14:22:07 dlp-enforce-01.corp.example.com CEF:0|Symantec|DLP|16.0|2002|Endpoint USB Exfiltration Blocked|9|rt=Nov 28 2026 14:22:07 src=10.20.8.41 suser=CORP\\eve shost=WKSTN-EVE05 fname=source_archive.zip act=Blocked cs1=Proprietary Source Code cs1Label=PolicyName cn1=15 cn1Label=MatchCount",
+    "<132>Nov 28 14:22:13 dlp-enforce-01.corp.example.com CEF:0|Symantec|DLP|16.0|2003|HTTPS Upload Violation|8|rt=Nov 28 2026 14:22:13 src=10.20.1.18 suser=carol@example.com dst=203.0.113.88 fname=ssn_batch.xlsx act=Blocked cs1=US SSN Protection cs1Label=PolicyName cn1=88 cn1Label=MatchCount",
+    "<134>Nov 28 14:22:19 dlp-enforce-01.corp.example.com CEF:0|Symantec|DLP|16.0|2004|Cloud Storage Share Violation|6|rt=Nov 28 2026 14:22:19 src=10.20.1.15 suser=alice@example.com dst=198.51.100.55 fname=q4_forecast.pptx act=Quarantined cs1=Confidential Financial Data cs1Label=PolicyName cn1=7 cn1Label=MatchCount",
+    "<132>Nov 28 14:22:25 dlp-enforce-01.corp.example.com CEF:0|Symantec|DLP|16.0|2005|SMTP Attachment Quarantined|7|rt=Nov 28 2026 14:22:25 src=10.20.2.25 suser=dave@example.com dst=198.51.100.70 duser=vendor@example.org fname=patient_trial.pdf act=Quarantined cs1=HIPAA PHI Policy cs1Label=PolicyName cn1=31 cn1Label=MatchCount",
+    "<134>Nov 28 14:22:31 dlp-enforce-01.corp.example.com CEF:0|Symantec|DLP|16.0|2006|Endpoint Print Logged|4|rt=Nov 28 2026 14:22:31 src=10.20.4.12 suser=CORP\\frank shost=WKSTN-FRANK06 fname=contract_draft.docx act=Logged cs1=Legal Confidential cs1Label=PolicyName cn1=3 cn1Label=MatchCount",
+    "<130>Nov 28 14:22:38 dlp-enforce-01.corp.example.com CEF:0|Symantec|DLP|16.0|2007|API Key Leak Prevented|9|rt=Nov 28 2026 14:22:38 src=10.20.1.32 suser=grace@example.com dst=198.51.100.80 fname=terraform_vars.txt act=Blocked cs1=Secrets and Credentials cs1Label=PolicyName cn1=5 cn1Label=MatchCount"
+  ]
+}

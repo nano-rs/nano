@@ -1,0 +1,25 @@
+{
+  "id": "venafi_ztpki",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Venafi ZTPKI",
+  "description": "Google SecOps [VENAFI_ZTPKI] (SYSLOG , JSON , CSV) — Venafi Zero Touch PKI JSON certificate issuance, renewal, and policy logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T10:10:00Z\",\"event_id\":\"vzt-5001\",\"event_type\":\"CERTIFICATE_ISSUED\",\"actor\":\"alice@corp.example\",\"source_ip\":\"10.20.15.20\",\"ca_name\":\"Corp-Issuing-CA-01\",\"policy_zone\":\"Production-TLS\",\"common_name\":\"payments.corp.example\",\"sans\":[\"payments.corp.example\"],\"serial_number\":\"4F88A1B2C3D4E5F0\",\"key_algorithm\":\"ECDSA-P256\",\"validity_days\":90,\"status\":\"SUCCESS\"}",
+    "{\"timestamp\":\"2026-11-15T10:14:00Z\",\"event_id\":\"vzt-5002\",\"event_type\":\"CERTIFICATE_RENEWED\",\"actor\":\"bob@corp.example\",\"source_ip\":\"10.20.15.21\",\"ca_name\":\"Corp-Issuing-CA-01\",\"policy_zone\":\"Production-TLS\",\"common_name\":\"api.corp.example\",\"sans\":[\"api.corp.example\"],\"serial_number\":\"4F88A1B2C3D4E5F1\",\"key_algorithm\":\"ECDSA-P256\",\"validity_days\":90,\"status\":\"SUCCESS\"}",
+    "{\"timestamp\":\"2026-11-15T10:18:00Z\",\"event_id\":\"vzt-5003\",\"event_type\":\"CERTIFICATE_REVOKED\",\"actor\":\"carol@corp.example\",\"source_ip\":\"10.20.15.22\",\"ca_name\":\"Corp-Issuing-CA-01\",\"policy_zone\":\"Legacy-Apps\",\"common_name\":\"old-gw.corp.example\",\"sans\":[\"old-gw.corp.example\"],\"serial_number\":\"4F88A1B2C3D4E5F2\",\"key_algorithm\":\"RSA-2048\",\"validity_days\":0,\"status\":\"SUCCESS\"}",
+    "{\"timestamp\":\"2026-11-15T10:22:00Z\",\"event_id\":\"vzt-5004\",\"event_type\":\"POLICY_VIOLATION\",\"actor\":\"dave@corp.example\",\"source_ip\":\"10.20.15.23\",\"ca_name\":\"Corp-Issuing-CA-01\",\"policy_zone\":\"Production-TLS\",\"common_name\":\"test-weak.corp.example\",\"sans\":[\"test-weak.corp.example\"],\"serial_number\":\"4F88A1B2C3D4E5F3\",\"key_algorithm\":\"RSA-1024\",\"validity_days\":0,\"status\":\"DENIED\"}",
+    "{\"timestamp\":\"2026-11-15T10:26:00Z\",\"event_id\":\"vzt-5005\",\"event_type\":\"CERTIFICATE_ISSUED\",\"actor\":\"eve@corp.example\",\"source_ip\":\"10.20.15.24\",\"ca_name\":\"Corp-Issuing-CA-01\",\"policy_zone\":\"Internal-mTLS\",\"common_name\":\"svc-orders.corp.internal\",\"sans\":[\"svc-orders.corp.internal\"],\"serial_number\":\"4F88A1B2C3D4E5F4\",\"key_algorithm\":\"ECDSA-P384\",\"validity_days\":30,\"status\":\"SUCCESS\"}",
+    "{\"timestamp\":\"2026-11-15T10:30:00Z\",\"event_id\":\"vzt-5006\",\"event_type\":\"CSR_REJECTED\",\"actor\":\"frank@corp.example\",\"source_ip\":\"10.20.15.25\",\"ca_name\":\"Corp-Issuing-CA-01\",\"policy_zone\":\"External-Web\",\"common_name\":\"unapproved.other.example\",\"sans\":[\"unapproved.other.example\"],\"serial_number\":\"4F88A1B2C3D4E5F5\",\"key_algorithm\":\"RSA-2048\",\"validity_days\":0,\"status\":\"DENIED\"}",
+    "{\"timestamp\":\"2026-11-15T10:34:00Z\",\"event_id\":\"vzt-5007\",\"event_type\":\"CERTIFICATE_ISSUED\",\"actor\":\"grace@corp.example\",\"source_ip\":\"10.20.15.26\",\"ca_name\":\"Corp-Issuing-CA-01\",\"policy_zone\":\"Kubernetes-Mesh\",\"common_name\":\"ingress.corp.internal\",\"sans\":[\"ingress.corp.internal\"],\"serial_number\":\"4F88A1B2C3D4E5F6\",\"key_algorithm\":\"ECDSA-P256\",\"validity_days\":14,\"status\":\"SUCCESS\"}"
+  ]
+}

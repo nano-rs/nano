@@ -13,7 +13,7 @@ Every contributor must sign the [Individual Contributor License Agreement
 once via the GitHub OAuth flow, and you're set for all future PRs.
 
 **Why a CLA, not DCO?** nano is open-core: the engine is AGPL-3.0, the
-enterprise add-ons (Cases, pivt, meloD, risk) live in a separate proprietary
+enterprise add-ons (Cases, pivt, risk) live in a separate proprietary
 crate. To accept community patches into the engine and still ship the
 enterprise build, nano, LLC needs the right to sublicense your contribution.
 DCO grants too little; an ICLA is the smallest tool that does the job. The

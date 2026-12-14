@@ -1,0 +1,23 @@
+{
+  "id": "manageengine_adaudit_plus_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "ManageEngine ADAudit Plus",
+  "description": "Google SecOps [ADAUDIT_PLUS] (SYSLOG + CEF) — ManageEngine ADAudit Plus Active Directory logon and audit SYSLOG+CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 adaudit-01.corp.example.com CEF:0|ManageEngine|ADAudit Plus|7.2|4624|User Logon Success|3|rt=Nov 28 2026 14:22:01 src=10.20.1.15 dst=10.20.0.10 suser=alice sntdom=CORP dhost=DC01.corp.example.com cs1=Kerberos cs1Label=AuthPackage outcome=Success",
+    "<132>Nov 28 14:22:07 adaudit-01.corp.example.com CEF:0|ManageEngine|ADAudit Plus|7.2|4625|User Logon Failure|7|rt=Nov 28 2026 14:22:07 src=203.0.113.77 dst=10.20.0.10 suser=bob sntdom=CORP dhost=DC01.corp.example.com cs1=NTLM cs1Label=AuthPackage outcome=Failure",
+    "<132>Nov 28 14:22:13 adaudit-01.corp.example.com CEF:0|ManageEngine|ADAudit Plus|7.2|4740|User Account Locked Out|8|rt=Nov 28 2026 14:22:13 src=10.20.8.41 dst=10.20.0.10 suser=eve sntdom=CORP dhost=DC01.corp.example.com cs1=WKSTN-EVE05 cs1Label=CallerComputer outcome=Locked",
+    "<134>Nov 28 14:22:19 adaudit-01.corp.example.com CEF:0|ManageEngine|ADAudit Plus|7.2|4768|Kerberos TGT Requested|3|rt=Nov 28 2026 14:22:19 src=10.20.1.18 dst=10.20.0.11 suser=carol sntdom=CORP dhost=DC02.corp.example.com cs1=AES256 cs1Label=TicketEncryption outcome=Success",
+    "<134>Nov 28 14:22:25 adaudit-01.corp.example.com CEF:0|ManageEngine|ADAudit Plus|7.2|4769|Kerberos Service Ticket Requested|4|rt=Nov 28 2026 14:22:25 src=10.20.2.25 dst=10.20.0.11 suser=dave sntdom=CORP dhost=DC02.corp.example.com cs1=MSSQLSvc/sql-prod-01 cs1Label=ServiceName outcome=Success",
+    "<132>Nov 28 14:22:31 adaudit-01.corp.example.com CEF:0|ManageEngine|ADAudit Plus|7.2|4728|Member Added to Security Group|6|rt=Nov 28 2026 14:22:31 src=10.20.0.40 dst=10.20.0.10 suser=adm_alice sntdom=CORP dhost=DC01.corp.example.com cs1=Domain Admins cs1Label=GroupName outcome=Success",
+    "<134>Nov 28 14:22:38 adaudit-01.corp.example.com CEF:0|ManageEngine|ADAudit Plus|7.2|4634|User Logoff|2|rt=Nov 28 2026 14:22:38 src=10.20.1.32 dst=10.20.0.10 suser=grace sntdom=CORP dhost=DC01.corp.example.com cs1=Kerberos cs1Label=AuthPackage outcome=Success"
+  ]
+}

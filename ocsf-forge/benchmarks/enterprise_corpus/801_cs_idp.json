@@ -1,0 +1,25 @@
+{
+  "id": "cs_idp",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Crowdstrike Identity Protection Services",
+  "description": "Google SecOps [CS_IDP] (JSON) — CrowdStrike Falcon Identity Protection JSON detection and policy events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event\":{\"eventType\":\"IdentityDetection\",\"incidentId\":\"inc:corp:77101\",\"timestamp\":\"2026-11-15T09:00:00Z\",\"severity\":\"HIGH\",\"category\":\"CredentialAccess\",\"accounts\":[{\"primaryDisplayName\":\"Alice Rivera\",\"domain\":\"CORP\",\"samAccountName\":\"alice\"}],\"sourceEndpoint\":{\"hostName\":\"wkst-011.corp.internal\",\"ipAddresses\":[\"10.14.2.11\"]},\"targetEndpoint\":{\"hostName\":\"dc01.corp.internal\",\"ipAddresses\":[\"10.10.0.10\"]},\"protocol\":\"Kerberos\",\"action\":\"MFA_CHALLENGE\",\"result\":\"BLOCKED\"}}",
+    "{\"event\":{\"eventType\":\"IdentityDetection\",\"incidentId\":\"inc:corp:77102\",\"timestamp\":\"2026-11-15T09:03:00Z\",\"severity\":\"MEDIUM\",\"category\":\"LateralMovement\",\"accounts\":[{\"primaryDisplayName\":\"Bob Chen\",\"domain\":\"CORP\",\"samAccountName\":\"bob\"}],\"sourceEndpoint\":{\"hostName\":\"wkst-012.corp.internal\",\"ipAddresses\":[\"10.14.2.12\"]},\"targetEndpoint\":{\"hostName\":\"dc01.corp.internal\",\"ipAddresses\":[\"10.10.0.10\"]},\"protocol\":\"NTLM\",\"action\":\"ALERT\",\"result\":\"DETECTED\"}}",
+    "{\"event\":{\"eventType\":\"PolicyEnforcement\",\"incidentId\":\"inc:corp:77103\",\"timestamp\":\"2026-11-15T09:06:00Z\",\"severity\":\"LOW\",\"category\":\"Authentication\",\"accounts\":[{\"primaryDisplayName\":\"Carol Patel\",\"domain\":\"CORP\",\"samAccountName\":\"carol\"}],\"sourceEndpoint\":{\"hostName\":\"wkst-013.corp.internal\",\"ipAddresses\":[\"10.14.2.13\"]},\"targetEndpoint\":{\"hostName\":\"dc01.corp.internal\",\"ipAddresses\":[\"10.10.0.10\"]},\"protocol\":\"LDAP\",\"action\":\"ALLOW\",\"result\":\"ALLOWED\"}}",
+    "{\"event\":{\"eventType\":\"IdentityDetection\",\"incidentId\":\"inc:corp:77104\",\"timestamp\":\"2026-11-15T09:09:00Z\",\"severity\":\"HIGH\",\"category\":\"PrivilegeEscalation\",\"accounts\":[{\"primaryDisplayName\":\"Dave Kim\",\"domain\":\"CORP\",\"samAccountName\":\"dave\"}],\"sourceEndpoint\":{\"hostName\":\"wkst-014.corp.internal\",\"ipAddresses\":[\"10.14.2.14\"]},\"targetEndpoint\":{\"hostName\":\"dc01.corp.internal\",\"ipAddresses\":[\"10.10.0.10\"]},\"protocol\":\"Kerberos\",\"action\":\"BLOCK\",\"result\":\"BLOCKED\"}}",
+    "{\"event\":{\"eventType\":\"PolicyEnforcement\",\"incidentId\":\"inc:corp:77105\",\"timestamp\":\"2026-11-15T09:12:00Z\",\"severity\":\"MEDIUM\",\"category\":\"Authentication\",\"accounts\":[{\"primaryDisplayName\":\"Eve Morales\",\"domain\":\"CORP\",\"samAccountName\":\"eve\"}],\"sourceEndpoint\":{\"hostName\":\"wkst-015.corp.internal\",\"ipAddresses\":[\"10.14.2.15\"]},\"targetEndpoint\":{\"hostName\":\"dc01.corp.internal\",\"ipAddresses\":[\"10.10.0.10\"]},\"protocol\":\"RDP\",\"action\":\"MFA_CHALLENGE\",\"result\":\"APPROVED\"}}",
+    "{\"event\":{\"eventType\":\"IdentityDetection\",\"incidentId\":\"inc:corp:77106\",\"timestamp\":\"2026-11-15T09:15:00Z\",\"severity\":\"CRITICAL\",\"category\":\"CredentialAccess\",\"accounts\":[{\"primaryDisplayName\":\"Frank Okafor\",\"domain\":\"CORP\",\"samAccountName\":\"frank\"}],\"sourceEndpoint\":{\"hostName\":\"wkst-016.corp.internal\",\"ipAddresses\":[\"10.14.2.16\"]},\"targetEndpoint\":{\"hostName\":\"dc01.corp.internal\",\"ipAddresses\":[\"10.10.0.10\"]},\"protocol\":\"Kerberos\",\"action\":\"BLOCK\",\"result\":\"BLOCKED\"}}",
+    "{\"event\":{\"eventType\":\"PolicyEnforcement\",\"incidentId\":\"inc:corp:77107\",\"timestamp\":\"2026-11-15T09:18:00Z\",\"severity\":\"LOW\",\"category\":\"Authentication\",\"accounts\":[{\"primaryDisplayName\":\"Grace Lindqvist\",\"domain\":\"CORP\",\"samAccountName\":\"grace\"}],\"sourceEndpoint\":{\"hostName\":\"wkst-017.corp.internal\",\"ipAddresses\":[\"10.14.2.17\"]},\"targetEndpoint\":{\"hostName\":\"dc01.corp.internal\",\"ipAddresses\":[\"10.10.0.10\"]},\"protocol\":\"Kerberos\",\"action\":\"ALLOW\",\"result\":\"ALLOWED\"}}"
+  ]
+}

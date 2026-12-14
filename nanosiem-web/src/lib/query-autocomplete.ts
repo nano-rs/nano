@@ -5,12 +5,15 @@ import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { api } from '@/lib/api';
 import { PIPE_COMMANDS, EVAL_FUNCTIONS, COMMAND_PARAMS } from '@/lib/query-tokens';
 import {
+  CURATED_DATASET_FIELDS,
+  CURATED_OCSF_FIELDS,
   curatedFieldsFor,
   rankFieldSuggestions,
   type FieldSection,
   type FieldUsage,
   type RankableField,
 } from '@/lib/field-suggestion-ranking';
+import type { SearchDataset } from '@/lib/api/types';
 import { schemaField } from '@/lib/schema-fields';
 
 const OCSF_LOG_SOURCE_FIELD = schemaField('ocsf', 'logSource');
@@ -23,6 +26,8 @@ export interface AutocompleteOption {
   category?: string;
   /** Field suggestions only: which group the field belongs to (NAN-3812). */
   section?: FieldSection;
+  /** Field suggestions only: schema data type, for the `a` / `#` type glyph. */
+  dataType?: string;
 }
 
 interface AutocompleteResult {
@@ -154,20 +159,61 @@ export function invalidateFieldUsageCache(): void {
 
 const pipeCommands = PIPE_COMMANDS as readonly string[];
 
-// Common fields that should always be available for autocomplete (not always in UDM API)
-const commonQueryFields: AutocompleteOption[] = [
-  { value: 'sourcetype', description: 'Data source type', category: 'Source' },
-  { value: 'source_type', description: 'Data source type (alias)', category: 'Source' },
-  { value: 'source', description: 'Data source', category: 'Source' },
-  { value: 'src_ip', description: 'Source IP address', category: 'Network' },
-  { value: 'dest_ip', description: 'Destination IP address', category: 'Network' },
-  { value: 'user', description: 'Username', category: 'Identity' },
-  { value: 'hostname', description: 'Host name', category: 'Host' },
-  { value: 'process_name', description: 'Process name', category: 'Process' },
-  { value: 'command_line', description: 'Full command line (path + exe + args)', category: 'Process' },
-  { value: 'file_path', description: 'File path', category: 'File' },
-  { value: 'event_type', description: 'Event type', category: 'Event' },
+/** Legacy IOC columns removed in pure OCSF 1.10.0 nanostore. */
+const isLegacyIocColumn = (name: string): boolean => name.startsWith('ioc_');
+
+/** Filter & enrichment fields exposed by the `| prevalence` pipe command. */
+const PREVALENCE_FILTER_FIELDS: readonly RankableField[] = [
+  { value: 'hash_prevalence', description: 'Distinct host count for file hash', category: 'Prevalence', dataType: 'integer' },
+  { value: 'hash_first_seen', description: 'First-seen timestamp for file hash', category: 'Prevalence', dataType: 'timestamp' },
+  { value: 'domain_prevalence', description: 'Distinct host count for full domain', category: 'Prevalence', dataType: 'integer' },
+  { value: 'domain_first_seen', description: 'First-seen timestamp for full domain', category: 'Prevalence', dataType: 'timestamp' },
+  { value: 'registered_domain_prevalence', description: 'Distinct host count for eTLD+1 registered domain', category: 'Prevalence', dataType: 'integer' },
+  { value: 'registered_domain_first_seen', description: 'First-seen timestamp for eTLD+1 registered domain', category: 'Prevalence', dataType: 'timestamp' },
+  { value: 'ip_prevalence', description: 'Distinct host count for destination IP', category: 'Prevalence', dataType: 'integer' },
+  { value: 'ip_first_seen', description: 'First-seen timestamp for destination IP', category: 'Prevalence', dataType: 'timestamp' },
+  { value: 'src_ip_prevalence', description: 'Distinct host count for public source IP', category: 'Prevalence', dataType: 'integer' },
+  { value: 'src_ip_first_seen', description: 'First-seen timestamp for public source IP', category: 'Prevalence', dataType: 'timestamp' },
+  { value: 'web_src_ip_prevalence', description: 'Distinct host count for public web/HTTP client IP', category: 'Prevalence', dataType: 'integer' },
+  { value: 'web_src_ip_first_seen', description: 'First-seen timestamp for public web/HTTP client IP', category: 'Prevalence', dataType: 'timestamp' },
+  { value: 'process_prevalence', description: 'Distinct host count for process basename', category: 'Prevalence', dataType: 'integer' },
+  { value: 'process_first_seen', description: 'First-seen timestamp for process basename', category: 'Prevalence', dataType: 'timestamp' },
+  { value: 'parent_child_prevalence', description: 'Distinct host count for parent->child process pair', category: 'Prevalence', dataType: 'integer' },
+  { value: 'parent_child_first_seen', description: 'First-seen timestamp for parent->child process pair', category: 'Prevalence', dataType: 'timestamp' },
 ];
+
+/** Ingest-stamped scalar prevalence columns and metadata fields. */
+const PREVALENCE_SCALAR_FIELDS: readonly RankableField[] = [
+  { value: 'prevalence_min', description: 'Minimum prevalence host count across all tracked artifacts on row', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_file_hash', description: 'File/process hash host prevalence count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_domain', description: 'Full domain/hostname prevalence host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_registered_domain', description: 'eTLD+1 registered domain prevalence host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_dst_ip', description: 'Public destination IP prevalence host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_src_ip', description: 'Public source IP prevalence host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_web_src_ip', description: 'Public web/HTTP client IP prevalence host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_process_name', description: 'Process basename prevalence host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_parent_child', description: 'Parent->child process pair prevalence host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_host_count', description: 'Prevalence distinct host count', category: 'Prevalence', dataType: 'integer' },
+  { value: 'prevalence_rarity', description: 'Prevalence rarity classification', category: 'Prevalence', dataType: 'string' },
+  { value: 'prevalence_is_exact', description: 'Whether prevalence distinct-host count is exact vs HLL sketch', category: 'Prevalence', dataType: 'boolean' },
+];
+
+/** Default OCSF 1.10.0 fallback fields when /api/schema/fields is empty or unavailable. */
+const DEFAULT_OCSF_FIELD_INFOS: UdmFieldInfo[] = CURATED_OCSF_FIELDS.map((f) => ({
+  name: f.value,
+  column_name: f.value,
+  data_type: f.dataType ?? 'string',
+  category: f.category ?? 'Event',
+  description: f.description ?? '',
+}));
+
+// Active search dataset for dataset-aware field autocomplete (logs/spans/metrics/risk/signals)
+let _currentDataset: SearchDataset = 'logs';
+
+/** Set the active Search dataset so autocomplete prioritizes that dataset's fields. */
+export function setAutocompleteDataset(dataset?: SearchDataset) {
+  _currentDataset = dataset ?? 'logs';
+}
 
 // Field usage (recent + workspace-popular), refreshed at most once a minute.
 const FIELD_USAGE_TTL_MS = 60_000;
@@ -237,26 +283,9 @@ async function fetchSourceTypes(): Promise<string[]> {
   return sourceTypesFetchPromise;
 }
 
-/** Raw UDM field fetch (`/api/udm/fields`). UDM-only, but carries human-readable
- *  `description`s that `/api/schema/fields` does not. Used directly under the UDM
- *  profile (to keep suggestions byte-identical) and as the fallback when the
- *  profile-aware schema endpoint is unavailable. */
-async function fetchLegacyUdmFields(): Promise<UdmFieldInfo[]> {
-  return dataSource.getLegacyUdmFields();
-}
-
 /**
- * Field universe for nPL autocomplete, sourced from the profile-aware
- * `/api/schema/fields` endpoint the rest of the app uses (NAN-1241). Previously
- * this hit UDM-only `/api/udm/fields`, so under OCSF the promoted columns
- * (`src_endpoint.ip`, `class_uid`, …) were never suggested.
- *
- * - Schema `udm`: defer to `/api/udm/fields` so suggestions (incl. descriptions)
- *   stay byte-identical to the pre-OCSF behavior.
- * - Schema `ocsf` (or any non-UDM): map the schema response into the
- *   autocomplete shape (`name`/`column_name` = the schema column name; `type` →
- *   `data_type`; no description in the schema response).
- * - Schema endpoint unavailable / empty: fall back to `/api/udm/fields`.
+ * Field universe for nPL autocomplete, sourced from `/api/schema/fields`
+ * (pure OCSF 1.10.0 — zero UDM fallback and zero dead ClickHouse `ioc_*` columns).
  */
 async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
   if (udmFieldsCache) return udmFieldsCache;
@@ -265,24 +294,19 @@ async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
   udmFieldsFetchPromise = dataSource
     .getSchemaFields()
     .then(async (resp) => {
-      // UDM: keep the existing description-bearing source for byte-identical
-      // suggestions. Also covers an empty schema field set.
       if (!resp || resp.schema === 'udm' || !resp.fields?.length) {
-        return fetchLegacyUdmFields();
+        return [...DEFAULT_OCSF_FIELD_INFOS];
       }
-      const fields: UdmFieldInfo[] = resp.fields.map((f) => ({
-        name: f.name,
-        column_name: f.name,
-        data_type: f.type,
-        category: f.category,
-        description: '',
-      }));
-      // NAN-4903: `metadata.log_source` is the OCSF routing key, but it resolves
-      // to the operational `source_type` column rather than a promoted one, so
-      // the backend universe omits it. Without it the OCSF universe was never
-      // recognized (the ranking keys on it): the UDM common list (`src_ip`,
-      // `process_name`, …) buried the real columns and `metadata.` completed to
-      // nothing source-scoped.
+      const fields: UdmFieldInfo[] = resp.fields
+        .filter((f) => !isLegacyIocColumn(f.name))
+        .map((f) => ({
+          name: f.name,
+          column_name: f.name,
+          data_type: f.type,
+          category: f.category,
+          description: '',
+        }));
+      // Ensure `metadata.log_source` (OCSF routing key) is always present first.
       if (!fields.some((f) => f.name === OCSF_LOG_SOURCE_FIELD)) {
         fields.unshift({
           name: OCSF_LOG_SOURCE_FIELD,
@@ -292,25 +316,23 @@ async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
           description: 'Log source (routing key)',
         });
       }
-      // NAN-5326: `unmapped.` completed to nothing although the fields panel
-      // lists the spill keys. The spill inventory is a data scan, so it never
-      // blocks suggestions: it is merged into the cached universe when it lands.
+      // Merge `unmapped.*` spill keys asynchronously without blocking suggestions.
       void fetchUnmappedFields().then((extra) => {
         const known = new Set(fields.map((f) => f.name));
         for (const f of extra) {
-          if (!known.has(f.name)) fields.push(f);
+          if (!known.has(f.name) && !isLegacyIocColumn(f.name)) fields.push(f);
         }
       });
       return fields;
     })
-    .catch(() => fetchLegacyUdmFields())
+    .catch(() => [...DEFAULT_OCSF_FIELD_INFOS])
     .then((fields) => {
       udmFieldsCache = fields;
       return fields;
     })
     .catch(() => {
       udmFieldsFetchPromise = null;
-      return [] as UdmFieldInfo[];
+      return [...DEFAULT_OCSF_FIELD_INFOS];
     });
 
   return udmFieldsFetchPromise;
@@ -318,8 +340,8 @@ async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
 
 /**
  * Field suggestions for `partial`, grouped Recent → Popular → Common → rest
- * (NAN-3812). The universe is the schema fields plus fields seen in the current
- * results plus the common list; usage comes from `/api/me/field-usage`.
+ * (NAN-3812). Prioritizes canonical OCSF 1.10.0 fields for logs, or dataset-
+ * specific fields for Traces / Metrics / Risk / Signals.
  */
 async function rankedFieldOptions(
   partial: string,
@@ -327,33 +349,96 @@ async function rankedFieldOptions(
   udmFields: UdmFieldInfo[],
 ): Promise<AutocompleteOption[]> {
   const universe = new Map<string, RankableField>();
+  const nonLogDataset = _currentDataset !== 'logs' ? _currentDataset : null;
+
+  if (nonLogDataset) {
+    const datasetCurated = CURATED_DATASET_FIELDS[nonLogDataset];
+    for (const f of datasetCurated) {
+      universe.set(f.value, f);
+    }
+    for (const name of availableFields) {
+      if (!isLegacyIocColumn(name) && !universe.has(name)) {
+        universe.set(name, { value: name });
+      }
+    }
+    return rankFieldSuggestions({
+      partial,
+      universe,
+      universeComplete: true,
+      usage: null,
+      curated: datasetCurated,
+    });
+  }
+
   for (const f of udmFields) {
-    universe.set(f.name, { value: f.name, description: f.description || undefined, category: displayCategory(f.category) });
+    if (isLegacyIocColumn(f.name)) continue;
+    universe.set(f.name, {
+      value: f.name,
+      description: f.description || undefined,
+      category: displayCategory(f.category),
+      dataType: f.data_type || undefined,
+    });
   }
   for (const name of availableFields) {
-    if (!universe.has(name)) universe.set(name, { value: name });
+    if (!isLegacyIocColumn(name) && !universe.has(name)) {
+      universe.set(name, { value: name });
+    }
+  }
+  for (const f of PREVALENCE_SCALAR_FIELDS) {
+    if (!universe.has(f.value)) universe.set(f.value, f);
+  }
+  for (const f of PREVALENCE_FILTER_FIELDS) {
+    if (!universe.has(f.value)) universe.set(f.value, f);
   }
   const schemaKnown = universe.size > 0;
-  // The UDM common list (aliases like `sourcetype` the schema does not carry)
-  // joins the universe unless the schema is OCSF, where it would bury the real
-  // columns.
-  if (!universe.has(OCSF_LOG_SOURCE_FIELD)) {
-    for (const f of commonQueryFields) if (!universe.has(f.value)) universe.set(f.value, f);
-  }
   let usage: FieldUsage | null = null;
   try {
-    usage = await fetchFieldUsage();
+    const rawUsage = await fetchFieldUsage();
+    if (rawUsage) {
+      usage = {
+        recent: rawUsage.recent.filter((n) => !isLegacyIocColumn(n)),
+        popular: rawUsage.popular.filter((n) => !isLegacyIocColumn(n)),
+      };
+    }
   } catch {
     usage = null;
   }
-  const curated = curatedFieldsFor(schemaKnown ? universe : new Map(), commonQueryFields);
+  const curated = curatedFieldsFor(schemaKnown ? universe : new Map(), CURATED_OCSF_FIELDS);
   return rankFieldSuggestions({ partial, universe, universeComplete: schemaKnown, usage, curated });
 }
 
 /** Cursor sits where a new search term (field filter) may start, with nothing typed. */
+function isInsideQuotes(text: string): boolean {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+  }
+  return quote !== null;
+}
+
+function hasUnquotedPipe(text: string): boolean {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '|') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isEmptyFilterPosition(textBeforeCursor: string): boolean {
-  if (/\|[^|]*$/.test(textBeforeCursor)) return false; // inside a pipe command
-  if ((textBeforeCursor.match(/"/g) ?? []).length % 2 === 1) return false; // inside a string
+  if (hasUnquotedPipe(textBeforeCursor)) return false; // inside a pipe command
+  if (isInsideQuotes(textBeforeCursor)) return false; // inside a string
   return /(?:^|\s|\()$/.test(textBeforeCursor);
 }
 
@@ -456,8 +541,41 @@ export async function getQueryAutocompleteSuggestions(
     }
   }
 
+  // Dedicated `| prevalence` stage autocomplete: suggest all 16 *_prevalence / *_first_seen
+  // filter fields plus prevalence parameters (`enrich`, `window`).
+  const prevalenceStageMatch = textBeforeCursor.match(/\|\s*prevalence\s+(?:[^|]*?\s+)?([\w]*)$/i);
+  if (prevalenceStageMatch && !paramValueMatch && !/[=<>!~]\s*[\w]*$/.test(textBeforeCursor)) {
+    const partial = prevalenceStageMatch[1].toLowerCase();
+    if (partial.length >= 1 || opts.explicit) {
+      const prevFieldMatches = PREVALENCE_FILTER_FIELDS
+        .filter((f) => f.value.toLowerCase().startsWith(partial))
+        .map((f) => ({
+          value: f.value,
+          description: f.description,
+          category: f.category,
+          dataType: f.dataType,
+        }));
+      const prevParamMatches = (['enrich', 'window'] as const)
+        .filter((p) => p.startsWith(partial) && p !== partial)
+        .map((p) => ({
+          value: p,
+          description:
+            p === 'enrich'
+              ? 'Enrich events with prevalence metadata (true/false)'
+              : 'Prevalence baseline window (24h/7d/30d)',
+        }));
+      const combined = [...prevFieldMatches, ...prevParamMatches];
+      if (combined.length > 0) {
+        return {
+          options: combined,
+          context: prevFieldMatches.length > 0 ? 'field' : 'parameter',
+        };
+      }
+    }
+  }
+
   // Check for command parameter name context for param-heavy commands
-  const paramCmdMatch = textBeforeCursor.match(/\|\s*(?:anomaly|prevalence|risk|transaction|sequence|funnel|tree|ai|sample|lookup|inputlookup|bin|fillnull|rex|resolve_identity|timechart|streamstats|eventstats)\s+.*?(\w+)$/i);
+  const paramCmdMatch = textBeforeCursor.match(/\|\s*(?:anomaly|baseline|prevalence|risk|services|service|trace|metric|retro|transaction|sequence|funnel|tree|ai|sample|lookup|inputlookup|bin|fillnull|rex|resolve_identity|timechart|streamstats|eventstats)\s+.*?(\w+)$/i);
   if (paramCmdMatch && !paramValueMatch) {
     const partial = paramCmdMatch[1].toLowerCase();
     const params = COMMAND_PARAMS as readonly string[];
@@ -508,7 +626,6 @@ export async function getQueryAutocompleteSuggestions(
     /\|\s*sort\s+[-+]?[\w.]*$/i,
     /\|\s*timechart\s+.*\bby\s+[\w.]*$/i,
     /\|\s*where\s+[\w.]*$/i,
-    /\|\s*eval\s+\w+\s*=\s*[\w.]*$/i,
     /\|\s*dedup\s+[\w.,\s]*$/i,
     /\|\s*top\s+[\w.,\s]*$/i,
     /\|\s*rare\s+[\w.,\s]*$/i,
@@ -547,20 +664,47 @@ export async function getQueryAutocompleteSuggestions(
     }
   }
   
-  // Check for filter condition context - typing a field name for a new condition
-  // Matches: start of query (after ---), start of line, after AND/OR, after quotes, after parentheses
-  const filterConditionMatch = textBeforeCursor.match(/(?:^|---\s*|\n\s*|AND\s+|OR\s+|"\s+|'\s+|\)\s+)([\w.]+)$/i);
-  const isTypingFieldName = filterConditionMatch && filterConditionMatch[1].length >= 1;
-  
-  if (isTypingFieldName && !isInFieldContext) {
-    const partial = filterConditionMatch[1].toLowerCase();
-
-    const fieldOptions = await rankedFieldOptions(partial, availableFields, udmFields);
-    if (fieldOptions.length > 0) {
-      return { options: fieldOptions, context: 'field' };
+  // Check for `| eval <var> = <rhs>` context — merge eval functions and field
+  // suggestions so neither shadows the other (even on 1-character prefixes).
+  const evalRhsMatch = textBeforeCursor.match(/\|\s*eval\s+\w+\s*=\s*([\w.]*)$/i);
+  if (evalRhsMatch) {
+    const partial = evalRhsMatch[1].toLowerCase();
+    const evalFuncs = (EVAL_FUNCTIONS as readonly string[])
+      .filter(func => func.toLowerCase().startsWith(partial))
+      .map(m => ({ value: m, description: 'Eval function' }));
+    const fieldOptions =
+      partial.length >= 2 || partial.includes('.')
+        ? await rankedFieldOptions(partial, availableFields, udmFields)
+        : [];
+    const seen = new Set(evalFuncs.map(o => o.value));
+    const merged = [...evalFuncs, ...fieldOptions.filter(o => !seen.has(o.value))];
+    if (merged.length > 0) {
+      return {
+        options: merged,
+        context: evalFuncs.length > 0 ? 'function' : 'field',
+      };
     }
   }
-  
+
+  // Check for filter condition context — typing a field name at the start of
+  // the query or after any space-separated filter (quoted or unquoted), while
+  // outside quotes, before any pipe, and NOT immediately after an operator
+  // (`=`, `!=`, `<`, `>`, `<=`, `>=`, `~`).
+  if (!isInFieldContext && !isInsideQuotes(textBeforeCursor) && !hasUnquotedPipe(textBeforeCursor)) {
+    const filterConditionMatch = textBeforeCursor.match(/(?:^|---\s*|[\s(])([\w.]+)$/);
+    if (filterConditionMatch && filterConditionMatch[1].length >= 1) {
+      const token = filterConditionMatch[1];
+      const prefix = textBeforeCursor.slice(0, textBeforeCursor.length - token.length).trimEnd();
+      if (!/[=<>~]$/.test(prefix)) {
+        const partial = token.toLowerCase();
+        const fieldOptions = await rankedFieldOptions(partial, availableFields, udmFields);
+        if (fieldOptions.length > 0) {
+          return { options: fieldOptions, context: 'field' };
+        }
+      }
+    }
+  }
+
   if (isInFieldContext) {
     const lastWord = textBeforeCursor.match(/[\w.]*$/)?.[0] || '';
     const partial = lastWord.toLowerCase();
@@ -575,22 +719,7 @@ export async function getQueryAutocompleteSuggestions(
       return { options: fieldOptions, context: 'field' };
     }
   }
-  
-  // Check for eval function context
-  const evalFunctionMatch = textBeforeCursor.match(/\|\s*eval\s+\w+\s*=\s*(\w*)$/i);
-  if (evalFunctionMatch) {
-    const partial = evalFunctionMatch[1].toLowerCase();
-    const evalFuncs = EVAL_FUNCTIONS as readonly string[];
-    const matches = evalFuncs.filter(func => func.toLowerCase().startsWith(partial));
 
-    if (matches.length > 0) {
-      return {
-        options: matches.map(m => ({ value: m })),
-        context: 'function',
-      };
-    }
-  }
-  
   return {
     options: [],
     context: null,

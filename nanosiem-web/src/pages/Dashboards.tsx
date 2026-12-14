@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -322,7 +323,7 @@ export function Dashboards() {
   const { toast } = useToast();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { hasPermission } = useAuth();
+  const { hasPermission, user } = useAuth();
 
   useDocumentTitle('Dashboards');
 
@@ -358,7 +359,11 @@ export function Dashboards() {
   const { capabilities } = useCapabilities();
   const canGenerate =
     canCreate && capabilities.melod && hasPermission('melod:dashboard') && hasPermission('search:execute');
-  const canDelete = hasPermission('dashboards:delete');
+  // The server deletes only the owner's dashboards (admins: any), so the
+  // action shows only where it can succeed.
+  const isAdmin = hasPermission('settings:system');
+  const canDeleteDashboard = (d: DashboardSummary) =>
+    hasPermission('dashboards:delete') && (isAdmin || (!!user?.id && d.owner_id === user.id));
 
   const [searchQuery, setSearchQuery] = useState('');
   const [density, setDensity] = useViewPreference<Density>('dashboards', 'gallery');
@@ -515,10 +520,11 @@ export function Dashboards() {
     }
   };
 
+  // A failed list has an unknown count, not zero.
   const counts = useMemo(() => ({
-    my: myQuery.data?.length ?? 0,
-    all: allQuery.data?.length ?? 0,
-  }), [myQuery.data, allQuery.data]);
+    my: myQuery.error ? '—' : myQuery.data?.length ?? 0,
+    all: allQuery.error ? '—' : allQuery.data?.length ?? 0,
+  }), [myQuery.data, allQuery.data, myQuery.error, allQuery.error]);
 
   // NAN-5595: pivt knows which dashboards the analyst is browsing (context
   // only; opening one is a link, generating one is `@dashboard`).
@@ -687,6 +693,8 @@ export function Dashboards() {
         <div className="flex items-center justify-center py-16">
           <LoadingIcon className="w-6 h-6 text-primary" />
         </div>
+      ) : activeQuery.error ? (
+        <LoadErrorBanner what="dashboards" error={activeQuery.error} onRetry={refetch} />
       ) : filteredDashboards.length === 0 ? (
         <EmptyState
           searching={!!searchQuery}
@@ -706,7 +714,7 @@ export function Dashboards() {
                 d={d}
                 density="gallery"
                 onDelete={() => confirmDelete(d)}
-                canDelete={canDelete}
+                canDelete={canDeleteDashboard(d)}
               />
             ))}
           </div>
@@ -722,7 +730,7 @@ export function Dashboards() {
                 d={d}
                 density="list"
                 onDelete={() => confirmDelete(d)}
-                canDelete={canDelete}
+                canDelete={canDeleteDashboard(d)}
               />
             ))}
           </div>

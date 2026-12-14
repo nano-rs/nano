@@ -205,12 +205,17 @@ pub fn connect_statuses(
         .filter(|source| source.kind != "enrichment")
         .map(|source| {
             let key = source_route_key(source);
-            let seen = by_key.get(key.to_lowercase().as_str()).copied();
+            // A source with several match values receives events under every
+            // one of them: sum across all its claimed keys, not just the first.
+            let seen: Vec<&SourceActivity> = claimed_route_keys(std::slice::from_ref(source))
+                .iter()
+                .filter_map(|k| by_key.get(k.as_str()).copied())
+                .collect();
             let bound: Vec<&IngestToken> = tokens
                 .iter()
                 .filter(|t| t.state == "active" && t.source_id == Some(source.id))
                 .collect();
-            let events_24h = seen.map_or(0, |a| a.events_24h);
+            let events_24h = seen.iter().map(|a| a.events_24h).sum();
             LogSourceConnectStatus {
                 source_id: source.id,
                 state: connect_state(source.enabled, source.deployed, events_24h),
@@ -218,8 +223,8 @@ pub fn connect_statuses(
                 lifecycle_status: source.lifecycle_status.clone(),
                 push_capable: is_push_capable(&source.source_type),
                 events_24h,
-                first_seen: seen.and_then(|a| a.first_seen),
-                last_seen: seen.and_then(|a| a.last_seen),
+                first_seen: seen.iter().filter_map(|a| a.first_seen).min(),
+                last_seen: seen.iter().filter_map(|a| a.last_seen).max(),
                 active_tokens: bound.len() as u32,
                 token_last_used_at: bound.iter().filter_map(|t| t.last_used_at).max(),
                 route_key: key,

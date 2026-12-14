@@ -1,0 +1,24 @@
+{
+  "id": "csg_citrix_rx",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Citrix Receiver",
+  "description": "Google SecOps [CSG_CITRIX_RX] (CSV) — Citrix Receiver / Secure Gateway session CSV logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002,
+    4014
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp,username,client_ip,server_ip,application,action,session_id,client_version,status",
+    "2026-11-15T14:50:01Z,jdoe,198.51.100.22,10.20.6.10,ERP-Desktop,CONNECT,csg-40101,24.5.0,SUCCESS",
+    "2026-11-15T14:50:29Z,alvarez,198.51.100.34,10.20.6.11,Billing-App,CONNECT,csg-40102,24.5.0,SUCCESS",
+    "2026-11-15T14:51:14Z,badactor,198.51.100.91,10.20.6.10,Portal,AUTH_FAIL,csg-40103,23.9.0,DENIED",
+    "2026-11-15T14:51:48Z,mchen,203.0.113.45,10.20.6.12,Dev-Workstation,CONNECT,csg-40104,24.5.0,SUCCESS",
+    "2026-11-15T14:52:22Z,jdoe,198.51.100.22,10.20.6.10,ERP-Desktop,DISCONNECT,csg-40101,24.5.0,CLOSED",
+    "2026-11-15T14:53:08Z,ekim,192.0.2.64,10.20.6.11,Analytics-BI,CONNECT,csg-40105,24.5.0,SUCCESS"
+  ]
+}

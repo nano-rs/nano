@@ -82,7 +82,7 @@ const ORIG_TIME_WINDOWED: &str = r#"
                   -- Cleared-entity boundary: for a cleared entity keep only
                   -- post-clear findings (ts > its boundary); everything else
                   -- falls through indexOf=0 -> arrayElement(_,0)=0 -> ts>0. (R4)
-                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, __RISK_ENTITY__))
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))
             ),
             aggregated AS (
                 SELECT
@@ -153,7 +153,7 @@ const ORIG_OVERVIEW: &str = r#"
                   AND __RISK_ENTITY__ != ''
                   AND __RISK_ENTITY__ != 'unknown'
                   AND toUnixTimestamp64Micro(timestamp) >= ?
-                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, __RISK_ENTITY__))
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))
             ),
             aggregated AS (
                 SELECT
@@ -198,8 +198,9 @@ const ORIG_CONTRIBUTIONS: &str = r#"
                     ) as decay_factor
                 FROM __LOGS_TBL__
                 WHERE source_type = 'findings'
-                  AND __RISK_ENTITY__ IN ?
+                  AND lower(__RISK_ENTITY__) IN ?
                   AND toUnixTimestamp64Micro(timestamp) >= ?
+                  AND toUnixTimestamp64Micro(timestamp) > arrayElement(?, indexOf(?, lower(__RISK_ENTITY__)))
             )
             SELECT
                 rule_id,
@@ -384,6 +385,7 @@ fn contributions_sql_is_token_identical_to_pre_refactor_query() {
             &source,
             fixed_now(),
             &decay_config(),
+            &ClearedBoundaries::from_map(&HashMap::new()),
             &["a".to_string(), "b".to_string()],
         );
         let expected = substitute_original(ORIG_CONTRIBUTIONS, ocsf, table);
@@ -513,7 +515,7 @@ fn every_restricted_risk_builder_emits_one_origin_guard_and_matching_bind() {
             &cleared,
             RiskTimeWindow::Last7Days,
         ),
-        rule_contributions_query(&source, fixed_now(), &decay_config(), &entities),
+        rule_contributions_query(&source, fixed_now(), &decay_config(), &cleared, &entities),
         risk_dataset_base_query(&source, fixed_now(), &decay_config(), &cleared),
     ];
     let expected_scope_bind = RiskSqlBind::StrList(vec![
@@ -861,7 +863,7 @@ fn dossier_query_restricts_to_entity_set_and_ranks_by_decayed_7d() {
         &cleared,
         &entities,
     );
-    assert!(q.sql.contains("AND risk_entity IN ?"), "{}", q.sql);
+    assert!(q.sql.contains("AND lower(risk_entity) IN ?"), "{}", q.sql);
     assert!(
         q.sql
             .contains("ORDER BY decayed_score_7d DESC\n            LIMIT 1"),
@@ -870,7 +872,7 @@ fn dossier_query_restricts_to_entity_set_and_ranks_by_decayed_7d() {
     );
     let mut expected = expected_decay_binds();
     expected.extend([
-        RiskSqlBind::StrList(entities.clone()), // entity IN ?
+        RiskSqlBind::StrList(entities.clone()), // lower(entity) IN ? (already lowercase)
         RiskSqlBind::I64(c7d),
         RiskSqlBind::I64List(vec![cleared_micros, 0]),
         RiskSqlBind::StrList(vec!["john.doe".into(), String::new()]),
@@ -1082,17 +1084,22 @@ fn overview_bind_order_matches_pre_refactor_chain() {
 #[test]
 fn contributions_bind_order_matches_pre_refactor_chain() {
     let (c24, _c3d, _c5d, c7d) = fixed_cutoffs();
+    let (cleared, cleared_micros) = one_cleared_entity();
     let query = rule_contributions_query(
         &RiskFindingsSource::new(false, "logs"),
         fixed_now(),
         &decay_config(),
-        &["a".to_string(), "b".to_string()],
+        &cleared,
+        &["A".to_string(), "b".to_string(), "a".to_string()],
     );
 
     let mut expected = expected_decay_binds();
     expected.extend([
-        RiskSqlBind::StrList(vec!["a".into(), "b".into()]), // WHERE entity IN ?
-        RiskSqlBind::I64(c7d),                              // main WHERE timestamp >= ?
+        // WHERE lower(entity) IN ? -- lowered + de-duplicated (NAN-6140)
+        RiskSqlBind::StrList(vec!["a".into(), "b".into()]),
+        RiskSqlBind::I64(c7d), // main WHERE timestamp >= ?
+        RiskSqlBind::I64List(vec![cleared_micros, 0]), // cleared boundary
+        RiskSqlBind::StrList(vec!["john.doe".into(), String::new()]),
         RiskSqlBind::I64(c24),                              // countIf fires_24h
         RiskSqlBind::I64(c24),                              // sumIf 24h decayed
     ]);
@@ -1510,7 +1517,7 @@ fn ocsf_risk_reads_never_serialize_whole_unmapped_object() {
             &cleared,
             RiskTimeWindow::Last7Days,
         ),
-        rule_contributions_query(&source, fixed_now(), &decay_config(), &["a".to_string()]),
+        rule_contributions_query(&source, fixed_now(), &decay_config(), &cleared, &["a".to_string()]),
         risk_dataset_base_query(&source, fixed_now(), &decay_config(), &cleared),
     ];
     for q in &queries {
@@ -1776,4 +1783,90 @@ fn entity_snapshot_query_shares_the_leaderboard_prefix_and_binds_in_order() {
             snapshot.sql
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Case-insensitive entity matching (NAN-6140)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cleared_boundaries_fold_case_and_keep_latest_clear() {
+    let older = Utc.with_ymd_and_hms(2026, 7, 8, 9, 0, 0).unwrap();
+    let newer = Utc.with_ymd_and_hms(2026, 7, 8, 10, 0, 0).unwrap();
+    let mut map = HashMap::new();
+    map.insert("JSmith".to_string(), older);
+    map.insert("jsmith".to_string(), newer);
+    map.insert("WEB-01".to_string(), older);
+    let bounds = ClearedBoundaries::from_map(&map);
+    let pairs: HashMap<&str, i64> = bounds
+        .entities()
+        .iter()
+        .map(String::as_str)
+        .zip(bounds.boundaries_micros().iter().copied())
+        .collect();
+    assert_eq!(pairs.len(), 3, "two folded keys + sentinel: {pairs:?}");
+    assert_eq!(pairs["jsmith"], newer.timestamp_micros());
+    assert_eq!(pairs["web-01"], older.timestamp_micros());
+    assert_eq!(pairs[""], 0);
+    assert_eq!(bounds.entities().last().map(String::as_str), Some(""));
+}
+
+#[test]
+fn cleared_boundary_lookup_lowers_the_stored_entity() {
+    let source = RiskFindingsSource::new(false, "logs");
+    let (cleared, _) = one_cleared_entity();
+    for q in [
+        entity_scores_query(
+            &source,
+            fixed_now(),
+            &decay_config(),
+            &cleared,
+            EntityScoreSelection::MinScores {
+                min_score_24h: 0,
+                min_score_7d: 0,
+                limit: 10,
+            },
+        ),
+        rule_contributions_query(&source, fixed_now(), &decay_config(), &cleared, &["X".into()]),
+    ] {
+        assert!(
+            q.sql.contains("arrayElement(?, indexOf(?, lower(risk_entity)))"),
+            "{}",
+            q.sql
+        );
+        assert!(!q.sql.contains("indexOf(?, risk_entity)"), "{}", q.sql);
+    }
+}
+
+#[test]
+fn contributions_apply_the_cleared_boundary() {
+    let (cleared, cleared_micros) = one_cleared_entity();
+    let q = rule_contributions_query(
+        &RiskFindingsSource::new(true, "ocsf_logs"),
+        fixed_now(),
+        &decay_config(),
+        &cleared,
+        &["John.Doe".to_string()],
+    );
+    assert!(q.sql.contains(") IN ?"), "{}", q.sql);
+    assert!(q.binds.contains(&RiskSqlBind::StrList(vec!["john.doe".into()])));
+    assert!(q.binds.contains(&RiskSqlBind::I64List(vec![cleared_micros, 0])));
+    assert_placeholder_bind_parity(&q);
+}
+
+#[test]
+fn cleared_at_for_matches_case_insensitively() {
+    use super::{cleared_at_for, normalize_cleared_map, risk_entity_key};
+    let t = Utc.with_ymd_and_hms(2026, 7, 8, 9, 0, 0).unwrap();
+    let mut raw = HashMap::new();
+    raw.insert("Alice".to_string(), t);
+    // Verbatim map: exact hit only.
+    assert_eq!(cleared_at_for(&raw, "Alice"), Some(&t));
+    // Normalized map: any case.
+    let norm = normalize_cleared_map(&raw);
+    assert_eq!(cleared_at_for(&norm, "ALICE"), Some(&t));
+    assert_eq!(cleared_at_for(&norm, "alice"), Some(&t));
+    assert_eq!(cleared_at_for(&norm, "bob"), None);
+    // ASCII-only fold, like ClickHouse lower().
+    assert_eq!(risk_entity_key("ÄBC"), "Äbc");
 }

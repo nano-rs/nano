@@ -110,3 +110,7 @@ config/vector/dynamic/ingest-tokens/
 
 # Stray build/test logs at the repo root (NAN-5656)
 /entlibe
+
+# Local live benchmark runs & soak test output
+ocsf-forge/benchmarks/results/live_*.json
+/soak-artifacts/

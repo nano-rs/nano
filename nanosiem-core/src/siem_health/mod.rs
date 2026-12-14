@@ -42,6 +42,7 @@ pub mod repository;
 pub mod upgrade_transients;
 pub mod scheduler;
 pub mod shard_skew;
+pub mod source_baseline;
 // NAN-5839: a log source whose clock looks a whole timezone off.
 pub mod source_clock_skew;
 pub mod suppressions_repository;

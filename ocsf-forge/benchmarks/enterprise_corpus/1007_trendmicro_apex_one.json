@@ -1,0 +1,25 @@
+{
+  "id": "trendmicro_apex_one",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Trend Micro Apex one",
+  "description": "Google SecOps [TRENDMICRO_APEX_ONE] (SYSLOG + KV) — Trend Micro Apex One syslog key-value behavior monitoring, ML, and ransomware protection alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 15 16:05:22 apex-one01.corp.internal ApexOne: rt=\"2026-11-15T16:05:22Z\" event_type=\"BehaviorMonitoring\" severity=\"High\" dhost=\"WKS-HR-031.corp.internal\" dst=\"10.22.3.31\" suser=\"CORP\\n.white\" proc=\"powershell.exe\" target=\"C:\\Windows\\System32\\lsass.exe\" policy=\"Unauthorized Change Prevention\" action=\"Blocked\" risk_level=\"High\" sha256=\"c70c6d79c9be81d8001424e59446e76376c3ddef44e2ebf451d0d4a780100418\" msg=\"Blocked credential access attempt against LSASS\"",
+    "<134>Nov 15 16:13:40 apex-one01.corp.internal ApexOne: rt=\"2026-11-15T16:13:40Z\" event_type=\"PredictiveML\" severity=\"Critical\" dhost=\"WKS-FIN-014.corp.internal\" dst=\"10.24.1.14\" suser=\"CORP\\j.miller\" proc=\"invoice_loader.exe\" target=\"C:\\Users\\j.miller\\Downloads\\invoice_loader.exe\" policy=\"Predictive Machine Learning\" action=\"Quarantined\" risk_level=\"Critical\" sha256=\"5065060bf8aa4eb1e912f88cc3af8d0209235412374f0f49d5655d697d07b32f\" msg=\"High-confidence trojan binary quarantined prior to execution\"",
+    "<134>Nov 15 16:22:09 apex-one01.corp.internal ApexOne: rt=\"2026-11-15T16:22:09Z\" event_type=\"BehaviorMonitoring\" severity=\"Critical\" dhost=\"SRV-FILE-02.corp.internal\" dst=\"10.40.2.12\" suser=\"NT AUTHORITY\\SYSTEM\" proc=\"enc_worker.exe\" target=\"D:\\Finance\\ledger_2026.xlsx\" policy=\"Ransomware Protection\" action=\"Terminated\" risk_level=\"Critical\" sha256=\"09500a73a8fd2cc1eede4b7fcbca1541732ef72c965bd1a49ebad18ec91dd234\" msg=\"Unauthorized mass file encryption terminated and restored\"",
+    "<134>Nov 15 16:30:51 apex-one01.corp.internal ApexOne: rt=\"2026-11-15T16:30:51Z\" event_type=\"WebReputation\" severity=\"High\" dhost=\"WKS-SALES-022.corp.internal\" dst=\"10.26.2.22\" suser=\"CORP\\k.brooks\" proc=\"msedge.exe\" target=\"https://update-auth.phish-test.example/login\" policy=\"Web Reputation Policy\" action=\"Blocked\" risk_level=\"High\" sha256=\"6d1e48e531297c2f5b49404ed6efcb742025954476b54e30bbd38e3cc562fdda\" msg=\"Blocked access to confirmed phishing site\"",
+    "<134>Nov 15 16:39:18 apex-one01.corp.internal ApexOne: rt=\"2026-11-15T16:39:18Z\" event_type=\"ExploitPrevention\" severity=\"High\" dhost=\"WKS-ENG-055.corp.internal\" dst=\"10.20.5.55\" suser=\"CORP\\l.chen\" proc=\"winword.exe\" target=\"C:\\Windows\\System32\\mshta.exe\" policy=\"Document Exploit Protection\" action=\"Blocked\" risk_level=\"High\" sha256=\"3a03b377f10087b31855ad6c63cc95cfa4637aa8d90f8fa03682df6560c4db9c\" msg=\"Blocked Office process spawning MSHTA\"",
+    "<134>Nov 15 16:47:44 apex-one01.corp.internal ApexOne: rt=\"2026-11-15T16:47:44Z\" event_type=\"C2Callback\" severity=\"Critical\" dhost=\"SRV-APP-08.corp.internal\" dst=\"10.30.8.18\" suser=\"CORP\\svc_web\" proc=\"w3wp.exe\" target=\"198.51.100.199:443\" policy=\"C&C Callback Prevention\" action=\"Blocked\" risk_level=\"Critical\" sha256=\"b2cd520b6d7d22d844388569ed942d5087329cf0f0373abfb46c1e36a0440dbc\" msg=\"Outbound C2 beacon to known malicious IP blocked\"",
+    "<134>Nov 15 16:56:12 apex-one01.corp.internal ApexOne: rt=\"2026-11-15T16:56:12Z\" event_type=\"ApplicationControl\" severity=\"Medium\" dhost=\"WKS-OPS-019.corp.internal\" dst=\"10.21.1.19\" suser=\"CORP\\r.diaz\" proc=\"psexec.exe\" target=\"C:\\Temp\\psexec.exe\" policy=\"Admin Tool Restriction\" action=\"Blocked\" risk_level=\"Medium\" sha256=\"90bb84049d33c6f3c3a9b411a08ffab58f13eeb6efda29e7e7ecfaa977d1580c\" msg=\"Unapproved PsExec remote execution tool blocked\""
+  ]
+}

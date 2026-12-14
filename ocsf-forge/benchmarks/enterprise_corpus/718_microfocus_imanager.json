@@ -1,0 +1,23 @@
+{
+  "id": "microfocus_imanager",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Micro Focus iManager",
+  "description": "Google SecOps [MICROFOCUS_IMANAGER] (SYSLOG, SYSLOG + KV) — Micro Focus / NetIQ iManager directory administration syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 13:35:01 imgr01.corp.internal iManager[4188]: time=\"2026-11-15T13:35:01Z\" event=\"USER_MODIFIED\" actor=\"cn=admin,o=corp\" target=\"cn=jsmith,ou=eng,o=corp\" src_ip=\"10.10.2.45\" action=\"ModifyAttribute\" result=\"Success\" module=\"Users\"",
+    "<134>Nov 15 13:35:29 imgr01.corp.internal iManager[4188]: time=\"2026-11-15T13:35:29Z\" event=\"ADMIN_LOGIN\" actor=\"cn=admin,o=corp\" target=\"imgr01\" src_ip=\"10.10.2.45\" action=\"Login\" result=\"Success\" module=\"Authentication\"",
+    "<134>Nov 15 13:36:14 imgr01.corp.internal iManager[4188]: time=\"2026-11-15T13:36:14Z\" event=\"GROUP_MEMBER_ADD\" actor=\"cn=iamops,o=corp\" target=\"cn=vpn-users,ou=groups,o=corp\" src_ip=\"10.10.2.46\" action=\"AddMember\" result=\"Success\" module=\"Groups\"",
+    "<134>Nov 15 13:36:48 imgr01.corp.internal iManager[4188]: time=\"2026-11-15T13:36:48Z\" event=\"PASSWORD_RESET\" actor=\"cn=helpdesk,o=corp\" target=\"cn=alvarez,ou=fin,o=corp\" src_ip=\"10.10.2.48\" action=\"SetPassword\" result=\"Success\" module=\"Passwords\"",
+    "<134>Nov 15 13:37:22 imgr01.corp.internal iManager[4188]: time=\"2026-11-15T13:37:22Z\" event=\"ADMIN_LOGIN\" actor=\"cn=unknown,o=corp\" target=\"imgr01\" src_ip=\"10.10.9.88\" action=\"Login\" result=\"Failure\" module=\"Authentication\"",
+    "<134>Nov 15 13:38:08 imgr01.corp.internal iManager[4188]: time=\"2026-11-15T13:38:08Z\" event=\"USER_CREATED\" actor=\"cn=iamops,o=corp\" target=\"cn=kpatel,ou=sec,o=corp\" src_ip=\"10.10.2.46\" action=\"CreateObject\" result=\"Success\" module=\"Users\"",
+    "<134>Nov 15 13:38:45 imgr01.corp.internal iManager[4188]: time=\"2026-11-15T13:38:45Z\" event=\"ROLE_ASSIGNED\" actor=\"cn=admin,o=corp\" target=\"cn=rbs-netops,ou=roles,o=corp\" src_ip=\"10.10.2.45\" action=\"AssignRole\" result=\"Success\" module=\"RBS\""
+  ]
+}

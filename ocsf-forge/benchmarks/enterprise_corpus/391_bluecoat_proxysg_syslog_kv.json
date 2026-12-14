@@ -1,0 +1,23 @@
+{
+  "id": "bluecoat_proxysg_syslog_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Blue Coat Proxy",
+  "description": "Google SecOps [BLUECOAT_WEBPROXY] (SYSLOG + KV) — Broadcom Blue Coat ProxySG web proxy transaction syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 proxysg-01.corp.example.com BlueCoat: timestamp=\"2026-11-28T14:22:01Z\" c_ip=\"10.20.1.15\" cs_username=\"alice\" s_ip=\"198.51.100.44\" cs_method=\"GET\" cs_host=\"api.example.com\" cs_uri_path=\"/v1/orders\" sc_status=\"200\" s_action=\"TCP_NC_MISS\" cs_categories=\"Business/Economy\" sc_bytes=\"14820\" cs_bytes=\"512\"",
+    "<132>Nov 28 14:22:07 proxysg-01.corp.example.com BlueCoat: timestamp=\"2026-11-28T14:22:07Z\" c_ip=\"10.20.8.41\" cs_username=\"eve\" s_ip=\"203.0.113.88\" cs_method=\"GET\" cs_host=\"dropper.example.net\" cs_uri_path=\"/bin/stage.exe\" sc_status=\"403\" s_action=\"TCP_DENIED\" cs_categories=\"Malicious Sources\" sc_bytes=\"340\" cs_bytes=\"290\"",
+    "<134>Nov 28 14:22:13 proxysg-01.corp.example.com BlueCoat: timestamp=\"2026-11-28T14:22:13Z\" c_ip=\"10.20.1.18\" cs_username=\"carol\" s_ip=\"198.51.100.12\" cs_method=\"POST\" cs_host=\"portal.example.com\" cs_uri_path=\"/api/upload\" sc_status=\"201\" s_action=\"TCP_NC_MISS\" cs_categories=\"Technology/Internet\" sc_bytes=\"1024\" cs_bytes=\"18420\"",
+    "<132>Nov 28 14:22:19 proxysg-02.corp.example.com BlueCoat: timestamp=\"2026-11-28T14:22:19Z\" c_ip=\"10.20.2.21\" cs_username=\"bob\" s_ip=\"192.0.2.66\" cs_method=\"POST\" cs_host=\"phish.example.org\" cs_uri_path=\"/signin\" sc_status=\"403\" s_action=\"TCP_DENIED\" cs_categories=\"Phishing\" sc_bytes=\"290\" cs_bytes=\"480\"",
+    "<134>Nov 28 14:22:25 proxysg-02.corp.example.com BlueCoat: timestamp=\"2026-11-28T14:22:25Z\" c_ip=\"10.20.2.25\" cs_username=\"dave\" s_ip=\"198.51.100.90\" cs_method=\"GET\" cs_host=\"docs.example.com\" cs_uri_path=\"/handbook.pdf\" sc_status=\"200\" s_action=\"TCP_HIT\" cs_categories=\"Reference\" sc_bytes=\"92160\" cs_bytes=\"410\"",
+    "<132>Nov 28 14:22:31 proxysg-01.corp.example.com BlueCoat: timestamp=\"2026-11-28T14:22:31Z\" c_ip=\"10.20.4.12\" cs_username=\"frank\" s_ip=\"203.0.113.199\" cs_method=\"POST\" cs_host=\"c2.example.net\" cs_uri_path=\"/beacon\" sc_status=\"403\" s_action=\"TCP_DENIED\" cs_categories=\"Command and Control\" sc_bytes=\"210\" cs_bytes=\"240\"",
+    "<134>Nov 28 14:22:38 proxysg-02.corp.example.com BlueCoat: timestamp=\"2026-11-28T14:22:38Z\" c_ip=\"10.20.1.32\" cs_username=\"grace\" s_ip=\"198.51.100.55\" cs_method=\"PUT\" cs_host=\"storage.example.com\" cs_uri_path=\"/v1/file\" sc_status=\"204\" s_action=\"TCP_NC_MISS\" cs_categories=\"Cloud Storage\" sc_bytes=\"190\" cs_bytes=\"32768\""
+  ]
+}

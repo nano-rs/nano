@@ -1,6 +1,6 @@
 use super::*;
 use crate::db::DualPoolConfig;
-use std::process::Stdio;
+use std::{process::Stdio, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -62,9 +62,9 @@ async fn case(name: &str, tls: bool, ca: &str, wrong_name: bool, accepted: bool)
         let task = async {
             let (socket, _) = listener.accept().await.unwrap();
             if tls {
-                let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
+                let config = rustls::ServerConfig::builder_with_provider(
+                    crate::db::tls_provider::crypto_provider(),
+                )
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()

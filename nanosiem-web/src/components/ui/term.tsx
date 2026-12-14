@@ -60,8 +60,9 @@ export const CONTROL_SELECTOR =
 const BODY_CLASS =
   'max-w-[280px] px-2.5 py-1.5 text-[11px] font-sans font-normal normal-case leading-snug tracking-normal';
 
-const UNDERLINE =
-  'cursor-help underline decoration-dotted decoration-muted-foreground/50 decoration-1 underline-offset-[3px] hover:decoration-foreground/60';
+const UNDERLINE_BASE =
+  'underline decoration-dotted decoration-muted-foreground/50 decoration-1 underline-offset-[3px] hover:decoration-foreground/60';
+const UNDERLINE = `cursor-help ${UNDERLINE_BASE}`;
 const FOCUS_RING = 'focus-visible:rounded-[2px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
 const HOVER_OPEN_MS = 200;
@@ -123,11 +124,13 @@ export function Term({ id, children, side = 'top', align = 'center', nested = fa
   // In any table row (rows are often clickable), the term keeps its own
   // clicks: they never open the row.
   const [inRow, setInRow] = React.useState(false);
+  const [inLabel, setInLabel] = React.useState(false);
   React.useLayoutEffect(() => {
     const start = probeRef.current?.parentElement ?? null;
     const el = start?.closest<HTMLElement>(CONTROL_SELECTOR) ?? null;
     const row = start?.closest<HTMLElement>('tr') ?? null;
     if (el instanceof HTMLLabelElement) {
+      setInLabel(true);
       setControl(el.control);
     } else if (el) {
       setControl(el);
@@ -149,7 +152,7 @@ export function Term({ id, children, side = 'top', align = 'center', nested = fa
   const inControl = control !== null;
 
   const term = inControl ? (
-    <NestedTerm {...shape} control={control} />
+    <NestedTerm {...shape} control={control} inLabel={inLabel} />
   ) : entry.docsHref ? (
     <LinkedTerm {...shape} />
   ) : (
@@ -222,7 +225,17 @@ function TooltipTerm({ id, entry, label, side, align, className, testId }: Shape
  * A term inside a control. Not a tab stop and never interactive itself: it
  * opens while the control has focus or on hover, and describes the control.
  */
-function NestedTerm({ id, entry, label, side, align, className, testId, control }: ShapeProps & { control: HTMLElement | null }) {
+function NestedTerm({
+  id,
+  entry,
+  label,
+  side,
+  align,
+  className,
+  testId,
+  control,
+  inLabel,
+}: ShapeProps & { control: HTMLElement | null; inLabel: boolean }) {
   const [open, setOpen] = React.useState(false);
   const pressRef = React.useRef<{ wasOpen: boolean; pointerType: string } | null>(null);
   const descId = React.useId();
@@ -244,13 +257,15 @@ function NestedTerm({ id, entry, label, side, align, className, testId, control 
     };
   }, [control, descId]);
 
+  const opensOnClick = inLabel || control?.tagName === 'TR';
+
   return (
     <Tooltip open={open} onOpenChange={setOpen} delayDuration={HOVER_OPEN_MS}>
       <TooltipTrigger asChild>
         <span
           data-term={id}
           data-testid={testId}
-          className={cn(UNDERLINE, className)}
+          className={cn(opensOnClick ? UNDERLINE : UNDERLINE_BASE, className)}
           onPointerDown={(e) => {
             pressRef.current = { wasOpen: open, pointerType: e.pointerType };
           }}

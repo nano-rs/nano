@@ -1,0 +1,25 @@
+{
+  "id": "windows_ad",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Microsoft AD",
+  "description": "Google SecOps [WINDOWS_AD] (JSON) — Microsoft Active Directory JSON authentication and directory audit events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"EventTime\":\"2026-11-15T14:30:00Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Directory Service\",\"Activity\":\"Account Logon\",\"SubjectUserName\":\"DC01$\",\"TargetUserName\":\"alice\",\"TargetDomainName\":\"CORP\",\"IpAddress\":\"10.14.2.11\",\"AuthenticationPackageName\":\"Kerberos\",\"Status\":\"Success\",\"Message\":\"Interactive logon succeeded\"}",
+    "{\"EventTime\":\"2026-11-15T14:33:00Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Directory Service\",\"Activity\":\"Account Logon Failed\",\"SubjectUserName\":\"DC01$\",\"TargetUserName\":\"bob\",\"TargetDomainName\":\"CORP\",\"IpAddress\":\"10.14.2.12\",\"AuthenticationPackageName\":\"NTLM\",\"Status\":\"Failure\",\"Message\":\"Unknown user name or bad password\"}",
+    "{\"EventTime\":\"2026-11-15T14:36:00Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Directory Service\",\"Activity\":\"Kerberos Ticket Requested\",\"SubjectUserName\":\"DC01$\",\"TargetUserName\":\"carol\",\"TargetDomainName\":\"CORP\",\"IpAddress\":\"10.14.2.13\",\"AuthenticationPackageName\":\"Kerberos\",\"Status\":\"Success\",\"Message\":\"TGT issued\"}",
+    "{\"EventTime\":\"2026-11-15T14:39:00Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Directory Service\",\"Activity\":\"Security Group Changed\",\"SubjectUserName\":\"secadmin\",\"TargetUserName\":\"dave\",\"TargetDomainName\":\"CORP\",\"IpAddress\":\"10.14.2.14\",\"AuthenticationPackageName\":\"LDAP\",\"Status\":\"Success\",\"Message\":\"Member added to security-enabled global group\"}",
+    "{\"EventTime\":\"2026-11-15T14:42:00Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Directory Service\",\"Activity\":\"Account Created\",\"SubjectUserName\":\"secadmin\",\"TargetUserName\":\"eve\",\"TargetDomainName\":\"CORP\",\"IpAddress\":\"10.14.2.15\",\"AuthenticationPackageName\":\"LDAP\",\"Status\":\"Success\",\"Message\":\"User account created in directory\"}",
+    "{\"EventTime\":\"2026-11-15T14:45:00Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Directory Service\",\"Activity\":\"Account Locked Out\",\"SubjectUserName\":\"DC01$\",\"TargetUserName\":\"frank\",\"TargetDomainName\":\"CORP\",\"IpAddress\":\"10.14.2.16\",\"AuthenticationPackageName\":\"Kerberos\",\"Status\":\"Failure\",\"Message\":\"Account locked after failed attempts\"}",
+    "{\"EventTime\":\"2026-11-15T14:48:00Z\",\"Hostname\":\"DC01.corp.internal\",\"Channel\":\"Directory Service\",\"Activity\":\"Password Reset Attempt\",\"SubjectUserName\":\"secadmin\",\"TargetUserName\":\"grace\",\"TargetDomainName\":\"CORP\",\"IpAddress\":\"10.14.2.17\",\"AuthenticationPackageName\":\"LDAP\",\"Status\":\"Success\",\"Message\":\"Administrator reset account password\"}"
+  ]
+}

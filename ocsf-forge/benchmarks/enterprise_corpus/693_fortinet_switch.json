@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_switch",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Fortinet Switch",
+  "description": "Google SecOps [FORTINET_SWITCH] (KV) — Fortinet FortiSwitch link, 802.1X, and security bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "date=2026-11-15 time=12:55:01 devname=\"FSW-FL2-01\" devid=\"S248EP0000000001\" logid=\"0100020099\" type=\"event\" subtype=\"link\" level=\"notice\" vd=\"root\" action=\"link-up\" interface=\"port12\" mac=\"00:50:56:bb:22:01\" vlan=120 srcip=\"10.20.12.15\" msg=\"Switch port12 status changed to up\"",
+    "date=2026-11-15 time=12:55:29 devname=\"FSW-FL2-01\" devid=\"S248EP0000000001\" logid=\"0100020100\" type=\"event\" subtype=\"link\" level=\"warning\" vd=\"root\" action=\"link-down\" interface=\"port14\" mac=\"00:50:56:bb:22:02\" vlan=120 srcip=\"10.20.12.16\" msg=\"Switch port14 status changed to down\"",
+    "date=2026-11-15 time=12:56:14 devname=\"FSW-FL2-01\" devid=\"S248EP0000000001\" logid=\"0100032001\" type=\"event\" subtype=\"system\" level=\"information\" vd=\"root\" action=\"login\" interface=\"mgmt\" mac=\"00:50:56:bb:22:99\" vlan=10 srcip=\"10.10.2.30\" msg=\"Admin netadmin logged in via SSH\"",
+    "date=2026-11-15 time=12:56:48 devname=\"FSW-FL2-01\" devid=\"S248EP0000000001\" logid=\"0100020201\" type=\"event\" subtype=\"stp\" level=\"notice\" vd=\"root\" action=\"stp-change\" interface=\"port24\" mac=\"00:50:56:bb:22:10\" vlan=100 srcip=\"10.20.0.2\" msg=\"STP topology change detected on port24\"",
+    "date=2026-11-15 time=12:57:22 devname=\"FSW-FL2-01\" devid=\"S248EP0000000001\" logid=\"0100020305\" type=\"event\" subtype=\"802.1x\" level=\"information\" vd=\"root\" action=\"auth-pass\" interface=\"port8\" mac=\"00:50:56:bb:22:05\" vlan=120 srcip=\"10.20.12.22\" msg=\"802.1X client authenticated on port8\"",
+    "date=2026-11-15 time=12:58:08 devname=\"FSW-FL2-01\" devid=\"S248EP0000000001\" logid=\"0100020306\" type=\"event\" subtype=\"802.1x\" level=\"warning\" vd=\"root\" action=\"auth-fail\" interface=\"port9\" mac=\"00:50:56:bb:22:06\" vlan=999 srcip=\"10.20.99.5\" msg=\"802.1X client failed authentication on port9\"",
+    "date=2026-11-15 time=12:58:45 devname=\"FSW-FL2-01\" devid=\"S248EP0000000001\" logid=\"0100020410\" type=\"event\" subtype=\"dhcp-snooping\" level=\"alert\" vd=\"root\" action=\"drop\" interface=\"port15\" mac=\"de:ad:be:ef:44:01\" vlan=120 srcip=\"10.20.12.99\" msg=\"Rogue DHCP offer dropped on untrusted port15\""
+  ]
+}

@@ -197,8 +197,12 @@ function PodsInventory({ pods }: { pods: InfraHost[] }) {
         {['Cluster / region', 'Namespace / workload', 'Pod', 'Node', 'CPU cores', 'Memory', 'Restarts', 'Status'].map((label) => <TableHead key={label} className="h-7 text-[11px]">{label}</TableHead>)}
       </TableRow></TableHeader>
       <TableBody>{pods.map((pod) => <TableRow key={pod.host}>
-        <TableCell className="py-1 font-mono text-[11px] leading-4">{pod.cluster} / {pod.region}</TableCell>
-        <TableCell className="py-1 font-mono text-[11px] leading-4">{pod.namespace} / {pod.workload || 'unreported'}</TableCell>
+        <TableCell className="py-1 font-mono text-[11px] leading-4">
+          {[pod.cluster, pod.region].filter(Boolean).join(' / ') || 'unreported'}
+        </TableCell>
+        <TableCell className="py-1 font-mono text-[11px] leading-4">
+          {[pod.namespace, pod.workload].filter(Boolean).join(' / ') || 'unreported'}
+        </TableCell>
         <TableCell className="py-1 font-mono text-[11px] leading-4">{pod.pod_name || pod.host}</TableCell>
         <TableCell className="py-1 font-mono text-[11px] leading-4">{pod.node_name || 'unreported'}</TableCell>
         <TableCell className="py-1 font-mono text-[11px] leading-4">{pod.cpu_cores == null ? 'no samples in range' : pod.cpu_cores.toFixed(3)}</TableCell>
@@ -330,7 +334,9 @@ export function InfraTab({ timeRange }: ObservabilityTabProps) {
   };
 
   const hosts = useMemo(() => inventory?.filter((row) => view === 'pod' ? row.kind === 'pod' : row.kind !== 'pod') ?? null, [inventory, view]);
-  const total = hasMore ? inventoryTotal : hosts?.length ?? 0;
+  const loadedInventoryCount = inventory?.length ?? 0;
+  const hasMixedKinds = loadedInventoryCount > (hosts?.length ?? 0);
+  const total = hasMore && !hasMixedKinds ? inventoryTotal : hosts?.length ?? 0;
 
   // Group options are derived from the loaded slice (best-effort — the wire
   // contract has no distinct-groups endpoint). A selected group survives even
@@ -474,7 +480,7 @@ export function InfraTab({ timeRange }: ObservabilityTabProps) {
           <TelemetrySetupHint />
         </div>
       ) : (
-        <div className="grid grid-cols-[1fr_300px] gap-2.5 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-2.5 items-start">
           <InfraWaffle
             hosts={rows}
             metric={metric}
@@ -497,7 +503,9 @@ export function InfraTab({ timeRange }: ObservabilityTabProps) {
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border text-[11.5px] font-mono text-fg-2 hover:border-border-2 hover:text-foreground disabled:opacity-50"
           >
             {loadingMore ? <LoadingIcon className="w-3 h-3" /> : null}
-            Load more · {rows.length}/{total}
+            {hasMixedKinds
+              ? `Load more · ${loadedInventoryCount}/${inventoryTotal} inventory`
+              : `Load more · ${rows.length}/${total}`}
           </button>
         </div>
       )}

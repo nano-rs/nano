@@ -1,0 +1,51 @@
+schema_version: 1
+id: custom_vpn_gateway_session
+display_name: "Custom VPN / Gateway Session Logs"
+vendor: "Generic VPN"
+product: "VPN Gateway"
+description: "Matches custom VPN appliance JSON/KV tunnel session events with client/gateway IPv4, ports, usernames, and byte counters."
+match:
+  any_regex:
+    - '(?i)"(tunnel_event|vpn_username|gateway_ipv4|client_ipv4)"'
+  any_leaves:
+    - tunnel_event
+    - vpn_username
+    - client_ipv4
+    - gateway_ipv4
+  min_sample_ratio: 0.4
+framing:
+  strip_prefixes: []
+  kv_pipe_separator: false
+  escape_windows_backslashes: true
+ocsf:
+  class_uid: 4001
+  score_boost: 16.0
+  bindings:
+    - target: "src_endpoint.ip"
+      leaves: ["client_ipv4", "client_ip", "remote_ip"]
+      transform: "ip_guard"
+    - target: "src_endpoint.port"
+      leaves: ["client_port", "src_port"]
+      transform: "to_int"
+    - target: "dst_endpoint.ip"
+      leaves: ["gateway_ipv4", "gateway_ip", "dst_ip"]
+      transform: "ip_guard"
+    - target: "dst_endpoint.port"
+      leaves: ["gateway_port", "dst_port"]
+      transform: "to_int"
+    - target: "dst_endpoint.hostname"
+      leaves: ["gateway_host", "gateway_hostname"]
+      transform: "hostname_guard"
+    - target: "actor.user.name"
+      leaves: ["vpn_username", "username", "user"]
+    - target: "connection_info.protocol_name"
+      leaves: ["protocol", "proto"]
+      transform: "lowercase"
+    - target: "traffic.bytes_out"
+      leaves: ["bytes_tx", "bytes_sent", "bytes_out"]
+      transform: "to_int"
+    - target: "traffic.bytes_in"
+      leaves: ["bytes_rx", "bytes_received", "bytes_in"]
+      transform: "to_int"
+    - target: "message"
+      leaves: ["tunnel_event", "event_type", "message"]

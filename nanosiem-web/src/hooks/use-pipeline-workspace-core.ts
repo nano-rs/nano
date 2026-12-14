@@ -394,7 +394,15 @@ export function usePipelineWorkspaceCore(sourceId: string, { api, hasPermission,
       const result = await api.pipelines.tap(sourceId, request, controller.signal);
       if (!alive.current || controller.signal.aborted) return;
       const events = tapEvents(result.events);
-      setTap({ state: events.length ? 'completed' : 'no_traffic', events, seconds: result.seconds, ended: result.ended, droppedOversize: result.dropped_oversize, component: result.component });
+      setTap({
+        state: events.length ? 'completed' : 'no_traffic',
+        events,
+        seconds: result.seconds,
+        ended: result.ended,
+        droppedOversize: result.dropped_oversize,
+        relayFailures: result.relay_failures,
+        component: result.component,
+      });
     } catch (cause) {
       if (!alive.current) return;
       if (controller.signal.aborted || pipeAborted(cause)) { setTap((previous) => previous.state === 'forbidden' ? previous : { state: 'cancelled', events: [] }); return; }
@@ -525,7 +533,7 @@ export function usePipelineWorkspaceCore(sourceId: string, { api, hasPermission,
     if (alive.current && refreshed.data) adoptSource(refreshed.data);
     void versionsQuery.refetch();
     if (deployError || (deployed && !deployed.success)) {
-      const message = `Version ${reverted.version_number} is active, but deploying it failed: ${deployError ?? deployed?.message ?? 'unknown error'}. Vector still runs the previous configuration.`;
+      const message = `Version ${reverted.version_number} is active, but deploying it failed: ${deployError ?? deployed?.message ?? 'unknown error'}. The ingest pipeline still runs the previous configuration.`;
       setOperationError('rollback', message);
       toast({ title: 'Rollback not deployed', description: message, variant: 'destructive' });
       return;

@@ -1,0 +1,24 @@
+{
+  "id": "f5_dcs",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "F5 Distributed Cloud Services",
+  "description": "Google SecOps [F5_DCS] (JSON) — F5 Distributed Cloud Services (Volterra) WAAP security and access JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"@timestamp\": \"2026-11-15T17:10:01Z\", \"tenant\": \"corp-prod\", \"namespace\": \"prod-edge\", \"site\": \"ves-ny-01\", \"vh_name\": \"ves-io-http-loadbalancer-api\", \"src_ip\": \"198.51.100.85\", \"src_port\": 54102, \"dst_ip\": \"203.0.113.60\", \"dst_port\": 443, \"method\": \"POST\", \"domain\": \"api.corp.example\", \"req_path\": \"/v2/login\", \"rsp_code\": \"403\", \"action\": \"block\", \"sec_event_type\": \"waf_sec_event\", \"attack_types\": [\"ATTACK_TYPE_SQL_INJECTION\"], \"country\": \"US\", \"asn\": \"64512\"}",
+    "{\"@timestamp\": \"2026-11-15T17:10:29Z\", \"tenant\": \"corp-prod\", \"namespace\": \"prod-edge\", \"site\": \"ves-ny-01\", \"vh_name\": \"ves-io-http-loadbalancer-api\", \"src_ip\": \"198.51.100.91\", \"src_port\": 51804, \"dst_ip\": \"203.0.113.60\", \"dst_port\": 443, \"method\": \"GET\", \"domain\": \"api.corp.example\", \"req_path\": \"/v2/users?q=<svg/onload=1>\", \"rsp_code\": \"403\", \"action\": \"block\", \"sec_event_type\": \"waf_sec_event\", \"attack_types\": [\"ATTACK_TYPE_XSS\"], \"country\": \"US\", \"asn\": \"64512\"}",
+    "{\"@timestamp\": \"2026-11-15T17:11:14Z\", \"tenant\": \"corp-prod\", \"namespace\": \"prod-edge\", \"site\": \"ves-ny-01\", \"vh_name\": \"ves-io-http-loadbalancer-api\", \"src_ip\": \"192.0.2.74\", \"src_port\": 59011, \"dst_ip\": \"203.0.113.60\", \"dst_port\": 443, \"method\": \"POST\", \"domain\": \"api.corp.example\", \"req_path\": \"/v2/token\", \"rsp_code\": \"429\", \"action\": \"block\", \"sec_event_type\": \"bot_defense_event\", \"attack_types\": [\"ATTACK_TYPE_CREDENTIAL_STUFFING\"], \"country\": \"US\", \"asn\": \"64512\"}",
+    "{\"@timestamp\": \"2026-11-15T17:11:48Z\", \"tenant\": \"corp-prod\", \"namespace\": \"prod-edge\", \"site\": \"ves-ny-01\", \"vh_name\": \"ves-io-http-loadbalancer-api\", \"src_ip\": \"198.51.100.34\", \"src_port\": 52811, \"dst_ip\": \"203.0.113.60\", \"dst_port\": 443, \"method\": \"GET\", \"domain\": \"api.corp.example\", \"req_path\": \"/v2/health\", \"rsp_code\": \"200\", \"action\": \"allow\", \"sec_event_type\": \"access_log\", \"attack_types\": [], \"country\": \"US\", \"asn\": \"64512\"}",
+    "{\"@timestamp\": \"2026-11-15T17:12:22Z\", \"tenant\": \"corp-prod\", \"namespace\": \"prod-edge\", \"site\": \"ves-ny-01\", \"vh_name\": \"ves-io-http-loadbalancer-api\", \"src_ip\": \"203.0.113.88\", \"src_port\": 60211, \"dst_ip\": \"203.0.113.60\", \"dst_port\": 443, \"method\": \"GET\", \"domain\": \"api.corp.example\", \"req_path\": \"/.git/config\", \"rsp_code\": \"403\", \"action\": \"block\", \"sec_event_type\": \"waf_sec_event\", \"attack_types\": [\"ATTACK_TYPE_PREDICTABLE_RESOURCE\"], \"country\": \"US\", \"asn\": \"64512\"}",
+    "{\"@timestamp\": \"2026-11-15T17:13:08Z\", \"tenant\": \"corp-prod\", \"namespace\": \"prod-edge\", \"site\": \"ves-ny-01\", \"vh_name\": \"ves-io-http-loadbalancer-api\", \"src_ip\": \"198.51.100.104\", \"src_port\": 55410, \"dst_ip\": \"203.0.113.60\", \"dst_port\": 443, \"method\": \"PUT\", \"domain\": \"api.corp.example\", \"req_path\": \"/v2/upload\", \"rsp_code\": \"403\", \"action\": \"block\", \"sec_event_type\": \"api_sec_event\", \"attack_types\": [\"ATTACK_TYPE_SCHEMA_VIOLATION\"], \"country\": \"US\", \"asn\": \"64512\"}",
+    "{\"@timestamp\": \"2026-11-15T17:13:45Z\", \"tenant\": \"corp-prod\", \"namespace\": \"prod-edge\", \"site\": \"ves-ny-01\", \"vh_name\": \"ves-io-http-loadbalancer-api\", \"src_ip\": \"198.51.100.42\", \"src_port\": 49120, \"dst_ip\": \"203.0.113.60\", \"dst_port\": 443, \"method\": \"GET\", \"domain\": \"api.corp.example\", \"req_path\": \"/v2/orders\", \"rsp_code\": \"200\", \"action\": \"allow\", \"sec_event_type\": \"access_log\", \"attack_types\": [], \"country\": \"US\", \"asn\": \"64512\"}"
+  ]
+}

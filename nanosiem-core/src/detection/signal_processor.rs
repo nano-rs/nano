@@ -43,7 +43,9 @@ use crate::detection::service::helpers::{
     realtime_finding_candidate, record_finding_emissions_with_pool, retain_unemitted_with_pool,
     store_detection_match_with_pool,
 };
-use crate::detection::service::ClaimedFinding;
+use crate::detection::service::{
+    CaseStormBreaker, ClaimedFinding, StormBreakerCaseGroupingHook,
+};
 use crate::extensions::{
     AlertCasePermissions, CaseGroupingHook, NoopCaseGroupingHook, NoopShadowInvestigationHook,
     ShadowInvestigationHook,
@@ -274,6 +276,16 @@ pub struct SignalProcessor {
     running: Arc<AtomicBool>,
     /// Case grouping hook (open-core default no-op skips grouping)
     case_grouping: Arc<dyn CaseGroupingHook>,
+    /// NAN-6099: per-(tenant, rule) rolling-window case storm roll-up breaker
+    /// enforced uniformly via [`StormBreakerCaseGroupingHook`].
+    case_storm_breaker: CaseStormBreaker,
+    /// Fail-closed restricted-source resolver used when clamping storm roll-up visibility.
+    #[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
+    source_scopes: crate::auth::source_scope_resolver::SourceScopeResolver,
+    /// Optional SystemHealth repository for deduped case-storm events.
+    system_health: Option<crate::system_health::SystemHealthRepository>,
+    /// Optional explicit tenant context for multi-tenant case storm partitioning.
+    default_tenant_id: Option<String>,
     /// Shadow investigation hook for auto-triage on new case creation
     /// (open-core default no-op)
     shadow_investigation: Arc<dyn ShadowInvestigationHook>,
@@ -288,12 +300,19 @@ pub struct SignalProcessor {
 impl SignalProcessor {
     /// Create a new signal processor with DualPool
     pub fn new(dual_pool: DualPool, config: SignalProcessorConfig) -> Self {
+        let pg_pool = dual_pool.postgres().clone();
         Self {
             dual_pool,
             config,
             watermark: Arc::new(RwLock::new(ProcessorWatermark::default())),
             running: Arc::new(AtomicBool::new(false)),
             case_grouping: Arc::new(NoopCaseGroupingHook),
+            case_storm_breaker: CaseStormBreaker::from_env(),
+            source_scopes: crate::auth::source_scope_resolver::SourceScopeResolver::new(
+                pg_pool.clone(),
+            ),
+            system_health: Some(crate::system_health::SystemHealthRepository::new(pg_pool)),
+            default_tenant_id: None,
             shadow_investigation: Arc::new(NoopShadowInvestigationHook),
             webhook_service: None,
         }
@@ -317,10 +336,77 @@ impl SignalProcessor {
     ///
     /// Open-core builds default to a no-op (alerts skip case grouping); the
     /// enterprise crate injects a real `CaseGroupingHook` impl at AppState
-    /// construction time.
+    /// construction time. Unless `hook` already enforces [`CaseStormBreaker`]
+    /// (such as [`StormBreakerCaseGroupingHook`]), [`Self::effective_case_grouping`]
+    /// automatically wraps it with [`StormBreakerCaseGroupingHook`].
     pub fn with_case_grouping(mut self, hook: Arc<dyn CaseGroupingHook>) -> Self {
         self.case_grouping = hook;
         self
+    }
+
+    /// Override the rolling-window case storm roll-up breaker (NAN-6099).
+    pub fn with_case_storm_breaker(mut self, breaker: CaseStormBreaker) -> Self {
+        self.case_storm_breaker = breaker;
+        self
+    }
+
+    /// Access the rolling-window case storm roll-up breaker.
+    pub fn case_storm_breaker(&self) -> &CaseStormBreaker {
+        &self.case_storm_breaker
+    }
+
+    /// Attach an explicit [`crate::system_health::SystemHealthRepository`] for storm notifications.
+    pub fn with_system_health(
+        mut self,
+        repo: crate::system_health::SystemHealthRepository,
+    ) -> Self {
+        self.system_health = Some(repo);
+        self
+    }
+
+    /// Detach `SystemHealthRepository` so storm notifications use tracing and metrics only.
+    pub fn without_system_health(mut self) -> Self {
+        self.system_health = None;
+        self
+    }
+
+    /// Set an explicit default tenant context for case storm breaker partitioning.
+    pub fn with_default_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        let trimmed = tenant_id.into().trim().to_string();
+        self.default_tenant_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Return the effective [`CaseGroupingHook`] enforcing [`CaseStormBreaker`]
+    /// uniformly across real-time signals. If the injected hook already reports
+    /// `enforces_case_storm_breaker() == true`, returns it directly to avoid
+    /// double-wrapping or double-counting.
+    pub fn effective_case_grouping(&self) -> Arc<dyn CaseGroupingHook> {
+        if self.case_grouping.enforces_case_storm_breaker() {
+            return Arc::clone(&self.case_grouping);
+        }
+
+        #[allow(unused_mut)]
+        let mut hook = StormBreakerCaseGroupingHook::new(
+            Arc::clone(&self.case_grouping),
+            self.case_storm_breaker.clone(),
+        )
+        .with_source("signal_processor");
+
+        #[cfg(feature = "enterprise")]
+        {
+            hook = hook.with_case_repository(
+                crate::db::repository::CaseRepository::new(self.dual_pool.postgres().clone()),
+                self.source_scopes.clone(),
+            );
+        }
+        if let Some(ref health_repo) = self.system_health {
+            hook = hook.with_system_health(health_repo.clone());
+        }
+        if let Some(ref tenant_id) = self.default_tenant_id {
+            hook = hook.with_tenant_id(tenant_id.clone());
+        }
+        Arc::new(hook)
     }
 
     /// Set the webhook delivery service so real-time (materialized-view)
@@ -356,7 +442,7 @@ impl SignalProcessor {
         let config = self.config.clone();
         let watermark = self.watermark.clone();
         let running = self.running.clone();
-        let case_grouping = self.case_grouping.clone();
+        let case_grouping = self.effective_case_grouping();
         let shadow_investigation = self.shadow_investigation.clone();
         // NAN-1741 A2: clone the optional webhook service into the task so
         // real-time alerts fire webhooks. `None` in open-core / tests → no-op.
@@ -2490,5 +2576,62 @@ pub(crate) mod tests {
         let event = SignalProcessor::ocsf_event_from_row("abc".to_string(), 0, "not json", "{}");
         assert_eq!(event["id"], "abc");
         assert!(event.get("timestamp").is_some());
+    }
+
+    #[tokio::test]
+    async fn signal_processor_effective_case_grouping_enforces_storm_breaker_without_double_wrapping()
+    {
+        use crate::detection::service::{
+            CaseStormBreaker, CaseStormBreakerConfig, StormBreakerCaseGroupingHook,
+        };
+        use crate::extensions::{AlertCasePermissions, AlertGrouped, CaseGroupingHook, ExtensionError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHook(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl CaseGroupingHook for CountingHook {
+            async fn group_alert(
+                &self,
+                _alert: &crate::models::Alert,
+                _rule_name: Option<&str>,
+                _permissions: Option<AlertCasePermissions>,
+            ) -> Result<Option<AlertGrouped>, ExtensionError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) as i64 + 1;
+                Ok(Some(AlertGrouped {
+                    case_id: Uuid::new_v4(),
+                    case_number: n,
+                    is_new_case: true,
+                    notebook_id: None,
+                }))
+            }
+        }
+
+        let dual_pool = DualPool::new_lazy_standalone("postgres://nanosiem:nanosiem@127.0.0.1:9/nanosiem")
+            .expect("lazy dual pool");
+
+        // 1. Plain CaseGroupingHook gets automatically wrapped with CaseStormBreaker.
+        let inner = Arc::new(CountingHook(AtomicUsize::new(0)));
+        let breaker = CaseStormBreaker::new(
+            CaseStormBreakerConfig::default()
+                .with_max_new_cases_per_window(2)
+                .with_window_secs(900),
+        );
+        let sp = SignalProcessor::new(dual_pool.clone(), SignalProcessorConfig::default())
+            .with_case_grouping(inner.clone())
+            .with_case_storm_breaker(breaker.clone())
+            .without_system_health()
+            .with_default_tenant_id("tenant-rt");
+        let effective = sp.effective_case_grouping();
+        assert!(effective.enforces_case_storm_breaker());
+
+        // 2. Passing an already-wrapped StormBreakerCaseGroupingHook is returned as-is (no double wrap).
+        let shared = Arc::new(StormBreakerCaseGroupingHook::new(inner.clone(), breaker));
+        let sp_prewrapped = SignalProcessor::new(dual_pool, SignalProcessorConfig::default())
+            .with_case_grouping(shared.clone());
+        let effective_prewrapped = sp_prewrapped.effective_case_grouping();
+        assert!(effective_prewrapped.enforces_case_storm_breaker());
+        let shared_dyn: Arc<dyn CaseGroupingHook> = shared;
+        assert!(Arc::ptr_eq(&effective_prewrapped, &shared_dyn));
     }
 }

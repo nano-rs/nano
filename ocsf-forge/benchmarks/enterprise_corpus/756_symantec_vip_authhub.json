@@ -1,0 +1,23 @@
+{
+  "id": "symantec_vip_authhub",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Symantec VIP Authentication Hub",
+  "description": "Google SecOps [SYMANTEC_VIP_AUTHHUB] (JSON) — Broadcom Symantec VIP Authentication Hub MFA JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\": \"vip-evt-991020\", \"timestamp\": \"2026-11-15T16:00:01Z\", \"tenantName\": \"corp-prod\", \"eventType\": \"AUTHENTICATION\", \"action\": \"VERIFY_OTP\", \"userId\": \"alvarez\", \"userLoginId\": \"alvarez@corp.example\", \"clientIp\": \"198.51.100.48\", \"appName\": \"Corp-VPN-Gateway\", \"factor\": \"VIP_PUSH\", \"result\": \"SUCCESS\", \"riskScore\": 12}",
+    "{\"eventId\": \"vip-evt-991021\", \"timestamp\": \"2026-11-15T16:00:29Z\", \"tenantName\": \"corp-prod\", \"eventType\": \"AUTHENTICATION\", \"action\": \"VERIFY_OTP\", \"userId\": \"rjohnson\", \"userLoginId\": \"rjohnson@corp.example\", \"clientIp\": \"198.51.100.91\", \"appName\": \"Corp-VPN-Gateway\", \"factor\": \"VIP_TOTP\", \"result\": \"FAILURE\", \"riskScore\": 78}",
+    "{\"eventId\": \"vip-evt-991022\", \"timestamp\": \"2026-11-15T16:01:14Z\", \"tenantName\": \"corp-prod\", \"eventType\": \"AUTHENTICATION\", \"action\": \"FIDO2_ASSERT\", \"userId\": \"mchen\", \"userLoginId\": \"mchen@corp.example\", \"clientIp\": \"203.0.113.44\", \"appName\": \"Corp-SSO-Portal\", \"factor\": \"FIDO2\", \"result\": \"SUCCESS\", \"riskScore\": 5}",
+    "{\"eventId\": \"vip-evt-991023\", \"timestamp\": \"2026-11-15T16:01:48Z\", \"tenantName\": \"corp-prod\", \"eventType\": \"CREDENTIAL_MGMT\", \"action\": \"ENROLL_DEVICE\", \"userId\": \"kpatel\", \"userLoginId\": \"kpatel@corp.example\", \"clientIp\": \"10.14.2.35\", \"appName\": \"VIP-SelfService\", \"factor\": \"VIP_MOBILE\", \"result\": \"SUCCESS\", \"riskScore\": 10}",
+    "{\"eventId\": \"vip-evt-991024\", \"timestamp\": \"2026-11-15T16:02:22Z\", \"tenantName\": \"corp-prod\", \"eventType\": \"AUTHENTICATION\", \"action\": \"VERIFY_PUSH\", \"userId\": \"jdoe\", \"userLoginId\": \"jdoe@corp.example\", \"clientIp\": \"192.0.2.88\", \"appName\": \"Corp-VPN-Gateway\", \"factor\": \"VIP_PUSH\", \"result\": \"DENIED_BY_USER\", \"riskScore\": 92}",
+    "{\"eventId\": \"vip-evt-991025\", \"timestamp\": \"2026-11-15T16:03:08Z\", \"tenantName\": \"corp-prod\", \"eventType\": \"AUTHENTICATION\", \"action\": \"VERIFY_OTP\", \"userId\": \"ekim\", \"userLoginId\": \"ekim@corp.example\", \"clientIp\": \"198.51.100.65\", \"appName\": \"Citrix-Gateway\", \"factor\": \"VIP_PUSH\", \"result\": \"SUCCESS\", \"riskScore\": 8}",
+    "{\"eventId\": \"vip-evt-991026\", \"timestamp\": \"2026-11-15T16:03:45Z\", \"tenantName\": \"corp-prod\", \"eventType\": \"POLICY_EVAL\", \"action\": \"RISK_STEPUP\", \"userId\": \"lpatel\", \"userLoginId\": \"lpatel@corp.example\", \"clientIp\": \"198.51.100.77\", \"appName\": \"Corp-VPN-Gateway\", \"factor\": \"VIP_PUSH\", \"result\": \"CHALLENGE\", \"riskScore\": 55}"
+  ]
+}

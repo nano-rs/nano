@@ -1,0 +1,23 @@
+{
+  "id": "digital_shadows_ioc",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Digital Shadows Indicators",
+  "description": "Google SecOps [DIGITAL_SHADOWS_IOC] (JSON) — Digital Shadows (ReliaQuest) SearchLight threat indicator JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\": \"ds-ioc-41900\", \"published\": \"2026-11-15T22:20:01Z\", \"type\": \"INDICATOR\", \"indicator_type\": \"ipv4-addr\", \"indicator_value\": \"198.51.100.191\", \"threat_actor\": \"Synthetic-Actor-Alpha\", \"confidence\": 88, \"severity\": \"HIGH\", \"classification\": \"Command and Control\", \"description\": \"Active staging server observed\", \"tlp\": \"AMBER\", \"first_seen\": \"2026-11-15T20:20:01Z\"}",
+    "{\"id\": \"ds-ioc-41901\", \"published\": \"2026-11-15T22:20:29Z\", \"type\": \"INDICATOR\", \"indicator_type\": \"domain-name\", \"indicator_value\": \"c2-drop.malicious.example\", \"threat_actor\": \"Synthetic-Actor-Alpha\", \"confidence\": 92, \"severity\": \"CRITICAL\", \"classification\": \"Malware Distribution\", \"description\": \"Domain resolving to phishing kit\", \"tlp\": \"AMBER\", \"first_seen\": \"2026-11-15T20:20:29Z\"}",
+    "{\"id\": \"ds-ioc-41902\", \"published\": \"2026-11-15T22:21:14Z\", \"type\": \"INDICATOR\", \"indicator_type\": \"url\", \"indicator_value\": \"https://sso-verify.bad.example/login\", \"threat_actor\": \"Synthetic-Actor-Beta\", \"confidence\": 85, \"severity\": \"HIGH\", \"classification\": \"Phishing\", \"description\": \"Brand impersonation credential harvester\", \"tlp\": \"AMBER\", \"first_seen\": \"2026-11-15T20:21:14Z\"}",
+    "{\"id\": \"ds-ioc-41903\", \"published\": \"2026-11-15T22:21:48Z\", \"type\": \"INDICATOR\", \"indicator_type\": \"ipv4-addr\", \"indicator_value\": \"192.0.2.144\", \"threat_actor\": \"Synthetic-Actor-Gamma\", \"confidence\": 90, \"severity\": \"CRITICAL\", \"classification\": \"Botnet C2\", \"description\": \"Beacon sinkhole correlation\", \"tlp\": \"AMBER\", \"first_seen\": \"2026-11-15T20:21:48Z\"}",
+    "{\"id\": \"ds-ioc-41904\", \"published\": \"2026-11-15T22:22:22Z\", \"type\": \"INDICATOR\", \"indicator_type\": \"file-sha256\", \"indicator_value\": \"a3f5c8e9b2d104765890123456789abcdef0123456789abcdef0123456789abc\", \"threat_actor\": \"Synthetic-Actor-Delta\", \"confidence\": 95, \"severity\": \"CRITICAL\", \"classification\": \"Ransomware\", \"description\": \"Loader binary hash from intel feed\", \"tlp\": \"AMBER\", \"first_seen\": \"2026-11-15T20:22:22Z\"}",
+    "{\"id\": \"ds-ioc-41905\", \"published\": \"2026-11-15T22:23:08Z\", \"type\": \"INDICATOR\", \"indicator_type\": \"domain-name\", \"indicator_value\": \"tunnel-exfil.bad.example\", \"threat_actor\": \"Synthetic-Actor-Beta\", \"confidence\": 78, \"severity\": \"MEDIUM\", \"classification\": \"Data Exfiltration\", \"description\": \"Suspicious DNS tunneling endpoint\", \"tlp\": \"AMBER\", \"first_seen\": \"2026-11-15T20:23:08Z\"}",
+    "{\"id\": \"ds-ioc-41906\", \"published\": \"2026-11-15T22:23:45Z\", \"type\": \"INDICATOR\", \"indicator_type\": \"ipv4-addr\", \"indicator_value\": \"203.0.113.199\", \"threat_actor\": \"Synthetic-Actor-Epsilon\", \"confidence\": 72, \"severity\": \"MEDIUM\", \"classification\": \"Vulnerability Scanning\", \"description\": \"Mass exploit probe source\", \"tlp\": \"AMBER\", \"first_seen\": \"2026-11-15T20:23:45Z\"}"
+  ]
+}

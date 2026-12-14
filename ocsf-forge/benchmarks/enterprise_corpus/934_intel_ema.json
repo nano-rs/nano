@@ -1,0 +1,26 @@
+{
+  "id": "intel_ema",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Intel Endpoint Management Assistant",
+  "description": "Google SecOps [INTEL_EMA] (SYSLOG) — Intel Endpoint Management Assistant (EMA) syslog out-of-band vPro/AMT audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "device.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 05:02:11 intel-ema01.corp.internal IntelEMA[1842]: EventId=4001 Level=Information Timestamp=\"2026-11-15T05:02:11Z\" Tenant=\"CorpIT\" User=\"admin.ops@corp.example\" ClientIP=\"10.10.2.15\" Endpoint=\"WKS-ENG-021.corp.internal\" EndpointIP=\"10.20.4.21\" Action=\"AMT_KVM_Session_Started\" Result=\"Success\" Message=\"Remote KVM management session initiated on vPro endpoint\"",
+    "<134>Nov 15 05:10:44 intel-ema01.corp.internal IntelEMA[1842]: EventId=4002 Level=Information Timestamp=\"2026-11-15T05:10:44Z\" Tenant=\"CorpIT\" User=\"admin.ops@corp.example\" ClientIP=\"10.10.2.15\" Endpoint=\"WKS-ENG-021.corp.internal\" EndpointIP=\"10.20.4.21\" Action=\"AMT_Power_Reset\" Result=\"Success\" Message=\"Out-of-band hardware power reset issued via Intel AMT\"",
+    "<134>Nov 15 05:19:22 intel-ema01.corp.internal IntelEMA[1842]: EventId=4010 Level=Warning Timestamp=\"2026-11-15T05:19:22Z\" Tenant=\"CorpIT\" User=\"helpdesk.j@corp.example\" ClientIP=\"10.10.5.33\" Endpoint=\"WKS-FIN-048.corp.internal\" EndpointIP=\"10.24.4.48\" Action=\"User_Login_Failed\" Result=\"Failure\" Message=\"Invalid credentials supplied to Intel EMA management portal\"",
+    "<134>Nov 15 05:27:05 intel-ema01.corp.internal IntelEMA[1842]: EventId=4015 Level=Information Timestamp=\"2026-11-15T05:27:05Z\" Tenant=\"CorpIT\" User=\"sec.eng@corp.example\" ClientIP=\"10.10.2.18\" Endpoint=\"WKS-HR-012.corp.internal\" EndpointIP=\"10.22.1.12\" Action=\"AMT_Profile_Provisioned\" Result=\"Success\" Message=\"Applied TLS-enforced Intel AMT configuration profile\"",
+    "<134>Nov 15 05:35:48 intel-ema01.corp.internal IntelEMA[1842]: EventId=4022 Level=Information Timestamp=\"2026-11-15T05:35:48Z\" Tenant=\"CorpIT\" User=\"admin.ops@corp.example\" ClientIP=\"10.10.2.15\" Endpoint=\"SRV-KIOSK-04.corp.internal\" EndpointIP=\"10.50.4.14\" Action=\"Remote_Terminal_Connected\" Result=\"Success\" Message=\"Serial-over-LAN terminal session opened\"",
+    "<134>Nov 15 05:44:19 intel-ema01.corp.internal IntelEMA[1842]: EventId=4031 Level=Warning Timestamp=\"2026-11-15T05:44:19Z\" Tenant=\"CorpIT\" User=\"unknown_user@corp.example\" ClientIP=\"198.51.100.144\" Endpoint=\"intel-ema01.corp.internal\" EndpointIP=\"10.10.2.10\" Action=\"API_Token_Rejected\" Result=\"Failure\" Message=\"Unauthorized REST API access attempt rejected\"",
+    "<134>Nov 15 05:52:33 intel-ema01.corp.internal IntelEMA[1842]: EventId=4040 Level=Information Timestamp=\"2026-11-15T05:52:33Z\" Tenant=\"CorpIT\" User=\"sec.eng@corp.example\" ClientIP=\"10.10.2.18\" Endpoint=\"WKS-EXEC-02.corp.internal\" EndpointIP=\"10.19.0.2\" Action=\"Endpoint_Deprovisioned\" Result=\"Success\" Message=\"Intel AMT unprovisioned prior to hardware retirement\""
+  ]
+}

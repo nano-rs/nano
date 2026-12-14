@@ -1,0 +1,23 @@
+{
+  "id": "cisco_ucs_manager_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Cisco UCS",
+  "description": "Google SecOps [CISCO_UCS] (SYSLOG) — Cisco UCS Manager %UCSM-6-AUDIT administrative audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<190>Nov 28 14:22:01 ucs-fi-a.corp.example.com %UCSM-6-AUDIT: [F0410][modified][info][org-root/ls-prod-web-01] Service profile prod-web-01 modified by user adm_alice from 10.20.0.40 action Modify",
+    "<190>Nov 28 14:22:07 ucs-fi-a.corp.example.com %UCSM-6-AUDIT: [F0411][created][info][org-root/ls-stage-app-04] Service profile stage-app-04 created by user adm_dave from 10.20.0.42 action Create",
+    "<188>Nov 28 14:22:13 ucs-fi-a.corp.example.com %UCSM-4-AUDIT: [F0412][deleted][warning][org-root/ls-legacy-01] Service profile legacy-01 deleted by user adm_carol from 10.20.0.45 action Delete",
+    "<190>Nov 28 14:22:19 ucs-fi-b.corp.example.com %UCSM-6-AUDIT: [F0413][login][info][sys/user-ext/user-adm_alice] Session opened for user adm_alice from 10.20.0.40 action Login",
+    "<188>Nov 28 14:22:25 ucs-fi-b.corp.example.com %UCSM-4-AUDIT: [F0414][failed][warning][sys/user-ext/user-eve] Authentication failed for user eve from 203.0.113.77 action Login",
+    "<190>Nov 28 14:22:31 ucs-fi-a.corp.example.com %UCSM-6-AUDIT: [F0415][modified][info][sys/fw-system] Firmware policy updated by user adm_dave from 10.20.0.42 action Update",
+    "<190>Nov 28 14:22:38 ucs-fi-a.corp.example.com %UCSM-6-AUDIT: [F0416][modified][info][fabric/lan/net-VLAN100] VLAN 100 uplink policy changed by user adm_alice from 10.20.0.40 action Modify"
+  ]
+}

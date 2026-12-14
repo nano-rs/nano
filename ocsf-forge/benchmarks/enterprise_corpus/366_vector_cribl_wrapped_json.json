@@ -1,0 +1,23 @@
+{
+  "id": "vector_cribl_wrapped_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "Vector Cribl Wrapped",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for Vector Cribl Wrapped [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"_time\":1795875721.112,\"cribl_breaker\":\"fallback\",\"cribl_pipe\":\"secops_fw_route\",\"host\":\"cribl-worker-01.corp.example.com\",\"source\":\"udp:514\",\"sourcetype\":\"pan:traffic\",\"index\":\"net_prod\",\"_raw\":\"2026-11-28T14:22:01Z fw-dc-01 action=allow src_ip=10.20.1.15 src_port=51422 dst_ip=198.51.100.44 dst_port=443 proto=TCP app=ssl bytes=18420 rule=Allow-Outbound\"}",
+    "{\"_time\":1795875725.224,\"cribl_breaker\":\"fallback\",\"cribl_pipe\":\"secops_fw_route\",\"host\":\"cribl-worker-01.corp.example.com\",\"source\":\"udp:514\",\"sourcetype\":\"pan:traffic\",\"index\":\"net_prod\",\"_raw\":\"2026-11-28T14:22:05Z fw-dc-01 action=deny src_ip=203.0.113.77 src_port=44100 dst_ip=198.51.100.12 dst_port=22 proto=TCP app=ssh bytes=60 rule=Deny-Inbound-SSH\"}",
+    "{\"_time\":1795875730.336,\"cribl_breaker\":\"fallback\",\"cribl_pipe\":\"secops_fw_route\",\"host\":\"cribl-worker-02.corp.example.com\",\"source\":\"udp:514\",\"sourcetype\":\"pan:traffic\",\"index\":\"net_prod\",\"_raw\":\"2026-11-28T14:22:10Z fw-dc-02 action=allow src_ip=10.20.3.12 src_port=47210 dst_ip=10.20.9.20 dst_port=5432 proto=TCP app=postgresql bytes=92410 rule=Allow-App-To-DB\"}",
+    "{\"_time\":1795875735.448,\"vector_host\":\"vec-edge-01.corp.example.com\",\"source_type\":\"syslog\",\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"facility\":\"local0\",\"severity\":\"warning\",\"message\":\"2026-11-28T14:22:15Z fw-dc-01 action=drop src_ip=10.20.5.33 src_port=49880 dst_ip=203.0.113.199 dst_port=8080 proto=TCP app=unknown-tcp bytes=120 rule=Block-C2-Egress\"}",
+    "{\"_time\":1795875740.56,\"vector_host\":\"vec-edge-01.corp.example.com\",\"source_type\":\"syslog\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"facility\":\"local0\",\"severity\":\"info\",\"message\":\"2026-11-28T14:22:20Z fw-dc-01 action=allow src_ip=10.20.1.18 src_port=53011 dst_ip=192.0.2.53 dst_port=53 proto=UDP app=dns bytes=198 rule=Allow-DNS\"}",
+    "{\"_time\":1795875745.672,\"cribl_breaker\":\"fallback\",\"cribl_pipe\":\"secops_fw_route\",\"host\":\"cribl-worker-02.corp.example.com\",\"source\":\"tcp:6514\",\"sourcetype\":\"pan:traffic\",\"index\":\"net_prod\",\"_raw\":\"2026-11-28T14:22:25Z fw-dc-02 action=reset-both src_ip=192.0.2.88 src_port=59012 dst_ip=198.51.100.12 dst_port=443 proto=TCP app=web-browsing bytes=512 rule=IPS-Reset-SQLi\"}",
+    "{\"_time\":1795875750.784,\"vector_host\":\"vec-edge-02.corp.example.com\",\"source_type\":\"syslog\",\"timestamp\":\"2026-11-28T14:22:30.784Z\",\"facility\":\"local0\",\"severity\":\"info\",\"message\":\"2026-11-28T14:22:30Z fw-dc-02 action=allow src_ip=2001:db8:10::15 src_port=54321 dst_ip=2001:db8:20::44 dst_port=443 proto=TCP app=ssl bytes=14210 rule=Allow-IPv6-Web\"}"
+  ]
+}

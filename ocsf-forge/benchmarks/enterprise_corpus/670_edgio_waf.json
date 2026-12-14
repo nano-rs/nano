@@ -1,0 +1,24 @@
+{
+  "id": "edgio_waf",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Edgio WAF",
+  "description": "Google SecOps [EDGIO_WAF] (JSON) — Edgio AppOps Web Application Firewall JSON security events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T17:05:01Z\", \"uuid\": \"edg-90281740\", \"client_ip\": \"198.51.100.72\", \"host\": \"shop.corp.example\", \"url\": \"/api/v1/orders?id=1%20OR%201=1\", \"method\": \"GET\", \"status_code\": 403, \"action_type\": \"ALERT_AND_BLOCK\", \"attack_type\": \"SQLI\", \"rule_id\": \"400102\", \"profile_name\": \"Prod-WAF-Policy\", \"country\": \"US\", \"user_agent\": \"curl/8.4.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:05:29Z\", \"uuid\": \"edg-90281741\", \"client_ip\": \"198.51.100.84\", \"host\": \"shop.corp.example\", \"url\": \"/search?q=<script>alert(1)</script>\", \"method\": \"GET\", \"status_code\": 403, \"action_type\": \"ALERT_AND_BLOCK\", \"attack_type\": \"XSS\", \"rule_id\": \"400205\", \"profile_name\": \"Prod-WAF-Policy\", \"country\": \"DE\", \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:06:14Z\", \"uuid\": \"edg-90281742\", \"client_ip\": \"203.0.113.61\", \"host\": \"api.corp.example\", \"url\": \"/v2/login\", \"method\": \"POST\", \"status_code\": 429, \"action_type\": \"RATE_LIMIT\", \"attack_type\": \"BOT\", \"rule_id\": \"400501\", \"profile_name\": \"Prod-WAF-Policy\", \"country\": \"NL\", \"user_agent\": \"python-requests/2.31\"}",
+    "{\"timestamp\": \"2026-11-15T17:06:48Z\", \"uuid\": \"edg-90281743\", \"client_ip\": \"192.0.2.88\", \"host\": \"shop.corp.example\", \"url\": \"/../../etc/passwd\", \"method\": \"GET\", \"status_code\": 403, \"action_type\": \"ALERT_AND_BLOCK\", \"attack_type\": \"PATH_TRAVERSAL\", \"rule_id\": \"400310\", \"profile_name\": \"Prod-WAF-Policy\", \"country\": \"FR\", \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:07:22Z\", \"uuid\": \"edg-90281744\", \"client_ip\": \"198.51.100.31\", \"host\": \"shop.corp.example\", \"url\": \"/products/featured\", \"method\": \"GET\", \"status_code\": 200, \"action_type\": \"ALLOW\", \"attack_type\": \"NONE\", \"rule_id\": \"0\", \"profile_name\": \"Prod-WAF-Policy\", \"country\": \"US\", \"user_agent\": \"Mozilla/5.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:08:08Z\", \"uuid\": \"edg-90281745\", \"client_ip\": \"198.51.100.95\", \"host\": \"api.corp.example\", \"url\": \"/v1/exec\", \"method\": \"POST\", \"status_code\": 403, \"action_type\": \"ALERT_AND_BLOCK\", \"attack_type\": \"RCE\", \"rule_id\": \"400412\", \"profile_name\": \"Prod-WAF-Policy\", \"country\": \"RO\", \"user_agent\": \"Go-http-client/2.0\"}",
+    "{\"timestamp\": \"2026-11-15T17:08:45Z\", \"uuid\": \"edg-90281746\", \"client_ip\": \"203.0.113.44\", \"host\": \"shop.corp.example\", \"url\": \"/checkout\", \"method\": \"POST\", \"status_code\": 200, \"action_type\": \"ALERT_ONLY\", \"attack_type\": \"ANOMALY\", \"rule_id\": \"400900\", \"profile_name\": \"Prod-WAF-Policy\", \"country\": \"GB\", \"user_agent\": \"Mozilla/5.0\"}"
+  ]
+}

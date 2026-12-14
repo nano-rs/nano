@@ -1,0 +1,23 @@
+{
+  "id": "cisco_unity_connection",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco Unity Connection",
+  "description": "Google SecOps [CISCO_UNITY_CONNECTION] (SYSLOG + KV) — Cisco Unity Connection (%UC_AUDITLOG-) syslog+KV admin audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 12:20:01 cuc-01.corp.internal local7 6 : 2104: cuc-01.corp.internal: Nov 15 2026 12:20:01.331 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=voicemailadmin][ClientAddress=10.10.2.55][Severity=6][EventType=UserLogging][ResourceAccessed=CUC Administration][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco Unity Connection][AuditDetails=Admin login successful]",
+    "<134>Nov 15 12:20:29 cuc-01.corp.internal local7 6 : 2105: cuc-01.corp.internal: Nov 15 2026 12:20:29.331 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=voicemailadmin][ClientAddress=10.10.2.55][Severity=6][EventType=GeneralConfigurationUpdate][ResourceAccessed=Authentication Rule][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco Unity Connection][AuditDetails=Mailbox PIN policy updated]",
+    "<134>Nov 15 12:21:14 cuc-01.corp.internal local7 6 : 2106: cuc-01.corp.internal: Nov 15 2026 12:21:14.331 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=helpdesk01][ClientAddress=10.10.2.58][Severity=6][EventType=UserPasswordChange][ResourceAccessed=Mailbox alvarez][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco Unity Connection][AuditDetails=Reset voicemail PIN]",
+    "<134>Nov 15 12:21:48 cuc-01.corp.internal local7 4 : 2107: cuc-01.corp.internal: Nov 15 2026 12:21:48.331 UTC : %UC_AUDITLOG-4-AdministrativeEvent: %[UserID=unknown_usr][ClientAddress=10.10.9.91][Severity=4][EventType=UserLogging][ResourceAccessed=CUC Administration][EventStatus=Failure][AuditCategory=AdministrativeEvent][ComponentID=Cisco Unity Connection][AuditDetails=Authentication rejected]",
+    "<134>Nov 15 12:22:22 cuc-01.corp.internal local7 6 : 2108: cuc-01.corp.internal: Nov 15 2026 12:22:22.331 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=voicemailadmin][ClientAddress=10.10.2.55][Severity=6][EventType=GeneralConfigurationUpdate][ResourceAccessed=Call Handler Main][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco Unity Connection][AuditDetails=Updated holiday greeting schedule]",
+    "<134>Nov 15 12:23:08 cuc-01.corp.internal local7 6 : 2109: cuc-01.corp.internal: Nov 15 2026 12:23:08.331 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=helpdesk01][ClientAddress=10.10.2.58][Severity=6][EventType=UserAccountUnlock][ResourceAccessed=Mailbox rjohnson][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco Unity Connection][AuditDetails=Unlocked voicemail account]",
+    "<134>Nov 15 12:23:45 cuc-01.corp.internal local7 6 : 2110: cuc-01.corp.internal: Nov 15 2026 12:23:45.331 UTC : %UC_AUDITLOG-6-AdministrativeEvent: %[UserID=voicemailadmin][ClientAddress=10.10.2.55][Severity=6][EventType=UserLogging][ResourceAccessed=CUC Administration][EventStatus=Success][AuditCategory=AdministrativeEvent][ComponentID=Cisco Unity Connection][AuditDetails=Admin session ended]"
+  ]
+}

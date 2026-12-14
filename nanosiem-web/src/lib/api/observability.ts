@@ -60,6 +60,14 @@ export type ServiceHealth = 'good' | 'warn' | 'bad';
 // GET /api/search/services
 // ---------------------------------------------------------------------------
 
+/** One per-bucket sparkline point on a Services overview row. */
+export interface ServiceSparklinePoint extends SeriesPoint {
+  /** Bucket error fraction (0..1), when emitted by the backend. */
+  error_rate?: number;
+  /** Bucket p95 latency in ms, when emitted by the backend. */
+  p95_ms?: number;
+}
+
 /** One row in the Services overview (RED aggregate per service_name). */
 export interface ServiceSummary {
   service: string;
@@ -72,8 +80,8 @@ export interface ServiceSummary {
   p95_ms: number;
   p99_ms: number;
   health: ServiceHealth;
-  /** Per-bucket request-count sparkline. */
-  sparkline: SeriesPoint[];
+  /** Per-bucket RED sparkline (request count in `v`, plus `error_rate` & `p95_ms`). */
+  sparkline: ServiceSparklinePoint[];
 }
 
 export interface ServicesResponse {

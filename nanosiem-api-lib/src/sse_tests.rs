@@ -33,7 +33,10 @@ async fn headers(path: &str) -> axum::http::HeaderMap {
 async fn event_streams_opt_out_of_proxy_buffering() {
     let h = headers("/stream").await;
     assert_eq!(h.get("x-accel-buffering").unwrap(), "no");
-    assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-cache");
+    assert_eq!(
+        h.get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store, no-cache"
+    );
 }
 
 #[tokio::test]

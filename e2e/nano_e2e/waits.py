@@ -91,7 +91,12 @@ def vector_reloads_quiet(project: str, quiet: float = 15.0, timeout: float = 150
     stranded by a Vector topology reload"). Scenarios that are not about that
     finding start their senders after the reloads settle.
     """
+    import os
     import subprocess
+
+    if (os.environ.get("E2E_BACKEND") or "").strip().lower() in ("spool", "nanostore"):
+        # No Vector container runs under --backend spool.
+        return 0.0
 
     start = time.monotonic()
     while True:

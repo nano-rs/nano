@@ -31,3 +31,13 @@ fn visible_dashboard_owned_by_someone_else_is_access_denied() {
         DashboardRepositoryError::AccessDenied(got) if got == id
     ));
 }
+
+#[test]
+fn dashboard_list_page_is_clamped() {
+    assert_eq!(clamp_list_page(None, None), (1000, 0));
+    assert_eq!(clamp_list_page(Some(0), Some(-5)), (1, 0));
+    assert_eq!(clamp_list_page(Some(-1), None), (1, 0));
+    assert_eq!(clamp_list_page(Some(10_000), Some(40)), (1000, 40));
+    assert_eq!(clamp_list_page(Some(1000), Some(1000)), (1000, 1000));
+    assert_eq!(clamp_list_page(Some(50), Some(0)), (50, 0));
+}

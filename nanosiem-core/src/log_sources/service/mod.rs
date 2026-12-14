@@ -18,6 +18,8 @@ pub use crud::DeletedLogSource;
 mod deployment;
 mod health;
 mod helpers;
+mod nanostore;
+pub use nanostore::{NanostorePipelineBatchLockGuard, NanostorePipelineLockGuard};
 pub mod ocsf_attestation;
 pub use ocsf_attestation::{OcsfGateInput, OcsfGateOutcome, OcsfPrecheck};
 pub mod pipe;

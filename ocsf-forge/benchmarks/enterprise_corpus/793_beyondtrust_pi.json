@@ -1,0 +1,25 @@
+{
+  "id": "beyondtrust_pi",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "BeyondTrust Privileged Identity",
+  "description": "Google SecOps [BEYONDTRUST_PI] (SYSLOG) — BeyondTrust Privileged Identity syslog credential and session audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3003,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:10:00 btpi01.corp.internal BeyondTrustPI: [Audit] Time=\"2026-11-15T08:10:00Z\" EventType=\"CredentialCheckout\" User=\"CORP\\alice\" TargetAccount=\"svc_dbadmin\" TargetSystem=\"db-01.corp.internal\" SourceIP=\"198.51.100.11\" Result=\"Success\" Message=\"Checked out managed credential\"",
+    "<134>Nov 15 08:13:00 btpi01.corp.internal BeyondTrustPI: [Audit] Time=\"2026-11-15T08:13:00Z\" EventType=\"CredentialCheckin\" User=\"CORP\\bob\" TargetAccount=\"svc_dbadmin\" TargetSystem=\"db-01.corp.internal\" SourceIP=\"198.51.100.12\" Result=\"Success\" Message=\"Credential checked back in\"",
+    "<134>Nov 15 08:16:00 btpi01.corp.internal BeyondTrustPI: [Audit] Time=\"2026-11-15T08:16:00Z\" EventType=\"PasswordRotation\" User=\"CORP\\carol\" TargetAccount=\"svc_etl\" TargetSystem=\"etl-02.corp.internal\" SourceIP=\"198.51.100.13\" Result=\"Success\" Message=\"Scheduled password rotation completed\"",
+    "<134>Nov 15 08:19:00 btpi01.corp.internal BeyondTrustPI: [Audit] Time=\"2026-11-15T08:19:00Z\" EventType=\"CheckoutDenied\" User=\"CORP\\dave\" TargetAccount=\"Administrator\" TargetSystem=\"dc01.corp.internal\" SourceIP=\"198.51.100.14\" Result=\"Denied\" Message=\"Missing change ticket approval\"",
+    "<134>Nov 15 08:22:00 btpi01.corp.internal BeyondTrustPI: [Audit] Time=\"2026-11-15T08:22:00Z\" EventType=\"SessionStart\" User=\"CORP\\eve\" TargetAccount=\"root\" TargetSystem=\"srv-pay-01.corp.internal\" SourceIP=\"198.51.100.15\" Result=\"Success\" Message=\"SSH proxy session initiated\"",
+    "<134>Nov 15 08:25:00 btpi01.corp.internal BeyondTrustPI: [Audit] Time=\"2026-11-15T08:25:00Z\" EventType=\"SessionEnd\" User=\"CORP\\frank\" TargetAccount=\"root\" TargetSystem=\"srv-pay-01.corp.internal\" SourceIP=\"198.51.100.16\" Result=\"Success\" Message=\"SSH proxy session terminated\"",
+    "<134>Nov 15 08:28:00 btpi01.corp.internal BeyondTrustPI: [Audit] Time=\"2026-11-15T08:28:00Z\" EventType=\"AuditLoginFailed\" User=\"CORP\\grace\" TargetAccount=\"secadmin\" TargetSystem=\"btpi01.corp.internal\" SourceIP=\"198.51.100.17\" Result=\"Failure\" Message=\"Invalid MFA verification code\""
+  ]
+}

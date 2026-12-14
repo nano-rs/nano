@@ -1,0 +1,26 @@
+{
+  "id": "zeek_ssl_ja4_tsv",
+  "category": "wire_format_edge_cases",
+  "vendor": "Zeek Ssl Ja4",
+  "description": "Enterprise wire format edge cases telemetry (TSV/CSV/Pipe/ELFF) for Zeek Ssl Ja4 [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tversion\tcipher\tcurve\tserver_name\tresumed\tnext_protocol\testablished\tssl_history\tja3\tja3s\tja4\tvalidation_status",
+    "#types\ttime\tstring\taddr\tport\taddr\tport\tstring\tstring\tstring\tstring\tbool\tstring\tbool\tstring\tstring\tstring\tstring\tstring",
+    "1795875721.112000\tCsslJ0001\t2001:db8:10::15\t54321\t2001:db8:20::44\t443\tTLSv13\tTLS_AES_256_GCM_SHA384\tx25519\tapi.example.com\tF\th2\tT\tCsxknI\t771aaa00011122233344455566677701\t771bbb00011122233344455566677701\tt13d1516h2_8daaf6152771_b0da82dd1658\tok",
+    "1795875725.223000\tCsslJ0002\t10.20.5.33\t49880\t203.0.113.199\t443\tTLSv12\tTLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\tsecp256r1\tc2.example.net\tF\t-\tT\tCsxGdJ\t72a589da586844d7f0818ce684948eea\ta0e9f5d64349fb13191bc781f81f42e1\tt12d190900_9dc949149365_97f8aa674fd9\tself signed certificate",
+    "1795875729.334000\tCsslJ0003\t10.20.1.16\t52104\t198.51.100.44\t443\tTLSv13\tTLS_AES_128_GCM_SHA256\tx25519\tportal.example.com\tT\th2\tT\tCsI\t771aaa00011122233344455566677703\t771bbb00011122233344455566677703\tt13d1516h2_8daaf6152771_e5627efa2ab1\tok",
+    "1795875733.445000\tCsslJ0004\t203.0.113.77\t48210\t198.51.100.12\t443\tTLSv12\tTLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\tsecp256r1\t-\tF\thttp/1.1\tF\tCs\t3b5074b1b5d032e5620f69f9f700ff0e\t-\tt12i120800_2b729b4bf6f3_000000000000\t-",
+    "1795875737.556000\tCsslJ0005\t10.20.3.12\t47210\t10.20.9.20\t5432\tTLSv13\tTLS_CHACHA20_POLY1305_SHA256\tx25519\tpg-prod.corp.example.com\tF\t-\tT\tCsxknI\t771aaa00011122233344455566677705\t771bbb00011122233344455566677705\tt13d131200_f57a46bbacb6_d16a8b391f12\tok",
+    "1795875741.667000\tCsslJ0006\t10.20.1.18\t53011\t192.0.2.66\t8443\tTLSv12\tTLS_RSA_WITH_AES_128_CBC_SHA\t-\tphish.example.org\tF\thttp/1.1\tT\tCsxGdJ\t51c64c77e60f3980eea90869b68c58a8\t2b0648ab686ee45e0e7c35fcfb0eea7e\tt12d080500_a1b2c3d4e5f6_112233445566\tcertificate has expired",
+    "1795875745.778000\tCsslJ0007\t2001:db8:10::30\t61204\t2001:db8:20::55\t443\tTLSv13\tTLS_AES_256_GCM_SHA384\tx25519\tmail.example.com\tF\th2\tT\tCsxknI\t771aaa00011122233344455566677707\t771bbb00011122233344455566677707\tt13d1516h2_8daaf6152771_b0da82dd1658\tok"
+  ]
+}

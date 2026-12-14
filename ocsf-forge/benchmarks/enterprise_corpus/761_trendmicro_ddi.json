@@ -1,0 +1,25 @@
+{
+  "id": "trendmicro_ddi",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "TrendMicro Deep Discovery Inspector",
+  "description": "Google SecOps [TRENDMICRO_DDI] (SYSLOG) — Trend Micro Deep Discovery Inspector (DDI) network threat syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:40:01 ddi01.corp.internal DDI: 2026-11-15T23:40:01Z event=\"C&C Callback\" severity=\"High\" src_ip=\"10.14.8.15\" src_port=52104 dst_ip=\"198.51.100.195\" dst_port=443 proto=\"TCP\" host=\"wkstn-mkt-04\" rule=\"DDI-CC-1042\" threat=\"TROJ_EMOTET\" action=\"Detected\"",
+    "<134>Nov 15 23:40:29 ddi01.corp.internal DDI: 2026-11-15T23:40:29Z event=\"Malicious File Download\" severity=\"Critical\" src_ip=\"10.14.6.32\" src_port=54120 dst_ip=\"192.0.2.144\" dst_port=80 proto=\"TCP\" host=\"wkstn-sales-12\" rule=\"DDI-MAL-2010\" threat=\"RANSOM_LOCKBIT\" action=\"Detected\"",
+    "<134>Nov 15 23:41:14 ddi01.corp.internal DDI: 2026-11-15T23:41:14Z event=\"Lateral Movement SMB\" severity=\"High\" src_ip=\"10.14.3.19\" src_port=59011 dst_ip=\"10.10.0.10\" dst_port=445 proto=\"TCP\" host=\"wkstn-fin-09\" rule=\"DDI-LAT-3005\" threat=\"EXPLOIT_PS_LATERAL\" action=\"Detected\"",
+    "<134>Nov 15 23:41:48 ddi01.corp.internal DDI: 2026-11-15T23:41:48Z event=\"Suspicious DNS Query\" severity=\"Medium\" src_ip=\"10.14.4.18\" src_port=51400 dst_ip=\"10.10.0.53\" dst_port=53 proto=\"UDP\" host=\"wkstn-eng-14\" rule=\"DDI-DNS-1102\" threat=\"DGA_MALICIOUS\" action=\"Detected\"",
+    "<134>Nov 15 23:42:22 ddi01.corp.internal DDI: 2026-11-15T23:42:22Z event=\"Exploit Kit Activity\" severity=\"High\" src_ip=\"198.51.100.188\" src_port=49102 dst_ip=\"10.20.1.15\" dst_port=443 proto=\"TCP\" host=\"srv-web-01\" rule=\"DDI-EXP-4012\" threat=\"CVE-2026-10421\" action=\"Detected\"",
+    "<134>Nov 15 23:43:08 ddi01.corp.internal DDI: 2026-11-15T23:43:08Z event=\"Data Exfiltration Spike\" severity=\"High\" src_ip=\"10.14.5.31\" src_port=60211 dst_ip=\"198.51.100.180\" dst_port=443 proto=\"TCP\" host=\"wkstn-hr-08\" rule=\"DDI-EXF-5001\" threat=\"ANOMALY_UPLOAD\" action=\"Detected\"",
+    "<134>Nov 15 23:43:45 ddi01.corp.internal DDI: 2026-11-15T23:43:45Z event=\"Credential Dumping Network Pattern\" severity=\"Critical\" src_ip=\"10.14.9.18\" src_port=55410 dst_ip=\"10.10.0.10\" dst_port=135 proto=\"TCP\" host=\"wkstn-dev-04\" rule=\"DDI-CRD-6002\" threat=\"TOOL_IMP_SECRETS\" action=\"Detected\""
+  ]
+}

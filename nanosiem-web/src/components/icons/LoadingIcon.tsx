@@ -1,41 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * App-wide loading indicator (NAN-2585) — replaces lucide `Loader2`.
+ * App-wide loading indicator (NAN-2585 / Slide Shift) — replaces lucide `Loader2`.
  *
- * Eight 2×2 pixel-dot clusters on a 15-unit ring; each cluster fades
- * 1 → 0.2 on a staggered 1s linear cycle, so a bright head chases
- * clockwise. The keyframes live in `src/index.css` (`.nano-loading-icon`),
- * including the `prefers-reduced-motion` static fallback.
+ * Three square tiles chasing around a 2×2 grid (`viewBox="0 0 52 52"`: 24×24
+ * tiles, 4-unit gap, 28-unit stride, rx=1.5). Each tile slides 0.55s with
+ * `cubic-bezier(0.65, 0, 0.35, 1)` easing and a 0.1s hold (7s full 4-corner
+ * cycle), brightening from 0.35 → 1 → 0.35 while in motion. Keyframes live in
+ * `src/index.css` (`.nano-loading-icon`), including the `prefers-reduced-motion`
+ * static L-mark fallback.
  *
  * Drop-in for `<Loader2 className="h-4 w-4 animate-spin" />`: same 24px
- * default size, sized by className, colored by `currentColor`. It animates
- * itself, so an `animate-spin` class is stripped rather than rotating the
- * ring. Fill-based by design (pixel dots) — the 1.5 stroke-width icon
- * convention does not apply.
- *
- * Geometry and timing recreated from the "loading" spinner in loading-dev
- * (https://loading.dev/spinners/loading):
- *   MIT License, Copyright (c) 2026 Jakub Krehel
- *   https://github.com/jakubkrehel/loading/blob/main/LICENSE.md
+ * default size, sized by className, colored by `currentColor` so it follows
+ * active theme/semantic colors automatically. It animates itself, so an
+ * `animate-spin` class is stripped rather than rotating the grid. Fill-based
+ * by design — the 1.5 stroke-width icon convention does not apply.
  */
-import { forwardRef, type CSSProperties, type SVGProps } from 'react';
+import { forwardRef, type SVGProps } from 'react';
 import { cn } from '@/lib/utils';
-
-/** One cluster: four 1×1 dots on a 3×3 grid. */
-const CLUSTER = 'M0 0h1v1H0zM2 0h1v1H2zM0 2h1v1H0zM2 2h1v1H2z';
-
-/** Cluster origins, clockwise from 3 o'clock. */
-const SEGMENTS: ReadonlyArray<readonly [number, number]> = [
-  [12, 6],
-  [10, 10],
-  [6, 12],
-  [2, 10],
-  [0, 6],
-  [2, 2],
-  [6, 0],
-  [10, 2],
-];
 
 function withoutSpin(className: string | undefined): string | undefined {
   return className
@@ -51,22 +33,15 @@ export const LoadingIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
       xmlns="http://www.w3.org/2000/svg"
       width={24}
       height={24}
-      // Edge-to-edge like the source: at the 12-16px sizes most call sites
-      // use, any padding shrinks the 1-unit dots below a device pixel.
-      viewBox="0 0 15 15"
+      viewBox="0 0 52 52"
       fill="currentColor"
       aria-hidden="true"
       className={cn('nano-loading-icon', withoutSpin(className))}
       {...props}
     >
-      {SEGMENTS.map(([x, y], i) => (
-        <path
-          key={i}
-          d={CLUSTER}
-          transform={`translate(${x} ${y})`}
-          style={{ '--nano-loading-step': i } as CSSProperties}
-        />
-      ))}
+      <rect className="nano-ss-b0" width="24" height="24" rx="1.5" />
+      <rect className="nano-ss-b1" width="24" height="24" rx="1.5" />
+      <rect className="nano-ss-b2" width="24" height="24" rx="1.5" />
     </svg>
   ),
 );

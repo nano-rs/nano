@@ -1,0 +1,23 @@
+{
+  "id": "sailpoint_iiq_kv_xml",
+  "category": "gsec_xml_syslog_xml",
+  "vendor": "SailPoint IdentityIQ",
+  "description": "Google SecOps [SAILPOINT_IIQ] (SYSLOG + KV) — SailPoint IdentityIQ governance and entitlement audit syslog+KV events",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 iiq-prod-01.corp.example.com sailpoint-iiq[4410]: timestamp=\"2026-11-28T14:22:01.118Z\" auditId=\"8a80808193a40001\" action=\"entitlementGrant\" source=\"adm_carol\" target=\"alice\" application=\"Active Directory\" instance=\"CORP-AD\" attributeName=\"memberOf\" attributeValue=\"CN=AWS-Prod-Admin,OU=Groups,DC=corp,DC=example,DC=com\" interface=\"LCM\" src_ip=\"10.20.0.45\" result=\"Success\"",
+    "<134>Nov 28 14:22:08 iiq-prod-01.corp.example.com sailpoint-iiq[4410]: timestamp=\"2026-11-28T14:22:08.412Z\" auditId=\"8a80808193a40002\" action=\"entitlementRevoke\" source=\"adm_carol\" target=\"eve\" application=\"Active Directory\" instance=\"CORP-AD\" attributeName=\"memberOf\" attributeValue=\"CN=Domain Admins,CN=Users,DC=corp,DC=example,DC=com\" interface=\"Certification\" src_ip=\"10.20.0.45\" result=\"Success\"",
+    "<134>Nov 28 14:22:15 iiq-prod-01.corp.example.com sailpoint-iiq[4410]: timestamp=\"2026-11-28T14:22:15.209Z\" auditId=\"8a80808193a40003\" action=\"identityCreate\" source=\"Workday-Sync\" target=\"jdoe\" application=\"Workday\" instance=\"HR-PROD\" attributeName=\"status\" attributeValue=\"Active\" interface=\"Task\" src_ip=\"10.20.3.20\" result=\"Success\"",
+    "<134>Nov 28 14:22:22 iiq-prod-01.corp.example.com sailpoint-iiq[4410]: timestamp=\"2026-11-28T14:22:22.774Z\" auditId=\"8a80808193a40004\" action=\"roleAssign\" source=\"adm_alice\" target=\"bob\" application=\"SAP ERP\" instance=\"SAP-PRD\" attributeName=\"assignedRoles\" attributeValue=\"FIN_AP_APPROVER\" interface=\"LCM\" src_ip=\"10.20.0.40\" result=\"Success\"",
+    "<132>Nov 28 14:22:29 iiq-prod-01.corp.example.com sailpoint-iiq[4410]: timestamp=\"2026-11-28T14:22:29.518Z\" auditId=\"8a80808193a40005\" action=\"policyViolation\" source=\"PolicyEngine\" target=\"bob\" application=\"SAP ERP\" instance=\"SAP-PRD\" attributeName=\"sodPolicy\" attributeValue=\"SOX-AP-Create-And-Approve\" interface=\"Task\" src_ip=\"10.20.3.20\" result=\"Alert\"",
+    "<134>Nov 28 14:22:36 iiq-prod-01.corp.example.com sailpoint-iiq[4410]: timestamp=\"2026-11-28T14:22:36.042Z\" auditId=\"8a80808193a40006\" action=\"passwordChange\" source=\"dave\" target=\"dave\" application=\"Active Directory\" instance=\"CORP-AD\" attributeName=\"password\" attributeValue=\"REDACTED\" interface=\"UI\" src_ip=\"10.20.2.25\" result=\"Success\"",
+    "<134>Nov 28 14:22:43 iiq-prod-01.corp.example.com sailpoint-iiq[4410]: timestamp=\"2026-11-28T14:22:43.890Z\" auditId=\"8a80808193a40007\" action=\"certificationSignOff\" source=\"mgr_grace\" target=\"Q4-Access-Review\" application=\"IdentityIQ\" instance=\"IIQ-PROD\" attributeName=\"certStatus\" attributeValue=\"SignedOff\" interface=\"UI\" src_ip=\"10.20.1.32\" result=\"Success\""
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "watchguard_firebox_syslog",
+  "category": "firewalls_ngfw",
+  "vendor": "Watchguard Firebox Syslog",
+  "description": "Enterprise firewalls ngfw telemetry (Syslog prose) for Watchguard Firebox Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 wg-m470-01 firewall: msg_id=\"3000-0148\" Allow 1-Trusted 0-External tcp 10.20.1.15 198.51.100.44 51422 443 offset 8 S 1234567890 win 64240 src_user=\"alice@corp.example.com\" sent_bytes=\"1220\" rcvd_bytes=\"4800\" elapsed_time=\"12 sec(s)\" (HTTPS-proxy-00)",
+    "<132>Nov 28 14:22:05 wg-m470-01 firewall: msg_id=\"3000-0148\" Deny 0-External 2-DMZ tcp 203.0.113.77 198.51.100.10 44100 22 offset 8 S 987654321 win 1024 (Unhandled External Packet-00)",
+    "<134>Nov 28 14:22:10 wg-m470-01 firewall: msg_id=\"3000-0148\" Allow 1-Trusted 0-External udp 10.20.1.18 192.0.2.53 53011 53 src_user=\"charlie@corp.example.com\" sent_bytes=\"96\" rcvd_bytes=\"192\" elapsed_time=\"1 sec(s)\" (DNS-Outbound-00)",
+    "<132>Nov 28 14:22:15 wg-m470-01 firewall: msg_id=\"3000-0148\" Deny 1-Trusted 3-Database tcp 10.20.5.33 10.20.9.5 49880 445 offset 8 S 445566778 win 64240 src_user=\"diana@corp.example.com\" (Deny-Lateral-SMB-00)",
+    "<134>Nov 28 14:22:20 wg-m470-02 firewall: msg_id=\"3000-0148\" Allow 1-Trusted 0-External tcp 10.20.1.25 198.51.100.88 55210 8443 offset 8 S 112233445 win 64240 src_user=\"bob@corp.example.com\" sent_bytes=\"2048\" rcvd_bytes=\"8192\" elapsed_time=\"42 sec(s)\" (CI-HTTPS-00)",
+    "<132>Nov 28 14:22:25 wg-m470-02 firewall: msg_id=\"3000-0148\" Deny 1-Trusted 0-External tcp 10.20.8.41 203.0.113.199 50100 8080 offset 8 S 556677889 win 64240 src_user=\"eve@corp.example.com\" (Botnet-Block-00)"
+  ]
+}

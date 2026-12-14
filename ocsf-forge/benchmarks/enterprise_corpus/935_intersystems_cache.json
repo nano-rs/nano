@@ -1,0 +1,25 @@
+{
+  "id": "intersystems_cache",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "InterSystems Cache",
+  "description": "Google SecOps [INTERSYSTEMS_CACHE] (SYSLOG + KV) — InterSystems Cache / IRIS database syslog key-value security and SQL audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 19 07:05:11 cache-ehr01.corp.internal InterSystemsCache: timestamp=\"2026-11-19T07:05:11Z\" instance=\"PROD_CACHE\" namespace=\"CLINICAL\" event_source=\"%System\" event_type=\"%Security\" event=\"Login\" username=\"dr_patel\" os_username=\"p.patel\" client_ip=\"10.28.4.19\" status=\"Success\" routine=\"%SYS.SECURITY\" description=\"Database authentication succeeded for CLINICAL namespace\"",
+    "<134>Nov 19 07:13:29 cache-ehr01.corp.internal InterSystemsCache: timestamp=\"2026-11-19T07:13:29Z\" instance=\"PROD_CACHE\" namespace=\"CLINICAL\" event_source=\"%System\" event_type=\"%Security\" event=\"LoginFailure\" username=\"admin_bad\" os_username=\"unknown\" client_ip=\"10.22.5.77\" status=\"Failure\" routine=\"%SYS.SECURITY\" description=\"Invalid password supplied for InterSystems Cache login\"",
+    "<134>Nov 19 07:22:04 cache-ehr01.corp.internal InterSystemsCache: timestamp=\"2026-11-19T07:22:04Z\" instance=\"PROD_CACHE\" namespace=\"BILLING\" event_source=\"%System\" event_type=\"%SQL\" event=\"ExecuteQuery\" username=\"svc_claims\" os_username=\"svc_claims\" client_ip=\"10.28.6.14\" status=\"Success\" routine=\"SQL.Query\" description=\"SELECT patient_id, claim_amt FROM Billing.Claims WHERE status = 'OPEN'\"",
+    "<134>Nov 19 07:30:41 cache-ehr01.corp.internal InterSystemsCache: timestamp=\"2026-11-19T07:30:41Z\" instance=\"PROD_CACHE\" namespace=\"%SYS\" event_source=\"%System\" event_type=\"%Security\" event=\"UserChange\" username=\"cache_dba\" os_username=\"d.kim\" client_ip=\"10.10.2.18\" status=\"Success\" routine=\"Security.Users\" description=\"Granted %DB_CLINICAL role to analyst_ro\"",
+    "<134>Nov 19 07:39:18 cache-ehr01.corp.internal InterSystemsCache: timestamp=\"2026-11-19T07:39:18Z\" instance=\"PROD_CACHE\" namespace=\"CLINICAL\" event_source=\"%System\" event_type=\"%Audit\" event=\"DirectGlobalRead\" username=\"nurse_04\" os_username=\"m.lee\" client_ip=\"10.28.3.42\" status=\"Success\" routine=\"^PATIENT\" description=\"Read global ^PATIENT(884120) record\"",
+    "<134>Nov 19 07:47:55 cache-ehr01.corp.internal InterSystemsCache: timestamp=\"2026-11-19T07:47:55Z\" instance=\"PROD_CACHE\" namespace=\"%SYS\" event_source=\"%System\" event_type=\"%Security\" event=\"Protect\" username=\"dev_user02\" os_username=\"n.shaw\" client_ip=\"10.20.4.91\" status=\"Denied\" routine=\"^AUDIT\" description=\"Unauthorized modification attempt on audit global denied\"",
+    "<134>Nov 19 07:56:32 cache-ehr01.corp.internal InterSystemsCache: timestamp=\"2026-11-19T07:56:32Z\" instance=\"PROD_CACHE\" namespace=\"PHARMACY\" event_source=\"%System\" event_type=\"%SQL\" event=\"DDLChange\" username=\"cache_dba\" os_username=\"d.kim\" client_ip=\"10.10.2.18\" status=\"Success\" routine=\"SQL.DDL\" description=\"ALTER TABLE Pharmacy.Prescriptions ADD COLUMN verified_by VARCHAR(64)\""
+  ]
+}

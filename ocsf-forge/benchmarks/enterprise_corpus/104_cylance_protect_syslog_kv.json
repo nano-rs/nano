@@ -1,0 +1,22 @@
+{
+  "id": "cylance_protect_syslog_kv",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Cylance Protect Syslog",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (KV) for Cylance Protect Syslog [wave3]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cylance-cloud-01 CylancePROTECT - - Event Type: Threat, Event Name: threat_found, Device Name: wkstn-alice.corp.example.com, IP Address: (10.20.1.15), File Name: Q4_Invoice.exe, Path: C:\\Users\\alice\\Downloads\\Q4_Invoice.exe, SHA256: aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa0001, Cylance Score: -98, Found Date: 2026-11-28T14:22:01Z, File Status: Quarantined, User Name: CORP\\alice",
+    "<132>Nov 28 14:22:05 cylance-cloud-01 CylancePROTECT - - Event Type: ExploitAttempt, Event Name: blocked, Device Name: wkstn-bob.corp.example.com, IP Address: (10.20.1.16), Process Name: WINWORD.EXE, Violation Type: StackPivot, Action: Terminated, Event Time: 2026-11-28T14:22:05Z, User Name: CORP\\bob",
+    "<132>Nov 28 14:22:10 cylance-cloud-01 CylancePROTECT - - Event Type: ScriptControl, Event Name: blocked, Device Name: wkstn-charlie.corp.example.com, IP Address: (10.20.1.18), Interpreter: powershell, File Path: C:\\Temp\\dump.ps1, Policy Name: Corp-Strict-SC, Event Time: 2026-11-28T14:22:10Z, User Name: CORP\\charlie",
+    "<134>Nov 28 14:22:15 cylance-cloud-01 CylancePROTECT - - Event Type: Threat, Event Name: threat_quarantined, Device Name: srv-web-01.corp.example.com, IP Address: (10.20.2.10), File Name: shell.aspx, Path: C:\\inetpub\\wwwroot\\uploads\\shell.aspx, SHA256: bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb0002, Cylance Score: -91, Found Date: 2026-11-28T14:22:15Z, File Status: Quarantined, User Name: DefaultAppPool",
+    "<132>Nov 28 14:22:20 cylance-cloud-01 CylancePROTECT - - Event Type: ExploitAttempt, Event Name: blocked, Device Name: srv-dc-01.corp.example.com, IP Address: (10.20.0.10), Process Name: rundll32.exe, Violation Type: LSASSRead, Action: Terminated, Event Time: 2026-11-28T14:22:20Z, User Name: CORP\\eve",
+    "<134>Nov 28 14:22:25 cylance-cloud-01 CylancePROTECT - - Event Type: DeviceControl, Event Name: blocked, Device Name: wkstn-dave.corp.example.com, IP Address: (10.20.1.25), Vendor ID: 0781, Product ID: 5583, Serial Number: USB9901, Action: Blocked, Event Time: 2026-11-28T14:22:25Z, User Name: CORP\\dave"
+  ]
+}

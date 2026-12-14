@@ -242,6 +242,13 @@ impl IngestionPauseService {
         let (_slot, mut lock) = self.lock_transitions().await?;
         let result = self.pause_locked(&mut lock, source, reason, actor).await;
         unlock_transitions(lock).await;
+        if matches!(&result, Ok((_, true))) {
+            crate::nanostore_control_plane::notify_control_plane(
+                &self.pg,
+                crate::nanostore_control_plane::DOMAIN_PAUSE,
+            )
+            .await;
+        }
         result
     }
 
@@ -295,6 +302,13 @@ impl IngestionPauseService {
         let (_slot, mut lock) = self.lock_transitions().await?;
         let result = self.resume_locked(&mut lock, only_auto).await;
         unlock_transitions(lock).await;
+        if matches!(&result, Ok((_, true))) {
+            crate::nanostore_control_plane::notify_control_plane(
+                &self.pg,
+                crate::nanostore_control_plane::DOMAIN_PAUSE,
+            )
+            .await;
+        }
         result
     }
 

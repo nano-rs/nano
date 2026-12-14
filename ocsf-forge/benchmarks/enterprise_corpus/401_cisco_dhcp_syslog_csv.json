@@ -1,0 +1,23 @@
+{
+  "id": "cisco_dhcp_syslog_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Cisco DHCP",
+  "description": "Google SecOps [CISCO_DHCP] (SYSLOG + CSV) — Cisco Prime Network Registrar DHCP lease syslog+CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cnr-dhcp-01 dhcpd: 2026-11-28 14:22:01,DHCPACK,10.20.20.51,00:50:56:aa:bb:01,laptop-alice.corp.example.com,10.20.20.1,86400,corp-lan-scope,eth0",
+    "<134>Nov 28 14:22:07 cnr-dhcp-01 dhcpd: 2026-11-28 14:22:07,DHCPOFFER,10.20.20.52,00:50:56:aa:bb:02,wkstn-bob.corp.example.com,10.20.20.1,86400,corp-lan-scope,eth0",
+    "<134>Nov 28 14:22:13 cnr-dhcp-01 dhcpd: 2026-11-28 14:22:13,DHCPREQUEST,10.20.20.52,00:50:56:aa:bb:02,wkstn-bob.corp.example.com,10.20.20.1,86400,corp-lan-scope,eth0",
+    "<132>Nov 28 14:22:19 cnr-dhcp-01 dhcpd: 2026-11-28 14:22:19,DHCPNAK,10.20.99.55,aa:bb:cc:dd:ee:11,unknown-host,10.20.20.1,0,corp-lan-scope,eth0",
+    "<134>Nov 28 14:22:25 cnr-dhcp-02 dhcpd: 2026-11-28 14:22:25,DHCPRELEASE,10.20.20.53,00:50:56:aa:bb:03,macbook-carol.corp.example.com,10.20.20.1,0,corp-lan-scope,eth1",
+    "<132>Nov 28 14:22:31 cnr-dhcp-02 dhcpd: 2026-11-28 14:22:31,DHCPDECLINE,10.20.20.54,00:50:56:aa:bb:04,wkstn-dave.corp.example.com,10.20.20.1,0,corp-lan-scope,eth1",
+    "<134>Nov 28 14:22:38 cnr-dhcp-01 dhcpd: 2026-11-28 14:22:38,DHCPDISCOVER,10.20.21.10,00:50:56:aa:bb:05,phone-grace.corp.example.com,10.20.21.1,43200,corp-wifi-scope,eth0"
+  ]
+}

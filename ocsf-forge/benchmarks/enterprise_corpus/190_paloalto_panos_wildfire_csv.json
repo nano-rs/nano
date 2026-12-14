@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_panos_wildfire_csv",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Palo Alto PAN-OS Wildfire",
+  "description": "Enterprise firewalls ngfw network telemetry (TSV/CSV/Pipe/ELFF) for Palo Alto PAN-OS Wildfire [wave2]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "1,2026/11/28 14:22:01,013101000123,THREAT,wildfire,2561,2026/11/28 14:22:01,10.20.1.15,203.0.113.88,192.0.2.10,203.0.113.88,\"Allow Web Egress\",corp\\alice,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:01,95001,1,51422,443,41422,443,0x402000,tcp,alert,\"invoice_dropper.exe\",WildFire(52000),malware,critical,server-to-client,770001,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,pe,1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001,malicious,pa-5220-01,\"billing@vendor.example.org\",\"alice@corp.example.com\",\"Q4 Invoice\"",
+    "1,2026/11/28 14:22:06,013101000123,THREAT,wildfire,2561,2026/11/28 14:22:06,10.20.1.16,192.0.2.66,192.0.2.10,192.0.2.66,\"Allow Web Egress\",corp\\bob,,smtp,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:06,95002,1,51499,25,41499,25,0x402000,tcp,alert,\"wire_form.docm\",WildFire(52001),phishing,high,server-to-client,770002,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,docx,2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002,phishing,pa-5220-01,\"cfo@phish.example.org\",\"bob@corp.example.com\",\"Urgent Wire\"",
+    "1,2026/11/28 14:22:11,013101000123,THREAT,wildfire,2561,2026/11/28 14:22:11,10.20.1.18,198.51.100.44,192.0.2.10,198.51.100.44,\"Allow Web Egress\",corp\\charlie,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:11,95003,1,53011,443,43011,443,0x402000,tcp,alert,\"quarterly_report.pdf\",WildFire(52002),business-and-economy,informational,server-to-client,770003,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,pdf,3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003,benign,pa-5220-01,\"\",\"\",\"\"",
+    "1,2026/11/28 14:22:16,013101000123,THREAT,wildfire,2561,2026/11/28 14:22:16,10.20.8.41,203.0.113.199,192.0.2.10,203.0.113.199,\"Allow Web Egress\",corp\\eve,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:16,95004,1,50100,8080,40100,8080,0x402000,tcp,alert,\"loader.ps1\",WildFire(52003),malware,critical,server-to-client,770004,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,script,4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd44440004,malicious,pa-5220-01,\"\",\"\",\"\"",
+    "1,2026/11/28 14:22:21,013101000123,THREAT,wildfire,2561,2026/11/28 14:22:21,10.20.2.25,198.51.100.90,192.0.2.10,198.51.100.90,\"Allow Web Egress\",corp\\dave,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:21,95005,1,49102,443,39102,443,0x402000,tcp,alert,\"free_converter_setup.exe\",WildFire(52004),grayware,medium,server-to-client,770005,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,pe,5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee5555eeee55550005,grayware,pa-5220-01,\"\",\"\",\"\"",
+    "1,2026/11/28 14:22:26,013101000123,THREAT,wildfire,2561,2026/11/28 14:22:26,10.20.3.12,203.0.113.91,192.0.2.10,203.0.113.91,\"Allow App Egress\",corp\\svc_app,,ssl,vsys1,dmz,untrust,ethernet1/3,ethernet1/1,LogForward,2026/11/28 14:22:26,95006,1,47210,443,37210,443,0x402000,tcp,alert,\"elf_backdoor.bin\",WildFire(52005),malware,critical,server-to-client,770006,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,elf,6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006,malicious,pa-5220-01,\"\",\"\",\"\"",
+    "1,2026/11/28 14:22:31,013101000123,THREAT,wildfire,2561,2026/11/28 14:22:31,10.20.1.40,198.51.100.77,192.0.2.10,198.51.100.77,\"Allow Web Egress\",corp\\frank,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/28 14:22:31,95007,1,55321,443,45321,443,0x402000,tcp,alert,\"macro_budget.xlsm\",WildFire(52006),malware,high,server-to-client,770007,0x8000000000000000,10.0.0.0-10.255.255.255,US,0,xlsx,7777000077770000777700007777000077770000777700007777000077770007,malicious,pa-5220-01,\"finance@vendor.example.org\",\"frank@corp.example.com\",\"Budget 2026\""
+  ]
+}

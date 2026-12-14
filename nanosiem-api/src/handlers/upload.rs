@@ -8,18 +8,219 @@
 //! Requirements: 1.1, 1.2, 1.3, 5.1, 5.2, 7.4
 
 use axum::{
-    extract::{Multipart, Query, State},
+    extract::{
+        multipart::{Field, MultipartError},
+        Multipart, Query, State,
+    },
+    http::StatusCode,
     Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+/// Maximum bytes buffered from an uploaded file for `/api/upload/preview` (4 MiB).
+/// Preview only displays up to `MAX_PREVIEW_ROWS` (100) sample rows, so streaming
+/// at most 4 MiB prevents 105 MiB uploads from spiking API replica memory.
+const MAX_PREVIEW_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Process-global concurrency gate limiting simultaneous `/api/upload/preview`
+/// requests so preview buffers + parser state stay bounded on 4 GiB containers.
+static UPLOAD_PREVIEW_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Trim up to 3 trailing bytes of a split multi-byte UTF-8 sequence when a
+/// streaming preview stopped mid-file at the byte cap.
+fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
+    if let Err(err) = std::str::from_utf8(buf) {
+        if err.error_len().is_none() {
+            buf.truncate(err.valid_up_to());
+        }
+    }
+}
+
+/// Stream a multipart file field into a prefix buffer capped at `max_prefix_bytes`,
+/// then drain remaining chunks to compute `total_file_bytes` without materializing
+/// a 100 MiB upload into memory.
+///
+/// Enforces `max_total_bytes` while draining so callers cannot stream unbounded
+/// bodies through `/api/upload/preview`. Returns `(prefix_bytes, total_file_bytes, was_truncated)`.
+async fn read_preview_file_field(
+    field: &mut Field<'_>,
+    max_prefix_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<(Vec<u8>, usize, bool), ApiError> {
+    let mut buf = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut truncated = false;
+    while let Some(chunk) = field.chunk().await.map_err(map_multipart_error)? {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > max_total_bytes {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "Upload exceeds maximum allowed size of {max_total_bytes} bytes"
+            )));
+        }
+        if buf.len() < max_prefix_bytes {
+            let remaining = max_prefix_bytes - buf.len();
+            let take = chunk.len().min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                truncated = true;
+            }
+        } else if !chunk.is_empty() {
+            truncated = true;
+        }
+    }
+    if truncated {
+        trim_incomplete_utf8_tail(&mut buf);
+    }
+    Ok((buf, total_bytes, truncated))
+}
+
 use nanosiem_core::auth::permissions;
-use nanosiem_core::{
-    FileFormat, PreviewResult, UploadFilter, UploadParserConfig, UploadRecord, UploadResult,
-    UploadService,
+use nanosiem_core::upload::service::MAX_PREVIEW_ROWS;
+use nanosiem_core::upload::{
+    normalize_upload_history_pagination, DEFAULT_PREVIEW_ROWS, MAX_FILE_SIZE,
+    MAX_UPLOAD_HISTORY_LIMIT,
 };
+use nanosiem_core::{
+    FileFormat, FileParser, PreviewResult, UploadFilter, UploadParserConfig, UploadRecord,
+    UploadResult, UploadService,
+};
+
+/// Detect file format from a preview buffer, recognizing truncated >4 MiB JSON
+/// arrays whose closing `]` was cut off by `MAX_PREVIEW_UPLOAD_BYTES`.
+fn detect_preview_format(content: &[u8], was_truncated: bool) -> FileFormat {
+    if was_truncated && FileParser::is_truncated_json_array_prefix(content) {
+        return FileFormat::Json;
+    }
+    FileParser::detect_format(content).unwrap_or(FileFormat::Csv)
+}
+
+/// Scale a sampled row count from `sample_bytes` to `total_file_bytes` using
+/// saturating 128-bit arithmetic.
+fn estimate_total_rows(sample_rows: usize, sample_bytes: usize, total_file_bytes: usize) -> usize {
+    if sample_rows == 0 || sample_bytes == 0 || total_file_bytes == 0 {
+        return sample_rows;
+    }
+    let scaled = (sample_rows as u128).saturating_mul(total_file_bytes as u128)
+        / (sample_bytes as u128);
+    usize::try_from(scaled).unwrap_or(usize::MAX).max(sample_rows)
+}
+
+/// Estimate total rows in a truncated CSV or NDJSON upload from complete lines
+/// observed in the buffered prefix scaled to `total_file_bytes`.
+fn estimate_truncated_delimited_rows(
+    prefix: &[u8],
+    parser_config: &UploadParserConfig,
+    fallback_rows: usize,
+    total_file_bytes: usize,
+) -> usize {
+    if fallback_rows == 0 {
+        return 0;
+    }
+    if let Some(last_nl) = prefix.iter().rposition(|&b| b == b'\n') {
+        let complete_bytes = last_nl + 1;
+        let complete_slice = &prefix[..complete_bytes];
+        let skip_csv_comments = parser_config.format == FileFormat::Csv
+            && std::str::from_utf8(complete_slice)
+                .ok()
+                .is_some_and(FileParser::starts_with_comment);
+        let mut non_empty_lines = complete_slice
+            .split(|&b| b == b'\n')
+            .filter(|line| {
+                line.iter().any(|b| !b.is_ascii_whitespace())
+                    && !(skip_csv_comments
+                        && line.first() == Some(&(FileParser::COMMENT_PREFIX as u8)))
+            })
+            .count();
+        if parser_config.format == FileFormat::Csv
+            && FileParser::resolve_has_header(prefix, parser_config)
+            && non_empty_lines > 1
+        {
+            non_empty_lines -= 1;
+        }
+        if non_empty_lines > 0 {
+            return estimate_total_rows(non_empty_lines, complete_bytes, total_file_bytes);
+        }
+    }
+    estimate_total_rows(fallback_rows, prefix.len(), total_file_bytes)
+}
+
+/// Trim a truncated delimited (CSV/NDJSON) preview buffer back to the last `\n`
+/// (when one exists after non-whitespace content) so a cut-off partial final line
+/// is not parsed as malformed.
+fn trim_truncated_line_tail(prefix: &[u8]) -> &[u8] {
+    if let Some(last_nl) = prefix.iter().rposition(|&b| b == b'\n') {
+        let complete = &prefix[..=last_nl];
+        if complete.iter().any(|b| !b.is_ascii_whitespace()) {
+            return complete;
+        }
+    }
+    prefix
+}
+
+/// Run upload preview from a (possibly truncated) prefix buffer while scaling
+/// `total_rows_estimate` to `total_file_bytes`.
+async fn preview_from_buffered_prefix(
+    upload_service: &UploadService,
+    prefix_bytes: &[u8],
+    total_file_bytes: usize,
+    was_truncated: bool,
+    parser_config: &UploadParserConfig,
+    limit: Option<usize>,
+) -> Result<PreviewResult, ApiError> {
+    if was_truncated && parser_config.format == FileFormat::Json {
+        let effective_limit = limit.unwrap_or(DEFAULT_PREVIEW_ROWS).min(MAX_PREVIEW_ROWS);
+        let (closed_json, sample_elements, sample_raw_bytes) = FileParser::new()
+            .slice_truncated_json_array_prefix(prefix_bytes, parser_config, effective_limit)
+            .map_err(|e| ApiError::BadRequest(format!("Preview failed: {}", e)))?;
+        let mut utf8_config = parser_config.clone();
+        utf8_config.encoding = "utf-8".to_string();
+        let mut result = upload_service
+            .preview(&closed_json, &utf8_config, Some(effective_limit))
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("Preview failed: {}", e)))?;
+        if !result.rows.is_empty() {
+            result.total_rows_estimate =
+                estimate_total_rows(sample_elements, sample_raw_bytes, total_file_bytes);
+        }
+        return Ok(result);
+    }
+
+    let preview_slice = if was_truncated {
+        trim_truncated_line_tail(prefix_bytes)
+    } else {
+        prefix_bytes
+    };
+
+    let mut result = upload_service
+        .preview(preview_slice, parser_config, limit)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Preview failed: {}", e)))?;
+
+    if was_truncated && !result.rows.is_empty() {
+        result.total_rows_estimate = estimate_truncated_delimited_rows(
+            preview_slice,
+            parser_config,
+            result.total_rows_estimate.max(result.rows.len()),
+            total_file_bytes,
+        );
+    }
+
+    Ok(result)
+}
+
+fn map_multipart_status_error(status: StatusCode, detail: impl std::fmt::Display) -> ApiError {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::PayloadTooLarge(format!("Upload exceeds maximum allowed size: {detail}"))
+    } else {
+        ApiError::BadRequest(format!("Invalid multipart upload: {detail}"))
+    }
+}
+
+fn map_multipart_error(err: MultipartError) -> ApiError {
+    map_multipart_status_error(err.status(), err)
+}
 
 use crate::middleware::{check_any_permission, ensure_permission, AuthContext};
 use crate::{error::ApiError, state::AppState};
@@ -109,58 +310,59 @@ pub async fn preview_upload(
         ApiError::Forbidden("Missing permission: upload:logs or lookup:create".to_string())
     })?;
 
-    let mut file_content: Option<Vec<u8>> = None;
+    let _permit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        UPLOAD_PREVIEW_SEMAPHORE.acquire(),
+    )
+    .await
+    .map_err(|_| ApiError::Backpressure {
+        message: "Too many concurrent upload previews in progress; retry shortly".to_string(),
+        retry_after_secs: 2,
+    })?
+    .map_err(|_| ApiError::ServiceUnavailable("Upload preview gate closed".to_string()))?;
+
+    let mut file_preview: Option<(Vec<u8>, usize, bool)> = None;
     let mut config: Option<UploadConfig> = None;
     let mut limit: Option<usize> = None;
 
-    // Parse multipart form data
-    while let Ok(Some(field)) = multipart.next_field().await {
+    // Parse multipart form data (propagate 400/413 multipart errors instead of swallowing them).
+    while let Some(mut field) = multipart.next_field().await.map_err(map_multipart_error)? {
         let field_name = field.name().unwrap_or("").to_string();
 
         match field_name.as_str() {
             "file" => {
-                file_content = Some(
-                    field
-                        .bytes()
-                        .await
-                        .map_err(|e| ApiError::BadRequest(format!("Failed to read file: {}", e)))?
-                        .to_vec(),
+                file_preview = Some(
+                    read_preview_file_field(&mut field, MAX_PREVIEW_UPLOAD_BYTES, MAX_FILE_SIZE)
+                        .await?,
                 );
             }
             "config" => {
-                let config_str = field
-                    .text()
-                    .await
-                    .map_err(|e| ApiError::BadRequest(format!("Failed to read config: {}", e)))?;
+                let config_str = field.text().await.map_err(map_multipart_error)?;
                 config =
                     Some(serde_json::from_str(&config_str).map_err(|e| {
                         ApiError::BadRequest(format!("Invalid config JSON: {}", e))
                     })?);
             }
             "limit" => {
-                let limit_str = field
-                    .text()
-                    .await
-                    .map_err(|e| ApiError::BadRequest(format!("Failed to read limit: {}", e)))?;
-                limit = Some(
-                    limit_str
-                        .parse()
-                        .map_err(|_| ApiError::BadRequest("Invalid limit value".to_string()))?,
-                );
+                let limit_str = field.text().await.map_err(map_multipart_error)?;
+                let parsed: usize = limit_str
+                    .parse()
+                    .map_err(|_| ApiError::BadRequest("Invalid limit value".to_string()))?;
+                limit = Some(parsed.clamp(1, MAX_UPLOAD_HISTORY_LIMIT as usize));
             }
             _ => {}
         }
     }
 
-    let content =
-        file_content.ok_or_else(|| ApiError::BadRequest("No file provided".to_string()))?;
+    let (content, total_file_bytes, was_truncated) =
+        file_preview.ok_or_else(|| ApiError::BadRequest("No file provided".to_string()))?;
 
     // Build parser config (config is optional for preview - we can auto-detect)
     let parser_config = if let Some(cfg) = config {
-        build_parser_config(&cfg, &content)?
+        build_parser_config(&cfg, &content, was_truncated)?
     } else {
-        // Auto-detect format
-        let format = nanosiem_core::FileParser::detect_format(&content).unwrap_or(FileFormat::Csv);
+        // Auto-detect format (including truncated >4 MiB JSON arrays)
+        let format = detect_preview_format(&content, was_truncated);
         UploadParserConfig {
             format,
             ..Default::default()
@@ -169,10 +371,15 @@ pub async fn preview_upload(
 
     // Create upload service and preview
     let upload_service = UploadService::new(state.pool.clone());
-    let result = upload_service
-        .preview(&content, &parser_config, limit)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("Preview failed: {}", e)))?;
+    let result = preview_from_buffered_prefix(
+        &upload_service,
+        &content,
+        total_file_bytes,
+        was_truncated,
+        &parser_config,
+        limit,
+    )
+    .await?;
 
     Ok(Json(result))
 }
@@ -219,6 +426,7 @@ pub async fn get_upload_history(
 ) -> Result<Json<Vec<UploadRecord>>, ApiError> {
     ensure_permission(&auth, permissions::UPLOAD_HISTORY)?;
 
+    let (limit, offset) = normalize_upload_history_pagination(query.limit, query.offset);
     let filter = UploadFilter {
         destination_type: query.destination_type,
         destination_name: query.destination_name,
@@ -231,8 +439,8 @@ pub async fn get_upload_history(
             .end_date
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
             .map(|dt| dt.with_timezone(&chrono::Utc)),
-        limit: query.limit,
-        offset: query.offset,
+        limit: Some(limit),
+        offset: Some(offset),
     };
 
     let upload_service = UploadService::new(state.pool.clone());
@@ -248,14 +456,15 @@ pub async fn get_upload_history(
 fn build_parser_config(
     config: &UploadConfig,
     content: &[u8],
+    was_truncated: bool,
 ) -> Result<UploadParserConfig, ApiError> {
     // Determine format
     let format = if let Some(ref fmt) = config.format {
         FileFormat::from_str(fmt)
             .ok_or_else(|| ApiError::BadRequest(format!("Invalid format: {}", fmt)))?
     } else {
-        // Auto-detect
-        nanosiem_core::FileParser::detect_format(content).unwrap_or(FileFormat::Csv)
+        // Auto-detect (including truncated >4 MiB JSON arrays)
+        detect_preview_format(content, was_truncated)
     };
 
     let mut parser_config = UploadParserConfig {
@@ -282,3 +491,268 @@ fn build_parser_config(
     components(schemas(UploadConfig, UploadResponse))
 )]
 pub struct UploadApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_multipart_status_error_preserves_413_and_400() {
+        let too_large = map_multipart_status_error(StatusCode::PAYLOAD_TOO_LARGE, "body limit exceeded");
+        assert!(matches!(too_large, ApiError::PayloadTooLarge(_)));
+
+        let bad = map_multipart_status_error(StatusCode::BAD_REQUEST, "malformed boundary");
+        assert!(matches!(bad, ApiError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn preview_file_field_caps_buffer_and_trims_split_utf8_tail() {
+        use axum::body::Body;
+        use axum::extract::FromRequest;
+        use axum::http::Request;
+
+        // "aaaa" + 4-byte emoji "🦀" + trailing data; cutting at 6 bytes splits "🦀".
+        let file_bytes = "aaaa🦀bbbbcccc".as_bytes();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(
+            b"--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.csv\"\r\n\r\n",
+        );
+        payload.extend_from_slice(file_bytes);
+        payload.extend_from_slice(b"\r\n--BOUND--\r\n");
+
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "multipart/form-data; boundary=BOUND")
+            .body(Body::from(payload))
+            .unwrap();
+        let mut multipart = Multipart::from_request(req, &()).await.unwrap();
+        let mut field = multipart.next_field().await.unwrap().unwrap();
+        let (buf, total_bytes, was_truncated) =
+            read_preview_file_field(&mut field, 6, 1024).await.unwrap();
+        assert_eq!(buf, b"aaaa");
+        assert_eq!(total_bytes, file_bytes.len());
+        assert!(was_truncated);
+        assert!(std::str::from_utf8(&buf).is_ok());
+    }
+
+    #[tokio::test]
+    async fn preview_file_field_drains_counts_total_and_enforces_max_total_bytes() {
+        use axum::body::Body;
+        use axum::extract::FromRequest;
+        use axum::http::Request;
+
+        let build_multipart = |data: &[u8]| {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(
+                b"--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.json\"\r\n\r\n",
+            );
+            payload.extend_from_slice(data);
+            payload.extend_from_slice(
+                b"\r\n--BOUND\r\nContent-Disposition: form-data; name=\"limit\"\r\n\r\n25\r\n--BOUND--\r\n",
+            );
+            Request::builder()
+                .method("POST")
+                .header("content-type", "multipart/form-data; boundary=BOUND")
+                .body(Body::from(payload))
+                .unwrap()
+        };
+
+        // 1. Exact fit at max_prefix_bytes is NOT marked truncated.
+        let exact = vec![b'a'; 64];
+        let mut mp = Multipart::from_request(build_multipart(&exact), &())
+            .await
+            .unwrap();
+        let mut field = mp.next_field().await.unwrap().unwrap();
+        let (buf, total, truncated) = read_preview_file_field(&mut field, 64, 128).await.unwrap();
+        assert_eq!(buf.len(), 64);
+        assert_eq!(total, 64);
+        assert!(!truncated);
+
+        // 2. Exceeds max_prefix_bytes but within max_total_bytes: drains and leaves next multipart field readable.
+        let medium = vec![b'b'; 200];
+        let mut mp = Multipart::from_request(build_multipart(&medium), &())
+            .await
+            .unwrap();
+        let mut field = mp.next_field().await.unwrap().unwrap();
+        let (buf, total, truncated) = read_preview_file_field(&mut field, 64, 256).await.unwrap();
+        drop(field);
+        assert_eq!(buf.len(), 64);
+        assert_eq!(total, 200);
+        assert!(truncated);
+        let next = mp.next_field().await.unwrap().unwrap();
+        assert_eq!(next.name(), Some("limit"));
+        assert_eq!(next.text().await.unwrap(), "25");
+
+        // 3. Exceeds max_total_bytes: returns 413 PayloadTooLarge without buffering past max_prefix_bytes.
+        let oversized = vec![b'c'; 300];
+        let mut mp = Multipart::from_request(build_multipart(&oversized), &())
+            .await
+            .unwrap();
+        let mut field = mp.next_field().await.unwrap().unwrap();
+        let err = read_preview_file_field(&mut field, 64, 256)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::PayloadTooLarge(_)));
+    }
+
+    fn lazy_upload_service() -> UploadService {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        UploadService::new(pool)
+    }
+
+    #[tokio::test]
+    async fn truncated_json_array_preview_parses_elements_and_estimates_total_rows() {
+        let svc = lazy_upload_service();
+
+        // Build a 1,000-element JSON array (~100 KiB) and simulate a 4 MiB prefix cap
+        // by passing a truncated prefix (16 KiB) with full total_file_bytes.
+        let mut full_json = String::from("[");
+        for i in 0..1000 {
+            if i > 0 {
+                full_json.push(',');
+            }
+            full_json.push_str(&format!(
+                r#"{{"id":{},"user":"analyst-{:04}","note":"{}"}}"#,
+                i,
+                i,
+                "v".repeat(48)
+            ));
+        }
+        full_json.push(']');
+
+        let prefix = &full_json.as_bytes()[..16_384];
+        assert_eq!(detect_preview_format(prefix, true), FileFormat::Json);
+
+        let parser_config = UploadParserConfig {
+            format: detect_preview_format(prefix, true),
+            ..Default::default()
+        };
+        let result = preview_from_buffered_prefix(
+            &svc,
+            prefix,
+            full_json.len(),
+            true,
+            &parser_config,
+            Some(25),
+        )
+        .await
+        .expect("truncated JSON array preview should succeed");
+
+        assert_eq!(result.format, FileFormat::Json);
+        assert_eq!(result.rows.len(), 25);
+        assert_eq!(result.rows[0].get("id"), Some(&serde_json::json!(0)));
+        assert_eq!(result.rows[24].get("id"), Some(&serde_json::json!(24)));
+        assert!(
+            (950..=1050).contains(&result.total_rows_estimate),
+            "expected total_rows_estimate near 1000, got {}",
+            result.total_rows_estimate
+        );
+    }
+
+    #[tokio::test]
+    async fn non_truncated_malformed_json_preview_still_errors() {
+        let svc = lazy_upload_service();
+        let malformed = br#"[{"id":1},{"id":2"#;
+        let parser_config = UploadParserConfig {
+            format: FileFormat::Json,
+            ..Default::default()
+        };
+        let err = preview_from_buffered_prefix(
+            &svc,
+            malformed,
+            malformed.len(),
+            false,
+            &parser_config,
+            Some(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ApiError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn truncated_csv_preview_estimates_total_rows_from_total_file_bytes() {
+        let svc = lazy_upload_service();
+        let mut full_csv = String::from("id,name,note\n");
+        for i in 0..1000 {
+            full_csv.push_str(&format!("{i},user-{i:04},{}\n", "z".repeat(40)));
+        }
+        let prefix = &full_csv.as_bytes()[..8_192];
+        let parser_config = UploadParserConfig {
+            format: FileFormat::Csv,
+            ..Default::default()
+        };
+        let result = preview_from_buffered_prefix(
+            &svc,
+            prefix,
+            full_csv.len(),
+            true,
+            &parser_config,
+            Some(10),
+        )
+        .await
+        .expect("truncated CSV preview should succeed");
+
+        assert_eq!(result.rows.len(), 10);
+        assert!(
+            (950..=1050).contains(&result.total_rows_estimate),
+            "expected CSV total_rows_estimate near 1000, got {}",
+            result.total_rows_estimate
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_ndjson_and_csv_preview_trims_cutoff_partial_final_line() {
+        let svc = lazy_upload_service();
+
+        // NDJSON buffer truncated mid-object on line 4 (with limit > 3 so the parser WOULD hit
+        // the cut-off line if not trimmed back to the last '\n').
+        let truncated_ndjson =
+            b"{\"id\":1,\"host\":\"a\"}\n{\"id\":2,\"host\":\"b\"}\n{\"id\":3,\"host\":\"c\"}\n{\"id\":4,\"host\":\"unterm";
+        let ndjson_cfg = UploadParserConfig {
+            format: FileFormat::Ndjson,
+            ..Default::default()
+        };
+        let ndjson_res = preview_from_buffered_prefix(
+            &svc,
+            truncated_ndjson,
+            truncated_ndjson.len() * 10,
+            true,
+            &ndjson_cfg,
+            Some(10),
+        )
+        .await
+        .expect("truncated NDJSON preview should trim partial trailing line cleanly");
+        assert_eq!(ndjson_res.rows.len(), 3);
+        assert!(
+            ndjson_res.errors.is_empty(),
+            "cut-off partial NDJSON line must not produce parse errors: {:?}",
+            ndjson_res.errors
+        );
+
+        // CSV buffer truncated mid-quoted-field on row 3.
+        let truncated_csv = b"id,note\n1,\"ok\"\n2,\"also-ok\"\n3,\"unterminated-quoted-val";
+        let csv_cfg = UploadParserConfig {
+            format: FileFormat::Csv,
+            ..Default::default()
+        };
+        let csv_res = preview_from_buffered_prefix(
+            &svc,
+            truncated_csv,
+            truncated_csv.len() * 10,
+            true,
+            &csv_cfg,
+            Some(10),
+        )
+        .await
+        .expect("truncated CSV preview should trim partial trailing line cleanly");
+        assert_eq!(csv_res.rows.len(), 2);
+        assert!(
+            csv_res.errors.is_empty(),
+            "cut-off partial CSV line must not produce parse errors: {:?}",
+            csv_res.errors
+        );
+    }
+}

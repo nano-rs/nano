@@ -1,0 +1,28 @@
+{
+  "id": "panther_azure_monitoractivity",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Azure MonitorActivity (Panther Analysis)",
+  "description": "Sanitized authentic Azure.MonitorActivity JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/azure_activity_rules",
+  "samples": [
+    "{\"callerIpAddress\":\"203.0.113.42\",\"category\":\"Administrative\",\"correlationId\":\"a1b2c3d4-e5f6-7890-1234-567890abcdef\",\"identity\":{\"claims\":{\"http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn\":\"user-e64ba3@example.com\",\"name\":\"user-e64ba3@example.com\"}},\"level\":\"Information\",\"operationName\":{\"localizedValue\":\"Assigns the caller to User Access Administrator role\",\"value\":\"Microsoft.Authorization/elevateAccess/action\"},\"operationVersion\":\"2018-01-01-preview\",\"resourceId\":\"/providers/Microsoft.Authorization\",\"resultType\":\"Success\",\"status\":{\"localizedValue\":\"Succeeded\",\"value\":\"Succeeded\"},\"tenantId\":\"87654321-4321-4321-4321-111111111111\",\"time\":\"2024-12-24T15:45:00.0000000Z\"}",
+    "{\"callerIpAddress\":\"203.0.113.166:28915\",\"category\":\"StorageWrite\",\"level\":\"Informational\",\"location\":\"eastus\",\"operationName\":\"DeleteBlob\",\"properties\":{\"accountName\":\"mystorageaccount\",\"clientRequestId\":\"a1b2c3d4-e5f6-7890-abcd-ef1234567890\",\"metricResponseType\":\"Success\",\"objectKey\":\"/mystorageaccount/corporate-files/documents/internal_doc_13.txt\",\"serverLatencyMs\":22,\"serviceType\":\"blob\",\"tlsVersion\":\"TLS 1.3\",\"userAgentHeader\":\"AZURECLI/2.79.0 (RPM) azsdk-python-storage-blob/12.16.0 Python/3.12.9 (Linux-6.6.6.6-microsoft-standard-x86_64-with-glibc2.38) cloud-shell/1.0\"},\"resourceId\":\"/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/myresourcegroup/providers/Microsoft.Storage/storageAccounts/mystorageaccount/blobServices/default\",\"tenantId\":\"87654321-4321-4321-4321-111111111111\",\"time\":\"2024-12-19T16:37:59.255Z\"}",
+    "{\"callerIpAddress\":\"198.51.100.66:12345\",\"category\":\"StorageDelete\",\"operationName\":\"DeleteBlob\",\"properties\":{\"accountName\":\"proddata\",\"metricResponseType\":\"Success\",\"objectKey\":\"/proddata/financial/records.xlsx\",\"userAgentHeader\":\"curl/7.88.0\"},\"statusCode\":202,\"time\":\"2025-01-28T16:00:00.0000000Z\",\"uri\":\"https://proddata.blob.core.windows.net/financial/records.xlsx?sv=2021-12-02&sp=rwdl&sig=ATTACKER_SIG\"}",
+    "{\"callerIpAddress\":\"203.0.113.10:28915\",\"location\":\"eastus\",\"operationName\":\"DeleteBlob\",\"properties\":{\"accountName\":\"mystorageaccount\",\"metricResponseType\":\"Success\",\"objectKey\":\"/mystorageaccount/corporate-files/documents/internal_doc_13.txt\"},\"resourceId\":\"/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/myresourcegroup/providers/Microsoft.Storage/storageAccounts/mystorageaccount/blobServices/default\",\"tenantId\":\"87654321-4321-4321-4321-210987654321\",\"time\":\"2024-12-19T16:37:59.255Z\"}",
+    "{\"callerIpAddress\":\"203.0.113.35:55555\",\"category\":\"StorageRead\",\"identity\":{\"type\":\"AccountKey\"},\"operationName\":\"GetBlob\",\"properties\":{\"accountName\":\"publicdata\",\"metricResponseType\":\"Success\",\"objectKey\":\"/publicdata/downloads/file.pdf\",\"userAgentHeader\":\"Microsoft.Azure.Storage/9.0\"},\"statusCode\":200,\"time\":\"2025-01-28T17:00:00.0000000Z\",\"uri\":\"https://publicdata.blob.core.windows.net/downloads/file.pdf\"}",
+    "{\"callerIpAddress\":\"203.0.113.141:44321\",\"category\":\"StorageRead\",\"level\":\"Informational\",\"location\":\"eastus\",\"operationName\":\"GetBlob\",\"properties\":{\"accountName\":\"mystorageaccount\",\"clientRequestId\":\"b1c2d3e4-f5g6-7890-hijk-lm9876543210\",\"metricResponseType\":\"Success\",\"objectKey\":\"/mystorageaccount/sensitive-data/financials/report_2025.xlsx\",\"serverLatencyMs\":18,\"serviceType\":\"blob\",\"tlsVersion\":\"TLS 1.3\",\"userAgentHeader\":\"python-requests/2.31.0\"},\"resourceId\":\"/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/myresourcegroup/providers/Microsoft.Storage/storageAccounts/mystorageaccount/blobServices/default\",\"tenantId\":\"87654321-4321-4321-4321-111111111111\",\"time\":\"2025-01-28T18:00:00.000Z\"}",
+    "{\"callerIpAddress\":\"192.0.2.198:33333\",\"category\":\"StorageRead\",\"operationName\":\"GetBlob\",\"properties\":{\"accountName\":\"securedata\",\"metricResponseType\":\"AuthenticationFailed\",\"objectKey\":\"/securedata/secrets/key.txt\"},\"statusCode\":403,\"statusText\":\"AuthenticationFailed\",\"time\":\"2025-01-28T17:30:00.0000000Z\",\"uri\":\"https://securedata.blob.core.windows.net/secrets/key.txt?sv=2021-12-02&sp=r&sig=EXPIRED_SIG\"}",
+    "{\"callerIpAddress\":\"203.0.113.141:45123\",\"category\":\"StorageRead\",\"operationName\":\"GetBlob\",\"properties\":{\"accountName\":\"criticaldata001\",\"metricResponseType\":\"Success\",\"objectKey\":\"/criticaldata001/backups/data.zip\",\"userAgentHeader\":\"python-requests/2.31.0\"},\"statusCode\":200,\"time\":\"2025-01-28T15:30:00.0000000Z\",\"uri\":\"https://criticaldata001.blob.core.windows.net/backups/data.zip?sv=2021-12-02&ss=b&srt=sco&sp=rl&se=2025-12-31T23:59:59Z&sig=SIGNATURE_HERE\"}"
+  ]
+}

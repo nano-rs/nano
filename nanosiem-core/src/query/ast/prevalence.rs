@@ -19,6 +19,30 @@ pub enum PrevalenceField {
     HashFirstSeen,
     /// Domain first seen timestamp
     DomainFirstSeen,
+    /// Registered domain (eTLD+1) prevalence (host count)
+    RegisteredDomainPrevalence,
+    /// Registered domain (eTLD+1) first seen timestamp
+    RegisteredDomainFirstSeen,
+    /// Destination IP prevalence (host count)
+    IpPrevalence,
+    /// Destination IP first seen timestamp
+    IpFirstSeen,
+    /// Source IP prevalence (host count)
+    SrcIpPrevalence,
+    /// Source IP first seen timestamp
+    SrcIpFirstSeen,
+    /// Web/HTTP client source IP (XFF / src_endpoint.ip) prevalence (host count)
+    WebSrcIpPrevalence,
+    /// Web/HTTP client source IP first seen timestamp
+    WebSrcIpFirstSeen,
+    /// Process basename prevalence (host count)
+    ProcessPrevalence,
+    /// Process basename first seen timestamp
+    ProcessFirstSeen,
+    /// Parent->child process lineage pair prevalence (host count)
+    ParentChildPrevalence,
+    /// Parent->child process lineage pair first seen timestamp
+    ParentChildFirstSeen,
 }
 
 impl PrevalenceField {
@@ -29,6 +53,18 @@ impl PrevalenceField {
             PrevalenceField::DomainPrevalence => "domain_prevalence",
             PrevalenceField::HashFirstSeen => "hash_first_seen",
             PrevalenceField::DomainFirstSeen => "domain_first_seen",
+            PrevalenceField::RegisteredDomainPrevalence => "registered_domain_prevalence",
+            PrevalenceField::RegisteredDomainFirstSeen => "registered_domain_first_seen",
+            PrevalenceField::IpPrevalence => "ip_prevalence",
+            PrevalenceField::IpFirstSeen => "ip_first_seen",
+            PrevalenceField::SrcIpPrevalence => "src_ip_prevalence",
+            PrevalenceField::SrcIpFirstSeen => "src_ip_first_seen",
+            PrevalenceField::WebSrcIpPrevalence => "web_src_ip_prevalence",
+            PrevalenceField::WebSrcIpFirstSeen => "web_src_ip_first_seen",
+            PrevalenceField::ProcessPrevalence => "process_prevalence",
+            PrevalenceField::ProcessFirstSeen => "process_first_seen",
+            PrevalenceField::ParentChildPrevalence => "parent_child_prevalence",
+            PrevalenceField::ParentChildFirstSeen => "parent_child_first_seen",
         }
     }
 
@@ -36,7 +72,14 @@ impl PrevalenceField {
     pub fn is_count_field(&self) -> bool {
         matches!(
             self,
-            PrevalenceField::HashPrevalence | PrevalenceField::DomainPrevalence
+            PrevalenceField::HashPrevalence
+                | PrevalenceField::DomainPrevalence
+                | PrevalenceField::RegisteredDomainPrevalence
+                | PrevalenceField::IpPrevalence
+                | PrevalenceField::SrcIpPrevalence
+                | PrevalenceField::WebSrcIpPrevalence
+                | PrevalenceField::ProcessPrevalence
+                | PrevalenceField::ParentChildPrevalence
         )
     }
 
@@ -44,7 +87,29 @@ impl PrevalenceField {
     pub fn is_timestamp_field(&self) -> bool {
         matches!(
             self,
-            PrevalenceField::HashFirstSeen | PrevalenceField::DomainFirstSeen
+            PrevalenceField::HashFirstSeen
+                | PrevalenceField::DomainFirstSeen
+                | PrevalenceField::RegisteredDomainFirstSeen
+                | PrevalenceField::IpFirstSeen
+                | PrevalenceField::SrcIpFirstSeen
+                | PrevalenceField::WebSrcIpFirstSeen
+                | PrevalenceField::ProcessFirstSeen
+                | PrevalenceField::ParentChildFirstSeen
+        )
+    }
+
+    /// Check if this prevalence filter field is supported by the ClickHouse prevalence backend.
+    ///
+    /// ClickHouse prevalence filters support hash and domain (count + first_seen); the remaining
+    /// 6 entity kinds (`registered_domain`, `ip`, `src_ip`, `web_src_ip`, `process`,
+    /// `parent_child`) are evaluated natively on NanoStore (`nano-spool`).
+    pub fn is_clickhouse_supported(&self) -> bool {
+        matches!(
+            self,
+            PrevalenceField::HashPrevalence
+                | PrevalenceField::DomainPrevalence
+                | PrevalenceField::HashFirstSeen
+                | PrevalenceField::DomainFirstSeen
         )
     }
 }

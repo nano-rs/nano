@@ -26,9 +26,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from nano_e2e import ui as uilib
 from nano_e2e.client import Nano
 from nano_e2e.stack import Stack
+
+pytestmark = pytest.mark.existing_target
 
 MANIFEST = Path(__file__).resolve().parents[2] / "coverage" / "ui-surfaces.json"
 ALLOWED_STATUS = {403}
@@ -92,9 +96,12 @@ def _visit(page: uilib.UiPage, path: str, since: int, slug: str) -> dict[str, An
         and not any(n["status"] == code and frag in n["url"] for code, frag in KNOWN)
     ]
     # Chrome's "Failed to load resource" line repeats a network event judged
-    # above; every other console error counts.
+    # above; ignore React 19 dev-mode warning for next-themes' inline script.
     console = [
-        c["text"][:300] for c in events["console"] if not c["text"].startswith("Failed to load resource")
+        c["text"][:300]
+        for c in events["console"]
+        if not c["text"].startswith("Failed to load resource")
+        and "Encountered a script tag while rendering React component" not in c["text"]
     ]
     if console:
         problems.append(f"{len(console)} console error(s): {console[:3]}")

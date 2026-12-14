@@ -1,0 +1,26 @@
+{
+  "id": "windows_iis_w3c_elff",
+  "category": "web_lb_api_cdn",
+  "vendor": "Windows IIS W3c",
+  "description": "Enterprise web lb api cdn telemetry (TSV/CSV/Pipe/ELFF) for Windows IIS W3c [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "#Software: Microsoft Internet Information Services 10.0",
+    "#Version: 1.0",
+    "#Date: 2026-11-28 14:22:00",
+    "#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip cs(User-Agent) cs(Referer) sc-status sc-substatus sc-win32-status time-taken",
+    "2026-11-28 14:22:01 198.51.100.10 GET /api/v1/users active=true 443 alice 203.0.113.10 Mozilla/5.0+(Windows+NT+10.0) https://app.example.com/ 200 0 0 15",
+    "2026-11-28 14:22:05 198.51.100.10 POST /owa/auth.owa - 443 - 203.0.113.77 curl/8.7.1 - 401 2 5 42",
+    "2026-11-28 14:22:10 198.51.100.10 GET /autodiscover/autodiscover.xml - 443 bob 10.20.1.15 Microsoft+Outlook/16.0 - 200 0 0 8",
+    "2026-11-28 14:22:15 198.51.100.10 POST /ecp/default.aspx - 443 - 192.0.2.88 python-requests/2.31.0 - 403 0 0 3",
+    "2026-11-28 14:22:20 198.51.100.10 GET /healthcheck - 443 - 10.20.0.5 ELB-HealthChecker/2.0 - 200 0 0 1",
+    "2026-11-28 14:22:25 198.51.100.10 DELETE /api/v1/tokens/99 - 443 charlie 203.0.113.44 Mozilla/5.0 https://app.example.com/settings 204 0 0 19"
+  ]
+}

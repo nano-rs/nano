@@ -773,7 +773,7 @@ impl WebhookService {
             link_url: Self::ui_link(
                 base.as_deref(),
                 &format!(
-                    "reports/{}",
+                    "reports?report={}",
                     crate::typeid::encode(crate::typeid::report::PREFIX, &report_id)
                 ),
             ),
@@ -1008,6 +1008,25 @@ impl WebhookService {
     /// won't fix itself). Each attempt is traced; only the final result is
     /// persisted to the delivery log (one row per logical delivery). Runs inside
     /// the fire-and-forget spawn, so the backoff sleeps never block the caller.
+    /// Non-secret SHA-256 fingerprint of immutable webhook credential material
+    /// (URL + encrypted secret/headers) so rotating webhook credentials
+    /// immediately resets an open auth circuit without false resets on unrelated
+    /// row metadata updates.
+    fn webhook_credential_fingerprint(webhook: &super::models::Webhook) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(webhook.url.as_bytes());
+        h.update(b"\0");
+        if let Some(ref sec) = webhook.secret_encrypted {
+            h.update(sec);
+        }
+        h.update(b"\0");
+        if let Some(ref hdr) = webhook.headers_encrypted {
+            h.update(hdr);
+        }
+        hex::encode(&h.finalize()[..16])
+    }
+
     async fn deliver(
         &self,
         webhook: &super::models::Webhook,
@@ -1016,6 +1035,49 @@ impl WebhookService {
         event_type: &str,
     ) -> WebhookTestResult {
         let start = Instant::now();
+        let circuit_key = format!("webhook:{}", webhook.id);
+        let cred_fp = Self::webhook_credential_fingerprint(webhook);
+        if let crate::system_health::AuthCircuitDecision::Blocked {
+            retry_after_secs,
+            consecutive_failures,
+            last_status_code,
+            ..
+        } = crate::system_health::global_auth_circuit_registry().allow_request(
+            &circuit_key,
+            Utc::now(),
+            Some(cred_fp.as_str()),
+        ) {
+            let reason = format!(
+                "Webhook auth circuit open after {consecutive_failures} consecutive HTTP {} failures (retry in {retry_after_secs}s); update webhook credentials to resume",
+                last_status_code.unwrap_or(401)
+            );
+            warn!(
+                webhook_id = %webhook.id,
+                webhook_name = %webhook.name,
+                event_type = %event_type,
+                consecutive_failures,
+                retry_after_secs,
+                "Webhook delivery failed fast: auth circuit breaker is open"
+            );
+            let duration_ms = start.elapsed().as_millis() as i32;
+            self.record(
+                webhook,
+                alert_id,
+                event_type,
+                last_status_code.map(i32::from),
+                None,
+                false,
+                Some(&reason),
+                duration_ms,
+            )
+            .await;
+            return WebhookTestResult {
+                success: false,
+                status_code: last_status_code,
+                error: Some(reason),
+                duration_ms: start.elapsed().as_millis() as u64,
+            };
+        }
 
         // Render the provider-specific body once (deterministic across retries).
         // A formatter or secret-decrypt failure is recorded as a failed delivery
@@ -1127,6 +1189,19 @@ impl WebhookService {
                     let body = Self::read_body_capped(response).await;
 
                     if success {
+                        let was_open =
+                            crate::system_health::global_auth_circuit_registry().record_success(
+                                &circuit_key,
+                                Utc::now(),
+                                Some(cred_fp.as_str()),
+                            );
+                        let pool = self.repo.pool();
+                        crate::system_health::resolve_auth_circuit_if_closed(
+                            &pool,
+                            &circuit_key,
+                            was_open,
+                        )
+                        .await;
                         info!(
                             webhook_id = %webhook.id,
                             webhook_name = %webhook.name,
@@ -1168,6 +1243,32 @@ impl WebhookService {
                     }
 
                     // Terminal 4xx, or a retryable status on the final attempt.
+                    // Trip the shared webhook circuit ONLY on HTTP 401 (invalid/expired
+                    // credentials), NOT HTTP 403 which can come from a per-payload WAF rule.
+                    let status_u16 = status as u16;
+                    if status_u16 == 401 {
+                        let registry = crate::system_health::global_auth_circuit_registry();
+                        let outcome = registry.record_auth_failure(
+                            &circuit_key,
+                            &webhook.name,
+                            status_u16,
+                            "Webhook endpoint returned HTTP 401",
+                            Utc::now(),
+                            Some(cred_fp.as_str()),
+                        );
+                        let pool = self.repo.pool();
+                        crate::system_health::publish_auth_circuit_if_opened(
+                            &pool,
+                            registry,
+                            &circuit_key,
+                            &outcome,
+                            "webhook_service",
+                        )
+                        .await;
+                    } else {
+                        crate::system_health::global_auth_circuit_registry()
+                            .record_non_auth_error(&circuit_key, Utc::now());
+                    }
                     warn!(
                         webhook_id = %webhook.id,
                         webhook_name = %webhook.name,
@@ -1223,6 +1324,8 @@ impl WebhookService {
                         attempt,
                         "Webhook delivery failed (transport error, retries exhausted)"
                     );
+                    crate::system_health::global_auth_circuit_registry()
+                        .record_non_auth_error(&circuit_key, Utc::now());
                     let duration_ms = start.elapsed().as_millis() as i32;
                     let err = format!("{error_msg} after {attempt} attempt(s)");
                     self.record(
@@ -1359,6 +1462,47 @@ impl WebhookService {
         event_type: &str,
     ) -> SingleAttempt {
         let start = Instant::now();
+        let circuit_key = format!("webhook:{}", webhook.id);
+        let cred_fp = Self::webhook_credential_fingerprint(webhook);
+        if let crate::system_health::AuthCircuitDecision::Blocked {
+            retry_after_secs,
+            consecutive_failures,
+            last_status_code,
+            ..
+        } = crate::system_health::global_auth_circuit_registry().allow_request(
+            &circuit_key,
+            Utc::now(),
+            Some(cred_fp.as_str()),
+        ) {
+            let reason = format!(
+                "webhook auth circuit open after {consecutive_failures} consecutive 401 failures (retry in {retry_after_secs}s)"
+            );
+            warn!(
+                webhook_id = %webhook.id,
+                webhook_name = %webhook.name,
+                event_type = %event_type,
+                consecutive_failures,
+                retry_after_secs,
+                "Single-attempt webhook delivery refused: auth circuit breaker is open"
+            );
+            let duration_ms = start.elapsed().as_millis() as i32;
+            self.record(
+                webhook,
+                None,
+                event_type,
+                last_status_code.map(i32::from),
+                None,
+                false,
+                Some(&reason),
+                duration_ms,
+            )
+            .await;
+            return SingleAttempt {
+                outcome: SingleAttemptOutcome::NotSent,
+                status_code: last_status_code,
+                error: Some(reason),
+            };
+        }
         let outcome = async {
             let client = match Self::ssrf_checked_client(&webhook.url).await {
                 Ok(c) => c,
@@ -1394,6 +1538,33 @@ impl WebhookService {
         }
         .await;
         let (outcome, status, error) = outcome;
+        let registry = crate::system_health::global_auth_circuit_registry();
+        if outcome == SingleAttemptOutcome::Delivered {
+            let was_open = registry.record_success(&circuit_key, Utc::now(), Some(cred_fp.as_str()));
+            let pool = self.repo.pool();
+            crate::system_health::resolve_auth_circuit_if_closed(&pool, &circuit_key, was_open)
+                .await;
+        } else if status == Some(401) {
+            let auth_out = registry.record_auth_failure(
+                &circuit_key,
+                &webhook.name,
+                401,
+                "Webhook endpoint returned HTTP 401",
+                Utc::now(),
+                Some(cred_fp.as_str()),
+            );
+            let pool = self.repo.pool();
+            crate::system_health::publish_auth_circuit_if_opened(
+                &pool,
+                registry,
+                &circuit_key,
+                &auth_out,
+                "webhook_service",
+            )
+            .await;
+        } else {
+            registry.record_non_auth_error(&circuit_key, Utc::now());
+        }
         let duration_ms = start.elapsed().as_millis() as i32;
         self.record(
             webhook,
@@ -1567,6 +1738,21 @@ impl WebhookService {
                         Some(duration_ms as i32),
                     )
                     .await;
+
+                if success {
+                    let circuit_key = format!("webhook:{}", webhook.id);
+                    let cred_fp = Self::webhook_credential_fingerprint(&webhook);
+                    let _ = crate::system_health::global_auth_circuit_registry().record_success(
+                        &circuit_key,
+                        Utc::now(),
+                        Some(cred_fp.as_str()),
+                    );
+                    // Explicit operator test succeeded: resolve any cross-replica or
+                    // post-restart PG circuit alert immediately.
+                    let pool = self.repo.pool();
+                    crate::system_health::resolve_auth_circuit_if_closed(&pool, &circuit_key, true)
+                        .await;
+                }
 
                 Ok(WebhookTestResult {
                     success,

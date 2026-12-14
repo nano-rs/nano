@@ -1,0 +1,25 @@
+{
+  "id": "nexus_sonatype",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Nexus Sonatype",
+  "description": "Google SecOps [NEXUS_SONATYPE] (JSON+SYSLOG) — Sonatype Nexus Repository Manager RFC 5424 syslog with embedded JSON artifact audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    6006,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-19T11:05:08.312Z nexus01.corp.internal nexus-audit 2810 - - {\"timestamp\":\"2026-11-19T11:05:08.312Z\",\"nodeId\":\"nexus-node-01\",\"initiator\":\"ci_builder/10.31.2.44\",\"domain\":\"repository.component\",\"type\":\"created\",\"context\":\"maven-releases\",\"attributes\":{\"repository.name\":\"maven-releases\",\"component.group\":\"com.corp.payments\",\"component.name\":\"ledger-core\",\"component.version\":\"4.12.1\",\"format\":\"maven2\",\"client_ip\":\"10.31.2.44\",\"status\":\"success\",\"sha256\":\"55daad38408977ba8f1e04b7d869ac8d2a0304a36013571dfc259818fa06de35\"}}",
+    "<134>1 2026-11-19T11:13:29.405Z nexus01.corp.internal nexus-audit 2810 - - {\"timestamp\":\"2026-11-19T11:13:29.405Z\",\"nodeId\":\"nexus-node-01\",\"initiator\":\"d.park/10.20.4.32\",\"domain\":\"repository.component\",\"type\":\"downloaded\",\"context\":\"npm-internal\",\"attributes\":{\"repository.name\":\"npm-internal\",\"component.group\":\"@corp\",\"component.name\":\"auth-sdk\",\"component.version\":\"2.8.0\",\"format\":\"npm\",\"client_ip\":\"10.20.4.32\",\"status\":\"success\",\"sha256\":\"21d8e7b100ab2c0a75220ec9c0d30beabf8c5f296174f0e36e18fb6db9e4bee3\"}}",
+    "<134>1 2026-11-19T11:22:04.819Z nexus01.corp.internal nexus-audit 2810 - - {\"timestamp\":\"2026-11-19T11:22:04.819Z\",\"nodeId\":\"nexus-node-01\",\"initiator\":\"sec_admin/10.10.2.18\",\"domain\":\"security.user\",\"type\":\"updated\",\"context\":\"default\",\"attributes\":{\"repository.name\":\"default\",\"component.group\":\"rbac\",\"component.name\":\"ci_builder\",\"component.version\":\"nx-admin\",\"format\":\"security\",\"client_ip\":\"10.10.2.18\",\"status\":\"success\",\"sha256\":\"3bbb60e09a677805015ae9e3f913c0195f8dab0170338ee8aee6c86c8016bff0\"}}",
+    "<134>1 2026-11-19T11:30:41.221Z nexus01.corp.internal nexus-audit 2810 - - {\"timestamp\":\"2026-11-19T11:30:41.221Z\",\"nodeId\":\"nexus-node-01\",\"initiator\":\"anonymous/198.51.100.144\",\"domain\":\"security.auth\",\"type\":\"failed\",\"context\":\"docker-private\",\"attributes\":{\"repository.name\":\"docker-private\",\"component.group\":\"corp\",\"component.name\":\"billing-api\",\"component.version\":\"latest\",\"format\":\"docker\",\"client_ip\":\"198.51.100.144\",\"status\":\"failure\",\"sha256\":\"577691712513f7d27cf43231abbf6580921228848507924b9241a0a61e04d993\"}}",
+    "<134>1 2026-11-19T11:39:18.604Z nexus01.corp.internal nexus-audit 2810 - - {\"timestamp\":\"2026-11-19T11:39:18.604Z\",\"nodeId\":\"nexus-node-01\",\"initiator\":\"ci_builder/10.31.2.44\",\"domain\":\"repository.component\",\"type\":\"created\",\"context\":\"docker-private\",\"attributes\":{\"repository.name\":\"docker-private\",\"component.group\":\"corp\",\"component.name\":\"checkout-svc\",\"component.version\":\"1.19.4\",\"format\":\"docker\",\"client_ip\":\"10.31.2.44\",\"status\":\"success\",\"sha256\":\"e25276892bcb4e21472e022cc9feaaf9b9b9652e5dbb20122cea0a0dc38768ae\"}}",
+    "<134>1 2026-11-19T11:47:55.908Z nexus01.corp.internal nexus-audit 2810 - - {\"timestamp\":\"2026-11-19T11:47:55.908Z\",\"nodeId\":\"nexus-node-01\",\"initiator\":\"m.chen/10.20.4.41\",\"domain\":\"repository.component\",\"type\":\"deleted\",\"context\":\"pypi-hosted\",\"attributes\":{\"repository.name\":\"pypi-hosted\",\"component.group\":\"corp\",\"component.name\":\"legacy-utils\",\"component.version\":\"0.9.1\",\"format\":\"pypi\",\"client_ip\":\"10.20.4.41\",\"status\":\"success\",\"sha256\":\"abf97ef5c182a3f73b84340f33fd0a845574dfa4f443b39ad9a11294a891e808\"}}",
+    "<134>1 2026-11-19T11:56:32.331Z nexus01.corp.internal nexus-audit 2810 - - {\"timestamp\":\"2026-11-19T11:56:32.331Z\",\"nodeId\":\"nexus-node-01\",\"initiator\":\"sec_admin/10.10.2.18\",\"domain\":\"repository.firewall\",\"type\":\"quarantined\",\"context\":\"npm-proxy\",\"attributes\":{\"repository.name\":\"npm-proxy\",\"component.group\":\"external\",\"component.name\":\"malicious-pkg-test\",\"component.version\":\"1.0.2\",\"format\":\"npm\",\"client_ip\":\"10.10.2.18\",\"status\":\"blocked\",\"sha256\":\"52681d53a4e11d3bc4729c62aaea34987a23ce12522ddf925829dfe133cbd247\"}}"
+  ]
+}

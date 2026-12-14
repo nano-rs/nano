@@ -521,3 +521,208 @@ fn dashboard_execution_uses_the_authorized_snapshot_and_shared_sql_classifier() 
         "the capability classifier must select the production raw-SQL path"
     );
 }
+
+#[test]
+fn enabling_disabled_report_recomputes_next_run_at() {
+    use crate::reports::service::resolve_update_next_run;
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    let base_def = ReportDefinition {
+        id: Uuid::new_v4(),
+        owner_id: Uuid::new_v4(),
+        owner_name: None,
+        tenant_id: None,
+        name: "Daily auth".into(),
+        description: None,
+        source_type: ReportSourceType::Search,
+        source_query: Some("class_uid=3002".into()),
+        saved_query_id: None,
+        source_dashboard_id: None,
+        time_range_seconds: 86_400,
+        cron_expression: "0 8 * * *".into(),
+        enabled: false,
+        retention_runs: 20,
+        last_run_at: None,
+        last_run_status: None,
+        last_run_error: None,
+        next_run_at: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    // 1. Disabled report flipped to enabled=true without changing cron MUST get a future next_run_at.
+    let enable_only = UpdateReportDefinition {
+        name: None,
+        description: None,
+        source_query: None,
+        time_range_seconds: None,
+        cron_expression: None,
+        enabled: Some(true),
+        retention_runs: None,
+    };
+    let next = resolve_update_next_run(&base_def, &enable_only).expect("valid cron");
+    assert!(
+        next.is_some_and(|t| t > Utc::now()),
+        "re-enabling a disabled report must schedule a future next_run_at, got {next:?}"
+    );
+
+    // 2. Enabled report whose next_run_at was NULL also gets populated when updated with enabled=true.
+    let mut enabled_missing_next = base_def.clone();
+    enabled_missing_next.enabled = true;
+    enabled_missing_next.next_run_at = None;
+    let next2 = resolve_update_next_run(&enabled_missing_next, &enable_only).expect("valid cron");
+    assert!(next2.is_some_and(|t| t > Utc::now()));
+
+    // 3. Enabled report with an existing future next_run_at keeps its schedule on metadata edits.
+    let mut active = base_def.clone();
+    active.enabled = true;
+    active.next_run_at = Some(Utc::now() + chrono::Duration::hours(6));
+    let rename_only = UpdateReportDefinition {
+        name: Some("Renamed".into()),
+        description: None,
+        source_query: None,
+        time_range_seconds: None,
+        cron_expression: None,
+        enabled: None,
+        retention_runs: None,
+    };
+    assert_eq!(resolve_update_next_run(&active, &rename_only).unwrap(), None);
+}
+
+#[test]
+fn search_report_truncation_detects_any_cap_and_engine_warnings() {
+    use crate::reports::service::is_search_report_truncated;
+    use crate::search::QueryWarningOutput;
+
+    // Interactive 10k cap when 25k events matched MUST report truncated=true (not silently false!).
+    assert!(is_search_report_truncated(10_000, 25_000, None));
+    // Full 50k cap when 60k events matched MUST report truncated=true.
+    assert!(is_search_report_truncated(50_000, 60_000, None));
+    // Engine warning (e.g. post-pipeline scan truncation) MUST report truncated=true even if total == returned.
+    let warnings = vec![QueryWarningOutput {
+        severity: "warning".into(),
+        code: "RESULT_LIMIT_TRUNCATED".into(),
+        message: "truncated".into(),
+        suggestion: None,
+        impact: None,
+    }];
+    assert!(is_search_report_truncated(10_000, 10_000, Some(&warnings)));
+    // Exact fit with no truncation warnings MUST report truncated=false.
+    assert!(!is_search_report_truncated(250, 250, None));
+}
+
+#[test]
+fn companion_provenance_extracts_canonical_ocsf_metadata_log_source() {
+    use crate::reports::service::companion_provenance;
+    use serde_json::json;
+
+    let (types, trustworthy) = companion_provenance(&[
+        json!({ "metadata.log_source": "Okta", "count": 4 }),
+        json!({ "metadata": { "log_source": "aws_cloudtrail" }, "count": 9 }),
+    ]);
+    assert!(trustworthy);
+    assert_eq!(
+        types.into_iter().collect::<Vec<_>>(),
+        vec!["aws_cloudtrail".to_string(), "okta".to_string()]
+    );
+}
+
+#[test]
+fn report_owner_tenant_resolution_fails_closed_on_conflicts_and_malformed_claims() {
+    use crate::auth::INVALID_TENANT_SENTINEL;
+    use crate::reports::service::resolve_single_tenant_from_roles;
+
+    assert_eq!(resolve_single_tenant_from_roles(&[]), None);
+    assert_eq!(
+        resolve_single_tenant_from_roles(&["analyst".into(), "admin".into()]),
+        None
+    );
+    assert_eq!(
+        resolve_single_tenant_from_roles(&["TENANT: acme".into()]).as_deref(),
+        Some("acme")
+    );
+    assert_eq!(
+        resolve_single_tenant_from_roles(&["tenant:acme".into(), "tenant:globex".into()])
+            .as_deref(),
+        Some(INVALID_TENANT_SENTINEL)
+    );
+    assert_eq!(
+        resolve_single_tenant_from_roles(&["tenant:../etc".into()]).as_deref(),
+        Some(INVALID_TENANT_SENTINEL)
+    );
+
+    // Source invariant: `run_and_record` must resolve owner tenant and bind `with_gdpr_tenant`.
+    let source = include_str!("service.rs");
+    let start = source
+        .find("    async fn run_and_record(")
+        .expect("run_and_record must exist");
+    let end = source[start..]
+        .find("\n    /// Resolve the report owner's per-source deny scope")
+        .map(|offset| start + offset)
+        .expect("run_and_record end marker must exist");
+    let body = &source[start..end];
+    assert!(body.contains("self.owner_tenant(def)"));
+    assert!(body.contains("with_gdpr_tenant("));
+}
+
+#[test]
+fn report_execution_fails_closed_when_owner_changes_tenants() {
+    use crate::reports::service::resolve_authorized_report_tenant;
+    use crate::ReportError;
+
+    // Matching captured tenant and current owner role succeeds.
+    assert_eq!(
+        resolve_authorized_report_tenant(Some("acme"), &["tenant:acme".into()], "default")
+            .unwrap(),
+        "acme"
+    );
+    // Single-tenant owner without explicit `tenant:` role matches deployment default tenant.
+    assert_eq!(
+        resolve_authorized_report_tenant(Some("default"), &["analyst".into()], "default")
+            .unwrap(),
+        "default"
+    );
+    // Legacy pre-migration-422 definition (`tenant_id: None`) resolves owner's current tenant.
+    assert_eq!(
+        resolve_authorized_report_tenant(None, &["tenant:acme".into()], "default").unwrap(),
+        "acme"
+    );
+    assert_eq!(
+        resolve_authorized_report_tenant(None, &[], "default").unwrap(),
+        "default"
+    );
+
+    // Owner moved from `acme` to `globex`: fail closed so scheduled report neither keeps querying
+    // `acme` nor silently shifts to `globex`.
+    let moved = resolve_authorized_report_tenant(
+        Some("acme"),
+        &["tenant:globex".into()],
+        "default",
+    );
+    assert!(
+        matches!(moved, Err(ReportError::AuthorizationDenied(_))),
+        "moved owner must fail closed with AuthorizationDenied, got {moved:?}"
+    );
+
+    // Owner removed from `acme` (now unscoped default): fail closed on `acme` report.
+    let revoked = resolve_authorized_report_tenant(Some("acme"), &[], "default");
+    assert!(
+        matches!(revoked, Err(ReportError::AuthorizationDenied(_))),
+        "revoked tenant role must fail closed, got {revoked:?}"
+    );
+
+    // Conflicting or malformed owner tenant claims fail closed even when `def.tenant_id` is set.
+    let conflict = resolve_authorized_report_tenant(
+        Some("acme"),
+        &["tenant:acme".into(), "tenant:globex".into()],
+        "default",
+    );
+    assert!(matches!(conflict, Err(ReportError::AuthorizationDenied(_))));
+    let malformed = resolve_authorized_report_tenant(
+        None,
+        &["tenant:../etc".into()],
+        "default",
+    );
+    assert!(matches!(malformed, Err(ReportError::AuthorizationDenied(_))));
+}

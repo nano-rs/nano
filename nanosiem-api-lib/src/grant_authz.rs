@@ -67,6 +67,73 @@ fn normalize_source_type(raw: &str) -> String {
     raw.trim().to_lowercase()
 }
 
+/// Mythos f035: a role whose name is `tenant:<id>` is not an ordinary role — it
+/// IS the bearer's tenant claim (`AuthContext::explicit_tenant_id`). Granting
+/// one moves the bearer into another tenant; revoking one drops the bearer to
+/// the unscoped / single-tenant view. Neither is "a permission the caller
+/// holds", so the hold-to-grant subset check alone let a delegated admin with
+/// `groups:edit` / `users:edit` add or drop tenant claims freely.
+///
+/// Returns the tenant id the role name claims (trimmed, case-insensitive
+/// prefix — the SAME parse as `explicit_tenant_id` and the role-name
+/// reservation in `roles.rs`), or `None` for an ordinary role.
+pub fn tenant_claim_of(role_name: &str) -> Option<String> {
+    let trimmed = role_name.trim();
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
+    {
+        Some(trimmed[7..].trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Whether a tenant-claim mutation adds or removes the claim from bearers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TenantRoleOp {
+    Grant,
+    Revoke,
+}
+
+/// Pure half of the f035 gate. `touched` is the set of tenant ids whose claim
+/// roles the mutation adds (`Grant`) or removes (`Revoke`); `caller_tenants` is
+/// the caller's own authoritative tenant claim set.
+///
+/// * Any tenant-claim mutation needs ADMINISTRATOR authority (whole catalog) —
+///   a delegated admin holding only `groups:edit` / `users:edit` is refused.
+/// * A tenant-scoped caller may only GRANT its own (single) tenant — never
+///   another tenant's claim (horizontal escape).
+/// * Only an UNSCOPED (platform) administrator may REVOKE a tenant claim:
+///   dropping the claim widens the bearer to the unscoped view (vertical
+///   escape), which a tenant administrator must not be able to confer.
+fn ensure_may_mutate_tenant_roles(
+    held: &BTreeSet<String>,
+    catalog: &BTreeSet<String>,
+    caller_tenants: &BTreeSet<String>,
+    touched: &BTreeSet<String>,
+    op: TenantRoleOp,
+) -> Result<(), GrantErr> {
+    if touched.is_empty() {
+        return Ok(());
+    }
+    ensure_holds_admin_catalog(held, catalog, "Granting or revoking a tenant claim role")?;
+    if caller_tenants.is_empty() {
+        return Ok(());
+    }
+    let allowed = match op {
+        TenantRoleOp::Grant => {
+            caller_tenants.len() == 1 && touched.iter().all(|t| caller_tenants.contains(t))
+        }
+        TenantRoleOp::Revoke => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(GrantErr::tenant_claim_denied())
+    }
+}
+
 /// Upper bound on the number of distinct role/group ids validated in one grant
 /// request. The id arrays are caller-supplied and each id drives several DB
 /// lookups, so this caps the per-request amplification; a realistic membership
@@ -117,6 +184,19 @@ impl GrantErr {
             code: "forbidden",
             message: "You cannot assign a group whose source-visibility scope \
                       exceeds your own."
+                .to_string(),
+        }
+    }
+
+    /// Mythos f035: a tenant-scoped caller tried to grant another tenant's
+    /// claim, or to revoke any tenant claim. Generic — it does not name the
+    /// tenant, so it is not an oracle for other tenants' ids.
+    fn tenant_claim_denied() -> Self {
+        GrantErr {
+            status: StatusCode::FORBIDDEN,
+            code: "tenant_claim_reserved",
+            message: "Tenant claim roles can only be granted within your own tenant, \
+                      and only a platform administrator can revoke them."
                 .to_string(),
         }
     }
@@ -228,10 +308,39 @@ struct AuthoritySnapshot<'a> {
     tx: Transaction<'a, Postgres>,
     permissions: BTreeSet<String>,
     denied_sources: BTreeSet<String>,
+    /// Mythos f035: the caller's tenant claims, from BOTH its token roles and
+    /// its CURRENT role memberships (an API key's are its owner's). Non-empty
+    /// means the caller is tenant-scoped.
+    caller_tenants: BTreeSet<String>,
     stamp: GrantAuthorityStamp,
 }
 
 impl AuthoritySnapshot<'_> {
+    /// Mythos f035: gate a mutation that adds/removes the tenant claims in
+    /// `touched`. Loads the permission catalog only when a tenant role is
+    /// actually involved, so ordinary grants pay nothing.
+    async fn check_tenant_roles(
+        &mut self,
+        touched: &BTreeSet<String>,
+        op: TenantRoleOp,
+    ) -> Result<(), GrantErr> {
+        if touched.is_empty() {
+            return Ok(());
+        }
+        let catalog: Vec<String> = sqlx::query_scalar("SELECT id::text FROM permissions")
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(GrantErr::repo)?;
+        let catalog: BTreeSet<String> = catalog.into_iter().collect();
+        ensure_may_mutate_tenant_roles(
+            &self.permissions,
+            &catalog,
+            &self.caller_tenants,
+            touched,
+            op,
+        )
+    }
+
     async fn commit(self) -> Result<GrantAuthorityStamp, GrantErr> {
         let stamp = self.stamp;
         self.tx.commit().await.map_err(GrantErr::repo)?;
@@ -333,10 +442,37 @@ async fn authority_snapshot<'a>(
             .collect()
         };
 
+    // Mythos f035: the caller's tenant claims. Token roles AND current DB role
+    // memberships are unioned (fail closed: a claim on either side scopes the
+    // caller). `user_id()` is the key OWNER for an API key, whose `claims.roles`
+    // is the synthetic `["api_key"]` and would otherwise read as unscoped.
+    let db_role_names: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT r.name
+          FROM user_groups ug
+          JOIN group_roles gr ON gr.group_id = ug.group_id
+          JOIN roles r ON r.id = gr.role_id
+         WHERE ug.user_id = $1
+           AND lower(btrim(r.name)) LIKE 'tenant:%'
+        "#,
+    )
+    .bind(auth.user_id())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(GrantErr::repo)?;
+    let caller_tenants: BTreeSet<String> = auth
+        .claims
+        .roles
+        .iter()
+        .chain(db_role_names.iter())
+        .filter_map(|name| tenant_claim_of(name))
+        .collect();
+
     Ok(AuthoritySnapshot {
         tx,
         permissions,
         denied_sources,
+        caller_tenants,
         stamp: GrantAuthorityStamp::new(version),
     })
 }
@@ -409,6 +545,7 @@ pub async fn ensure_can_grant_roles(
     )?;
     let role_ids = dedup_capped(role_ids)?;
     let mut granted = BTreeSet::new();
+    let mut tenant_claims = BTreeSet::new();
     for role_id in &role_ids {
         let role_name: Option<String> = sqlx::query_scalar("SELECT name FROM roles WHERE id = $1")
             .bind(role_id)
@@ -418,6 +555,9 @@ pub async fn ensure_can_grant_roles(
         let Some(role_name) = role_name else {
             return Err(GrantErr::unknown_role(*role_id));
         };
+        if let Some(tenant) = tenant_claim_of(&role_name) {
+            tenant_claims.insert(tenant);
+        }
         let stored: Vec<String> =
             sqlx::query_scalar("SELECT permission_id FROM role_permissions WHERE role_id = $1")
                 .bind(role_id)
@@ -427,6 +567,9 @@ pub async fn ensure_can_grant_roles(
         granted.extend(effective_role_permissions(&role_name, stored));
     }
     ensure_holds_current(&snapshot.permissions, &granted)?;
+    snapshot
+        .check_tenant_roles(&tenant_claims, TenantRoleOp::Grant)
+        .await?;
     snapshot.commit().await
 }
 
@@ -546,7 +689,7 @@ pub async fn ensure_can_grant_groups_exact(
         &snapshot.permissions,
         &BTreeSet::from([required_permission.to_string()]),
     )?;
-    check_group_grants_in(&mut snapshot, group_ids).await?;
+    check_group_grants_in(&mut snapshot, group_ids, TenantRoleOp::Grant).await?;
     snapshot.commit().await
 }
 
@@ -556,6 +699,7 @@ pub async fn ensure_can_grant_groups_exact(
 async fn check_group_grants_in(
     snapshot: &mut AuthoritySnapshot<'_>,
     group_ids: &[Uuid],
+    tenant_op: TenantRoleOp,
 ) -> Result<(), GrantErr> {
     let group_ids = dedup_capped(group_ids)?;
     // First pass: resolve the group→role edges into a set of DISTINCT roles (by
@@ -622,6 +766,13 @@ async fn check_group_grants_in(
 
     ensure_holds_current(&snapshot.permissions, &granted_perms)?;
     ensure_holds_source_scope_current(&snapshot.denied_sources, &granted_sources)?;
+    // Mythos f035: a group carrying a `tenant:<id>` role confers (or, on
+    // revoke, removes) that tenant claim for every member.
+    let tenant_claims: BTreeSet<String> = distinct_roles
+        .values()
+        .filter_map(|name| tenant_claim_of(name))
+        .collect();
+    snapshot.check_tenant_roles(&tenant_claims, tenant_op).await?;
     Ok(())
 }
 
@@ -730,8 +881,49 @@ pub async fn ensure_can_manage_principal(
     }
 
     if let Some(group_ids) = group_ids {
-        let explicit = strip_implicit_everyone(group_ids);
-        check_group_grants_in(&mut snapshot, &explicit).await?;
+        // Carbon-22 P1-1: SSO JIT accounts (migration 296) are NOT automatically in `Everyone`.
+        // Only strip `EVERYONE_ID` from privilege checks if the target user already belongs to
+        // `Everyone`; otherwise validate it as an explicit group grant.
+        let already_in_everyone: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM user_groups WHERE user_id = $1 AND group_id = $2)",
+        )
+        .bind(target_user_id)
+        .bind(builtin_groups::EVERYONE_ID)
+        .fetch_one(&mut *snapshot.tx)
+        .await
+        .map_err(GrantErr::repo)?;
+        if already_in_everyone {
+            let explicit = strip_implicit_everyone(group_ids);
+            check_group_grants_in(&mut snapshot, &explicit, TenantRoleOp::Grant).await?;
+        } else {
+            check_group_grants_in(&mut snapshot, group_ids, TenantRoleOp::Grant).await?;
+        }
+        // Mythos f035: a membership REPLACEMENT also drops every current group
+        // not in the new set. Dropping a group that carries a tenant claim role
+        // removes the target's tenant scope — gate it as a revoke.
+        let dropped_tenant_roles: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT r.name
+              FROM user_groups ug
+              JOIN group_roles gr ON gr.group_id = ug.group_id
+              JOIN roles r ON r.id = gr.role_id
+             WHERE ug.user_id = $1
+               AND NOT (ug.group_id = ANY($2))
+               AND lower(btrim(r.name)) LIKE 'tenant:%'
+            "#,
+        )
+        .bind(target_user_id)
+        .bind(group_ids)
+        .fetch_all(&mut *snapshot.tx)
+        .await
+        .map_err(GrantErr::repo)?;
+        let dropped: BTreeSet<String> = dropped_tenant_roles
+            .iter()
+            .filter_map(|name| tenant_claim_of(name))
+            .collect();
+        snapshot
+            .check_tenant_roles(&dropped, TenantRoleOp::Revoke)
+            .await?;
     }
     snapshot.commit().await
 }
@@ -760,7 +952,7 @@ pub async fn ensure_can_revoke_group(
         .await
         .map_err(GrantErr::repo)?;
     if exists {
-        check_group_grants_in(&mut snapshot, &[group_id]).await?;
+        check_group_grants_in(&mut snapshot, &[group_id], TenantRoleOp::Revoke).await?;
     }
     snapshot.commit().await
 }
@@ -792,8 +984,59 @@ pub async fn ensure_can_revoke_role(
                 .await
                 .map_err(GrantErr::repo)?;
         ensure_holds_current(&snapshot.permissions, &effective_role_permissions(&name, stored))?;
+        // Mythos f035: editing/deleting a tenant claim role strips the claim
+        // from every bearer.
+        let tenant_claims: BTreeSet<String> = tenant_claim_of(&name).into_iter().collect();
+        snapshot
+            .check_tenant_roles(&tenant_claims, TenantRoleOp::Revoke)
+            .await?;
     }
     snapshot.commit().await
+}
+
+/// Mythos f035: renaming a role can turn an ordinary role into a tenant claim
+/// for every bearer (grant), or turn a tenant claim role into an ordinary one
+/// (revoke) — the latter drops the bearers' tenant scope. A rename that leaves
+/// the claim unchanged, or that touches no tenant claim, is allowed.
+pub async fn ensure_can_rename_role(
+    auth: &AuthContext,
+    pool: &PgPool,
+    required_permission: &str,
+    role_id: Uuid,
+    new_name: &str,
+) -> Result<GrantAuthorityStamp, GrantErr> {
+    let mut snapshot = authority_snapshot(pool, auth).await?;
+    ensure_holds_current(
+        &snapshot.permissions,
+        &BTreeSet::from([required_permission.to_string()]),
+    )?;
+    let old_name: Option<String> = sqlx::query_scalar("SELECT name FROM roles WHERE id = $1")
+        .bind(role_id)
+        .fetch_optional(&mut *snapshot.tx)
+        .await
+        .map_err(GrantErr::repo)?;
+    // An unknown role is reported by the writer (404).
+    if let Some(old_name) = old_name {
+        let (revoked, granted) = tenant_rename_delta(&old_name, new_name);
+        snapshot
+            .check_tenant_roles(&revoked, TenantRoleOp::Revoke)
+            .await?;
+        snapshot
+            .check_tenant_roles(&granted, TenantRoleOp::Grant)
+            .await?;
+    }
+    snapshot.commit().await
+}
+
+/// Pure half of [`ensure_can_rename_role`]: the tenant claims a rename removes
+/// and adds. Unchanged claims are neither.
+fn tenant_rename_delta(old_name: &str, new_name: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let old = tenant_claim_of(old_name);
+    let new = tenant_claim_of(new_name);
+    if old == new {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+    (old.into_iter().collect(), new.into_iter().collect())
 }
 
 /// NAN-2121: the caller may assign the named permissions only if it holds each
@@ -1077,6 +1320,110 @@ mod tests {
         let err = ensure_holds_admin_catalog(&set(&["settings:system"]), &set(&[]), "X")
             .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
+    }
+
+    // ---- Mythos f035: tenant claim roles are reserved ----
+
+    #[test]
+    fn f035_tenant_claim_parse_matches_explicit_tenant_id() {
+        assert_eq!(tenant_claim_of("tenant:acme"), Some("acme".into()));
+        assert_eq!(tenant_claim_of("  TENANT: acme "), Some("acme".into()));
+        assert_eq!(tenant_claim_of("Analyst"), None);
+        assert_eq!(tenant_claim_of("tenants"), None);
+    }
+
+    #[test]
+    fn f035_delegated_admin_cannot_grant_or_revoke_tenant_claims() {
+        // A delegated admin holding groups:edit / users:edit but not the whole
+        // catalog is refused either way, even when unscoped.
+        let catalog = set(&["groups:edit", "users:edit", "settings:system"]);
+        let delegated = set(&["groups:edit", "users:edit"]);
+        for op in [TenantRoleOp::Grant, TenantRoleOp::Revoke] {
+            let err = ensure_may_mutate_tenant_roles(
+                &delegated,
+                &catalog,
+                &set(&[]),
+                &set(&["other"]),
+                op,
+            )
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.code, "admin_authority_required");
+        }
+    }
+
+    #[test]
+    fn f035_tenant_admin_cannot_grant_another_tenants_claim() {
+        let catalog = set(&["groups:edit"]);
+        let err = ensure_may_mutate_tenant_roles(
+            &catalog,
+            &catalog,
+            &set(&["acme"]),
+            &set(&["globex"]),
+            TenantRoleOp::Grant,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "tenant_claim_reserved");
+        assert!(!err.message.contains("globex"), "no tenant-id oracle");
+        // Own tenant stays grantable (legitimate tenant-admin onboarding).
+        assert!(ensure_may_mutate_tenant_roles(
+            &catalog,
+            &catalog,
+            &set(&["acme"]),
+            &set(&["acme"]),
+            TenantRoleOp::Grant,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn f035_tenant_admin_cannot_drop_a_tenant_claim() {
+        let catalog = set(&["groups:edit"]);
+        let err = ensure_may_mutate_tenant_roles(
+            &catalog,
+            &catalog,
+            &set(&["acme"]),
+            &set(&["acme"]),
+            TenantRoleOp::Revoke,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "tenant_claim_reserved");
+    }
+
+    #[test]
+    fn f035_unscoped_platform_admin_keeps_full_tenant_role_control() {
+        let catalog = set(&["groups:edit"]);
+        for op in [TenantRoleOp::Grant, TenantRoleOp::Revoke] {
+            assert!(ensure_may_mutate_tenant_roles(
+                &catalog,
+                &catalog,
+                &set(&[]),
+                &set(&["acme", "globex"]),
+                op,
+            )
+            .is_ok());
+        }
+        // Ordinary (non-tenant) mutations are untouched by the gate.
+        assert!(ensure_may_mutate_tenant_roles(
+            &set(&[]),
+            &catalog,
+            &set(&["acme"]),
+            &set(&[]),
+            TenantRoleOp::Revoke,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn f035_rename_delta_detects_claim_add_and_drop() {
+        let (rev, add) = tenant_rename_delta("tenant:acme", "Analyst");
+        assert_eq!((rev, add), (set(&["acme"]), set(&[])));
+        let (rev, add) = tenant_rename_delta("Analyst", "tenant:globex");
+        assert_eq!((rev, add), (set(&[]), set(&["globex"])));
+        let (rev, add) = tenant_rename_delta("tenant:acme", " TENANT:acme ");
+        assert!(rev.is_empty() && add.is_empty());
+        let (rev, add) = tenant_rename_delta("Analyst", "Senior Analyst");
+        assert!(rev.is_empty() && add.is_empty());
     }
 
     #[test]

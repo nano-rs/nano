@@ -27,13 +27,13 @@
 mod bench;
 mod spike;
 
-use anyhow::Result;
-use chrono::Utc;
+use anyhow::{bail, Result};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::Parser;
 use rand::{Rng, SeedableRng};
 use reqwest::Client;
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::{interval, Duration as TokioDuration};
@@ -257,6 +257,71 @@ struct Args {
     /// Blast mode: run for this many seconds (overrides --duration minutes).
     #[arg(long)]
     duration_secs: Option<u64>,
+
+    /// Blast mode: max in-flight HTTP batches per sender thread (1..=1024, default 4).
+    #[arg(long, default_value = "4", conflicts_with_all = ["otlp", "combo_join", "spike"])]
+    inflight: u32,
+
+    // --- Historical hot/cold backfill & wire-rate pacing (blast mode) -------
+    /// Blast mode: replay event timestamps chronologically across the past N
+    /// days over the half-open window `[end - N days, end)` where `end`
+    /// defaults to run start. Requires either `--backfill-events` or
+    /// `--duration`/`--duration-secs`. Disables the wall-clock lateral chain
+    /// emitter so older segments keep clean event-time bounds for cold-tier
+    /// eligibility (`max_event_time_ms < now - hot_days`).
+    #[arg(
+        long,
+        requires = "blast",
+        conflicts_with_all = ["backfill_start", "otlp", "combo_join", "spike"]
+    )]
+    backfill_days: Option<u32>,
+
+    /// Blast mode: explicit RFC 3339 UTC start timestamp for chronological
+    /// backfill over half-open `[start, end)` (adjacent midnight-aligned pods
+    /// share no boundary day).
+    #[arg(
+        long,
+        requires = "blast",
+        conflicts_with_all = ["backfill_days", "otlp", "combo_join", "spike"]
+    )]
+    backfill_start: Option<String>,
+
+    /// Blast mode: explicit RFC 3339 UTC end timestamp (exclusive upper bound)
+    /// for chronological backfill (defaults to run start `Utc::now()`).
+    #[arg(long, requires = "blast", conflicts_with_all = ["otlp", "combo_join", "spike"])]
+    backfill_end: Option<String>,
+
+    /// Blast mode (requires `--backfill-days` or `--backfill-start`): target
+    /// base data events to dispatch before stopping cleanly and draining
+    /// in-flight batches (when `--needle-id` is set, 1 needle event per UTC
+    /// day is emitted in addition).
+    #[arg(long, requires = "blast", conflicts_with_all = ["otlp", "combo_join", "spike"])]
+    backfill_events: Option<u64>,
+
+    /// Blast mode (requires `--backfill-days` or `--backfill-start`): plant
+    /// exactly one deterministic searchable `aws_cloudtrail` needle event per
+    /// simulated UTC day (`<id>-day-YYYY-MM-DD`, unique RFC 2544 `198.19.x.y`
+    /// `sourceIPAddress`) and emit confirmed coordinates in `RunSummary`.
+    #[arg(long, requires = "blast", conflicts_with_all = ["otlp", "combo_join", "spike"])]
+    needle_id: Option<String>,
+
+    /// Blast mode: pace aggregate wire payload throughput to decimal TB/day
+    /// (`1 TB = 1e12 bytes`, `1 TB/day ≈ 11.574 MB/s`). Overrides `--eps` pacing.
+    #[arg(
+        long,
+        requires = "blast",
+        conflicts_with_all = ["target_mbps", "otlp", "combo_join", "spike"]
+    )]
+    target_tb_per_day: Option<f64>,
+
+    /// Blast mode: pace aggregate wire payload throughput to decimal MB/s
+    /// (`1 MB = 1e6 bytes`). Overrides `--eps` pacing.
+    #[arg(
+        long,
+        requires = "blast",
+        conflicts_with_all = ["target_tb_per_day", "otlp", "combo_join", "spike"]
+    )]
+    target_mbps: Option<f64>,
 
     /// Offline mode: write NDJSON envelopes (`message`, `timestamp`,
     /// `source_type`) to this file instead of sending. Single-threaded on a
@@ -491,7 +556,14 @@ async fn main() -> Result<()> {
     // across both normal and blast modes — it fires a full chain (3 events
     // per hop × N hops) every `chain_interval_secs` so the `| lateral`
     // aggregate always has something to render.
-    let chain_handle = if args.chain_interval_secs > 0 {
+    //
+    // Skip during historical backfill so `Utc::now()` chain events cannot pull
+    // backdated segments' `max_event_time_ms` to present time and block cold
+    // tiering.
+    let backfill_requested = args.backfill_days.is_some()
+        || args.backfill_start.is_some()
+        || args.backfill_end.is_some();
+    let chain_handle = if args.chain_interval_secs > 0 && !backfill_requested {
         let chain_world = world.clone();
         let chain_transport = transport.clone();
         let interval_secs = args.chain_interval_secs;
@@ -500,6 +572,12 @@ async fn main() -> Result<()> {
             run_chain_emitter(chain_world, chain_transport, interval_secs, max_hops).await;
         }))
     } else {
+        if args.chain_interval_secs > 0 && backfill_requested {
+            info!(
+                "Backfill mode active: disabling wall-clock lateral chain emitter so historical \
+                 segments retain clean event-time bounds"
+            );
+        }
         None
     };
 
@@ -806,25 +884,160 @@ mod inflight_shutdown_tests {
     }
 }
 
+/// RAII guard ensuring `active_workers` is decremented and `workers_done` is
+/// notified even if a worker task panics, preventing finite-backfill deadlocks.
+struct WorkerExitGuard {
+    active_workers: Arc<AtomicUsize>,
+    workers_done: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.workers_done.notify_one();
+        }
+    }
+}
+
+/// Validate and build the chronological [`bench::BackfillSchedule`] for blast
+/// mode when `--backfill-days` or `--backfill-start` is set.
+fn resolve_blast_backfill(
+    args: &Args,
+    now: DateTime<Utc>,
+    run_secs: u64,
+) -> Result<Option<Arc<bench::BackfillSchedule>>> {
+    let has_range = args.backfill_days.is_some() || args.backfill_start.is_some();
+    if !has_range {
+        if args.backfill_end.is_some() {
+            bail!("--backfill-end requires --backfill-days or --backfill-start");
+        }
+        if args.backfill_events.is_some() {
+            bail!("--backfill-events requires --backfill-days or --backfill-start");
+        }
+        if args.needle_id.is_some() {
+            bail!("--needle-id requires --backfill-days or --backfill-start");
+        }
+        return Ok(None);
+    }
+
+    let end = match args.backfill_end.as_deref() {
+        Some(raw) => DateTime::parse_from_rfc3339(raw)
+            .map_err(|e| anyhow::anyhow!("--backfill-end: {e}"))?
+            .with_timezone(&Utc),
+        None => now,
+    };
+
+    let start = match (args.backfill_days, args.backfill_start.as_deref()) {
+        (Some(days), None) => {
+            if days == 0 {
+                bail!("--backfill-days must be > 0");
+            }
+            if i64::from(days) > bench::BackfillSchedule::MAX_BACKFILL_DAYS {
+                bail!(
+                    "--backfill-days ({days}) exceeds maximum supported {} days",
+                    bench::BackfillSchedule::MAX_BACKFILL_DAYS
+                );
+            }
+            end.checked_sub_signed(ChronoDuration::days(i64::from(days)))
+                .ok_or_else(|| anyhow::anyhow!("--backfill-days ({days}) underflows timestamp"))?
+        }
+        (None, Some(raw)) => DateTime::parse_from_rfc3339(raw)
+            .map_err(|e| anyhow::anyhow!("--backfill-start: {e}"))?
+            .with_timezone(&Utc),
+        _ => bail!("specify at most one of --backfill-days or --backfill-start"),
+    };
+
+    let needle_id = match args.needle_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                bail!(
+                    "--needle-id must be non-empty ASCII alphanumeric with optional '-', '_', or '.'"
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let total_duration_secs = (run_secs > 0).then_some(run_secs as f64);
+    let schedule = bench::BackfillSchedule::new(
+        start,
+        end,
+        args.backfill_events,
+        total_duration_secs,
+        needle_id,
+    )?;
+    Ok(Some(Arc::new(schedule)))
+}
+
 async fn run_blast_mode(
     args: Args,
     transport: Transport,
     world: Arc<parking_lot::RwLock<WorldState>>,
 ) -> Result<()> {
-    let eps_per_thread_raw = args.eps / args.threads as u32;
+    const MAX_INFLIGHT_PER_THREAD: u32 = 1024;
+    if args.threads == 0 {
+        bail!("--threads must be > 0");
+    }
+    if args.inflight == 0 || args.inflight > MAX_INFLIGHT_PER_THREAD {
+        bail!("--inflight must be in 1..={MAX_INFLIGHT_PER_THREAD}");
+    }
+
+    let run_secs = args
+        .duration_secs
+        .unwrap_or(args.duration.saturating_mul(60));
+    let run_started_at = Utc::now();
+    let backfill = resolve_blast_backfill(&args, run_started_at, run_secs)?;
+    let target_bps = bench::resolve_target_bytes_per_sec(args.target_tb_per_day, args.target_mbps)?;
+    let per_thread_bps = target_bps.map(|bps| bps / args.threads as f64);
+    let transport_template = transport.clone();
+
+    let eps_per_thread_raw = if target_bps.is_some() {
+        0
+    } else {
+        args.eps / args.threads as u32
+    };
     let max_sleep_ms: u64 = 1000;
-    let effective_batch_size = if eps_per_thread_raw > 0 {
+    let effective_batch_size = if let Some(bps) = per_thread_bps {
+        bench::resolve_wire_batch_size(args.batch_size, bps)
+    } else if eps_per_thread_raw > 0 {
         let ideal = args.batch_size;
         let max_batch_for_sleep = (eps_per_thread_raw as u64 * max_sleep_ms / 1000) as usize;
         ideal.min(max_batch_for_sleep).max(1)
     } else {
-        args.batch_size
+        args.batch_size.max(1)
     };
 
-    info!(
-        "BLAST MODE: Target {} EPS with {} threads, batch size {} (requested {})",
-        args.eps, args.threads, effective_batch_size, args.batch_size
-    );
+    if let Some(bps) = target_bps {
+        let mbps = bps / 1_000_000.0;
+        let tb_day = bps * 86_400.0 / 1_000_000_000_000.0;
+        info!(
+            "BLAST MODE: Target {:.2} MB/s ({:.2} TB/day wire) with {} threads, inflight {}, batch size {} (requested {})",
+            mbps, tb_day, args.threads, args.inflight, effective_batch_size, args.batch_size
+        );
+    } else {
+        info!(
+            "BLAST MODE: Target {} EPS with {} threads, inflight {}, batch size {} (requested {})",
+            args.eps, args.threads, args.inflight, effective_batch_size, args.batch_size
+        );
+    }
+    if let Some(ref sched) = backfill {
+        info!(
+            "BACKFILL WINDOW: [{} .. {}) ({})",
+            sched.start().to_rfc3339(),
+            sched.end().to_rfc3339(),
+            if let Some(n) = args.backfill_events {
+                format!("{n} target base events")
+            } else {
+                format!("{run_secs}s wall-clock ramp")
+            }
+        );
+    }
 
     // Public benchmark: one ingest token per source type, plus sequenced
     // markers when a run id and a marker token are given.
@@ -847,19 +1060,25 @@ async fn run_blast_mode(
     let marker_seq = Arc::new(AtomicU64::new(0));
     let markers_sent = Arc::new(AtomicU64::new(0));
     let markers_failed = Arc::new(AtomicU64::new(0));
-    let run_started_at = Utc::now();
     let run_t0 = Instant::now();
 
-    let events_sent = Arc::new(AtomicU64::new(0));
+    // Paired `(events_ok, wire_bytes_ok)` updated under a single lock with zero
+    // I/O so wire-rate pacing and 1Hz stats never observe torn bytes/event ratios.
+    let sent_totals = Arc::new(parking_lot::Mutex::new((0u64, 0u64)));
+    let wire_bytes_failed = Arc::new(AtomicU64::new(0));
     // NAN-5004: source acknowledgements move response completion to the disk
     // buffer commit point. Keep request-level latency samples so the 3k EPS
     // durability proof reports the cost as well as accepted throughput. Retain
     // only the latest bounded window so an unbounded blast cannot grow memory.
     const MAX_LATENCY_SAMPLES: usize = 100_000;
     let response_latencies_us = Arc::new(parking_lot::Mutex::new(VecDeque::<u64>::new()));
-    let running = Arc::new(AtomicBool::new(true));
+    // Level-triggered stop signal: prevents missed wakeups between loop check
+    // and pacing sleep (`tokio::sync::watch` remembers `true` once sent).
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let active_workers = Arc::new(AtomicUsize::new(args.threads));
+    let workers_done = Arc::new(tokio::sync::Notify::new());
 
-    let inflight_per_thread: usize = 4;
+    let inflight_per_thread = args.inflight as usize;
     let max_retries = args.max_retries;
     let failed_batches = Arc::new(AtomicU64::new(0));
     let failed_events = Arc::new(AtomicU64::new(0));
@@ -875,13 +1094,19 @@ async fn run_blast_mode(
     let mut handles = Vec::new();
     for thread_id in 0..args.threads {
         let router = router.clone();
+        let transport_template = transport_template.clone();
         let marker_run = marker_run.clone();
         let marker_seq = marker_seq.clone();
         let markers_sent = markers_sent.clone();
         let markers_failed = markers_failed.clone();
-        let events_sent = events_sent.clone();
+        let sent_totals = sent_totals.clone();
+        let wire_bytes_failed = wire_bytes_failed.clone();
         let response_latencies_us = response_latencies_us.clone();
-        let running = running.clone();
+        let stop_tx_worker = stop_tx.clone();
+        let mut stop_rx_worker = stop_rx.clone();
+        let active_workers = active_workers.clone();
+        let workers_done = workers_done.clone();
+        let backfill = backfill.clone();
         let worker_world = world.clone();
         let batch_size = effective_batch_size;
         let max_inflight = inflight_per_thread;
@@ -890,6 +1115,10 @@ async fn run_blast_mode(
         let request_log = request_log.clone();
 
         let handle = tokio::spawn(async move {
+            let _exit_guard = WorkerExitGuard {
+                active_workers,
+                workers_done,
+            };
             let client = Client::builder()
                 .pool_max_idle_per_host(max_inflight + 2)
                 .connect_timeout(TokioDuration::from_secs(10))
@@ -906,18 +1135,61 @@ async fn run_blast_mode(
             let mut rng = event_core::rng::stream_rng(thread_id as u64 + 1);
 
             let sem = Arc::new(tokio::sync::Semaphore::new(max_inflight));
+            let mut pacer = per_thread_bps
+                .map(|bps| bench::WirePacer::new(bps, tokio::time::Instant::now()));
 
-            while running.load(Ordering::Relaxed) {
+            while !*stop_rx_worker.borrow() {
+                // Claim finite backfill range before acquiring an inflight permit
+                // so workers exit cleanly as soon as target events are exhausted.
+                let (claimed_start_idx, this_batch_size) = match backfill.as_ref() {
+                    Some(sched) if sched.is_event_bounded() => {
+                        match sched.claim_event_batch(batch_size) {
+                            Some(slice) => (Some(slice.0), slice.1),
+                            None => {
+                                // Wake any peer workers sleeping inside pacing loops.
+                                let _ = stop_tx_worker.send(true);
+                                break;
+                            }
+                        }
+                    }
+                    _ => (None, batch_size),
+                };
+
                 let permit = match sem.clone().acquire_owned().await {
                     Ok(p) => p,
                     Err(_) => break,
                 };
 
-                let sim_time = Utc::now();
-                let mut batch = Vec::with_capacity(batch_size);
+                let batch_fallback_ts = match (backfill.as_ref(), claimed_start_idx) {
+                    (Some(_), Some(_)) => None,
+                    (Some(sched), None) => {
+                        Some(sched.timestamp_for_elapsed(run_t0.elapsed().as_secs_f64()))
+                    }
+                    (None, _) => Some(Utc::now()),
+                };
+                let mut batch = Vec::with_capacity(this_batch_size + 4);
+                let mut pending_needle_slots: Vec<usize> = Vec::new();
+                let mut pending_needle_records: Vec<bench::NeedleRecord> = Vec::new();
+                let mut marker_ts = batch_fallback_ts.unwrap_or_else(Utc::now);
                 {
                     let w = worker_world.read();
-                    for _ in 0..batch_size {
+                    for offset in 0..this_batch_size {
+                        let sim_time = match (backfill.as_ref(), claimed_start_idx) {
+                            (Some(sched), Some(first_idx)) => {
+                                sched.timestamp_for_index(first_idx + offset as u64)
+                            }
+                            _ => batch_fallback_ts.expect("non-event-bounded mode sets fallback"),
+                        };
+                        if offset == 0 {
+                            marker_ts = sim_time;
+                        }
+                        if let Some(sched) = backfill.as_ref() {
+                            for (slot, needle_ev, needle_rec) in sched.claim_due_needles(sim_time) {
+                                pending_needle_slots.push(slot);
+                                pending_needle_records.push(needle_rec);
+                                batch.push(needle_ev);
+                            }
+                        }
                         let entity = w.random_entity();
                         let event = generate_event(
                             sim_time,
@@ -934,18 +1206,34 @@ async fn run_blast_mode(
                         batch.push(event);
                     }
                 }
+                // Data events only (includes any planted daily needles, excludes marker).
+                let batch_len = batch.len() as u64;
+                let paced_bytes = if pacer.is_some() {
+                    if matches!(transport_template, Transport::Vector { .. }) {
+                        transport_template.estimate_batch_wire_bytes(&batch) as f64
+                    } else {
+                        let (obs_ev, obs_bytes) = *sent_totals.lock();
+                        if obs_ev >= batch_len && obs_bytes > 0 {
+                            (obs_bytes as f64 / obs_ev as f64) * (batch_len as f64)
+                        } else {
+                            transport_template.estimate_batch_wire_bytes(&batch) as f64
+                        }
+                    }
+                } else {
+                    0.0
+                };
                 if let Some(run) = marker_run.as_ref() {
                     let seq = marker_seq.fetch_add(1, Ordering::Relaxed);
-                    batch.push(bench::marker_event(run, thread_id, seq, sim_time));
+                    batch.push(bench::marker_event(run, thread_id, seq, marker_ts));
                 }
 
-                // Markers are counted separately; batch_len is data events only.
-                let batch_len = batch_size as u64;
                 let client = client.clone();
                 let router = router.clone();
+                let backfill_send = backfill.clone();
                 let markers_sent = markers_sent.clone();
                 let markers_failed = markers_failed.clone();
-                let events_sent = events_sent.clone();
+                let sent_totals = sent_totals.clone();
+                let wire_bytes_failed = wire_bytes_failed.clone();
                 let response_latencies_us = response_latencies_us.clone();
                 let failed_batches = failed_batches.clone();
                 let failed_events = failed_events.clone();
@@ -956,6 +1244,25 @@ async fn run_blast_mode(
                     let sent = router.send(&client, batch, max_retries).await;
                     markers_sent.fetch_add(sent.markers_ok, Ordering::Relaxed);
                     markers_failed.fetch_add(sent.markers_failed, Ordering::Relaxed);
+                    wire_bytes_failed.fetch_add(sent.wire_bytes_failed, Ordering::Relaxed);
+                    failed_events.fetch_add(sent.events_failed, Ordering::Relaxed);
+                    // Update accepted events & wire bytes atomically together before any I/O.
+                    {
+                        let mut totals = sent_totals.lock();
+                        totals.0 += sent.events_ok;
+                        totals.1 += sent.wire_bytes_ok;
+                    }
+                    // Commit confirmed needles only when the CloudTrail group succeeded;
+                    // otherwise unclaim their slots so failed sends never record phantom needles.
+                    if let Some(sched) = backfill_send.as_ref() {
+                        if !pending_needle_records.is_empty() {
+                            if sent.cloudtrail_failed {
+                                sched.unclaim_needle_slots(&pending_needle_slots);
+                            } else {
+                                sched.confirm_needles(pending_needle_records);
+                            }
+                        }
+                    }
                     let outcome: Result<()> = if sent.events_failed == 0 {
                         Ok(())
                     } else {
@@ -985,9 +1292,6 @@ async fn run_blast_mode(
                     if outcome.is_err() {
                         failed_batches.fetch_add(1, Ordering::Relaxed);
                     }
-                    // Per source group: a failed group does not void the others.
-                    failed_events.fetch_add(sent.events_failed, Ordering::Relaxed);
-                    events_sent.fetch_add(sent.events_ok, Ordering::Relaxed);
                     match outcome {
                         Ok(()) => {
                             let mut latencies = response_latencies_us.lock();
@@ -1006,9 +1310,25 @@ async fn run_blast_mode(
                     drop(permit);
                 });
 
-                if eps_per_thread_raw > 0 {
-                    let sleep_ms = (batch_size as f64 / eps_per_thread_raw as f64) * 1000.0;
-                    tokio::time::sleep(TokioDuration::from_millis(sleep_ms as u64)).await;
+                // Skip trailing pacing sleep once an event-bounded backfill is exhausted.
+                if backfill.as_ref().is_some_and(|s| s.is_exhausted()) {
+                    let _ = stop_tx_worker.send(true);
+                    break;
+                }
+
+                if let Some(ref mut p) = pacer {
+                    if let Some(deadline) = p.advance(paced_bytes, tokio::time::Instant::now()) {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => {}
+                            _ = stop_rx_worker.wait_for(|&s| s) => break,
+                        }
+                    }
+                } else if eps_per_thread_raw > 0 {
+                    let sleep_ms = (this_batch_size as f64 / eps_per_thread_raw as f64) * 1000.0;
+                    tokio::select! {
+                        _ = tokio::time::sleep(TokioDuration::from_millis(sleep_ms as u64)) => {}
+                        _ = stop_rx_worker.wait_for(|&s| s) => break,
+                    }
                 }
             }
             wait_for_inflight(sem, max_inflight).await;
@@ -1017,41 +1337,67 @@ async fn run_blast_mode(
     }
 
     // Stats reporter
-    let stats_events = events_sent.clone();
-    let stats_running = running.clone();
+    let stats_totals = sent_totals.clone();
+    let stats_stop_rx = stop_rx.clone();
     let stats_handle = tokio::spawn(async move {
         let mut interval = interval(TokioDuration::from_secs(1));
         let mut last_count = 0u64;
+        let mut last_bytes = 0u64;
         let start = Instant::now();
 
-        while stats_running.load(Ordering::Relaxed) {
+        while !*stats_stop_rx.borrow() {
             interval.tick().await;
-            let current = stats_events.load(Ordering::Relaxed);
+            let (current, cur_bytes) = *stats_totals.lock();
             let delta = current - last_count;
+            let delta_bytes = cur_bytes - last_bytes;
             let elapsed = start.elapsed().as_secs_f64();
-            let avg_eps = current as f64 / elapsed;
+            let avg_eps = if elapsed >= 1.0 {
+                current as f64 / elapsed
+            } else {
+                delta as f64
+            };
+            let inst_mbps = delta_bytes as f64 / 1_000_000.0;
+            let avg_mbps = if elapsed >= 1.0 {
+                cur_bytes as f64 / elapsed / 1_000_000.0
+            } else {
+                inst_mbps
+            };
+            let proj_tb_day = avg_mbps * 86_400.0 / 1_000_000.0;
 
             info!(
-                "EPS: {} (avg: {:.0}) | Total: {} | Elapsed: {:.1}s",
-                delta, avg_eps, current, elapsed
+                "EPS: {} (avg: {:.0}) | Wire: {:.2} MB/s (avg: {:.2} MB/s, {:.2} TB/day) | Total: {} ({:.2} GB) | Elapsed: {:.1}s",
+                delta,
+                avg_eps,
+                inst_mbps,
+                avg_mbps,
+                proj_tb_day,
+                current,
+                cur_bytes as f64 / 1_000_000_000.0,
+                elapsed
             );
             last_count = current;
+            last_bytes = cur_bytes;
         }
     });
 
-    let run_secs = args
-        .duration_secs
-        .unwrap_or(args.duration.saturating_mul(60));
+    let finite_events = backfill.as_ref().is_some_and(|s| s.is_event_bounded());
     if run_secs > 0 {
         tokio::select! {
+            _ = workers_done.notified(), if finite_events => {}
             _ = tokio::time::sleep(TokioDuration::from_secs(run_secs)) => {}
             _ = tokio::signal::ctrl_c() => info!("Interrupted; draining in-flight batches..."),
         }
-        running.store(false, Ordering::Relaxed);
+        let _ = stop_tx.send(true);
+    } else if finite_events {
+        tokio::select! {
+            _ = workers_done.notified() => {}
+            _ = tokio::signal::ctrl_c() => info!("Interrupted; draining in-flight batches..."),
+        }
+        let _ = stop_tx.send(true);
     } else {
         tokio::signal::ctrl_c().await?;
         info!("Shutting down...");
-        running.store(false, Ordering::Relaxed);
+        let _ = stop_tx.send(true);
     }
 
     for handle in handles {
@@ -1059,15 +1405,22 @@ async fn run_blast_mode(
     }
     stats_handle.abort();
 
-    let total = events_sent.load(Ordering::Relaxed);
+    let (total, total_wire_bytes) = *sent_totals.lock();
+    let total_wire_failed = wire_bytes_failed.load(Ordering::Relaxed);
     let elapsed = run_t0.elapsed().as_secs_f64();
+    let achieved_mbps = total_wire_bytes as f64 / elapsed.max(1e-9) / 1_000_000.0;
+    let projected_tb_per_day = achieved_mbps * 86_400.0 / 1_000_000.0;
+    let needles = backfill
+        .as_ref()
+        .map(|s| s.needles())
+        .unwrap_or_default();
     bench::RunSummary {
         tool: "log-blaster",
         version: env!("CARGO_PKG_VERSION"),
         run_id: args.run_id.clone(),
         seed: args.seed,
         mode: "blast",
-        target_eps: args.eps,
+        target_eps: if target_bps.is_some() { 0 } else { args.eps },
         threads: args.threads,
         batch_size: effective_batch_size,
         assets: args.assets,
@@ -1076,16 +1429,32 @@ async fn run_blast_mode(
         elapsed_secs: elapsed,
         events_sent: total,
         events_failed: failed_events.load(Ordering::Relaxed),
+        wire_bytes_sent: total_wire_bytes,
+        wire_bytes_failed: total_wire_failed,
         markers_sent: markers_sent.load(Ordering::Relaxed),
         markers_failed: markers_failed.load(Ordering::Relaxed),
         achieved_eps: total as f64 / elapsed.max(1e-9),
+        achieved_mbps,
+        projected_tb_per_day,
+        target_mbps: args.target_mbps,
+        target_tb_per_day: args.target_tb_per_day,
+        backfill_start: backfill.as_ref().map(|s| s.start().to_rfc3339()),
+        backfill_end: backfill.as_ref().map(|s| s.end().to_rfc3339()),
+        needles,
     }
     .write(args.summary_json.as_deref())?;
-    info!("Total events sent: {}", total);
     info!(
-        "Failed batches: {} ({} events) after {} retr(ies) each",
+        "Total events sent: {} | Wire: {:.2} GB ({:.2} MB/s, {:.2} TB/day)",
+        total,
+        total_wire_bytes as f64 / 1_000_000_000.0,
+        achieved_mbps,
+        projected_tb_per_day
+    );
+    info!(
+        "Failed batches: {} ({} events, {} wire bytes) after {} retr(ies) each",
         failed_batches.load(Ordering::Relaxed),
         failed_events.load(Ordering::Relaxed),
+        total_wire_failed,
         max_retries
     );
     let mut latencies: Vec<u64> = response_latencies_us.lock().iter().copied().collect();
@@ -1150,6 +1519,18 @@ fn parse_otlp_signals(raw: &[String]) -> Vec<OtlpContent> {
     signals
 }
 
+/// Resolve the OTLP/HTTP bearer token: explicit `--token` takes precedence,
+/// falling back to the `VECTOR_AUTH_TOKEN` environment variable (matching
+/// HEC/Vector mode) without printing token values.
+fn resolve_otlp_token_with(
+    cli_token: Option<String>,
+    env_lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    cli_token
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| env_lookup("VECTOR_AUTH_TOKEN").filter(|t| !t.trim().is_empty()))
+}
+
 /// Build the OTLP transport and run the generator loop. Separated from `main`
 /// so the OTLP path doesn't share the raw-log transports' URL/token plumbing.
 async fn run_otlp_entry(args: Args) -> Result<()> {
@@ -1172,9 +1553,10 @@ async fn run_otlp_entry(args: Args) -> Result<()> {
             password: args.clickhouse_password.clone(),
         }
     } else {
+        let token = resolve_otlp_token_with(args.token.clone(), |k| std::env::var(k).ok());
         Transport::OtlpHttp {
             base_url: otlp_http_base,
-            token: args.token.clone(),
+            token,
         }
     };
 
@@ -2112,4 +2494,337 @@ async fn run_spike_mode(
     info!("Total events sent: {}", total);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otlp_token_prefers_cli_flag_and_falls_back_to_vector_auth_token() {
+        assert_eq!(
+            resolve_otlp_token_with(Some("cli-secret".to_string()), |_| Some(
+                "env-secret".to_string()
+            )),
+            Some("cli-secret".to_string())
+        );
+        assert_eq!(
+            resolve_otlp_token_with(None, |k| {
+                assert_eq!(k, "VECTOR_AUTH_TOKEN");
+                Some("env-secret".to_string())
+            }),
+            Some("env-secret".to_string())
+        );
+        assert_eq!(
+            resolve_otlp_token_with(None, |_| Some("   ".to_string())),
+            None
+        );
+        assert_eq!(resolve_otlp_token_with(None, |_| None), None);
+    }
+
+    #[test]
+    fn resolve_blast_backfill_validates_flags_conflicts_and_needle_id() {
+        let now = DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ok = Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--backfill-days",
+            "30",
+            "--backfill-events",
+            "1000",
+            "--needle-id",
+            "cold-bench_01",
+        ])
+        .unwrap();
+        let sched = resolve_blast_backfill(&ok, now, 0).unwrap().unwrap();
+        assert_eq!(sched.end(), now);
+        assert_eq!(sched.start(), now - ChronoDuration::days(30));
+        assert!(sched.is_event_bounded());
+
+        // Huge --backfill-days rejected safely without panic
+        let huge_days = Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--backfill-days",
+            "100000000",
+            "--backfill-events",
+            "10",
+        ])
+        .unwrap();
+        assert!(resolve_blast_backfill(&huge_days, now, 0).is_err());
+
+        // Missing finite bound rejected
+        let unbounded = Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--backfill-days",
+            "30",
+        ])
+        .unwrap();
+        assert!(resolve_blast_backfill(&unbounded, now, 0).is_err());
+
+        // Invalid needle_id rejected
+        let bad_needle = Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--backfill-days",
+            "7",
+            "--backfill-events",
+            "100",
+            "--needle-id",
+            "bad needle\"quote",
+        ])
+        .unwrap();
+        assert!(resolve_blast_backfill(&bad_needle, now, 0).is_err());
+
+        // --needle-id without backfill rejected
+        let orphan_needle = Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--needle-id",
+            "orphan",
+        ])
+        .unwrap();
+        assert!(resolve_blast_backfill(&orphan_needle, now, 0).is_err());
+
+        // Blast-only flags reject --otlp / --combo-join / --spike at parse time
+        assert!(Args::try_parse_from([
+            "log-blaster",
+            "--otlp",
+            "--blast",
+            "--target-mbps",
+            "5",
+        ])
+        .is_err());
+        assert!(Args::try_parse_from([
+            "log-blaster",
+            "--spike",
+            "--spike-profile",
+            "p.json",
+            "--blast",
+            "--backfill-days",
+            "7",
+        ])
+        .is_err());
+    }
+
+    async fn spawn_capture_server(
+        status_line: &'static str,
+    ) -> (
+        String,
+        Arc<AtomicU64>,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_bytes = Arc::new(AtomicU64::new(0));
+        let received_bodies = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let rx_bytes = received_bytes.clone();
+        let rx_bodies = received_bodies.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rx_bytes = rx_bytes.clone();
+                let rx_bodies = rx_bodies.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let body_start = pos + 4;
+                            while buf.len() < body_start + content_len {
+                                let Ok(m) = sock.read(&mut chunk).await else {
+                                    return;
+                                };
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..m]);
+                            }
+                            rx_bytes.fetch_add(content_len as u64, Ordering::Relaxed);
+                            rx_bodies.lock().push(
+                                String::from_utf8_lossy(&buf[body_start..body_start + content_len])
+                                    .into_owned(),
+                            );
+                            let resp = format!(
+                                "{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/ingest"), received_bytes, received_bodies, handle)
+    }
+
+    #[tokio::test]
+    async fn blast_backfill_delivers_backdated_payloads_needles_wire_bytes_and_paces() {
+        let (url, received_bytes, received_bodies, server) =
+            spawn_capture_server("HTTP/1.1 200 OK").await;
+
+        let summary_path =
+            std::env::temp_dir().join(format!("lb-backfill-summary-{}.json", std::process::id()));
+        let args = Args::try_parse_from([
+            "log-blaster",
+            "--vector",
+            &url,
+            "--blast",
+            "--threads",
+            "2",
+            "--batch-size",
+            "10",
+            "--target-mbps",
+            "10",
+            "--backfill-start",
+            "2026-11-10T00:00:00Z",
+            "--backfill-end",
+            "2026-11-13T00:00:00Z",
+            "--backfill-events",
+            "25",
+            "--needle-id",
+            "smoke",
+            "--summary-json",
+            summary_path.to_str().unwrap(),
+            "--max-retries",
+            "0",
+        ])
+        .unwrap();
+
+        let world = Arc::new(parking_lot::RwLock::new(WorldState::new(20)));
+        let transport = Transport::Vector {
+            url,
+            token: Some("test-tok".to_string()),
+        };
+
+        tokio::time::timeout(
+            TokioDuration::from_secs(10),
+            run_blast_mode(args, transport, world),
+        )
+        .await
+        .expect("event-bounded backfill must finish without hanging")
+        .unwrap();
+
+        server.abort();
+
+        let summary_raw = std::fs::read_to_string(&summary_path).unwrap();
+        let _ = std::fs::remove_file(&summary_path);
+        let summary: serde_json::Value = serde_json::from_str(&summary_raw).unwrap();
+
+        // Half-open [Nov 10 00:00Z, Nov 13 00:00Z) -> 3 UTC days (Nov 10, 11, 12)
+        // 25 base events + 3 daily needles = 28 total events
+        let needles = summary["needles"].as_array().unwrap();
+        assert_eq!(needles.len(), 3);
+        assert_eq!(needles[0]["day"], "2026-11-10");
+        assert_eq!(needles[2]["day"], "2026-11-12");
+        assert!(needles[0]["src_ip"].as_str().unwrap().starts_with("198.19."));
+        assert_eq!(summary["events_sent"].as_u64().unwrap(), 28);
+        assert_eq!(summary["events_failed"].as_u64().unwrap(), 0);
+        assert_eq!(
+            summary["wire_bytes_sent"].as_u64().unwrap(),
+            received_bytes.load(Ordering::Relaxed)
+        );
+        assert_eq!(summary["target_mbps"].as_f64().unwrap(), 10.0);
+        assert!(summary["achieved_mbps"].as_f64().unwrap() > 0.0);
+        assert!(summary["projected_tb_per_day"].as_f64().unwrap() > 0.0);
+
+        // Verify received wire bodies contain all 3 backdated needle tokens & 2026-11 dates
+        let all_bodies = received_bodies.lock().join("\n");
+        for day in ["2026-11-10", "2026-11-11", "2026-11-12"] {
+            assert!(
+                all_bodies.contains(&format!("smoke-day-{day}")),
+                "missing wire needle for {day}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blast_backfill_does_not_record_phantom_needles_on_send_failure() {
+        let (url, _, _, server) = spawn_capture_server("HTTP/1.1 500 Internal Server Error").await;
+
+        let summary_path = std::env::temp_dir().join(format!(
+            "lb-backfill-fail-summary-{}.json",
+            std::process::id()
+        ));
+        let args = Args::try_parse_from([
+            "log-blaster",
+            "--vector",
+            &url,
+            "--blast",
+            "--threads",
+            "1",
+            "--batch-size",
+            "10",
+            "--backfill-start",
+            "2026-11-10T00:00:00Z",
+            "--backfill-end",
+            "2026-11-12T00:00:00Z",
+            "--backfill-events",
+            "10",
+            "--needle-id",
+            "phantom",
+            "--summary-json",
+            summary_path.to_str().unwrap(),
+            "--max-retries",
+            "0",
+        ])
+        .unwrap();
+
+        let world = Arc::new(parking_lot::RwLock::new(WorldState::new(10)));
+        let transport = Transport::Vector {
+            url,
+            token: Some("test-tok".to_string()),
+        };
+
+        tokio::time::timeout(
+            TokioDuration::from_secs(10),
+            run_blast_mode(args, transport, world),
+        )
+        .await
+        .expect("failed backfill must still finish cleanly")
+        .unwrap();
+
+        server.abort();
+
+        let summary_raw = std::fs::read_to_string(&summary_path).unwrap();
+        let _ = std::fs::remove_file(&summary_path);
+        let summary: serde_json::Value = serde_json::from_str(&summary_raw).unwrap();
+
+        assert_eq!(summary["events_sent"].as_u64().unwrap(), 0);
+        assert!(summary["events_failed"].as_u64().unwrap() >= 10);
+        assert!(summary["wire_bytes_failed"].as_u64().unwrap() > 0);
+        assert!(
+            summary.get("needles").is_none(),
+            "failed CloudTrail batches must never emit phantom needles into RunSummary"
+        );
+    }
 }

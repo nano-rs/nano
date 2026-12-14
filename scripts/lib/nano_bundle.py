@@ -51,6 +51,9 @@ ARCHITECTURES = frozenset({"amd64", "arm64"})
 
 _SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
 _STABLE_VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+_RELEASE_VERSION = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?$"
+)
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -658,7 +661,7 @@ def verify_bundle(
 # images are pulled from the registry by digest instead of loaded from a tar.
 COMPOSE_PACKAGE_NAME = re.compile(
     r"^nano-compose-(open|enterprise)-"
-    r"((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.tar\.gz$"
+    r"((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?)\.tar\.gz$"
 )
 MAX_COMPOSE_STATEMENT_BYTES = 512
 MAX_COMPOSE_PACKAGE_BYTES = 512 * 1024 * 1024
@@ -1146,6 +1149,7 @@ _IMAGE_ROLES: dict[str, frozenset[str]] = {
     # Pre-NAN-5082 releases (legacy N-1 locks) still carry Dragonfly.
     "dragonfly": frozenset({"app"}),
     "vector": frozenset({"ingest"}),
+    "ocsf": frozenset({"ingest"}),
     "curl": frozenset({"ingest"}),
     "nginx": frozenset({"app", "ingest", "clickhouse", "postgres"}),
     "tenzir": frozenset({"ingest"}),
@@ -1543,12 +1547,16 @@ def collect_migrations(
     return result
 
 
-def _release_core(value: str, label: str, *, stable: bool = False) -> tuple[int, int, int]:
+def _release_core(
+    value: str, label: str, *, stable: bool = False, allow_rc: bool = False
+) -> tuple[int, int, int]:
     checked = _semver(value, label)
-    match = _STABLE_VERSION.fullmatch(checked)
+    pattern = _RELEASE_VERSION if allow_rc else _STABLE_VERSION
+    match = pattern.fullmatch(checked)
     if match is None:
         if stable:
-            raise BundleError(f"{label} must be a stable X.Y.Z release")
+            expected = "X.Y.Z or X.Y.Z-rc.N" if allow_rc else "stable X.Y.Z"
+            raise BundleError(f"{label} must be a {expected} release")
         core = checked.split("+", 1)[0].split("-", 1)[0]
         match = _STABLE_VERSION.fullmatch(core)
     if match is None:  # pragma: no cover - _semver already constrains the shape
@@ -1669,7 +1677,10 @@ def _policy_from_bytes(
         raise BundleError("upgrade policy required_stops must be an array")
     checked_stops = [_semver(item, "upgrade policy required_stops[]") for item in stops]
     target_key = _release_core(
-        version, "upgrade policy target version", stable=require_exact_release
+        version,
+        "upgrade policy target version",
+        stable=require_exact_release,
+        allow_rc=require_exact_release,
     )
     minimum_key = _release_core(
         min_from, "upgrade policy min_from_version", stable=True

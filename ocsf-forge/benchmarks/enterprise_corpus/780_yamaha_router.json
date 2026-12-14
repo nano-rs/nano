@@ -1,0 +1,22 @@
+{
+  "id": "yamaha_router",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "YAMAHA ROUTER RTX1200",
+  "description": "Google SecOps [YAMAHA_ROUTER] (SYSLOG) — Yamaha RTX1200 router packet filter, inspection, and IPsec syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 14:15:01 rtx1200-01.corp.internal 2026/11/15 14:15:01: [INSPECT] LAN2[in][200010] TCP 198.51.100.71:51204 > 203.0.113.14:443",
+    "<134>Nov 15 14:15:29 rtx1200-01.corp.internal 2026/11/15 14:15:29: LAN2 Rejected at IN(100020) filter: TCP 198.51.100.92:49210 > 203.0.113.14:22",
+    "<134>Nov 15 14:16:14 rtx1200-01.corp.internal 2026/11/15 14:16:14: LAN1 Passed at OUT(100005) filter: UDP 10.68.1.15:54102 > 198.51.100.53:53",
+    "<134>Nov 15 14:16:48 rtx1200-01.corp.internal 2026/11/15 14:16:48: LAN2 Rejected at IN(100025) filter: TCP 192.0.2.84:60211 > 203.0.113.14:3389",
+    "<134>Nov 15 14:17:22 rtx1200-01.corp.internal 2026/11/15 14:17:22: [IKE] IPsec SA established with 198.51.100.1 on tunnel 1",
+    "<134>Nov 15 14:18:08 rtx1200-01.corp.internal 2026/11/15 14:18:08: Login succeeded for SSH: 10.10.2.30",
+    "<134>Nov 15 14:18:45 rtx1200-01.corp.internal 2026/11/15 14:18:45: LAN1 Passed at OUT(100001) filter: TCP 10.68.1.22:52811 > 198.51.100.40:443"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "panther_netskope_audit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Netskope Audit (Panther Analysis)",
+  "description": "Sanitized authentic Netskope.Audit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/netskope_rules",
+  "samples": [
+    "{\"_id\":\"e5ca619b059fccdd0cfd9398\",\"_insertion_epoch_timestamp\":1702308331,\"audit_log_event\":\"Admin logged out because of successive login failures\",\"count\":1,\"is_netskope_personnel\":true,\"organization_unit\":\"\",\"severity_level\":2,\"supporting_data\":{\"data_type\":\"user\",\"data_values\":[\"192.0.2.224\",\"user-141f2b@corp-48cd.example.com\"]},\"timestamp\":\"2023-12-11 15:25:31.000000000\",\"type\":\"admin_audit_logs\",\"ur_normalized\":\"user-141f2b@corp-48cd.example.com\",\"user\":\"user-141f2b@corp-48cd.example.com\"}",
+    "{\"_id\":\"1e589befa3da30132362f32a\",\"_insertion_epoch_timestamp\":1702318213,\"audit_log_event\":\"Deleted rbi template\",\"count\":1,\"is_netskope_personnel\":false,\"organization_unit\":\"\",\"severity_level\":2,\"timestamp\":\"2023-12-11 18:10:13.000000000\",\"type\":\"admin_audit_logs\",\"ur_normalized\":\"service-account\",\"user\":\"service-account\"}",
+    "{\"_id\":\"1e589befa3da30132362f32a\",\"_insertion_epoch_timestamp\":1702318213,\"audit_log_event\":\"Rest API V2 Call\",\"count\":1,\"is_netskope_personnel\":false,\"organization_unit\":\"\",\"severity_level\":2,\"supporting_data\":{\"data_type\":\"incidents\",\"data_values\":[200,\"POST\",\"/api/v2/incidents/uba/getuci\",\"trid=ccb898fgrhvdd0v0lebg\"]},\"timestamp\":\"2023-12-11 18:10:13.000000000\",\"type\":\"admin_audit_logs\",\"ur_normalized\":\"service-account\",\"user\":\"service-account\"}",
+    "{\"_id\":\"e5ca619b059fccdd0cfd9398\",\"_insertion_epoch_timestamp\":1702308331,\"audit_log_event\":\"Created new admin\",\"count\":1,\"is_netskope_personnel\":true,\"organization_unit\":\"\",\"severity_level\":2,\"supporting_data\":{\"data_type\":\"user\",\"data_values\":[\"192.0.2.224\",\"user-141f2b@corp-48cd.example.com\"]},\"timestamp\":\"2023-12-11 15:25:31.000000000\",\"type\":\"admin_audit_logs\",\"ur_normalized\":\"user-141f2b@corp-48cd.example.com\",\"user\":\"user-141f2b@corp-48cd.example.com\"}",
+    "{\"_id\":\"e5ca619b059fccdd0cfd9398\",\"_insertion_epoch_timestamp\":1702308331,\"audit_log_event\":\"Login Successful\",\"count\":1,\"is_netskope_personnel\":true,\"organization_unit\":\"\",\"severity_level\":2,\"supporting_data\":{\"data_type\":\"user\",\"data_values\":[\"192.0.2.224\",\"user-141f2b@corp-48cd.example.com\"]},\"timestamp\":\"2023-12-11 15:25:31.000000000\",\"type\":\"admin_audit_logs\",\"ur_normalized\":\"user-141f2b@corp-48cd.example.com\",\"user\":\"user-141f2b@corp-48cd.example.com\"}",
+    "{\"_id\":\"1e589befa3da30132362f32a\",\"_insertion_epoch_timestamp\":1702318213,\"audit_log_event\":\"Rest API V2 Call\",\"count\":1,\"is_netskope_personnel\":false,\"organization_unit\":\"\",\"severity_level\":2,\"supporting_data\":{\"data_type\":\"incidents\",\"data_values\":[403,\"POST\",\"/api/v2/incidents/uba/getuci\",\"trid=ccb898fgrhvdd0v0lebg\"]},\"timestamp\":\"2023-12-11 18:10:13.000000000\",\"type\":\"admin_audit_logs\",\"ur_normalized\":\"service-account\",\"user\":\"service-account\"}"
+  ]
+}

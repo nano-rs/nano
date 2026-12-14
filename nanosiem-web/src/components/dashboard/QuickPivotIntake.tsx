@@ -13,7 +13,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search as SearchIcon, ArrowRight } from 'lucide-react';
-import { buildFieldFilter, type SchemaProfileId, type SemanticField } from '@/lib/schema-fields';
+import { buildFieldFilter, buildMultiFieldFilter, type SchemaProfileId, type SemanticField } from '@/lib/schema-fields';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { isInternalName } from '@/lib/internal-domains';
 import { useInternalDomains } from '@/hooks/use-internal-domains';
@@ -75,7 +75,7 @@ export function buildQuery(kind: IocKind, raw: string, profile: SchemaProfileId)
     case 'sha256':
     case 'sha1':
     case 'md5':
-      return either('processHash', 'fileHash');
+      return buildMultiFieldFilter(profile, ['processHash', 'fileHash'], v);
     case 'email':
       return buildFieldFilter(profile, 'user', v);
     case 'url':

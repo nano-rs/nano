@@ -1,0 +1,24 @@
+{
+  "id": "onfido",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Onfido",
+  "description": "Google SecOps [ONFIDO] (SYSLOG + JSON) — Onfido identity verification webhook events wrapped in syslog JSON",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:00:05 idv-gw01.corp.internal onfido: {\"timestamp\":\"2026-11-15T23:00:05Z\",\"resource_type\":\"check\",\"action\":\"check.completed\",\"object\":{\"id\":\"chk-99200\",\"status\":\"complete\",\"result\":\"clear\",\"applicant_id\":\"app-44810\",\"applicant_email\":\"a.morgan@corp.example\",\"report_types\":[\"document\",\"facial_similarity_photo\"]},\"src_ip\":\"192.0.2.118\"}",
+    "<134>Nov 16 23:05:18 idv-gw01.corp.internal onfido: {\"timestamp\":\"2026-11-16T23:05:18Z\",\"resource_type\":\"check\",\"action\":\"check.completed\",\"object\":{\"id\":\"chk-99201\",\"status\":\"complete\",\"result\":\"consider\",\"applicant_id\":\"app-44811\",\"applicant_email\":\"b.patel@corp.example\",\"report_types\":[\"document\",\"watchlist_aml\"]},\"src_ip\":\"192.0.2.131\"}",
+    "<134>Nov 17 23:10:31 idv-gw01.corp.internal onfido: {\"timestamp\":\"2026-11-17T23:10:31Z\",\"resource_type\":\"report\",\"action\":\"report.completed\",\"object\":{\"id\":\"chk-99202\",\"status\":\"complete\",\"result\":\"clear\",\"applicant_id\":\"app-44812\",\"applicant_email\":\"c.rivera@corp.example\",\"report_types\":[\"identity_enhanced\"]},\"src_ip\":\"192.0.2.149\"}",
+    "<134>Nov 18 23:15:44 idv-gw01.corp.internal onfido: {\"timestamp\":\"2026-11-18T23:15:44Z\",\"resource_type\":\"check\",\"action\":\"check.reopened\",\"object\":{\"id\":\"chk-99203\",\"status\":\"in_progress\",\"result\":\"pending\",\"applicant_id\":\"app-44813\",\"applicant_email\":\"d.kim@corp.example\",\"report_types\":[\"document\"]},\"src_ip\":\"192.0.2.162\"}",
+    "<134>Nov 19 23:20:57 idv-gw01.corp.internal onfido: {\"timestamp\":\"2026-11-19T23:20:57Z\",\"resource_type\":\"workflow_run\",\"action\":\"workflow_run.completed\",\"object\":{\"id\":\"chk-99204\",\"status\":\"approved\",\"result\":\"clear\",\"applicant_id\":\"app-44814\",\"applicant_email\":\"e.vance@corp.example\",\"report_types\":[\"document\",\"facial_similarity_video\"]},\"src_ip\":\"192.0.2.188\"}",
+    "<134>Nov 15 23:25:11 idv-gw01.corp.internal onfido: {\"timestamp\":\"2026-11-15T23:25:11Z\",\"resource_type\":\"check\",\"action\":\"check.completed\",\"object\":{\"id\":\"chk-99205\",\"status\":\"complete\",\"result\":\"rejected\",\"applicant_id\":\"app-44815\",\"applicant_email\":\"f.okonkwo@corp.example\",\"report_types\":[\"document\",\"facial_similarity_photo\"]},\"src_ip\":\"192.0.2.201\"}",
+    "<134>Nov 16 23:30:24 idv-gw01.corp.internal onfido: {\"timestamp\":\"2026-11-16T23:30:24Z\",\"resource_type\":\"report\",\"action\":\"report.withdrawn\",\"object\":{\"id\":\"chk-99206\",\"status\":\"withdrawn\",\"result\":\"none\",\"applicant_id\":\"app-44816\",\"applicant_email\":\"g.chen@corp.example\",\"report_types\":[\"watchlist_standard\"]},\"src_ip\":\"192.0.2.219\"}"
+  ]
+}

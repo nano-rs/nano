@@ -1,5 +1,13 @@
 # Single node (Docker Compose)
 
+> **`nano/spool` + `nano/etch` (v2.6+):** For a fresh single-node `nano/spool`
+> install (no ClickHouse, Keeper, or Vector), follow Steps 0–8 below and pass
+> `--engine spool` (with `NANO_RETENTION_DAYS=365` if pinning retention) on
+> **both** Step 6 prepare and Step 8 install (see
+> [nano-spool.md](nano-spool.md#single-node-fresh-install-docker-compose)).
+> For an existing ClickHouse host cutting over to `nano/spool` in place, use
+> [`nano-spool-cutover`](../../nano-spool-cutover/SKILL.md).
+
 One Linux host runs the whole stack from the **enterprise compose bundle**.
 Never use the open-source one-line installer (`get.nano.rs`) for a Self-run
 deployment. It installs the open edition, and an install never switches

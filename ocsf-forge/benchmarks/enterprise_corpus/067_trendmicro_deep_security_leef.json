@@ -1,0 +1,23 @@
+{
+  "id": "trendmicro_deep_security_leef",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Trendmicro Deep Security",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (LEEF) for Trendmicro Deep Security [wave2]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 tm-dsm-01 LEEF:1.0|Trend Micro|Deep Security Agent|20.0.1|4000000|cat=Anti-Malware\tsev=9\tdevTime=Nov 28 2026 14:22:01\tsrc=10.20.1.15\tidentHostName=wkstn-alice.corp.example.com\tusrName=CORP\\alice\tfileName=invoice.exe\tfilePath=C:\\Users\\alice\\Downloads\\invoice.exe\tfileHash=1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa11110001\tact=Quarantine\tmsg=Trojan.Win64.AGENT.SM",
+    "<134>Nov 28 14:22:05 tm-dsm-01 LEEF:1.0|Trend Micro|Deep Security Agent|20.0.1|1005924|cat=Intrusion Prevention\tsev=8\tdevTime=Nov 28 2026 14:22:05\tsrc=203.0.113.77\tsrcPort=51422\tdst=10.20.2.10\tdstPort=443\tproto=TCP\tidentHostName=srv-web-01.corp.example.com\tact=Drop\tmsg=SQL Injection Over HTTP",
+    "<134>Nov 28 14:22:10 tm-dsm-01 LEEF:1.0|Trend Micro|Deep Security Agent|20.0.1|1011241|cat=Intrusion Prevention\tsev=10\tdevTime=Nov 28 2026 14:22:10\tsrc=192.0.2.88\tsrcPort=48811\tdst=10.20.3.12\tdstPort=8080\tproto=TCP\tidentHostName=srv-app-02.corp.example.com\tact=Reset\tmsg=Apache Log4j JNDI RCE",
+    "<134>Nov 28 14:22:15 tm-dsm-01 LEEF:1.0|Trend Micro|Deep Security Agent|20.0.1|3000010|cat=Integrity Monitoring\tsev=7\tdevTime=Nov 28 2026 14:22:15\tsrc=10.20.0.10\tidentHostName=srv-dc-01.corp.example.com\tusrName=CORP\\svc_ad_admin\tfileName=hosts\tfilePath=C:\\Windows\\System32\\drivers\\etc\\hosts\tact=Alert\tmsg=Unauthorized Modification",
+    "<134>Nov 28 14:22:20 tm-dsm-01 LEEF:1.0|Trend Micro|Deep Security Agent|20.0.1|4000000|cat=Anti-Malware\tsev=10\tdevTime=Nov 28 2026 14:22:20\tsrc=10.20.2.25\tidentHostName=wkstn-dave.corp.example.com\tusrName=CORP\\dave\tfileName=enc.exe\tfilePath=C:\\Users\\dave\\AppData\\Local\\Temp\\enc.exe\tfileHash=6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006\tact=Terminate\tmsg=Ransom.Win32.LOCKBIT",
+    "<134>Nov 28 14:22:25 tm-dsm-01 LEEF:1.0|Trend Micro|Deep Security Agent|20.0.1|2000012|cat=Firewall\tsev=6\tdevTime=Nov 28 2026 14:22:25\tsrc=10.20.5.33\tsrcPort=49880\tdst=10.20.9.5\tdstPort=445\tproto=TCP\tidentHostName=srv-db-01.corp.example.com\tact=Deny\tmsg=Block Unauthorized SMB",
+    "<134>Nov 28 14:22:30 tm-dsm-01 LEEF:1.0|Trend Micro|Deep Security Agent|20.0.1|4000000|cat=Anti-Malware\tsev=8\tdevTime=Nov 28 2026 14:22:30\tsrc=10.20.3.12\tidentHostName=srv-app-02.corp.example.com\tusrName=root\tfileName=xmrig\tfilePath=/tmp/.cache/xmrig\tfileHash=3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003\tact=Delete\tmsg=Coinminer.Linux.XMRIG.A"
+  ]
+}

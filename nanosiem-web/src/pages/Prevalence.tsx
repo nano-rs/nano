@@ -12,9 +12,13 @@
  * shipped in Wave 20 as NAN-554 / #833).
  */
 
+import { useAuth } from '@/contexts/AuthContext';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useState, useEffect, useCallback, useMemo, Fragment } from 'react';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { prevalenceDrilldownFragment } from '@/lib/prevalence/pivot';
+import { downloadPrevalenceExport } from '@/lib/prevalence/export';
+import { useToast } from '@/hooks/use-toast';
 import { useNavigate } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
@@ -33,8 +37,12 @@ import {
 } from '@/components/ui/tooltip';
 import {
   AlertOctagon,
+  ArrowDownLeft,
+  ArrowUpRight,
+  GitBranch,
   Hash,
   Globe,
+  Layers,
   Server,
   RefreshCw,
   Search,
@@ -44,6 +52,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronDown,
+  Terminal,
   User,
   Cpu,
   Tag,
@@ -86,7 +95,16 @@ import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
 
 type TimeWindow = '1h' | '24h' | '7d' | '30d';
-type ArtifactTypeFilter = 'all' | 'hash' | 'domain' | 'ip';
+type ArtifactTypeFilter =
+  | 'all'
+  | 'hash'
+  | 'domain'
+  | 'registered_domain'
+  | 'ip'
+  | 'src_ip'
+  | 'web_src_ip'
+  | 'process_name'
+  | 'parent_child_process';
 type RiskFilter = 'all' | 'rare' | 'new';
 
 const PAGE_SIZE = 50;
@@ -109,9 +127,14 @@ const TIME_WINDOW_MS: Record<TimeWindow, number> = {
 
 const TYPE_LABELS: Record<ArtifactTypeFilter, string> = {
   all: 'All types',
-  hash: 'Hashes',
+  hash: 'File hashes',
   domain: 'Domains',
-  ip: 'IP addresses',
+  registered_domain: 'Registered domains',
+  ip: 'Dest IPs',
+  src_ip: 'Source IPs',
+  web_src_ip: 'Web source IPs',
+  process_name: 'Processes',
+  parent_child_process: 'Parent → Child',
 };
 
 const RISK_LABELS: Record<RiskFilter, string> = {
@@ -122,14 +145,30 @@ const RISK_LABELS: Record<RiskFilter, string> = {
 
 function getArtifactTypeDisplay(type: string): { label: string; icon: typeof Hash } {
   switch (type) {
-    case 'hash_md5': return { label: 'md5', icon: Hash };
-    case 'hash_sha256': return { label: 'sha256', icon: Hash };
-    case 'hash_unknown': return { label: 'hash', icon: Hash };
-    case 'domain': return { label: 'domain', icon: Globe };
-    case 'subdomain': return { label: 'subdomain', icon: Globe };
-    case 'ip_address': return { label: 'ip', icon: Globe };
-    case 'ip_address_private': return { label: 'private ip', icon: Globe };
-    default: return { label: 'host', icon: Server };
+    case 'hash_md5':
+    case 'hash_sha256':
+    case 'hash_unknown':
+    case 'hash':
+      return { label: 'HASH', icon: Hash };
+    case 'domain':
+    case 'subdomain':
+      return { label: 'DOMAIN', icon: Globe };
+    case 'registered_domain':
+      return { label: 'eTLD+1', icon: Layers };
+    case 'ip_address':
+    case 'ip_address_private':
+    case 'ip':
+      return { label: 'DST IP', icon: ArrowUpRight };
+    case 'src_ip':
+      return { label: 'SRC IP', icon: ArrowDownLeft };
+    case 'web_src_ip':
+      return { label: 'WEB IP', icon: Wifi };
+    case 'process_name':
+      return { label: 'PROC', icon: Terminal };
+    case 'parent_child_process':
+      return { label: 'PARENT→CHILD', icon: GitBranch };
+    default:
+      return { label: 'HOST', icon: Server };
   }
 }
 
@@ -164,9 +203,9 @@ function KpiTile({
 }) {
   const toneClasses =
     tone === 'danger'
-      ? { fg: 'text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' }
+      ? { fg: 'text-red-700 dark:text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' }
       : tone === 'warn'
-        ? { fg: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30' }
+        ? { fg: 'text-amber-700 dark:text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30' }
         : { fg: 'text-primary', bg: 'bg-primary/10', border: 'border-primary/30' };
 
   return (
@@ -250,7 +289,7 @@ function FilterPill({
 function TagChip({ kind }: { kind: 'rare' | 'new' }) {
   const tone =
     kind === 'rare'
-      ? 'border-red-500/30 bg-red-500/10 text-red-400'
+      ? 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400'
       : 'border-primary/30 bg-primary/10 text-primary';
   return (
     <span
@@ -268,8 +307,8 @@ function TypePill({ artifactType }: { artifactType: string }) {
   const info = getArtifactTypeDisplay(artifactType);
   const Icon = info.icon;
   return (
-    <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground">
-      <Icon className="h-3 w-3 text-muted-foreground/70" />
+    <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10.5px] tracking-[0.04em] text-muted-foreground">
+      <Icon className="h-3 w-3 shrink-0 text-muted-foreground/70" strokeWidth={1.5} />
       {info.label}
     </span>
   );
@@ -321,8 +360,27 @@ function buildSubtitle(artifact: ArtifactExplorerItem): string | null {
     return null;
   }
 
-  // IP artifacts: country + ASN org. Fall back gracefully when partial.
-  if (artifact.artifact_type.startsWith('ip_address')) {
+  // Process / parent->child artifacts: top command line or file name + host/user counts.
+  if (
+    artifact.artifact_type === 'process_name' ||
+    artifact.artifact_type === 'parent_child_process'
+  ) {
+    const summary = formatHostsUsersSummary(hostCount, ctx?.user_count);
+    if (ctx?.top_command_line) {
+      return `${truncate(ctx.top_command_line, 56)} · ${summary}`;
+    }
+    if (ctx?.top_file_name) {
+      return `${ctx.top_file_name} · ${summary}`;
+    }
+    return ctx?.top_source_type ? `${summary} · ${ctx.top_source_type}` : summary;
+  }
+
+  // IP artifacts (dst IP, src IP, web src IP): country + ASN org. Fall back gracefully when partial.
+  if (
+    artifact.artifact_type.startsWith('ip_address') ||
+    artifact.artifact_type === 'src_ip' ||
+    artifact.artifact_type === 'web_src_ip'
+  ) {
     const parts: string[] = [];
     if (ctx?.country) parts.push(ctx.country);
     if (ctx?.asn || ctx?.asn_org) {
@@ -331,14 +389,19 @@ function buildSubtitle(artifact: ArtifactExplorerItem): string | null {
       parts.push([asnLabel, org].filter(Boolean).join(' ').trim());
     }
     if (parts.length === 0) {
-      // Private IPs commonly have no geo — at least surface host/user counts.
-      return formatHostsUsersSummary(hostCount, ctx?.user_count);
+      // Private or un-geolocated IPs — surface host/user counts + source type.
+      const left = formatHostsUsersSummary(hostCount, ctx?.user_count);
+      return ctx?.top_source_type ? `${left} · ${ctx.top_source_type}` : left;
     }
     return parts.join(' · ');
   }
 
-  // Domain / subdomain.
-  if (artifact.artifact_type === 'domain' || artifact.artifact_type === 'subdomain') {
+  // Domain / subdomain / registered domain (eTLD+1).
+  if (
+    artifact.artifact_type === 'domain' ||
+    artifact.artifact_type === 'subdomain' ||
+    artifact.artifact_type === 'registered_domain'
+  ) {
     const left = formatHostsUsersSummary(hostCount, ctx?.user_count);
     return ctx?.top_source_type ? `${left} · ${ctx.top_source_type}` : left;
   }
@@ -354,6 +417,10 @@ export function Prevalence() {
   useBreadcrumbTitle('Prevalence');
 
   const navigate = useNavigate();
+  // NAN-6140: the export endpoint needs prevalence:export; hide the button
+  // rather than offering a download that only ever 403s.
+  const { hasPermission } = useAuth();
+  const canExport = hasPermission('prevalence:export');
   // Default to 1h — narrows the per-load aggregate scan to the most useful
   // triage window. 24h / 7d / 30d are still selectable from the dropdown.
   const [timeWindow, setTimeWindow] = useState<TimeWindow>('1h');
@@ -376,9 +443,15 @@ export function Prevalence() {
   // NAN-871: derive page mode from the debounced input so the same bar serves
   // browse / single-artifact lookup / bulk-paste lookup. `bulkDetected` only
   // populates when ≥2 valid artifacts are detected (paste-style); a single
-  // valid artifact routes through `singleDetected`. Free-text falls through
-  // to browse mode and the existing substring-in-buffer behavior.
+  // valid artifact routes through `singleDetected`. When the user has explicitly
+  // scoped the Explorer table via `artifactTypeFilter` (e.g. Processes, Src IPs,
+  // Web Src IPs) or typed an executable basename (`powershell.exe`), default to
+  // `browse` so substring filtering works across Explorer rows while offering
+  // one-click toggling between direct lookup and Explorer table filtering.
+  const [modeOverride, setModeOverride] = useState<{ key: string; mode: 'browse' | 'lookup' } | null>(null);
   const trimmedSearch = debouncedSearch.trim();
+  const modeOverrideKey = `${trimmedSearch}|${artifactTypeFilter}`;
+  const effectiveModeOverride = modeOverride?.key === modeOverrideKey ? modeOverride.mode : null;
   const bulkDetected = useMemo(
     () => detectBulkArtifacts(debouncedSearch),
     [debouncedSearch],
@@ -388,11 +461,17 @@ export function Prevalence() {
     [trimmedSearch, bulkDetected],
   );
   const mode: 'browse' | 'lookup' | 'bulk' =
-    bulkDetected.length >= 2 ? 'bulk' : singleDetected ? 'lookup' : 'browse';
+    bulkDetected.length >= 2
+      ? 'bulk'
+      : singleDetected
+        ? effectiveModeOverride ??
+          (artifactTypeFilter !== 'all' || singleDetected.kind === 'process_name' ? 'browse' : 'lookup')
+        : 'browse';
 
   const clearSearch = useCallback(() => {
     setSearchQuery('');
     setDebouncedSearch('');
+    setModeOverride(null);
   }, []);
 
   const { data, loading, error, refetch } = useArtifactExplorer({
@@ -414,7 +493,7 @@ export function Prevalence() {
       : mode === 'bulk'
         ? bulkDetected.map((d) => d.value)
         : null;
-  const { data: lookupData, loading: lookupLoading } = useArtifactLookup(
+  const { data: lookupData, loading: lookupLoading, error: lookupError } = useArtifactLookup(
     lookupArtifacts,
     undefined,
   );
@@ -459,12 +538,132 @@ export function Prevalence() {
   const totalPages = total > 0 ? Math.max(1, Math.ceil(total / PAGE_SIZE)) : 1;
   const heatmapArtifacts = artifacts.slice(0, 20);
 
-  const onExport = useCallback(() => {
-    const params = new URLSearchParams();
-    params.set('window', timeWindow);
-    if (artifactTypeFilter !== 'all') params.set('type', artifactTypeFilter);
-    window.open(`/api/prevalence/export?${params.toString()}`, '_blank');
-  }, [timeWindow, artifactTypeFilter]);
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{
+        window?: TimeWindow;
+        artifact_type?: ArtifactTypeFilter;
+        risk?: RiskFilter;
+        search?: string;
+      }>({
+        name: 'prevalence.filter',
+        description: 'Filter the prevalence explorer by time window, artifact kind (all 8 kinds), risk level (rare/new), or search query.',
+        params: {
+          window: { type: 'enum', description: 'Time window', values: ['1h', '24h', '7d', '30d'] },
+          artifact_type: {
+            type: 'enum',
+            description: 'Artifact kind filter',
+            values: ['all', 'hash', 'domain', 'registered_domain', 'ip', 'src_ip', 'web_src_ip', 'process_name', 'parent_child_process'],
+          },
+          risk: { type: 'enum', description: 'Rarity/novelty filter', values: ['all', 'rare', 'new'] },
+          search: { type: 'string', description: 'Artifact search or lookup term (empty clears)', maxLength: 512 },
+        },
+        permission: 'prevalence:view',
+        mutates: false,
+        run: async (p) => {
+          if (p.window !== undefined) setTimeWindow(p.window);
+          if (p.artifact_type !== undefined) setArtifactTypeFilter(p.artifact_type);
+          if (p.risk !== undefined) setRiskFilter(p.risk);
+          if (p.search !== undefined) {
+            setSearchQuery(p.search);
+            setDebouncedSearch(p.search);
+          }
+          return { summary: 'Updated prevalence filters' };
+        },
+      }),
+    ],
+    [],
+  );
+
+  usePivtPage({
+    icon: 'Gauge',
+    getContext: () => ({
+      pageKey: 'prevalence',
+      title: 'Prevalence Explorer',
+      facts: [
+        { label: 'window', value: TIME_LABELS[timeWindow] },
+        { label: 'kind', value: TYPE_LABELS[artifactTypeFilter] },
+        { label: 'risk', value: RISK_LABELS[riskFilter] },
+        { label: 'artifacts', value: `${total.toLocaleString()} total · ${rareCount.toLocaleString()} rare · ${newCount.toLocaleString()} new` },
+        ...(debouncedSearch ? [{ label: 'search', value: `${mode}: ${debouncedSearch}` }] : []),
+      ],
+      data: {
+        mode,
+        filters: {
+          window: timeWindow,
+          artifact_type: artifactTypeFilter,
+          risk_level: riskFilter,
+          search: debouncedSearch || null,
+        },
+        available_kinds: [
+          'hash',
+          'domain',
+          'registered_domain',
+          'ip',
+          'src_ip',
+          'web_src_ip',
+          'process_name',
+          'parent_child_process',
+        ],
+        counts: {
+          total,
+          rare: rareCount,
+          new: newCount,
+          high_risk_assets: highRiskCount,
+          approximate: countsApproximate,
+        },
+        snapshot_status: snapshotStatus ?? null,
+        artifacts: artifacts.slice(0, 15).map((a) => ({
+          artifact: a.artifact,
+          type: a.artifact_type,
+          host_count: a.host_count,
+          total_occurrences: a.total_occurrences,
+          first_seen: a.first_seen,
+          last_seen: a.last_seen,
+          is_rare: a.is_rare,
+          context: buildSubtitle(a),
+        })),
+        lookup_results:
+          lookupData && mode !== 'browse'
+            ? (lookupData.data ?? [])
+                .slice(0, 10)
+                .map((info) => ({
+                  artifact: info.artifact,
+                  type: info.artifact_type,
+                  host_count: info.host_count,
+                  total_occurrences: info.total_occurrences,
+                  is_rare: info.is_rare,
+                  first_seen: info.first_seen ?? null,
+                }))
+            : null,
+      },
+    }),
+    actions: pivtActions,
+    suggestions: [
+      "What's the rarest or newest artifact on screen?",
+      'Spot suspicious parent-child processes or unusual network targets',
+      'Which artifacts here warrant a deeper Search pivot?',
+    ],
+  });
+
+  // NAN-6140: fetched with the session's credentials and saved as a file;
+  // `window.open` sent no bearer and hid every 401 / 403 / 500.
+  const { toast } = useToast();
+  const [exporting, setExporting] = useState(false);
+  const onExport = useCallback(async () => {
+    setExporting(true);
+    try {
+      await downloadPrevalenceExport({ window: timeWindow, type: artifactTypeFilter });
+    } catch (e) {
+      toast({
+        title: 'Export failed',
+        description: e instanceof Error ? e.message : String(e),
+        variant: 'destructive',
+      });
+    } finally {
+      setExporting(false);
+    }
+  }, [timeWindow, artifactTypeFilter, toast]);
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -558,14 +757,14 @@ export function Prevalence() {
             }}
             placeholder={
               mode === 'browse'
-                ? 'Search artifacts, or paste a hash / IP / domain…'
+                ? 'Search hashes, domains, IPs, processes, or paste parent->child…'
                 : mode === 'lookup'
                   ? 'Looking up artifact…'
                   : `${bulkDetected.length} artifacts pasted. Looking up…`
             }
             className="flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
           />
-          {mode !== 'browse' && (
+          {(mode !== 'browse' || searchQuery.length > 0) && (
             <button
               type="button"
               onClick={clearSearch}
@@ -578,6 +777,16 @@ export function Prevalence() {
         </div>
         {mode === 'browse' ? (
           <>
+            {singleDetected && (
+              <button
+                type="button"
+                onClick={() => setModeOverride({ key: modeOverrideKey, mode: 'lookup' })}
+                className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+              >
+                <Search className="h-3.5 w-3.5" />
+                Run direct lookup
+              </button>
+            )}
             <FilterPill
               icon={Clock}
               value={timeWindow}
@@ -609,24 +818,39 @@ export function Prevalence() {
             >
               {loading ? <LoadingIcon className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
             </button>
+            {canExport && (
             <button
               type="button"
-              onClick={onExport}
-              className="flex h-9 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+              onClick={() => void onExport()}
+              disabled={exporting}
+              className="flex h-9 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground disabled:opacity-50"
             >
-              <Download className="h-3.5 w-3.5" />
+              {exporting ? <LoadingIcon className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
               Export
             </button>
+            )}
           </>
         ) : (
-          <button
-            type="button"
-            onClick={clearSearch}
-            className="flex h-9 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
-          >
-            <X className="h-3.5 w-3.5" />
-            Clear search
-          </button>
+          <>
+            {mode === 'lookup' && (
+              <button
+                type="button"
+                onClick={() => setModeOverride({ key: modeOverrideKey, mode: 'browse' })}
+                className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+              >
+                <Filter className="h-3.5 w-3.5" />
+                Filter Explorer table instead
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearSearch}
+              className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-card px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+              Clear search
+            </button>
+          </>
         )}
       </div>
 
@@ -638,8 +862,10 @@ export function Prevalence() {
           lookupData={lookupData?.data?.[0]}
           lookupStatus={prevalenceStatusLabel(lookupData?.product_state)}
           lookupLoading={lookupLoading}
+          lookupError={lookupError}
           timeWindow={timeWindow}
           onDrilldown={handleDrilldown}
+          onBrowseTable={() => setModeOverride({ key: modeOverrideKey, mode: 'browse' })}
         />
       )}
 
@@ -648,7 +874,12 @@ export function Prevalence() {
           detected={bulkDetected}
           lookupData={lookupData?.data ?? []}
           lookupLoading={lookupLoading}
-          onSelectRow={(artifact) => setSearchQuery(artifact)}
+          lookupError={lookupError}
+          onSelectRow={(artifact) => {
+            setSearchQuery(artifact);
+            setDebouncedSearch(artifact);
+            setModeOverride({ key: `${artifact.trim()}|${artifactTypeFilter}`, mode: 'lookup' });
+          }}
         />
       )}
 
@@ -744,7 +975,7 @@ export function Prevalence() {
         {/* Column header strip */}
         <div
           className="grid items-center border-b border-border bg-card/40 font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground/80"
-          style={{ gridTemplateColumns: '20px minmax(0,1fr) 90px 80px 80px 130px 130px 200px' }}
+          style={{ gridTemplateColumns: '20px minmax(0,1fr) 124px 80px 80px 130px 130px 200px' }}
         >
           <div className="px-2 py-2" />
           <div className="px-2 py-2"><Term id="artifact">Artifact</Term></div>
@@ -758,7 +989,7 @@ export function Prevalence() {
 
         {/* Body */}
         {error ? (
-          <div className="px-4 py-12 text-center text-[12px] text-red-400">
+          <div className="px-4 py-12 text-center text-[12px] text-red-700 dark:text-red-400">
             <AlertOctagon className="mx-auto mb-2 h-5 w-5" />
             <p>{error.message}</p>
           </div>
@@ -779,11 +1010,11 @@ export function Prevalence() {
                 {snapshotStatus}
               </p>
             )}
-            {artifacts.map((artifact, idx) => {
+            {artifacts.map((artifact) => {
               const key = `${artifact.artifact}|${artifact.artifact_type}`;
               const isExpanded = expandedRows.has(key);
               return (
-                <Fragment key={`${artifact.artifact}-${idx}`}>
+                <Fragment key={key}>
                   <ArtifactRow
                     artifact={artifact}
                     isExpanded={isExpanded}
@@ -846,7 +1077,7 @@ function ArtifactRow({
         }
       }}
       className="group grid cursor-pointer items-center text-[12px] transition-colors hover:bg-foreground/[0.025]"
-      style={{ gridTemplateColumns: '20px minmax(0,1fr) 90px 80px 80px 130px 130px 200px' }}
+      style={{ gridTemplateColumns: '20px minmax(0,1fr) 124px 80px 80px 130px 130px 200px' }}
     >
       <div className="px-2 py-2 text-muted-foreground">
         <ChevronDown className={cn('h-3 w-3 transition-transform', isExpanded ? '' : '-rotate-90')} />
@@ -973,7 +1204,11 @@ function ExpandedArtifactDetail({
   timeWindow: string;
   onDrilldown: (artifact: ArtifactExplorerItem) => void;
 }) {
-  const { data: detail, loading } = useArtifactDetail(artifact.artifact, timeWindow);
+  const { data: detail, loading, error: detailError } = useArtifactDetail(
+    artifact.artifact,
+    timeWindow,
+    artifact.artifact_type,
+  );
 
   if (loading) {
     return (
@@ -984,13 +1219,26 @@ function ExpandedArtifactDetail({
     );
   }
 
+  if (detailError) {
+    return <PrevalenceErrorState title="Could not load artifact detail" error={detailError} />;
+  }
+
   if (!detail) {
     return <div className="px-2 py-4 text-[11.5px] text-muted-foreground">No detail data available</div>;
   }
 
   const isHash = artifact.artifact_type.startsWith('hash');
-  const isIp = artifact.artifact_type.startsWith('ip_address');
-  const isDomain = artifact.artifact_type === 'domain' || artifact.artifact_type === 'subdomain';
+  const isProcess =
+    artifact.artifact_type === 'process_name' ||
+    artifact.artifact_type === 'parent_child_process';
+  const isIp =
+    artifact.artifact_type.startsWith('ip_address') ||
+    artifact.artifact_type === 'src_ip' ||
+    artifact.artifact_type === 'web_src_ip';
+  const isDomain =
+    artifact.artifact_type === 'domain' ||
+    artifact.artifact_type === 'subdomain' ||
+    artifact.artifact_type === 'registered_domain';
 
   const cards: React.ReactNode[] = [];
 
@@ -998,7 +1246,7 @@ function ExpandedArtifactDetail({
   // is the on-disk identity (`tiledatamodelsvc.dll`) — the truer answer for
   // "what is this thing?" than the running image, which is frequently a
   // wrapper like svchost.exe.
-  if (isHash && detail.top_file_names && detail.top_file_names.length > 0) {
+  if ((isHash || isProcess) && detail.top_file_names && detail.top_file_names.length > 0) {
     cards.push(
       <FacetCard
         key="file-names"
@@ -1046,12 +1294,9 @@ function ExpandedArtifactDetail({
     );
   }
 
-  // NAN-849: process context with wrapper-grouping. When the top process is
-  // a wrapper (svchost et al.) we render the rows under a sub-heading like
-  // "svchost.exe — split by command line" so that a hash with 10 svchost
-  // entries reads as "one host, many services" rather than 10 identical-
-  // looking rows.
-  if (isHash && detail.processes && detail.processes.length > 0) {
+  // NAN-849: process context with wrapper-grouping. Render for hashes,
+  // process_name, and parent_child_process artifacts.
+  if ((isHash || isProcess) && detail.processes && detail.processes.length > 0) {
     cards.push(
       <ProcessContextCard key="processes" processes={detail.processes} />,
     );
@@ -1072,7 +1317,7 @@ function ExpandedArtifactDetail({
     );
   }
 
-  if (isIp && detail.geo && detail.geo.length > 0) {
+  if ((isIp || isDomain) && detail.geo && detail.geo.length > 0) {
     cards.push(
       <FacetCard
         key="geo"
@@ -1264,20 +1509,39 @@ function TypeChip({ kind }: { kind: PrevalenceArtifactType }) {
   );
 }
 
+/**
+ * NAN-6140: a failed prevalence request, said plainly. A 403 / 500 must never
+ * read as "Not seen in this environment" or an empty result.
+ */
+function PrevalenceErrorState({ title, error }: { title: string; error: Error }) {
+  return (
+    <div role="alert" className="px-4 py-8 text-center text-[12px]">
+      <AlertOctagon className="mx-auto mb-2 h-5 w-5 text-destructive" />
+      <p className="text-destructive">{title}</p>
+      <p className="mt-1 font-mono text-[11px] text-muted-foreground">{error.message}</p>
+    </div>
+  );
+}
+
 function ArtifactLookupCard({
   detected,
   lookupData,
   lookupStatus,
   lookupLoading,
+  lookupError,
   timeWindow,
   onDrilldown,
+  onBrowseTable,
 }: {
   detected: DetectedArtifact;
   lookupData: PrevalenceData | undefined;
   lookupStatus: string | null;
   lookupLoading: boolean;
+  /** NAN-6140: a failed lookup (403 / 500) is an error, never "Not seen". */
+  lookupError?: Error | null;
   timeWindow: string;
   onDrilldown: (artifact: ArtifactExplorerItem) => void;
+  onBrowseTable?: () => void;
 }) {
   const item = useMemo(
     () => explorerItemFromLookup(detected, lookupData),
@@ -1297,6 +1561,8 @@ function ArtifactLookupCard({
           <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
             {lookupLoading ? (
               'Looking up…'
+            ) : lookupError ? (
+              <span className="text-destructive">Lookup failed</span>
             ) : seen ? (
               <>
                 <span className="tabular-nums text-foreground" title={HOST_COUNT_BASELINE_LABEL}>{(lookupData?.host_count ?? 0).toLocaleString()}</span>{' '}
@@ -1326,7 +1592,7 @@ function ArtifactLookupCard({
           </div>
         </div>
         {lookupData?.is_rare && (
-          <span className="inline-flex h-5 items-center gap-1 rounded-sm border border-red-400/30 bg-red-400/10 px-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-red-300">
+          <span className="inline-flex h-5 items-center gap-1 rounded-sm border border-red-400/30 bg-red-400/10 px-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-red-700 dark:text-red-300">
             <AlertOctagon className="h-2.5 w-2.5" />
             Rare
           </span>
@@ -1349,6 +1615,8 @@ function ArtifactLookupCard({
             <LoadingIcon className="h-4 w-4 text-primary" />
             <span className="ml-2 font-mono text-[11px] text-muted-foreground">Looking up artifact…</span>
           </div>
+        ) : lookupError ? (
+          <PrevalenceErrorState title="Could not look up this artifact" error={lookupError} />
         ) : seen ? (
           <ExpandedArtifactDetail
             artifact={item}
@@ -1360,6 +1628,16 @@ function ArtifactLookupCard({
             <Search className="mx-auto mb-2 h-5 w-5 opacity-50" />
             <p>Not seen in this environment</p>
             <p className="mt-1 text-[11px] text-muted-foreground/70">No record in the retention window.</p>
+            {onBrowseTable && (
+              <button
+                type="button"
+                onClick={onBrowseTable}
+                className="mt-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 text-[11.5px] text-muted-foreground transition-colors hover:bg-card/70 hover:text-foreground"
+              >
+                <Filter className="h-3 w-3" />
+                Filter Explorer table for {detected.value}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1371,11 +1649,14 @@ function BulkLookupTable({
   detected,
   lookupData,
   lookupLoading,
+  lookupError,
   onSelectRow,
 }: {
   detected: DetectedArtifact[];
   lookupData: PrevalenceData[];
   lookupLoading: boolean;
+  /** NAN-6140: a failed lookup is shown as an error, not a column of "—". */
+  lookupError?: Error | null;
   onSelectRow: (artifact: string) => void;
 }) {
   // Index the API response by artifact value so we can pair each row in the
@@ -1416,6 +1697,8 @@ function BulkLookupTable({
           <LoadingIcon className="mx-auto mb-2 h-5 w-5" />
           <p>Looking up artifacts…</p>
         </div>
+      ) : lookupError ? (
+        <PrevalenceErrorState title="Could not look up these artifacts" error={lookupError} />
       ) : (
         <div className="divide-y divide-border">
           {detected.map((d, i) => {
@@ -1459,7 +1742,7 @@ function BulkLookupTable({
                 </div>
                 <div className="px-2 py-2 text-right">
                   {row?.is_rare ? (
-                    <span className="inline-flex h-5 items-center gap-1 rounded-sm border border-red-400/30 bg-red-400/10 px-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-red-300">
+                    <span className="inline-flex h-5 items-center gap-1 rounded-sm border border-red-400/30 bg-red-400/10 px-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-red-700 dark:text-red-300">
                       <AlertOctagon className="h-2.5 w-2.5" />
                       Rare
                     </span>

@@ -37,10 +37,15 @@ import type { TestDetectionResult, TimeRange } from '@/lib/api/types';
 import { toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
 import { QueryEditor } from '@/components/editor';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
-import { isClickHouseDefault } from '@/lib/utils';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { eventDetailEntries } from '@/components/search/event-row-line';
-import { SEMANTIC_FIELDS, type SemanticField } from '@/lib/schema-fields';
+import {
+  buildPreviewKeys,
+  extractTestEventTime,
+  formatTestValue,
+  formatUtc,
+  getFieldValue,
+} from './test-drawer-format';
 // Reuse the Matches extractors so rows + detail pane pick the same canonical
 // fields (action / entity / src_ip / region / timestamp) as `/rules/:id/matches`.
 import {
@@ -49,54 +54,13 @@ import {
   extractEventTime,
   extractIp,
   extractRegion,
+  topUpPreviewPairs,
 } from '@/components/matches/helpers';
 
-// Mirror `components/matches/EventViewer.PREVIEW_KEYS` so TestDrawer rows pick
-// the same first-N non-empty fields the /rules/:id/matches page surfaces.
-// NAN-4903: built from the profile-aware field map — the UDM columns first, then
-// the OCSF columns of the same concepts (a row carries one shape or the other,
-// so each profile's preview keeps its order).
-const PREVIEW_CONCEPTS: readonly SemanticField[] = [
-  'user', 'srcIp', 'destIp', 'srcHost', 'destHost', 'httpMethod', 'httpStatus',
-  'url', 'eventType', 'processName', 'fileHash', 'filePath',
-];
-const PREVIEW_KEYS: readonly string[] = (() => {
-  const out: string[] = [];
-  const add = (c: string) => { if (!out.includes(c)) out.push(c); };
-  for (const k of PREVIEW_CONCEPTS) {
-    add(SEMANTIC_FIELDS[k].udm[0]);
-    if (k === 'httpStatus') add('status_code');
-    if (k === 'eventType') add('event_id');
-  }
-  for (const k of [...PREVIEW_CONCEPTS, 'parentProcessName', 'fileName'] as SemanticField[]) {
-    for (const c of SEMANTIC_FIELDS[k].ocsf) add(c);
-  }
-  // CloudTrail raw keys + the routing key.
-  add('eventName');
-  add('sourceIPAddress');
-  add('source_type');
-  return out;
-})();
+// TestDrawer rows pick the first N non-empty preview fields, ordered by the
+// active schema profile (OCSF columns first on OCSF) and including risk and
+// aggregate columns — see `buildPreviewKeys`.
 const PREVIEW_MAX = 5;
-const FIELD_PREVIEW_MAX = 260;
-
-function getFieldValue(event: Record<string, unknown>, field: string): string {
-  // Promoted OCSF columns arrive as FLAT dotted keys (`src_endpoint.ip`), so
-  // try the literal key before walking a nested path.
-  let v: unknown;
-  if (Object.prototype.hasOwnProperty.call(event, field)) {
-    v = event[field];
-  } else {
-    v = event;
-    for (const p of field.split('.')) {
-      if (v === null || v === undefined || typeof v !== 'object') return '';
-      v = (v as Record<string, unknown>)[p];
-    }
-  }
-  if (isClickHouseDefault(v, field)) return '';
-  const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-  return s.length > FIELD_PREVIEW_MAX ? `${s.slice(0, FIELD_PREVIEW_MAX)}…` : s;
-}
 
 // 1h matches Google SecOps' "Run rule against historical data" default and
 // keeps drawer-open cheap (NAN-741). The tester now evaluates each cron tick
@@ -152,7 +116,18 @@ interface TestDrawerProps {
     query: string;
     days?: number;
     timeRange?: TimeRange;
+    dataset?: string;
+    scheduleCron?: string;
+    lookbackMinutes?: number;
   }) => Promise<TestDetectionResult>;
+  /** The editor's parsed `dataset` (logs / spans / metrics / risk). Sent with
+   *  unsaved tests so a risk, spans or metrics rule is tested against the
+   *  dataset it queries, not logs. */
+  dataset?: string;
+  /** The editor's parsed `schedule_cron`, for the unsaved stepped test. */
+  scheduleCron?: string;
+  /** The editor's parsed `lookback_minutes`, for the unsaved stepped test. */
+  lookbackMinutes?: number;
   /** Commits the drawer's working-copy query back into the editor's YAML
    *  body. Leaves the drawer open so the analyst can keep iterating. */
   onApplyQuery?: (query: string) => void;
@@ -166,6 +141,9 @@ export function TestDrawer({
   runSavedTest,
   runUnsavedTest,
   onApplyQuery,
+  dataset,
+  scheduleCron,
+  lookbackMinutes,
 }: TestDrawerProps) {
   const [timeRange, setTimeRange] = useState<TimeRangeValue>(DEFAULT_TIME_RANGE);
   const [run, setRun] = useState<TestDetectionResult | null>(null);
@@ -173,6 +151,7 @@ export function TestDrawer({
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [liveMode, setLiveMode] = useState(false);
   const [lastRunAt, setLastRunAt] = useState<Date | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
   // NAN-5501: the editor owns the query. `panelQuery` is null while the drawer
   // follows the editor, and holds the analyst's panel-local copy once they
   // deliberately edit inside the drawer. `forkBase` is the editor query at the
@@ -274,6 +253,7 @@ export function TestDrawer({
     if (!workingQuery.trim()) return;
     if (rangeTooLong) return;
     setRunning(true);
+    setRunError(null);
     try {
       const days = rangeSpanDays(apiRange);
       // The saved-rule endpoint now performs its own stepped per-window
@@ -284,7 +264,13 @@ export function TestDrawer({
       const useSaved = !!ruleId && !queryDirty;
       const result = useSaved
         ? await runSavedTest({ id: ruleId, days, timeRange: apiRange })
-        : await runUnsavedTest({ query: workingQuery, timeRange: apiRange });
+        : await runUnsavedTest({
+            query: workingQuery,
+            timeRange: apiRange,
+            dataset,
+            scheduleCron,
+            lookbackMinutes,
+          });
       setRun(result);
       setLastRunAt(new Date());
       if (selectedIndex !== null && result.sample_events[selectedIndex] == null) {
@@ -292,9 +278,10 @@ export function TestDrawer({
       } else if (selectedIndex === null && result.sample_events.length > 0) {
         setSelectedIndex(0);
       }
-    } catch {
-      // Swallow — parent already surfaces validation toasts via handleRunTest;
-      // a silent failure here keeps the drawer chrome intact for a retry.
+    } catch (err) {
+      // Keep the drawer chrome intact for a retry, but say what failed —
+      // a silent failure reads as "0 matches".
+      setRunError(err instanceof Error && err.message ? err.message : 'The test run failed.');
     } finally {
       setRunning(false);
     }
@@ -307,6 +294,9 @@ export function TestDrawer({
     runSavedTest,
     runUnsavedTest,
     selectedIndex,
+    dataset,
+    scheduleCron,
+    lookbackMinutes,
   ]);
 
   runRef.current = runOnce;
@@ -451,6 +441,17 @@ export function TestDrawer({
         </div>
       )}
 
+      {runError && (
+        <div
+          role="alert"
+          data-testid="test-rule-error"
+          className="px-4 py-2 border-b border-border bg-[color-mix(in_srgb,var(--destructive)_8%,transparent)] text-[12px] text-[var(--destructive)]"
+        >
+          <span className="font-medium">Test failed.</span>{' '}
+          <span className="font-mono text-[11px] break-all">{runError}</span>
+        </div>
+      )}
+
       <TestSparkline result={run} />
 
       <div className="flex-1 min-h-0 flex">
@@ -466,7 +467,11 @@ export function TestDrawer({
               </div>
             ) : events.length === 0 ? (
               <div className="h-48 flex items-center justify-center text-[11.5px] text-muted-foreground px-6 text-center">
-                {run ? 'No matches in this window.' : 'Run a test to see events.'}
+                {runError
+                  ? 'No results: the last run failed.'
+                  : run
+                    ? 'No matches in this window.'
+                    : 'Run a test to see events.'}
               </div>
             ) : (
               events.map((e, i) => (
@@ -720,7 +725,7 @@ function TestDrawerHeader({
           <>
             <Separator orientation="vertical" className="h-3" />
             <span className="whitespace-nowrap text-muted-foreground/70">
-              {lastRunAt.toLocaleTimeString()}
+              {formatUtc(lastRunAt)}
             </span>
           </>
         )}
@@ -774,10 +779,10 @@ function makeRangeFormatter(bucketMs: number): (ms: number) => string {
   return (ms: number) => {
     const d = new Date(ms);
     const dayPart = includeDay
-      ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+      ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
       : '';
-    const timePart = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
-    return dayPart ? `${dayPart} ${timePart}` : timePart;
+    const timePart = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
+    return dayPart ? `${dayPart} ${timePart} UTC` : `${timePart} UTC`;
   };
 }
 
@@ -962,17 +967,21 @@ function EventRow({
   onSelect: () => void;
   index: number;
 }) {
-  const time = extractEventTime(event);
+  const fieldMap = useSchemaFieldMap();
+  const previewKeys = useMemo(() => buildPreviewKeys(fieldMap.isOcsf), [fieldMap.isOcsf]);
+  const time = extractTestEventTime(event) ?? extractEventTime(event);
   const entity = extractEntity([event]);
 
   // Same PREVIEW_KEYS walk the Matches EventViewer does — picks the first N
   // non-empty UDM fields so rows read the same across log sources.
-  const previewPairs: Array<[string, string]> = [];
-  for (const k of PREVIEW_KEYS) {
-    if (previewPairs.length >= PREVIEW_MAX) break;
+  const standardPairs: Array<[string, string]> = [];
+  for (const k of previewKeys) {
+    if (standardPairs.length >= PREVIEW_MAX) break;
     const v = getFieldValue(event, k);
-    if (v) previewPairs.push([k, v]);
+    if (v) standardPairs.push([k, v]);
   }
+  // Aggregates carry mostly aliased columns: fill the empty slots with those.
+  const previewPairs = topUpPreviewPairs(event, standardPairs, PREVIEW_MAX);
 
   return (
     <button
@@ -991,7 +1000,7 @@ function EventRow({
           #{index + 1}
         </span>
         <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums w-[200px] shrink-0 pt-[1px]">
-          {time ? time.toISOString() : '—'}
+          {time ? formatUtc(time) : '—'}
         </span>
         <div className="shrink-0 pt-[1px]">
           <EventEntityGlyph type={entity.type} />
@@ -1018,7 +1027,7 @@ function EventRow({
 function EventDetail({ event }: { event: Record<string, unknown> }) {
   const fieldMap = useSchemaFieldMap();
   // Canonical match fields — same set the Matches page surfaces on each row.
-  const time = extractEventTime(event);
+  const time = extractTestEventTime(event) ?? extractEventTime(event);
   const action = extractAction(event);
   const entity = extractEntity([event]);
   const ip = extractIp(event);
@@ -1032,7 +1041,7 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
     return entity.type === 'other' ? 'entity' : entity.type;
   })();
   const canonical: Array<[string, string | undefined]> = [
-    ['timestamp', time?.toISOString()],
+    ['timestamp', time ? formatUtc(time) : undefined],
     [fieldMap.isOcsf ? 'activity_name' : 'event_type', action],
     [entityLabel, entity.label !== 'unknown' ? entity.label : undefined],
     [fieldMap.field('srcIp'), ip],
@@ -1081,7 +1090,7 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
         {flat.map(([k, v]) => (
           <div key={k} className="flex items-baseline gap-2">
             <dt className="text-muted-foreground shrink-0 min-w-[120px] truncate">{k}</dt>
-            <dd className="text-foreground break-all">{formatValue(v)}</dd>
+            <dd className="text-foreground break-all">{formatTestValue(v, k)}</dd>
           </div>
         ))}
       </dl>
@@ -1106,11 +1115,4 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
 
     </div>
   );
-}
-
-function formatValue(v: unknown): string {
-  if (v === null || v === undefined) return '—';
-  if (typeof v === 'boolean' || typeof v === 'number') return String(v);
-  if (typeof v === 'string') return v;
-  return JSON.stringify(v);
 }

@@ -1,0 +1,22 @@
+{
+  "id": "squid_native_syslog",
+  "category": "proxies_swg_waf",
+  "vendor": "Squid Native Syslog",
+  "description": "Enterprise proxies swg waf telemetry (Syslog prose) for Squid Native Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 proxy-01 squid[1245]: 1795875721.123    142 10.20.1.15 TCP_MISS/200 4821 GET https://api.example.com/v1/users?active=true alice HIER_DIRECT/198.51.100.44 application/json",
+    "<134>Nov 28 14:22:05 proxy-01 squid[1245]: 1795875725.234     12 10.20.1.16 TCP_DENIED/403 320 CONNECT malware.example.net:443 bob HIER_NONE/- text/html",
+    "<134>Nov 28 14:22:10 proxy-01 squid[1245]: 1795875730.345     38 10.20.1.18 TCP_HIT/200 18200 GET https://cdn.example.org/bundle.js charlie HIER_NONE/- application/javascript",
+    "<134>Nov 28 14:22:15 proxy-02 squid[2210]: 1795875735.456    210 10.20.2.25 TCP_MISS/201 1024 POST https://portal.example.com/api/orders dave HIER_DIRECT/198.51.100.10 application/json",
+    "<134>Nov 28 14:22:20 proxy-02 squid[2210]: 1795875740.567     55 10.20.1.40 TCP_REFRESH_MODIFIED/200 88200 GET https://docs.example.com/handbook.pdf frank HIER_DIRECT/198.51.100.90 application/pdf",
+    "<134>Nov 28 14:22:25 proxy-01 squid[1245]: 1795875745.678      5 10.20.8.41 TCP_DENIED/407 410 GET http://external.example.org/ - HIER_NONE/- text/html"
+  ]
+}

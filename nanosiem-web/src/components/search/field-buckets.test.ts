@@ -69,18 +69,28 @@ describe('buildOnDemandFields', () => {
 });
 
 describe('labels shared with the event inspector', () => {
-  it('inspector buckets use the same labels and tooltips', () => {
+  it('inspector buckets unify all standard OCSF fields (incl. enrichments/geo/metadata) while preserving Unmapped', () => {
     const ocsf = buildFieldCategories(
-      [['src_endpoint.ip', '10.0.0.1'], ['module.file.company_name', 'MS'], ['unmapped.task', 7]],
+      [
+        ['src_endpoint.ip', '10.0.0.1'],
+        ['dst_endpoint.location.country', 'US'],
+        ['enrichments.provider', 'Conduit Proxy'],
+        ['module.file.company_name', 'MS'],
+        ['metadata.version', '1.9.0'],
+        ['unmapped.task', 7],
+      ],
       new Set(['src_endpoint.ip']),
       true,
     );
-    expect(ocsf.map(c => [c.label, c.tooltip])).toEqual([
-      ['Core', FIELD_BUCKET_TOOLTIPS.core],
-      ['Extended', FIELD_BUCKET_TOOLTIPS.extendedOcsf],
-      ['Unmapped', FIELD_BUCKET_TOOLTIPS.unmapped],
+    expect(ocsf.map(c => c.label)).toEqual(['OCSF', 'Unmapped']);
+    expect(ocsf[0].fields.map(([k]) => k)).toEqual([
+      'src_endpoint.ip',
+      'dst_endpoint.location.country',
+      'enrichments.provider',
+      'module.file.company_name',
+      'metadata.version',
     ]);
-    expect(FIELD_BUCKET_TOOLTIPS.core).toMatch(/^A core field is/);
+    expect(ocsf[1].fields.map(([k]) => k)).toEqual(['unmapped.task']);
 
     const udm = buildFieldCategories([['src_ip', '10.0.0.1'], ['custom_key', 'x']], new Set(), false);
     expect(udm.map(c => [c.label, c.tooltip])).toEqual([

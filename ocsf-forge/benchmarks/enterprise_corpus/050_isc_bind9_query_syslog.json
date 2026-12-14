@@ -1,0 +1,22 @@
+{
+  "id": "isc_bind9_query_syslog",
+  "category": "dns_dhcp_ipam",
+  "vendor": "Isc Bind9 Query",
+  "description": "Enterprise dns dhcp ipam telemetry (Syslog prose) for Isc Bind9 Query [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 dns-01 named[1234]: client @0x7f1a2b3c4d50 10.20.1.15#53011 (api.example.com): query: api.example.com IN A + (10.20.0.53)",
+    "<134>Nov 28 14:22:05 dns-01 named[1234]: client @0x7f1a2b3c4d50 10.20.1.16#53012 (cdn.example.org): query: cdn.example.org IN AAAA +E(0)K (10.20.0.53)",
+    "<132>Nov 28 14:22:10 dns-01 named[1234]: client @0x7f1a2b3c4d50 203.0.113.77#44100 (corp.example.com): query (cache) 'corp.example.com/ANY/IN' denied",
+    "<134>Nov 28 14:22:15 dns-02 named[2345]: client @0x7f1a2b3c4e10 10.20.1.18#53013 (_dmarc.example.com): query: _dmarc.example.com IN TXT + (10.20.0.54)",
+    "<134>Nov 28 14:22:20 dns-02 named[2345]: client @0x7f1a2b3c4e10 10.20.1.25#53014 (mail.example.com): query: mail.example.com IN MX + (10.20.0.54)",
+    "<132>Nov 28 14:22:25 dns-01 named[1234]: client @0x7f1a2b3c4d50 192.0.2.88#48811 (example.com): zone transfer 'example.com/AXFR/IN' denied"
+  ]
+}

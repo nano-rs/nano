@@ -766,8 +766,17 @@ impl DualPool {
             );
         }
 
+        let pg_connect_options =
+            super::slow_query::pg_connect_options_from_url(&config.postgres_url).map_err(|e| {
+                DualPoolError::PostgresConnectionError(format!(
+                    "Failed to parse PostgreSQL URL '{}': {}",
+                    Self::sanitize_url(&config.postgres_url),
+                    e
+                ))
+            })?;
+
         let postgres = pg_options
-            .connect(&config.postgres_url)
+            .connect_with(pg_connect_options)
             .await
             .map_err(|e| {
                 DualPoolError::PostgresConnectionError(format!(
@@ -1097,6 +1106,89 @@ impl DualPool {
             server_memory_limit_bytes,
             query_memory_ceiling_bytes,
         })
+    }
+
+    /// NAN-5991: Connect PostgreSQL only (auth, RBAC, saved searches) without touching ClickHouse.
+    /// Used when `NANO_OCSF_DATA_DIR` routes all log search/storage to the stateless `nano-ocsf` engine.
+    pub async fn new_without_clickhouse(config: &DualPoolConfig) -> Result<Self, DualPoolError> {
+        super::tls_provider::install_default_crypto_provider();
+        let mut pg_options = PgPoolOptions::new()
+            .max_connections(config.pg_max_connections)
+            .min_connections(config.pg_min_connections)
+            .acquire_timeout(Duration::from_secs(config.pg_connect_timeout_secs))
+            .idle_timeout(Duration::from_secs(config.pg_idle_timeout_secs))
+            .test_before_acquire(config.pg_test_before_acquire);
+
+        if config.pg_max_lifetime_secs > 0 {
+            pg_options = pg_options.max_lifetime(Duration::from_secs(config.pg_max_lifetime_secs));
+        }
+
+        if let Ok(cipher) = crate::crypto::EncryptionService::process_ring() {
+            pg_options = crate::crypto::rotation::declare_write_key(
+                pg_options,
+                cipher.active_key_id().to_owned(),
+            );
+        }
+
+        let pg_connect_options =
+            super::slow_query::pg_connect_options_from_url(&config.postgres_url).map_err(|e| {
+                DualPoolError::PostgresConnectionError(format!(
+                    "Failed to parse PostgreSQL URL '{}': {}",
+                    Self::sanitize_url(&config.postgres_url),
+                    e
+                ))
+            })?;
+
+        let postgres = pg_options
+            .connect_with(pg_connect_options)
+            .await
+            .map_err(|e| {
+                DualPoolError::PostgresConnectionError(format!(
+                    "Failed to connect to PostgreSQL at '{}': {}",
+                    Self::sanitize_url(&config.postgres_url),
+                    e
+                ))
+            })?;
+
+        Ok(Self::from_postgres_with_inert_clickhouse(postgres, config))
+    }
+
+    /// NAN-5991: Zero-DB standalone pool (`connect_lazy` Postgres + inert ClickHouse clients)
+    /// strictly for local `NANO_OCSF_STANDALONE=1` + `AUTH_ENABLED=false` dev/E2E runs.
+    pub fn new_lazy_standalone(postgres_url: &str) -> Result<Self, DualPoolError> {
+        super::tls_provider::install_default_crypto_provider();
+        let pg_connect_options = super::slow_query::pg_connect_options_from_url(postgres_url)
+            .map_err(|e| {
+                DualPoolError::PostgresConnectionError(format!(
+                    "Failed to parse PostgreSQL URL '{}': {}",
+                    Self::sanitize_url(postgres_url),
+                    e
+                ))
+            })?;
+        let postgres = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_lazy_with(pg_connect_options);
+        let config = DualPoolConfig::default();
+        Ok(Self::from_postgres_with_inert_clickhouse(postgres, &config))
+    }
+
+    fn from_postgres_with_inert_clickhouse(postgres: PgPool, config: &DualPoolConfig) -> Self {
+        let inert = super::clickhouse_transport::client()
+            .with_url("http://127.0.0.1:1")
+            .with_database(&config.clickhouse_database);
+        Self {
+            postgres,
+            clickhouse: inert.clone(),
+            clickhouse_admin: inert.clone(),
+            has_clickhouse_admin: false,
+            clickhouse_rawsql: inert.clone(),
+            clickhouse_rawsql_noaudit: inert,
+            clickhouse_search: None,
+            is_clustered: false,
+            logs_table: "logs",
+            server_memory_limit_bytes: 0,
+            query_memory_ceiling_bytes: None,
+        }
     }
 
     /// NAN-4957: the effective ClickHouse server memory limit read at boot (0 =

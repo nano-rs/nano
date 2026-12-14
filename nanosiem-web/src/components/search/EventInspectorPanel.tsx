@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatUTCShort } from '@/lib/date-utils';
 import { isClickHouseDefault } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import { api } from '@/lib/api';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { keyChipSpecs, readKeyChip } from './key-chips';
@@ -217,10 +218,19 @@ export function EventInspectorPanel({
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Don't capture if user is typing in an input or CodeMirror editor
-      const target = e.target as HTMLElement;
-      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
-      if (target.closest?.('.cm-editor')) return;
+      // Never intercept modified shortcuts (e.g. ⌘K CommandPalette, Ctrl+K, etc.)
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      // Don't capture if user is typing in an input, select, contentEditable, or CodeMirror editor
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (target?.closest?.('.cm-editor')) return;
 
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -237,12 +247,14 @@ export function EventInspectorPanel({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose, onNavigate]);
 
-  // Resize handling
+  // Resize handling (Carbon-19 P2-7: read widthRef.current and clean up document listeners on unmount)
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const handleResizeStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     isResizing.current = true;
     const startX = e.clientX;
-    const startWidth = width;
+    const startWidth = widthRef.current;
 
     const handleMouseMove = (e: MouseEvent) => {
       if (!isResizing.current) return;
@@ -252,33 +264,42 @@ export function EventInspectorPanel({
       setWidth(newWidth);
     };
 
-    const handleMouseUp = () => {
+    const cleanup = () => {
       isResizing.current = false;
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      resizeCleanupRef.current = null;
+    };
+
+    const handleMouseUp = () => {
+      cleanup();
       // Persist using ref to get the latest width (avoids stale closure)
       try { localStorage.setItem(STORAGE_KEY, String(widthRef.current)); } catch { /* ignore */ }
     };
 
+    resizeCleanupRef.current = cleanup;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
     document.addEventListener('mousemove', handleMouseMove);
     document.addEventListener('mouseup', handleMouseUp);
   }, []);
 
-  // Persist width on unmount
+  // Persist width and tear down any active drag listeners on unmount
   useEffect(() => {
     return () => {
+      resizeCleanupRef.current?.();
       try { localStorage.setItem(STORAGE_KEY, String(widthRef.current)); } catch { /* ignore */ }
     };
   }, []);
 
   const copyToClipboard = useCallback((text: string, fieldName: string) => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopiedField(fieldName);
-      setTimeout(() => setCopiedField(null), 1500);
+    void copyText(text).then((ok) => {
+      if (ok) {
+        setCopiedField(fieldName);
+        setTimeout(() => setCopiedField(null), 1500);
+      }
     });
   }, []);
 
@@ -306,10 +327,10 @@ export function EventInspectorPanel({
 
 
   return (
-    <div data-testid="event-inspector" className="flex-shrink-0 sticky top-0 border border-border rounded-r-lg overflow-hidden" style={{ width }}>
+    <div data-testid="event-inspector" className="flex-shrink-0 sticky top-[var(--search-sticky-top,0px)] border border-border rounded-r-lg overflow-hidden" style={{ width }}>
     <div
       ref={panelRef}
-      className="search-workspace-section relative max-h-[calc(100dvh-8rem)] overflow-y-auto"
+      className="search-workspace-section relative max-h-[calc(100dvh-var(--search-sticky-top,2.5rem)-5.5rem)] overflow-y-auto"
       style={{ background: 'var(--card)' }}
     >
       {/* Resize handle */}
@@ -421,7 +442,7 @@ export function EventInspectorPanel({
                   <FieldValueMenu
                     fieldName={field}
                     value={value}
-                    displayValue={String(value)}
+                    displayValue={formatValue(value)}
                     onAddToQuery={onAddToQuery}
                     onSetQuery={onSetQuery}
                     query={query}

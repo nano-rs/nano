@@ -1,0 +1,22 @@
+{
+  "id": "mimecast_siem_json",
+  "category": "email_mta",
+  "vendor": "Mimecast Siem JSON",
+  "description": "Enterprise email mta telemetry (JSON) for Mimecast Siem JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"processingId\": \"proc-001\", \"aggregateId\": \"agg-001\", \"acc\": \"C0A123\", \"datetime\": \"2026-11-28T14:22:01+0000\", \"aCode\": \"mc-01\", \"IP\": \"203.0.113.25\", \"Sender\": \"partner@vendor.example.org\", \"Rcpt\": \"alice@corp.example.com\", \"Dir\": \"Inbound\", \"MsgId\": \"<msg-001@vendor.example.org>\", \"Subject\": \"Q4 Invoice Attached\", \"Act\": \"Acc\", \"TlsVer\": \"TLSv1.3\", \"SpamInfo\": \"[]\", \"Route\": \"Inbound SMTP\"}",
+    "{\"processingId\": \"proc-002\", \"aggregateId\": \"agg-002\", \"acc\": \"C0A123\", \"datetime\": \"2026-11-28T14:22:05+0000\", \"aCode\": \"mc-02\", \"IP\": \"192.0.2.77\", \"Sender\": \"spoof@phish.example.net\", \"Rcpt\": \"bob@corp.example.com\", \"Dir\": \"Inbound\", \"MsgId\": \"<msg-002@phish.example.net>\", \"Subject\": \"Urgent Wire Transfer\", \"Act\": \"Rej\", \"TlsVer\": \"TLSv1.2\", \"SpamInfo\": \"[\\\"phish\\\"]\", \"Route\": \"Inbound SMTP\"}",
+    "{\"processingId\": \"proc-003\", \"aggregateId\": \"agg-003\", \"acc\": \"C0A123\", \"datetime\": \"2026-11-28T14:22:10+0000\", \"aCode\": \"mc-03\", \"IP\": \"198.51.100.30\", \"Sender\": \"charlie@corp.example.com\", \"Rcpt\": \"client@external.example.com\", \"Dir\": \"Outbound\", \"MsgId\": \"<msg-003@corp.example.com>\", \"Subject\": \"Signed Contract\", \"Act\": \"Acc\", \"TlsVer\": \"TLSv1.3\", \"SpamInfo\": \"[]\", \"Route\": \"Outbound SMTP\"}",
+    "{\"processingId\": \"proc-004\", \"aggregateId\": \"agg-004\", \"acc\": \"C0A123\", \"datetime\": \"2026-11-28T14:22:15+0000\", \"aCode\": \"mc-04\", \"IP\": \"203.0.113.88\", \"Sender\": \"bad@malware.example.net\", \"Rcpt\": \"dave@corp.example.com\", \"Dir\": \"Inbound\", \"MsgId\": \"<msg-004@malware.example.net>\", \"Subject\": \"Shipment Notice\", \"Act\": \"Bnc\", \"TlsVer\": \"TLSv1.2\", \"SpamInfo\": \"[\\\"malware\\\"]\", \"Route\": \"Inbound SMTP\"}",
+    "{\"processingId\": \"proc-005\", \"aggregateId\": \"agg-005\", \"acc\": \"C0A123\", \"datetime\": \"2026-11-28T14:22:20+0000\", \"aCode\": \"mc-05\", \"IP\": \"192.0.2.15\", \"Sender\": \"newsletter@news.example.org\", \"Rcpt\": \"eve@corp.example.com\", \"Dir\": \"Inbound\", \"MsgId\": \"<msg-005@news.example.org>\", \"Subject\": \"Weekly Digest\", \"Act\": \"Hld\", \"TlsVer\": \"TLSv1.2\", \"SpamInfo\": \"[\\\"bulk\\\"]\", \"Route\": \"Inbound SMTP\"}",
+    "{\"processingId\": \"proc-006\", \"aggregateId\": \"agg-006\", \"acc\": \"C0A123\", \"datetime\": \"2026-11-28T14:22:25+0000\", \"aCode\": \"mc-06\", \"IP\": \"198.51.100.31\", \"Sender\": \"alerts@corp.example.com\", \"Rcpt\": \"oncall@corp.example.com\", \"Dir\": \"Internal\", \"MsgId\": \"<msg-006@corp.example.com>\", \"Subject\": \"System Alert\", \"Act\": \"Acc\", \"TlsVer\": \"TLSv1.3\", \"SpamInfo\": \"[]\", \"Route\": \"Internal\"}"
+  ]
+}

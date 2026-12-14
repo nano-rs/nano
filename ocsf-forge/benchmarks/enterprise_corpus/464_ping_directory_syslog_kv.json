@@ -1,0 +1,23 @@
+{
+  "id": "ping_directory_syslog_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "PingIdentity Directory Server Logs",
+  "description": "Google SecOps [PING_DIRECTORY] (SYSLOG + KV) — PingDirectory LDAP access BIND/SEARCH/MODIFY syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 pingdir-01.corp.example.com PingDirectory: timestamp=\"2026-11-28T14:22:01.204Z\" conn=4410 op=1 msgID=2 opType=\"BIND\" dn=\"uid=alice,ou=People,dc=example,dc=com\" authType=\"SIMPLE\" clientIP=\"10.20.1.15\" resultCode=0 resultCodeName=\"Success\" etime=1.42",
+    "<132>Nov 28 14:22:07 pingdir-01.corp.example.com PingDirectory: timestamp=\"2026-11-28T14:22:07.512Z\" conn=4411 op=1 msgID=2 opType=\"BIND\" dn=\"uid=bob,ou=People,dc=example,dc=com\" authType=\"SIMPLE\" clientIP=\"203.0.113.77\" resultCode=49 resultCodeName=\"Invalid Credentials\" etime=2.15",
+    "<134>Nov 28 14:22:13 pingdir-01.corp.example.com PingDirectory: timestamp=\"2026-11-28T14:22:13.881Z\" conn=4412 op=2 msgID=3 opType=\"SEARCH\" dn=\"uid=svc_sso,ou=Services,dc=example,dc=com\" authType=\"SASL\" clientIP=\"10.20.3.12\" resultCode=0 resultCodeName=\"Success\" etime=0.84",
+    "<134>Nov 28 14:22:19 pingdir-02.corp.example.com PingDirectory: timestamp=\"2026-11-28T14:22:19.104Z\" conn=4413 op=3 msgID=4 opType=\"MODIFY\" dn=\"uid=adm_carol,ou=Admins,dc=example,dc=com\" authType=\"SIMPLE\" clientIP=\"10.20.0.45\" resultCode=0 resultCodeName=\"Success\" etime=3.12",
+    "<132>Nov 28 14:22:25 pingdir-02.corp.example.com PingDirectory: timestamp=\"2026-11-28T14:22:25.620Z\" conn=4414 op=1 msgID=2 opType=\"BIND\" dn=\"uid=eve,ou=People,dc=example,dc=com\" authType=\"SIMPLE\" clientIP=\"192.0.2.88\" resultCode=53 resultCodeName=\"Account Locked\" etime=1.08",
+    "<134>Nov 28 14:22:31 pingdir-01.corp.example.com PingDirectory: timestamp=\"2026-11-28T14:22:31.902Z\" conn=4415 op=1 msgID=2 opType=\"BIND\" dn=\"uid=dave,ou=People,dc=example,dc=com\" authType=\"EXTERNAL\" clientIP=\"10.20.2.25\" resultCode=0 resultCodeName=\"Success\" etime=1.22",
+    "<134>Nov 28 14:22:38 pingdir-01.corp.example.com PingDirectory: timestamp=\"2026-11-28T14:22:38.445Z\" conn=4410 op=4 msgID=5 opType=\"UNBIND\" dn=\"uid=alice,ou=People,dc=example,dc=com\" authType=\"SIMPLE\" clientIP=\"10.20.1.15\" resultCode=0 resultCodeName=\"Success\" etime=0.11"
+  ]
+}

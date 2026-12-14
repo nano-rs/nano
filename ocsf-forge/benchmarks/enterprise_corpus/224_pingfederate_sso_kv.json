@@ -1,0 +1,22 @@
+{
+  "id": "pingfederate_sso_kv",
+  "category": "identity_pam_vault",
+  "vendor": "Pingfederate Sso KV",
+  "description": "Enterprise identity pam vault telemetry (KV) for Pingfederate Sso KV [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 pf-sso-01 pingfederate: event=SSO status=success subject=alice@corp.example.com ip=203.0.113.10 app=https://portal.example.com protocol=SAML20 role=IdP adapterid=CorpHTMLForm trackingid=tid:pf0001 responsetime=42",
+    "<132>Nov 28 14:22:05 pf-sso-01 pingfederate: event=AUTHN_ATTEMPT status=failure subject=bob@corp.example.com ip=192.0.2.88 app=https://portal.example.com protocol=SAML20 role=IdP adapterid=CorpHTMLForm trackingid=tid:pf0002 description=\"Invalid Credentials\" responsetime=18",
+    "<134>Nov 28 14:22:10 pf-sso-01 pingfederate: event=OAuth status=success subject=charlie@corp.example.com ip=203.0.113.44 app=api-client-01 protocol=OAuth20 role=AS adapterid=CorpOIDC trackingid=tid:pf0003 granttype=authorization_code responsetime=29",
+    "<132>Nov 28 14:22:15 pf-sso-02 pingfederate: event=MFA status=failure subject=dave@corp.example.com ip=203.0.113.77 app=https://vpn.example.com protocol=SAML20 role=IdP adapterid=PingIDAdapter trackingid=tid:pf0004 description=\"MFA Push Denied\" responsetime=510",
+    "<134>Nov 28 14:22:20 pf-sso-02 pingfederate: event=SLO status=success subject=alice@corp.example.com ip=203.0.113.10 app=https://portal.example.com protocol=SAML20 role=IdP adapterid=CorpHTMLForm trackingid=tid:pf0005 responsetime=15",
+    "<134>Nov 28 14:22:25 pf-sso-01 pingfederate: event=OAuth status=success subject=svc_ci@corp.example.com ip=10.20.3.20 app=ci-runner-client protocol=OAuth20 role=AS adapterid=ClientCreds trackingid=tid:pf0006 granttype=client_credentials responsetime=11"
+  ]
+}

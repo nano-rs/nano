@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_apache2_logs",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "Apache2 (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/apache2-logs): Parse Apache2 access and error logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/crowdsecurity/apache2-logs.yaml",
+  "samples": [
+    "198.51.100.211 - - [08/Jun/2020:06:49:01 +0000] \"GET / HTTP/1.0\" 500 803 \"-\" \"-\"",
+    "203.0.113.212 - - [08/Jun/2020:07:01:28 +0000] \"GET / HTTP/1.0\" 500 799 \"-\" \"masscan/1.0 (https://github.com/robertdavidgraham/masscan)\"",
+    "203.0.113.227 - - [08/Jun/2020:08:04:43 +0000] \"GET /solr/admin/info/system?wt=json HTTP/1.1\" 500 803 \"-\" \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/78.0.3904.108 Safari/537.36\"",
+    "198.51.100.211 - - [08/Jun/2020:06:49:01 +0000] \"POST /login HTTP/1.0\" 500 803 \"-\" \"-\"",
+    "192.0.2.123 - - [05/Mar/2021:09:01:38 +0100] \"GET /test/lists/sip_30d.txt HTTP/1.0\" 200 1513",
+    "[Thu Oct 13 12:24:49.880562 2022] [auth_basic:error] [pid 10:tid 140120579262208] [client 203.0.113.184:50229] AH01618: user sss not found: /",
+    "[Wed Apr 16 16:09:40.056610 2025] [ssl:info] [pid 120974:tid 120974] (70014)End of file found: [client 192.168.1.1:17036] AH02006: SSL handshake stopped: connection was closed",
+    "host-1f0658.example.net 192.0.2.149 - - [08/Jun/2020:08:04:43 +0000] \"GET /solr/admin/info/system?wt=json HTTP/1.1\" 500 803 \"-\" \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/78.0.3904.108 Safari/537.36\""
+  ]
+}

@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Read-only cluster health for a role-split host: Keeper, ClickHouse, the host's
-own HAProxy gateways, and PostgreSQL/etcd/Valkey failover.
+"""Read-only cluster health for NanoSIEM hosts (ClickHouse role-split AND nano/spool).
 
-Run it ON every role-split host (standard library only):
+Run it ON any ClickHouse role-split host or nano/spool host (standard library only):
 
   ssh USER@HOST 'python3 -I - --install-dir ~/nano' < cluster-health.py
 
-It reads the host's rendered .nano-role.env (addresses, ports, TLS paths) and the
-ClickHouse admin password from .env (the credential the product's own upgrade
-preflight uses for these read-only system-table SELECTs), verifies the private CA,
-and never prints a secret. It runs SELECT statements only.
+On ClickHouse role-split hosts it reads the host's rendered .nano-role.env (addresses,
+ports, TLS paths) and the ClickHouse admin password from .env, verifies the private CA,
+and never prints a secret. It runs read-only SELECT statements only.
 
-Checks:
+On nano/spool hosts (auto-detected from NANO_STORAGE_ENGINE=nanostore|spool,
+NANO_OCSF_DATA_DIR, running nano-ingest containers, or --engine nanostore|spool) it
+checks Postgres, Valkey/Redis, nano-ingest (:18080/health & /readyz), nanosiem-search
+(:3002/health & /ready), nanosiem-api (:3000/health), nanosiem-jobs (:3001/health),
+and optional nano-compactor / nanosiem-agentlane without requiring ClickHouse, Keeper,
+or Vector.
+
+Checks (ClickHouse role-split):
   keeper   ruok == imok and mntr state (leader/follower), synced followers on the leader
   ch       system.clusters for cluster 'default' (every replica listed, no errors),
            system.replicas (no read-only tables, no expired sessions, absolute_delay <= 30 s,
@@ -45,6 +50,17 @@ Checks:
            running empty on the root disk while systemd reports it "active". With
            Docker stopped, the configured data-root (/etc/docker/daemon.json, default
            /var/lib/docker) is checked instead, so an unmounted disk is still a FAIL.
+
+Checks (nano/spool engine):
+  postgres       Patroni/etcd/Sentinel (HA), pg_isready (Compose), or TCP probe (--no-docker)
+  valkey         valkey-cli / redis-cli ping (Compose), or TCP probe (--no-docker)
+  nano-ingest    :18080/health and /readyz on ingest node(s) (ready, no emergency pause/WAL cap)
+  nanosiem-search :3002/health and /ready (segment/row count & disk pressure)
+  nanosiem-api   :3000/health
+  nanosiem-jobs  :3001/health
+  nano-compactor optional dedicated compactor :8080/health (18081 in Helm; embedded in single-vm)
+  agentlane      optional dedicated nanosiem-agentlane :3003/health & /ready
+
 Exit 0 = healthy, 1 = a check failed, 3 = inconclusive (re-run), 2 = not a role-split host / usage error.
 """
 from __future__ import annotations
@@ -52,9 +68,11 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import inspect
 import io
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -220,9 +238,12 @@ def docker(args: list[str], timeout: float = 20) -> tuple[int, str]:
         return 127, f"{type(err).__name__}: {err}"
 
 
-def service_container(service: str, run=docker) -> str | None:
-    code, out = run(["ps", "--filter", f"label=com.docker.compose.service={service}",
-                     "--filter", "status=running", "--format", "{{.Names}}"])
+def service_container(service: str, run=docker, project: str = "") -> str | None:
+    cmd = ["ps", "--filter", f"label=com.docker.compose.service={service}"]
+    if project:
+        cmd += ["--filter", f"label=com.docker.compose.project={project}"]
+    cmd += ["--filter", "status=running", "--format", "{{.Names}}"]
+    code, out = run(cmd)
     names = [n for n in out.split() if n] if code == 0 else []
     return names[0] if names else None
 
@@ -645,18 +666,940 @@ def ingest_edge(run=docker) -> None:
         ))
 
 
-def main(argv: list[str] | None = None, run=None) -> int:
+# --- nano/spool (nanostore) engine health checks -------------------------------
+NANOSTORE_INGEST_SERVICES = (
+    "nano-spool",
+    "nano-ocsf-poc",
+    "nano-ocsf-ingest-1",
+    "nano-ocsf-ingest-2",
+    "nano-ocsf-ingest",
+    "nano-ingest",
+    "nanosiem-ingest",
+    "nanostore-ingest",
+)
+NANOSTORE_COMPACTOR_SERVICES = (
+    "nano-ocsf-compactor",
+    "nano-compactor",
+    "nanosiem-compactor",
+    "nanostore-compactor",
+)
+NANOSTORE_SEARCH_SERVICES = ("nanosiem-search", "nano-search", "search")
+NANOSTORE_API_SERVICES = ("nanosiem-api", "nano-api", "api")
+NANOSTORE_JOBS_SERVICES = ("nanosiem-jobs", "nano-jobs", "jobs")
+NANOSTORE_AGENTLANE_SERVICES = ("nanosiem-agentlane", "nano-agentlane", "agentlane")
+POSTGRES_SERVICES = ("postgres-ha", "postgres", "nano-postgres", "nanosiem-postgres")
+VALKEY_SERVICES = ("valkey-ha", "valkey", "redis", "dragonfly", "nano-valkey", "nano-redis")
+CLICKHOUSE_SERVICES = ("clickhouse", "nano-clickhouse", "nanosiem-clickhouse")
+
+NANOSTORE_PROBE_SH = (
+    'p="$1"; u="$2"; tls="$3"; auth="${4:-0}"; '
+    'scheme="http"; '
+    'if [ "$tls" = "1" ] && [ "${NANO_INTERNAL_SCHEME:-}" = "https" ]; then scheme="https"; fi; '
+    'tok=""; '
+    'if [ "$auth" = "1" ]; then '
+    '  tok=$(printf "%s" "${NANO_INTERNAL_CONTROL_TOKEN:-${NANO_HEALTH_PROBE_TOKEN:-}}" | tr -d "\\r\\n"); '
+    '  case "$tok" in *[!A-Za-z0-9._~+/=-]*) '
+    '    printf "invalid probe token characters\\n000"; exit 0 ;; '
+    '  esac; '
+    'fi; '
+    'if command -v curl >/dev/null 2>&1; then '
+    '  set -- -sS -k --max-time 10 -w "\\n%{http_code}"; '
+    '  if [ "$scheme" = "https" ] && [ -n "${NANO_INTERNAL_TLS_CLIENT_CERT_FILE:-}" ] '
+    '     && [ -n "${NANO_INTERNAL_TLS_CLIENT_KEY_FILE:-}" ]; then '
+    '    set -- "$@" --cert "$NANO_INTERNAL_TLS_CLIENT_CERT_FILE" '
+    '      --key "$NANO_INTERNAL_TLS_CLIENT_KEY_FILE"; '
+    '  fi; '
+    '  if [ -n "$tok" ]; then '
+    '    printf \'header = "Authorization: Bearer %s"\\nheader = "X-Nano-Internal-Token: %s"\\n\' '
+    '      "$tok" "$tok" | curl -K - "$@" "${scheme}://127.0.0.1:${p}${u}"; '
+    '  else '
+    '    curl "$@" "${scheme}://127.0.0.1:${p}${u}"; '
+    '  fi; '
+    'elif command -v wget >/dev/null 2>&1; then '
+    '  if [ -n "$tok" ]; then '
+    '    body=$(wget -qO- -T 10 --header="Authorization: Bearer ${tok}" '
+    '      --header="X-Nano-Internal-Token: ${tok}" "${scheme}://127.0.0.1:${p}${u}" 2>&1) '
+    '      && printf "%s\\n200" "$body" || printf "%s\\n000" "$body"; '
+    '  else '
+    '    body=$(wget -qO- -T 10 "${scheme}://127.0.0.1:${p}${u}" 2>&1) '
+    '      && printf "%s\\n200" "$body" || printf "%s\\n000" "$body"; '
+    '  fi; '
+    'else '
+    '  printf "neither curl nor wget available in container\\n000"; '
+    'fi'
+)
+
+DEFAULT_COMPACTION_BACKLOG_WARN = 128
+DISK_USAGE_WARN_PCT = 80.0
+DISK_USAGE_FAIL_PCT = 92.0
+
+
+def normalize_storage_engine(raw: str) -> str:
+    val = (raw or "").strip().lower()
+    if val in ("nanostore", "spool", "nano/spool", "nano-spool", "ocsf", "nano-ocsf"):
+        return "nanostore"
+    if val in ("clickhouse", "ch", "legacy"):
+        return "clickhouse"
+    return ""
+
+
+def read_env_optional(path: str) -> dict:
+    try:
+        return read_env(path)
+    except OSError:
+        return {}
+
+
+def list_running_services(run=docker, project: str = "") -> list[tuple[str, str]]:
+    """Return [(container_name, compose_service)] for running Docker containers."""
+    cmd = ["ps", "--filter", "status=running"]
+    if project:
+        cmd += ["--filter", f"label=com.docker.compose.project={project}"]
+    cmd += ["--format", '{{.Names}}\t{{.Label "com.docker.compose.service"}}']
+    code, out = run(cmd)
+    if code != 0 or not out.strip():
+        return []
+    found: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        if "\t" not in line:
+            continue
+        name, svc = line.split("\t", 1)
+        name, svc = name.strip(), svc.strip()
+        if name:
+            found.append((name, svc))
+    return found
+
+
+def find_service_containers(candidates: tuple[str, ...], run=docker,
+                            prefixes: tuple[str, ...] = (),
+                            running: list[tuple[str, str]] | None = None,
+                            project: str = "") -> list[tuple[str, str]]:
+    """Return [(service_label, container_name)] matching candidates or prefixes."""
+    hits: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    rows = running if running is not None else list_running_services(run, project=project)
+    for name, svc in rows:
+        if svc in candidates or any(svc.startswith(p) for p in prefixes):
+            if name not in seen_names:
+                seen_names.add(name)
+                hits.append((svc or name, name))
+    if not hits:
+        for svc in candidates:
+            name = service_container(svc, run, project=project)
+            if name and name not in seen_names:
+                seen_names.add(name)
+                hits.append((svc, name))
+    return hits
+
+
+def _compose_project(role: dict, env: dict) -> str:
+    for src in (env, role, os.environ):
+        val = (src.get("COMPOSE_PROJECT_NAME") or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _resolve_internal_control_token(role: dict, env: dict) -> str:
+    for src in (env, role, os.environ):
+        val = (src.get("NANO_INTERNAL_CONTROL_TOKEN") or "").replace("\r", "").replace("\n", "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _is_inplace_nanostore(role: dict, env: dict) -> bool:
+    for src in (env, role, os.environ):
+        if (src.get("NANO_STORAGE_INPLACE") or "").strip() == "1":
+            return True
+        for key in ("NANO_COMPOSE_OVERLAYS", "COMPOSE_FILE"):
+            if "docker-compose.inplace-nanostore.yml" in (src.get(key) or ""):
+                return True
+    return False
+
+
+def _compaction_backlog_warn_cap(env: dict) -> int:
+    raw = (env.get("NANO_HEADROOM_COMPACTION_BACKLOG_CAP")
+           or os.environ.get("NANO_HEADROOM_COMPACTION_BACKLOG_CAP") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return DEFAULT_COMPACTION_BACKLOG_WARN
+
+
+def detect_storage_engine(requested: str, role: dict, env: dict, *,
+                          url_mode: bool = False,
+                          running: list[tuple[str, str]] | None = None,
+                          run=docker,
+                          project: str = "") -> str:
+    """Resolve storage engine: 'nanostore' or 'clickhouse' (same precedence as nano-support-bundle)."""
+    explicit = normalize_storage_engine(requested)
+    if explicit:
+        return explicit
+    for src in (os.environ, role, env):
+        eng = normalize_storage_engine(src.get("NANO_STORAGE_ENGINE", ""))
+        if eng:
+            return eng
+    proj = project or _compose_project(role, env)
+    rows = running if running is not None else list_running_services(run, project=proj)
+    svcs = {svc for _, svc in rows if svc}
+    names = {name.lower() for name, _ in rows if name}
+    has_ns = any(s in NANOSTORE_INGEST_SERVICES or s in NANOSTORE_COMPACTOR_SERVICES
+                 or s.startswith("nano-ocsf-") or s.startswith("nano-ingest") for s in svcs)
+    has_ch = (
+        any(s in CLICKHOUSE_SERVICES or s in ("vector", "keeper") for s in svcs)
+        or any("clickhouse" in n or "vector" in n for n in names)
+    )
+    if has_ns and not has_ch:
+        return "nanostore"
+    if has_ch and not has_ns:
+        return "clickhouse"
+    if url_mode:
+        return "nanostore"
+    for src in (os.environ, role, env):
+        if src.get("NANO_STORAGE_INPLACE") == "1" or (src.get("NANO_OCSF_DATA_DIR") or "").strip():
+            return "nanostore"
+    return "clickhouse"
+
+
+def sanitize_url_display(url: str) -> str:
+    """Strip any userinfo/query from a URL before printing it in diagnostics."""
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    scheme = parsed.scheme or "http"
+    path = parsed.path or ""
+    return f"{scheme}://{netloc}{path}"
+
+
+def parse_host_port(spec: str, default_port: int) -> tuple[str, int] | None:
+    """Extract (host, port) from a URL or host[:port] without leaking credentials."""
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        if not parsed.hostname:
+            return None
+        return parsed.hostname, parsed.port or default_port
+    if raw.startswith("["):
+        if "]:" in raw:
+            h, p = raw[1:].rsplit("]:", 1)
+            return (h, int(p)) if p.isdigit() else None
+        return raw.strip("[]"), default_port
+    if ":" in raw:
+        h, p = raw.rsplit(":", 1)
+        return (h, int(p)) if p.isdigit() else None
+    return raw, default_port
+
+
+def tcp_reachable(host: str, port: int, timeout: float = 5.0) -> tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, f"tcp://{host}:{port} reachable"
+    except OSError as err:
+        return False, f"tcp://{host}:{port} unreachable ({type(err).__name__}: {err})"
+
+
+def _scrub_url_secrets(text: str, raw_url: str = "") -> str:
+    out = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^@/\s\"']+@", r"\1[REDACTED]@", text)
+    if raw_url:
+        parsed = urllib.parse.urlsplit(raw_url)
+        if parsed.password:
+            out = out.replace(parsed.password, "[REDACTED]")
+            quoted = urllib.parse.quote(parsed.password, safe="")
+            if quoted:
+                out = out.replace(quoted, "[REDACTED]")
+        if parsed.query:
+            out = out.replace(f"?{parsed.query}", "")
+    return out
+
+
+def url_http_get(base_url: str, path: str, timeout: float = 10.0,
+                 headers: dict[str, str] | None = None) -> tuple[int | None, str]:
+    """HTTP GET against base_url + path. Returns (status_code, body) or (None, error)."""
+    parsed = urllib.parse.urlsplit(base_url or "")
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None, f"unsupported URL scheme or host: {sanitize_url_display(base_url)}"
+    url = base_url.rstrip("/") + path
+    req_headers = {"Accept": "application/json, text/plain"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, method="GET", headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as err:
+        body = ""
+        try:
+            body = err.read(4096).decode("utf-8", "replace")
+        except OSError:
+            pass
+        finally:
+            try:
+                err.close()
+            except Exception:
+                pass
+        return err.code, body
+    except (urllib.error.URLError, OSError, ssl.SSLError, ValueError) as err:
+        msg = _scrub_url_secrets(f"{type(err).__name__}: {err}", base_url)
+        if headers:
+            for hv in headers.values():
+                if hv and len(hv) >= 6:
+                    msg = msg.replace(hv, "[REDACTED]")
+        return None, msg
+
+
+def _http_get_maybe_auth(http_get, base_url: str, path: str, auth_token: str = "") -> tuple[int | None, str]:
+    """Call http_get with Bearer + X-Nano-Internal-Token when auth_token is set and supported."""
+    if auth_token:
+        hdrs = {
+            "Authorization": f"Bearer {auth_token}",
+            "X-Nano-Internal-Token": auth_token,
+        }
+        try:
+            params = inspect.signature(http_get).parameters
+            accepts_headers = (
+                "headers" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_headers = False
+        if accepts_headers:
+            return http_get(base_url, path, headers=hdrs)
+    return http_get(base_url, path)
+
+
+def _docker_with_probe_token(args: list[str], token: str, timeout: float = 15) -> tuple[int, str]:
+    """Run docker with NANO_HEALTH_PROBE_TOKEN passed only via environment (never in argv)."""
+    env = os.environ.copy()
+    env["NANO_HEALTH_PROBE_TOKEN"] = token
+    try:
+        done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, env=env)
+        if done.returncode == 0:
+            return 0, done.stdout
+        return done.returncode, "\n".join(part for part in (done.stdout, done.stderr) if part.strip())
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return 127, f"{type(err).__name__}: {err}"
+
+
+def container_http_get(container: str, port: int, path: str, *, use_internal_tls: bool = False,
+                       use_internal_auth: bool = False, auth_token: str = "",
+                       run=docker) -> tuple[int | None, str]:
+    """Probe an HTTP endpoint inside a running container via docker exec."""
+    cmd = ["exec"]
+    forward_token = bool(use_internal_auth and auth_token and run is docker)
+    if forward_token:
+        cmd += ["-e", "NANO_HEALTH_PROBE_TOKEN"]
+    cmd += [container, "sh", "-c", NANOSTORE_PROBE_SH, "_", str(port), path, "1" if use_internal_tls else "0"]
+    if use_internal_auth:
+        cmd.append("1")
+    if forward_token:
+        code, out = _docker_with_probe_token(cmd, auth_token, timeout=15)
+    else:
+        code, out = run(cmd, timeout=15)
+    lines = out.rstrip("\r\n").splitlines()
+    if lines and lines[-1].strip().isdigit():
+        status = int(lines[-1].strip())
+        body = "\n".join(lines[:-1])
+        if status == 0:
+            return None, " ".join(body.split())[:180] or f"exec exit {code}"
+        return status, body
+    if code == 0 and out.strip():
+        return 200, out.strip()
+    return None, " ".join(out.split())[:180] or f"exec exit {code}"
+
+
+def _parse_json_dict(text: str) -> dict | None:
+    try:
+        val = json.loads(text)
+    except ValueError:
+        return None
+    return val if isinstance(val, dict) else None
+
+
+def _extract_spool_disk_pct(doc: dict) -> float | None:
+    frac = doc.get("data_dir_disk_usage_fraction")
+    if isinstance(frac, (int, float)) and not isinstance(frac, bool):
+        return float(frac) * 100.0
+    used = doc.get("data_dir_used_bytes")
+    total = doc.get("data_dir_total_bytes")
+    if (isinstance(used, int) and not isinstance(used, bool)
+            and isinstance(total, int) and not isinstance(total, bool) and total > 0):
+        return (used / total) * 100.0
+    return None
+
+
+def _format_spool_telemetry(h: dict) -> tuple[list[str], float | None, int | None]:
+    """Return (formatted_tokens, disk_pct, compaction_pending) from authenticated nano-spool /health."""
+    parts: list[str] = []
+    disk_pct = _extract_spool_disk_pct(h)
+    if disk_pct is not None:
+        parts.append(f"disk={disk_pct:.1f}%")
+    seg_total = h.get("active_segments_total")
+    l0 = h.get("l0_segments")
+    l1 = h.get("l1_segments")
+    l2 = h.get("l2_segments")
+    if isinstance(seg_total, int) and not isinstance(seg_total, bool):
+        if all(isinstance(x, int) and not isinstance(x, bool) for x in (l0, l1, l2)):
+            parts.append(f"segments={seg_total}(L0={l0},L1={l1},L2={l2})")
+        else:
+            parts.append(f"segments={seg_total}")
+    elif any(isinstance(x, int) and not isinstance(x, bool) for x in (l0, l1, l2)):
+        seg_bits = [f"{k}={v}" for k, v in (("L0", l0), ("L1", l1), ("L2", l2))
+                    if isinstance(v, int) and not isinstance(v, bool)]
+        parts.append("segments(" + ",".join(seg_bits) + ")")
+    comp_pending = h.get("compaction_pending_segments")
+    if isinstance(comp_pending, int) and not isinstance(comp_pending, bool):
+        parts.append(f"compaction_pending={comp_pending}")
+    else:
+        comp_pending = None
+    return parts, disk_pct, comp_pending
+
+
+def judge_nanostore_ingest(label: str, health_status: int | None, health_body: str,
+                           ready_status: int | None, ready_body: str,
+                           compaction_warn_cap: int = DEFAULT_COMPACTION_BACKLOG_WARN) -> tuple[bool | None, str]:
+    """Judge nano-ingest :18080/health + /readyz (with authenticated headroom/segment telemetry)."""
+    h = _parse_json_dict(health_body) or {}
+    r = _parse_json_dict(ready_body) or {}
+    telem_parts, disk_pct, comp_pending = _format_spool_telemetry(h)
+    if health_status != 200:
+        err = " ".join(health_body.split())[:160]
+        extra = (" " + " ".join(telem_parts)) if telem_parts else ""
+        return False, f"{label} /health -> {health_status if health_status is not None else err}{extra}"
+    if ready_status != 200:
+        err = " ".join(ready_body.split())[:160]
+        extra = (" " + " ".join(telem_parts)) if telem_parts else ""
+        return False, f"{label} /health=200 but /readyz -> {ready_status if ready_status is not None else err}{extra}"
+    status = str(h.get("status") or r.get("status") or "ok").lower()
+    ready = r.get("ready", h.get("ready", True))
+    emergency = bool(h.get("disk_emergency_paused") or r.get("disk_emergency_paused"))
+    wal_cap = bool(h.get("wal_cap_exceeded") or r.get("wal_cap_exceeded"))
+    backpressure = bool(h.get("disk_backpressured") or r.get("disk_backpressured"))
+    paused = bool(h.get("ingestion_paused") or r.get("ingestion_paused"))
+    parts = [f"{label} status={status}", f"ready={str(bool(ready)).lower()}"]
+    if isinstance(h.get("parsers_loaded"), int) and not isinstance(h.get("parsers_loaded"), bool):
+        parts.append(f"parsers={h['parsers_loaded']}")
+    parts.extend(telem_parts)
+    parts.append(f"backpressure={str(backpressure).lower()}")
+    parts.append(f"emergency={str(emergency).lower()}")
+    if wal_cap:
+        parts.append("wal_cap_exceeded=true")
+    if paused:
+        parts.append("ingestion_paused=true")
+    disk_crit = disk_pct is not None and disk_pct >= DISK_USAGE_FAIL_PCT
+    disk_warn = disk_pct is not None and disk_pct >= DISK_USAGE_WARN_PCT
+    comp_warn = comp_pending is not None and comp_pending >= compaction_warn_cap
+    if status in ("error", "unhealthy", "degraded", "fail") or ready is False or emergency or wal_cap or disk_crit:
+        return False, " ".join(parts)
+    if backpressure or paused:
+        return None, " ".join(parts) + " -> ingest pressure/paused"
+    if disk_warn or comp_warn:
+        reasons = []
+        if disk_warn:
+            reasons.append(f"disk>={DISK_USAGE_WARN_PCT:.0f}%")
+        if comp_warn:
+            reasons.append(f"compaction_pending>={compaction_warn_cap}")
+        return None, " ".join(parts) + " -> " + ", ".join(reasons)
+    return True, " ".join(parts)
+
+
+def resolve_jobs_ports(service: str, container: str, env: dict, run=docker) -> list[int]:
+    """Determine candidate JOBS_PORT values from container env, host .env, and service defaults."""
+    ports: list[int] = []
+
+    def add(raw: str | int | None) -> None:
+        if isinstance(raw, int):
+            p = raw
+        elif isinstance(raw, str) and raw.strip().isdigit():
+            p = int(raw.strip())
+        else:
+            return
+        if 1 <= p <= 65535 and p not in ports:
+            ports.append(p)
+
+    code, out = run(["inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container], timeout=10)
+    if code == 0 and out:
+        for line in out.splitlines():
+            if line.startswith("JOBS_PORT="):
+                add(line.split("=", 1)[1])
+                break
+    add(env.get("JOBS_PORT"))
+    add(os.environ.get("JOBS_PORT"))
+    if service == "nano-jobs":
+        add(3003)
+        add(3001)
+    else:
+        add(3001)
+        add(3003)
+    return ports
+
+
+def judge_nanostore_search(label: str, health_status: int | None, health_body: str,
+                           ready_status: int | None, ready_body: str) -> tuple[bool | None, str]:
+    """Judge nanosiem-search / nanosiem-agentlane /health + /ready."""
+    if health_status != 200:
+        err = " ".join(health_body.split())[:160]
+        return False, f"{label} /health -> {health_status if health_status is not None else err}"
+    if ready_status != 200:
+        err = " ".join(ready_body.split())[:160]
+        return False, f"{label} /health=200 but /ready -> {ready_status if ready_status is not None else err}"
+    h = _parse_json_dict(health_body) or {}
+    r = _parse_json_dict(ready_body) or {}
+    status = str(h.get("status") or "ok").lower()
+    ready = r.get("ready", True)
+    ocsf = h.get("nano_ocsf") if isinstance(h.get("nano_ocsf"), dict) else (
+        r.get("nano_ocsf") if isinstance(r.get("nano_ocsf"), dict) else {}
+    )
+    parts = [f"{label} status={status}", f"ready={str(bool(ready)).lower()}"]
+    pressure = ""
+    if ocsf:
+        if isinstance(ocsf.get("segments"), int):
+            parts.append(f"segments={ocsf['segments']}")
+        if isinstance(ocsf.get("total_rows"), int):
+            parts.append(f"rows={ocsf['total_rows']}")
+        if ocsf.get("pressure"):
+            pressure = str(ocsf["pressure"]).lower()
+            parts.append(f"pressure={pressure}")
+    if status in ("error", "unhealthy", "fail") or ready is False or pressure in ("emergency", "critical"):
+        return False, " ".join(parts)
+    if pressure in ("high", "backpressure", "warning"):
+        return None, " ".join(parts)
+    return True, " ".join(parts)
+
+
+def judge_simple_http_health(label: str, status: int | None, body: str) -> tuple[bool, str]:
+    """Judge simple /health endpoints (nanosiem-api, nanosiem-jobs)."""
+    if status != 200:
+        err = " ".join(body.split())[:160]
+        return False, f"{label} /health -> {status if status is not None else err}"
+    doc = _parse_json_dict(body)
+    if doc is not None:
+        st = str(doc.get("status") or "ok").lower()
+        ok = st not in ("error", "unhealthy", "fail", "down")
+        return ok, f"{label} /health -> 200 status={st}"
+    text = " ".join(body.split())[:60] or "ok"
+    return True, f"{label} /health -> 200 ({text})"
+
+
+def judge_nanostore_compactor(label: str, status: int | None, body: str) -> tuple[bool, str]:
+    """Judge nano-compactor /health (serves /health and /metrics only; no /readyz)."""
+    if status != 200:
+        err = " ".join(body.split())[:160]
+        return False, f"{label} /health -> {status if status is not None else err}"
+    doc = _parse_json_dict(body)
+    if doc is not None:
+        st = str(doc.get("status") or "ok").lower()
+        ok = st not in ("error", "unhealthy", "degraded", "fail", "down")
+        parts = [f"{label} /health -> 200 status={st}"]
+        if isinstance(doc.get("is_leader"), bool):
+            parts.append(f"leader={str(doc['is_leader']).lower()}")
+        if isinstance(doc.get("fencing_epoch"), int):
+            parts.append(f"epoch={doc['fencing_epoch']}")
+        return ok, " ".join(parts)
+    return judge_simple_http_health(label, status, body)
+
+
+def check_nanostore_postgres(role: dict, env: dict, *, no_docker: bool,
+                             postgres_addr: str | None, running: list[tuple[str, str]],
+                             run=docker, tcp_probe=tcp_reachable, project: str = "") -> None:
+    if not no_docker:
+        pg_ha = find_service_containers(("postgres-ha",), run=run, running=running, project=project)
+        if pg_ha:
+            postgres_ha(role, run)
+            return
+        pgs = find_service_containers(POSTGRES_SERVICES, run=run, running=running, project=project)
+        if pgs:
+            _, name = pgs[0]
+            code, out = run(["exec", name, "sh", "-c",
+                             'pg_isready -q -U "${POSTGRES_USER:-nanosiem}" -d "${POSTGRES_DB:-nanosiem}" || pg_isready -q'],
+                            timeout=10)
+            row("postgres", code == 0,
+                f"{name} pg_isready ok" if code == 0 else f"{name} pg_isready failed: {' '.join(out.split())[:140]}")
+            return
+    explicit = postgres_addr or os.environ.get("DATABASE_URL") or env.get("DATABASE_URL")
+    if not explicit and (os.environ.get("POSTGRES_HOST") or env.get("POSTGRES_HOST")):
+        h = os.environ.get("POSTGRES_HOST") or env.get("POSTGRES_HOST") or "127.0.0.1"
+        p = os.environ.get("POSTGRES_PORT") or env.get("POSTGRES_PORT") or "5432"
+        explicit = f"{h}:{p}"
+    target = parse_host_port(explicit or "127.0.0.1:5432", 5432)
+    if not target:
+        row("postgres", False, "invalid postgres address configuration")
+        return
+    ok, detail = tcp_probe(target[0], target[1])
+    if ok:
+        row("postgres", True, detail)
+    elif no_docker and not explicit:
+        row("postgres", None, f"{detail} (pass --postgres-addr or set DATABASE_URL if running on a custom port)")
+    else:
+        row("postgres", False, f"no running postgres container and {detail}" if not no_docker else detail)
+
+
+def check_nanostore_valkey(env: dict, *, no_docker: bool,
+                           redis_addr: str | None, running: list[tuple[str, str]],
+                           run=docker, tcp_probe=tcp_reachable, project: str = "") -> None:
+    if not no_docker:
+        vks = find_service_containers(VALKEY_SERVICES, run=run, running=running, project=project)
+        if vks:
+            svc, name = vks[0]
+            if svc == "valkey-ha":
+                cmd = ["exec", name, "valkey-cli", "--tls", "--insecure",
+                       "--cert", "/etc/nano/tls/server.crt", "--key", "/etc/nano/tls/server.key",
+                       "-p", "6379", "ping"]
+            else:
+                cmd = ["exec", name, "sh", "-c",
+                       'export REDISCLI_AUTH="${REDIS_PASSWORD:-${VALKEY_PASSWORD:-}}"; '
+                       'if command -v valkey-cli >/dev/null 2>&1; then valkey-cli ping 2>&1; '
+                       'elif command -v redis-cli >/dev/null 2>&1; then redis-cli ping 2>&1; '
+                       'else echo "neither valkey-cli nor redis-cli available"; exit 127; fi']
+            code, out = run(cmd, timeout=10)
+            reply = " ".join(out.split())
+            alive = "PONG" in reply or "NOAUTH" in reply
+            row("valkey", alive,
+                f"{name} ({svc}) -> PONG" if "PONG" in reply else (
+                    f"{name} ({svc}) responding (auth required)" if "NOAUTH" in reply
+                    else f"{name} ({svc}) ping failed (exit {code}): {reply[:140]}"))
+            return
+    explicit = (redis_addr or os.environ.get("REDIS_URL") or env.get("REDIS_URL")
+                or os.environ.get("VALKEY_URL") or env.get("VALKEY_URL"))
+    if not explicit and (os.environ.get("REDIS_HOST") or env.get("REDIS_HOST")):
+        h = os.environ.get("REDIS_HOST") or env.get("REDIS_HOST") or "127.0.0.1"
+        p = os.environ.get("REDIS_PORT") or env.get("REDIS_PORT") or "6379"
+        explicit = f"{h}:{p}"
+    target = parse_host_port(explicit or "127.0.0.1:6379", 6379)
+    if not target:
+        row("valkey", False, "invalid valkey/redis address configuration")
+        return
+    ok, detail = tcp_probe(target[0], target[1])
+    if ok:
+        row("valkey", True, detail)
+    elif no_docker and not explicit:
+        row("valkey", None, f"{detail} (pass --redis-addr or set REDIS_URL if running on a custom port)")
+    else:
+        row("valkey", False, f"no running valkey/redis container and {detail}" if not no_docker else detail)
+
+
+def check_nanostore(role: dict, env: dict, roles: set[str], *,
+                    no_docker: bool = False,
+                    endpoints: dict | None = None,
+                    postgres_addr: str | None = None,
+                    redis_addr: str | None = None,
+                    run=docker,
+                    http_get=url_http_get,
+                    tcp_probe=tcp_reachable) -> None:
+    """Run all nano/spool (nanostore) health checks without requiring ClickHouse/Keeper/Vector."""
+    eps = endpoints or {}
+    role_split = bool(roles)
+    project = _compose_project(role, env)
+    internal_token = _resolve_internal_control_token(role, env)
+    compaction_warn_cap = _compaction_backlog_warn_cap(env)
+    inplace = _is_inplace_nanostore(role, env)
+    running: list[tuple[str, str]] = []
+    engine_up = False
+    if not no_docker:
+        engine_up = docker_engine(run)
+        data_disk(run)
+        if engine_up:
+            running = list_running_services(run, project=project)
+            # Only check HAProxy gateways that actually exist on this host (never requires clickhouse-proxy).
+            gw_running = [svc for svc in GATEWAYS if find_service_containers((svc,), run=run, running=running, project=project)]
+            if gw_running:
+                gateways(role, run)
+            if find_service_containers(("app-internal-edge",), run=run, running=running, project=project):
+                internal_edge(role, role.get("NANO_PRIVATE_TLS") == "true", run)
+            # On in-place nanostore hosts, nanostore-edge forwards 8080/8088/4318 in vector-netns.
+            edges = find_service_containers(("nanostore-edge",), run=run, running=running, project=project)
+            if edges:
+                _, edge_name = edges[0]
+                code, out = run(
+                    ["inspect", "--format",
+                     "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+                     edge_name],
+                    timeout=10,
+                )
+                if code == 0 and out.strip():
+                    st_parts = out.strip().split()
+                    st_state = st_parts[0].lower()
+                    st_health = st_parts[1].lower() if len(st_parts) > 1 else "none"
+                    if st_state != "running" or st_health == "unhealthy":
+                        row("nanostore-edge", False, f"{edge_name} state={st_state} health={st_health}")
+                    elif st_health == "starting":
+                        row("nanostore-edge", None, f"{edge_name} state={st_state} health=starting")
+                    else:
+                        suffix = f" health={st_health}" if st_health not in ("none", "") else ""
+                        row("nanostore-edge", True, f"{edge_name} state={st_state}{suffix}")
+                else:
+                    row("nanostore-edge", True, f"{edge_name} running")
+            elif inplace:
+                row("nanostore-edge", False,
+                    "in-place nanostore host but no running nanostore-edge container "
+                    "(ingest ports 8080/8088/4318 unavailable)")
+
+    def want(role_names: tuple[str, ...], explicit_key: str = "") -> bool:
+        if explicit_key and eps.get(explicit_key):
+            return True
+        if not role_split:
+            return True
+        return bool(roles.intersection(role_names))
+
+    # 1. Postgres & Valkey/Redis
+    if want(("postgres",)):
+        check_nanostore_postgres(role, env, no_docker=no_docker or not engine_up,
+                                 postgres_addr=postgres_addr, running=running, run=run,
+                                 tcp_probe=tcp_probe, project=project)
+    if want(("postgres", "valkey", "redis")):
+        check_nanostore_valkey(env, no_docker=no_docker or not engine_up,
+                               redis_addr=redis_addr, running=running, run=run,
+                               tcp_probe=tcp_probe, project=project)
+
+    # 2. nano-ingest (:18080/health & /readyz)
+    ingest_health_docs: list[dict] = []
+    if want(("ingest", "nanostore"), "ingest_url"):
+        ingest_url = eps.get("ingest_url") or (
+            os.environ.get("NANO_OCSF_INGEST_URL") or env.get("NANO_OCSF_INGEST_URL") if no_docker else ""
+        )
+        if eps.get("ingest_url"):
+            urls = [u.strip() for u in eps["ingest_url"].split(",") if u.strip()]
+            for idx, url in enumerate(urls, 1):
+                h_st, h_body = _http_get_maybe_auth(http_get, url, "/health", internal_token)
+                r_st, r_body = http_get(url, "/readyz")
+                parsed_h = _parse_json_dict(h_body)
+                if parsed_h is not None:
+                    ingest_health_docs.append(parsed_h)
+                ok, detail = judge_nanostore_ingest(
+                    sanitize_url_display(url), h_st, h_body, r_st, r_body,
+                    compaction_warn_cap=compaction_warn_cap,
+                )
+                check_name = "nano-ingest" if len(urls) == 1 else f"ingest:{idx}"
+                row(check_name, ok, detail)
+        elif not no_docker and engine_up:
+            ingests = find_service_containers(
+                NANOSTORE_INGEST_SERVICES, run=run,
+                prefixes=("nano-ocsf-ingest", "nano-ingest", "nanosiem-ingest"),
+                running=running, project=project,
+            )
+            if not ingests:
+                row("nano-ingest", False, "no running nano-ingest container found")
+            else:
+                for svc, name in ingests:
+                    h_st, h_body = container_http_get(
+                        name, 18080, "/health", use_internal_tls=True,
+                        use_internal_auth=True, auth_token=internal_token, run=run,
+                    )
+                    r_st, r_body = container_http_get(name, 18080, "/readyz", use_internal_tls=True, run=run)
+                    parsed_h = _parse_json_dict(h_body)
+                    if parsed_h is not None:
+                        ingest_health_docs.append(parsed_h)
+                    ok, detail = judge_nanostore_ingest(
+                        name, h_st, h_body, r_st, r_body,
+                        compaction_warn_cap=compaction_warn_cap,
+                    )
+                    check_name = "nano-ingest" if len(ingests) == 1 else f"ingest:{svc}"[:14]
+                    row(check_name, ok, detail)
+        else:
+            target_url = ingest_url or "http://127.0.0.1:18080"
+            h_st, h_body = _http_get_maybe_auth(http_get, target_url, "/health", internal_token)
+            r_st, r_body = http_get(target_url, "/readyz")
+            parsed_h = _parse_json_dict(h_body)
+            if parsed_h is not None:
+                ingest_health_docs.append(parsed_h)
+            ok, detail = judge_nanostore_ingest(
+                sanitize_url_display(target_url), h_st, h_body, r_st, r_body,
+                compaction_warn_cap=compaction_warn_cap,
+            )
+            row("nano-ingest", ok, detail)
+
+    # 3. nanosiem-search (:3002/health & /ready)
+    if want(("app", "search"), "search_url"):
+        if eps.get("search_url"):
+            h_st, h_body = http_get(eps["search_url"], "/health")
+            r_st, r_body = http_get(eps["search_url"], "/ready")
+            ok, detail = judge_nanostore_search(sanitize_url_display(eps["search_url"]), h_st, h_body, r_st, r_body)
+            row("nanosiem-search", ok, detail)
+        elif not no_docker and engine_up:
+            searches = find_service_containers(NANOSTORE_SEARCH_SERVICES, run=run, running=running, project=project)
+            if not searches:
+                row("nanosiem-search", False, "no running nanosiem-search container found")
+            else:
+                _, name = searches[0]
+                h_st, h_body = container_http_get(name, 3002, "/health", run=run)
+                r_st, r_body = container_http_get(name, 3002, "/ready", run=run)
+                ok, detail = judge_nanostore_search(name, h_st, h_body, r_st, r_body)
+                row("nanosiem-search", ok, detail)
+        else:
+            target_url = "http://127.0.0.1:3002"
+            h_st, h_body = http_get(target_url, "/health")
+            r_st, r_body = http_get(target_url, "/ready")
+            ok, detail = judge_nanostore_search(sanitize_url_display(target_url), h_st, h_body, r_st, r_body)
+            row("nanosiem-search", ok, detail)
+
+    # 4. nanosiem-api (:3000/health)
+    if want(("app",), "api_url"):
+        if eps.get("api_url"):
+            st, body = http_get(eps["api_url"], "/health")
+            ok, detail = judge_simple_http_health(sanitize_url_display(eps["api_url"]), st, body)
+            row("nanosiem-api", ok, detail)
+        elif not no_docker and engine_up:
+            apis = find_service_containers(NANOSTORE_API_SERVICES, run=run, running=running, project=project)
+            if not apis:
+                row("nanosiem-api", False, "no running nanosiem-api container found")
+            else:
+                _, name = apis[0]
+                st, body = container_http_get(name, 3000, "/health", run=run)
+                ok, detail = judge_simple_http_health(name, st, body)
+                row("nanosiem-api", ok, detail)
+        else:
+            target_url = "http://127.0.0.1:3000"
+            st, body = http_get(target_url, "/health")
+            ok, detail = judge_simple_http_health(sanitize_url_display(target_url), st, body)
+            row("nanosiem-api", ok, detail)
+
+    # 5. nanosiem-jobs (JOBS_PORT: 3003 on in-place nano-jobs, 3001 on greenfield nanosiem-jobs)
+    if want(("app",), "jobs_url"):
+        if eps.get("jobs_url"):
+            st, body = http_get(eps["jobs_url"], "/health")
+            ok, detail = judge_simple_http_health(sanitize_url_display(eps["jobs_url"]), st, body)
+            row("nanosiem-jobs", ok, detail)
+        elif not no_docker and engine_up:
+            jobs = find_service_containers(NANOSTORE_JOBS_SERVICES, run=run, running=running, project=project)
+            if not jobs:
+                row("nanosiem-jobs", False, "no running nanosiem-jobs container found")
+            else:
+                svc, name = jobs[0]
+                st, body = None, ""
+                for jobs_port in resolve_jobs_ports(svc, name, env, run=run):
+                    st, body = container_http_get(name, jobs_port, "/health", run=run)
+                    if st is not None:
+                        break
+                ok, detail = judge_simple_http_health(name, st, body)
+                row("nanosiem-jobs", ok, detail)
+        else:
+            raw_port = (env.get("JOBS_PORT") or os.environ.get("JOBS_PORT") or "").strip()
+            candidate_ports: list[int] = []
+            if raw_port.isdigit() and 1 <= int(raw_port) <= 65535:
+                candidate_ports.append(int(raw_port))
+            for fallback_p in ((3003, 3001) if inplace else (3001, 3003)):
+                if fallback_p not in candidate_ports:
+                    candidate_ports.append(fallback_p)
+            st, body = None, ""
+            chosen_url = f"http://127.0.0.1:{candidate_ports[0]}"
+            for jobs_port in candidate_ports:
+                chosen_url = f"http://127.0.0.1:{jobs_port}"
+                st, body = http_get(chosen_url, "/health")
+                if st is not None:
+                    break
+            ok, detail = judge_simple_http_health(sanitize_url_display(chosen_url), st, body)
+            row("nanosiem-jobs", ok, detail)
+
+    # 6. Optional nano-compactor (/health only; port 8080 in Compose, fallback 8081/18081/18080; embedded in single-VM)
+    compactors = find_service_containers(NANOSTORE_COMPACTOR_SERVICES, run=run, running=running, project=project) if (not no_docker and engine_up) else []
+    if eps.get("compactor_url"):
+        h_st, h_body = http_get(eps["compactor_url"], "/health")
+        ok, detail = judge_nanostore_compactor(sanitize_url_display(eps["compactor_url"]), h_st, h_body)
+        row("nano-compactor", ok, detail)
+    elif compactors:
+        _, name = compactors[0]
+        h_st, h_body = None, ""
+        for comp_port in (8080, 8081, 18081, 18080):
+            h_st, h_body = container_http_get(name, comp_port, "/health", use_internal_tls=True, run=run)
+            if h_st is not None:
+                break
+        ok, detail = judge_nanostore_compactor(name, h_st, h_body)
+        row("nano-compactor", ok, detail)
+    elif "compactor" in roles:
+        row("nano-compactor", False, "compactor role configured but no running nano-compactor container found")
+    elif not role_split:
+        telem_docs = [
+            d for d in ingest_health_docs
+            if any(isinstance(d.get(k), int) and not isinstance(d.get(k), bool)
+                   for k in ("compaction_pending_segments", "active_segments_total", "l0_segments", "l1_segments", "l2_segments"))
+        ]
+        if telem_docs:
+            def _pending_key(doc: dict) -> int:
+                val = doc.get("compaction_pending_segments")
+                return val if isinstance(val, int) and not isinstance(val, bool) else -1
+
+            worst_doc = max(telem_docs, key=_pending_key)
+            max_pending_val = _pending_key(worst_doc)
+            max_pending = max_pending_val if max_pending_val >= 0 else None
+            telem_bits, _, _ = _format_spool_telemetry(worst_doc)
+            comp_bits = [b for b in telem_bits if not b.startswith("disk=")]
+            summary = ", ".join(comp_bits) if comp_bits else "telemetry reported"
+            if max_pending is not None and max_pending >= compaction_warn_cap:
+                row("nano-compactor", None,
+                    f"embedded in single-vm ingest ({summary}) -> compaction backlog >= {compaction_warn_cap}")
+            else:
+                row("nano-compactor", True, f"embedded in single-vm ingest ({summary})")
+        else:
+            row("nano-compactor", True, "embedded in single-vm ingest (dedicated compactor not configured)")
+
+    # 7. Optional nanosiem-agentlane (:3003/health & /ready)
+    agentlanes = find_service_containers(NANOSTORE_AGENTLANE_SERVICES, run=run, running=running, project=project) if (not no_docker and engine_up) else []
+    if eps.get("agentlane_url"):
+        h_st, h_body = http_get(eps["agentlane_url"], "/health")
+        r_st, r_body = http_get(eps["agentlane_url"], "/ready")
+        ok, detail = judge_nanostore_search(sanitize_url_display(eps["agentlane_url"]), h_st, h_body, r_st, r_body)
+        row("agentlane", ok, detail)
+    elif agentlanes:
+        _, name = agentlanes[0]
+        h_st, h_body = container_http_get(name, 3003, "/health", run=run)
+        r_st, r_body = container_http_get(name, 3003, "/ready", run=run)
+        ok, detail = judge_nanostore_search(name, h_st, h_body, r_st, r_body)
+        row("agentlane", ok, detail)
+    elif "agentlane" in roles:
+        row("agentlane", False, "agentlane role configured but no running nanosiem-agentlane container found")
+
+
+def main(argv: list[str] | None = None, run=None, http_get=url_http_get, tcp_probe=tcp_reachable) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--install-dir", default="~/nano")
+    ap.add_argument("--engine", default="auto", choices=["auto", "clickhouse", "nanostore", "spool"],
+                    help="Storage engine (default: auto-detect from .env / containers / URL flags)")
+    ap.add_argument("--no-docker", action="store_true",
+                    help="Probe nano/spool HTTP/TCP endpoints directly without requiring Docker")
+    ap.add_argument("--ingest-url", help="Override nano-ingest HTTP base URL (e.g. http://127.0.0.1:18080)")
+    ap.add_argument("--search-url", help="Override nanosiem-search HTTP base URL (e.g. http://127.0.0.1:3002)")
+    ap.add_argument("--api-url", help="Override nanosiem-api HTTP base URL (e.g. http://127.0.0.1:3000)")
+    ap.add_argument("--jobs-url", help="Override nanosiem-jobs HTTP base URL (e.g. http://127.0.0.1:3001)")
+    ap.add_argument("--compactor-url", help="Override dedicated nano-compactor HTTP base URL")
+    ap.add_argument("--agentlane-url", help="Override dedicated nanosiem-agentlane HTTP base URL")
+    ap.add_argument("--postgres-addr", help="Override Postgres host:port or URL for --no-docker TCP check")
+    ap.add_argument("--redis-addr", help="Override Valkey/Redis host:port or URL for --no-docker TCP check")
     a = ap.parse_args(argv)
     run = run or docker
     d = os.path.expanduser(a.install_dir)
     role_path = os.path.join(d, ".nano-role.env")
+    role = read_env_optional(role_path)
+    env = read_env_optional(os.path.join(d, ".env"))
+    endpoints = {
+        "ingest_url": a.ingest_url,
+        "search_url": a.search_url,
+        "api_url": a.api_url,
+        "jobs_url": a.jobs_url,
+        "compactor_url": a.compactor_url,
+        "agentlane_url": a.agentlane_url,
+    }
+    url_mode = a.no_docker or any(endpoints.values())
+    engine = detect_storage_engine(a.engine, role, env, url_mode=url_mode,
+                                   running=[] if a.no_docker else None, run=run)
+
+    if engine == "nanostore":
+        roles = {r.strip() for r in role.get("NANO_ROLE_PROFILES", "").split(",") if r.strip()}
+        host_label = role.get("NANO_HOST_NAME") or socket.gethostname()
+        mode = "local" if a.no_docker else ("role-split" if roles else "compose")
+        print(f"HOST {host_label} engine=nanostore mode={mode} roles={','.join(sorted(roles)) or 'all'}")
+        check_nanostore(role, env, roles, no_docker=a.no_docker, endpoints=endpoints,
+                        postgres_addr=a.postgres_addr, redis_addr=a.redis_addr,
+                        run=run, http_get=http_get, tcp_probe=tcp_probe)
+        verdict = "FAIL" if FAILS else ("INCONCLUSIVE" if INCONCLUSIVE else "PASS")
+        print(f"CLUSTER-HEALTH {verdict} failed={len(FAILS)} inconclusive={len(INCONCLUSIVE)}")
+        return 1 if FAILS else (3 if INCONCLUSIVE else 0)
+
     if not os.path.isfile(role_path):
         print(f"{role_path} not found: not a role-split host (single node: use smoke-test.py)", file=sys.stderr)
         return 2
-    role = read_env(role_path)
-    env = read_env(os.path.join(d, ".env"))
     roles = set(role.get("NANO_ROLE_PROFILES", "").split(","))
     tls = role.get("NANO_PRIVATE_TLS") == "true"
     print(f"HOST {role.get('NANO_HOST_NAME')} roles={','.join(sorted(roles))} private_tls={tls}")

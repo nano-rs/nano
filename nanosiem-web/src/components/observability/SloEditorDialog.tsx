@@ -99,7 +99,7 @@ export function SloEditorDialog({ open, onOpenChange, slo, onSubmit }: SloEditor
   const isLatency = form.sli_kind === 'latency';
 
   const targetValid = Number.isFinite(targetNum) && targetNum > 0 && targetNum < 100;
-  const windowValid = Number.isInteger(windowNum) && windowNum >= 1 && windowNum <= 90;
+  const windowValid = Number.isInteger(windowNum) && windowNum >= 1 && windowNum <= 30;
   const latencyValid = !isLatency || (Number.isFinite(latencyNum) && latencyNum > 0);
   const valid =
     form.name.trim().length > 0 &&
@@ -215,11 +215,14 @@ export function SloEditorDialog({ open, onOpenChange, slo, onSubmit }: SloEditor
                 inputMode="numeric"
                 step="1"
                 min={1}
-                max={90}
+                max={30}
                 value={form.windowDays}
                 onChange={(e) => set('windowDays', e.target.value)}
                 className="font-mono tabular-nums"
               />
+              {form.windowDays.length > 0 && !windowValid && (
+                <span className="text-[10px] text-danger">1–30 days.</span>
+              )}
             </div>
             {isLatency && (
               <div className="flex flex-col gap-1.5">

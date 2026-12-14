@@ -1,0 +1,26 @@
+{
+  "id": "quest_change_auditor_emc",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Quest Change Auditor for EMC",
+  "description": "Google SecOps [QUEST_CHANGE_AUDITOR_EMC] (JSON) — Quest Change Auditor for EMC Isilon / PowerScale audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1001,
+    3001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"EventID\":84100,\"EventTimeUtc\":\"2026-11-15T21:00:05.042Z\",\"EventClass\":\"EMC File Share Permission Changed\",\"Facility\":\"FileSystem\",\"Severity\":\"High\",\"Who\":\"CORP\\\\a.morgan\",\"OriginatingWorkstation\":\"WKSTN-IT-01\",\"OriginatingIP\":\"10.12.4.15\",\"Where\":\"isilon-prod01.corp.internal\",\"What\":\"EMC File Share Permission Changed\",\"ObjectPath\":\"/ifs/corp/finance/q4\",\"BeforeValue\":\"ReadOnly\",\"AfterValue\":\"FullControl\",\"Result\":\"Success\"}",
+    "{\"EventID\":84101,\"EventTimeUtc\":\"2026-11-16T21:11:18.179Z\",\"EventClass\":\"EMC Export Created\",\"Facility\":\"NFS\",\"Severity\":\"Medium\",\"Who\":\"CORP\\\\b.patel\",\"OriginatingWorkstation\":\"WKSTN-IT-02\",\"OriginatingIP\":\"10.12.4.28\",\"Where\":\"isilon-prod01.corp.internal\",\"What\":\"EMC Export Created\",\"ObjectPath\":\"/ifs/corp/engineering/builds\",\"BeforeValue\":\"None\",\"AfterValue\":\"10.22.0.0/16\",\"Result\":\"Success\"}",
+    "{\"EventID\":84102,\"EventTimeUtc\":\"2026-11-17T21:22:31.316Z\",\"EventClass\":\"EMC Quota Modified\",\"Facility\":\"Storage\",\"Severity\":\"Low\",\"Who\":\"CORP\\\\c.rivera\",\"OriginatingWorkstation\":\"WKSTN-IT-03\",\"OriginatingIP\":\"10.15.8.21\",\"Where\":\"isilon-prod01.corp.internal\",\"What\":\"EMC Quota Modified\",\"ObjectPath\":\"/ifs/corp/home\",\"BeforeValue\":\"50GB\",\"AfterValue\":\"100GB\",\"Result\":\"Success\"}",
+    "{\"EventID\":84103,\"EventTimeUtc\":\"2026-11-18T21:33:44.453Z\",\"EventClass\":\"EMC SMB Share Deleted\",\"Facility\":\"SMB\",\"Severity\":\"High\",\"Who\":\"CORP\\\\d.kim\",\"OriginatingWorkstation\":\"WKSTN-IT-04\",\"OriginatingIP\":\"10.18.2.44\",\"Where\":\"isilon-prod01.corp.internal\",\"What\":\"EMC SMB Share Deleted\",\"ObjectPath\":\"/ifs/corp/legacy_drop\",\"BeforeValue\":\"Active\",\"AfterValue\":\"Deleted\",\"Result\":\"Success\"}",
+    "{\"EventID\":84104,\"EventTimeUtc\":\"2026-11-19T21:44:57.590Z\",\"EventClass\":\"EMC ACL Owner Changed\",\"Facility\":\"FileSystem\",\"Severity\":\"High\",\"Who\":\"CORP\\\\e.vance\",\"OriginatingWorkstation\":\"WKSTN-IT-05\",\"OriginatingIP\":\"10.22.5.14\",\"Where\":\"isilon-prod01.corp.internal\",\"What\":\"EMC ACL Owner Changed\",\"ObjectPath\":\"/ifs/corp/hr/compensation\",\"BeforeValue\":\"CORP\\\\hr_admin\",\"AfterValue\":\"CORP\\\\e.vance\",\"Result\":\"Success\"}",
+    "{\"EventID\":84105,\"EventTimeUtc\":\"2026-11-15T21:55:11.727Z\",\"EventClass\":\"EMC Audit Policy Modified\",\"Facility\":\"Security\",\"Severity\":\"Critical\",\"Who\":\"CORP\\\\f.okonkwo\",\"OriginatingWorkstation\":\"WKSTN-IT-06\",\"OriginatingIP\":\"10.28.4.19\",\"Where\":\"isilon-prod01.corp.internal\",\"What\":\"EMC Audit Policy Modified\",\"ObjectPath\":\"/ifs/system/audit\",\"BeforeValue\":\"Enabled\",\"AfterValue\":\"Modified\",\"Result\":\"Success\"}",
+    "{\"EventID\":84106,\"EventTimeUtc\":\"2026-11-16T21:07:24.864Z\",\"EventClass\":\"EMC File Renamed\",\"Facility\":\"FileSystem\",\"Severity\":\"Low\",\"Who\":\"CORP\\\\g.chen\",\"OriginatingWorkstation\":\"WKSTN-IT-07\",\"OriginatingIP\":\"10.30.1.22\",\"Where\":\"isilon-prod01.corp.internal\",\"What\":\"EMC File Renamed\",\"ObjectPath\":\"/ifs/corp/legal/draft.docx\",\"BeforeValue\":\"draft.docx\",\"AfterValue\":\"final_signed.docx\",\"Result\":\"Success\"}"
+  ]
+}

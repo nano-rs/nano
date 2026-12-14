@@ -1,0 +1,23 @@
+{
+  "id": "epic_systems_ehr_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "EPIC Systems",
+  "description": "Google SecOps [EPIC] (LEEF) — Epic Systems EHR Chronicles audit trail LEEF 1.0 (synthetic zero-PHI IDs)",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "LEEF:1.0|Epic Systems|Epic|2026.1|CHART_ACCESS|devTime=2026-11-28T14:22:01Z\tusrName=dr_alice\tsrc=10.20.12.15\tworkstation=CLINIC-WS-04\tmodule=Hyperspace\taction=VIEW_RECORD\tresource=SYNTH_REC_0001\tdepartment=CARDIOLOGY\tresult=SUCCESS\tsev=3",
+    "LEEF:1.0|Epic Systems|Epic|2026.1|BREAK_THE_GLASS|devTime=2026-11-28T14:22:07Z\tusrName=rn_bob\tsrc=10.20.12.22\tworkstation=ER-WS-09\tmodule=Hyperspace\taction=EMERGENCY_OVERRIDE\tresource=SYNTH_REC_0002\tdepartment=EMERGENCY\tresult=SUCCESS\tsev=7",
+    "LEEF:1.0|Epic Systems|Epic|2026.1|REPORT_EXPORT|devTime=2026-11-28T14:22:13Z\tusrName=analyst_eve\tsrc=10.20.12.41\tworkstation=ADMIN-WS-12\tmodule=ReportingWorkbench\taction=EXPORT_CSV\tresource=SYNTH_RPT_4410\tdepartment=BILLING\tresult=DENIED\tsev=8",
+    "LEEF:1.0|Epic Systems|Epic|2026.1|ORDER_SIGN|devTime=2026-11-28T14:22:19Z\tusrName=dr_carol\tsrc=10.20.12.18\tworkstation=CLINIC-WS-07\tmodule=Hyperspace\taction=MODIFY_ORDER\tresource=SYNTH_ORD_8821\tdepartment=ONCOLOGY\tresult=SUCCESS\tsev=3",
+    "LEEF:1.0|Epic Systems|Epic|2026.1|USER_SECURITY_MOD|devTime=2026-11-28T14:22:25Z\tusrName=epic_adm_dave\tsrc=10.20.0.42\tworkstation=JUMP-02\tmodule=Text\taction=GRANT_ROLE\tresource=EMP_ROLE_ADMIN\tdepartment=IT_SEC\tresult=SUCCESS\tsev=6",
+    "LEEF:1.0|Epic Systems|Epic|2026.1|LOGIN_FAILURE|devTime=2026-11-28T14:22:31Z\tusrName=dr_frank\tsrc=10.20.12.30\tworkstation=CLINIC-WS-11\tmodule=Haiku\taction=LOGIN\tresource=HYPERSPACE_PROD\tdepartment=RADIOLOGY\tresult=FAILURE\tsev=5",
+    "LEEF:1.0|Epic Systems|Epic|2026.1|PRINT_RECORD|devTime=2026-11-28T14:22:38Z\tusrName=rn_grace\tsrc=10.20.12.32\tworkstation=NURSE-WS-03\tmodule=Hyperspace\taction=PRINT\tresource=SYNTH_REC_0007\tdepartment=PEDIATRICS\tresult=SUCCESS\tsev=4"
+  ]
+}

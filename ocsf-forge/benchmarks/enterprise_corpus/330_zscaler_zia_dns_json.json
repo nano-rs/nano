@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_zia_dns_json",
+  "category": "proxies_waf_sase",
+  "vendor": "Zscaler ZIA DNS",
+  "description": "Enterprise proxies waf sase telemetry (JSON) for Zscaler ZIA DNS [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "{\"datetime\":\"2026-11-28 14:22:01\",\"user\":\"alice@corp.example.com\",\"department\":\"Engineering\",\"location\":\"HQ-East\",\"reqaction\":\"Allow\",\"resaction\":\"Allow\",\"reqrulelabel\":\"Default-DNS-Allow\",\"dns_req\":\"api.example.com\",\"dns_reqtype\":\"A\",\"dns_resp\":\"198.51.100.44\",\"dns_resptype\":\"A\",\"cip\":\"10.20.1.15\",\"sip\":\"192.0.2.53\",\"sport\":53011,\"dport\":53,\"protocol\":\"UDP\",\"durationms\":14,\"category\":\"Information Technology\",\"threatname\":\"None\"}",
+    "{\"datetime\":\"2026-11-28 14:22:05\",\"user\":\"eve@corp.example.com\",\"department\":\"Marketing\",\"location\":\"HQ-East\",\"reqaction\":\"Block\",\"resaction\":\"Block\",\"reqrulelabel\":\"Block-C2-DNS\",\"dns_req\":\"c2.example.net\",\"dns_reqtype\":\"A\",\"dns_resp\":\"0.0.0.0\",\"dns_resptype\":\"NXDOMAIN\",\"cip\":\"10.20.8.41\",\"sip\":\"192.0.2.53\",\"sport\":53099,\"dport\":53,\"protocol\":\"UDP\",\"durationms\":2,\"category\":\"Command and Control\",\"threatname\":\"CobaltStrike.C2\"}",
+    "{\"datetime\":\"2026-11-28 14:22:10\",\"user\":\"bob@corp.example.com\",\"department\":\"Finance\",\"location\":\"Branch-West\",\"reqaction\":\"Block\",\"resaction\":\"Block\",\"reqrulelabel\":\"Block-Phish-DNS\",\"dns_req\":\"phish.example.org\",\"dns_reqtype\":\"A\",\"dns_resp\":\"0.0.0.0\",\"dns_resptype\":\"REFUSED\",\"cip\":\"10.20.1.16\",\"sip\":\"192.0.2.53\",\"sport\":53120,\"dport\":53,\"protocol\":\"UDP\",\"durationms\":1,\"category\":\"Phishing\",\"threatname\":\"Phishing.Generic\"}",
+    "{\"datetime\":\"2026-11-28 14:22:15\",\"user\":\"charlie@corp.example.com\",\"department\":\"Engineering\",\"location\":\"HQ-East\",\"reqaction\":\"Allow\",\"resaction\":\"Allow\",\"reqrulelabel\":\"Default-DNS-Allow\",\"dns_req\":\"cdn.example.org\",\"dns_reqtype\":\"AAAA\",\"dns_resp\":\"2001:db8::10\",\"dns_resptype\":\"AAAA\",\"cip\":\"10.20.1.18\",\"sip\":\"192.0.2.53\",\"sport\":53144,\"dport\":53,\"protocol\":\"UDP\",\"durationms\":18,\"category\":\"Content Delivery\",\"threatname\":\"None\"}",
+    "{\"datetime\":\"2026-11-28 14:22:20\",\"user\":\"dave@corp.example.com\",\"department\":\"Sales\",\"location\":\"RoadWarrior\",\"reqaction\":\"Allow\",\"resaction\":\"Allow\",\"reqrulelabel\":\"Default-DNS-Allow\",\"dns_req\":\"_dmarc.example.com\",\"dns_reqtype\":\"TXT\",\"dns_resp\":\"v=DMARC1; p=reject\",\"dns_resptype\":\"TXT\",\"cip\":\"10.20.2.25\",\"sip\":\"192.0.2.53\",\"sport\":53180,\"dport\":53,\"protocol\":\"UDP\",\"durationms\":22,\"category\":\"Business\",\"threatname\":\"None\"}",
+    "{\"datetime\":\"2026-11-28 14:22:25\",\"user\":\"eve@corp.example.com\",\"department\":\"Marketing\",\"location\":\"HQ-East\",\"reqaction\":\"Block\",\"resaction\":\"Block\",\"reqrulelabel\":\"Block-DNS-Tunnel\",\"dns_req\":\"4a6b7c8d9e0f.tunnel.example.net\",\"dns_reqtype\":\"TXT\",\"dns_resp\":\"0.0.0.0\",\"dns_resptype\":\"REFUSED\",\"cip\":\"10.20.8.41\",\"sip\":\"192.0.2.53\",\"sport\":53201,\"dport\":53,\"protocol\":\"UDP\",\"durationms\":3,\"category\":\"Malware\",\"threatname\":\"DNS.Tunneling\"}",
+    "{\"datetime\":\"2026-11-28 14:22:30\",\"user\":\"frank@corp.example.com\",\"department\":\"Legal\",\"location\":\"HQ-East\",\"reqaction\":\"Allow\",\"resaction\":\"Allow\",\"reqrulelabel\":\"Default-DNS-Allow\",\"dns_req\":\"mail.example.com\",\"dns_reqtype\":\"MX\",\"dns_resp\":\"10 mx1.example.com.\",\"dns_resptype\":\"MX\",\"cip\":\"10.20.1.40\",\"sip\":\"192.0.2.53\",\"sport\":53220,\"dport\":53,\"protocol\":\"TCP\",\"durationms\":11,\"category\":\"Business\",\"threatname\":\"None\"}"
+  ]
+}

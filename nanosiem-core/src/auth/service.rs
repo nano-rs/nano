@@ -491,18 +491,27 @@ impl AuthService {
         ip_address: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<MfaCompletion, AuthError> {
-        // Validate the challenge token
+        // Validate the challenge token (async so Redis/Valkey single-use revocations are enforced
+        // across replicas — Carbon-21 P1-3).
         let claims = self
             .token_service
-            .validate_mfa_challenge_token(challenge_token)
+            .validate_mfa_challenge_token_async(challenge_token)
+            .await
             .map_err(|_| AuthError::InvalidToken)?;
         let user_id = claims.sub;
 
         // Get the user
         let user = self.user_repo.get_user_by_id(user_id).await?;
 
-        if !user.mfa_enabled {
+        // Carbon-21 P1-4: reject disabled/locked accounts and challenges issued before a
+        // password reset or forced token invalidation (`tokens_valid_from`).
+        if !user.mfa_enabled || user.status != "active" {
             return Err(AuthError::InvalidToken);
+        }
+        if let Some(valid_from) = self.user_repo.tokens_valid_from(user.id).await? {
+            if claims.iat < valid_from.timestamp() {
+                return Err(AuthError::InvalidToken);
+            }
         }
 
         // Decrypt the TOTP secret

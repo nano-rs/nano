@@ -73,10 +73,16 @@ impl<S: Sync> axum::extract::FromRequestParts<S> for AcceptAsync {
 /// behind it. The `| ai` call is bounded in the search service instead
 /// (`ai_pipe_guard`), so the interactive request finishes on its own. A query
 /// that does not parse keeps the hand-off (the search fails fast either way).
+#[cfg(test)]
 pub(crate) fn handoff_eligible(query: &str) -> bool {
-    match nanosiem_core::query::parse_query(query) {
-        Ok(parsed) => nanosiem_core::search::query_processing::extract_ai_command(&parsed).is_none(),
-        Err(_) => true,
+    handoff_eligible_parsed(nanosiem_core::query::parse_query(query).ok().as_ref())
+}
+
+/// Like [`handoff_eligible`] using a pre-parsed nPL AST (`CP-12`).
+pub(crate) fn handoff_eligible_parsed(parsed: Option<&nanosiem_core::query::Query>) -> bool {
+    match parsed {
+        Some(ast) => nanosiem_core::search::query_processing::extract_ai_command(ast).is_none(),
+        None => true,
     }
 }
 
@@ -109,24 +115,97 @@ pub(crate) async fn submit_job(
     // NAN-5612: every job submission (POST /api/search async, the jobs route,
     // a hand-off) passes here; dataset=signals also needs detections:view.
     super::require_dataset_access(auth, request.dataset.as_deref(), &request.query)?;
+    // NAN-5437: enforce AI command policy before queuing a background job.
+    {
+        let limits = state.search.query_limits();
+        let allowed = limits.read().await.ai_allowed_commands().to_vec();
+        nanosiem_core::search::ai_command_policy::enforce_text(
+            &request.query,
+            &allowed,
+            "submit_search_job",
+        )?;
+    }
+    let mut sanitized_request = request.clone();
+    if sanitized_request
+        .priority
+        .as_deref()
+        .is_some_and(crate::nano_ocsf::lanes::is_priority0_priority)
+    {
+        sanitized_request.priority = None;
+    }
+    if let Some(ref nano) = state.nano_ocsf {
+        return nano
+            .background_jobs()
+            .submit(
+                std::sync::Arc::clone(nano),
+                &sanitized_request,
+                auth.claims.sub,
+                auth.explicit_tenant_id(),
+                scope,
+                origin,
+            )
+            .await;
+    }
     state
         .background_jobs
-        .submit(request, auth.claims.sub, scope, origin)
+        .submit(&sanitized_request, auth.claims.sub, scope, origin)
         .await
         .map_err(SearchError::from)
 }
 
 /// Load a durable job the caller may READ: `search:execute` (checked by the
-/// caller first), ownership unless `settings:system`, and the NAN-2096
-/// source-scope re-check against the job's stamp. Every refusal is the same
-/// 404 a missing job returns, so this is not an existence oracle.
+/// caller first), ownership unless `settings:system` (or a team-wide settled
+/// reusable job in the same `(tenant_id, ScopeSet)` on `nano_ocsf`), and the
+/// NAN-2096 source-scope re-check against the job's stamp. Every refusal is
+/// the same 404 a missing job returns, so this is not an existence oracle.
 pub(crate) async fn load_readable_job(
     state: &SearchState,
     auth: &crate::AuthContext,
     public_id: &str,
 ) -> Result<DurableSearchJob, SearchError> {
+    let scope = super::search::effective_scope(auth);
+    if let Some(ref nano) = state.nano_ocsf {
+        let id = decode_job_id(public_id).ok_or_else(|| not_found(public_id))?;
+        let is_admin = auth.claims.has_permission(permissions::SETTINGS_SYSTEM);
+        let expected_tenant = auth
+            .explicit_tenant_id()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| nano.tenant_filter().map(str::to_string));
+        let (job, job_tenant) = nano
+            .background_jobs()
+            .get_with_tenant_async(id)
+            .await
+            .ok_or_else(|| not_found(public_id))?;
+        if job_tenant != expected_tenant {
+            return Err(not_found(public_id));
+        }
+        let owner_or_admin = is_admin || job.owner_user_id == auth.claims.sub;
+        let team_settled_ok = !owner_or_admin
+            && nano.background_jobs().is_team_readable_settled(
+                job.id,
+                expected_tenant.as_deref(),
+                &scope,
+            );
+        if !owner_or_admin && !team_settled_ok {
+            return Err(not_found(public_id));
+        }
+        let visible = job.result_visible_under(scope.deny_set())
+            && nano.background_jobs().is_visible_under(job.id, &scope);
+        if !visible {
+            tracing::warn!(
+                job_id = %public_id,
+                user_id = %auth.claims.sub,
+                "Background search job hidden: caller's source scope narrowed since submission"
+            );
+            return Err(not_found(public_id));
+        }
+        return Ok(job);
+    }
+
     let job = load_owned_job(state, auth, public_id).await?;
-    if !job.result_visible_under(super::search::effective_scope(auth).deny_set()) {
+    let visible = job.result_visible_under(scope.deny_set());
+    if !visible {
         tracing::warn!(
             job_id = %public_id,
             user_id = %auth.claims.sub,
@@ -146,13 +225,32 @@ pub(crate) async fn load_owned_job(
     public_id: &str,
 ) -> Result<DurableSearchJob, SearchError> {
     let id = decode_job_id(public_id).ok_or_else(|| not_found(public_id))?;
+    let is_admin = auth.claims.has_permission(permissions::SETTINGS_SYSTEM);
+    if let Some(ref nano) = state.nano_ocsf {
+        let expected_tenant = auth
+            .explicit_tenant_id()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| nano.tenant_filter().map(str::to_string));
+        let (job, job_tenant) = nano
+            .background_jobs()
+            .get_with_tenant_async(id)
+            .await
+            .ok_or_else(|| not_found(public_id))?;
+        if job_tenant != expected_tenant {
+            return Err(not_found(public_id));
+        }
+        if !is_admin && job.owner_user_id != auth.claims.sub {
+            return Err(not_found(public_id));
+        }
+        return Ok(job);
+    }
     let job = state
         .background_jobs
         .get(id)
         .await
         .map_err(SearchError::from)?
         .ok_or_else(|| not_found(public_id))?;
-    let is_admin = auth.claims.has_permission(permissions::SETTINGS_SYSTEM);
     if !is_admin && job.owner_user_id != auth.claims.sub {
         return Err(not_found(public_id));
     }
@@ -188,9 +286,27 @@ fn not_found(public_id: &str) -> SearchError {
 pub async fn submit_search_job(
     State(state): State<SearchState>,
     Extension(auth): Extension<crate::AuthContext>,
-    Json(request): Json<SearchRequest>,
+    request_headers: HeaderMap,
+    super::search::SearchBody { mut request, .. }: super::search::SearchBody,
 ) -> Result<(StatusCode, HeaderMap, Json<AsyncSearchResponse>), SearchError> {
     super::require_search_execute(&auth)?;
+    let is_internal_priority_caller =
+        crate::nano_ocsf::lanes::authorize_internal_priority_caller_from_env(&request_headers);
+    let resolved_lanes = crate::nano_ocsf::lanes::resolve_http_lanes(
+        request.priority.as_deref(),
+        &request_headers,
+        is_internal_priority_caller,
+    );
+    crate::nano_ocsf::lanes::clamp_untrusted_request_priority(&mut request, &resolved_lanes);
+    if resolved_lanes.downgraded_from_priority0 {
+        tracing::debug!(
+            user_id = %auth.claims.sub,
+            "Clamped untrusted Priority 0 background job request"
+        );
+        if let Some(ref nano) = state.nano_ocsf {
+            nano.lane_controller().record_elevation_denied();
+        }
+    }
     let scope = super::search::effective_scope(&auth);
     let outcome = submit_job(&state, &auth, &request, &scope, JobOrigin::Submitted).await?;
     Ok((
@@ -262,11 +378,24 @@ pub async fn get_search_job_results(
             ));
         }
     }
-    let page = state
+    let caller_tenant = auth.explicit_tenant_id();
+    if let Some(ref nano) = state.nano_ocsf {
+        let mut page = nano.background_jobs().results_page(
+            &job,
+            page.offset.unwrap_or(0),
+            page.limit.unwrap_or(500),
+        )?;
+        // A6.1: re-redact stored job result pages on read so pre-erasure jobs cannot
+        // leak PII erased after the job completed.
+        crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
+        return Ok(Json(page));
+    }
+    let mut page = state
         .background_jobs
         .results_page(&job, page.offset.unwrap_or(0), page.limit.unwrap_or(500))
         .await
         .map_err(SearchError::from)?;
+    crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
     Ok(Json(page))
 }
 

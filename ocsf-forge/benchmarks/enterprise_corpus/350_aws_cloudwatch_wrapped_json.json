@@ -1,0 +1,22 @@
+{
+  "id": "aws_cloudwatch_wrapped_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "AWS Cloudwatch Wrapped",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for AWS Cloudwatch Wrapped [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"messageType\":\"DATA_MESSAGE\",\"owner\":\"111122223333\",\"logGroup\":\"/aws/eks/prod-cluster/cluster\",\"logStream\":\"kube-apiserver-audit-01\",\"subscriptionFilters\":[\"secops-siem-shipper\"],\"logEvents\":[{\"id\":\"cw-0001\",\"timestamp\":1795875721100,\"message\":\"{\\\"event\\\":\\\"create_secret\\\",\\\"timestamp\\\":\\\"2026-11-28T14:22:01.100Z\\\",\\\"user\\\":\\\"alice@corp.example.com\\\",\\\"sourceIP\\\":\\\"10.20.1.15\\\",\\\"verb\\\":\\\"create\\\",\\\"namespace\\\":\\\"payments\\\",\\\"resource\\\":\\\"secrets\\\",\\\"statusCode\\\":201}\"}]}",
+    "{\"messageType\":\"DATA_MESSAGE\",\"owner\":\"111122223333\",\"logGroup\":\"/aws/eks/prod-cluster/cluster\",\"logStream\":\"kube-apiserver-audit-01\",\"subscriptionFilters\":[\"secops-siem-shipper\"],\"logEvents\":[{\"id\":\"cw-0002\",\"timestamp\":1795875725200,\"message\":\"{\\\"event\\\":\\\"pod_exec\\\",\\\"timestamp\\\":\\\"2026-11-28T14:22:05.200Z\\\",\\\"user\\\":\\\"eve@corp.example.com\\\",\\\"sourceIP\\\":\\\"203.0.113.77\\\",\\\"verb\\\":\\\"create\\\",\\\"namespace\\\":\\\"kube-system\\\",\\\"resource\\\":\\\"pods/exec\\\",\\\"statusCode\\\":403}\"}]}",
+    "{\"messageType\":\"DATA_MESSAGE\",\"owner\":\"111122223333\",\"logGroup\":\"/aws/lambda/auth-authorizer\",\"logStream\":\"2026/11/28/[$LATEST]abc001\",\"subscriptionFilters\":[\"secops-siem-shipper\"],\"logEvents\":[{\"id\":\"cw-0003\",\"timestamp\":1795875730300,\"message\":\"{\\\"event\\\":\\\"token_validate\\\",\\\"timestamp\\\":\\\"2026-11-28T14:22:10.300Z\\\",\\\"user\\\":\\\"bob@corp.example.com\\\",\\\"sourceIP\\\":\\\"198.51.100.44\\\",\\\"verb\\\":\\\"invoke\\\",\\\"resource\\\":\\\"arn:aws:execute-api:us-east-1:111122223333:api01/prod/GET/orders\\\",\\\"statusCode\\\":200}\"}]}",
+    "{\"messageType\":\"DATA_MESSAGE\",\"owner\":\"111122223333\",\"logGroup\":\"/aws/lambda/auth-authorizer\",\"logStream\":\"2026/11/28/[$LATEST]abc001\",\"subscriptionFilters\":[\"secops-siem-shipper\"],\"logEvents\":[{\"id\":\"cw-0004\",\"timestamp\":1795875735400,\"message\":\"{\\\"event\\\":\\\"token_expired\\\",\\\"timestamp\\\":\\\"2026-11-28T14:22:15.400Z\\\",\\\"user\\\":\\\"charlie@corp.example.com\\\",\\\"sourceIP\\\":\\\"192.0.2.88\\\",\\\"verb\\\":\\\"invoke\\\",\\\"resource\\\":\\\"arn:aws:execute-api:us-east-1:111122223333:api01/prod/DELETE/users\\\",\\\"statusCode\\\":401}\"}]}",
+    "{\"messageType\":\"DATA_MESSAGE\",\"owner\":\"111122223333\",\"logGroup\":\"/aws/eks/prod-cluster/cluster\",\"logStream\":\"kube-apiserver-audit-02\",\"subscriptionFilters\":[\"secops-siem-shipper\"],\"logEvents\":[{\"id\":\"cw-0005\",\"timestamp\":1795875740500,\"message\":\"{\\\"event\\\":\\\"bind_clusterrole\\\",\\\"timestamp\\\":\\\"2026-11-28T14:22:20.500Z\\\",\\\"user\\\":\\\"svc-argocd\\\",\\\"sourceIP\\\":\\\"10.20.4.20\\\",\\\"verb\\\":\\\"patch\\\",\\\"namespace\\\":\\\"default\\\",\\\"resource\\\":\\\"clusterrolebindings\\\",\\\"statusCode\\\":200}\"}]}",
+    "{\"messageType\":\"DATA_MESSAGE\",\"owner\":\"111122223333\",\"logGroup\":\"/aws/eks/prod-cluster/cluster\",\"logStream\":\"kube-apiserver-audit-02\",\"subscriptionFilters\":[\"secops-siem-shipper\"],\"logEvents\":[{\"id\":\"cw-0006\",\"timestamp\":1795875745600,\"message\":\"{\\\"event\\\":\\\"delete_audit_sink\\\",\\\"timestamp\\\":\\\"2026-11-28T14:22:25.600Z\\\",\\\"user\\\":\\\"admin@corp.example.com\\\",\\\"sourceIP\\\":\\\"10.20.0.15\\\",\\\"verb\\\":\\\"delete\\\",\\\"namespace\\\":\\\"kube-system\\\",\\\"resource\\\":\\\"validatingwebhookconfigurations\\\",\\\"statusCode\\\":200}\"}]}"
+  ]
+}

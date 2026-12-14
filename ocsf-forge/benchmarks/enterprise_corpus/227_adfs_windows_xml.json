@@ -1,0 +1,22 @@
+{
+  "id": "adfs_windows_xml",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Adfs Windows XML",
+  "description": "Enterprise identity sso pam directory telemetry (XML) for Adfs Windows XML [wave3]",
+  "expected_format": "xml",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\"><System><Provider Name=\"AD FS Auditing\"/><EventID>1200</EventID><Level>0</Level><TimeCreated SystemTime=\"2026-11-28T14:22:01.112Z\"/><EventRecordID>800001</EventRecordID><Channel>Security</Channel><Computer>adfs-01.corp.example.com</Computer></System><EventData><Data Name=\"Data\">{\"Time\":\"2026-11-28 14:22:01\",\"UserId\":\"CORP\\\\alice\",\"MfaMethod\":\"AzureMfaAuthentication\",\"AuthProtocol\":\"OAuth\",\"Endpoint\":\"/adfs/oauth2/token\",\"ClientIp\":\"203.0.113.15\",\"Status\":\"Success\",\"RelyingParty\":\"https://portal.example.com\"}</Data></EventData></Event>",
+    "<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\"><System><Provider Name=\"AD FS Auditing\"/><EventID>1203</EventID><Level>0</Level><TimeCreated SystemTime=\"2026-11-28T14:22:05.224Z\"/><EventRecordID>800002</EventRecordID><Channel>Security</Channel><Computer>adfs-01.corp.example.com</Computer></System><EventData><Data Name=\"Data\">{\"Time\":\"2026-11-28 14:22:05\",\"UserId\":\"CORP\\\\bob\",\"AuthProtocol\":\"WSFederation\",\"Endpoint\":\"/adfs/ls/\",\"ClientIp\":\"203.0.113.77\",\"Status\":\"Failure\",\"ErrorCode\":\"0xC000006A\",\"FailureReason\":\"InvalidUsernameOrPassword\"}</Data></EventData></Event>",
+    "<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\"><System><Provider Name=\"AD FS Auditing\"/><EventID>1202</EventID><Level>0</Level><TimeCreated SystemTime=\"2026-11-28T14:22:10.336Z\"/><EventRecordID>800003</EventRecordID><Channel>Security</Channel><Computer>adfs-01.corp.example.com</Computer></System><EventData><Data Name=\"Data\">{\"Time\":\"2026-11-28 14:22:10\",\"UserId\":\"CORP\\\\charlie\",\"AuthProtocol\":\"SAML\",\"Endpoint\":\"/adfs/ls/\",\"ClientIp\":\"10.20.1.18\",\"Status\":\"Success\",\"RelyingParty\":\"urn:federation:crm.example.com\"}</Data></EventData></Event>",
+    "<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\"><System><Provider Name=\"AD FS Auditing\"/><EventID>1203</EventID><Level>0</Level><TimeCreated SystemTime=\"2026-11-28T14:22:15.448Z\"/><EventRecordID>800004</EventRecordID><Channel>Security</Channel><Computer>adfs-02.corp.example.com</Computer></System><EventData><Data Name=\"Data\">{\"Time\":\"2026-11-28 14:22:15\",\"UserId\":\"CORP\\\\eve\",\"AuthProtocol\":\"OAuth\",\"Endpoint\":\"/adfs/oauth2/token\",\"ClientIp\":\"192.0.2.88\",\"Status\":\"Failure\",\"FailureReason\":\"ExtranetLockout\"}</Data></EventData></Event>",
+    "<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\"><System><Provider Name=\"AD FS Auditing\"/><EventID>1201</EventID><Level>0</Level><TimeCreated SystemTime=\"2026-11-28T14:22:20.560Z\"/><EventRecordID>800005</EventRecordID><Channel>Security</Channel><Computer>adfs-02.corp.example.com</Computer></System><EventData><Data Name=\"Data\">{\"Time\":\"2026-11-28 14:22:20\",\"UserId\":\"CORP\\\\dave\",\"AuthProtocol\":\"OAuth\",\"Endpoint\":\"/adfs/oauth2/token\",\"ClientIp\":\"10.20.1.25\",\"Status\":\"Success\",\"TokenType\":\"RefreshToken\"}</Data></EventData></Event>",
+    "<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\"><System><Provider Name=\"AD FS Auditing\"/><EventID>411</EventID><Level>2</Level><TimeCreated SystemTime=\"2026-11-28T14:22:25.672Z\"/><EventRecordID>800006</EventRecordID><Channel>Security</Channel><Computer>adfs-01.corp.example.com</Computer></System><EventData><Data Name=\"Data\">Token validation failed for CORP\\eve from 203.0.113.199 - Invalid certificate signature</Data></EventData></Event>"
+  ]
+}

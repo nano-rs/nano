@@ -1,0 +1,22 @@
+{
+  "id": "sublime_security_message_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Sublime Security Message",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Sublime Security Message [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"id\":\"sub-evt-0001\",\"created_at\":\"2026-11-28T14:22:01.112Z\",\"type\":\"message.flagged\",\"data\":{\"flagged_rules\":[{\"id\":\"rule-cred-01\",\"name\":\"Credential phishing: Brand impersonation with NRD\",\"severity\":\"high\"}],\"actions_taken\":[\"quarantine\"],\"canonical_message\":{\"sender\":{\"email\":\"security@verify-id.example.org\"},\"recipients\":[{\"email\":\"alice@corp.example.com\"}],\"subject\":\"Action Required: Password Expiring\",\"source_ip\":\"192.0.2.66\",\"links\":[\"https://verify-id.example.org/sso\"]}}}",
+    "{\"id\":\"sub-evt-0002\",\"created_at\":\"2026-11-28T14:22:05.224Z\",\"type\":\"message.flagged\",\"data\":{\"flagged_rules\":[{\"id\":\"rule-att-02\",\"name\":\"Attachment: ISO/LNK archive delivery\",\"severity\":\"critical\"}],\"actions_taken\":[\"trash\",\"notify_soc\"],\"canonical_message\":{\"sender\":{\"email\":\"shipping@drop.example.net\"},\"recipients\":[{\"email\":\"bob@corp.example.com\"}],\"subject\":\"Customs Clearance Docs\",\"source_ip\":\"203.0.113.199\",\"attachments\":[{\"file_name\":\"customs_docs.iso\",\"sha256\":\"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa0001\"}]}}}",
+    "{\"id\":\"sub-evt-0003\",\"created_at\":\"2026-11-28T14:22:10.336Z\",\"type\":\"message.flagged\",\"data\":{\"flagged_rules\":[{\"id\":\"rule-bec-03\",\"name\":\"BEC: Reply-To mismatch on payment request\",\"severity\":\"high\"}],\"actions_taken\":[\"banner\",\"quarantine\"],\"canonical_message\":{\"sender\":{\"email\":\"exec@lookalike.example.net\"},\"recipients\":[{\"email\":\"charlie@corp.example.com\"}],\"subject\":\"Quick task before 3pm\",\"source_ip\":\"203.0.113.77\",\"headers\":{\"reply_to\":\"drop@example.net\"}}}}",
+    "{\"id\":\"sub-evt-0004\",\"created_at\":\"2026-11-28T14:22:15.448Z\",\"type\":\"message.flagged\",\"data\":{\"flagged_rules\":[{\"id\":\"rule-qr-04\",\"name\":\"Quishing: Embedded QR code to credential harvester\",\"severity\":\"high\"}],\"actions_taken\":[\"quarantine\"],\"canonical_message\":{\"sender\":{\"email\":\"hr@benefits-update.example.org\"},\"recipients\":[{\"email\":\"dave@corp.example.com\"}],\"subject\":\"2026 Open Enrollment Verification\",\"source_ip\":\"192.0.2.88\"}}}",
+    "{\"id\":\"sub-evt-0005\",\"created_at\":\"2026-11-28T14:22:20.560Z\",\"type\":\"message.flagged\",\"data\":{\"flagged_rules\":[{\"id\":\"rule-cb-05\",\"name\":\"Callback Phishing: Fake Invoice Phone Number\",\"severity\":\"medium\"}],\"actions_taken\":[\"quarantine\"],\"canonical_message\":{\"sender\":{\"email\":\"billing@renewals.example.org\"},\"recipients\":[{\"email\":\"frank@corp.example.com\"}],\"subject\":\"Auto-Renewal Receipt #9912\",\"source_ip\":\"203.0.113.91\"}}}",
+    "{\"id\":\"sub-evt-0006\",\"created_at\":\"2026-11-28T14:22:25.672Z\",\"type\":\"message.flagged\",\"data\":{\"flagged_rules\":[{\"id\":\"rule-ato-06\",\"name\":\"Internal Lateral Phishing from Compromised Account\",\"severity\":\"critical\"}],\"actions_taken\":[\"quarantine\",\"auto_remediate\"],\"canonical_message\":{\"sender\":{\"email\":\"eve@corp.example.com\"},\"recipients\":[{\"email\":\"alice@corp.example.com\"},{\"email\":\"bob@corp.example.com\"}],\"subject\":\"Urgent Doc Review\",\"source_ip\":\"203.0.113.77\"}}}"
+  ]
+}

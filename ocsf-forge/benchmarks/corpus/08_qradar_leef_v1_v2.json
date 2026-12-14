@@ -1,0 +1,25 @@
+{
+  "id": "qradar_leef_v1_v2",
+  "category": "cat1_syslog_network",
+  "vendor": "IBM QRadar LEEF",
+  "description": "Mixed LEEF:1.0 (tab-delimited) and LEEF:2.0 (custom pipe delimiter) events across network connection and authentication event IDs.",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "LEEF:1.0|AcmeNet|SecureGW|4.2|ConnAllow|src=10.10.1.12\tdst=198.51.100.10\tsrcPort=52001\tdstPort=443\tproto=TCP\tusrName=alice\taction=allow\tsev=2\tdevTime=2026-11-27T12:00:01Z",
+    "LEEF:1.0|AcmeNet|SecureGW|4.2|ConnDeny|src=203.0.113.44\tdst=10.10.2.5\tsrcPort=48912\tdstPort=22\tproto=TCP\tusrName=unknown\taction=deny\tsev=7\tdevTime=2026-11-27T12:00:05Z",
+    "LEEF:1.0|AcmeNet|SecureGW|4.2|ConnAllow|src=10.10.1.15\tdst=192.0.2.53\tsrcPort=53444\tdstPort=53\tproto=UDP\tusrName=bob\taction=allow\tsev=1\tdevTime=2026-11-27T12:00:12Z",
+    "LEEF:1.0|AcmeNet|SecureGW|4.2|AuthSuccess|src=198.51.100.20\tdst=10.10.0.5\tsrcPort=51100\tdstPort=443\tproto=TCP\tusrName=charlie\taction=login\tsev=3\tdevTime=2026-11-27T12:00:20Z",
+    "LEEF:2.0|AcmeNet|SecureGW|4.2|AuthFail|||src=203.0.113.25|dst=10.10.0.5|srcPort=49012|dstPort=443|proto=TCP|usrName=diana|action=deny|sev=8|devTime=2026-11-27T12:01:00Z",
+    "LEEF:2.0|AcmeNet|SecureGW|4.2|ConnDeny|||src=10.10.9.18|dst=203.0.113.99|srcPort=55120|dstPort=8080|proto=TCP|usrName=eve|action=drop|sev=6|devTime=2026-11-27T12:01:15Z",
+    "LEEF:2.0|AcmeNet|SecureGW|4.2|ConnAllow|||src=10.10.1.22|dst=198.51.100.77|srcPort=56002|dstPort=443|proto=TCP|usrName=svc-deploy|action=allow|sev=2|devTime=2026-11-27T12:01:30Z",
+    "LEEF:2.0|AcmeNet|SecureGW|4.2|AuthSuccess|||src=198.51.100.31|dst=10.10.0.5|srcPort=57010|dstPort=443|proto=TCP|usrName=alice|action=login|sev=2|devTime=2026-11-27T12:01:45Z"
+  ]
+}

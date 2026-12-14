@@ -1,0 +1,22 @@
+{
+  "id": "cisco_stealthwatch_sna_syslog",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Cisco Stealthwatch Sna",
+  "description": "Enterprise network firewall sase routing telemetry (Syslog prose) for Cisco Stealthwatch Sna [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 smc-prod-01 Stealthwatch[3412]: Alarm High Concern Index: Source=10.20.5.33 Target=203.0.113.199 TargetPort=443 Protocol=TCP Category=\"Exfiltration\" Details=\"Suspect Data Hoarding / Unusual Outbound Transfer\" Bytes=148209112",
+    "<132>Nov 28 14:22:05 smc-prod-01 Stealthwatch[3412]: Alarm Recon Scanning: Source=10.20.5.33 Target=10.20.9.0 TargetPort=445 Protocol=TCP Category=\"Reconnaissance\" Details=\"Internal SMB Host Sweep across 48 targets\" Flows=48",
+    "<131>Nov 28 14:22:10 smc-prod-01 Stealthwatch[3412]: Alarm C&C Activity: Source=10.20.1.16 Target=192.0.2.66 TargetPort=8443 Protocol=TCP Category=\"Command and Control\" Details=\"Periodic Beaconing Detected (60s interval)\" Flows=24",
+    "<132>Nov 28 14:22:15 smc-prod-01 Stealthwatch[3412]: Alarm Policy Violation: Source=172.16.40.18 Target=10.20.9.20 TargetPort=5432 Protocol=TCP Category=\"Policy Violation\" Details=\"Guest VLAN communicating with Production Database\" Bytes=1024",
+    "<131>Nov 28 14:22:20 smc-prod-01 Stealthwatch[3412]: Alarm Suspect Data Loss: Source=10.20.3.12 Target=203.0.113.91 TargetPort=22 Protocol=TCP Category=\"Exfiltration\" Details=\"High volume SSH upload to external host\" Bytes=84210944",
+    "<132>Nov 28 14:22:25 smc-prod-01 Stealthwatch[3412]: Alarm Suspect Long Flow: Source=10.20.1.18 Target=198.51.100.88 TargetPort=443 Protocol=TCP Category=\"Anomaly\" Details=\"Flow duration exceeded 14400 seconds\" Bytes=5242880"
+  ]
+}

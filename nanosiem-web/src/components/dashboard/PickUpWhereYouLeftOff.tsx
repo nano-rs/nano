@@ -14,12 +14,12 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { cn } from '@/lib/utils';
 
 const TYPE_CONFIG: Record<string, { icon: React.ElementType; color: string; label: string }> = {
-  search: { icon: Search, color: 'text-blue-400', label: 'Search Query' },
-  notebook: { icon: FileText, color: 'text-purple-400', label: 'Notebook' },
-  case: { icon: Briefcase, color: 'text-cyan-400', label: 'Case' },
-  alert: { icon: Bell, color: 'text-amber-400', label: 'Alert' },
-  detection: { icon: Shield, color: 'text-green-400', label: 'Detection Rule' },
-  dashboard: { icon: LayoutDashboard, color: 'text-pink-400', label: 'Dashboard' },
+  search: { icon: Search, color: 'text-blue-700 dark:text-blue-400', label: 'Search Query' },
+  notebook: { icon: FileText, color: 'text-purple-700 dark:text-purple-400', label: 'Notebook' },
+  case: { icon: Briefcase, color: 'text-cyan-700 dark:text-cyan-400', label: 'Case' },
+  alert: { icon: Bell, color: 'text-amber-700 dark:text-amber-400', label: 'Alert' },
+  detection: { icon: Shield, color: 'text-green-700 dark:text-green-400', label: 'Detection Rule' },
+  dashboard: { icon: LayoutDashboard, color: 'text-pink-700 dark:text-pink-400', label: 'Dashboard' },
 };
 
 function SkeletonRow() {

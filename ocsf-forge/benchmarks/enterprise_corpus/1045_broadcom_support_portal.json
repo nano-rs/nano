@@ -1,0 +1,25 @@
+{
+  "id": "broadcom_support_portal",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Broadcom Support Portal Audit Logs",
+  "description": "Google SecOps [BROADCOM_SUPPORT_PORTAL] (SYSLOG + KV,SYSLOG,JSON) — Broadcom Support Portal administrative and entitlement audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"2cae340e-be57-4824-ab1f-8fb7aada2094\",\"timestamp\":\"2026-11-15T17:00:05Z\",\"event_type\":\"PORTAL_LOGIN\",\"actor_email\":\"a.morgan@corp.example\",\"site_id\":\"SITE-994120\",\"source_ip\":\"192.0.2.27\",\"product\":\"VMware Cloud Foundation\",\"action\":\"LOGIN\",\"resource\":\"/portal/sso/callback\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\"}",
+    "{\"event_id\":\"25569c3d-1932-41e0-af15-18567f437d7a\",\"timestamp\":\"2026-11-16T17:10:18Z\",\"event_type\":\"LICENSE_DOWNLOAD\",\"actor_email\":\"b.patel@corp.example\",\"site_id\":\"SITE-994120\",\"source_ip\":\"192.0.2.48\",\"product\":\"VMware vSphere 8\",\"action\":\"DOWNLOAD\",\"resource\":\"/licenses/entitlement/88412\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\"}",
+    "{\"event_id\":\"1568650c-c8ef-4c0e-a02f-471f296ae98f\",\"timestamp\":\"2026-11-17T17:20:31Z\",\"event_type\":\"CASE_CREATED\",\"actor_email\":\"c.rivera@corp.example\",\"site_id\":\"SITE-994120\",\"source_ip\":\"192.0.2.63\",\"product\":\"Symantec Endpoint Security\",\"action\":\"CREATE\",\"resource\":\"/cases/CS-2026-44109\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\"}",
+    "{\"event_id\":\"506e0248-45b4-486c-a460-723a302d5673\",\"timestamp\":\"2026-11-18T17:30:44Z\",\"event_type\":\"USER_INVITED\",\"actor_email\":\"d.kim@corp.example\",\"site_id\":\"SITE-994120\",\"source_ip\":\"192.0.2.77\",\"product\":\"Site Administration\",\"action\":\"INVITE\",\"resource\":\"/users/site/771200\",\"status\":\"SUCCESS\",\"user_agent\":\"curl/8.9.1\"}",
+    "{\"event_id\":\"52f74157-8781-438a-a65f-75660bfa7c3c\",\"timestamp\":\"2026-11-19T17:40:57Z\",\"event_type\":\"BINARY_DOWNLOAD\",\"actor_email\":\"e.vance@corp.example\",\"site_id\":\"SITE-994120\",\"source_ip\":\"192.0.2.91\",\"product\":\"CA SiteMinder\",\"action\":\"DOWNLOAD\",\"resource\":\"/downloads/siteminder-12.8.8.tar.gz\",\"status\":\"SUCCESS\",\"user_agent\":\"Python-urllib/3.12\"}",
+    "{\"event_id\":\"d6e7b660-61b9-40d3-ae23-5fe8bfa35b5f\",\"timestamp\":\"2026-11-15T17:50:11Z\",\"event_type\":\"LOGIN_FAILED\",\"actor_email\":\"f.okonkwo@corp.example\",\"site_id\":\"SITE-994120\",\"source_ip\":\"192.0.2.104\",\"product\":\"Support Portal\",\"action\":\"LOGIN\",\"resource\":\"/portal/auth/login\",\"status\":\"FAILURE\",\"user_agent\":\"CorpSDK/4.2.1 (Linux; x86_64)\"}",
+    "{\"event_id\":\"435002de-0bf0-41b8-a08d-7a4c4d0d54f7\",\"timestamp\":\"2026-11-16T17:01:24Z\",\"event_type\":\"ROLE_UPDATED\",\"actor_email\":\"g.chen@corp.example\",\"site_id\":\"SITE-994120\",\"source_ip\":\"192.0.2.118\",\"product\":\"Site Administration\",\"action\":\"UPDATE\",\"resource\":\"/users/roles/site-admin\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\"}"
+  ]
+}

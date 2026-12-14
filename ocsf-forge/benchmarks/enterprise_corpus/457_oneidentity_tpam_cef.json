@@ -1,0 +1,23 @@
+{
+  "id": "oneidentity_tpam_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "One Identity TPAM",
+  "description": "Google SecOps [ONEIDENTITY_TPAM] (CEF) — One Identity TPAM privileged password checkout and session bare CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "CEF:0|One Identity|TPAM|2.5.915|TPAM-RELEASE|Privileged Password Checkout|5|rt=Nov 28 2026 14:22:01 src=10.20.0.45 dst=10.20.9.10 suser=adm_bob duser=root act=PasswordRelease outcome=Approved cs1=linux-db-01.corp.example.com cs1Label=SystemName",
+    "CEF:0|One Identity|TPAM|2.5.915|TPAM-LOGIN|Appliance Login Success|3|rt=Nov 28 2026 14:22:07 src=10.20.0.40 dst=10.20.0.25 suser=adm_alice duser=adm_alice act=Login outcome=Success cs1=tpam-prod-01.corp.example.com cs1Label=SystemName",
+    "CEF:0|One Identity|TPAM|2.5.915|TPAM-LOGIN-FAIL|Appliance Login Failure|7|rt=Nov 28 2026 14:22:13 src=203.0.113.77 dst=10.20.0.25 suser=eve duser=eve act=Login outcome=Failure cs1=tpam-prod-01.corp.example.com cs1Label=SystemName",
+    "CEF:0|One Identity|TPAM|2.5.915|TPAM-SESSION|PSM SSH Session Started|5|rt=Nov 28 2026 14:22:19 src=10.20.0.42 dst=10.20.2.10 suser=adm_dave duser=root act=SessionStart outcome=Success cs1=web-prod-01.corp.example.com cs1Label=SystemName",
+    "CEF:0|One Identity|TPAM|2.5.915|TPAM-DENY|Access Request Denied|7|rt=Nov 28 2026 14:22:25 src=10.20.4.12 dst=10.20.0.10 suser=frank duser=Administrator act=PasswordRelease outcome=Denied cs1=dc01.corp.example.com cs1Label=SystemName",
+    "CEF:0|One Identity|TPAM|2.5.915|TPAM-RESET|Automatic Password Rotation|4|rt=Nov 28 2026 14:22:31 src=10.20.0.25 dst=10.20.9.10 suser=tpam_system duser=root act=PasswordChange outcome=Success cs1=linux-db-01.corp.example.com cs1Label=SystemName",
+    "CEF:0|One Identity|TPAM|2.5.915|TPAM-SESSION-END|PSM SSH Session Ended|3|rt=Nov 28 2026 14:22:38 src=10.20.0.42 dst=10.20.2.10 suser=adm_dave duser=root act=SessionEnd outcome=Success cs1=web-prod-01.corp.example.com cs1Label=SystemName"
+  ]
+}

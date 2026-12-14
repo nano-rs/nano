@@ -1,0 +1,26 @@
+{
+  "id": "ibm_ds8000",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "IBM DS8000 Storage",
+  "description": "Google SecOps [IBM_DS8000] (Syslog, CSV) — IBM DS8000 Enterprise Storage HMC/DSCLI syslog audit and Safeguarded Copy events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    3002,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 12:05:18 ds8910-hmc01.corp.internal ds8000-audit: 2026-11-18T12:05:18Z severity=INFO hmc=ds8910-hmc01 user=st_admin src_ip=10.10.3.40 cmd=mkfbvol target=IBM.2107-75FA120 status=SUCCESS detail=\"Created fixed block volume 0x1024 in pool P0\"",
+    "<134>Nov 18 12:13:44 ds8910-hmc01.corp.internal ds8000-audit: 2026-11-18T12:13:44Z severity=INFO hmc=ds8910-hmc01 user=st_admin src_ip=10.10.3.40 cmd=mkflash target=IBM.2107-75FA120 status=SUCCESS detail=\"Created Safeguarded Copy FlashCopy backup for LSS 0x10\"",
+    "<134>Nov 18 12:22:09 ds8910-hmc01.corp.internal ds8000-audit: 2026-11-18T12:22:09Z severity=WARNING hmc=ds8910-hmc01 user=bad_user src_ip=10.22.8.91 cmd=login target=ds8910-hmc01 status=FAILURE detail=\"Failed DSCLI authentication to Hardware Management Console\"",
+    "<134>Nov 18 12:30:51 ds8910-hmc01.corp.internal ds8000-audit: 2026-11-18T12:30:51Z severity=INFO hmc=ds8910-hmc01 user=sec_admin src_ip=10.10.2.18 cmd=chuser target=ds8910-hmc01 status=SUCCESS detail=\"Updated MFA and password expiration policy for operator_02\"",
+    "<134>Nov 18 12:39:18 ds8910-hmc01.corp.internal ds8000-audit: 2026-11-18T12:39:18Z severity=WARNING hmc=ds8910-hmc01 user=st_admin src_ip=10.10.3.40 cmd=rmfbvol target=IBM.2107-75FA120 status=DENIED detail=\"Volume 0x1020 protected by active Safeguarded Copy relationship\"",
+    "<134>Nov 18 12:47:44 ds8910-hmc01.corp.internal ds8000-audit: 2026-11-18T12:47:44Z severity=INFO hmc=ds8910-hmc01 user=st_admin src_ip=10.10.3.40 cmd=addhostport target=IBM.2107-75FA120 status=SUCCESS detail=\"Mapped Fibre Channel WWPN 500507680140A12C to host LPAR_PROD1\"",
+    "<134>Nov 18 12:56:22 ds8910-hmc01.corp.internal ds8000-audit: 2026-11-18T12:56:22Z severity=INFO hmc=ds8910-hmc01 user=svc_audit src_ip=10.10.2.20 cmd=showsi target=IBM.2107-75FA120 status=SUCCESS detail=\"Exported storage image inventory and encryption status\""
+  ]
+}

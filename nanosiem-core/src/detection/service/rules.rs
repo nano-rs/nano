@@ -803,9 +803,15 @@ impl DetectionService {
                             let final_rule =
                                 self.rule_repo.update(updated_rule.id, &view_update).await?;
 
-                            // Create version entry
-                            self.create_version_entry(&final_rule, created_by, "manual_edit", None)
-                                .await;
+                            // Create version entry (snapshotting v1 baseline if missing)
+                            self.create_version_entry_with_baseline(
+                                Some(&existing_rule),
+                                &final_rule,
+                                created_by,
+                                "manual_edit",
+                                None,
+                            )
+                            .await;
 
                             Ok(final_rule)
                         }
@@ -828,8 +834,14 @@ impl DetectionService {
                 } else {
                     // No query change, just update
                     let updated_rule = self.rule_repo.update(id, &update).await?;
-                    self.create_version_entry(&updated_rule, created_by, "manual_edit", None)
-                        .await;
+                    self.create_version_entry_with_baseline(
+                        Some(&existing_rule),
+                        &updated_rule,
+                        created_by,
+                        "manual_edit",
+                        None,
+                    )
+                    .await;
                     Ok(updated_rule)
                 }
             }
@@ -839,9 +851,15 @@ impl DetectionService {
                 // next_run_at is recomputed by the API handler after this call
                 let updated_rule = self.rule_repo.update(id, &update).await?;
 
-                // Create version entry
-                self.create_version_entry(&updated_rule, created_by, "manual_edit", None)
-                    .await;
+                // Create version entry (snapshotting v1 baseline if missing)
+                self.create_version_entry_with_baseline(
+                    Some(&existing_rule),
+                    &updated_rule,
+                    created_by,
+                    "manual_edit",
+                    None,
+                )
+                .await;
 
                 Ok(updated_rule)
             }
@@ -873,8 +891,9 @@ impl DetectionService {
                         let final_rule =
                             self.rule_repo.update(updated_rule.id, &view_update).await?;
 
-                        // Create version entry
-                        self.create_version_entry(
+                        // Create version entry (snapshotting v1 baseline if missing)
+                        self.create_version_entry_with_baseline(
+                            Some(&existing_rule),
                             &final_rule,
                             created_by,
                             "mode_change_to_realtime",
@@ -947,8 +966,9 @@ impl DetectionService {
                 // Update the rule (next_run_at will be set by the API handler)
                 let updated_rule = self.rule_repo.update(id, &update_with_cleared_view).await?;
 
-                // Create version entry
-                self.create_version_entry(
+                // Create version entry (snapshotting v1 baseline if missing)
+                self.create_version_entry_with_baseline(
+                    Some(&existing_rule),
                     &updated_rule,
                     created_by,
                     "mode_change_to_scheduled",

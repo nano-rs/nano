@@ -1,0 +1,23 @@
+{
+  "id": "rsa_securid_idr_syslog_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "RSA SecurID Access Identity Router",
+  "description": "Google SecOps [RSA_SECURID] (SYSLOG + CSV) — RSA SecurID Access Identity Router authentication syslog+CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 rsa-idr-01.corp.example.com audit: 2026-11-28T14:22:01.102Z,AUTHN_LOGIN_EVENT,SUCCESS,alice,198.51.100.15,RSA_APPROVE,portal.example.com,StandardAccessPolicy,10001,Authentication succeeded",
+    "<132>Nov 28 14:22:07 rsa-idr-01.corp.example.com audit: 2026-11-28T14:22:07.419Z,AUTHN_LOGIN_EVENT,FAIL,bob,203.0.113.77,TOKENCODE,vpn.example.com,VPNHighAssurance,10002,Invalid tokencode",
+    "<134>Nov 28 14:22:13 rsa-idr-02.corp.example.com audit: 2026-11-28T14:22:13.881Z,AUTHN_LOGIN_EVENT,SUCCESS,carol,198.51.100.44,FIDO2,workday.example.com,StandardAccessPolicy,10001,WebAuthn verified",
+    "<132>Nov 28 14:22:19 rsa-idr-02.corp.example.com audit: 2026-11-28T14:22:19.044Z,AUTHN_STEP_UP,DENY,dave,192.0.2.88,BIOMETRICS,admin.example.com,PrivilegedPolicy,10005,User rejected push prompt",
+    "<130>Nov 28 14:22:25 rsa-idr-01.corp.example.com audit: 2026-11-28T14:22:25.612Z,AUTHN_LOCKOUT,FAIL,eve,203.0.113.199,TOKENCODE,vpn.example.com,VPNHighAssurance,10009,Account locked due to bad attempts",
+    "<134>Nov 28 14:22:31 rsa-idr-01.corp.example.com audit: 2026-11-28T14:22:31.225Z,AUTHN_LOGIN_EVENT,CHALLENGE,frank,10.20.1.40,SMS_OTP,erp.example.com,StepUpPolicy,10003,OTP challenge issued",
+    "<134>Nov 28 14:22:38 rsa-idr-02.corp.example.com audit: 2026-11-28T14:22:38.910Z,AUTHN_LOGOUT_EVENT,SUCCESS,grace,198.51.100.62,SSO,portal.example.com,StandardAccessPolicy,10010,Session terminated"
+  ]
+}

@@ -8,9 +8,9 @@
 
 import { Term } from '@/components/ui/term';
 import { InfoTip } from '@/components/ui/info-tip';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Download, Plus, RefreshCw, Search as SearchIcon, Database, ShieldAlert, History, X } from 'lucide-react';
+import { AlertTriangle, Plus, RefreshCw, Search as SearchIcon, Database, ShieldAlert, History, X } from 'lucide-react';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import {
@@ -30,7 +30,7 @@ import { api } from '@/lib/api';
 import type { DailyStat, DetectionRule } from '@/lib/api/types';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 
-import { BANDS, bandOf, buildRuleView, primaryTactic, type BandId, type SeverityKey } from '@/components/rules/helpers';
+import { BANDS, bandOf, buildRuleView, ruleHasTactic, type BandId, type SeverityKey } from '@/components/rules/helpers';
 import { RulesOverview } from '@/components/rules/RulesOverview';
 import { SegmentedSev, FilterSelect, TacticChips } from '@/components/rules/RulesToolbarChips';
 import { RuleRow, Chk } from '@/components/rules/RuleRow';
@@ -65,6 +65,11 @@ export function Rules() {
   const { toast } = useToast();
 
   const canCreate = hasPermission('detections:create');
+  // Bulk Enable / Disable change rule modes (detections:promote); bulk Delete
+  // needs detections:delete. No bulk action → no selection checkboxes.
+  const canPromote = hasPermission('detections:promote');
+  const canDelete = hasPermission('detections:delete');
+  const canBulk = canPromote || canDelete;
   // NAN-5709: the Repositories page and its API gate on rule_repositories:view.
   const canViewRepositories = hasPermission('rule_repositories:view');
   // NAN-4595: drafting rules from a narrative runs in the pivt panel.
@@ -91,7 +96,7 @@ export function Rules() {
     }, { replace: true });
   }, [setSearchParams]);
 
-  const { data: apiRules, loading, refetch } = useDetections();
+  const { data: apiRules, loading, error: rulesError, refetch } = useDetections();
   const { data: stats } = useDetectionStats(28);
   const { data: todayCounts, refetch: refetchTodayCounts } = useTodayCounts();
   // NAN-1541: the rules page is a detection surface — scope alert counts/velocity to
@@ -152,10 +157,8 @@ export function Rules() {
         if (status === 'staging' && v.detectionStatus !== 'staging') return false;
         if (status === 'disabled' && v.detectionStatus !== 'paused') return false;
       }
-      if (tactic !== 'All tactics') {
-        const t = primaryTactic(v.raw);
-        if (t !== tactic) return false;
-      }
+      // Match ANY of the rule's tactics, whether tagged by id (TA0002) or name.
+      if (tactic !== 'All tactics' && !ruleHasTactic(v.raw, tactic)) return false;
       if (needle && !v.name.toLowerCase().includes(needle)) return false;
       return true;
     });
@@ -191,6 +194,31 @@ export function Rules() {
     refetch();
     refetchTodayCounts();
   };
+
+  // `/` focuses the rule search; `c` opens a new rule (detections:create).
+  // Ignored while typing in a field or with a modifier held.
+  const searchRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (
+        t &&
+        (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === '/') {
+        e.preventDefault();
+        searchRef.current?.focus();
+      } else if ((e.key === 'c' || e.key === 'C') && canCreate) {
+        e.preventDefault();
+        navigate('/rules/editor/new');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [canCreate, navigate]);
 
   const bulkSetMode = async (targetMode: string, label: string) => {
     if (selected.size === 0) return;
@@ -352,14 +380,6 @@ export function Rules() {
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
-            title="Import is not available yet"
-          >
-            <Download className="w-3.5 h-3.5" strokeWidth={2} />
-            Import
-          </button>
           {canViewRepositories && (
             <Link
               to="/rules/repositories"
@@ -376,7 +396,7 @@ export function Rules() {
               className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
             >
               <History className="w-3.5 h-3.5" strokeWidth={2} />
-              <Term id="retro-hunt" nested>Retro-hunt</Term>
+              Retro-hunt
             </Link>
           )}
           {canDraftWithPivt && (
@@ -419,6 +439,8 @@ export function Rules() {
         <div className="relative flex-1 min-w-[180px] max-w-[300px]">
           <SearchIcon className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <input
+            ref={searchRef}
+            aria-label="Search rules"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search rules…"
@@ -504,12 +526,14 @@ export function Rules() {
             <tr className="border-b border-border">
               <th className="p-0" />
               <th className="w-[28px] pl-1 pr-0 h-8 align-middle">
-                <Chk
-                  checked={filtered.length > 0 && selected.size === filtered.length}
-                  indeterminate={selected.size > 0 && selected.size < filtered.length}
-                  onChange={toggleSelectAll}
-                  ariaLabel="Select all rules"
-                />
+                {canBulk && (
+                  <Chk
+                    checked={filtered.length > 0 && selected.size === filtered.length}
+                    indeterminate={selected.size > 0 && selected.size < filtered.length}
+                    onChange={toggleSelectAll}
+                    ariaLabel="Select all rules"
+                  />
+                )}
               </th>
               <th className="h-8" />
               <th className="h-8 px-2 text-right font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
@@ -554,10 +578,31 @@ export function Rules() {
                   onToggleSelect={toggleSelect}
                   onSetMode={setRuleMode}
                   onDelete={requestDelete}
+                  selectable={canBulk}
                 />
               );
             })}
-            {filtered.length === 0 && (
+            {rulesError && !apiRules && (
+              <tr>
+                <td colSpan={99} className="py-10">
+                  <div role="alert" className="flex flex-col items-center justify-center gap-1.5 text-center">
+                    <AlertTriangle className="w-6 h-6 text-destructive" strokeWidth={1.5} />
+                    <div className="text-[12px] text-foreground font-medium">Could not load rules</div>
+                    <div className="font-mono text-[10.5px] text-muted-foreground break-all max-w-[480px]">
+                      {rulesError.message}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={refresh}
+                      className="mt-1 h-7 px-3 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            )}
+            {filtered.length === 0 && !(rulesError && !apiRules) && !(loading && !apiRules) && (
               <tr>
                 <td colSpan={99} className="py-10">
                   <div className="flex flex-col items-center justify-center gap-1.5 text-center">
@@ -580,24 +625,25 @@ export function Rules() {
       <div className="h-6 flex items-center font-mono text-[10px] text-muted-foreground tabular-nums">
         Showing {filtered.length} of {rules.length} rules
         <span className="flex-1" />
-        <button
-          type="button"
-          onClick={() => navigate('/rules/editor/new')}
-          className="text-muted-foreground hover:text-foreground disabled:opacity-50"
-          disabled={!canCreate}
-        >
-          ⌘K search · C create new
-        </button>
+        <span className="text-muted-foreground">
+          <kbd className="font-mono">/</kbd> search
+          {canCreate && (
+            <>
+              {' · '}
+              <kbd className="font-mono">C</kbd> create new
+            </>
+          )}
+        </span>
       </div>
 
       {/* Bulk action bar */}
-      {selected.size > 0 && (
+      {canBulk && selected.size > 0 && (
         <BulkActionBar
           count={selected.size}
           disabled={bulkUpdating}
-          onEnable={() => bulkSetMode('live', 'enabled')}
-          onDisable={() => bulkSetMode('paused', 'disabled')}
-          onDelete={() => setDeleteConfirmOpen(true)}
+          onEnable={canPromote ? () => bulkSetMode('live', 'enabled') : undefined}
+          onDisable={canPromote ? () => bulkSetMode('paused', 'disabled') : undefined}
+          onDelete={canDelete ? () => setDeleteConfirmOpen(true) : undefined}
           onClear={() => setSelected(new Set())}
         />
       )}
@@ -643,7 +689,9 @@ function BandGroup({
   onToggleSelect,
   onSetMode,
   onDelete,
+  selectable,
 }: {
+  selectable: boolean;
   band: (typeof BANDS)[number];
   items: ReturnType<typeof buildRuleView>[];
   open: boolean;
@@ -669,6 +717,7 @@ function BandGroup({
             onSelect={() => onToggleSelect(rule.id)}
             onSetMode={onSetMode}
             onDelete={onDelete}
+            selectable={selectable}
           />
         ))}
     </>

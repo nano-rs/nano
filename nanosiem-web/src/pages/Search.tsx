@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import { toast } from 'sonner';
 import { SearchFooterProvider, PHASE2_REPORTING_MODES, type Phase2Status } from '@/components/search/footer-reporter';
 import { LiveRunProvider } from '@/components/search/live-run-context';
 import { useQueryClient, useQuery } from '@tanstack/react-query';
@@ -13,13 +14,15 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuShortcut, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { formatTimelineLabel, parseUTCTimestamp } from '@/lib/date-utils';
-import { cn, injectBeforeFirstPipe, isClickHouseDefault, stripComments } from '@/lib/utils';
+import { injectBeforeFirstPipe, isClickHouseDefault, stripComments } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import { searchTimingBreakdown, type SearchTimingBreakdown } from '@/lib/search-timing';
 import { safeRandomUUID } from '@/lib/uuid';
 import { consumeSearchAutoRun, isOutsideArrival, isSearchAutoRunGranted, rememberTabSearch, tabAlreadyRan } from '@/lib/search-auto-run';
+import { checkIfAggregateQuery } from './search-aggregate-query';
 import {
   Search as SearchIcon,
   ChevronDown,
@@ -43,7 +46,6 @@ import {
   AlertTriangle,
   Info,
   List,
-  MoreHorizontal,
   ArrowLeft,
   GitBranch,
   MessageSquare,
@@ -52,14 +54,12 @@ import {
   Share2,
   Activity,
   Menu,
-  Settings2,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import {
   useSearch,
   useSearchSql,
-  useExplainQuery,
   useFieldStats,
   useSearchFieldValues,
   useSavedSearches,
@@ -80,7 +80,10 @@ import { api } from '@/lib/api';
 import type { ApiError, ParseErrorDetails, MelodApiResponse } from '@/lib/api';
 import { isLookupAllowlistRefusal, LOOKUP_URLS_SETTINGS_PATH } from '@/lib/api/lookup-url-allowlist';
 import { parseSearchDataset } from '@/lib/api/types';
+import { prevalencePivotFilter } from '@/lib/prevalence/pivot';
+import type { PrevalenceScatterArtifactType } from '@/components/prevalence/PrevalenceScatterPlot';
 import { datasetOfQuery } from '@/lib/dataset-prefix';
+import { setAutocompleteDataset } from '@/lib/query-autocomplete';
 import { useMelodJob } from '@/enterprise/hooks/use-melod-job';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSearchHistory } from '@/hooks/useSearchHistory';
@@ -89,6 +92,7 @@ import { formatTimeWindow, formatTimeWindowLabel, isTimeRangePreset, readTimeRan
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
 import { useScrollContainer } from '@/contexts/ScrollContainerContext';
 import { buildSearchTimeline } from './search-timeline';
+import { acceptFetchedPage, planTablePage, resolveTableView, type TableView } from './search-table-view';
 import {
   applyTailBatch,
   collectTailPages,
@@ -128,7 +132,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { useNotebookCapture } from '@/enterprise/contexts/NotebookContext';
-import { TimelineVisualization, FieldsPanel, FIELD_STATS_PINNED_COLUMNS, SearchResults, SearchQueryInput, SavedQueriesPalette, SearchJobsModal, PrevalenceSlider, DatasetSelector, type FieldStat } from '@/components/search';
+import { TimelineVisualization, FieldsPanel, FIELD_STATS_PINNED_COLUMNS, SearchResults, SearchQueryInput, SavedQueriesPalette, SearchJobsModal, DatasetSelector, type FieldStat } from '@/components/search';
 import { registerSearchAnalysisSource, startSearchAnalysis, MAX_ANALYZE_ROWS, NO_SEARCH_TO_ANALYZE, type SearchAnalysisContext } from '@/enterprise/components/pivt/drafts/search-analysis';
 import { openPivtPanel } from '@/enterprise/components/pivt/commands/router';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -140,6 +144,7 @@ import type { SearchJobSummary } from '@/lib/api';
 import { registerDynamicFields } from '@/components/editor';
 import { spillFieldName, type FieldStatsGap } from '@/components/search/field-buckets';
 import { SearchDemoHint } from '@/components/DemoHints';
+import { MigrationProgressBanner } from '@/components/search/MigrationProgressBanner';
 import { SearchStatsBar } from '@/components/search/SearchStatsBar';
 import { AddToDashboardDialog } from '@/components/dashboard';
 import { nplQuotedBody } from '@/lib/npl-quote';
@@ -169,76 +174,7 @@ const TAIL_INTERVALS = [
 ] as const;
 
 // Removed getDefaultQuery - we now use empty string and rely on placeholder
-
-// Check if query has aggregate commands (stats, table, timechart, top, rare, transaction) outside of regex/quotes
-const checkIfAggregateQuery = (q: string) => {
-  // First, find the actual pipe command position (not inside regex/quotes)
-  let inRegex = false;
-  let inQuote = false;
-  let escapeNext = false;
-  
-  for (let i = 0; i < q.length; i++) {
-    const c = q[i];
-    
-    if (escapeNext) {
-      escapeNext = false;
-      continue;
-    }
-    
-    if (c === '\\') {
-      escapeNext = true;
-      continue;
-    }
-    
-    if (c === '"' && !inRegex) {
-      inQuote = !inQuote;
-      continue;
-    }
-    
-    if (c === '/' && !inQuote) {
-      if (!inRegex) {
-        const before = q.substring(0, i).trimEnd();
-        if (before.endsWith('=') || before.endsWith('!=')) {
-          inRegex = true;
-        }
-      } else {
-        inRegex = false;
-      }
-      continue;
-    }
-    
-    if (c === '|' && !inRegex && !inQuote) {
-      // Found a real pipe - check what command follows
-      const afterPipe = q.substring(i + 1).trim().toLowerCase();
-      if (afterPipe.startsWith('stats') ||
-          afterPipe.startsWith('table') ||
-          afterPipe.startsWith('timechart') ||
-          afterPipe.startsWith('top') ||
-          afterPipe.startsWith('rare') ||
-          afterPipe.startsWith('anomaly') ||
-          afterPipe.startsWith('transaction') ||
-          afterPipe.startsWith('return')) {
-        return true;
-      }
-      // Prevalence returns event ROWS when it enriches (enrich=true) OR filters on a
-      // prevalence field (hash_prevalence/domain_prevalence <op> N) — only the bare
-      // summary form is a true aggregate. NAN-1695: the filter form now pushes down
-      // (NAN-1691) and returns the rare events, so classifying it as aggregate skipped
-      // the event field-stats path and flattened ext.* into the field picker.
-      // Inspect ONLY the prevalence command segment (up to the next `|`), and require a
-      // comparator — so a bare `| prevalence | where hash_prevalence < 5` (summary + a
-      // later where) still classifies as aggregate.
-      const prevalenceCmd = afterPipe.split('|')[0];
-      if (afterPipe.startsWith('prevalence')
-          && !prevalenceCmd.includes('enrich=true') && !prevalenceCmd.includes('enrich = true')
-          && !/\b(hash|domain)_prevalence\b\s*(?:<=|>=|!=|=|<|>)/.test(prevalenceCmd)) {
-        return true;
-      }
-    }
-  }
-  
-  return false;
-};
+// `checkIfAggregateQuery` lives in `./search-aggregate-query` for unit testing.
 
 // --- Client-side search result cache for back-navigation ---
 // Module-level cache survives component unmount/remount during navigation
@@ -389,6 +325,13 @@ const timeRangePresetToDisplay: Record<string, string> = {
   'last_30_days': 'Last 30 days',
 };
 
+/** Normalize a URL `mode` parameter onto the two supported query modes so legacy
+ *  or invalid values (`npl`, `baseline_scan`, `natural`, etc.) never poison state. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function parseQueryMode(mode: string | null | undefined): 'piped' | 'sql' {
+  return mode === 'sql' ? 'sql' : 'piped';
+}
+
 export function Search() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchFragmentParams();
@@ -403,7 +346,7 @@ export function Search() {
 
   // Parse URL params
   const urlQuery = searchParams.get('q') || '';
-  const urlMode = (searchParams.get('mode') as 'piped' | 'sql' | 'natural') || 'piped';
+  const urlMode = searchParams.get('mode');
   const urlShortId = searchParams.get('s') || '';
   // NAN-5235: `run` only auto-runs with a live in-app grant for this exact
   // query (see lib/search-auto-run). Anything else loads the query and asks.
@@ -441,7 +384,7 @@ export function Search() {
   };
 
   // Core state
-  const [queryMode, setQueryMode] = useState<'piped' | 'sql'>(urlMode === 'natural' ? 'piped' : urlMode as 'piped' | 'sql');
+  const [queryMode, setQueryMode] = useState<'piped' | 'sql'>(() => parseQueryMode(urlMode));
   // NAN-1534: observability dataset the nPL pipeline runs against. "logs" (the
   // UDM lane) is the default; "spans"/"metrics" target the OTLP tables. The
   // dedicated /observability explorers are the primary span/metric surfaces —
@@ -452,8 +395,16 @@ export function Search() {
     // dataset as the query's leading `dataset=<name>` token.
     return searchParams.get('dataset') ? parseSearchDataset(searchParams.get('dataset')) : datasetOfQuery(urlQuery);
   });
+  useEffect(() => {
+    setAutocompleteDataset(dataset);
+    return () => setAutocompleteDataset('logs');
+  }, [dataset]);
   const [query, setQuery] = useState(urlQuery || '');
   const [executedQuery, setExecutedQuery] = useState(''); // Query that was actually executed (for highlighting)
+  // NAN-6140: the dataset the shown results came from. Row expansion
+  // (`/api/search/log`) and the Rarity full-field fetch must read the same
+  // table, not the live selector (which may have changed since the run).
+  const [executedDataset, setExecutedDataset] = useState<import('@/lib/api/types').SearchDataset>('logs');
   const executedModeRef = useRef<'piped' | 'sql'>('piped');
   const [naturalLanguageQuery, setNaturalLanguageQuery] = useState(urlMode === 'natural' ? urlQuery : '');
   const [timeRange, setTimeRange] = useState<TimeRangeValue>(getInitialTimeRange());
@@ -562,6 +513,29 @@ export function Search() {
   const reanchorTailTimelineRef = useRef<(tailIntervalMs: number) => void>(() => {});
   const resultsScrollContainer = useScrollContainer();
   const resultsAreaRef = useRef<HTMLDivElement | null>(null);
+  // Sticky search console bar: its live height feeds --search-bar-height on
+  // the page container so the sticky Fields panel / event inspector stack
+  // below it instead of sliding underneath.
+  const searchPageRef = useRef<HTMLDivElement | null>(null);
+  const searchBarRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const page = searchPageRef.current;
+    const bar = searchBarRef.current;
+    if (!page || !bar) return;
+    // The bar is only sticky from md up (`md:sticky`); below that nothing
+    // needs to clear it, so the offset is 0.
+    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 768px)') : null;
+    const apply = () =>
+      page.style.setProperty('--search-bar-height', `${mq && !mq.matches ? 0 : bar.offsetHeight}px`);
+    apply();
+    mq?.addEventListener?.('change', apply);
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(apply);
+    ro?.observe(bar);
+    return () => {
+      ro?.disconnect();
+      mq?.removeEventListener?.('change', apply);
+    };
+  }, []);
 
   // Transient hl-wipe class when a search run completes — drives the
   // left→right reveal on result <mark> highlights (index.css). Skipped
@@ -585,17 +559,20 @@ export function Search() {
     }
   }, [isSearching, tailActive]);
 
-  // Pagination state for tabular views (stats, table)
-  const [tablePage, setTablePage] = useState(0);
-  const [tablePageSize, setTablePageSize] = useState(50);
+  // Pagination state for tabular views (stats, table, SQL, job results).
+  // Page, page size and the offset of the loaded rows are one record keyed
+  // on the `searchResults` array identity (see search-table-view.ts): any
+  // other replacement of the rows resets all three together.
+  const [tableView, setTableView] = useState<TableView<SearchResult> | null>(null);
+  const { page: tablePage, pageSize: tablePageSize, offset: tableResultsOffset } = resolveTableView(tableView, searchResults);
+  /** P2-1: newest table page request; older responses are dropped. */
+  const tablePageSeqRef = useRef(0);
 
   // Prevalence filter state (0-100, lower = rarer, 100 = show all)
   const [prevalenceMax, setPrevalenceMax] = useState(urlPrevalence);
 
   // UI state
   const [expandedFields, setExpandedFields] = useState<Set<string>>(new Set());
-  const [showSql, setShowSql] = useState(false);
-  const [generatedSql, setGeneratedSql] = useState<string | null>(null);
   const [saveSearchName, setSaveSearchName] = useState('');
   const [saveSearchDescription, setSaveSearchDescription] = useState('');
   const [saveSearchShared, setSaveSearchShared] = useState(false);
@@ -629,7 +606,7 @@ export function Search() {
   const [timelineCollapsed, setTimelineCollapsed] = useState(false);
   const [chartType, setChartType] = useState<'bar' | 'line' | 'area'>(() => {
     const saved = localStorage.getItem('nanosiem-chart-type');
-    return saved === 'bar' || saved === 'line' || saved === 'area' ? saved : 'area';
+    return saved === 'bar' || saved === 'line' || saved === 'area' ? saved : 'bar';
   });
   const [baseFieldStats, setBaseFieldStats] = useState<FieldStat[]>([]);
   const [fieldsPanelExpanded, setFieldsPanelExpanded] = useState(true);
@@ -823,6 +800,7 @@ export function Search() {
 
   // Request AI-assisted query correction when a search fails
   const requestQueryCorrection = useCallback((errorCode: string, errorMsg: string, failedQuery: string, fieldSuggestions?: string[]) => {
+    if (!capabilities.melod || !hasPermission('melod:query')) return;
     // Only attempt correction for correctable error types
     const correctableCodes = ['PARSE_ERROR', 'FIELD_NOT_FOUND', 'DATABASE_ERROR', 'QUERY_ERROR', 'INTERNAL_ERROR', 'JOB_FAILED'];
     if (!correctableCodes.includes(errorCode)) return;
@@ -864,10 +842,11 @@ export function Search() {
     }).finally(() => {
       setIsCorrectingQuery(false);
     });
-  }, [noteAiNotConfigured]);
+  }, [capabilities.melod, hasPermission, noteAiNotConfigured]);
 
   // Request AI best practices review after a successful complex query
   const requestQueryReview = useCallback((successfulQuery: string) => {
+    if (!capabilities.melod || !hasPermission('melod:query')) return;
     if (!successfulQuery?.trim()) return;
     // Only review piped queries (not SQL mode)
     if (queryMode === 'sql') return;
@@ -891,7 +870,7 @@ export function Search() {
       .finally(() => {
         setIsReviewingQuery(false);
       });
-  }, [queryMode, noteAiNotConfigured]);
+  }, [capabilities.melod, hasPermission, queryMode, noteAiNotConfigured]);
 
   // Detect if query looks like natural language (for AI suggestion pill)
   // Strategy: detect structured queries (finite syntax) and treat everything else as natural language
@@ -912,11 +891,12 @@ export function Search() {
     // nPL pipe syntax: anything with | is a piped query
     if (trimmed.includes('|')) return false;
 
-    // Field=value patterns at start of query (src_ip="1.2.3.4", status=500, user!="admin")
-    if (/^\w+\s*[=!<>]=?\s*(".*?"|\d+|'.*?'|\S+)/.test(trimmed)) return false;
+    // Field=value patterns at start of query (including dotted OCSF paths such as
+    // actor.user.name="alice", metadata.log_source=aws_cloudtrail, severity_id>=4)
+    if (/^[A-Za-z_][\w.]*\s*[=!<>]=?\s*(".*?"|\d+|'.*?'|\S+)/.test(trimmed)) return false;
 
-    // Field:value filter syntax
-    if (/^\w+:/.test(trimmed)) return false;
+    // Field:value filter syntax (including dotted OCSF paths)
+    if (/^[A-Za-z_][\w.]*:/.test(trimmed)) return false;
 
     // Starts with nPL command keywords (stats, sort, eval, etc.)
     // Note: 'where' excluded — only valid after a pipe, starting with "where" is NL
@@ -1029,7 +1009,6 @@ export function Search() {
   // Hooks
   const { mutate: search } = useSearch();
   const { mutate: searchSql } = useSearchSql();
-  const { mutate: explainQuery, loading: explaining } = useExplainQuery();
   const { mutate: fetchFieldStats, loading: fieldStatsLoading } = useFieldStats();
   const { mutate: fetchSearchFieldValues } = useSearchFieldValues();
 
@@ -1066,12 +1045,17 @@ export function Search() {
     cacheKey?: string,
   ) => {
     lastFieldStatsRequestRef.current = fsRequest;
+    const isNonLogDataset = !!fsRequest.dataset && fsRequest.dataset !== 'logs';
     const fsSmall = totalCount > 0 && totalCount < AUTO_SHOW_ALL_RESULT_THRESHOLD;
-    fetchFieldStats({ ...fsRequest, columns: fsSmall ? undefined : collectFieldStatsColumns(rows), signal: runControllerRef.current?.signal })
+    // Non-log datasets (spans/metrics/risk/signals) have compact native schemas:
+    // omit `columns` instead of passing OCSF log pinned columns so the backend
+    // returns every column belonging to that dataset cleanly.
+    const requestColumns = fsSmall || isNonLogDataset ? undefined : collectFieldStatsColumns(rows);
+    fetchFieldStats({ ...fsRequest, columns: requestColumns, signal: runControllerRef.current?.signal })
       .then(fieldStatsResponse => {
         if (fieldStatsResponse.fields && fieldStatsResponse.fields.length > 0) {
           setServerFieldStats(fieldStatsResponse.fields);
-          setFieldStatsReduced(!fsSmall);
+          setFieldStatsReduced(!fsSmall && !isNonLogDataset);
           const gap = fieldStatsGapOf(fieldStatsResponse);
           setFieldStatsGap(gap);
           // NAN-1509: persist field stats + reduced flag to the cache entry
@@ -1150,6 +1134,9 @@ export function Search() {
   const canSave = hasPermission('search:save');
   const canShare = hasPermission('search:share');
   const canSql = hasPermission('search:sql');
+  const canPromoteToRule = hasPermission('detections:create');
+  const canPinToDashboard = hasPermission('dashboards:create') || hasPermission('dashboards:edit');
+  const canScheduleReport = hasPermission('search:execute');
 
   useEffect(() => {
     // Keep the empty search console aligned with the user's preferred mode.
@@ -1254,17 +1241,7 @@ export function Search() {
 
   const copyShareableUrl = useCallback(async () => {
     const url = getShareableUrl();
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedUrl(true);
-      setTimeout(() => setCopiedUrl(false), 2000);
-    } catch {
-      const textArea = document.createElement('textarea');
-      textArea.value = url;
-      document.body.appendChild(textArea);
-      textArea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textArea);
+    if (await copyText(url)) {
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 2000);
     }
@@ -1284,7 +1261,7 @@ export function Search() {
       });
       setShortUrlId(result.id);
       const shortUrl = `${window.location.origin}${window.location.pathname}#s=${result.id}`;
-      await navigator.clipboard.writeText(shortUrl);
+      await copyText(shortUrl);
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 2000);
     } catch (err) {
@@ -1455,14 +1432,13 @@ export function Search() {
     resetPaging(resultSetRefs);
     setSearchResults(results);
     setExecutedQuery(currentQuery);
+    setExecutedDataset(effectiveDataset);
     setTotalCount(response.total_count || results.length);
-    if (response.generated_sql) setGeneratedSql(response.generated_sql);
     const timing = searchTimingBreakdown(response);
     setExecutionTimeMs(timing.displayTimeMs);
     setSearchTiming(timing);
     if (response.display_type) {
       setDisplayType(response.display_type);
-      setTablePage(0);
     }
     if (response.column_order) setColumnOrder(response.column_order);
     const histData = response.histogram && response.histogram.length > 0
@@ -1766,13 +1742,11 @@ export function Search() {
       },
       onMetadata: (data) => {
         setTotalCount(data.total_count);
-        if (data.generated_sql) setGeneratedSql(data.generated_sql);
         const timing = searchTimingBreakdown(data);
         setExecutionTimeMs(timing.displayTimeMs);
         setSearchTiming(timing);
         if (data.display_type) {
           setDisplayType(data.display_type);
-          setTablePage(0);
         }
         if (data.column_order) setColumnOrder(data.column_order);
         const histData = data.histogram && data.histogram.length > 0
@@ -1847,6 +1821,7 @@ export function Search() {
         });
 
         setExecutedQuery(currentQuery);
+        setExecutedDataset(request.dataset ?? 'logs');
 
         // Fetch field stats for non-aggregate queries
         if (!isAggregate && currentMode === 'piped') {
@@ -2115,13 +2090,6 @@ export function Search() {
           currentQuery, currentTimeRange, currentMode, isAggregate,
           useCache !== true // NAN-1602: user runs are live (bypass); only the shared-search load (useCache=true) reads cache
         );
-        // Refresh SQL panel if visible (SSE returns early, so do it before exit)
-        if (showSql) {
-          explainQuery({ query: cleanQuery, timeRange: apiTimeRange, dataset }).then(
-            (result) => setGeneratedSql(result.sql),
-            () => {} // Silently fail - SQL display is not critical
-          );
-        }
         return; // Exit early - results come via SSE callbacks, streaming handles cleanup
       } else {
         // table_view: slim columns (id, timestamp, message, source_type + key UDM fields)
@@ -2151,6 +2119,7 @@ export function Search() {
       } else {
         setSearchResults(results);
         setExecutedQuery(currentQuery); // Update executed query for highlighting
+        setExecutedDataset(currentDataset);
       }
 
       // Use total_count from backend, but handle fallback for failed count queries
@@ -2176,15 +2145,12 @@ export function Search() {
         // a full raw page below pageSize while more raw pages remain.
         setTotalCount(response.total_count);
       }
-      if (response.generated_sql) setGeneratedSql(response.generated_sql);
       const timing = searchTimingBreakdown(response);
       setExecutionTimeMs(timing.displayTimeMs);
       setSearchTiming(timing);
       // Capture display type from backend
       if (response.display_type && !append) {
         setDisplayType(response.display_type);
-        // Reset table pagination when display type changes
-        setTablePage(0);
       }
       // Capture column order from backend (for | table command)
       if (!append) {
@@ -2323,16 +2289,6 @@ export function Search() {
           apiTime.end
         );
       }
-
-      // If SQL panel is visible, refresh the generated SQL for the new query
-      if (showSql && currentMode === 'piped' && !append) {
-        try {
-          const result = await explainQuery({ query: cleanQuery, timeRange: apiTimeRange, dataset });
-          setGeneratedSql(result.sql);
-        } catch {
-          // Silently fail - SQL display is not critical
-        }
-      }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return;
       // NAN-5703 review: a superseded run's failure must not overwrite the
@@ -2350,7 +2306,7 @@ export function Search() {
       }
       setHasSearched(true);
     }
-  }, [query, queryMode, timeRange, pageSize, search, searchSql, updateUrl, beginRunScope, addToSearchHistory, refreshHistory, captureSearch, prevalenceMax, showSql, explainQuery, startStreamingSearch, startBackgroundFieldStats, requestQueryCorrection, dataset]);
+  }, [query, queryMode, timeRange, pageSize, search, searchSql, updateUrl, beginRunScope, addToSearchHistory, refreshHistory, captureSearch, prevalenceMax, startStreamingSearch, startBackgroundFieldStats, requestQueryCorrection, dataset]);
 
   /** The query a tail read sends: comments stripped, rarity filter applied. */
   const tailRequestQuery = useCallback((tailQuery: string): string => {
@@ -2739,46 +2695,70 @@ export function Search() {
   }, [isSearching, searchResults.length, totalCount, handleSearch, pageSize, jobRowsToResults]);
 
   // Handler for table pagination - fetches page from server
-  const handleTablePageChange = useCallback(async (newPage: number, overrideSize?: number) => {
-    const effectiveSize = overrideSize ?? tablePageSize;
+  const handleTablePageChange = useCallback(async (
+    newPage: number,
+    overrideSize?: number,
+    opts?: { loadAll?: boolean },
+  ) => {
     // Use displayType to determine if we need server-side pagination
     // displayType === 'table' includes stats, table command, etc.
     const needsServerPagination = displayType === 'table' || displayType === 'transaction' || isAggregateQuery;
+    const plan = planTablePage({
+      newPage,
+      overrideSize,
+      loadAll: opts?.loadAll,
+      current: { offset: tableResultsOffset, page: tablePage, pageSize: tablePageSize },
+      loadedCount: searchResults.length,
+      totalCount,
+      serverPaged: needsServerPagination && !!executedQuery,
+    });
+    const seq = ++tablePageSeqRef.current;
 
-    // For non-table queries, just update local state (client-side pagination)
-    if (!needsServerPagination || !executedQuery) {
-      setTablePage(newPage);
+    // Client-side: every needed row is loaded (e.g. aggregation queries stream
+    // all groups) — PaginatedTable slices the window. Page and size commit
+    // together, keyed on the rows on screen.
+    if (plan.kind === 'client') {
+      setTableView({ results: searchResults, offset: tableResultsOffset, page: plan.page, pageSize: plan.pageSize });
       return;
     }
+    const { offset, limit } = plan;
 
-    // If all data is already loaded (e.g. aggregation queries stream all groups),
-    // paginate client-side — PaginatedTable slices to the current page. Skip this
-    // fast-path when the caller changed the page size, since we now need to refetch
-    // to honour the new limit.
-    if (overrideSize === undefined && searchResults.length >= totalCount) {
-      setTablePage(newPage);
-      return;
-    }
+    // Commit the fetched rows with the page AND page size they were fetched
+    // for, in one update — never the size first (P0-3: a size change on page
+    // 2+ used to relabel or blank the old rows until the fetch landed).
+    const commitPage = (rows: SearchResult[]): boolean => {
+      const verdict = acceptFetchedPage(offset, rows.length, totalCount);
+      if (verdict.kind === 'empty-keep') {
+        // `>>` on an over-estimated total: keep the current page and pager.
+        setTotalCount(verdict.clampedTotal);
+        toast.info('No more rows on that page. Showing the last page with results.');
+        return false;
+      }
+      setSearchResults(rows);
+      setTableView({ results: rows, offset, page: plan.page, pageSize: plan.pageSize });
+      return true;
+    };
 
     // NAN-4915: a completed background job's rows are paged from the job,
     // never by re-running the search.
     const continuation = jobContinuationRef.current;
     if (continuation) {
-      const offset = newPage * effectiveSize;
       // Codex P2-7: never request a page past the job's stored rows.
       if (!isPageInStoredRange(offset, continuation.rowCount)) return;
       setIsSearching(true);
       try {
-        const page = await api.getSearchJobResults(continuation.jobId, offset, effectiveSize);
+        const page = await api.getSearchJobResults(continuation.jobId, offset, limit);
         if (jobContinuationRef.current?.jobId !== continuation.jobId) return;
-        setSearchResults(jobRowsToResults(page.rows, offset));
-        setTablePage(newPage);
+        // P2-1: rapid clicks — only the newest request may land.
+        if (seq !== tablePageSeqRef.current) return;
+        commitPage(jobRowsToResults(page.rows, offset));
       } catch (err) {
+        if (seq !== tablePageSeqRef.current) return;
         // The API answers an out-of-range or still-replicating page with a
         // non-200; keep the current rows and say why instead of blanking them.
         setSearchError(handleError(err, 'Could not load that page of the background search'));
       } finally {
-        setIsSearching(false);
+        if (seq === tablePageSeqRef.current) setIsSearching(false);
       }
       return;
     }
@@ -2791,7 +2771,6 @@ export function Search() {
 
     try {
       const apiTimeRange = resolveRunTimeRange(runScopeRef.current, timeRange);
-      const offset = newPage * effectiveSize;
       let cleanQuery = stripComments(executedQuery);
 
       // Inject prevalence filter before any pipeline commands (see initial search
@@ -2802,13 +2781,13 @@ export function Search() {
       }
 
       const response = queryMode === 'sql'
-        ? await searchSql({ sql: cleanQuery, time_range: apiTimeRange, limit: effectiveSize, offset })
+        ? await searchSql({ sql: cleanQuery, time_range: apiTimeRange, limit, offset })
         // NAN-5486: table_view like page 1 of the run, or a later page came
         // back as `SELECT *` plus every prevalence column (the server still
         // widens the projection for pipes that need every field).
-        : await search({ query: cleanQuery, time_range: apiTimeRange, limit: effectiveSize, offset, skip_field_stats: true, skip_histogram: offset > 0, table_view: true, dataset, signal: pageController.signal });
+        : await search({ query: cleanQuery, time_range: apiTimeRange, limit, offset, skip_field_stats: true, skip_histogram: offset > 0, table_view: true, dataset, signal: pageController.signal });
 
-      if (pageController.signal.aborted) return;
+      if (pageController.signal.aborted || seq !== tablePageSeqRef.current) return;
 
       const results: SearchResult[] = (response.results || [])
         .filter((r: unknown) => r != null && typeof r === 'object')
@@ -2819,8 +2798,9 @@ export function Search() {
           fields: (r && typeof r === 'object') ? r : {},
         }));
 
-      setSearchResults(results);
-      setTablePage(newPage);
+      // The server returned only rows [offset, offset + limit): the view
+      // tells the table where this slice starts or page 2+ renders blank.
+      commitPage(results);
       // Total count should remain the same from initial query
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || pageController.signal.aborted) return;
@@ -2830,13 +2810,12 @@ export function Search() {
     } finally {
       if (abortControllerRef.current === pageController) setIsSearching(false);
     }
-  }, [isAggregateQuery, displayType, executedQuery, searchResults.length, timeRange, tablePageSize, totalCount, queryMode, prevalenceMax, search, searchSql, dataset, jobRowsToResults]);
+  }, [isAggregateQuery, displayType, executedQuery, searchResults, tableResultsOffset, tablePage, tablePageSize, timeRange, totalCount, queryMode, prevalenceMax, search, searchSql, dataset, jobRowsToResults]);
 
   const handleTablePageSizeChange = useCallback((newSize: number) => {
-    setTablePageSize(newSize);
-    // Reset to first page and refetch with the new size — pass override so the
-    // fetch doesn't use the stale state value still in handleTablePageChange's closure.
-    handleTablePageChange(0, newSize);
+    // Back to the first page at the new size. The size is committed together
+    // with the rows fetched for it (or at once when every row is loaded).
+    void handleTablePageChange(0, newSize);
   }, [handleTablePageChange]);
 
   // Fetch full log data on row expand (table_view mode)
@@ -2850,16 +2829,16 @@ export function Search() {
       const start = new Date(eventTimestamp.getTime() - 1000);
       const end = new Date(eventTimestamp.getTime() + 1000);
       const narrowTimeRange = { start: start.toISOString(), end: end.toISOString() };
-      const response = await api.fetchLog(logId, narrowTimeRange, sourceType);
+      const response = await api.fetchLog(logId, narrowTimeRange, sourceType, undefined, executedDataset);
       if (response.event) return response.event;
       // Narrow time window missed — retry without time range constraint
-      const fallback = await api.fetchLog(logId, undefined, sourceType);
+      const fallback = await api.fetchLog(logId, undefined, sourceType, undefined, executedDataset);
       return fallback.event;
     } catch (error) {
       console.error('Failed to fetch log:', error);
       return null;
     }
-  }, []);
+  }, [executedDataset]);
 
   // Load shared search from short ID
   const loadSharedSearch = useCallback(async (shortId: string) => {
@@ -3059,21 +3038,6 @@ export function Search() {
     }
   }, [naturalLanguageQuery, timeRange, buildQueryJob, handleSearch, storeQueryExplanation, userQueryMode, aiConversationHistory]);
 
-  // SQL explanation
-  const handleShowSql = useCallback(async () => {
-    if (showSql) { setShowSql(false); return; }
-    try {
-      const apiTimeRange = toApiTimeRange(timeRange);
-      // Strip comments from query before sending to API
-      const cleanQuery = stripComments(query);
-      const result = await explainQuery({ query: cleanQuery, timeRange: apiTimeRange });
-      setGeneratedSql(result.sql);
-      setShowSql(true);
-    } catch (err) {
-      setSearchError(handleError(err, 'Failed to generate SQL'));
-    }
-  }, [showSql, query, timeRange, explainQuery]);
-
   // Save search
   const handleSaveSearch = useCallback(async () => {
     if (!saveSearchName.trim()) return;
@@ -3248,7 +3212,6 @@ export function Search() {
       setDisplayType(undefined); // Reset display type only for raw queries
     }
     setColumnOrder(undefined); // Reset column order from previous query
-    setTablePage(0); // Reset pagination
     setSearchResults([]); // Clear current results
     setServerFieldStats(null); // Clear server field stats
     setFieldStatsReduced(false); setFieldStatsGap(null);
@@ -3303,6 +3266,8 @@ export function Search() {
             }));
           
           setSearchResults(results);
+          // NAN-6140: row expansion / Rarity follow the dataset these rows came from.
+          setExecutedDataset(dataset);
           // Use total_count from backend, but handle fallback for failed count queries
           let effectiveTotalCount = response.total_count;
           if (effectiveTotalCount === 0) {
@@ -3310,7 +3275,6 @@ export function Search() {
             effectiveTotalCount = results.length >= pageSize ? results.length * 100 : results.length;
           }
           setTotalCount(effectiveTotalCount);
-          if (response.generated_sql) setGeneratedSql(response.generated_sql);
           // Set display type and column order from response (needed for | table queries)
           if (response.display_type) setDisplayType(response.display_type);
           setColumnOrder(response.column_order);
@@ -3370,21 +3334,27 @@ export function Search() {
     setChartType(type);
   }, []);
   const handleTimelineArtifactFilter = useCallback(
-    (artifact: string, artifactType: 'hash' | 'domain') => {
+    (artifact: string, artifactType: PrevalenceScatterArtifactType) => {
       // Route through handleDrilldown so the artifact filter reuses the
       // proven stats-drill path (deferred setQuery → updateUrl → search).
       // Calling handleSearch synchronously here raced the URL-sync effect,
       // which restored the pre-drill query and clobbered the filter.
       // Escape like the field=value drilldown builder — a log-derived
       // artifact with `"`/`\` must not break out of the quoted comparison.
-      // Profile-aware columns (OCSF: file.hashes / process.file.hashes;
-      // dst_endpoint.hostname, query.hostname, http_request.url.hostname)
-      // — different classes keep the artifact in different fields.
+      // On OCSF, reuse `prevalencePivotFilter` so all 8 prevalence kinds
+      // build exact multi-column OCSF drilldowns.
       const fields = schemaFieldsRef.current;
-      const artifactQuery =
-        artifactType === 'hash'
+      const artifactQuery = fields.isOcsf
+        ? prevalencePivotFilter(artifactType, artifact)
+        : artifactType === 'hash'
           ? fields.filterAny(['fileHash', 'processHash'], artifact)
-          : fields.filterAny(['destHost', 'dnsQuery', 'domain'], artifact);
+          : artifactType === 'ip'
+            ? fields.filter('destIp', artifact)
+            : artifactType === 'src_ip' || artifactType === 'web_src_ip'
+              ? fields.filter('srcIp', artifact)
+              : artifactType === 'process_name' || artifactType === 'parent_child_process'
+                ? fields.filter('processName', artifact)
+                : fields.filterAny(['destHost', 'dnsQuery', 'domain'], artifact);
       handleDrilldownRef.current({ _rawClause: artifactQuery });
     },
     [],
@@ -3943,7 +3913,7 @@ export function Search() {
     prevUrlRef.current = currentUrlStr;
     
     const currentUrlQuery = searchParams.get('q') || '';
-    const currentUrlMode = (searchParams.get('mode') as 'piped' | 'sql' | 'natural') || 'piped';
+    const currentUrlMode = searchParams.get('mode');
     // NAN-1825: restore the dataset from the URL too — back-nav across a
     // dataset boundary (logs ↔ spans/metrics/risk) must re-run against the
     // dataset that search actually targeted.
@@ -3956,8 +3926,8 @@ export function Search() {
     const historyTimeRange: TimeRangeValue = readTimeRangeParams(searchParams)
       ?? { type: 'preset', preset: 'Last hour' };
     
-    // Normalize mode (convert old 'natural' to 'piped')
-    const normalizedMode = currentUrlMode === 'natural' ? 'piped' : currentUrlMode as 'piped' | 'sql';
+    // Normalize mode (only 'sql' selects SQL; everything else normalizes to 'piped')
+    const normalizedMode = parseQueryMode(currentUrlMode);
     
     // Check if this is a meaningful state change
     const queryChanged = currentUrlQuery !== query;
@@ -4036,9 +4006,9 @@ export function Search() {
           setSearchTiming(cached.timing ?? null);
           setDisplayType(cached.displayType);
           setColumnOrder(cached.columnOrder);
-          setGeneratedSql(cached.generatedSql);
           setQueryCostScore(cached.costScore);
           setExecutedQuery(cached.executedQuery);
+          setExecutedDataset(urlDataset ?? 'logs');
           setIsAggregateQuery(cached.isAggregateQuery);
           setPeakRowsScanned(cached.peakRowsScanned ?? 0);
           setFieldsPanelExpanded(!cached.isAggregateQuery);
@@ -4073,9 +4043,9 @@ export function Search() {
         setSearchTiming(null);
         setDisplayType(undefined);
         setColumnOrder(undefined);
-        setGeneratedSql(null);
         setQueryCostScore(null);
         setExecutedQuery('');
+        setExecutedDataset('logs');
         setIsAggregateQuery(false);
         setHasSearched(false);
         setSearchError(null);
@@ -4168,15 +4138,60 @@ export function Search() {
     ? formatTimeWindowLabel(runScope.timeRange, runScope.range)
     : undefined;
 
+  // Hide the Event Stream histogram for views that render their own chart or
+  // transforming stats commands (`| stats`, `| chart`), which drop `_time`
+  // (matching Splunk's Statistics tab instead of showing an empty histogram).
+  const isStatsCommand =
+    displayType === 'table' && /\|\s*(?:stats|chart)\b/i.test(executedQuery || query || '');
+  const showEventStream =
+    !isTreeView &&
+    !isStatsCommand &&
+    displayType !== 'timechart' &&
+    displayType !== 'ranked_bar' &&
+    displayType !== 'flow' &&
+    displayType !== 'asset' &&
+    displayType !== 'cloud' &&
+    displayType !== 'lateral' &&
+    displayType !== 'services' &&
+    displayType !== 'service' &&
+    displayType !== 'trace' &&
+    displayType !== 'metric' &&
+    displayType !== 'retro' &&
+    displayType !== 'baseline' &&
+    !(isAggregateQuery && hasSearched && timelineData.length === 0);
+
   return (
-    <div className={`search-console-page flex flex-col gap-2.5 w-full min-w-0 overflow-x-hidden md:[overflow-x:clip] ${hlWipe ? 'hl-wipe' : ''}`}>
+    // overflow-x CLIP (never hidden) at every breakpoint: `overflow-x: hidden`
+    // turns this into a scroll container and the sticky search bar below
+    // would stick to it instead of the app's scroller.
+    <div ref={searchPageRef} className={`search-console-page flex flex-col gap-2.5 w-full min-w-0 [overflow-x:clip] ${hlWipe ? 'hl-wipe' : ''}`}>
       {/* Demo onboarding: sample queries */}
       {!hasSearched && (
         <SearchDemoHint onRunQuery={(q) => { setQuery(q); handleSearch(1, false, q); }} />
       )}
 
-      {/* Main Query Card + error drawer wrapper (keeps them flush despite parent space-y) */}
-      <div>
+      {/* NAN-6095: Non-blocking ClickHouse -> nanostore background migration banner */}
+      <MigrationProgressBanner
+        searchRangeStart={apiTimeRange.start}
+        searchRangeEnd={apiTimeRange.end}
+        canAdmin={hasPermission('settings:system') || hasPermission('settings:retention')}
+        enabled={isAuthenticated && (hasPermission('search:view') || hasPermission('search:execute'))}
+      />
+
+      {/* Main Query Card, pinned (md+) while scrolling results. It must stay a
+          DIRECT child of the page column or it has no room to stick. Holds
+          only the card: the error drawer, AI panel and full-screen dialogs
+          sit outside (height / z-30 stacking context). Opaque page
+          background so rows never bleed through; z-30 keeps its
+          autocomplete / history dropdowns above the results. Below md it
+          scrolls normally (a stacked bar would eat half a phone screen).
+          `-top-3` cancels AppLayout's `p-3` scroll-container padding: a
+          plain `top-0` pins 12px below the scroller's top edge and rows peek
+          through that gap (same issue as the Matches tab bar). At
+          scrollTop 0 the padding still gives the normal 12px breathing room;
+          once scrolled the bar docks flush against the top edge. Sticky
+          siblings offset from it via --search-sticky-top (index.css). */}
+      <div ref={searchBarRef} data-testid="search-console-sticky" className="search-console-sticky md:sticky md:-top-3 md:z-30">
       <Card className={`search-console-card relative border transition-colors duration-300 ease-out ${
         showAiSuggestion || aiLoading || showAiThinking
           ? 'bg-gradient-to-r from-ai-bg to-ai-bg-subtle border-ai-border'
@@ -4187,14 +4202,18 @@ export function Search() {
           : 'rounded-lg'
       }`}>
         <CardContent className="p-3 px-3.5 flex flex-col gap-2.5">
-          <div className="search-console-header flex flex-wrap items-center gap-2 whitespace-nowrap font-mono text-[11px] tracking-[0.16em] uppercase font-semibold leading-none mb-1">
-            <span className="text-muted-foreground">Search Console</span>
-            <span className="text-muted-foreground/40">›</span>
-            <span className="text-primary search-console-mode">
-              {queryMode === 'sql' ? 'SQL' : <Term id="npl" className="normal-case">nPL</Term>} Pipeline
+          <div className="search-console-header flex items-center justify-between gap-2 whitespace-nowrap font-mono text-[11px] tracking-[0.14em] uppercase font-semibold leading-none mb-1">
+            <div className="flex items-center gap-2">
+              <span className="text-foreground/85">Search</span>
+              {queryMode === 'sql' && (
+                <span className="px-1.5 py-0.5 rounded bg-[color-mix(in_srgb,var(--accent-orange)_14%,transparent)] text-[var(--accent-orange)] text-[9.5px] tracking-[0.1em]">
+                  SQL
+                </span>
+              )}
+            </div>
+            <span className="hidden md:inline text-muted-foreground/80 font-medium search-console-time tabular-nums">
+              UTC {new Date().toLocaleTimeString('en-US', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false })}
             </span>
-            <span className="text-muted-foreground/40 hidden md:inline">›</span>
-            <span className="hidden md:inline text-muted-foreground search-console-time">UTC {new Date().toLocaleTimeString('en-US', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false })}</span>
           </div>
 
           {/* NAN-1555: the dataset selector moved into the footer chip row as a
@@ -4297,190 +4316,10 @@ export function Search() {
               <span className="text-xs text-muted-foreground font-mono truncate max-w-md">
                 {previousQuery}
               </span>
-              <Badge variant="outline" className="border-emerald-500/30 text-emerald-400 text-xs">
+              <Badge variant="outline" className="border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-xs">
                 <GitBranch className="w-3 h-3 mr-1" />
                 Tree Trace
               </Badge>
-            </div>
-          )}
-
-          {/* AI Thinking Panel - shows when AI is processing or has response */}
-          {(aiLoading || aiResponse || aiError) && (
-            <div className={`mt-1 rounded-md border ${aiError ? 'border-red-500/20 bg-red-500/5' : 'border-ai-border/60 bg-ai-bg-subtle'}`}>
-              {/* Collapsed header */}
-              <button
-                onClick={() => setShowAiThinking(!showAiThinking)}
-                className={`w-full px-3 py-2 flex items-center justify-between text-xs ${aiError ? 'text-red-400 hover:bg-red-500/10' : 'text-ai hover:bg-ai-bg/60'} ${showAiThinking ? 'rounded-t-md' : 'rounded-md'} transition-colors`}
-              >
-                <div className="flex items-center gap-2">
-                  <PivtIcon className="w-3.5 h-3.5" />
-                  <span className="font-medium">
-                    {aiLoading ? 'Analyzing your question...' : aiError ? 'Error' : 'Query Generated'}
-                  </span>
-                  {aiLoading && <LoadingIcon className="w-3 h-3" />}
-                </div>
-                {showAiThinking ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-              </button>
-
-              {/* Expanded content */}
-              {showAiThinking && (
-                <div className={`px-3 pb-3 ${aiError ? '' : ''}`}>
-                  {aiLoading ? (
-                    <div className="space-y-2 pt-2">
-                      <div className="text-xs text-foreground/70 space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-ai">→</span> Parsing{' '}
-                          <EnterpriseTerm id="natural-language-search">natural language</EnterpriseTerm> query
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-ai">→</span> Searching for matching data sources
-                        </div>
-                        <div className="flex items-center gap-2 animate-pulse">
-                          <span className="text-ai">→</span> Generating optimized query...
-                        </div>
-                      </div>
-                    </div>
-                  ) : aiError ? (
-                    <div className="text-sm text-red-400 whitespace-pre-wrap pt-2">{aiError}</div>
-                  ) : aiResponse ? (
-                    <div className="space-y-3 pt-2">
-                      {/* Reasoning Steps */}
-                      {aiReasoningSteps.length > 0 && (
-                        <div className="space-y-2">
-                          {aiReasoningSteps.map((step, i) => (
-                            <div key={i} className="flex items-start gap-2 text-xs">
-                              <div className="flex-shrink-0 mt-0.5">
-                                {step.step_type === 'source_discovery' ? (
-                                  <FileSearch className="w-3.5 h-3.5 text-ai" />
-                                ) : step.step_type === 'field_analysis' ? (
-                                  <Database className="w-3.5 h-3.5 text-ai" />
-                                ) : step.step_type === 'validation' ? (
-                                  <CircleCheck className="w-3.5 h-3.5 text-ai" />
-                                ) : (
-                                  <Zap className="w-3.5 h-3.5 text-ai" />
-                                )}
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <span className="text-ai font-medium">{step.title}:</span>{' '}
-                                <span className="text-foreground/70">{step.description}</span>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* Metadata badges */}
-                      <div className="flex flex-wrap items-center gap-2">
-                        {aiComplexity && (
-                          <div className="flex items-center gap-1.5 px-2 py-1 bg-ai-bg rounded-lg">
-                            <Layers className="w-3 h-3 text-ai" />
-                            <span className="text-xs text-foreground/70">{aiComplexity}</span>
-                          </div>
-                        )}
-                        {aiSuggestedTimeRange && (
-                          <div className="flex items-center gap-1.5 px-2 py-1 bg-ai-bg rounded-lg">
-                            <Clock className="w-3 h-3 text-ai" />
-                            <span className="text-xs text-foreground/70">{aiSuggestedTimeRange}</span>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Expandable details */}
-                      {(aiGeneratedSql || aiFieldsUsed.length > 0) && (
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setShowAiDetails(!showAiDetails); }}
-                          className="flex items-center gap-1 text-xs text-ai hover:text-ai-muted transition-colors"
-                        >
-                          {showAiDetails ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-                          {showAiDetails ? 'Hide' : 'Show'} technical details
-                        </button>
-                      )}
-
-                      {/* Technical details */}
-                      {showAiDetails && (
-                        <div className="border-t border-ai-border mt-2 pt-3 space-y-3">
-                          {aiFieldsUsed.length > 0 && (
-                            <div>
-                              <div className="flex items-center gap-2 text-xs text-ai mb-2">
-                                <Database className="w-3 h-3" />
-                                <span className="font-medium">Fields Used</span>
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                {aiFieldsUsed.map((field, i) => (
-                                  <span key={i} className="px-2 py-0.5 bg-ai-bg text-ai text-xs rounded-md font-mono">
-                                    {field}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                          {aiGeneratedSql && (
-                            <div>
-                              <div className="flex items-center justify-between mb-2">
-                                <div className="flex items-center gap-2 text-xs text-ai">
-                                  <Code className="w-3 h-3" />
-                                  <span className="font-medium">
-                                    <Term id="generated-sql">Generated SQL</Term>
-                                  </span>
-                                </div>
-                                <button
-                                  onClick={(e) => { e.stopPropagation(); navigator.clipboard.writeText(aiGeneratedSql); }}
-                                  className="text-xs text-ai hover:text-ai-muted flex items-center gap-1"
-                                >
-                                  <Copy className="w-3 h-3" />
-                                  Copy
-                                </button>
-                              </div>
-                              <pre className="p-3 bg-ai-bg rounded-lg text-xs text-foreground/80 font-mono overflow-x-auto whitespace-pre-wrap">
-                                {aiGeneratedSql}
-                              </pre>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Refinement input — final section of the panel, blends into the parent container */}
-                      <div className="border-t border-ai-border/40 pt-3 mt-1">
-                        <div className="flex items-center gap-2 mb-2">
-                          <MessageSquare className="w-3.5 h-3.5 text-ai" />
-                          <span className="text-xs font-medium text-ai">Refine your query</span>
-                          {aiConversationHistory.length > 1 && (
-                            <span className="text-[10px] text-muted-foreground ml-auto">
-                              {aiConversationHistory.length} turns
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 p-2 bg-background/60 rounded-md border border-ai-border/40 focus-within:border-ai/70 focus-within:ring-1 focus-within:ring-ai/20 transition-all">
-                          <input
-                            type="text"
-                            value={refinementQuery}
-                            onChange={(e) => setRefinementQuery(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && refinementQuery.trim()) {
-                                handleAskMelod(refinementQuery, true);
-                              }
-                            }}
-                            placeholder="e.g., &quot;now show stats by hour&quot; or &quot;filter to just errors&quot;..."
-                            className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
-                          />
-                          <button
-                            onClick={() => refinementQuery.trim() && handleAskMelod(refinementQuery, true)}
-                            disabled={!refinementQuery.trim()}
-                            className={`px-3 py-1.5 text-xs rounded-md transition-all flex items-center gap-1.5 ${
-                              refinementQuery.trim()
-                                ? 'bg-ai text-ai-foreground hover:bg-ai/90 shadow-sm'
-                                : 'bg-muted text-muted-foreground cursor-not-allowed'
-                            }`}
-                          >
-                            <CornerDownLeft className="w-3 h-3" />
-                            Refine
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              )}
             </div>
           )}
 
@@ -4493,9 +4332,7 @@ export function Search() {
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
             >
               <LayoutGrid className="w-[11px] h-[11px]" />
-              <Term id="saved-query" nested>
-                Saved queries
-              </Term>
+              Saved queries
             </button>
 
             {/* Tail -f with interval dropdown */}
@@ -4520,9 +4357,7 @@ export function Search() {
                   ) : (
                     <Menu className="w-[11px] h-[11px]" />
                   )}
-                  <Term id="tail" nested>
-                    tail -f
-                  </Term>
+                  tail -f
                   <span
                     className={`font-mono tabular-nums text-[10.5px] tracking-tight rounded-sm px-1 py-px ${
                       tailActive ? 'bg-emerald-700/15 text-emerald-900 dark:bg-emerald-400/15 dark:text-emerald-300' : 'text-muted-foreground/70'
@@ -4618,7 +4453,7 @@ export function Search() {
                     Share this query
                   </DropdownMenuLabel>
                   <DropdownMenuItem onSelect={() => copyShareableUrl()} className="gap-1.5 px-2 py-1 text-[12px]">
-                    {copiedUrl ? <Check className="w-[13px] h-[13px] text-green-400" /> : <Copy className="w-[13px] h-[13px]" />}
+                    {copiedUrl ? <Check className="w-[13px] h-[13px] text-green-700 dark:text-green-400" /> : <Copy className="w-[13px] h-[13px]" />}
                     <span>{copiedUrl ? 'Copied!' : 'Copy link'}</span>
                     <DropdownMenuShortcut>⌘L</DropdownMenuShortcut>
                   </DropdownMenuItem>
@@ -4636,7 +4471,7 @@ export function Search() {
             )}
 
             {/* Event Stream restore — only when chart is collapsed */}
-            {timelineCollapsed && hasSearched && (
+            {timelineCollapsed && hasSearched && showEventStream && (
               <>
                 <span aria-hidden className="mx-1.5 w-1 h-1 rounded-full bg-border shrink-0" />
                 <button
@@ -4656,21 +4491,21 @@ export function Search() {
               </>
             )}
 
-            {/* Dataset selector — compact dropdown card (NAN-1555). Sits next to
-                Rarity in the footer chip row instead of a full segmented row. */}
+            {/* Dataset selector — compact dropdown card (NAN-1555). */}
             <span aria-hidden className="mx-1.5 w-1 h-1 rounded-full bg-border shrink-0" />
             <DatasetSelector value={dataset} onChange={setDataset} disabled={isSearching} />
 
-            {/* Prevalence slider (piped mode only) — compact */}
-            {queryMode === 'piped' && (
-              <>
-                <span aria-hidden className="mx-1.5 w-1 h-1 rounded-full bg-border shrink-0" />
-                <PrevalenceSlider
-                  value={prevalenceMax}
-                  onChange={setPrevalenceMax}
-                  disabled={isSearching}
-                />
-              </>
+            {/* Dismissible badge if a shared/saved URL carried a legacy prevalence filter */}
+            {queryMode === 'piped' && prevalenceMax < 100 && (
+              <button
+                type="button"
+                onClick={() => setPrevalenceMax(100)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-primary/25 bg-primary/8 text-primary hover:bg-primary/14 transition-colors shrink-0 whitespace-nowrap font-mono text-[10.5px]"
+                title="Active rarity filter from URL — click to clear"
+              >
+                <span>Rarity ≤ {prevalenceMax}%</span>
+                <X className="w-[10px] h-[10px]" />
+              </button>
             )}
 
             {/* Short URL badge (when one exists for this query) */}
@@ -4679,9 +4514,10 @@ export function Search() {
                 type="button"
                 onClick={async () => {
                   const shortUrl = `${window.location.origin}${window.location.pathname}#s=${shortUrlId}`;
-                  await navigator.clipboard.writeText(shortUrl);
-                  setCopiedShortUrl(true);
-                  setTimeout(() => setCopiedShortUrl(false), 2000);
+                  if (await copyText(shortUrl)) {
+                    setCopiedShortUrl(true);
+                    setTimeout(() => setCopiedShortUrl(false), 2000);
+                  }
                 }}
                 className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-primary/25 bg-primary/8 text-primary hover:bg-primary/14 transition-colors shrink-0 whitespace-nowrap"
                 title="Click to copy short URL"
@@ -4693,285 +4529,77 @@ export function Search() {
 
             <div className="flex-1" />
 
-            {/* Active query-mode pill — read-only indicator that links to
-                User Settings → Query mode (NAN-???). Replaces the old per-page
-                NPL/SQL slider; default mode now lives in user preferences and
-                is changed there, not ad-hoc per search. SQL pill is only
-                rendered when the user actually has search:sql; otherwise the
-                NPL pill is the only state and clicking it still deep-links to
-                settings (locked-state messaging lives there). */}
-            <RouterLink
-              to="/settings/user#query"
-              title={
-                queryMode === 'sql'
-                  ? 'Advanced (SQL) mode — set in user settings'
-                  : 'Set default query mode in user settings'
-              }
-              className={cn(
-                'inline-flex items-center gap-1 h-[22px] px-2 rounded-md border text-[10.5px] font-mono tracking-[0.08em] font-semibold transition-colors shrink-0',
-                queryMode === 'sql'
-                  // Advanced (SQL): elevated visibility — burnt-orange tint
-                  // signals "more power, more responsibility" without
-                  // crossing into error-red territory.
-                  ? 'border-[color-mix(in_srgb,var(--accent-orange)_45%,transparent)] bg-[color-mix(in_srgb,var(--accent-orange)_12%,transparent)] text-[var(--accent-orange)] hover:bg-[color-mix(in_srgb,var(--accent-orange)_18%,transparent)]'
-                  : 'border-border bg-foreground/[0.03] text-primary hover:border-primary/40 hover:bg-primary/8',
-              )}
-            >
-              <span>{queryMode === 'sql' ? 'SQL' : 'nPL'}</span>
-              <Settings2
-                className={cn(
-                  'w-[10px] h-[10px]',
-                  queryMode === 'sql'
-                    ? 'text-[color-mix(in_srgb,var(--accent-orange)_70%,transparent)]'
-                    : 'text-muted-foreground/70',
-                )}
-              />
-            </RouterLink>
-
-            {/* More menu — contextual extras (Inspect SQL, Promote to Rule,
-                Pin, Running jobs). Badge dot appears on the trigger when
-                there are active async search jobs. */}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="More"
-                  className="relative w-6 h-6 flex items-center justify-center rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors shrink-0"
-                >
-                  <MoreHorizontal className="w-3 h-3" />
-                  {activeJobCount > 0 && (
-                    <span
-                      aria-label={`${activeJobCount} active job${activeJobCount === 1 ? '' : 's'}`}
-                      className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-primary ring-1 ring-card"
-                    />
-                  )}
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent side="bottom" sideOffset={6} align="end" className="min-w-[200px] p-1">
-                <DropdownMenuItem
-                  onClick={() => setJobsModalOpen(true)}
-                  className="gap-1.5 px-2 py-1 text-[12px]"
-                >
-                  <Activity className="w-[13px] h-[13px]" />
-                  <span>Running jobs</span>
-                  {activeJobCount > 0 && (
-                    <span className="ml-auto rounded-sm bg-primary/15 text-primary text-[9.5px] px-1 font-semibold tabular-nums">
-                      {activeJobCount}
-                    </span>
-                  )}
-                </DropdownMenuItem>
-                {(queryMode === 'piped' || (hasSearched && query?.trim())) && (
-                  <DropdownMenuSeparator className="-mx-1 my-1 h-px bg-border" />
-                )}
-                {queryMode === 'piped' && (
-                  <DropdownMenuItem onClick={handleShowSql} disabled={explaining} className="gap-1.5 px-2 py-1 text-[12px]">
-                    {explaining ? <LoadingIcon className="w-[13px] h-[13px]" /> : <Code className="w-[13px] h-[13px]" />}
-                    <span>{showSql ? 'Hide SQL' : 'Inspect SQL'}</span>
-                  </DropdownMenuItem>
-                )}
-                {queryMode === 'piped' && query?.trim() && (
-                  <DropdownMenuItem
-                    onClick={() => navigate(`/rules/editor/new?query=${encodeURIComponent(query)}`)}
-                    className="gap-1.5 px-2 py-1 text-[12px]"
+            {/* Contextual post-search actions (compact, unobtrusive) */}
+            {canPromoteToRule && queryMode === 'piped' && query?.trim() && (
+              <button
+                type="button"
+                onClick={() => navigate(`/rules/editor/new?query=${encodeURIComponent(query)}`)}
+                title="Promote to Rule"
+                aria-label="Promote to Rule"
+                className="inline-flex items-center justify-center w-6 h-6 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors shrink-0"
+              >
+                <Shield className="w-[11px] h-[11px]" />
+              </button>
+            )}
+            {hasSearched && query?.trim() && (
+              <>
+                {canPinToDashboard && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddToDashboardDialog(true)}
+                    title="Pin to Dashboard"
+                    aria-label="Pin to Dashboard"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors shrink-0"
                   >
-                    <Shield className="w-[13px] h-[13px]" />
-                    <span>Promote to Rule</span>
-                  </DropdownMenuItem>
+                    <LayoutDashboard className="w-[11px] h-[11px]" />
+                  </button>
                 )}
-                {hasSearched && query?.trim() && (
-                  <DropdownMenuItem onClick={() => setShowAddToDashboardDialog(true)} className="gap-1.5 px-2 py-1 text-[12px]">
-                    <LayoutDashboard className="w-[13px] h-[13px]" />
-                    <span>Pin to Dashboard</span>
-                  </DropdownMenuItem>
-                )}
-                {hasSearched && query?.trim() && (
-                  <DropdownMenuItem
+                {canScheduleReport && (
+                  <button
+                    type="button"
                     onClick={() =>
                       setSchedulePreset({ source_type: 'search', source_query: query, defaultName: '' })
                     }
-                    className="gap-1.5 px-2 py-1 text-[12px]"
+                    title="Schedule report"
+                    aria-label="Schedule report"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors shrink-0"
                   >
-                    <CalendarClock className="w-[13px] h-[13px]" />
-                    <span>Schedule report</span>
-                  </DropdownMenuItem>
+                    <CalendarClock className="w-[11px] h-[11px]" />
+                  </button>
                 )}
-              </DropdownMenuContent>
-            </DropdownMenu>
+              </>
+            )}
+
+            {/* Running jobs — surfaced directly in the toolbar */}
+            <button
+              type="button"
+              onClick={() => setJobsModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+              title="Search jobs"
+            >
+              <Activity className="w-[11px] h-[11px]" />
+              <span>Jobs</span>
+              {activeJobCount > 0 && (
+                <span
+                  aria-label={`${activeJobCount} active job${activeJobCount === 1 ? '' : 's'}`}
+                  className="rounded-sm bg-primary/15 text-primary text-[9.5px] px-1 font-semibold tabular-nums"
+                >
+                  {activeJobCount}
+                </span>
+              )}
+            </button>
           </div>
 
-          {/* Saved queries palette — net-new UI that replaces the Search Hub
-              drawer for saved/shared queries. See SavedQueriesPalette.tsx. */}
-          <SavedQueriesPalette
-            open={savedQueriesOpen}
-            onOpenChange={setSavedQueriesOpen}
-            savedSearches={savedSearches || []}
-            sharedSearches={sharedSearches || []}
-            currentUserId={user?.id}
-            onSelectQuery={(q, mode, savedRange) => {
-              setQuery(q);
-              if (mode) setQueryMode(mode);
-              // NAN-5311: reopen with the window the query was saved with.
-              // The ref update keeps the timeRange effect from running it twice.
-              const reopenRange = savedSearchTimeRangeValue(savedRange) ?? timeRange;
-              if (reopenRange !== timeRange) {
-                prevTimeRangeRef.current = reopenRange;
-                setTimeRange(reopenRange);
-              }
-              handleSearch(1, false, q, mode ?? queryMode, reopenRange);
-            }}
-            // NAN-5695: edit and delete the analyst's own saved queries.
-            onUpdateQuery={async (id, changes) => {
-              await updateSavedSearch({ id, data: changes });
-              refetchSaved();
-            }}
-            onDeleteQuery={async (id) => {
-              await deleteSavedSearch(id);
-              refetchSaved();
-            }}
-            onScheduleQuery={(q) => {
-              setSavedQueriesOpen(false);
-              setSchedulePreset({
-                source_type: 'search',
-                source_query: q.query,
-                saved_query_id: typeof q.id === 'number' ? q.id : undefined,
-                defaultName: q.name,
-              });
-            }}
-          />
-
-          {/* Schedule report (NAN-1793) — cron a saved query into CSV/HTML artifacts */}
-          {schedulePreset && (
-            <ScheduleReportDialog
-              open={!!schedulePreset}
-              onOpenChange={(o) => {
-                if (!o) setSchedulePreset(null);
-              }}
-              preset={schedulePreset}
-            />
-          )}
-
-          {/* Search jobs modal — opened from the More (...) menu */}
-          <SearchJobsModal
-            open={jobsModalOpen}
-            onOpenChange={setJobsModalOpen}
-            onLoadJob={(jobId) => {
-              navigate(`/search#job_id=${jobId}`);
-              setJobsModalOpen(false);
-            }}
-            onCancelJob={(jobId) => {
-              api.cancelSearchJob(jobId).catch(() => {});
-              if (jobId === asyncJobId) {
-                clearAsyncJob();
-                setIsSearching(false);
-              }
-            }}
-          />
-
-          {/* Save Query Dialog — shadcn redesign (NAN-374), ported from
-              design-ref/shadcn/query-block.jsx SaveQueryDialog. */}
-          {saveDialogOpen && (
-            <div
-              className="fixed inset-0 z-[100] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-[2px]"
-              onClick={() => setSaveDialogOpen(false)}
-              onKeyDown={(e) => { if (e.key === 'Escape') setSaveDialogOpen(false); }}
-            >
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="w-[480px] max-w-[92%] bg-card border border-border rounded-xl shadow-[0_40px_100px_rgba(0,0,0,0.6)] overflow-hidden"
-              >
-                <div className="px-4 py-3 border-b border-border flex items-center gap-2">
-                  <Save className="w-[14px] h-[14px] text-primary" />
-                  <span className="text-[13px] font-semibold text-foreground">Save query</span>
-                  <button
-                    type="button"
-                    className="ml-auto text-muted-foreground cursor-pointer text-[16px] leading-none hover:text-foreground"
-                    onClick={() => setSaveDialogOpen(false)}
-                    aria-label="Close"
-                  >
-                    ×
-                  </button>
-                </div>
-                <div className="px-4 py-4 space-y-3.5">
-                  <div>
-                    <label className="block font-mono text-[10px] tracking-[0.14em] uppercase text-muted-foreground font-semibold mb-1.5">Name</label>
-                    <input
-                      autoFocus
-                      value={saveSearchName}
-                      onChange={(e) => setSaveSearchName(e.target.value)}
-                      placeholder="e.g. Failed console logins"
-                      className="w-full h-9 px-3 bg-background border border-border-2 rounded-md text-[13px] outline-none focus:border-primary/50 focus:ring-1 focus:ring-primary/25"
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && saveSearchName.trim() && !saving) {
-                          e.preventDefault();
-                          handleSaveSearch();
-                        }
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-mono text-[10px] tracking-[0.14em] uppercase text-muted-foreground font-semibold mb-1.5">
-                      Description <span className="text-muted-foreground/60 normal-case tracking-normal">(optional)</span>
-                    </label>
-                    <textarea
-                      value={saveSearchDescription}
-                      onChange={(e) => setSaveSearchDescription(e.target.value)}
-                      rows={2}
-                      placeholder="Short explanation for your team"
-                      className="w-full px-3 py-2 bg-background border border-border-2 rounded-md text-[13px] outline-none focus:border-primary/50 focus:ring-1 focus:ring-primary/25 resize-none"
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    {/* NAN-5311: the window this query reopens on — a preset stays relative to now. */}
-                    <span className="min-w-0 truncate text-[11px] text-muted-foreground">
-                      Time range{' '}
-                      <span className="font-mono text-[10.5px] text-foreground/80" data-testid="save-query-time-range">
-                        {timeRange.type === 'preset' && isTimeRangePreset(timeRange.preset)
-                          ? timeRange.preset
-                          : formatTimeWindow(toApiTimeRange(timeRange))}
-                      </span>
-                    </span>
-                    <label className="inline-flex shrink-0 items-center gap-2 cursor-pointer">
-                      <Checkbox
-                        checked={saveSearchShared}
-                        onCheckedChange={(checked) => setSaveSearchShared(checked === true)}
-                        className="h-3.5 w-3.5"
-                      />
-                      <span className="text-[12px] text-foreground/80">Share with team</span>
-                    </label>
-                  </div>
-                </div>
-                <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSaveDialogOpen(false)}
-                    className="h-8 px-3 rounded-md text-[12px] text-foreground/80 hover:bg-foreground/5"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!saveSearchName.trim() || saving}
-                    onClick={handleSaveSearch}
-                    className={`h-8 px-3 rounded-md text-[12px] font-semibold inline-flex items-center gap-1.5 ${
-                      saveSearchName.trim() && !saving
-                        ? 'bg-primary text-primary-foreground hover:bg-primary/90'
-                        : 'bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                    }`}
-                  >
-                    {saving && <LoadingIcon className="w-3.5 h-3.5" />}
-                    Save query
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
         </CardContent>
         
       </Card>
+      </div>
 
-      {/* Error/warning drawer - slides out from bottom of search card */}
+      {/* Error/warning drawer - slides out from bottom of search card. Kept
+          OUT of the sticky bar (unbounded height) and pulled flush under the
+          card with -mt-2.5, cancelling the page column's gap. */}
       <div
-        className="grid transition-[grid-template-rows,opacity] duration-300 ease-out"
+        className="-mt-2.5 grid transition-[grid-template-rows,opacity] duration-300 ease-out"
         style={{
           gridTemplateRows: showErrorOrWarning ? '1fr' : '0fr',
           opacity: showErrorOrWarning ? 1 : 0,
@@ -5036,18 +4664,18 @@ export function Search() {
                   if (aiSuggestion) {
                     return (
                       <div className="flex items-center gap-2 flex-wrap">
-                        <PivtIcon className="w-3.5 h-3.5 text-violet-400 flex-shrink-0" />
+                        <PivtIcon className="w-3.5 h-3.5 text-violet-700 dark:text-violet-400 flex-shrink-0" />
                         <span className="text-sm text-muted-foreground">Did you mean</span>
                         <button
                           onClick={() => { applySuggestion(aiSuggestion.replacement); setSearchError(null); }}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 text-violet-300 rounded-md transition-colors"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 text-violet-700 dark:text-violet-300 rounded-md transition-colors"
                         >
                           {aiSuggestion.replacement}
                         </button>
                         {aiSuggestion.unverified && (
                           <Badge
                             variant="outline"
-                            className="px-1.5 py-0 text-[10px] font-mono uppercase tracking-wide text-amber-400 border-amber-500/40"
+                            className="px-1.5 py-0 text-[10px] font-mono uppercase tracking-wide text-amber-700 dark:text-amber-400 border-amber-500/40"
                             title="nano could not check this fix against your fields. Read it before you run it."
                           >
                             unverified
@@ -5079,7 +4707,7 @@ export function Search() {
                                 onClick={() => { applySuggestion(suggestion.replacement); setSearchError(null); }}
                                 className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono bg-muted/50 hover:bg-muted border border-border rounded-md transition-colors"
                               >
-                                <Zap className="w-3 h-3 text-amber-400" />
+                                <Zap className="w-3 h-3 text-amber-700 dark:text-amber-400" />
                                 {suggestion.replacement}
                               </button>
                             ) : suggestion.description ? (
@@ -5090,7 +4718,7 @@ export function Search() {
                       )}
                       {isCorrectingQuery && (
                         <div className="flex items-center gap-1.5 mt-2 text-xs text-muted-foreground">
-                          <LoadingIcon className="w-3 h-3 text-violet-400" />
+                          <LoadingIcon className="w-3 h-3 text-violet-700 dark:text-violet-400" />
                           AI analyzing query...
                         </div>
                       )}
@@ -5110,14 +4738,14 @@ export function Search() {
               null
             ) : isAggregateQuery ? (
               <span className="text-sm text-muted-foreground">
-                <span className="text-amber-400 font-medium">{peakRowsScanned.toLocaleString()}+ rows scanned</span>
+                <span className="text-amber-700 dark:text-amber-400 font-medium">{peakRowsScanned.toLocaleString()}+ rows scanned</span>
                 {'. '}Narrow the time range or filter before the aggregate.
               </span>
             ) : (
               <span className="text-sm text-muted-foreground">
-                <span className="text-amber-400 font-medium">{displayTotalCount.toLocaleString()}+ hits</span>
+                <span className="text-amber-700 dark:text-amber-400 font-medium">{displayTotalCount.toLocaleString()}+ hits</span>
                 {'. '}Narrow the time range, filter, or use{' '}
-                <code className="text-xs font-mono text-emerald-400 bg-muted/50 px-1 py-0.5 rounded">| stats count by field</code>
+                <code className="text-xs font-mono text-emerald-700 dark:text-emerald-400 bg-muted/50 px-1 py-0.5 rounded">| stats count by field</code>
                 {' '}to aggregate.
               </span>
             )}
@@ -5133,31 +4761,201 @@ export function Search() {
         </div>
         </div>
       </div>
-      </div>
 
-      {/* SQL Preview */}
-      {showSql && queryMode === 'piped' && generatedSql && (
-        <Card className="search-console-subpanel bg-card border rounded-xl">
-          <CardContent className="p-4">
-            <p className="text-xs font-mono uppercase tracking-[0.22em] text-muted-foreground mb-2">Compiled SQL</p>
-            <code className="text-sm text-green-700 dark:text-green-400 font-mono whitespace-pre-wrap">{generatedSql}</code>
-          </CardContent>
-        </Card>
+      {/* AI Thinking Panel - shows when AI is processing or has response. Out
+          of the sticky bar so a long answer never pins half the viewport. */}
+      {(aiLoading || aiResponse || aiError) && (
+        <div className={`rounded-md border ${aiError ? 'border-red-500/20 bg-red-500/5' : 'border-ai-border/60 bg-ai-bg-subtle'}`}>
+          {/* Collapsed header */}
+          <button
+            onClick={() => setShowAiThinking(!showAiThinking)}
+            className={`w-full px-3 py-2 flex items-center justify-between text-xs ${aiError ? 'text-red-700 dark:text-red-400 hover:bg-red-500/10' : 'text-ai hover:bg-ai-bg/60'} ${showAiThinking ? 'rounded-t-md' : 'rounded-md'} transition-colors`}
+          >
+            <div className="flex items-center gap-2">
+              <PivtIcon className="w-3.5 h-3.5" />
+              <span className="font-medium">
+                {aiLoading ? 'Analyzing your question...' : aiError ? 'Error' : 'Query Generated'}
+              </span>
+              {aiLoading && <LoadingIcon className="w-3 h-3" />}
+            </div>
+            {showAiThinking ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+          </button>
+
+          {/* Expanded content */}
+          {showAiThinking && (
+            <div className={`px-3 pb-3 ${aiError ? '' : ''}`}>
+              {aiLoading ? (
+                <div className="space-y-2 pt-2">
+                  <div className="text-xs text-foreground/70 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-ai">→</span> Parsing{' '}
+                      <EnterpriseTerm id="natural-language-search">natural language</EnterpriseTerm> query
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-ai">→</span> Searching for matching data sources
+                    </div>
+                    <div className="flex items-center gap-2 animate-pulse">
+                      <span className="text-ai">→</span> Generating optimized query...
+                    </div>
+                  </div>
+                </div>
+              ) : aiError ? (
+                <div className="text-sm text-red-700 dark:text-red-400 whitespace-pre-wrap pt-2">{aiError}</div>
+              ) : aiResponse ? (
+                <div className="space-y-3 pt-2">
+                  {/* Reasoning Steps */}
+                  {aiReasoningSteps.length > 0 && (
+                    <div className="space-y-2">
+                      {aiReasoningSteps.map((step, i) => (
+                        <div key={i} className="flex items-start gap-2 text-xs">
+                          <div className="flex-shrink-0 mt-0.5">
+                            {step.step_type === 'source_discovery' ? (
+                              <FileSearch className="w-3.5 h-3.5 text-ai" />
+                            ) : step.step_type === 'field_analysis' ? (
+                              <Database className="w-3.5 h-3.5 text-ai" />
+                            ) : step.step_type === 'validation' ? (
+                              <CircleCheck className="w-3.5 h-3.5 text-ai" />
+                            ) : (
+                              <Zap className="w-3.5 h-3.5 text-ai" />
+                            )}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <span className="text-ai font-medium">{step.title}:</span>{' '}
+                            <span className="text-foreground/70">{step.description}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Metadata badges */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {aiComplexity && (
+                      <div className="flex items-center gap-1.5 px-2 py-1 bg-ai-bg rounded-lg">
+                        <Layers className="w-3 h-3 text-ai" />
+                        <span className="text-xs text-foreground/70">{aiComplexity}</span>
+                      </div>
+                    )}
+                    {aiSuggestedTimeRange && (
+                      <div className="flex items-center gap-1.5 px-2 py-1 bg-ai-bg rounded-lg">
+                        <Clock className="w-3 h-3 text-ai" />
+                        <span className="text-xs text-foreground/70">{aiSuggestedTimeRange}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Expandable details */}
+                  {(aiGeneratedSql || aiFieldsUsed.length > 0) && (
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setShowAiDetails(!showAiDetails); }}
+                      className="flex items-center gap-1 text-xs text-ai hover:text-ai-muted transition-colors"
+                    >
+                      {showAiDetails ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                      {showAiDetails ? 'Hide' : 'Show'} technical details
+                    </button>
+                  )}
+
+                  {/* Technical details */}
+                  {showAiDetails && (
+                    <div className="border-t border-ai-border mt-2 pt-3 space-y-3">
+                      {aiFieldsUsed.length > 0 && (
+                        <div>
+                          <div className="flex items-center gap-2 text-xs text-ai mb-2">
+                            <Database className="w-3 h-3" />
+                            <span className="font-medium">Fields Used</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {aiFieldsUsed.map((field, i) => (
+                              <span key={i} className="px-2 py-0.5 bg-ai-bg text-ai text-xs rounded-md font-mono">
+                                {field}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {aiGeneratedSql && (
+                        <div>
+                          <div className="flex items-center justify-between mb-2">
+                            <div className="flex items-center gap-2 text-xs text-ai">
+                              <Code className="w-3 h-3" />
+                              <span className="font-medium">
+                                <Term id="generated-sql">Generated SQL</Term>
+                              </span>
+                            </div>
+                            <button
+                              onClick={(e) => { e.stopPropagation(); void copyText(aiGeneratedSql); }}
+                              className="text-xs text-ai hover:text-ai-muted flex items-center gap-1"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Copy
+                            </button>
+                          </div>
+                          <pre className="p-3 bg-ai-bg rounded-lg text-xs text-foreground/80 font-mono overflow-x-auto whitespace-pre-wrap">
+                            {aiGeneratedSql}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Refinement input — final section of the panel, blends into the parent container */}
+                  <div className="border-t border-ai-border/40 pt-3 mt-1">
+                    <div className="flex items-center gap-2 mb-2">
+                      <MessageSquare className="w-3.5 h-3.5 text-ai" />
+                      <span className="text-xs font-medium text-ai">Refine your query</span>
+                      {aiConversationHistory.length > 1 && (
+                        <span className="text-[10px] text-muted-foreground ml-auto">
+                          {aiConversationHistory.length} turns
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 p-2 bg-background/60 rounded-md border border-ai-border/40 focus-within:border-ai/70 focus-within:ring-1 focus-within:ring-ai/20 transition-all">
+                      <input
+                        type="text"
+                        value={refinementQuery}
+                        onChange={(e) => setRefinementQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && refinementQuery.trim()) {
+                            handleAskMelod(refinementQuery, true);
+                          }
+                        }}
+                        placeholder="e.g., &quot;now show stats by hour&quot; or &quot;filter to just errors&quot;..."
+                        className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
+                      />
+                      <button
+                        onClick={() => refinementQuery.trim() && handleAskMelod(refinementQuery, true)}
+                        disabled={!refinementQuery.trim()}
+                        className={`px-3 py-1.5 text-xs rounded-md transition-all flex items-center gap-1.5 ${
+                          refinementQuery.trim()
+                            ? 'bg-ai text-ai-foreground hover:bg-ai/90 shadow-sm'
+                            : 'bg-muted text-muted-foreground cursor-not-allowed'
+                        }`}
+                      >
+                        <CornerDownLeft className="w-3 h-3" />
+                        Refine
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
       )}
 
       {/* AI Query Best Practices Suggestions */}
       {(queryReviewSuggestions.length > 0 || isReviewingQuery) && (
         <div className="flex items-start gap-3 px-4 py-3 bg-violet-500/5 border border-violet-500/20 rounded-xl text-sm">
-          <PivtIcon className="w-4 h-4 text-violet-400 mt-0.5 flex-shrink-0" />
+          <PivtIcon className="w-4 h-4 text-violet-700 dark:text-violet-400 mt-0.5 flex-shrink-0" />
           <div className="flex-1 min-w-0">
             {isReviewingQuery ? (
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <LoadingIcon className="w-3 h-3 text-violet-400" />
+                <LoadingIcon className="w-3 h-3 text-violet-700 dark:text-violet-400" />
                 Reviewing query for optimizations...
               </div>
             ) : (
               <>
-                <span className="text-xs font-medium text-violet-400">Query tuning</span>
+                <span className="text-xs font-medium text-violet-700 dark:text-violet-400">Query tuning</span>
                 <div className="flex flex-col gap-2 mt-1.5">
                   {queryReviewSuggestions.map((suggestion, index) => (
                     <div key={index} className="flex items-start gap-2">
@@ -5166,7 +4964,7 @@ export function Search() {
                         onClick={() => { setQuery(suggestion.optimized_query); setQueryReviewSuggestions([]); }}
                         className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-mono bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 rounded transition-colors flex-shrink-0"
                       >
-                        <Zap className="w-3 h-3 text-violet-400" />
+                        <Zap className="w-3 h-3 text-violet-700 dark:text-violet-400" />
                         Apply
                       </button>
                     </div>
@@ -5188,8 +4986,8 @@ export function Search() {
         {/* Hide timeline for visualization types that render their own charts
             or don't benefit from a histogram (lateral DAG has no per-bucket
             event density to show; cloud overview/dossier ship their own
-            activity timeline). */}
-        {!isTreeView && displayType !== 'timechart' && displayType !== 'ranked_bar' && displayType !== 'flow' && displayType !== 'asset' && displayType !== 'cloud' && displayType !== 'lateral' && displayType !== 'services' && displayType !== 'service' && displayType !== 'trace' && displayType !== 'metric' && displayType !== 'retro' && displayType !== 'baseline' && (
+            activity timeline; transforming stats commands drop `_time`). */}
+        {showEventStream && (
         <TimelineVisualization
           timelineData={timelineData}
           eventCount={histogramEventCount}
@@ -5214,6 +5012,7 @@ export function Search() {
           resultCount={displayTotalCount}
           isAggregate={isAggregateQuery}
           query={executedQuery}
+          dataset={executedDataset}
           timeRange={apiTimeRange}
           plotRange={timelinePlotRange}
           urlRarityView={searchParams.get('view') === 'rarity'}
@@ -5255,7 +5054,7 @@ export function Search() {
                   : 'w-0 opacity-0 -translate-x-full overflow-hidden'
               }`}>
                 {showFieldsPanel && fieldsPanelExpanded && (
-                  <div className="sticky top-0">
+                  <div className="sticky" style={{ top: 'var(--search-sticky-top, 0px)' }}>
                     <FieldsPanel
                       fieldStats={fieldStats}
                       baseFieldStats={baseFieldStats}
@@ -5284,7 +5083,7 @@ export function Search() {
                       }
                       isReducedFieldSet={fieldStatsReduced}
                       statsGap={fieldStatsGap}
-                      dataset={dataset}
+                      dataset={lastFieldStatsRequestRef.current?.dataset ?? dataset}
                       requestId={lastFieldStatsRequestRef.current?.request_id}
                       onLoadAllFields={loadAllFieldStats}
                     />
@@ -5293,7 +5092,7 @@ export function Search() {
               </div>
 
               {/* Results Area */}
-              <div className="flex-1 min-w-0" ref={resultsAreaRef}>
+              <div className="search-results-area flex-1 min-w-0" ref={resultsAreaRef}>
                 {/* NAN-2551: arrivals held back while the analyst is reading
                     further down. NAN-3254: the tail never pauses on volume
                     (it is a rolling window), so this is only ever "N new". */}
@@ -5309,7 +5108,7 @@ export function Search() {
                     <span className="text-emerald-700/70 dark:text-emerald-400/60">· show</span>
                   </button>
                 )}
-                <div className="w-full min-w-0 overflow-x-hidden md:[overflow-x:clip]">
+                <div className="w-full min-w-0 [overflow-x:clip]">
                   <SearchFooterProvider value={reportPhase2}>
                   <LiveRunProvider value={liveRun}>
                   {/* NAN-2551/NAN-2557: tail arrivals render in front of the
@@ -5341,8 +5140,9 @@ export function Search() {
                     onDrilldown={handleDrilldown}
                     currentPage={tablePage}
                     pageSize={tablePageSize}
+                    resultsOffset={tableResultsOffset}
                     onPageChange={handleTablePageChange}
-                    onLoadAllRows={(count) => { void handleTablePageChange(0, count); }}
+                    onLoadAllRows={(count) => { void handleTablePageChange(0, count, { loadAll: true }); }}
                     onPageSizeChange={handleTablePageSizeChange}
                     notebookActive={notebookActive}
                     onAddToNotebook={addEntityToNotebook}
@@ -5396,7 +5196,7 @@ export function Search() {
             isLoadingMore={fieldStatsLoading && fieldStats.length > 0}
             isReducedFieldSet={fieldStatsReduced}
                       statsGap={fieldStatsGap}
-                      dataset={dataset}
+                      dataset={lastFieldStatsRequestRef.current?.dataset ?? dataset}
                       requestId={lastFieldStatsRequestRef.current?.request_id}
             onLoadAllFields={loadAllFieldStats}
             // NAN-3299: scope to the executed search, not the editor text —
@@ -5411,6 +5211,180 @@ export function Search() {
           />
         </SheetContent>
       </Sheet>
+
+      {/* Full-screen dialogs (fixed inset-0) live OUTSIDE the sticky search
+          bar: inside it they'd be trapped in its z-30 stacking context,
+          under pivt (z-40/z-50). */}
+      {/* Saved queries palette — net-new UI that replaces the Search Hub
+          drawer for saved/shared queries. See SavedQueriesPalette.tsx. */}
+      <SavedQueriesPalette
+        open={savedQueriesOpen}
+        onOpenChange={setSavedQueriesOpen}
+        savedSearches={savedSearches || []}
+        sharedSearches={sharedSearches || []}
+        currentUserId={user?.id}
+        onSelectQuery={(q, mode, savedRange) => {
+          setQuery(q);
+          if (mode) setQueryMode(mode);
+          // NAN-5311: reopen with the window the query was saved with.
+          // The ref update keeps the timeRange effect from running it twice.
+          const reopenRange = savedSearchTimeRangeValue(savedRange) ?? timeRange;
+          if (reopenRange !== timeRange) {
+            prevTimeRangeRef.current = reopenRange;
+            setTimeRange(reopenRange);
+          }
+          handleSearch(1, false, q, mode ?? queryMode, reopenRange);
+        }}
+        // NAN-5695: edit and delete the analyst's own saved queries.
+        onUpdateQuery={async (id, changes) => {
+          await updateSavedSearch({ id, data: changes });
+          refetchSaved();
+        }}
+        onDeleteQuery={async (id) => {
+          await deleteSavedSearch(id);
+          refetchSaved();
+        }}
+        onScheduleQuery={
+          canScheduleReport
+            ? (q) => {
+                setSavedQueriesOpen(false);
+                setSchedulePreset({
+                  source_type: 'search',
+                  source_query: q.query,
+                  saved_query_id: typeof q.id === 'number' ? q.id : undefined,
+                  defaultName: q.name,
+                });
+              }
+            : undefined
+        }
+      />
+
+      {/* Schedule report (NAN-1793) — cron a saved query into CSV/HTML artifacts */}
+      {schedulePreset && (
+        <ScheduleReportDialog
+          open={!!schedulePreset}
+          onOpenChange={(o) => {
+            if (!o) setSchedulePreset(null);
+          }}
+          preset={schedulePreset}
+        />
+      )}
+
+      {/* Search jobs modal — opened from the More (...) menu */}
+      <SearchJobsModal
+        open={jobsModalOpen}
+        onOpenChange={setJobsModalOpen}
+        onLoadJob={(jobId) => {
+          navigate(`/search#job_id=${jobId}`);
+          setJobsModalOpen(false);
+        }}
+        onCancelJob={(jobId) => {
+          api.cancelSearchJob(jobId).catch(() => {});
+          if (jobId === asyncJobId) {
+            clearAsyncJob();
+            setIsSearching(false);
+          }
+        }}
+      />
+
+      {/* Save Query Dialog — shadcn redesign (NAN-374), ported from
+          design-ref/shadcn/query-block.jsx SaveQueryDialog. */}
+      {saveDialogOpen && (
+        <div
+          className="fixed inset-0 z-[100] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-[2px]"
+          onClick={() => setSaveDialogOpen(false)}
+          onKeyDown={(e) => { if (e.key === 'Escape') setSaveDialogOpen(false); }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[480px] max-w-[92%] bg-card border border-border rounded-xl shadow-[0_40px_100px_rgba(0,0,0,0.6)] overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-border flex items-center gap-2">
+              <Save className="w-[14px] h-[14px] text-primary" />
+              <span className="text-[13px] font-semibold text-foreground">Save query</span>
+              <button
+                type="button"
+                className="ml-auto text-muted-foreground cursor-pointer text-[16px] leading-none hover:text-foreground"
+                onClick={() => setSaveDialogOpen(false)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="px-4 py-4 space-y-3.5">
+              <div>
+                <label className="block font-mono text-[10px] tracking-[0.14em] uppercase text-muted-foreground font-semibold mb-1.5">Name</label>
+                <input
+                  autoFocus
+                  value={saveSearchName}
+                  onChange={(e) => setSaveSearchName(e.target.value)}
+                  placeholder="e.g. Failed console logins"
+                  className="w-full h-9 px-3 bg-background border border-border-2 rounded-md text-[13px] outline-none focus:border-primary/50 focus:ring-1 focus:ring-primary/25"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && saveSearchName.trim() && !saving) {
+                      e.preventDefault();
+                      handleSaveSearch();
+                    }
+                  }}
+                />
+              </div>
+              <div>
+                <label className="block font-mono text-[10px] tracking-[0.14em] uppercase text-muted-foreground font-semibold mb-1.5">
+                  Description <span className="text-muted-foreground/60 normal-case tracking-normal">(optional)</span>
+                </label>
+                <textarea
+                  value={saveSearchDescription}
+                  onChange={(e) => setSaveSearchDescription(e.target.value)}
+                  rows={2}
+                  placeholder="Short explanation for your team"
+                  className="w-full px-3 py-2 bg-background border border-border-2 rounded-md text-[13px] outline-none focus:border-primary/50 focus:ring-1 focus:ring-primary/25 resize-none"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                {/* NAN-5311: the window this query reopens on — a preset stays relative to now. */}
+                <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+                  Time range{' '}
+                  <span className="font-mono text-[10.5px] text-foreground/80" data-testid="save-query-time-range">
+                    {timeRange.type === 'preset' && isTimeRangePreset(timeRange.preset)
+                      ? timeRange.preset
+                      : formatTimeWindow(toApiTimeRange(timeRange))}
+                  </span>
+                </span>
+                <label className="inline-flex shrink-0 items-center gap-2 cursor-pointer">
+                  <Checkbox
+                    checked={saveSearchShared}
+                    onCheckedChange={(checked) => setSaveSearchShared(checked === true)}
+                    className="h-3.5 w-3.5"
+                  />
+                  <span className="text-[12px] text-foreground/80">Share with team</span>
+                </label>
+              </div>
+            </div>
+            <div className="px-4 py-3 border-t border-border flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSaveDialogOpen(false)}
+                className="h-8 px-3 rounded-md text-[12px] text-foreground/80 hover:bg-foreground/5"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!saveSearchName.trim() || saving}
+                onClick={handleSaveSearch}
+                className={`h-8 px-3 rounded-md text-[12px] font-semibold inline-flex items-center gap-1.5 ${
+                  saveSearchName.trim() && !saving
+                    ? 'bg-primary text-primary-foreground hover:bg-primary/90'
+                    : 'bg-foreground/5 text-muted-foreground cursor-not-allowed'
+                }`}
+              >
+                {saving && <LoadingIcon className="w-3.5 h-3.5" />}
+                Save query
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add to Dashboard Dialog */}
       <AddToDashboardDialog

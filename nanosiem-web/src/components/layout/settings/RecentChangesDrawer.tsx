@@ -6,14 +6,16 @@
  * `AuditDrawer`.
  */
 
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Clock, X, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useRecentAuditChanges } from '@/hooks/use-api';
 import { useAuth } from '@/contexts/AuthContext';
+import { useCapabilities, type Capabilities } from '@/hooks/use-capabilities';
 import { SHELL_READ_PERMISSIONS } from '@/lib/shell-permissions';
 import { auditActorLabel } from '@/lib/audit-feed';
+import { formatUTC } from '@/lib/date-utils';
 import type { AuditLogEntry } from '@/lib/api/types';
 
 interface RecentChangesDrawerProps {
@@ -31,38 +33,45 @@ function toneFor(entry: AuditLogEntry): Tone {
   return 'neutral';
 }
 
+interface AuditEntryTarget {
+  href: string;
+  permissions?: string | string[];
+  capability?: keyof Capabilities;
+}
+
 /**
- * Map an audit entry's resource_type → settings route. Conservative: when we
- * don't know, leave the row non-clickable rather than send the user somewhere
- * weird.
+ * Map an audit entry's resource_type → settings route + access gate.
+ * Conservative: when we don't know, or the viewer lacks permission/capability
+ * for the destination, leave the row non-clickable rather than routing to
+ * Access Denied.
  */
-function targetForEntry(entry: AuditLogEntry): string | null {
+function targetForEntry(entry: AuditLogEntry): AuditEntryTarget | null {
   const rt = (entry.resource_type || '').toLowerCase();
   switch (rt) {
-    case 'user': return '/settings/access-control?tab=users';
-    case 'group': return '/settings/access-control?tab=groups';
-    case 'role': return '/settings/access-control?tab=roles';
+    case 'user': return { href: '/settings/access-control?tab=users', permissions: 'users:view' };
+    case 'group': return { href: '/settings/access-control?tab=groups', permissions: 'groups:view' };
+    case 'role': return { href: '/settings/access-control?tab=roles', permissions: 'roles:view' };
     case 'apikey':
-    case 'api_key': return '/settings/access-control?tab=api-keys';
-    case 'session': return '/settings/access-control?tab=sessions';
-    case 'webhook': return '/settings/webhooks';
+    case 'api_key': return { href: '/settings/access-control?tab=api-keys', permissions: 'apikeys:view' };
+    case 'session': return { href: '/settings/access-control?tab=sessions', permissions: 'sessions:admin' };
+    case 'webhook': return { href: '/settings/notifications', permissions: 'settings:webhooks' };
     case 'oidc':
     case 'oidc_provider':
-    case 'sso': return '/settings/oidc';
+    case 'sso': return { href: '/settings/oidc', permissions: 'settings:system', capability: 'sso' };
     case 'risk_settings':
-    case 'risk': return '/settings/risk';
+    case 'risk': return { href: '/settings/risk', permissions: 'risk:configure', capability: 'risk' };
     case 'prevalence_settings':
-    case 'prevalence': return '/settings/prevalence';
+    case 'prevalence': return { href: '/settings/prevalence', permissions: 'prevalence:configure' };
     case 'retention':
-    case 'storage': return '/settings/storage';
+    case 'storage': return { href: '/settings/storage', permissions: 'settings:retention' };
     case 'search_settings':
-    case 'search': return '/settings/search';
+    case 'search': return { href: '/settings/search', permissions: 'settings:system' };
     case 'case_settings':
-    case 'case': return '/settings/cases';
-    case 'queue': return '/settings/cases/queues';
+    case 'case': return { href: '/settings/cases', permissions: 'settings:system', capability: 'cases' };
+    case 'queue': return { href: '/settings/cases/queues', permissions: 'settings:system', capability: 'cases' };
     case 'enrichment':
-    case 'enrichment_agent': return '/enrichments';
-    case 'audit_log': return '/settings/audit';
+    case 'enrichment_agent': return { href: '/marketplace', permissions: 'enrichments:view' };
+    case 'audit_log': return { href: '/settings/audit', permissions: 'audit:view' };
     default: return null;
   }
 }
@@ -81,9 +90,36 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
   const navigate = useNavigate();
   const query = useMemo(() => ({ limit: 50 }), []);
   // Fetch only while open, and only for roles that can read audit (NAN-5325).
-  const canReadAudit = useAuth().hasPermission(SHELL_READ_PERMISSIONS.audit);
+  const { hasPermission, hasAnyPermission } = useAuth();
+  const { capabilities } = useCapabilities();
+  const canReadAudit = hasPermission(SHELL_READ_PERMISSIONS.audit);
   const { data, loading, error } = useRecentAuditChanges(query, { skip: !open || !canReadAudit });
   const entries = data?.logs ?? [];
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const resolveClickableTarget = (entry: AuditLogEntry): string | null => {
+    const target = targetForEntry(entry);
+    if (!target) return null;
+    if (target.capability && !capabilities[target.capability]) return null;
+    if (target.permissions) {
+      const ok = Array.isArray(target.permissions)
+        ? hasAnyPermission(target.permissions)
+        : hasPermission(target.permissions);
+      if (!ok) return null;
+    }
+    return target.href;
+  };
 
   if (!open) return null;
 
@@ -94,7 +130,7 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
 
       {/* Drawer */}
       <aside
-        className="absolute top-[42px] right-0 bottom-[22px] w-[380px] z-50 border-l border-border flex flex-col"
+        className="absolute top-[42px] right-0 bottom-[22px] w-full max-w-[380px] z-50 border-l border-border flex flex-col"
         style={{ background: 'var(--panel)' }}
         aria-label="Recent configuration changes"
       >
@@ -118,8 +154,13 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
             <div className="px-3 py-6 text-center text-[11.5px] text-muted-foreground">Loading…</div>
           )}
           {error && (
-            <div className="px-3 py-6 text-center text-[11.5px] text-red-500">
-              Couldn't load audit log. {String(error)}
+            <div role="alert" className="px-3 py-6 text-center text-[11.5px] text-destructive">
+              Couldn't load audit log.{' '}
+              {error instanceof Error
+                ? error.message
+                : typeof error === 'object' && error !== null && 'message' in error
+                  ? String((error as { message: unknown }).message)
+                  : String(error)}
             </div>
           )}
           {!loading && !error && entries.length === 0 && (
@@ -128,7 +169,7 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
             </div>
           )}
           {entries.map(ev => {
-            const target = targetForEntry(ev);
+            const target = resolveClickableTarget(ev);
             const tone = toneFor(ev);
             const detail = ev.message
               || (ev.resource_name ? `${ev.action || 'changed'} · ${ev.resource_name}` : ev.action || '');
@@ -144,13 +185,16 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
               >
                 <div className="flex items-center gap-2">
                   <span className={cn(
-                    'w-1 h-1 rounded-full',
-                    tone === 'good' && 'bg-emerald-500',
-                    tone === 'warn' && 'bg-yellow-500',
-                    tone === 'danger' && 'bg-red-500',
+                    'w-1.5 h-1.5 rounded-full shrink-0',
+                    tone === 'good' && 'bg-emerald-600 dark:bg-emerald-500',
+                    tone === 'warn' && 'bg-amber-600 dark:bg-amber-500',
+                    tone === 'danger' && 'bg-red-600 dark:bg-red-500',
                     tone === 'neutral' && 'bg-muted-foreground',
                   )} />
-                  <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums shrink-0">
+                  <span
+                    className="font-mono text-[10px] text-muted-foreground/80 tabular-nums shrink-0"
+                    title={formatUTC(ev.timestamp)}
+                  >
                     {relativeAge(ev.timestamp)}
                   </span>
                   <span className="font-mono text-[10.5px] text-foreground/80 truncate">

@@ -1,0 +1,22 @@
+{
+  "id": "cisco_umbrella_csv",
+  "category": "enterprise_blind30",
+  "vendor": "Cisco Umbrella CSV",
+  "description": "Enterprise enterprise blind30 telemetry (TSV/CSV/Pipe/ELFF) for Cisco Umbrella CSV [blind30]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "\"2026-11-28 14:22:01\",\"alice@corp.example.com\",\"alice@corp.example.com,HQ-Laptop\",\"10.20.1.15\",\"198.51.100.1\",\"Allowed\",\"1 (A)\",\"NOERROR\",\"api.example.com.\",\"Business,Software/Technology\"",
+    "\"2026-11-28 14:22:05\",\"bob@corp.example.com\",\"bob@corp.example.com,Branch-PC\",\"10.20.2.20\",\"198.51.100.2\",\"Blocked\",\"1 (A)\",\"NXDOMAIN\",\"malware.example.net.\",\"Malware\"",
+    "\"2026-11-28 14:22:10\",\"charlie@corp.example.com\",\"charlie@corp.example.com\",\"10.20.1.18\",\"198.51.100.1\",\"Allowed\",\"28 (AAAA)\",\"NOERROR\",\"cdn.example.org.\",\"Content Delivery Networks\"",
+    "\"2026-11-28 14:22:15\",\"dave@corp.example.com\",\"dave@corp.example.com\",\"10.20.3.30\",\"198.51.100.3\",\"Blocked\",\"1 (A)\",\"NOERROR\",\"phish.example.org.\",\"Phishing\"",
+    "\"2026-11-28 14:22:20\",\"eve@corp.example.com\",\"eve@corp.example.com\",\"10.20.1.40\",\"198.51.100.1\",\"Allowed\",\"16 (TXT)\",\"NOERROR\",\"_dmarc.example.com.\",\"Business\"",
+    "\"2026-11-28 14:22:25\",\"svc-ci@corp.example.com\",\"svc-ci@corp.example.com\",\"10.20.4.12\",\"198.51.100.1\",\"Allowed\",\"1 (A)\",\"SERVFAIL\",\"broken.example.net.\",\"Uncategorized\""
+  ]
+}

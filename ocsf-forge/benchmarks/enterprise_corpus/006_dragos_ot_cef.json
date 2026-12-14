@@ -1,0 +1,22 @@
+{
+  "id": "dragos_ot_cef",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Dragos OT CEF",
+  "description": "Enterprise databases storage mainframe ot telemetry (CEF) for Dragos OT CEF [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<131>Nov 28 14:22:01 dragos-site-01 CEF:0|Dragos|Dragos Platform|2.8|DRAGOS-1042|Unauthorized Modbus Write Multiple Registers|9|rt=1795875721000 src=10.30.2.15 spt=51422 dst=10.30.50.10 dpt=502 proto=TCP app=Modbus act=Detected shost=eng-ws-01.corp.example.com dhost=plc-turbine-01.corp.example.com cs1Label=KillChainStage cs1=Inhibit Response Function cs2Label=Sensor cs2=ot-sensor-substation-01",
+    "<131>Nov 28 14:22:06 dragos-site-01 CEF:0|Dragos|Dragos Platform|2.8|DRAGOS-1058|DNP3 Cold Restart Command Issued|10|rt=1795875726000 src=10.30.2.20 spt=52110 dst=10.30.50.15 dpt=20000 proto=TCP app=DNP3 act=Detected shost=hmi-ops-02.corp.example.com dhost=rtu-feeder-04.corp.example.com cs1Label=KillChainStage cs1=Impair Process Control cs2Label=Sensor cs2=ot-sensor-substation-01",
+    "<132>Nov 28 14:22:11 dragos-site-01 CEF:0|Dragos|Dragos Platform|2.8|DRAGOS-1102|New Engineering Workstation Communicating with PLC|7|rt=1795875731000 src=10.20.8.41 spt=49880 dst=10.30.50.12 dpt=102 proto=TCP app=S7comm act=Detected shost=wkstn-eve.corp.example.com dhost=plc-siemens-02.corp.example.com cs1Label=KillChainStage cs1=Lateral Movement cs2Label=Sensor cs2=ot-sensor-plant-02",
+    "<131>Nov 28 14:22:16 dragos-site-01 CEF:0|Dragos|Dragos Platform|2.8|DRAGOS-1144|S7comm PLC Program Download Detected|9|rt=1795875736000 src=10.30.2.15 spt=53011 dst=10.30.50.12 dpt=102 proto=TCP app=S7comm act=Detected shost=eng-ws-01.corp.example.com dhost=plc-siemens-02.corp.example.com cs1Label=KillChainStage cs1=Execution cs2Label=Sensor cs2=ot-sensor-plant-02",
+    "<132>Nov 28 14:22:21 dragos-site-01 CEF:0|Dragos|Dragos Platform|2.8|DRAGOS-1201|SMB Traffic Crossing IT-OT Boundary|8|rt=1795875741000 src=10.20.5.33 spt=50100 dst=10.30.2.20 dpt=445 proto=TCP app=SMB act=Detected shost=wkstn-diana.corp.example.com dhost=hmi-ops-02.corp.example.com cs1Label=KillChainStage cs1=Lateral Movement cs2Label=Sensor cs2=ot-sensor-dmz-01",
+    "<132>Nov 28 14:22:26 dragos-site-01 CEF:0|Dragos|Dragos Platform|2.8|DRAGOS-1255|OPC-UA Anonymous Session Established|7|rt=1795875746000 src=10.30.2.25 spt=55210 dst=10.30.50.20 dpt=4840 proto=TCP app=OPC-UA act=Detected shost=historian-01.corp.example.com dhost=scada-srv-01.corp.example.com cs1Label=KillChainStage cs1=Collection cs2Label=Sensor cs2=ot-sensor-plant-02"
+  ]
+}

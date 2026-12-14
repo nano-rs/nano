@@ -19,6 +19,7 @@ pub mod postgres_preflight;
 pub mod repo_error;
 pub mod repo_store;
 pub mod repository;
+pub mod slow_query;
 
 pub use clickhouse_migrate::{ClickHouseMigrateError, ClickHouseMigrator};
 pub use config::DatabaseConfig;
@@ -35,3 +36,11 @@ pub use postgres_preflight::{
 };
 pub use repo_error::RepoError;
 pub use repository::*;
+pub use slow_query::{
+    apply_slow_query_logging, configured_slow_query_warn_threshold, evaluate_slow_query_rows,
+    parse_slow_query_warn_threshold, pg_connect_options_from_url,
+    probe_pg_stat_statements_headroom, probe_pg_stat_statements_headroom_default,
+    sanitize_query_preview, PgSlowQueryEntry, PgSlowQueryHeadroomReport, PgSlowQueryProbeStatus,
+    PgStatDeltaTracker, PgStatStatementRow, DEFAULT_PG_SLOW_QUERY_WARN_MS,
+    DEFAULT_PG_STATEMENT_BUDGET_MS, DEFAULT_SLOW_QUERY_WARN_COOLDOWN, PG_SLOW_QUERY_WARN_MS_ENV,
+};

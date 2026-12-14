@@ -1,0 +1,24 @@
+{
+  "id": "sophos_utm",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Sophos UTM",
+  "description": "Google SecOps [SOPHOS_UTM] (KV) — Sophos UTM packetfilter bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "timestamp=\"2026-11-15T10:50:01Z\" device=\"utm-gw01\" id=\"2001\" severity=\"info\" sys=\"SecureNet\" sub=\"packetfilter\" name=\"Packet dropped\" action=\"drop\" fwrule=\"60001\" initf=\"eth1\" outitf=\"eth0\" srcip=\"198.51.100.81\" dstip=\"203.0.113.12\" proto=\"6\" srcport=\"48122\" dstport=\"22\" tcpflags=\"SYN\"",
+    "timestamp=\"2026-11-15T10:50:29Z\" device=\"utm-gw01\" id=\"2002\" severity=\"info\" sys=\"SecureNet\" sub=\"packetfilter\" name=\"Packet accepted\" action=\"accept\" fwrule=\"12\" initf=\"eth0\" outitf=\"eth1\" srcip=\"10.18.1.24\" dstip=\"198.51.100.40\" proto=\"6\" srcport=\"53104\" dstport=\"443\" tcpflags=\"SYN\"",
+    "timestamp=\"2026-11-15T10:51:14Z\" device=\"utm-gw01\" id=\"2001\" severity=\"warn\" sys=\"SecureNet\" sub=\"packetfilter\" name=\"Packet dropped\" action=\"drop\" fwrule=\"60001\" initf=\"eth1\" outitf=\"eth0\" srcip=\"192.0.2.88\" dstip=\"203.0.113.12\" proto=\"6\" srcport=\"59012\" dstport=\"3389\" tcpflags=\"SYN\"",
+    "timestamp=\"2026-11-15T10:51:48Z\" device=\"utm-gw01\" id=\"2002\" severity=\"info\" sys=\"SecureNet\" sub=\"packetfilter\" name=\"Packet accepted\" action=\"accept\" fwrule=\"8\" initf=\"eth0\" outitf=\"eth1\" srcip=\"10.18.2.15\" dstip=\"198.51.100.53\" proto=\"17\" srcport=\"51400\" dstport=\"53\" tcpflags=\"NONE\"",
+    "timestamp=\"2026-11-15T10:52:22Z\" device=\"utm-gw01\" id=\"2003\" severity=\"warn\" sys=\"SecureNet\" sub=\"packetfilter\" name=\"Packet rejected\" action=\"reject\" fwrule=\"24\" initf=\"eth0\" outitf=\"eth1\" srcip=\"10.18.3.33\" dstip=\"198.51.100.175\" proto=\"6\" srcport=\"54811\" dstport=\"4444\" tcpflags=\"SYN\"",
+    "timestamp=\"2026-11-15T10:53:08Z\" device=\"utm-gw01\" id=\"2002\" severity=\"info\" sys=\"SecureNet\" sub=\"packetfilter\" name=\"Packet accepted\" action=\"accept\" fwrule=\"15\" initf=\"eth1\" outitf=\"eth2\" srcip=\"198.51.100.34\" dstip=\"10.18.10.12\" proto=\"6\" srcport=\"60211\" dstport=\"443\" tcpflags=\"SYN\"",
+    "timestamp=\"2026-11-15T10:53:45Z\" device=\"utm-gw01\" id=\"2001\" severity=\"info\" sys=\"SecureNet\" sub=\"packetfilter\" name=\"Packet dropped\" action=\"drop\" fwrule=\"60002\" initf=\"eth1\" outitf=\"eth0\" srcip=\"203.0.113.99\" dstip=\"203.0.113.12\" proto=\"17\" srcport=\"52910\" dstport=\"161\" tcpflags=\"NONE\""
+  ]
+}

@@ -307,6 +307,8 @@ pub const ALERT_ASSIGNED: &str = "alert_assigned";
 pub const ALERT_BULK_ACKNOWLEDGED: &str = "alert_bulk_acknowledged";
 /// Alerts were bulk closed
 pub const ALERT_BULK_CLOSED: &str = "alert_bulk_closed";
+/// Alerts were bulk assigned
+pub const ALERT_BULK_ASSIGNED: &str = "alert_bulk_assigned";
 
 // =============================================================================
 // Query Library Actions
@@ -550,6 +552,17 @@ pub const HUNT_SOURCE_CAPABILITY_RESET: &str = "hunt_source_capability_reset";
 /// unattended sweeps. An administrative act (`hunts:manage`), never one a
 /// runner performs for itself; heartbeats and claims are not audited.
 pub const HUNT_RUNNER_REGISTERED: &str = "hunt_runner_registered";
+/// An administrator explicitly bound, rotated, or cleared the API key
+/// exclusively bound to a hunt runner (`hunts:manage`), bumping its fence
+/// whenever the binding changed so in-flight leases under the old key cannot
+/// continue.
+pub const HUNT_RUNNER_API_KEY_REBOUND: &str = "hunt_runner_api_key_rebound";
+/// A hunt runner's credential / auth probe degraded (e.g. transitioned to
+/// `expiring_soon` or `expired`). Emitted on state transition only.
+pub const HUNT_RUNNER_AUTH_DEGRADED: &str = "hunt_runner_auth_degraded";
+/// A hunt runner reported an incompatible coding CLI version
+/// (`auth_status = 'cli_incompatible'`). Emitted on state transition only.
+pub const HUNT_RUNNER_CLI_INCOMPATIBLE: &str = "hunt_runner_cli_incompatible";
 /// An analyst authorised one machine to run unattended sweeps on Antigravity
 /// (NAN-2264).
 ///
@@ -995,6 +1008,8 @@ pub const HEALTH_MONITORING_UPDATED: &str = "health_monitoring_updated";
 pub const DEVELOPER_SETTINGS_UPDATED: &str = "developer_settings_updated";
 /// Search admission settings were updated
 pub const SEARCH_SETTINGS_UPDATED: &str = "search_settings_updated";
+/// nano/etch automatic parser self-healing settings were updated
+pub const ETCH_AUTO_HEAL_SETTINGS_UPDATED: &str = "etch_auto_heal_settings_updated";
 /// AI provider was updated
 pub const AI_PROVIDER_UPDATED: &str = "ai_provider_updated";
 /// AI provider connection was validated
@@ -1143,6 +1158,8 @@ pub const MITRE_CATALOG_SYNCED: &str = "mitre_catalog_synced";
 pub const MARKETPLACE_REPO_CREATED: &str = "marketplace_repo_created";
 /// Marketplace repository was updated
 pub const MARKETPLACE_REPO_UPDATED: &str = "marketplace_repo_updated";
+/// Marketplace repository was deleted
+pub const MARKETPLACE_REPO_DELETED: &str = "marketplace_repo_deleted";
 
 // =============================================================================
 // GDPR Anonymization Actions
@@ -1172,6 +1189,19 @@ pub const INGEST_TOKEN_REVOKED: &str = "ingest_token_revoked";
 pub const INGEST_TOKEN_BOUND: &str = "ingest_token_bound";
 /// The install-wide ingest token's state changed (enabled, mode or binding)
 pub const INGEST_TOKEN_SETTINGS_UPDATED: &str = "ingest_token_settings_updated";
+
+// =============================================================================
+// Vector Native mTLS Certificate Actions
+// =============================================================================
+
+/// A Vector native (:6000) mTLS client certificate and dedicated per-sender CA were minted
+pub const VECTOR_MTLS_CERT_CREATED: &str = "vector_mtls_cert_created";
+/// A Vector native mTLS client certificate was renewed under its existing per-sender CA
+pub const VECTOR_MTLS_CERT_RENEWED: &str = "vector_mtls_cert_renewed";
+/// A Vector native mTLS client certificate and its per-sender CA were revoked
+pub const VECTOR_MTLS_CERT_REVOKED: &str = "vector_mtls_cert_revoked";
+/// Active Vector native mTLS client CA anchors were synced to ingest nodes
+pub const VECTOR_MTLS_CA_SYNCED: &str = "vector_mtls_ca_synced";
 
 // =============================================================================
 // Ingestion Pause Actions (NAN-5217)
@@ -1290,6 +1320,11 @@ pub const SECURITY_CRITICAL_ACTIONS: &[&str] = &[
     INGEST_TOKEN_REVOKED,
     INGEST_TOKEN_BOUND,
     INGEST_TOKEN_SETTINGS_UPDATED,
+    // Vector native mTLS certificate lifecycle — admin-gated (`settings:system`),
+    // low-volume changes to who may authenticate on :6000 via mTLS.
+    VECTOR_MTLS_CERT_CREATED,
+    VECTOR_MTLS_CERT_RENEWED,
+    VECTOR_MTLS_CERT_REVOKED,
     // Case settings (NAN-5607, release review P2-16): an admin save, rare. It
     // can turn pivt case-action confirmation off, after which confirm-tier
     // AI case actions apply without an analyst, so the record must survive.
@@ -1444,6 +1479,9 @@ mod durable_classifier_tests {
             "ingest_token_revoked",
             "ingest_token_bound",
             "ingest_token_settings_updated",
+            "vector_mtls_cert_created",
+            "vector_mtls_cert_renewed",
+            "vector_mtls_cert_revoked",
             "ingestion_paused",
             "ingestion_resumed",
             // NAN-5785: removing a log source can blind a feed.

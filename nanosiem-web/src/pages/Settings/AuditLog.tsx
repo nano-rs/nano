@@ -14,6 +14,7 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { auditFiltersFromSearch, auditFiltersToSearch, sameAuditUrlFilters } from '@/lib/audit-filters';
 import { auditActorLabel } from '@/lib/audit-feed';
 import { Button } from '@/components/ui/button';
@@ -48,65 +49,31 @@ import {
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useToast } from '@/hooks/use-toast';
 import { api, AuditLogEntry, AuditLogQuery } from '@/lib/api';
+import { normalizeAuditTimestampUtc, toDateTimeLocalUtc } from '@/lib/api/audit';
 import { formatUTC } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
 import { auditCsv } from '@/lib/audit-csv';
-import { ALL_FILTER, AUDIT_SEARCH_DEBOUNCE_MS, auditActionOptions } from '@/lib/audit-actions';
+import { ALL_FILTER, AUDIT_SEARCH_DEBOUNCE_MS, AUDIT_SOURCES, auditActionOptions } from '@/lib/audit-actions';
 import { Term } from '@/components/ui/term';
-
-
-
-// Audit source subsystems for filtering
-const AUDIT_SOURCES = [
-  { value: ALL_FILTER, label: 'All Sources' },
-  { value: 'search', label: 'Search' },
-  { value: 'auth', label: 'Authentication' },
-  { value: 'detection', label: 'Detection' },
-  { value: 'user', label: 'User Management' },
-  { value: 'case', label: 'Cases' },
-  { value: 'dashboard', label: 'Dashboards' },
-  { value: 'notebook', label: 'Notebooks' },
-  { value: 'alert', label: 'Alerts' },
-  { value: 'apikey', label: 'API Keys' },
-  { value: 'role', label: 'Roles' },
-  { value: 'group', label: 'Groups' },
-  { value: 'log_source', label: 'Log Sources' },
-  { value: 'source_config', label: 'Source Configs' },
-  { value: 'enrichment', label: 'Enrichment' },
-  { value: 'custom_enrichment', label: 'Custom Enrichment' },
-  { value: 'oidc', label: 'OIDC' },
-  { value: 'parser_repo', label: 'Parser Repos' },
-  { value: 'rule_repo', label: 'Rule Repos' },
-  { value: 'playbook', label: 'Playbooks' },
-  { value: 'playbook_repo', label: 'Playbook Repos' },
-  { value: 'marketplace', label: 'Marketplace' },
-  { value: 'session', label: 'Sessions' },
-  { value: 'settings', label: 'System Settings' },
-  { value: 'tuning', label: 'Auto-Tuning' },
-  { value: 'credentials', label: 'Credentials' },
-  { value: 'identity', label: 'Identity Providers' },
-  { value: 'agent_enrichment', label: 'Agent Enrichment' },
-  { value: 'query_library', label: 'Query Library' },
-];
 
 function getActionTone(action: string): string {
   if (action.includes('deleted') || action.includes('failed') || action.includes('removed')) {
-    return 'bg-red-500/10 text-red-400 border-red-500/20';
+    return 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20';
   }
   if (action.includes('created') || action.includes('imported')) {
-    return 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20';
+    return 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20';
   }
   if (action.includes('updated') || action.includes('terminated') || action.includes('toggled') || action.includes('disabled')) {
-    return 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20';
+    return 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20';
   }
   if (action.includes('deployed') || action.includes('enabled') || action.includes('synced')) {
-    return 'bg-blue-500/10 text-blue-400 border-blue-500/20';
+    return 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20';
   }
   if (action.includes('login') || action.includes('logout')) {
     return 'bg-primary/10 text-primary border-primary/20';
   }
   if (action.includes('acknowledged') || action.includes('closed') || action.includes('assigned')) {
-    return 'bg-purple-500/10 text-purple-400 border-purple-500/20';
+    return 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20';
   }
   return 'bg-muted/40 text-muted-foreground border-border';
 }
@@ -127,6 +94,7 @@ export function AuditLogContent() {
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [total, setTotal] = useState(0);
   const [degradedReason, setDegradedReason] = useState<string | null>(null);
+  const [truncationWarnings, setTruncationWarnings] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   // Full-page spinner only before the first answer: afterwards a refetch
   // (e.g. each search keystroke) must not unmount the search box.
@@ -179,6 +147,74 @@ export function AuditLogContent() {
   const [selectedLog, setSelectedLog] = useState<AuditLogEntry | null>(null);
   const [detailDialogOpen, setDetailDialogOpen] = useState(false);
 
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ query?: string; action?: string; resource_type?: string }>({
+        name: 'audit.filter',
+        description: 'Filter the audit log by search query, action, or resource type (empty string clears a filter).',
+        params: {
+          query: { type: 'string', description: 'Search text', maxLength: 200 },
+          action: { type: 'string', description: 'Audit action filter', maxLength: 100 },
+          resource_type: { type: 'string', description: 'Resource type filter', maxLength: 100 },
+        },
+        permission: 'audit:view',
+        mutates: false,
+        run: async (p) => {
+          if (p.query !== undefined) setSearchQuery(p.query);
+          if (p.action !== undefined || p.resource_type !== undefined) {
+            setFilters((prev) => ({
+              ...prev,
+              offset: 0,
+              ...(p.action !== undefined ? { action: p.action || undefined } : {}),
+              ...(p.resource_type !== undefined ? { resource_type: p.resource_type || undefined } : {}),
+            }));
+          }
+          return { summary: 'Updated audit log filters' };
+        },
+      }),
+    ],
+    [],
+  );
+
+  usePivtPage({
+    icon: 'Shield',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: 'Audit Log',
+      facts: [
+        { label: 'matching', value: `${total.toLocaleString()} entries (showing ${logs.length})` },
+        ...(filters.action ? [{ label: 'action', value: filters.action }] : []),
+        ...(filters.resource_type ? [{ label: 'resource', value: filters.resource_type }] : []),
+        ...(degradedReason ? [{ label: 'status', value: degradedReason }] : []),
+      ],
+      data: {
+        filters: {
+          q: filters.q ?? null,
+          action: filters.action ?? null,
+          source: filters.source ?? null,
+          resource_type: filters.resource_type ?? null,
+        },
+        total,
+        degraded_reason: degradedReason,
+        entries: logs.slice(0, 15).map((ev) => ({
+          id: ev.id,
+          timestamp: ev.timestamp,
+          actor: auditActorLabel(ev),
+          action: ev.action ?? null,
+          resource_type: ev.resource_type ?? null,
+          resource_name: ev.resource_name ?? null,
+          success: ev.success,
+          message: ev.message ? ev.message.slice(0, 160) : null,
+        })),
+      },
+    }),
+    actions: pivtActions,
+    suggestions: [
+      'Summarize recent failed or high-impact admin actions',
+      'Who recently changed roles, rules, or API keys?',
+    ],
+  });
+
   const fetchData = async () => {
     setLoading(true);
     try {
@@ -186,6 +222,14 @@ export function AuditLogContent() {
       setLogs(response.logs);
       setTotal(response.total);
       setDegradedReason(response.degraded ? (response.degraded_reason ?? 'Audit store degraded') : null);
+      const warnings = response.warnings?.filter(Boolean) ?? [];
+      setTruncationWarnings(
+        warnings.length > 0
+          ? warnings
+          : response.truncated
+            ? ['Scan limit reached; narrow the time range or add filters to see all matching audit logs.']
+            : [],
+      );
     } catch (err) {
       toast({
         title: 'Error',
@@ -204,11 +248,19 @@ export function AuditLogContent() {
 
 
   const handleFilterChange = (key: keyof AuditLogQuery, value: string) => {
-    setFilters(prev => ({
-      ...prev,
-      [key]: value || undefined,
-      offset: 0,
-    }));
+    const normalized =
+      key === 'start_time' || key === 'end_time'
+        ? normalizeAuditTimestampUtc(value)
+        : value.trim() || undefined;
+    setFilters(prev => {
+      const next: AuditLogQuery = { ...prev, offset: 0 };
+      if (normalized) {
+        (next as Record<string, unknown>)[key] = normalized;
+      } else {
+        delete next[key];
+      }
+      return next;
+    });
   };
 
   const handlePageChange = (direction: 'prev' | 'next') => {
@@ -362,21 +414,47 @@ export function AuditLogContent() {
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <label className="text-[11px] text-muted-foreground">Start Time</label>
+                <label htmlFor="audit-resource-type" className="text-[11px] text-muted-foreground">Resource Type</label>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    id="audit-resource-type"
+                    placeholder="e.g. api_key, inputlookup, log_source"
+                    value={filters.resource_type || ''}
+                    onChange={(e) => handleFilterChange('resource_type', e.target.value)}
+                    className="h-8 text-[12px] border-border font-mono"
+                  />
+                  {filters.resource_type && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label="Clear resource type"
+                      className="h-8 px-2 text-[11px]"
+                      onClick={() => handleFilterChange('resource_type', '')}
+                    >
+                      Clear
+                    </Button>
+                  )}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="audit-start-time" className="text-[11px] text-muted-foreground">Start Time (UTC)</label>
                 <Input
+                  id="audit-start-time"
                   type="datetime-local"
-                  value={filters.start_time || ''}
+                  value={toDateTimeLocalUtc(filters.start_time)}
                   onChange={(e) => handleFilterChange('start_time', e.target.value)}
-                  className="h-8 text-[12px] border-border"
+                  className="h-8 text-[12px] border-border font-mono"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-[11px] text-muted-foreground">End Time</label>
+                <label htmlFor="audit-end-time" className="text-[11px] text-muted-foreground">End Time (UTC)</label>
                 <Input
+                  id="audit-end-time"
                   type="datetime-local"
-                  value={filters.end_time || ''}
+                  value={toDateTimeLocalUtc(filters.end_time)}
                   onChange={(e) => handleFilterChange('end_time', e.target.value)}
-                  className="h-8 text-[12px] border-border"
+                  className="h-8 text-[12px] border-border font-mono"
                 />
               </div>
               <Button
@@ -426,6 +504,16 @@ export function AuditLogContent() {
           <span className="font-medium">Partial audit view.</span>{' '}
           The event database is not answering, so only the most important events are shown: sign-ins, <Term id="mfa">MFA</Term>, API keys and credentials.
           <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">{degradedReason}</div>
+        </div>
+      )}
+
+      {truncationWarnings.length > 0 && (
+        <div role="status" data-testid="audit-truncation-warning" className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-foreground">
+          <span className="font-medium">Audit scan capped.</span>{' '}
+          Showing partial results — narrow the time range or filters to inspect every event.
+          <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">
+            {truncationWarnings.join(' · ')}
+          </div>
         </div>
       )}
 
@@ -509,9 +597,9 @@ export function AuditLogContent() {
                   </td>
                   <td className="px-3 py-1 whitespace-nowrap">
                     {log.success ? (
-                      <CircleCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      <CircleCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                     ) : (
-                      <XCircle className="w-3.5 h-3.5 text-red-400" />
+                      <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
                     )}
                   </td>
                 </tr>
@@ -583,13 +671,13 @@ export function AuditLogContent() {
                 <p className="flex items-center gap-1.5">
                   {selectedLog.success ? (
                     <>
-                      <CircleCheck className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="text-[11px] text-emerald-400">Success</span>
+                      <CircleCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span className="text-[11px] text-emerald-700 dark:text-emerald-400">Success</span>
                     </>
                   ) : (
                     <>
-                      <XCircle className="w-3.5 h-3.5 text-red-400" />
-                      <span className="text-[11px] text-red-400">Failed</span>
+                      <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                      <span className="text-[11px] text-red-600 dark:text-red-400">Failed</span>
                     </>
                   )}
                 </p>

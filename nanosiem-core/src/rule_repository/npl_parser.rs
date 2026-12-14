@@ -131,10 +131,12 @@ pub fn parse_npl(content: &str) -> Result<NplRule, NplParseError> {
 
 /// Extract the log sources an nPL query restricts itself to.
 ///
-/// Matches both spellings and both shapes:
+/// Matches both spellings and both shapes, with the value bare, double- or
+/// single-quoted:
 ///   source_type=windows_sysmon                     (UDM)
 ///   source_type="windows_sysmon" OR source_type=…  (UDM)
 ///   metadata.log_source="windows_sysmon"           (OCSF)
+///   metadata.log_source = 'aws_cloudtrail'         (OCSF)
 ///   metadata.log_source IN ("windows_sysmon", …)   (OCSF)
 ///
 /// NAN-2361: this recognised only the UDM `source_type=` spelling, so every
@@ -158,7 +160,7 @@ pub fn extract_source_types(query: &str) -> Vec<String> {
     // `<field> = "value"` — the field is either UDM's `source_type`/`sourcetype`
     // or OCSF's `log_source`, optionally under its `metadata.` prefix.
     let equality =
-        Regex::new(r#"(?i)(?:metadata\.)?(?:log_source|source_?type)\s*=\s*"?([a-zA-Z0-9_.-]+)"?"#)
+        Regex::new(r#"(?i)(?:metadata\.)?(?:log_source|source_?type)\s*=\s*["']?([a-zA-Z0-9_.-]+)["']?"#)
             .unwrap();
     for cap in equality.captures_iter(query) {
         if let Some(value) = cap.get(1) {
@@ -617,6 +619,16 @@ mod ocsf_source_extraction_tests {
 | where class_uid=1007 AND activity_id=1"#;
         let sources = extract_source_types(query);
         assert_eq!(sources, vec!["windows_sysmon", "endpoint_edr"]);
+    }
+
+    /// MITRE coverage: a single-quoted value must count as a source too.
+    #[test]
+    fn ocsf_log_source_single_quoted_is_extracted() {
+        let query = "metadata.log_source = 'aws_cloudtrail' | where api.operation=\"AssumeRole\"";
+        assert_eq!(extract_source_types(query), vec!["aws_cloudtrail"]);
+
+        let mixed = r#"metadata.log_source='okta' OR metadata.log_source="windows_security""#;
+        assert_eq!(extract_source_types(mixed), vec!["okta", "windows_security"]);
     }
 
     /// 21 of the 144 synced rules use the IN-list form.

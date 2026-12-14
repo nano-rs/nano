@@ -28,3 +28,18 @@ export function alertAssigneeLabel(
 export function pickableAssignee(users: ReadonlyArray<{ id: string }>, assignTo: string): string {
   return users.some((u) => u.id === assignTo) ? assignTo : '';
 }
+
+/**
+ * Placeholder of the assign picker. Never stuck on "Loading users…": a
+ * failed or empty load says so.
+ */
+export function assigneePickerPlaceholder(state: {
+  loading: boolean;
+  error: boolean;
+  count: number;
+}): string {
+  if (state.loading) return 'Loading users…';
+  if (state.error) return 'Could not load users';
+  if (state.count === 0) return 'No active users';
+  return 'Select an analyst';
+}

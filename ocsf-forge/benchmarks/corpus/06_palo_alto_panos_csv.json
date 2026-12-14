@@ -1,0 +1,26 @@
+{
+  "id": "palo_alto_panos_csv",
+  "category": "cat1_syslog_network",
+  "vendor": "Palo Alto Networks PAN-OS",
+  "description": "Headerless positional PAN-OS CSV mixing TRAFFIC and THREAT log schemas with quoted fields containing embedded commas, empty consecutive columns, and varying column counts.",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001,
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "1,2026/11/27 09:46:00,013101000123,TRAFFIC,end,2561,2026/11/27 09:46:00,10.10.1.55,198.51.100.34,192.0.2.7,198.51.100.34,\"Allow Web, External\",corp\\alice,,ssl,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/27 09:45:55,84732,1,51422,443,32100,443,0x400019,tcp,allow,15321,4210,11111,24,2026/11/27 09:45:55,5,any,0,987654321,0x0,10.0.0.0-10.255.255.255,US,0,14,10,tcp-fin",
+    "1,2026/11/27 09:47:00,013101000123,TRAFFIC,drop,2561,2026/11/27 09:47:00,203.0.113.44,10.10.1.55,0.0.0.0,0.0.0.0,\"Deny All, Inbound\",,,not-applicable,vsys1,untrust,trust,ethernet1/1,ethernet1/2,LogForward,2026/11/27 09:47:00,0,0,59812,22,0,0,0x0,tcp,drop,60,60,0,1,2026/11/27 09:47:00,0,any,0,987654322,0x0,US,10.0.0.0-10.255.255.255,0,1,0,policy-deny",
+    "1,2026/11/27 09:47:30,013101000123,TRAFFIC,end,2561,2026/11/27 09:47:30,10.10.1.60,192.0.2.53,192.0.2.7,192.0.2.53,\"Allow DNS, Corp\",corp\\bob,,dns,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/27 09:47:29,84735,1,53210,53,33210,53,0x400000,udp,allow,512,128,384,4,2026/11/27 09:47:29,1,any,0,987654325,0x0,10.0.0.0-10.255.255.255,US,0,2,2,aged-out",
+    "1,2026/11/27 09:48:00,013101000123,THREAT,url,2561,2026/11/27 09:48:00,10.10.1.55,198.51.100.34,192.0.2.7,198.51.100.34,\"Allow Web, External\",corp\\alice,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/27 09:48:00,84733,1,51423,80,32101,80,0x0,tcp,block-url,\"cdn.example.com/a,b/payload.exe\",(9999),malware,high,client-to-server,0,987654323,0x0,US,US,,text/html,0,,0,,,,,,,,,,,curl/8.1.0,,,,,,,,,,,,,GET",
+    "1,2026/11/27 09:49:00,013101000123,THREAT,vulnerability,2561,2026/11/27 09:49:00,203.0.113.9,10.10.1.7,0.0.0.0,0.0.0.0,\"Allow DMZ, SMB\",,,ms-rpc,vsys1,untrust,trust,ethernet1/1,ethernet1/2,LogForward,2026/11/27 09:49:00,84734,1,44001,445,0,0,0x0,tcp,reset-both,,\"Microsoft Windows SMB Remote Code Execution, CVE-2026-0001(30810)\",code-execution,critical,client-to-server,0,987654324,0x0,US,US,,,0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "1,2026/11/27 09:50:10,013101000123,TRAFFIC,end,2561,2026/11/27 09:50:10,10.10.2.14,203.0.113.80,192.0.2.7,203.0.113.80,\"Allow Web, External\",corp\\charlie,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/27 09:50:00,84740,1,54001,80,34001,80,0x400019,tcp,reset-both,2400,600,1800,10,2026/11/27 09:50:00,10,any,0,987654326,0x0,10.0.0.0-10.255.255.255,US,0,5,5,tcp-rst-from-server",
+    "1,2026/11/27 09:51:00,013101000123,THREAT,url,2561,2026/11/27 09:51:00,10.10.1.62,198.51.100.77,192.0.2.7,198.51.100.77,\"Allow Web, External\",corp\\diana,,web-browsing,vsys1,trust,untrust,ethernet1/2,ethernet1/1,LogForward,2026/11/27 09:51:00,84741,1,54111,443,34111,443,0x0,tcp,alert,\"docs.example.org/search?q=a,b\",(9998),phishing,medium,client-to-server,0,987654327,0x0,US,US,,text/html,0,,0,,,,,,,,,,,Mozilla/5.0,,,,,,,,,,,,,POST"
+  ]
+}

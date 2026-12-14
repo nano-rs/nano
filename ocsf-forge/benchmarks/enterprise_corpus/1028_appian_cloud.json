@@ -1,0 +1,25 @@
+{
+  "id": "appian_cloud",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Appian Cloud",
+  "description": "Google SecOps [APPIAN_CLOUD] (SYSLOG) — Appian Cloud application audit logs forwarded via syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 16:00:05 appian-prod01.corp.internal appian-audit: 2026-11-15 16:00:05,111 UTC [ajp-nio-8009-exec-2] INFO com.appiancorp.security.audit - user=a.morgan ip=192.0.2.14 action=LOGIN_SUCCESS app=ProcurementPortal msg=\"Session created via SAML2\"",
+    "<134>Nov 16 16:11:18 appian-prod01.corp.internal appian-audit: 2026-11-16 16:11:18,234 UTC [ajp-nio-8009-exec-3] WARN com.appiancorp.security.audit - user=b.patel ip=192.0.2.27 action=LOGIN_FAILURE app=AdminConsole msg=\"Account locked after 5 failed attempts\"",
+    "<134>Nov 17 16:22:31 appian-prod01.corp.internal appian-audit: 2026-11-17 16:22:31,357 UTC [ajp-nio-8009-exec-4] INFO com.appiancorp.security.audit - user=c.rivera ip=192.0.2.48 action=PROCESS_STARTED app=VendorOnboarding msg=\"Started process model pm_onboard_v4\"",
+    "<134>Nov 18 16:33:44 appian-prod01.corp.internal appian-audit: 2026-11-18 16:33:44,480 UTC [ajp-nio-8009-exec-5] INFO com.appiancorp.security.audit - user=d.kim ip=192.0.2.63 action=DOCUMENT_DOWNLOAD app=CaseManagement msg=\"Downloaded docId=44812 invoice_q4.pdf\"",
+    "<134>Nov 19 16:44:57 appian-prod01.corp.internal appian-audit: 2026-11-19 16:44:57,603 UTC [ajp-nio-8009-exec-6] INFO com.appiancorp.security.audit - user=e.vance ip=192.0.2.77 action=GROUP_MEMBER_ADDED app=AdminConsole msg=\"Added user to Appian Designers\"",
+    "<134>Nov 15 16:55:11 appian-prod01.corp.internal appian-audit: 2026-11-15 16:55:11,726 UTC [ajp-nio-8009-exec-7] INFO com.appiancorp.security.audit - user=f.okonkwo ip=192.0.2.91 action=WEB_API_CALL app=OrderSyncAPI msg=\"POST /suite/webapi/orders status=200\"",
+    "<134>Nov 16 16:07:24 appian-prod01.corp.internal appian-audit: 2026-11-16 16:07:24,849 UTC [ajp-nio-8009-exec-8] WARN com.appiancorp.security.audit - user=g.chen ip=192.0.2.104 action=PERMISSION_DENIED app=FinanceApprovals msg=\"Unauthorized access to recordType=Payroll\""
+  ]
+}

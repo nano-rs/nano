@@ -1,0 +1,25 @@
+{
+  "id": "microsoft_ata",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Microsoft ATA",
+  "description": "Google SecOps [MICROSOFT_ATA] (SYSLOG + KV) — Microsoft Advanced Threat Analytics (ATA) identity threat syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:00:01 ata-center01.corp.internal Microsoft_ATA: timestamp=\"2026-11-15T23:00:01Z\" alert_type=\"PassTheHash\" severity=\"High\" status=\"Open\" src_host=\"wkstn-it-03.corp.internal\" src_ip=\"10.14.2.88\" dst_host=\"dc01.corp.internal\" dst_ip=\"10.10.0.10\" account=\"CORP\\svc_admin\" description=\"Suspected Pass-the-Hash attack detected\"",
+    "<134>Nov 15 23:00:29 ata-center01.corp.internal Microsoft_ATA: timestamp=\"2026-11-15T23:00:29Z\" alert_type=\"PassTheTicket\" severity=\"High\" status=\"Open\" src_host=\"wkstn-dev-04.corp.internal\" src_ip=\"10.14.9.18\" dst_host=\"dc01.corp.internal\" dst_ip=\"10.10.0.10\" account=\"CORP\\ekim\" description=\"Kerberos TGT reused from different endpoint\"",
+    "<134>Nov 15 23:01:14 ata-center01.corp.internal Microsoft_ATA: timestamp=\"2026-11-15T23:01:14Z\" alert_type=\"GoldenTicket\" severity=\"Critical\" status=\"Open\" src_host=\"wkstn-fin-09.corp.internal\" src_ip=\"10.14.3.19\" dst_host=\"dc02.corp.internal\" dst_ip=\"10.10.0.11\" account=\"CORP\\krbtgt_abuse\" description=\"Suspected Kerberos Golden Ticket forgery\"",
+    "<134>Nov 15 23:01:48 ata-center01.corp.internal Microsoft_ATA: timestamp=\"2026-11-15T23:01:48Z\" alert_type=\"ReconnaissanceDirectoryServices\" severity=\"Medium\" status=\"Open\" src_host=\"wkstn-sales-12.corp.internal\" src_ip=\"10.14.6.32\" dst_host=\"dc01.corp.internal\" dst_ip=\"10.10.0.10\" account=\"CORP\\rjohnson\" description=\"SAMR/LDAP sensitive group enumeration\"",
+    "<134>Nov 15 23:02:22 ata-center01.corp.internal Microsoft_ATA: timestamp=\"2026-11-15T23:02:22Z\" alert_type=\"BruteForceAttack\" severity=\"Medium\" status=\"Open\" src_host=\"wkstn-hr-08.corp.internal\" src_ip=\"10.14.5.31\" dst_host=\"dc01.corp.internal\" dst_ip=\"10.10.0.10\" account=\"CORP\\administrator\" description=\"Multiple NTLM authentication failures\"",
+    "<134>Nov 15 23:03:08 ata-center01.corp.internal Microsoft_ATA: timestamp=\"2026-11-15T23:03:08Z\" alert_type=\"RemoteExecution\" severity=\"High\" status=\"Open\" src_host=\"wkstn-it-03.corp.internal\" src_ip=\"10.14.2.88\" dst_host=\"srv-file01.corp.internal\" dst_ip=\"10.20.4.10\" account=\"CORP\\svc_admin\" description=\"Suspicious remote service creation\"",
+    "<134>Nov 15 23:03:45 ata-center01.corp.internal Microsoft_ATA: timestamp=\"2026-11-15T23:03:45Z\" alert_type=\"DNSReconnaissance\" severity=\"Low\" status=\"Closed\" src_host=\"wkstn-ops-02.corp.internal\" src_ip=\"10.14.2.50\" dst_host=\"dc01.corp.internal\" dst_ip=\"10.10.0.10\" account=\"CORP\\netadmin\" description=\"DNS zone transfer attempt from workstation\""
+  ]
+}

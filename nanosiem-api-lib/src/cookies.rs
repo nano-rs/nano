@@ -117,20 +117,18 @@ pub fn append_clear_refresh_token_cookies(headers: &mut HeaderMap) {
     }
 }
 
-/// Extract refresh_token from Cookie header.
-/// Same parsing pattern as `extract_jwt_cookie` in middleware/auth.rs.
+/// Extract refresh_token from Cookie header(s) (Carbon-39 P2-4: iterate all `Cookie` headers
+/// so RFC 9113 HTTP/2 split cookie frames work reliably).
 pub fn extract_refresh_token_cookie(headers: &HeaderMap) -> Option<String> {
     headers
-        .get(axum::http::header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookies| {
-            cookies
-                .split(';')
-                .map(|s| s.trim())
-                .find(|s| s.starts_with("refresh_token="))
-                .map(|s| s["refresh_token=".len()..].to_string())
-                .filter(|s| !s.is_empty())
-        })
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .map(|s| s.trim())
+        .find(|s| s.starts_with("refresh_token="))
+        .map(|s| s["refresh_token=".len()..].to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Check whether we're running in dev mode (NANOSIEM_DEV_MODE=true).

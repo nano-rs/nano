@@ -1,0 +1,26 @@
+{
+  "id": "stealthbits_audit",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Stealthbits Audit",
+  "description": "Google SecOps [STEALTHBITS_AUDIT] (JSON) — Stealthbits (Netwrix) Activity Monitor file and AD audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1001,
+    4006,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"EventId\":\"0ee19109-084b-42e0-a357-243151e1d298\",\"Timestamp\":\"2026-11-15T23:00:05.042Z\",\"SourceType\":\"FileSystem\",\"Action\":\"Read\",\"UserName\":\"a.morgan\",\"Domain\":\"CORP\",\"ClientIP\":\"10.18.2.44\",\"HostName\":\"nas01.corp.internal\",\"ObjectPath\":\"\\\\\\\\nas01\\\\Finance\\\\Budget_2027.xlsx\",\"ShareName\":\"Finance\",\"AccessGranted\":true,\"ProcessName\":\"EXCEL.EXE\"}",
+    "{\"EventId\":\"96871672-429b-4cba-ab65-5673f1ecc726\",\"Timestamp\":\"2026-11-16T23:09:18.179Z\",\"SourceType\":\"FileSystem\",\"Action\":\"Delete\",\"UserName\":\"b.patel\",\"Domain\":\"CORP\",\"ClientIP\":\"10.22.5.14\",\"HostName\":\"nas01.corp.internal\",\"ObjectPath\":\"\\\\\\\\nas01\\\\Legal\\\\Signed_NDA.pdf\",\"ShareName\":\"Legal\",\"AccessGranted\":true,\"ProcessName\":\"explorer.exe\"}",
+    "{\"EventId\":\"148e86f1-d2cc-40d6-a3e1-4c96e53c4a02\",\"Timestamp\":\"2026-11-17T23:18:31.316Z\",\"SourceType\":\"ActiveDirectory\",\"Action\":\"ModifyGroup\",\"UserName\":\"c.rivera\",\"Domain\":\"CORP\",\"ClientIP\":\"10.28.4.19\",\"HostName\":\"dc01.corp.internal\",\"ObjectPath\":\"CN=Domain Admins,CN=Users,DC=corp,DC=internal\",\"ShareName\":\"AD\",\"AccessGranted\":true,\"ProcessName\":\"mmc.exe\"}",
+    "{\"EventId\":\"8f27fd0d-e9a2-4ca5-ae44-53ed7780c98a\",\"Timestamp\":\"2026-11-18T23:27:44.453Z\",\"SourceType\":\"FileSystem\",\"Action\":\"ModifyPermissions\",\"UserName\":\"d.kim\",\"Domain\":\"CORP\",\"ClientIP\":\"10.30.1.22\",\"HostName\":\"nas01.corp.internal\",\"ObjectPath\":\"\\\\\\\\nas01\\\\HR\\\\Reviews\",\"ShareName\":\"HR\",\"AccessGranted\":true,\"ProcessName\":\"icacls.exe\"}",
+    "{\"EventId\":\"f150ea8a-c54a-41b0-a660-979853b51c49\",\"Timestamp\":\"2026-11-19T23:36:57.590Z\",\"SourceType\":\"FileSystem\",\"Action\":\"Read\",\"UserName\":\"e.vance\",\"Domain\":\"CORP\",\"ClientIP\":\"10.34.2.55\",\"HostName\":\"nas01.corp.internal\",\"ObjectPath\":\"\\\\\\\\nas01\\\\Executive\\\\Strategy.pptx\",\"ShareName\":\"Executive\",\"AccessGranted\":false,\"ProcessName\":\"powershell.exe\"}",
+    "{\"EventId\":\"bc0a169c-ab1f-48fa-aa55-162a990af2c1\",\"Timestamp\":\"2026-11-15T23:45:11.727Z\",\"SourceType\":\"SharePoint\",\"Action\":\"Download\",\"UserName\":\"f.okonkwo\",\"Domain\":\"CORP\",\"ClientIP\":\"10.40.8.23\",\"HostName\":\"dc01.corp.internal\",\"ObjectPath\":\"/sites/Compliance/SOC2_Evidence.zip\",\"ShareName\":\"Compliance\",\"AccessGranted\":true,\"ProcessName\":\"chrome.exe\"}",
+    "{\"EventId\":\"73f94b30-2ddb-41aa-af7c-baaa2c76ddb1\",\"Timestamp\":\"2026-11-16T23:54:24.864Z\",\"SourceType\":\"ActiveDirectory\",\"Action\":\"PasswordReset\",\"UserName\":\"g.chen\",\"Domain\":\"CORP\",\"ClientIP\":\"10.44.2.18\",\"HostName\":\"dc01.corp.internal\",\"ObjectPath\":\"CN=svc_erp,OU=ServiceAccounts,DC=corp,DC=internal\",\"ShareName\":\"AD\",\"AccessGranted\":true,\"ProcessName\":\"dsa.msc\"}"
+  ]
+}

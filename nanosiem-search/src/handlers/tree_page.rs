@@ -279,29 +279,60 @@ pub async fn get_tree_page(
         .time_range
         .clone()
         .ok_or_else(|| SearchError::BadRequest("Missing preview time_range".into()))?;
-    let response = state
-        .search
-        .search_with_admission(
-            SearchRequest {
-                query,
-                time_range: range,
-                limit: Some(1),
-                offset: Some(0),
-                include_sql: Some(false),
-                skip_histogram: true,
-                skip_field_stats: true,
-                use_cache: false,
-                table_view: false,
-                request_id: None,
-                async_mode: false,
-                priority: None,
-                dataset: Some("logs".into()),
-            },
-            super::admission_user(&auth)?,
-            nanosiem_core::search::QueryPriority::Interactive,
-            &super::search::effective_scope(&auth),
+    let preview_req = SearchRequest {
+        query,
+        time_range: range,
+        limit: Some(1),
+        offset: Some(0),
+        include_sql: Some(false),
+        skip_histogram: true,
+        skip_field_stats: true,
+        use_cache: false,
+        table_view: false,
+        request_id: None,
+        async_mode: false,
+        priority: None,
+        dataset: Some("logs".into()),
+    };
+    let scope = super::search::effective_scope(&auth);
+    let response = if let Some(ref nano) = state.nano_ocsf {
+        let caller_tenant = auth.explicit_tenant_id();
+        let admission_user = super::admission_user(&auth)?;
+        let _permit = if let Some(controller) = state.search.admission_controller() {
+            let adm_id = format!("tree-preview-{}", uuid::Uuid::now_v7());
+            Some(
+                controller
+                    .acquire(
+                        &adm_id,
+                        admission_user,
+                        nanosiem_core::search::QueryPriority::Interactive,
+                    )
+                    .await
+                    .map_err(|e| SearchError::AdmissionDenied(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let mut resp = nano
+            .execute_search_for_tenant(&preview_req, &scope, caller_tenant.as_deref())
+            .await?;
+        nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+            &mut resp,
+            caller_tenant.as_deref(),
         )
-        .await?;
+        .await;
+        resp
+    } else {
+        state
+            .search
+            .search_with_admission(
+                preview_req,
+                super::admission_user(&auth)?,
+                nanosiem_core::search::QueryPriority::Interactive,
+                &scope,
+            )
+            .await?
+    };
     Ok(Json(page_tree(&response, &request, true)?))
 }
 

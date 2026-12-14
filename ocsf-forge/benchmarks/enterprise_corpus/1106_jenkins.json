@@ -1,0 +1,26 @@
+{
+  "id": "jenkins",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Jenkins",
+  "description": "Google SecOps [JENKINS] (JSON, SYSLOG) — Jenkins CI/CD Audit Trail structured JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    1006,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T19:00:05.042Z\",\"level\":\"INFO\",\"logger\":\"hudson.plugins.audit_trail\",\"user\":\"a.morgan\",\"clientIp\":\"10.15.8.21\",\"action\":\"BUILD_STARTED\",\"jobName\":\"payments-api-main\",\"buildNumber\":412,\"uri\":\"/job/payments-api-main/build\",\"status\":\"SUCCESS\",\"nodeName\":\"jenkins-agent-01.corp.internal\",\"message\":\"Build triggered via GitHub webhook\"}",
+    "{\"timestamp\":\"2026-11-16T19:13:18.179Z\",\"level\":\"WARN\",\"logger\":\"hudson.plugins.audit_trail\",\"user\":\"b.patel\",\"clientIp\":\"10.18.2.44\",\"action\":\"SCRIPT_CONSOLE_EXEC\",\"jobName\":\"system\",\"buildNumber\":0,\"uri\":\"/script\",\"status\":\"SUCCESS\",\"nodeName\":\"jenkins-agent-02.corp.internal\",\"message\":\"Executed Groovy script on controller\"}",
+    "{\"timestamp\":\"2026-11-17T19:26:31.316Z\",\"level\":\"INFO\",\"logger\":\"hudson.plugins.audit_trail\",\"user\":\"c.rivera\",\"clientIp\":\"10.22.5.14\",\"action\":\"CREDENTIAL_UPDATED\",\"jobName\":\"system\",\"buildNumber\":0,\"uri\":\"/credentials/store/system/domain/_/credential/docker-reg\",\"status\":\"SUCCESS\",\"nodeName\":\"jenkins-agent-03.corp.internal\",\"message\":\"Rotated registry service credential\"}",
+    "{\"timestamp\":\"2026-11-18T19:39:44.453Z\",\"level\":\"INFO\",\"logger\":\"hudson.plugins.audit_trail\",\"user\":\"d.kim\",\"clientIp\":\"10.28.4.19\",\"action\":\"PLUGIN_INSTALLED\",\"jobName\":\"system\",\"buildNumber\":0,\"uri\":\"/pluginManager/install\",\"status\":\"SUCCESS\",\"nodeName\":\"jenkins-agent-01.corp.internal\",\"message\":\"Installed workflow-cps version 3969.vdc\"}",
+    "{\"timestamp\":\"2026-11-19T19:52:57.590Z\",\"level\":\"WARN\",\"logger\":\"hudson.plugins.audit_trail\",\"user\":\"e.vance\",\"clientIp\":\"10.30.1.22\",\"action\":\"LOGIN_FAILED\",\"jobName\":\"system\",\"buildNumber\":0,\"uri\":\"/j_spring_security_check\",\"status\":\"FAILURE\",\"nodeName\":\"jenkins-agent-02.corp.internal\",\"message\":\"Invalid LDAP credentials supplied\"}",
+    "{\"timestamp\":\"2026-11-15T19:06:11.727Z\",\"level\":\"INFO\",\"logger\":\"hudson.plugins.audit_trail\",\"user\":\"f.okonkwo\",\"clientIp\":\"10.34.2.55\",\"action\":\"JOB_CONFIG_CHANGED\",\"jobName\":\"infra-terraform-apply\",\"buildNumber\":88,\"uri\":\"/job/infra-terraform-apply/configSubmit\",\"status\":\"SUCCESS\",\"nodeName\":\"jenkins-agent-03.corp.internal\",\"message\":\"Updated pipeline Jenkinsfile branch spec\"}",
+    "{\"timestamp\":\"2026-11-16T19:19:24.864Z\",\"level\":\"INFO\",\"logger\":\"hudson.plugins.audit_trail\",\"user\":\"g.chen\",\"clientIp\":\"10.40.8.23\",\"action\":\"BUILD_COMPLETED\",\"jobName\":\"mobile-ios-release\",\"buildNumber\":209,\"uri\":\"/job/mobile-ios-release/209\",\"status\":\"SUCCESS\",\"nodeName\":\"jenkins-agent-01.corp.internal\",\"message\":\"Release artifact signed and archived\"}"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "juniper_junos_switch_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Juniper Junos Switch",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Juniper Junos Switch [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ex4400-sw-01 sshd[19201]: Accepted publickey for netadmin from 10.20.1.5 port 52410 ssh2: ED25519 SHA256:synthkey001",
+    "<134>Nov 28 14:22:05 ex4400-sw-01 mgd[19205]: UI_LOGIN_EVENT: User 'netadmin' login, class 'j-super-user' [19205], ssh-connection '10.20.1.5 52410 10.20.0.23 22', client-mode 'cli'",
+    "<134>Nov 28 14:22:10 ex4400-sw-01 mgd[19205]: UI_COMMIT: User 'netadmin' requested 'commit' operation (comment: CHG-4412 vlan update)",
+    "<132>Nov 28 14:22:15 ex4400-sw-01 sshd[19210]: Failed password for invalid user admin from 192.0.2.88 port 48811 ssh2",
+    "<134>Nov 28 14:22:20 ex4400-sw-01 dot1xd[1420]: DOT1XD_AUTH_SUCCESS: Interface ge-0/0/12.0 MAC 00:11:22:33:44:55 User alice authenticated on VLAN 20",
+    "<134>Nov 28 14:22:25 ex4400-sw-01 mgd[19205]: UI_LOGOUT_EVENT: User 'netadmin' logout"
+  ]
+}

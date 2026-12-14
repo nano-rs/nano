@@ -1,0 +1,25 @@
+{
+  "id": "mcafee_ips",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "McAfee IPS",
+  "description": "Google SecOps [MCAFEE_IPS] (SYSLOG, JSON, SYSLOG+KV) — McAfee / Trellix Network Security Platform (NSP) IPS syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:55:01 nsm01.corp.internal SyslogAlertForwarder: timestamp=\"2026-11-15 22:55:01 UTC\" sensor=\"NS9300-DMZ-01\" attack=\"HTTP: Apache Struts Remote Code Execution\" sig_id=\"0x40504200\" severity=\"High\" confidence=\"High\" src_ip=\"198.51.100.182\" src_port=\"53412\" dst_ip=\"203.0.113.18\" dst_port=\"443\" proto=\"TCP\" action=\"Blocked\" direction=\"Inbound\"",
+    "<134>Nov 15 22:55:29 nsm01.corp.internal SyslogAlertForwarder: timestamp=\"2026-11-15 22:55:29 UTC\" sensor=\"NS9300-DMZ-01\" attack=\"HTTP: SQL Injection Attempt\" sig_id=\"0x40501120\" severity=\"High\" confidence=\"High\" src_ip=\"198.51.100.183\" src_port=\"54120\" dst_ip=\"203.0.113.18\" dst_port=\"443\" proto=\"TCP\" action=\"Blocked\" direction=\"Inbound\"",
+    "<134>Nov 15 22:56:14 nsm01.corp.internal SyslogAlertForwarder: timestamp=\"2026-11-15 22:56:14 UTC\" sensor=\"NS9300-DMZ-01\" attack=\"SMB: Windows EternalBlue Exploit\" sig_id=\"0x40208810\" severity=\"Critical\" confidence=\"High\" src_ip=\"10.14.6.32\" src_port=\"59011\" dst_ip=\"10.10.0.10\" dst_port=\"445\" proto=\"TCP\" action=\"Blocked\" direction=\"Internal\"",
+    "<134>Nov 15 22:56:48 nsm01.corp.internal SyslogAlertForwarder: timestamp=\"2026-11-15 22:56:48 UTC\" sensor=\"NS9300-DMZ-01\" attack=\"TLS: Suspicious Self-Signed C2 Cert\" sig_id=\"0x40702210\" severity=\"Medium\" confidence=\"Medium\" src_ip=\"10.14.4.18\" src_port=\"51400\" dst_ip=\"192.0.2.144\" dst_port=\"443\" proto=\"TCP\" action=\"Alerted\" direction=\"Outbound\"",
+    "<134>Nov 15 22:57:22 nsm01.corp.internal SyslogAlertForwarder: timestamp=\"2026-11-15 22:57:22 UTC\" sensor=\"NS9300-DMZ-01\" attack=\"SSH: Brute Force Attack\" sig_id=\"0x40103305\" severity=\"Medium\" confidence=\"High\" src_ip=\"198.51.100.185\" src_port=\"49102\" dst_ip=\"203.0.113.15\" dst_port=\"22\" proto=\"TCP\" action=\"Blocked\" direction=\"Inbound\"",
+    "<134>Nov 15 22:58:08 nsm01.corp.internal SyslogAlertForwarder: timestamp=\"2026-11-15 22:58:08 UTC\" sensor=\"NS9300-DMZ-01\" attack=\"DNS: High-Entropy Tunneling Query\" sig_id=\"0x40304412\" severity=\"High\" confidence=\"Medium\" src_ip=\"10.14.7.33\" src_port=\"60211\" dst_ip=\"198.51.100.53\" dst_port=\"53\" proto=\"UDP\" action=\"Alerted\" direction=\"Outbound\"",
+    "<134>Nov 15 22:58:45 nsm01.corp.internal SyslogAlertForwarder: timestamp=\"2026-11-15 22:58:45 UTC\" sensor=\"NS9300-DMZ-01\" attack=\"HTTP: Path Traversal Exploit\" sig_id=\"0x40501990\" severity=\"High\" confidence=\"High\" src_ip=\"203.0.113.99\" src_port=\"55410\" dst_ip=\"203.0.113.18\" dst_port=\"80\" proto=\"TCP\" action=\"Blocked\" direction=\"Inbound\""
+  ]
+}

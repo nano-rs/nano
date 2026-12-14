@@ -76,14 +76,80 @@ fn test_prevalence_field_as_str() {
         PrevalenceField::DomainFirstSeen.as_str(),
         "domain_first_seen"
     );
+    assert_eq!(
+        PrevalenceField::RegisteredDomainPrevalence.as_str(),
+        "registered_domain_prevalence"
+    );
+    assert_eq!(
+        PrevalenceField::RegisteredDomainFirstSeen.as_str(),
+        "registered_domain_first_seen"
+    );
+    assert_eq!(PrevalenceField::IpPrevalence.as_str(), "ip_prevalence");
+    assert_eq!(PrevalenceField::IpFirstSeen.as_str(), "ip_first_seen");
+    assert_eq!(
+        PrevalenceField::SrcIpPrevalence.as_str(),
+        "src_ip_prevalence"
+    );
+    assert_eq!(
+        PrevalenceField::SrcIpFirstSeen.as_str(),
+        "src_ip_first_seen"
+    );
+    assert_eq!(
+        PrevalenceField::WebSrcIpPrevalence.as_str(),
+        "web_src_ip_prevalence"
+    );
+    assert_eq!(
+        PrevalenceField::WebSrcIpFirstSeen.as_str(),
+        "web_src_ip_first_seen"
+    );
+    assert_eq!(
+        PrevalenceField::ProcessPrevalence.as_str(),
+        "process_prevalence"
+    );
+    assert_eq!(
+        PrevalenceField::ProcessFirstSeen.as_str(),
+        "process_first_seen"
+    );
+    assert_eq!(
+        PrevalenceField::ParentChildPrevalence.as_str(),
+        "parent_child_prevalence"
+    );
+    assert_eq!(
+        PrevalenceField::ParentChildFirstSeen.as_str(),
+        "parent_child_first_seen"
+    );
 }
 
 #[test]
 fn test_prevalence_field_is_count_field() {
-    assert!(PrevalenceField::HashPrevalence.is_count_field());
-    assert!(PrevalenceField::DomainPrevalence.is_count_field());
-    assert!(!PrevalenceField::HashFirstSeen.is_count_field());
-    assert!(!PrevalenceField::DomainFirstSeen.is_count_field());
+    let count_fields = [
+        PrevalenceField::HashPrevalence,
+        PrevalenceField::DomainPrevalence,
+        PrevalenceField::RegisteredDomainPrevalence,
+        PrevalenceField::IpPrevalence,
+        PrevalenceField::SrcIpPrevalence,
+        PrevalenceField::WebSrcIpPrevalence,
+        PrevalenceField::ProcessPrevalence,
+        PrevalenceField::ParentChildPrevalence,
+    ];
+    let ts_fields = [
+        PrevalenceField::HashFirstSeen,
+        PrevalenceField::DomainFirstSeen,
+        PrevalenceField::RegisteredDomainFirstSeen,
+        PrevalenceField::IpFirstSeen,
+        PrevalenceField::SrcIpFirstSeen,
+        PrevalenceField::WebSrcIpFirstSeen,
+        PrevalenceField::ProcessFirstSeen,
+        PrevalenceField::ParentChildFirstSeen,
+    ];
+    for f in count_fields {
+        assert!(f.is_count_field(), "expected count field: {f:?}");
+        assert!(!f.is_timestamp_field(), "unexpected timestamp field: {f:?}");
+    }
+    for f in ts_fields {
+        assert!(!f.is_count_field(), "unexpected count field: {f:?}");
+        assert!(f.is_timestamp_field(), "expected timestamp field: {f:?}");
+    }
 }
 
 #[test]
@@ -92,6 +158,39 @@ fn test_prevalence_field_is_timestamp_field() {
     assert!(!PrevalenceField::DomainPrevalence.is_timestamp_field());
     assert!(PrevalenceField::HashFirstSeen.is_timestamp_field());
     assert!(PrevalenceField::DomainFirstSeen.is_timestamp_field());
+    assert!(PrevalenceField::RegisteredDomainFirstSeen.is_timestamp_field());
+    assert!(PrevalenceField::IpFirstSeen.is_timestamp_field());
+    assert!(PrevalenceField::SrcIpFirstSeen.is_timestamp_field());
+    assert!(PrevalenceField::WebSrcIpFirstSeen.is_timestamp_field());
+    assert!(PrevalenceField::ProcessFirstSeen.is_timestamp_field());
+    assert!(PrevalenceField::ParentChildFirstSeen.is_timestamp_field());
+}
+
+#[test]
+fn test_prevalence_field_is_clickhouse_supported() {
+    assert!(PrevalenceField::HashPrevalence.is_clickhouse_supported());
+    assert!(PrevalenceField::DomainPrevalence.is_clickhouse_supported());
+    assert!(PrevalenceField::HashFirstSeen.is_clickhouse_supported());
+    assert!(PrevalenceField::DomainFirstSeen.is_clickhouse_supported());
+    for spool_only in [
+        PrevalenceField::RegisteredDomainPrevalence,
+        PrevalenceField::RegisteredDomainFirstSeen,
+        PrevalenceField::IpPrevalence,
+        PrevalenceField::IpFirstSeen,
+        PrevalenceField::SrcIpPrevalence,
+        PrevalenceField::SrcIpFirstSeen,
+        PrevalenceField::WebSrcIpPrevalence,
+        PrevalenceField::WebSrcIpFirstSeen,
+        PrevalenceField::ProcessPrevalence,
+        PrevalenceField::ProcessFirstSeen,
+        PrevalenceField::ParentChildPrevalence,
+        PrevalenceField::ParentChildFirstSeen,
+    ] {
+        assert!(
+            !spool_only.is_clickhouse_supported(),
+            "expected spool-only field: {spool_only:?}"
+        );
+    }
 }
 
 #[test]

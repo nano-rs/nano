@@ -1,0 +1,22 @@
+{
+  "id": "trellix_mwg_web_kv",
+  "category": "proxies_swg_waf",
+  "vendor": "Trellix Mwg Web",
+  "description": "Enterprise proxies swg waf telemetry (KV) for Trellix Mwg Web [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 mwg-01 mwg: timestamp=\"2026-11-28T14:22:01Z\" auth_user=\"alice@corp.example.com\" src_ip=\"10.20.1.15\" dst_ip=\"198.51.100.44\" dst_port=\"443\" http_method=\"GET\" url=\"https://api.example.com/v1/users\" status=\"200\" action=\"allow\" bytes_to_client=\"4821\" bytes_from_client=\"512\" url_category=\"Business\" user_agent=\"Mozilla/5.0\" rule_name=\"Allow Corporate Web\"",
+    "<132>Nov 28 14:22:05 mwg-01 mwg: timestamp=\"2026-11-28T14:22:05Z\" auth_user=\"bob@corp.example.com\" src_ip=\"10.20.1.16\" dst_ip=\"203.0.113.88\" dst_port=\"443\" http_method=\"GET\" url=\"https://malware.example.net/dropper.exe\" status=\"403\" action=\"block\" bytes_to_client=\"0\" bytes_from_client=\"310\" url_category=\"Malicious Sites\" user_agent=\"curl/8.7.1\" rule_name=\"Block Anti-Malware\"",
+    "<134>Nov 28 14:22:10 mwg-01 mwg: timestamp=\"2026-11-28T14:22:10Z\" auth_user=\"charlie@corp.example.com\" src_ip=\"10.20.1.18\" dst_ip=\"198.51.100.12\" dst_port=\"443\" http_method=\"POST\" url=\"https://portal.example.com/api/upload\" status=\"201\" action=\"allow\" bytes_to_client=\"1024\" bytes_from_client=\"18420\" url_category=\"Information Technology\" user_agent=\"Mozilla/5.0\" rule_name=\"Allow Corporate Web\"",
+    "<132>Nov 28 14:22:15 mwg-02 mwg: timestamp=\"2026-11-28T14:22:15Z\" auth_user=\"dave@corp.example.com\" src_ip=\"10.20.2.25\" dst_ip=\"192.0.2.66\" dst_port=\"80\" http_method=\"GET\" url=\"http://phish.example.org/signin\" status=\"403\" action=\"block\" bytes_to_client=\"0\" bytes_from_client=\"280\" url_category=\"Phishing\" user_agent=\"Mozilla/5.0\" rule_name=\"Block Phishing\"",
+    "<134>Nov 28 14:22:20 mwg-02 mwg: timestamp=\"2026-11-28T14:22:20Z\" auth_user=\"frank@corp.example.com\" src_ip=\"10.20.1.40\" dst_ip=\"198.51.100.90\" dst_port=\"443\" http_method=\"GET\" url=\"https://docs.example.com/handbook.pdf\" status=\"200\" action=\"allow\" bytes_to_client=\"88200\" bytes_from_client=\"420\" url_category=\"Business\" user_agent=\"Mozilla/5.0\" rule_name=\"Allow Corporate Web\"",
+    "<132>Nov 28 14:22:25 mwg-01 mwg: timestamp=\"2026-11-28T14:22:25Z\" auth_user=\"eve@corp.example.com\" src_ip=\"10.20.8.41\" dst_ip=\"203.0.113.199\" dst_port=\"8080\" http_method=\"POST\" url=\"http://c2.example.net/beacon\" status=\"403\" action=\"block\" bytes_to_client=\"0\" bytes_from_client=\"210\" url_category=\"Command and Control\" user_agent=\"Python-urllib/3.11\" rule_name=\"Block C2\""
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "ibm_zos_racf_mainframe_syslog",
+  "category": "databases_storage_ot",
+  "vendor": "Ibm Zos Racf",
+  "description": "Enterprise databases storage ot telemetry (Syslog prose) for Ibm Zos Racf [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 zos-lpar01 RACF: ICH408I USER(ALICE   ) GROUP(SYSPROG ) NAME(ALICE SMITH         ) PAYROLL.MASTER.DATA CL(DATASET ) VOL(PRD001) INSUFFICIENT ACCESS AUTHORITY FROM PAYROLL.** (G) ACCESS INTENT(UPDATE ) ACCESS ALLOWED(READ   )",
+    "<134>Nov 28 14:22:05 zos-lpar01 RACF: ICH70001I ALICE    LAST ACCESS AT 14:10:02 ON SATURDAY, NOVEMBER 28, 2026 FROM IP 10.20.1.15",
+    "<132>Nov 28 14:22:10 zos-lpar01 RACF: ICH408I USER(BOB     ) GROUP(FINANCE ) NAME(BOB JONES           ) LOGON/JOB INITIATION - INVALID PASSWORD FROM IP 192.0.2.88",
+    "<132>Nov 28 14:22:15 zos-lpar01 RACF: ICH408I USER(EVE     ) GROUP(OPER    ) NAME(EVE MARTIN          ) LOGON/JOB INITIATION - REVOKED USER ACCESS ATTEMPT FROM IP 203.0.113.77",
+    "<134>Nov 28 14:22:20 zos-lpar01 RACF: IRR010I  USERID SECADMIN IS ASSIGNED TO THIS JOB ON LPAR01 FROM IP 10.20.1.5",
+    "<134>Nov 28 14:22:25 zos-lpar01 RACF: ICH408I USER(CHARLIE ) GROUP(DEVOPS  ) NAME(CHARLIE LEE         ) SYS1.PARMLIB CL(DATASET ) VOL(SYS001) INSUFFICIENT ACCESS AUTHORITY FROM SYS1.** (G) ACCESS INTENT(ALTER  ) ACCESS ALLOWED(READ   )"
+  ]
+}

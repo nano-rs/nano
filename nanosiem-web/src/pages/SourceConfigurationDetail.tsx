@@ -10,6 +10,7 @@ import {
   ArrowUpRight,
   Box,
   Check,
+  CheckCircle2,
   CircleAlert,
   Cloud,
   Copy,
@@ -18,6 +19,7 @@ import {
   Globe,
   GripVertical,
   Lock,
+  Play,
   Plug,
   Plus,
   Power,
@@ -25,6 +27,7 @@ import {
   Rocket,
   Save,
   Trash2,
+  X,
   Zap,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -32,6 +35,7 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { Button } from '@/components/ui/button';
+import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
@@ -69,6 +73,7 @@ import {
 } from '@/components/ui/tooltip';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import type {
   LogSource,
@@ -78,11 +83,13 @@ import type {
   SourceConfigType,
   SourceConfigTypeInfo,
   SourceConfigurationWithRules,
+  TestPullSourceResponse,
   UpdateRoutingRule,
   UpdateSourceConfiguration,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { SourceConfigForm } from '@/components/log-sources/SourceConfigForm';
+import { PullSampleViewer } from '@/components/cloud-pull/PullSampleViewer';
 import { SourceTypeCombobox } from '@/components/log-sources/SourceTypeCombobox';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { sourceConfigSearchUrl } from '@/lib/source-config-search';
@@ -265,8 +272,11 @@ export default function SourceConfigurationDetail() {
 
   const canEdit = hasPermission('source_configs:edit');
   const canDeploy = hasPermission('source_configs:deploy');
+  const canViewLogSources = hasPermission('log_sources:view');
+  const canSearch = hasPermission('search:execute');
+  const canUseCredentials = hasPermission('credentials:use');
 
-  const { data: config, isLoading, refetch } = useQuery({
+  const { data: config, isLoading, error: configError, refetch, isRefetching: configRefetching } = useQuery({
     queryKey: ['sourceConfig', id],
     queryFn: () => api.getSourceConfigWithRules(id!),
     enabled: !!id,
@@ -275,6 +285,7 @@ export default function SourceConfigurationDetail() {
   const { data: logSources = [] } = useQuery({
     queryKey: ['logSources'],
     queryFn: () => api.listLogSources(),
+    enabled: canViewLogSources,
     staleTime: 60_000,
   });
 
@@ -320,6 +331,77 @@ export default function SourceConfigurationDetail() {
   const [deleteRuleTarget, setDeleteRuleTarget] = useState<RoutingRule | null>(null);
   const [affectedLogSources, setAffectedLogSources] = useState<LogSource[]>([]);
   const [checkingAffected, setCheckingAffected] = useState(false);
+  const [testingPull, setTestingPull] = useState(false);
+  const [pullTestResult, setPullTestResult] = useState<TestPullSourceResponse | null>(null);
+  const [pullTestError, setPullTestError] = useState<string | null>(null);
+
+  // Never include connection_config raw fields or credentials — metadata and routing rules only.
+  usePivtPage({
+    icon: 'Package',
+    getContext: () =>
+      config
+        ? {
+            pageKey: 'source-config',
+            title: `Source Config · ${config.name}`,
+            entity: { kind: 'source_config', id: config.id, name: config.name },
+            facts: [
+              { label: 'transport', value: TRANSPORT_LABEL[config.config_type] ?? config.config_type },
+              { label: 'status', value: `${config.deployed ? 'deployed' : 'undeployed'} · ${config.enabled ? 'enabled' : 'paused'}` },
+              { label: 'rules', value: `${config.routing_rules.length} routing rule(s)` },
+              ...(pullTestError ? [{ label: 'test', value: 'failed' }] : []),
+            ],
+            data: {
+              config: {
+                id: config.id,
+                name: config.name,
+                config_type: config.config_type,
+                enabled: config.enabled,
+                deployed: config.deployed,
+                has_credential: Boolean(config.credential_id),
+                pull_mode: pullMode,
+                last_deployment_status: config.last_deployment?.status ?? null,
+                last_deployment_error: config.last_deployment?.error_message ?? null,
+              },
+              routing_rules: config.routing_rules.slice(0, 15).map((r) => ({
+                id: r.id,
+                priority: r.priority,
+                match_field: r.match_field,
+                match_type: r.match_type,
+                match_value: r.match_value ?? null,
+                target_source_type: r.target_source_type,
+                fires_24h: r.fires_24h ?? null,
+              })),
+              pull_test_error: pullTestError,
+              pull_test_sample_count: pullTestResult?.samples?.length ?? null,
+            },
+          }
+        : {
+            pageKey: 'source-config',
+            title: 'Source Configuration',
+            facts: [{ label: 'config', value: id ?? '' }],
+          },
+    suggestions: config
+      ? ['Check these routing rules for conflicts or catch-all ordering issues', 'Troubleshoot connection or deployment errors for this input']
+      : undefined,
+  });
+
+  const handleTestPullConnection = async () => {
+    if (!config) return;
+    setTestingPull(true);
+    setPullTestError(null);
+    setPullTestResult(null);
+    try {
+      const res = await api.testPullSource({
+        source_config_id: config.id,
+        max_samples: 5,
+      });
+      setPullTestResult(res);
+    } catch (err) {
+      setPullTestError(err instanceof Error ? err.message : 'Connection test failed');
+    } finally {
+      setTestingPull(false);
+    }
+  };
 
   // Sync local form fields once when config first loads or after refetch.
   useEffect(() => {
@@ -511,13 +593,19 @@ export default function SourceConfigurationDetail() {
     // on the next save (backend rejects non-empty vestigial fields).
     const normalizedConn =
       config?.config_type === 'splunk_hec' ? {} : connectionConfig;
-    updateMutation.mutate({
-      name: name.trim() || undefined,
-      description: description.trim() || undefined,
-      connection_config: normalizedConn,
-      credential_id: credentialId ?? undefined,
-    });
-    setEditConnectionOpen(false);
+    updateMutation.mutate(
+      {
+        name: name.trim() || undefined,
+        description: description.trim() || undefined,
+        connection_config: normalizedConn,
+        credential_id: credentialId ?? undefined,
+      },
+      {
+        onSuccess: () => {
+          setEditConnectionOpen(false);
+        },
+      },
+    );
   };
 
   const handleRuleFieldChange = (rule: RoutingRule, patch: Partial<RoutingRule>) => {
@@ -575,6 +663,10 @@ export default function SourceConfigurationDetail() {
   };
 
   const checkAffectedLogSources = async (rule: RoutingRule) => {
+    if (!canViewLogSources) {
+      setAffectedLogSources([]);
+      return;
+    }
     setCheckingAffected(true);
     try {
       const all = await api.listLogSources();
@@ -600,6 +692,22 @@ export default function SourceConfigurationDetail() {
     return (
       <div className="flex items-center justify-center h-64">
         <LoadingIcon className="h-6 w-6 text-muted-foreground" />
+      </div>
+    );
+  }
+
+  // A failed read (403 / 500 / network) is said as one, not as "not found".
+  // A real 404 keeps the not-found copy.
+  const configErrorStatus = (configError as { status?: number } | null)?.status;
+  if (configError && configErrorStatus !== 404) {
+    return (
+      <div className="p-6">
+        <LoadErrorBanner
+          what="this source configuration"
+          error={configError}
+          onRetry={() => void refetch()}
+          retrying={configRefetching}
+        />
       </div>
     );
   }
@@ -644,16 +752,75 @@ export default function SourceConfigurationDetail() {
           onDeploy={() => setDeployTargetOpen(true)}
           onUndeploy={() => setUndeployTargetOpen(true)}
           onOpenConnection={() => setEditConnectionOpen(true)}
-          onViewLogs={schemaMap.guard(() =>
-            navigate(
-              sourceConfigSearchUrl(
-                schemaMap.field('logSource'),
-                config.routing_rules.map((r) => r.target_source_type),
-              ),
-            ),
-          )}
+          canTestPull={
+            isPull &&
+            (canEdit || hasPermission('source_configs:create')) &&
+            (!config.credential_id || canUseCredentials)
+          }
+          testingPull={testingPull}
+          onTestPull={() => void handleTestPullConnection()}
+          canViewLogs={canSearch}
+          onViewLogs={schemaMap.guard(() => {
+            const targets = [
+              ...config.routing_rules.map((r) => r.target_source_type),
+              ...(config.default_source_type ? [config.default_source_type] : []),
+            ];
+            navigate(sourceConfigSearchUrl(schemaMap.field('logSource'), targets));
+          })}
           telemetry={config as AccessTelemetry}
         />
+
+        {/* Non-destructive Test connection diagnostic banner (pull sources) */}
+        {(pullTestResult || pullTestError) && (
+          <div
+            data-testid="detail-test-pull-banner"
+            className={cn(
+              'shrink-0 border-b px-4 py-2.5 text-[11.5px] space-y-2',
+              pullTestError || !pullTestResult?.ok
+                ? 'border-destructive/30 bg-destructive/[0.06]'
+                : 'border-emerald-500/30 bg-emerald-500/[0.06]',
+            )}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0">
+                {pullTestError || !pullTestResult?.ok ? (
+                  <CircleAlert className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <div className="font-medium text-foreground">
+                    {pullTestError ?? (pullTestResult?.ok ? pullTestResult.summary : pullTestResult?.error || pullTestResult?.summary)}
+                  </div>
+                  {pullTestResult?.hint && (
+                    <div className="text-[11px] text-muted-foreground mt-0.5">{pullTestResult.hint}</div>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {pullTestResult && (
+                  <span className="font-mono text-[10px] text-muted-foreground px-1.5 py-0.5 rounded bg-background/60 border border-border">
+                    {pullTestResult.latency_ms}ms
+                  </span>
+                )}
+                <button
+                  type="button"
+                  aria-label="Dismiss test result"
+                  onClick={() => {
+                    setPullTestResult(null);
+                    setPullTestError(null);
+                  }}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            {pullTestResult && pullTestResult.samples.length > 0 && (
+              <PullSampleViewer samples={pullTestResult.samples} maxHeightClass="max-h-64" />
+            )}
+          </div>
+        )}
 
         {/* NAN-649: pull-source binding callout + mode switcher. HTTP / Vector
             (push sources) skip this entirely and render the legacy UI. */}
@@ -727,7 +894,11 @@ export default function SourceConfigurationDetail() {
           </div>
         )}
 
-        <DispatchedSources rules={config.routing_rules} logSources={logSources} />
+        <DispatchedSources
+          rules={config.routing_rules}
+          defaultSourceType={config.default_source_type}
+          logSources={logSources}
+        />
 
         {/* ---------- Sheets / Dialogs ---------- */}
 
@@ -735,6 +906,7 @@ export default function SourceConfigurationDetail() {
           open={editConnectionOpen}
           onOpenChange={setEditConnectionOpen}
           config={config}
+          canEdit={canEdit}
           name={name}
           description={description}
           connectionConfig={connectionConfig}
@@ -772,11 +944,11 @@ export default function SourceConfigurationDetail() {
                 Deploy source config
               </AlertDialogTitle>
               <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground">
-                Push &ldquo;{config.name}&rdquo; to Vector. Routing becomes live immediately.
+                Push &ldquo;{config.name}&rdquo; to the ingest pipeline. Routing becomes live immediately.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <div className="px-5 py-4 text-[12px] text-foreground/90 space-y-2">
-              {config.routing_rules.length === 0 && (
+              {config.routing_rules.length === 0 && !config.default_source_type?.trim() && (
                 <div className="text-amber-500 flex items-start gap-2">
                   <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
                   <span>
@@ -820,7 +992,7 @@ export default function SourceConfigurationDetail() {
                 Undeploy source config
               </AlertDialogTitle>
               <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground">
-                Remove &ldquo;{config.name}&rdquo; from Vector. Ingestion stops immediately.
+                Remove &ldquo;{config.name}&rdquo; from the ingest pipeline. Ingestion stops immediately.
                 You can re-deploy at any time.
               </AlertDialogDescription>
             </AlertDialogHeader>
@@ -939,6 +1111,10 @@ function SourceConfigHeader({
   onDeploy,
   onUndeploy,
   onOpenConnection,
+  canTestPull,
+  testingPull,
+  onTestPull,
+  canViewLogs,
   onViewLogs,
   telemetry,
 }: {
@@ -951,6 +1127,10 @@ function SourceConfigHeader({
   onDeploy: () => void;
   onUndeploy: () => void;
   onOpenConnection: () => void;
+  canTestPull: boolean;
+  testingPull: boolean;
+  onTestPull: () => void;
+  canViewLogs: boolean;
   onViewLogs: () => void;
   telemetry: AccessTelemetry;
 }) {
@@ -1074,6 +1254,19 @@ function SourceConfigHeader({
             onClick={() => onToggle(!config.enabled)}
           />
         )}
+        {canTestPull && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-[28px] px-2.5 text-[11.5px] gap-1"
+            disabled={testingPull}
+            onClick={onTestPull}
+            data-testid="detail-test-pull-button"
+          >
+            {testingPull ? <LoadingIcon className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+            {testingPull ? 'Testing…' : 'Test connection'}
+          </Button>
+        )}
         <Button
           variant="outline"
           size="sm"
@@ -1083,14 +1276,16 @@ function SourceConfigHeader({
           <Plug className="h-3 w-3" />
           Connection
         </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-[28px] px-2.5 text-[11.5px] text-foreground/80"
-          onClick={onViewLogs}
-        >
-          View logs
-        </Button>
+        {canViewLogs && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-[28px] px-2.5 text-[11.5px] text-foreground/80"
+            onClick={onViewLogs}
+          >
+            View logs
+          </Button>
+        )}
         {canDeploy && config.deployed && (
           <Button
             variant="outline"
@@ -1481,6 +1676,7 @@ function EditConnectionSheet({
   open,
   onOpenChange,
   config,
+  canEdit,
   name,
   description,
   connectionConfig,
@@ -1497,6 +1693,7 @@ function EditConnectionSheet({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   config: SourceConfigurationWithRules;
+  canEdit: boolean;
   name: string;
   description: string;
   connectionConfig: Record<string, unknown>;
@@ -1576,16 +1773,18 @@ function EditConnectionSheet({
           >
             Cancel
           </Button>
-          <Button
-            size="sm"
-            className="h-8 text-[11.5px]"
-            disabled={!isDirty || saving}
-            onClick={onSave}
-          >
-            {saving && <LoadingIcon className="h-3.5 w-3.5" />}
-            <Save className="h-3.5 w-3.5" />
-            Save
-          </Button>
+          {canEdit && (
+            <Button
+              size="sm"
+              className="h-8 text-[11.5px]"
+              disabled={!isDirty || saving}
+              onClick={onSave}
+            >
+              {saving && <LoadingIcon className="h-3.5 w-3.5" />}
+              <Save className="h-3.5 w-3.5" />
+              Save
+            </Button>
+          )}
         </SheetFooter>
       </SheetContent>
     </Sheet>
@@ -2011,19 +2210,25 @@ function NanoLabel({ children }: { children: ReactNode }) {
 
 function DispatchedSources({
   rules,
+  defaultSourceType,
   logSources,
 }: {
   rules: RoutingRule[];
+  defaultSourceType?: string | null;
   logSources: LogSource[];
 }) {
   const dispatched = useMemo(() => {
     const targets = new Set(rules.map((r) => r.target_source_type));
+    const trimmedDefault = defaultSourceType?.trim();
+    if (trimmedDefault) {
+      targets.add(trimmedDefault);
+    }
     return logSources.filter(
       (ls) =>
         targets.has(ls.source_type) ||
         (ls.match_values?.some((v) => targets.has(v)) ?? false),
     );
-  }, [rules, logSources]);
+  }, [rules, defaultSourceType, logSources]);
 
   return (
     <div className="shrink-0 border-t border-border bg-card/30 px-4 py-2.5 flex items-center gap-3 flex-wrap">
@@ -2463,10 +2668,13 @@ function SingleSourceTypeMode({
   onSwitchToMulti: () => void;
 }) {
   // The "single" rule is the first default rule. If multiple defaults exist
-  // (legacy data) we operate on the first; the rest stay untouched.
+  // (legacy data) we operate on the first; the rest stay untouched. When no
+  // routing rules exist (native nano/spool pull config), fall back to
+  // config.default_source_type so the bound source type is displayed accurately.
   const defaultRule =
     config.routing_rules.find((r) => r.match_type === 'default') ?? null;
-  const serverTarget = defaultRule?.target_source_type ?? '';
+  const serverTarget =
+    defaultRule?.target_source_type ?? config.default_source_type?.trim() ?? '';
   const serverRuleId = defaultRule?.id ?? null;
   const [targetSourceType, setTargetSourceType] = useState(serverTarget);
 

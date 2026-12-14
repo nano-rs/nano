@@ -1,0 +1,23 @@
+{
+  "id": "windows_dhcp_csv",
+  "category": "enterprise_blind30",
+  "vendor": "Windows Dhcp CSV",
+  "description": "Enterprise enterprise blind30 telemetry (TSV/CSV/Pipe/ELFF) for Windows Dhcp CSV [blind30]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "ID,Date,Time,Description,IP Address,Host Name,MAC Address,User Name, TransactionID, QResult,Probationtime, CorrelationID,Dhcid,VendorClass(Hex),VendorClass(ASCII),UserClass(Hex),UserClass(ASCII),RelayAgentInformation,DnsRegError",
+    "10,11/28/26,14:22:01,Assign,10.20.5.42,laptop-alice.corp.example.com,001122334455,,28491021,0,,,,4D53465420352E30,MSFT 5.0,,,,0",
+    "11,11/28/26,14:22:05,Renew,10.20.5.43,desktop-bob.corp.example.com,001122334466,,28491022,0,,,,4D53465420352E30,MSFT 5.0,,,,0",
+    "12,11/28/26,14:22:10,Release,10.20.5.44,macbook-charlie.corp.example.com,001122334477,,28491023,0,,,,,,,,0",
+    "13,11/28/26,14:22:15,IP Address in Use,10.20.5.45,rogue-host.corp.example.com,AABBCCDDEEFF,,28491024,0,,,,,,,,0",
+    "15,11/28/26,14:22:20,NACK,10.20.6.99,guest-phone.corp.example.com,112233445566,,28491025,0,,,,,,,,0",
+    "31,11/28/26,14:22:25,DNS Update Failed,10.20.5.46,printer-01.corp.example.com,223344556677,,28491026,6,,,,,,,,9005"
+  ]
+}

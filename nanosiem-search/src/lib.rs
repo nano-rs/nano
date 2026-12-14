@@ -7,15 +7,217 @@
 //!
 //! Requirements: 1.3, 3.1, 3.2, 3.3
 
+#[cfg(feature = "enterprise")]
+pub mod agentlane_gate;
+
+/// Fail-closed open-edition stub for `agentlane_gate` (C6).
+///
+/// Keeps `middleware.rs` and `main.rs` compiling under default open features
+/// and after `tools/sync-to-nano-mirror.sh` strips `src/agentlane_gate.rs`.
+/// Every control-plane check fails closed (`Ok(None)` / `false` / `None`).
+#[cfg(not(feature = "enterprise"))]
+pub mod agentlane_gate {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use chrono::{DateTime, Utc};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use crate::nano_ocsf::agentlane::{AgentLaneQuota, AgentLaneQuotaTier};
+
+    pub const NAL_TOKEN_PREFIX: &str = "nal_";
+    pub type BoxGateFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+    #[inline]
+    pub fn is_agentlane_path(path: &str) -> bool {
+        path == "/api/agentlane" || path.starts_with("/api/agentlane/")
+    }
+
+    pub fn parse_nal_token(_raw: &str) -> Option<(Uuid, &str)> {
+        None
+    }
+
+    pub fn verify_nal_secret(_secret: &str, _salt_hex: &str, _expected_hash_hex: &str) -> bool {
+        false
+    }
+
+    pub fn quota_for_tier_name(_tier_name: &str) -> AgentLaneQuota {
+        AgentLaneQuotaTier::Standard.quota()
+    }
+
+    pub fn ip_in_cidrs(_client_ip: &str, _allow_cidrs: &[String]) -> bool {
+        false
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct AgentLaneTokenContext {
+        pub token_id: Uuid,
+        pub token_name: String,
+        pub quota_tier: String,
+        pub quota: AgentLaneQuota,
+        pub client_ip: Option<String>,
+        pub purpose: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct AgentLaneSettingsState {
+        pub enabled: bool,
+        pub license_suspended_at: Option<DateTime<Utc>>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct AgentLaneTokenRecord {
+        pub id: Uuid,
+        pub name: String,
+        pub owner_id: Option<Uuid>,
+        pub expires_at: Option<DateTime<Utc>>,
+        pub ip_allowlist: Vec<String>,
+        pub quota_tier: String,
+        pub secret_hash: String,
+        pub secret_salt: String,
+        pub revoked_at: Option<DateTime<Utc>>,
+        pub purpose: String,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct AgentLaneUsageDelta {
+        pub queries: i64,
+        pub failed: i64,
+        pub refused: i64,
+        pub read_rows: i64,
+        pub read_bytes: i64,
+        pub result_rows: i64,
+        pub duration_ms: i64,
+        pub login_failures: i64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum AgentLaneGateError {
+        TableMissing,
+        Database(String),
+    }
+
+    impl std::fmt::Display for AgentLaneGateError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::TableMissing => {
+                    write!(f, "agentlane control-plane is unavailable in open edition")
+                }
+                Self::Database(msg) => write!(f, "agentlane control-plane error: {msg}"),
+            }
+        }
+    }
+
+    pub trait AgentLaneGateStore: Send + Sync {
+        fn load_settings(
+            &self,
+        ) -> BoxGateFuture<'_, Result<Option<AgentLaneSettingsState>, AgentLaneGateError>>;
+
+        fn load_network_allow_cidrs(
+            &self,
+        ) -> BoxGateFuture<'_, Result<Vec<String>, AgentLaneGateError>>;
+
+        fn load_token(
+            &self,
+            token_id: Uuid,
+        ) -> BoxGateFuture<'_, Result<Option<AgentLaneTokenRecord>, AgentLaneGateError>>;
+
+        fn record_token_usage(
+            &self,
+            token_id: Uuid,
+            client_ip: Option<String>,
+            at: DateTime<Utc>,
+            delta: AgentLaneUsageDelta,
+        ) -> BoxGateFuture<'_, ()>;
+    }
+
+    #[derive(Clone)]
+    pub struct PgAgentLaneGate;
+
+    impl PgAgentLaneGate {
+        pub fn new(_pool: PgPool) -> Self {
+            Self
+        }
+    }
+
+    impl AgentLaneGateStore for PgAgentLaneGate {
+        fn load_settings(
+            &self,
+        ) -> BoxGateFuture<'_, Result<Option<AgentLaneSettingsState>, AgentLaneGateError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn load_network_allow_cidrs(
+            &self,
+        ) -> BoxGateFuture<'_, Result<Vec<String>, AgentLaneGateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn load_token(
+            &self,
+            _token_id: Uuid,
+        ) -> BoxGateFuture<'_, Result<Option<AgentLaneTokenRecord>, AgentLaneGateError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn record_token_usage(
+            &self,
+            _token_id: Uuid,
+            _client_ip: Option<String>,
+            _at: DateTime<Utc>,
+            _delta: AgentLaneUsageDelta,
+        ) -> BoxGateFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub struct InMemoryAgentLaneGate;
+
+    impl AgentLaneGateStore for InMemoryAgentLaneGate {
+        fn load_settings(
+            &self,
+        ) -> BoxGateFuture<'_, Result<Option<AgentLaneSettingsState>, AgentLaneGateError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn load_network_allow_cidrs(
+            &self,
+        ) -> BoxGateFuture<'_, Result<Vec<String>, AgentLaneGateError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn load_token(
+            &self,
+            _token_id: Uuid,
+        ) -> BoxGateFuture<'_, Result<Option<AgentLaneTokenRecord>, AgentLaneGateError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn record_token_usage(
+            &self,
+            _token_id: Uuid,
+            _client_ip: Option<String>,
+            _at: DateTime<Utc>,
+            _delta: AgentLaneUsageDelta,
+        ) -> BoxGateFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+}
+
 pub mod cache;
 pub mod config;
 pub mod denied_source_audit;
 pub mod error;
 pub mod handlers;
 pub(crate) mod inflight;
+pub mod internal_observability;
 pub mod metric_catalog;
 pub mod metrics;
 pub mod middleware;
+pub mod nano_ocsf;
 pub mod openapi;
 
 use axum::http::{
@@ -31,10 +233,47 @@ use axum::{
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::watch;
+use tower_http::classify::{
+    ClassifiedResponse, ClassifyResponse, NeverClassifyEos, ServerErrorsAsFailures,
+    ServerErrorsFailureClass, SharedClassifier,
+};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
+
+/// Server errors are failures (logged at `ERROR` as `"response failed"`), except responses marked
+/// with [`nanosiem_api_lib::ExpectedServerError`] (NANO-SERVER-K: retryable capacity backpressure
+/// such as `SearchError::ResourceExhausted` / `SearchError::ViewMemoryBusy`). Genuine 500/502/504
+/// server errors remain classified as failures.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExpectedAwareServerErrors;
+
+impl ClassifyResponse for ExpectedAwareServerErrors {
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn classify_response<B>(
+        self,
+        res: &axum::http::Response<B>,
+    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
+        if res
+            .extensions()
+            .get::<nanosiem_api_lib::ExpectedServerError>()
+            .is_some()
+        {
+            return ClassifiedResponse::Ready(Ok(()));
+        }
+        ServerErrorsAsFailures::new().classify_response(res)
+    }
+
+    fn classify_error<E>(self, error: &E) -> Self::FailureClass
+    where
+        E: std::fmt::Display + 'static,
+    {
+        ServerErrorsAsFailures::new().classify_error(error)
+    }
+}
 
 use nanosiem_core::audit::{AuditEmitter, AuditEvent};
 use nanosiem_core::{
@@ -52,12 +291,18 @@ use nanosiem_core::{
 #[cfg(feature = "enterprise")]
 use nanosiem_enterprise::melod::{AgentConfigRegistry, AgentConfigRegistryConfig, AiPipeAgent};
 
-pub use config::SearchConfig;
+pub use config::{SearchConfig, SearchRuntimeConfig, SearchServiceRole};
 pub use error::SearchError;
 pub use metrics::{record_search_query, SearchMetrics};
 pub use middleware::{
     auth_middleware, ip_allowlist_middleware, request_id_middleware, sanitize_error_responses,
-    AuthContext, AuthState, IpAllowlistState, RequestId, REQUEST_ID_HEADER,
+    AgentLaneGateStore, AgentLaneTokenContext, AuthContext, AuthState, InMemoryAgentLaneGate,
+    IpAllowlistState, PgAgentLaneGate, RequestId, REQUEST_ID_HEADER,
+};
+pub use nano_ocsf::{
+    AgentLaneExecutor, AgentLaneQuota, AgentLaneQuotaTier, LaneHeadroomSnapshot,
+    LaneStatusSnapshot, NanoMetadataSnapshot, NanoOcsfBackend, NanoSegmentMetaSummary, QueryLane,
+    QueryLaneConfig, QueryLaneController,
 };
 
 /// Shared application state for the Search Service
@@ -95,6 +340,18 @@ pub struct SearchState {
     /// rows, leased worker pool. Workers are started by `main` via
     /// `background_jobs.start()`.
     pub background_jobs: BackgroundSearchJobs,
+    /// Optional stateless `nano-ocsf` backend (NAN-5991). When `Some`, search
+    /// handlers and health/ready delegate directly to `nano-ocsf` with zero
+    /// ClickHouse dependency.
+    pub nano_ocsf: Option<Arc<NanoOcsfBackend>>,
+    /// Isolated native `nanostore` Agent Lane executor (NAN-6024). Owns its own
+    /// bounded concurrency semaphore, per-token sliding-window QPM limiter,
+    /// timeout, row cap, and DuckDB memory cap — completely decoupled from
+    /// interactive human search admission.
+    pub agentlane: Arc<AgentLaneExecutor>,
+    /// P0-5: Shared Agent Lane control-plane gate for async `last_used_at` and
+    /// `agentlane_usage_hourly` accounting (`None` in standalone/test mode).
+    pub agentlane_gate: Option<Arc<dyn AgentLaneGateStore>>,
 }
 
 impl SearchState {
@@ -185,7 +442,7 @@ impl SearchState {
         );
 
         // Load query safety limits from database on boot
-        Self::load_query_limits_on_boot(&dual_pool, &search_svc).await;
+        Self::load_query_limits_on_boot(&dual_pool, &search_svc, None).await;
 
         // Start background config polling (checks PostgreSQL every 60s for admin
         // changes). P1 audit: also refresh prevalence config so this process
@@ -195,6 +452,7 @@ impl SearchState {
             dual_pool.clone(),
             admission_controller.clone(),
             prevalence.clone(),
+            None,
         );
 
         // Add inputlookup service for URL-based enrichment. Wire the internal
@@ -304,7 +562,7 @@ impl SearchState {
         );
 
         // Start periodic polling for query safety limits (checks PostgreSQL every 60s)
-        Self::start_query_limits_polling(dual_pool.clone(), search.clone());
+        Self::start_query_limits_polling(dual_pool.clone(), search.clone(), None);
 
         // Start periodic cleanup tasks for query tracker and job store
         Self::start_cleanup_tasks(search.clone());
@@ -333,10 +591,14 @@ impl SearchState {
         let ip_allowlist_service = Arc::new(
             IpAllowlistService::new(dual_pool.postgres().clone()).with_component("nanosiem-search"),
         );
+        nanosiem_core::search::external_executor::install_gdpr_redaction_pool(
+            dual_pool.postgres().clone(),
+        );
 
         // Share the middleware's fail-closed source-scope resolver (NAN-1797)
         // so handler-side resolution hits the same Arc-backed registry cache.
         let source_scope_resolver = auth_state.source_scope_resolver.clone();
+        let agentlane_gate = auth_state.agentlane_gate.clone();
 
         Self {
             dual_pool,
@@ -352,6 +614,282 @@ impl SearchState {
             query_owner_redis,
             ip_allowlist_service,
             background_jobs,
+            nano_ocsf: None,
+            agentlane: Arc::new(AgentLaneExecutor::from_env()),
+            agentlane_gate,
+        }
+    }
+
+    /// Attach a stateless `NanoOcsfBackend` onto an existing `SearchState` (NAN-5991).
+    pub fn with_nano_ocsf(mut self, backend: Arc<NanoOcsfBackend>) -> Self {
+        self.nano_ocsf = Some(backend);
+        self
+    }
+
+    /// Override the isolated [`AgentLaneExecutor`] (e.g., custom tier/quotas or unit tests).
+    pub fn with_agentlane_executor(mut self, executor: Arc<AgentLaneExecutor>) -> Self {
+        self.agentlane = executor;
+        self
+    }
+
+    /// Override the [`AgentLaneGateStore`] used by Agent Lane handlers for async usage tracking.
+    pub fn with_agentlane_gate(mut self, gate: Arc<dyn AgentLaneGateStore>) -> Self {
+        self.agentlane_gate = Some(gate);
+        self
+    }
+
+    /// Create a `SearchState` wired to `NanoOcsfBackend` without touching ClickHouse (NAN-5991).
+    ///
+    /// When `standalone` is `true`, also skips all PostgreSQL boot queries and background
+    /// polling tasks so zero-DB local/E2E runs boot instantaneously.
+    pub async fn new_nano_ocsf(
+        dual_pool: DualPool,
+        auth_state: AuthState,
+        nano_ocsf: Arc<NanoOcsfBackend>,
+        standalone: bool,
+    ) -> Self {
+        let lookup_backend = match std::env::var("LOOKUP_STORAGE_BACKEND") {
+            Ok(v) if !v.trim().is_empty() => {
+                nanosiem_core::lookup::LookupStorageBackend::from_env()
+            }
+            _ => nanosiem_core::lookup::LookupStorageBackend::Postgres,
+        };
+        let lookup = Arc::new(LookupService::with_backend(
+            lookup_backend,
+            dual_pool.postgres().clone(),
+            dual_pool.clickhouse().clone(),
+        ));
+
+        let prevalence = if standalone {
+            Arc::new(PrevalenceService::with_config(
+                dual_pool.clickhouse().clone(),
+                dual_pool.table_names(),
+                nanosiem_core::prevalence::PrevalenceConfig::default(),
+            ))
+        } else {
+            Arc::new(
+                PrevalenceService::with_database_config(
+                    dual_pool.clickhouse().clone(),
+                    dual_pool.table_names(),
+                    dual_pool.postgres(),
+                )
+                .await,
+            )
+        };
+
+        let admission_config = if standalone {
+            Self::admission_config_from_env()
+        } else {
+            Self::load_admission_config(&dual_pool).await
+        };
+        let admission_controller = Arc::new(AdmissionController::new(admission_config));
+        admission_controller.start_drain_loop();
+
+        let schema_profile = nanosiem_core::schema::active_profile_from_env()
+            .unwrap_or_else(|e| panic!("invalid NANO_SCHEMA_PROFILE: {e}"));
+        tracing::info!(
+            schema = ?schema_profile.id(),
+            standalone,
+            data_dir = %nano_ocsf.store().data_dir().display(),
+            "Search service configured with nano-ocsf backend (zero ClickHouse)"
+        );
+
+        let mut search_svc = SearchService::with_dual_pool_lookup_and_prevalence_and_profile(
+            &dual_pool,
+            (*lookup).clone(),
+            (*prevalence).clone(),
+            schema_profile,
+        );
+        search_svc.set_admission_controller(admission_controller.clone());
+
+        // Capture runtime handle + initial rarity threshold onto NanoOcsfBackend and attach
+        // NanoOcsfCoreSearchExecutor so every core SearchService helper routes through nanostore
+        // instead of dead ClickHouse 127.0.0.1:1 (NAN-6084 Deliverable 1).
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            nano_ocsf.set_runtime_handle(handle);
+        }
+        nano_ocsf.set_rarity_threshold(prevalence.get_config().await.rarity_threshold);
+        search_svc.set_external_executor(Arc::new(
+            crate::nano_ocsf::backend::NanoOcsfCoreSearchExecutor::new(Arc::clone(&nano_ocsf)),
+        ));
+
+        if !standalone {
+            nano_ocsf.set_pg_pool(dual_pool.postgres().clone());
+            #[cfg(feature = "enterprise")]
+            search_svc.set_risk_score_weights_source(
+                dual_pool.postgres().clone(),
+                std::sync::Arc::new(
+                    nanosiem_enterprise::risk::score_weights_source::WatchlistScoreWeights::new(
+                        dual_pool.postgres().clone(),
+                    ),
+                ),
+            );
+            Self::load_query_limits_on_boot(&dual_pool, &search_svc, Some(&nano_ocsf)).await;
+            Self::start_config_polling(
+                dual_pool.clone(),
+                admission_controller.clone(),
+                prevalence.clone(),
+                Some(Arc::clone(&nano_ocsf)),
+            );
+            nanosiem_core::inputlookup::allowlist::start_refresh(dual_pool.postgres().clone())
+                .await;
+
+            // Wire AI Pipe agent onto BOTH SearchService and NanoOcsfBackend (NAN-6084 Deliverable 3).
+            #[cfg(feature = "enterprise")]
+            match Self::create_ai_pipe_agent(&dual_pool).await {
+                Ok(agent) => {
+                    let client: Arc<dyn nanosiem_core::extensions::AiClient> = Arc::new(agent);
+                    search_svc.set_ai_client(Arc::clone(&client));
+                    nano_ocsf.set_ai_client(client);
+                    tracing::info!("AI Pipe agent configured for Search Service (nano-ocsf)");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "AI Pipe agent not available in nano-ocsf mode (| ai will return ai_verdict=SKIPPED until configured): {}",
+                        e
+                    );
+                    let pool = dual_pool.clone();
+                    let factory: nanosiem_core::extensions::AiClientFactory = Arc::new(move || {
+                        let pool = pool.clone();
+                        Box::pin(async move {
+                            Self::create_ai_pipe_agent(&pool).await.map(|agent| {
+                                Arc::new(agent) as Arc<dyn nanosiem_core::extensions::AiClient>
+                            })
+                        })
+                    });
+                    let deferred: Arc<dyn nanosiem_core::extensions::AiClient> = Arc::new(
+                        nanosiem_core::extensions::DeferredAiClient::new(
+                            "AI not configured for search service",
+                            e,
+                            std::time::Duration::from_secs(60),
+                            factory,
+                        ),
+                    );
+                    search_svc.set_ai_client(Arc::clone(&deferred));
+                    nano_ocsf.set_ai_client(deferred);
+                }
+            }
+        }
+
+        let inputlookup_service = InputLookupService::new(InputLookupConfig::from_env())
+            .with_managed_allowlist(
+                nanosiem_core::inputlookup::allowlist::DeploymentAllowlist::from_env(),
+            )
+            .with_lookup_service(lookup.clone());
+        if !standalone {
+            nanosiem_core::search::external_executor::install_gdpr_redaction_pool(
+                dual_pool.postgres().clone(),
+            );
+            nano_ocsf.set_lookup_provider(Arc::new(
+                crate::nano_ocsf::CoreLookupServiceProvider::new(
+                    Some(lookup.clone()),
+                    Some(Arc::new(inputlookup_service.clone())),
+                ),
+            ));
+        }
+        search_svc.set_inputlookup_service(inputlookup_service);
+
+        let redis_url = if standalone {
+            None
+        } else {
+            std::env::var("REDIS_URL").ok()
+        };
+        let query_owner_redis = match redis_url.as_deref() {
+            Some(url) => Self::connect_redis(url).await,
+            None => None,
+        };
+        if let Some(ref url) = redis_url {
+            if let Some(redis_store) = RedisJobStore::connect(url).await {
+                search_svc.set_job_store(Arc::new(redis_store));
+            }
+            admission_controller.expect_redis();
+            if let Some(conn) = Self::connect_redis(url).await {
+                admission_controller.set_redis(conn).await;
+            }
+        }
+
+        let search = Arc::new(search_svc);
+        let background_config = BackgroundJobConfig::from_env();
+        let background_jobs = BackgroundSearchJobs::new(
+            SearchJobRepository::new(dual_pool.postgres().clone()),
+            SearchJobResultStore::new(dual_pool.clickhouse().clone(), dual_pool.table_names()),
+            search.clone(),
+            background_config,
+        );
+
+        let audit_emitter = Arc::new(AuditEmitter::new(dual_pool.clone()));
+        if !standalone {
+            Self::start_query_limits_polling(
+                dual_pool.clone(),
+                search.clone(),
+                Some(Arc::clone(&nano_ocsf)),
+            );
+            let search_audit_sink =
+                nanosiem_core::search::ai_command_policy::EmitterAiCommandAuditSink::new(
+                    audit_emitter.clone(),
+                    nanosiem_core::auth::UserRepository::new(dual_pool.postgres().clone()),
+                );
+            nanosiem_core::search::ai_command_policy::install_audit_sink(search_audit_sink.clone());
+            nanosiem_core::inputlookup::allowlist::install_fetch_audit_sink(search_audit_sink);
+        }
+        Self::start_cleanup_tasks(search.clone());
+        let result_cache = match redis_url {
+            Some(ref url) => cache::SearchResultCache::connect(url).await,
+            None => None,
+        };
+        let ip_allowlist_service = Arc::new(
+            IpAllowlistService::new(dual_pool.postgres().clone()).with_component("nanosiem-search"),
+        );
+        let source_scope_resolver = auth_state.source_scope_resolver.clone();
+        let agentlane_gate = auth_state.agentlane_gate.clone();
+
+        Self {
+            dual_pool,
+            search,
+            lookup,
+            prevalence,
+            auth_state,
+            source_scope_resolver,
+            audit_emitter,
+            start_time: Instant::now(),
+            leader_rx: None,
+            result_cache,
+            query_owner_redis,
+            ip_allowlist_service,
+            background_jobs,
+            nano_ocsf: Some(nano_ocsf),
+            agentlane: Arc::new(AgentLaneExecutor::from_env()),
+            agentlane_gate,
+        }
+    }
+
+    /// Ergonomic constructor for zero-DB standalone `nano-ocsf` mode (skips all PG + CH boot I/O).
+    pub async fn new_standalone(
+        dual_pool: DualPool,
+        auth_state: AuthState,
+        nano_ocsf: Arc<NanoOcsfBackend>,
+    ) -> Self {
+        Self::new_nano_ocsf(dual_pool, auth_state, nano_ocsf, true).await
+    }
+
+    fn admission_config_from_env() -> AdmissionConfig {
+        AdmissionConfig {
+            global_adhoc_limit: std::env::var("SEARCH_GLOBAL_ADHOC_LIMIT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(30),
+            per_user_limit: std::env::var("SEARCH_PER_USER_LIMIT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(nanosiem_core::search::admission::DEFAULT_PER_USER_LIMIT),
+            max_queue_depth: std::env::var("SEARCH_MAX_QUEUE_DEPTH")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(100),
+            queue_timeout_ms: std::env::var("SEARCH_QUEUE_TIMEOUT_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300_000),
         }
     }
 
@@ -438,6 +976,7 @@ impl SearchState {
         dual_pool: DualPool,
         controller: Arc<AdmissionController>,
         prevalence: Arc<PrevalenceService>,
+        nano_ocsf: Option<Arc<NanoOcsfBackend>>,
     ) {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -478,6 +1017,9 @@ impl SearchState {
                         // LRU; calling it every 60s tick discarded a warm cache
                         // even when nothing had changed.
                         if cfg != prevalence.get_config().await {
+                            if let Some(ref nano) = nano_ocsf {
+                                nano.set_rarity_threshold(cfg.rarity_threshold);
+                            }
                             prevalence.update_config(cfg).await;
                         }
                     }
@@ -536,7 +1078,11 @@ impl SearchState {
     }
 
     /// Load query safety limits from database on boot
-    async fn load_query_limits_on_boot(dual_pool: &DualPool, search_svc: &SearchService) {
+    async fn load_query_limits_on_boot(
+        dual_pool: &DualPool,
+        search_svc: &SearchService,
+        nano_ocsf: Option<&NanoOcsfBackend>,
+    ) {
         let settings_repo = SearchQueryLimitsSettings::new(dual_pool.postgres().clone());
         match settings_repo.get_config().await {
             Ok(config) => {
@@ -546,6 +1092,9 @@ impl SearchState {
                     config.max_mvexpand_rows,
                     config.block_on_cost_errors
                 );
+                if let Some(nano) = nano_ocsf {
+                    nano.set_query_limits(&config);
+                }
                 search_svc.update_query_limits(config).await;
             }
             Err(e) => {
@@ -559,7 +1108,11 @@ impl SearchState {
 
     /// Start background polling for query safety limits changes from PostgreSQL.
     /// Checks every 60 seconds and hot-reloads if settings changed.
-    fn start_query_limits_polling(dual_pool: DualPool, search: Arc<SearchService>) {
+    fn start_query_limits_polling(
+        dual_pool: DualPool,
+        search: Arc<SearchService>,
+        nano_ocsf: Option<Arc<NanoOcsfBackend>>,
+    ) {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.tick().await; // Skip immediate first tick (already loaded at startup)
@@ -570,6 +1123,9 @@ impl SearchState {
                 let settings_repo = SearchQueryLimitsSettings::new(dual_pool.postgres().clone());
                 match settings_repo.get_config().await {
                     Ok(config) => {
+                        if let Some(ref nano) = nano_ocsf {
+                            nano.set_query_limits(&config);
+                        }
                         search.update_query_limits(config).await;
                     }
                     Err(e) => {
@@ -679,6 +1235,39 @@ impl SearchState {
     }
 }
 
+/// NAN-5991: populate a permissive `AuthContext` when `AUTH_ENABLED=false` and no
+/// extension was injected by a caller or test harness. No-op whenever auth is enabled.
+pub(crate) async fn disabled_auth_default_context(
+    axum::extract::State(auth_enabled): axum::extract::State<bool>,
+    mut request: axum::extract::Request,
+    next: axum_middleware::Next,
+) -> axum::response::Response {
+    if !auth_enabled && request.extensions().get::<AuthContext>().is_none() {
+        use nanosiem_core::auth::{permissions, types::TokenClaims};
+        let claims = TokenClaims {
+            sid: None,
+            iss: "nano-standalone".to_string(),
+            aud: "nano-search".to_string(),
+            sub: uuid::Uuid::nil(),
+            roles: vec!["Admin".to_string()],
+            permissions: vec![
+                permissions::SEARCH_EXECUTE.to_string(),
+                permissions::AUDIT_VIEW.to_string(),
+                permissions::DETECTIONS_VIEW.to_string(),
+                permissions::SEARCH_SQL.to_string(),
+            ],
+            exp: i64::MAX,
+            iat: 0,
+            jti: uuid::Uuid::nil(),
+            purpose: "access".to_string(),
+        };
+        request
+            .extensions_mut()
+            .insert(AuthContext::from_jwt(claims));
+    }
+    next.run(request).await
+}
+
 /// NAN-3198/NAN-4930: search answers (and auth / IP-allowlist rejections)
 /// are never stored by shared caches unless a handler sets its own
 /// `Cache-Control`. Applied as the outermost layer of [`create_router`].
@@ -706,6 +1295,322 @@ pub fn search_identity_pool(dual_pool: DualPool) -> DualPool {
         dual_pool.with_search_identity()
     } else {
         dual_pool
+    }
+}
+
+/// Build the role-gated HTTP route table for `nanosiem-search` (NAN-6024).
+///
+/// - `SearchServiceRole::All`: mounts interactive `/api/search/*` + `/api/identity/*` AND `/api/agentlane/*`.
+/// - `SearchServiceRole::Search`: mounts interactive search routes only.
+/// - `SearchServiceRole::AgentLane`: mounts `/api/agentlane/{npl,sql,schema}` only (dedicated agent VM).
+/// - Health probes (`/health`, `/ready`, `/livez`) are always mounted regardless of role.
+pub fn build_service_routes(role: SearchServiceRole) -> Router<SearchState> {
+    let mut router = Router::new();
+
+    if role.serves_search() {
+        router = router
+            // Search endpoints
+            .route("/api/search", post(handlers::search))
+            .route("/api/search/stream", post(handlers::search_stream))
+            // NAN-3077: bounded tree preview and exact job root/child pages.
+            .route("/api/search/tree-page", post(handlers::get_tree_page))
+            .route("/api/search/{request_id}", delete(handlers::cancel_search))
+            .route("/api/search/sql", post(handlers::search_sql))
+            .route("/api/search/explain", post(handlers::explain))
+            // NAN-5575: agent SQL → nPL (static, executes nothing).
+            .route("/api/search/sql-to-npl", post(handlers::sql_to_npl))
+            .route(
+                "/api/search/sql-to-npl/batch",
+                post(handlers::sql_to_npl_batch),
+            )
+            .route("/api/search/log", post(handlers::fetch_log))
+            .route(
+                "/api/search/prevalence-artifacts",
+                post(handlers::prevalence_artifacts),
+            )
+            .route(
+                "/api/search/field-stats",
+                post(handlers::field_stats_for_query),
+            )
+            .route("/api/search/field-inventory", post(handlers::field_inventory))
+            .route("/api/search/field-values", post(handlers::field_values))
+            // IOC retro-hunt rollup (NAN-1580): companion to the `/api/search` retro marker
+            .route("/api/search/retro", post(handlers::retro))
+            // OpenTelemetry observability (NAN-1528): trace waterfall + metric series
+            .route("/api/search/trace/{trace_id}", get(handlers::get_trace))
+            .route(
+                "/api/search/metrics/timeseries",
+                post(handlers::get_metric_timeseries),
+            )
+            // OTLP explorers (NAN-1534): recent-traces list + metric-names dropdown
+            .route("/api/search/traces", get(handlers::list_traces))
+            .route(
+                "/api/search/metrics/names",
+                get(handlers::list_metric_names),
+            )
+            // Metrics v2 (NAN-1540): tag-key / tag-value enumeration for the
+            // group-by / filter pickers.
+            .route("/api/search/metrics/tags", get(handlers::list_metric_tags))
+            // Observability console (NAN-1536): services overview + service detail
+            .route("/api/search/services", get(handlers::list_services))
+            .route(
+                "/api/search/services/{service}",
+                get(handlers::get_service_detail),
+            )
+            // Observability console (NAN-1537): infra hosts overview + RUM summary
+            .route("/api/search/infra/hosts", get(handlers::list_infra_hosts))
+            .route("/api/search/rum", get(handlers::get_rum_summary))
+            // Asset events pagination
+            .route("/api/search/asset-events", post(handlers::get_asset_events))
+            // Cloud events pagination
+            .route("/api/search/cloud-events", post(handlers::get_cloud_events))
+            // Cloud user timeline
+            .route(
+                "/api/search/cloud-user-timeline",
+                post(handlers::get_cloud_user_timeline),
+            )
+            // Cloud entity pivot
+            .route(
+                "/api/search/cloud-entity-pivot",
+                post(handlers::get_cloud_entity_pivot),
+            )
+            // Asset true time range (lazy-loaded first/last seen)
+            .route(
+                "/api/search/asset-true-time-range",
+                post(handlers::get_asset_true_time_range),
+            )
+            // Asset artifacts (lazy-loaded artifact summaries for prevalence scatter)
+            .route(
+                "/api/search/asset-artifacts",
+                post(handlers::get_asset_artifacts),
+            )
+            // Asset dossier (aggregates for the redesigned Asset view)
+            .route(
+                "/api/search/asset-dossier",
+                post(handlers::get_asset_dossier),
+            )
+            // Cloud overview (aggregates for the redesigned `| cloud` landing view, NAN-394)
+            .route(
+                "/api/search/cloud-overview",
+                post(handlers::get_cloud_overview),
+            )
+            // Cloud principal dossier (`| cloud principal=X`, NAN-395)
+            .route(
+                "/api/search/cloud-dossier",
+                post(handlers::get_cloud_dossier),
+            )
+            // Identity resolution
+            .route("/api/identity/resolve", get(handlers::resolve_identity))
+            // Async search jobs
+            .route("/api/search/jobs", get(handlers::list_search_jobs))
+            // NAN-4915: durable background jobs — submit/attach and result pages.
+            .route("/api/search/jobs", post(handlers::submit_search_job))
+            .route(
+                "/api/search/jobs/{job_id}/results",
+                get(handlers::get_search_job_results),
+            )
+            .route("/api/search/jobs/{job_id}", get(handlers::get_search_job))
+            .route(
+                "/api/search/jobs/{job_id}",
+                delete(handlers::cancel_search_job),
+            )
+            // Admin search jobs (requires settings:system permission)
+            .route(
+                "/api/search/admin/jobs",
+                get(handlers::admin_list_search_jobs),
+            )
+            .route("/api/search/admin/stats", get(handlers::admin_get_stats))
+            .route(
+                "/api/search/admin/jobs/{job_id}",
+                delete(handlers::admin_cancel_search_job),
+            )
+            // Saved searches
+            .route("/api/search/saved", get(handlers::list_saved_searches))
+            .route("/api/search/saved", post(handlers::create_saved_search))
+            .route(
+                "/api/search/saved/shared",
+                get(handlers::list_shared_searches),
+            )
+            .route(
+                "/api/search/saved/mine",
+                get(handlers::list_my_saved_searches),
+            )
+            .route("/api/search/saved/{id}", get(handlers::get_saved_search))
+            .route("/api/search/saved/{id}", put(handlers::update_saved_search))
+            .route(
+                "/api/search/saved/{id}",
+                delete(handlers::delete_saved_search),
+            )
+            .route(
+                "/api/search/saved/{id}/share",
+                post(handlers::share_saved_search),
+            );
+    }
+
+    #[cfg(feature = "enterprise")]
+    if role.serves_agentlane() {
+        router = router
+            // Native nanostore Agent Lane endpoints (NAN-6024, enterprise-only)
+            .route("/api/agentlane/npl", post(handlers::agentlane_npl))
+            .route("/api/agentlane/sql", post(handlers::agentlane_sql))
+            .route("/api/agentlane/schema", get(handlers::agentlane_schema));
+    }
+
+    router
+        // Health endpoint (not metrics - that's handled by prometheus)
+        .route("/health", get(handlers::health))
+        .route("/ready", get(handlers::ready))
+        // Shallow liveness/readiness probe — no dep checks (NAN-1786).
+        .route("/livez", get(handlers::livez))
+}
+
+// ============================================================================
+// Shared GDPR Art. 17 Read-Time PII Redaction Helpers (A6.1)
+// ============================================================================
+
+/// Load active GDPR erasure tombstones for `tenant_id` (or the deployment default).
+///
+/// Returns `None` immediately when the tenant has zero active tombstones so steady-state
+/// read paths incur zero serialization or traversal overhead.
+pub(crate) async fn load_gdpr_redaction_context(
+    tenant_id: Option<&str>,
+) -> Option<(
+    String,
+    Vec<nanosiem_core::search::external_executor::GdprTombstone>,
+    Option<String>,
+)> {
+    use nanosiem_core::search::external_executor::{
+        current_gdpr_tenant, global_gdpr_redaction_cache, normalize_gdpr_tenant_id,
+        resolve_default_gdpr_tenant_id,
+    };
+
+    let caller_tenant = tenant_id
+        .map(normalize_gdpr_tenant_id)
+        .or_else(current_gdpr_tenant)
+        .unwrap_or_else(resolve_default_gdpr_tenant_id);
+    let cache = global_gdpr_redaction_cache();
+    let tombstones = cache.tombstones_for_tenant(&caller_tenant).await;
+    if tombstones.is_empty() {
+        return None;
+    }
+    Some((caller_tenant, tombstones, cache.salt()))
+}
+
+/// Redact a slice of JSON event/row values strictly scoped to `tenant_id`.
+pub(crate) async fn redact_gdpr_values_for_tenant(
+    rows: &mut [serde_json::Value],
+    tenant_id: Option<&str>,
+) {
+    use nanosiem_core::search::external_executor::{
+        extract_row_tenant_id, normalize_gdpr_tenant_id, redact_json_value,
+    };
+
+    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    else {
+        return;
+    };
+    for row in rows {
+        if let Some(row_tenant) = extract_row_tenant_id(row) {
+            if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
+                continue;
+            }
+        }
+        redact_json_value(row, &tombstones, salt.as_deref());
+    }
+}
+
+/// Redact a single JSON document/payload strictly scoped to `tenant_id`.
+pub(crate) async fn redact_gdpr_value_for_tenant(
+    val: &mut serde_json::Value,
+    tenant_id: Option<&str>,
+) {
+    use nanosiem_core::search::external_executor::{
+        extract_row_tenant_id, normalize_gdpr_tenant_id, redact_json_value,
+    };
+
+    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    else {
+        return;
+    };
+    if let Some(row_tenant) = extract_row_tenant_id(val) {
+        if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
+            return;
+        }
+    }
+    redact_json_value(val, &tombstones, salt.as_deref());
+}
+
+/// Redact a slice of `BTreeMap<String, Value>` SQL rows strictly scoped to `tenant_id`.
+#[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
+pub(crate) async fn redact_gdpr_btree_rows_for_tenant(
+    rows: &mut [std::collections::BTreeMap<String, serde_json::Value>],
+    tenant_id: Option<&str>,
+) {
+    use nanosiem_core::search::external_executor::{normalize_gdpr_tenant_id, redact_json_value};
+
+    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    else {
+        return;
+    };
+    for row in rows {
+        let row_tenant = row
+            .get("tenant_id")
+            .or_else(|| row.get("metadata.tenant_uid"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(rt) = row_tenant {
+            if normalize_gdpr_tenant_id(rt) != caller_tenant {
+                continue;
+            }
+        }
+        for (k, v) in row.iter_mut() {
+            if k == "tenant_id" || k == "metadata.tenant_uid" || k == "tenant_uid" {
+                continue;
+            }
+            redact_json_value(v, &tombstones, salt.as_deref());
+        }
+    }
+}
+
+/// Redact a slice of strings (e.g., OTel metric tag values) strictly scoped to `tenant_id`.
+pub(crate) async fn redact_gdpr_string_slice_for_tenant(
+    values: &mut [String],
+    tenant_id: Option<&str>,
+) {
+    use nanosiem_core::search::external_executor::redact_string;
+
+    let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    else {
+        return;
+    };
+    for item in values {
+        let scrubbed = redact_string(item, &tombstones, salt.as_deref());
+        if scrubbed != *item {
+            *item = scrubbed;
+        }
+    }
+}
+
+/// Redact any serializable response struct (such as `AssetDossier`, `AssetEventsResponse`,
+/// `CloudEventsResponse`, etc.) strictly scoped to `tenant_id`.
+///
+/// Fast-paths immediately with zero allocations when the tenant has no active tombstones.
+pub(crate) async fn redact_gdpr_serde_for_tenant<T>(item: &mut T, tenant_id: Option<&str>)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use nanosiem_core::search::external_executor::redact_json_value;
+
+    let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    else {
+        return;
+    };
+    if let Ok(mut json_val) = serde_json::to_value(&*item) {
+        redact_json_value(&mut json_val, &tombstones, salt.as_deref());
+        if let Ok(redacted) = serde_json::from_value(json_val) {
+            *item = redacted;
+        }
     }
 }
 
@@ -793,148 +1698,11 @@ pub fn create_router(
         scope: IpAllowlistScope::Search,
     };
 
-    // Clone auth_state for the middleware layer
+    // Clone auth_state and nano_ocsf for middleware/internal routers
     let auth_state = state.auth_state.clone();
+    let nano_ocsf_for_internal = state.nano_ocsf.clone();
 
-    Router::new()
-        // Search endpoints
-        .route("/api/search", post(handlers::search))
-        .route("/api/search/stream", post(handlers::search_stream))
-        // NAN-3077: bounded tree preview and exact job root/child pages.
-        .route("/api/search/tree-page", post(handlers::get_tree_page))
-        .route("/api/search/{request_id}", delete(handlers::cancel_search))
-        .route("/api/search/sql", post(handlers::search_sql))
-        .route("/api/search/explain", post(handlers::explain))
-        // NAN-5575: agent SQL → nPL (static, executes nothing).
-        .route("/api/search/sql-to-npl", post(handlers::sql_to_npl))
-        .route("/api/search/sql-to-npl/batch", post(handlers::sql_to_npl_batch))
-        .route("/api/search/log", post(handlers::fetch_log))
-        .route(
-            "/api/search/prevalence-artifacts",
-            post(handlers::prevalence_artifacts),
-        )
-        .route(
-            "/api/search/field-stats",
-            post(handlers::field_stats_for_query),
-        )
-        .route("/api/search/field-inventory", post(handlers::field_inventory))
-        .route("/api/search/field-values", post(handlers::field_values))
-        // IOC retro-hunt rollup (NAN-1580): companion to the `/api/search` retro marker
-        .route("/api/search/retro", post(handlers::retro))
-        // OpenTelemetry observability (NAN-1528): trace waterfall + metric series
-        .route("/api/search/trace/{trace_id}", get(handlers::get_trace))
-        .route(
-            "/api/search/metrics/timeseries",
-            post(handlers::get_metric_timeseries),
-        )
-        // OTLP explorers (NAN-1534): recent-traces list + metric-names dropdown
-        .route("/api/search/traces", get(handlers::list_traces))
-        .route(
-            "/api/search/metrics/names",
-            get(handlers::list_metric_names),
-        )
-        // Metrics v2 (NAN-1540): tag-key / tag-value enumeration for the
-        // group-by / filter pickers.
-        .route("/api/search/metrics/tags", get(handlers::list_metric_tags))
-        // Observability console (NAN-1536): services overview + service detail
-        .route("/api/search/services", get(handlers::list_services))
-        .route(
-            "/api/search/services/{service}",
-            get(handlers::get_service_detail),
-        )
-        // Observability console (NAN-1537): infra hosts overview + RUM summary
-        .route("/api/search/infra/hosts", get(handlers::list_infra_hosts))
-        .route("/api/search/rum", get(handlers::get_rum_summary))
-        // Asset events pagination
-        .route("/api/search/asset-events", post(handlers::get_asset_events))
-        // Cloud events pagination
-        .route("/api/search/cloud-events", post(handlers::get_cloud_events))
-        // Cloud user timeline
-        .route(
-            "/api/search/cloud-user-timeline",
-            post(handlers::get_cloud_user_timeline),
-        )
-        // Cloud entity pivot
-        .route(
-            "/api/search/cloud-entity-pivot",
-            post(handlers::get_cloud_entity_pivot),
-        )
-        // Asset true time range (lazy-loaded first/last seen)
-        .route(
-            "/api/search/asset-true-time-range",
-            post(handlers::get_asset_true_time_range),
-        )
-        // Asset artifacts (lazy-loaded artifact summaries for prevalence scatter)
-        .route(
-            "/api/search/asset-artifacts",
-            post(handlers::get_asset_artifacts),
-        )
-        // Asset dossier (aggregates for the redesigned Asset view)
-        .route(
-            "/api/search/asset-dossier",
-            post(handlers::get_asset_dossier),
-        )
-        // Cloud overview (aggregates for the redesigned `| cloud` landing view, NAN-394)
-        .route(
-            "/api/search/cloud-overview",
-            post(handlers::get_cloud_overview),
-        )
-        // Cloud principal dossier (`| cloud principal=X`, NAN-395)
-        .route(
-            "/api/search/cloud-dossier",
-            post(handlers::get_cloud_dossier),
-        )
-        // Identity resolution
-        .route("/api/identity/resolve", get(handlers::resolve_identity))
-        // Async search jobs
-        .route("/api/search/jobs", get(handlers::list_search_jobs))
-        // NAN-4915: durable background jobs — submit/attach and result pages.
-        .route("/api/search/jobs", post(handlers::submit_search_job))
-        .route(
-            "/api/search/jobs/{job_id}/results",
-            get(handlers::get_search_job_results),
-        )
-        .route("/api/search/jobs/{job_id}", get(handlers::get_search_job))
-        .route(
-            "/api/search/jobs/{job_id}",
-            delete(handlers::cancel_search_job),
-        )
-        // Admin search jobs (requires settings:system permission)
-        .route(
-            "/api/search/admin/jobs",
-            get(handlers::admin_list_search_jobs),
-        )
-        .route("/api/search/admin/stats", get(handlers::admin_get_stats))
-        .route(
-            "/api/search/admin/jobs/{job_id}",
-            delete(handlers::admin_cancel_search_job),
-        )
-        // Saved searches
-        .route("/api/search/saved", get(handlers::list_saved_searches))
-        .route("/api/search/saved", post(handlers::create_saved_search))
-        .route(
-            "/api/search/saved/shared",
-            get(handlers::list_shared_searches),
-        )
-        .route(
-            "/api/search/saved/mine",
-            get(handlers::list_my_saved_searches),
-        )
-        .route("/api/search/saved/{id}", get(handlers::get_saved_search))
-        .route("/api/search/saved/{id}", put(handlers::update_saved_search))
-        .route(
-            "/api/search/saved/{id}",
-            delete(handlers::delete_saved_search),
-        )
-        .route(
-            "/api/search/saved/{id}/share",
-            post(handlers::share_saved_search),
-        )
-        // Health endpoint (not metrics - that's handled by prometheus)
-        .route("/health", get(handlers::health))
-        .route("/ready", get(handlers::ready))
-        // Shallow liveness/readiness probe — no dep checks (NAN-1786).
-        .route("/livez", get(handlers::livez))
+    let router = build_service_routes(config.role)
         // NAN-4930: explicit fallback so unmatched paths pass through the
         // layers below (Router::layer skips the implicit 404).
         .fallback(nanosiem_api_lib::api_cache_control::not_found)
@@ -972,7 +1740,9 @@ pub fn create_router(
             HeaderName::from_static("x-xss-protection"),
             HeaderValue::from_static("0"),
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new(SharedClassifier::new(
+            ExpectedAwareServerErrors,
+        )))
         .layer(cors)
         .layer(prometheus_layer)
         // NAN-3282: per-request + process-wide memory budget for product views.
@@ -989,6 +1759,14 @@ pub fn create_router(
         // class for every search (inside auth: needs the AuthContext).
         .layer(axum_middleware::from_fn(
             middleware::admission_wait_budget_middleware,
+        ))
+        // NAN-5991: when AUTH_ENABLED=false, `auth_middleware` skips verification
+        // without populating `Extension<AuthContext>`. Insert a permissive dev
+        // context ONLY when auth is disabled and no caller/test injected one
+        // (preserving custom scoped AuthContext extensions in RBAC tests).
+        .layer(axum_middleware::from_fn_with_state(
+            auth_state.auth_enabled,
+            disabled_auth_default_context,
         ))
         // Add auth middleware
         .layer(axum_middleware::from_fn_with_state(
@@ -1007,7 +1785,13 @@ pub fn create_router(
         .pipe_default_cache_control()
         .with_state(state)
         // Merge the prometheus metrics endpoint
-        .merge(search_metrics.metrics_router())
+        .merge(search_metrics.metrics_router());
+
+    if config.role.serves_search() {
+        router.merge(internal_observability::router(nano_ocsf_for_internal))
+    } else {
+        router
+    }
 }
 
 #[cfg(test)]
@@ -1041,3 +1825,55 @@ mod query_owner_tests {
 #[cfg(test)]
 #[path = "cache_control_tests.rs"]
 mod cache_control_tests;
+
+#[cfg(test)]
+mod trace_classifier_tests {
+    use super::ExpectedAwareServerErrors;
+    use crate::error::SearchError;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use tower_http::classify::{ClassifiedResponse, ClassifyResponse};
+
+    fn is_failure(response: Response) -> bool {
+        matches!(
+            ExpectedAwareServerErrors.classify_response(&response),
+            ClassifiedResponse::Ready(Err(_))
+        )
+    }
+
+    #[test]
+    fn retryable_backpressure_503_errors_are_not_classified_as_request_failures() {
+        let exhausted = SearchError::ResourceExhausted(
+            "timed out after 15000ms waiting for DuckDB execution slot (max_concurrent=4)"
+                .to_string(),
+        )
+        .into_response();
+        assert_eq!(exhausted.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!is_failure(exhausted));
+
+        let view_busy =
+            SearchError::ViewMemoryBusy("process-wide view memory budget busy".to_string())
+                .into_response();
+        assert_eq!(view_busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!is_failure(view_busy));
+    }
+
+    #[test]
+    fn genuine_server_errors_and_timeouts_remain_classified_as_failures() {
+        let internal = SearchError::InternalError("boom".to_string()).into_response();
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(is_failure(internal));
+
+        let timeout =
+            SearchError::QueryTimeout("query timed out (deadline exceeded)".to_string())
+                .into_response();
+        assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(is_failure(timeout));
+
+        let bad_gateway = StatusCode::BAD_GATEWAY.into_response();
+        assert!(is_failure(bad_gateway));
+
+        let ok = StatusCode::OK.into_response();
+        assert!(!is_failure(ok));
+    }
+}

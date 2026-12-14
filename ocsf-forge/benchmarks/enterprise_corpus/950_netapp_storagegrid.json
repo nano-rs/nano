@@ -1,0 +1,26 @@
+{
+  "id": "netapp_storagegrid",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Netapp Storagegrid",
+  "description": "Google SecOps [NETAPP_STORAGEGRID] (SYSLOG + KV) — NetApp StorageGRID S3 object storage syslog key-value audit trail events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    6003,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 19:05:12 sg-adm01.corp.internal storagegrid-audit: timestamp=\"2026-11-18T19:05:12.114Z\" code=\"SGET\" severity=\"INFO\" node=\"sg-sn01.corp.internal\" account_id=\"441029384112\" user=\"svc_datalake\" src_ip=\"10.33.4.19\" bucket=\"corp-datalake-raw\" object=\"2026/11/18/events.parquet\" method=\"GET\" status=\"200\" bytes=\"12840912\" request_id=\"sg-req-99200\"",
+    "<134>Nov 18 19:13:29 sg-adm01.corp.internal storagegrid-audit: timestamp=\"2026-11-18T19:13:29.114Z\" code=\"SPUT\" severity=\"INFO\" node=\"sg-sn01.corp.internal\" account_id=\"441029384112\" user=\"svc_veeam\" src_ip=\"10.40.3.22\" bucket=\"corp-immutable-backups\" object=\"vm/dc01_20261118.vbk\" method=\"PUT\" status=\"200\" bytes=\"849201440\" request_id=\"sg-req-99201\"",
+    "<134>Nov 18 19:22:04 sg-adm01.corp.internal storagegrid-audit: timestamp=\"2026-11-18T19:22:04.114Z\" code=\"SDEL\" severity=\"WARNING\" node=\"sg-sn01.corp.internal\" account_id=\"441029384112\" user=\"svc_test\" src_ip=\"10.20.8.71\" bucket=\"corp-immutable-backups\" object=\"vm/dc01_20261110.vbk\" method=\"DELETE\" status=\"403\" bytes=\"0\" request_id=\"sg-req-99202\"",
+    "<134>Nov 18 19:30:41 sg-adm01.corp.internal storagegrid-audit: timestamp=\"2026-11-18T19:30:41.114Z\" code=\"SGET\" severity=\"WARNING\" node=\"sg-sn01.corp.internal\" account_id=\"441029384112\" user=\"anonymous\" src_ip=\"198.51.100.144\" bucket=\"corp-finance-vault\" object=\"payroll_2026.csv\" method=\"GET\" status=\"403\" bytes=\"0\" request_id=\"sg-req-99203\"",
+    "<134>Nov 18 19:39:18 sg-adm01.corp.internal storagegrid-audit: timestamp=\"2026-11-18T19:39:18.114Z\" code=\"SPUT\" severity=\"INFO\" node=\"sg-sn01.corp.internal\" account_id=\"441029384112\" user=\"svc_siem\" src_ip=\"10.33.2.18\" bucket=\"corp-siem-cold\" object=\"2026/11/18/edr_19.ndjson.gz\" method=\"PUT\" status=\"200\" bytes=\"24910812\" request_id=\"sg-req-99204\"",
+    "<134>Nov 18 19:47:55 sg-adm01.corp.internal storagegrid-audit: timestamp=\"2026-11-18T19:47:55.114Z\" code=\"SBKP\" severity=\"INFO\" node=\"sg-sn01.corp.internal\" account_id=\"441029384112\" user=\"sg_admin\" src_ip=\"10.10.3.14\" bucket=\"corp-finance-vault\" object=\"/\" method=\"PUT\" status=\"200\" bytes=\"1024\" request_id=\"sg-req-99205\"",
+    "<134>Nov 18 19:56:32 sg-adm01.corp.internal storagegrid-audit: timestamp=\"2026-11-18T19:56:32.114Z\" code=\"SLST\" severity=\"INFO\" node=\"sg-sn01.corp.internal\" account_id=\"441029384112\" user=\"auditor_ro\" src_ip=\"10.10.2.20\" bucket=\"corp-siem-cold\" object=\"/\" method=\"GET\" status=\"200\" bytes=\"48210\" request_id=\"sg-req-99206\""
+  ]
+}

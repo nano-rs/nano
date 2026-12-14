@@ -1,0 +1,23 @@
+{
+  "id": "manageengine_admanager_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "ManageEngine ADManager Plus",
+  "description": "Google SecOps [ADMANAGER_PLUS] (SYSLOG + KV) — ManageEngine ADManager Plus AD lifecycle audit syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 admanager-01.corp.example.com ADManagerPlus: timestamp=\"2026-11-28T14:22:01Z\" action=\"Create User\" technician=\"adm_alice\" target=\"jdoe\" domain=\"corp.example.com\" src_ip=\"10.20.0.40\" status=\"Success\" ou=\"OU=Engineering,DC=corp,DC=example,DC=com\"",
+    "<134>Nov 28 14:22:07 admanager-01.corp.example.com ADManagerPlus: timestamp=\"2026-11-28T14:22:07Z\" action=\"Reset Password\" technician=\"adm_carol\" target=\"bob\" domain=\"corp.example.com\" src_ip=\"10.20.0.45\" status=\"Success\" ou=\"OU=Finance,DC=corp,DC=example,DC=com\"",
+    "<134>Nov 28 14:22:13 admanager-01.corp.example.com ADManagerPlus: timestamp=\"2026-11-28T14:22:13Z\" action=\"Add To Group\" technician=\"adm_dave\" target=\"frank\" domain=\"corp.example.com\" src_ip=\"10.20.0.42\" status=\"Success\" group=\"VPN-Users\"",
+    "<132>Nov 28 14:22:19 admanager-01.corp.example.com ADManagerPlus: timestamp=\"2026-11-28T14:22:19Z\" action=\"Disable User\" technician=\"adm_alice\" target=\"eve\" domain=\"corp.example.com\" src_ip=\"10.20.0.40\" status=\"Success\" reason=\"Incident Containment\"",
+    "<134>Nov 28 14:22:25 admanager-01.corp.example.com ADManagerPlus: timestamp=\"2026-11-28T14:22:25Z\" action=\"Unlock Account\" technician=\"helpdesk_grace\" target=\"bob\" domain=\"corp.example.com\" src_ip=\"10.20.1.32\" status=\"Success\" ou=\"OU=Finance,DC=corp,DC=example,DC=com\"",
+    "<132>Nov 28 14:22:31 admanager-01.corp.example.com ADManagerPlus: timestamp=\"2026-11-28T14:22:31Z\" action=\"Delete User\" technician=\"helpdesk_grace\" target=\"adm_dave\" domain=\"corp.example.com\" src_ip=\"10.20.1.32\" status=\"Denied\" reason=\"Insufficient Delegation\"",
+    "<134>Nov 28 14:22:38 admanager-01.corp.example.com ADManagerPlus: timestamp=\"2026-11-28T14:22:38Z\" action=\"Modify Attributes\" technician=\"adm_carol\" target=\"carol\" domain=\"corp.example.com\" src_ip=\"10.20.0.45\" status=\"Success\" attribute=\"department\""
+  ]
+}

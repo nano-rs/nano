@@ -1,0 +1,25 @@
+{
+  "id": "tanium_asset",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Tanium Asset",
+  "description": "Google SecOps [TANIUM_ASSET] (JSON, SYSLOG + KV) — Tanium Connect Asset hardware and OS endpoint inventory JSON records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "device.ip"
+  ],
+  "samples": [
+    "{\"Computer Name\":\"WKS-ENG-044.corp.internal\",\"IP Address\":\"10.20.4.44\",\"MAC Address\":\"00:50:56:88:44:0a\",\"Operating System\":\"Windows 11 Enterprise\",\"OS Build\":\"26100.2314\",\"Manufacturer\":\"Dell Inc.\",\"Model\":\"Latitude 7450\",\"Serial Number\":\"SN2026TN4400\",\"Chassis Type\":\"Laptop\",\"Last Logged In User\":\"CORP\\\\j.miller\",\"RAM\":\"32768 MB\",\"Tanium Client Version\":\"7.6.2.1140\",\"Last Seen\":\"2026-11-17T17:00:00Z\",\"Installed Applications Count\":94}",
+    "{\"Computer Name\":\"SRV-DB-01.corp.internal\",\"IP Address\":\"10.32.1.11\",\"MAC Address\":\"00:50:56:88:44:0b\",\"Operating System\":\"Red Hat Enterprise Linux 9.4\",\"OS Build\":\"5.14.0-427\",\"Manufacturer\":\"HPE\",\"Model\":\"ProLiant DL380 Gen11\",\"Serial Number\":\"SN2026TN4401\",\"Chassis Type\":\"Rack Mount Chassis\",\"Last Logged In User\":\"postgres\",\"RAM\":\"262144 MB\",\"Tanium Client Version\":\"7.6.2.1140\",\"Last Seen\":\"2026-11-17T17:05:00Z\",\"Installed Applications Count\":142}",
+    "{\"Computer Name\":\"DC01.corp.internal\",\"IP Address\":\"10.10.1.10\",\"MAC Address\":\"00:50:56:88:44:0c\",\"Operating System\":\"Windows Server 2022 Datacenter\",\"OS Build\":\"20348.2849\",\"Manufacturer\":\"VMware, Inc.\",\"Model\":\"VMware Virtual Platform\",\"Serial Number\":\"SN2026TN4402\",\"Chassis Type\":\"Virtual\",\"Last Logged In User\":\"CORP\\\\adm_dc\",\"RAM\":\"65536 MB\",\"Tanium Client Version\":\"7.6.2.1140\",\"Last Seen\":\"2026-11-17T17:10:00Z\",\"Installed Applications Count\":68}",
+    "{\"Computer Name\":\"mac-exec-004.corp.internal\",\"IP Address\":\"10.19.0.4\",\"MAC Address\":\"00:50:56:88:44:0d\",\"Operating System\":\"macOS Sequoia 15.6\",\"OS Build\":\"24G90\",\"Manufacturer\":\"Apple Inc.\",\"Model\":\"MacBookPro18,2\",\"Serial Number\":\"SN2026TN4403\",\"Chassis Type\":\"Laptop\",\"Last Logged In User\":\"j.wilson\",\"RAM\":\"65536 MB\",\"Tanium Client Version\":\"7.6.2.1140\",\"Last Seen\":\"2026-11-17T17:15:00Z\",\"Installed Applications Count\":118}",
+    "{\"Computer Name\":\"SRV-WEB-03.corp.internal\",\"IP Address\":\"10.30.3.13\",\"MAC Address\":\"00:50:56:88:44:0e\",\"Operating System\":\"Ubuntu 24.04.1 LTS\",\"OS Build\":\"6.8.0-48\",\"Manufacturer\":\"VMware, Inc.\",\"Model\":\"VMware Virtual Platform\",\"Serial Number\":\"SN2026TN4404\",\"Chassis Type\":\"Virtual\",\"Last Logged In User\":\"deploy\",\"RAM\":\"32768 MB\",\"Tanium Client Version\":\"7.6.2.1140\",\"Last Seen\":\"2026-11-17T17:20:00Z\",\"Installed Applications Count\":105}",
+    "{\"Computer Name\":\"WKS-FIN-029.corp.internal\",\"IP Address\":\"10.24.2.29\",\"MAC Address\":\"00:50:56:88:44:0f\",\"Operating System\":\"Windows 11 Enterprise\",\"OS Build\":\"26100.2314\",\"Manufacturer\":\"Lenovo\",\"Model\":\"ThinkPad X1 Carbon Gen 12\",\"Serial Number\":\"SN2026TN4405\",\"Chassis Type\":\"Laptop\",\"Last Logged In User\":\"CORP\\\\p.adams\",\"RAM\":\"32768 MB\",\"Tanium Client Version\":\"7.6.2.1140\",\"Last Seen\":\"2026-11-17T17:25:00Z\",\"Installed Applications Count\":88}",
+    "{\"Computer Name\":\"SRV-FILE-02.corp.internal\",\"IP Address\":\"10.40.2.12\",\"MAC Address\":\"00:50:56:88:44:10\",\"Operating System\":\"Windows Server 2022 Standard\",\"OS Build\":\"20348.2849\",\"Manufacturer\":\"Dell Inc.\",\"Model\":\"PowerEdge R760\",\"Serial Number\":\"SN2026TN4406\",\"Chassis Type\":\"Rack Mount Chassis\",\"Last Logged In User\":\"CORP\\\\svc_file\",\"RAM\":\"131072 MB\",\"Tanium Client Version\":\"7.6.2.1140\",\"Last Seen\":\"2026-11-17T17:30:00Z\",\"Installed Applications Count\":74}"
+  ]
+}

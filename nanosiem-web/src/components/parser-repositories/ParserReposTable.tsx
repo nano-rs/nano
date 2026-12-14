@@ -31,14 +31,25 @@ interface HeaderProps {
   onSyncNow: () => void;
   onOpenHistory: () => void;
   syncing: boolean;
+  canSync?: boolean;
   /**
    * Air-gap mode (NAN-1226): when provided, replaces the egress "Sync now"
    * control with an offline bundle-sync affordance.
    */
   airgapSlot?: ReactNode;
+  /** Optional segmented view switch (e.g. Catalog | OCSF Forge). */
+  viewToggleSlot?: ReactNode;
 }
 
-export function ReposHeader({ repo, onSyncNow, onOpenHistory, syncing, airgapSlot }: HeaderProps) {
+export function ReposHeader({
+  repo,
+  onSyncNow,
+  onOpenHistory,
+  syncing,
+  canSync = true,
+  airgapSlot,
+  viewToggleSlot,
+}: HeaderProps) {
   return (
     <div className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5 flex items-center gap-4">
       <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0">
@@ -52,6 +63,7 @@ export function ReposHeader({ repo, onSyncNow, onOpenHistory, syncing, airgapSlo
           <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px">
             beta
           </span>
+          {viewToggleSlot}
         </div>
       </div>
 
@@ -77,23 +89,25 @@ export function ReposHeader({ repo, onSyncNow, onOpenHistory, syncing, airgapSlo
               <Clock className="w-[11px] h-[11px]" strokeWidth={1.5} />
               {repo.lastSync.relative}
             </button>
-            <button
-              type="button"
-              onClick={onSyncNow}
-              disabled={syncing}
-              className={cn(
-                'h-[26px] px-2 rounded-md text-[10.5px] font-mono flex items-center gap-1 border',
-                syncing
-                  ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                  : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
-              )}
-            >
-              <RefreshCw
-                className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
-                strokeWidth={1.5}
-              />
-              {syncing ? 'Syncing…' : 'Sync now'}
-            </button>
+            {canSync && (
+              <button
+                type="button"
+                onClick={onSyncNow}
+                disabled={syncing}
+                className={cn(
+                  'h-[26px] px-2 rounded-md text-[10.5px] font-mono flex items-center gap-1 border',
+                  syncing
+                    ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
+                    : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
+                )}
+              >
+                <RefreshCw
+                  className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
+                  strokeWidth={1.5}
+                />
+                {syncing ? 'Syncing…' : 'Sync now'}
+              </button>
+            )}
           </div>
         )
       )}

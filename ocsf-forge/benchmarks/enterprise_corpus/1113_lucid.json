@@ -1,0 +1,26 @@
+{
+  "id": "lucid",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Lucid",
+  "description": "Google SecOps [LUCID] (JSON) — Lucidchart and Lucidspark Enterprise Audit Log API JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"0a3625e6-be13-4d30-a5a1-b19330a453da\",\"timestamp\":\"2026-11-15T23:00:05Z\",\"eventType\":\"user.login\",\"accountId\":\"lucid-acct-4410\",\"actorId\":\"usr-800\",\"actorEmail\":\"a.morgan@corp.example\",\"ipAddress\":\"192.0.2.131\",\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"targetType\":\"user\",\"targetId\":\"usr-801\",\"documentTitle\":\"Corporate SSO Login\",\"details\":\"Logged in via Okta SAML\"}",
+    "{\"eventId\":\"296f7464-cc2b-459d-a9e2-f6411589621c\",\"timestamp\":\"2026-11-16T23:07:18Z\",\"eventType\":\"document.share\",\"accountId\":\"lucid-acct-4410\",\"actorId\":\"usr-801\",\"actorEmail\":\"b.patel@corp.example\",\"ipAddress\":\"192.0.2.149\",\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"targetType\":\"document\",\"targetId\":\"doc-99214\",\"documentTitle\":\"Cloud_Architecture_2027\",\"details\":\"Shared view link externally\"}",
+    "{\"eventId\":\"656ccab0-a62b-47d4-a768-eb5094bd421f\",\"timestamp\":\"2026-11-17T23:14:31Z\",\"eventType\":\"document.export\",\"accountId\":\"lucid-acct-4410\",\"actorId\":\"usr-802\",\"actorEmail\":\"c.rivera@corp.example\",\"ipAddress\":\"192.0.2.162\",\"userAgent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"targetType\":\"document\",\"targetId\":\"doc-99215\",\"documentTitle\":\"Network_Topology_Prod\",\"details\":\"Exported as PDF\"}",
+    "{\"eventId\":\"571af2af-ab38-4caa-adfc-91c598786787\",\"timestamp\":\"2026-11-18T23:21:44Z\",\"eventType\":\"user.role_change\",\"accountId\":\"lucid-acct-4410\",\"actorId\":\"usr-803\",\"actorEmail\":\"d.kim@corp.example\",\"ipAddress\":\"192.0.2.188\",\"userAgent\":\"curl/8.9.1\",\"targetType\":\"user\",\"targetId\":\"usr-804\",\"documentTitle\":\"Account Admin Assignment\",\"details\":\"Promoted to Account Admin\"}",
+    "{\"eventId\":\"620dcd55-d960-49de-aa9a-d40edb5cf222\",\"timestamp\":\"2026-11-19T23:28:57Z\",\"eventType\":\"group.member_add\",\"accountId\":\"lucid-acct-4410\",\"actorId\":\"usr-804\",\"actorEmail\":\"e.vance@corp.example\",\"ipAddress\":\"192.0.2.201\",\"userAgent\":\"Python-urllib/3.12\",\"targetType\":\"group\",\"targetId\":\"grp-sec\",\"documentTitle\":\"Security Architecture\",\"details\":\"Added member to team folder\"}",
+    "{\"eventId\":\"6cce703a-882e-4418-a10a-cdea9b0adeaa\",\"timestamp\":\"2026-11-15T23:35:11Z\",\"eventType\":\"oauth.token_grant\",\"accountId\":\"lucid-acct-4410\",\"actorId\":\"usr-805\",\"actorEmail\":\"f.okonkwo@corp.example\",\"ipAddress\":\"192.0.2.219\",\"userAgent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"targetType\":\"application\",\"targetId\":\"app-jira\",\"documentTitle\":\"Jira Integration\",\"details\":\"Authorized OAuth2 read scope\"}",
+    "{\"eventId\":\"6a7e79f0-0d26-489f-a4c5-c99fad12eb9b\",\"timestamp\":\"2026-11-16T23:42:24Z\",\"eventType\":\"document.delete\",\"accountId\":\"lucid-acct-4410\",\"actorId\":\"usr-806\",\"actorEmail\":\"g.chen@corp.example\",\"ipAddress\":\"198.51.100.19\",\"userAgent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"targetType\":\"document\",\"targetId\":\"doc-98110\",\"documentTitle\":\"Legacy_DMZ_Diagram\",\"details\":\"Moved document to trash\"}"
+  ]
+}

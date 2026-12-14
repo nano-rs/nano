@@ -36,6 +36,7 @@ import { cn } from '@/lib/utils';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import {
   api,
   EVERYONE_GROUP_ID,
@@ -376,7 +377,7 @@ function AddRestrictedDialog({
             Restrict a source
           </SheetTitle>
           <SheetDescription className="text-[11.5px] leading-relaxed text-muted-foreground">
-            Hides a <span className="font-mono text-foreground/80">source_type</span> from everyone
+            Hides a <span className="font-mono text-foreground/80">metadata.log_source</span> from everyone
             until you grant groups.
           </SheetDescription>
         </SheetHeader>
@@ -384,12 +385,12 @@ function AddRestrictedDialog({
         <div className="px-5 py-4 flex flex-col gap-4 flex-1 overflow-y-auto">
           <div>
             <label className="text-[11px] uppercase tracking-[0.1em] text-muted-foreground font-medium mb-1.5 block">
-              Source type
+              Log source (<span className="font-mono normal-case">metadata.log_source</span>)
             </label>
             <Input
               value={sourceType}
               onChange={(e) => setSourceType(e.target.value)}
-              placeholder="e.g. windows_event_log"
+              placeholder="e.g. aws_cloudtrail"
               list="source-scopes-ingested-types"
               className="font-mono text-[12px]"
               autoFocus
@@ -405,7 +406,7 @@ function AddRestrictedDialog({
               </div>
             ) : (
               <div className="text-[10.5px] text-muted-foreground/70 mt-1">
-                Pick an ingested source type or type any value.
+                Pick an ingested log source or type any <span className="font-mono">metadata.log_source</span> value.
               </div>
             )}
           </div>
@@ -590,10 +591,12 @@ export function SourceScopes() {
   const { toast } = useToast();
   const { hasPermission } = useAuth();
   const canManage = hasPermission('source_scopes:manage');
+  const canViewGroups = hasPermission('groups:view');
 
   const [restricted, setRestricted] = useState<RestrictedSource[]>([]);
   const [groups, setGroups] = useState<GroupDetail[]>([]);
   const [ingestedTypes, setIngestedTypes] = useState<string[]>([]);
+  const [sourceTypesWarning, setSourceTypesWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
@@ -602,8 +605,8 @@ export function SourceScopes() {
   const [grants, setGrants] = useState<SourceScopeGrant[]>([]);
   const [grantsLoading, setGrantsLoading] = useState(false);
 
-  // Everyone-granted status per source_type, resolved lazily as sources are
-  // opened, so the master list can render the "Visible to everyone" state.
+  // Everyone-granted status per source_type, eager-loaded so the master list
+  // immediately renders the accurate "Visible to everyone" vs "Restricted" badge.
   const [everyoneMap, setEveryoneMap] = useState<Record<string, boolean>>({});
 
   const [showAddRestricted, setShowAddRestricted] = useState(false);
@@ -612,21 +615,84 @@ export function SourceScopes() {
   const [pendingRevoke, setPendingRevoke] = useState<SourceScopeGrant | null>(null);
   const [saving, setSaving] = useState(false);
 
+  usePivtPage({
+    icon: 'Shield',
+    getContext: () => ({
+      pageKey: 'settings',
+      title: selected ? `Source Visibility · ${selected}` : 'Source Visibility',
+      entity: selected ? { kind: 'source_scope', id: selected, name: selected } : undefined,
+      facts: [
+        { label: 'restricted', value: `${restricted.length} source types` },
+        ...(selected ? [{ label: 'selected', value: `${selected} (${grants.length} group grants)` }] : []),
+      ],
+      data: {
+        restricted_count: restricted.length,
+        selected_source_type: selected,
+        selected_grants: grants.slice(0, 15).map((g) => ({
+          group_id: g.group_id,
+          group_name: g.group_name,
+          is_everyone: isEveryone(g.group_id),
+        })),
+        restricted_sources: restricted.slice(0, 15).map((r) => ({
+          source_type: r.source_type,
+          description: r.description ?? null,
+          visible_to_everyone: everyoneMap[r.source_type] ?? null,
+        })),
+      },
+    }),
+    suggestions: [
+      'Which restricted sources currently have zero group grants?',
+      'Explain how per-source RBAC visibility interacts with alerts and hunts',
+    ],
+  });
+
   const fetchRestricted = async (keepSelection = true) => {
     setLoading(true);
     try {
-      const [res, groupsRes, types] = await Promise.all([
+      const [res, groupsRes, typesRes] = await Promise.all([
         api.sourceScopes.listRestricted(),
-        api.listGroups(),
-        api.getSourceTypes().catch(() => [] as [string, number][]),
+        canViewGroups
+          ? api.listGroups().catch(() => ({ groups: [] as GroupDetail[], total: 0 }))
+          : Promise.resolve({ groups: [] as GroupDetail[], total: 0 }),
+        canManage
+          ? api.getSourceTypes().then(
+              (items) => ({ ok: true as const, items }),
+              (err) => ({ ok: false as const, error: err instanceof Error ? err.message : 'Failed to load ingested log sources' }),
+            )
+          : Promise.resolve({ ok: true as const, items: [] as [string, number][] }),
       ]);
       setRestricted(res.restricted);
       setGroups(groupsRes.groups);
-      setIngestedTypes(types.map(([st]) => st));
+      if (typesRes.ok) {
+        setIngestedTypes(typesRes.items.map(([st]) => st));
+        setSourceTypesWarning(null);
+      } else {
+        setIngestedTypes([]);
+        setSourceTypesWarning(typesRes.error);
+      }
       if (!keepSelection || selected == null) {
         setSelected(res.restricted[0]?.source_type ?? null);
       } else if (!res.restricted.some((r) => r.source_type === selected)) {
         setSelected(res.restricted[0]?.source_type ?? null);
+      }
+
+      // Eager-load grant status for restricted sources so the left rail's
+      // Everyone badge is accurate before the user clicks each item.
+      if (res.restricted.length > 0) {
+        const subset = res.restricted.slice(0, 50);
+        const settled = await Promise.allSettled(
+          subset.map(async (item) => {
+            const list = await api.sourceScopes.listGrants(item.source_type);
+            return [item.source_type, list.some((g) => isEveryone(g.group_id))] as const;
+          }),
+        );
+        const map: Record<string, boolean> = {};
+        for (const entry of settled) {
+          if (entry.status === 'fulfilled') {
+            map[entry.value[0]] = entry.value[1];
+          }
+        }
+        setEveryoneMap((prev) => ({ ...prev, ...map }));
       }
     } catch (err) {
       toast({
@@ -706,8 +772,12 @@ export function SourceScopes() {
         ...prev,
         [sourceType]: res.some((g) => isEveryone(g.group_id)),
       }));
-    } catch {
-      /* toast already surfaced by the effect path; keep prior grants */
+    } catch (err) {
+      toast({
+        title: 'Error',
+        description: err instanceof Error ? err.message : 'Failed to reload grants',
+        variant: 'destructive',
+      });
     } finally {
       setGrantsLoading(false);
     }
@@ -815,8 +885,13 @@ export function SourceScopes() {
             <InfoTip label="About source visibility" side="bottom">{modelHelp}</InfoTip>
           </div>
           <p className="text-[11.5px] text-muted-foreground mt-0.5">
-            Choose which groups can see events from each <Term id="source-type">source type</Term>.
+            Choose which groups can see events from each log source (<span className="font-mono text-[11px] text-foreground/80">metadata.log_source</span>).
           </p>
+          {sourceTypesWarning && (
+            <p role="status" className="text-[11px] text-amber-600 dark:text-amber-400 mt-1">
+              Log source suggestions unavailable: {sourceTypesWarning}
+            </p>
+          )}
         </div>
 
         <div className="flex-1 flex min-h-0">

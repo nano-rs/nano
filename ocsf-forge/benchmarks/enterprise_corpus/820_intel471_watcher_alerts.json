@@ -1,0 +1,23 @@
+{
+  "id": "intel471_watcher_alerts",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "INTEL471 Watcher Alerts",
+  "description": "Google SecOps [INTEL471_WATCHER_ALERTS] (JSON) — Intel 471 Watcher Alerts JSON external threat and exposure monitoring events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"uid\":\"i471-al-4001\",\"created\":\"2026-11-15T09:22:00Z\",\"watcher_group\":\"Brand & Domain Protection\",\"severity\":\"HIGH\",\"category\":\"CredentialExposure\",\"matched_term\":\"corp.example\",\"source_type\":\"Forum\",\"confidence\":\"high\",\"status\":\"NEW\",\"summary\":\"External watcher matched CredentialExposure reference for corp.example\",\"indicator\":\"corp.example\"}",
+    "{\"uid\":\"i471-al-4002\",\"created\":\"2026-11-15T09:26:00Z\",\"watcher_group\":\"Executive Protection\",\"severity\":\"MEDIUM\",\"category\":\"DomainImpersonation\",\"matched_term\":\"corp-login.example\",\"source_type\":\"DNSMonitor\",\"confidence\":\"high\",\"status\":\"NEW\",\"summary\":\"External watcher matched DomainImpersonation reference for corp-login.example\",\"indicator\":\"corp-login.example\"}",
+    "{\"uid\":\"i471-al-4003\",\"created\":\"2026-11-15T09:30:00Z\",\"watcher_group\":\"Supply Chain\",\"severity\":\"HIGH\",\"category\":\"VendorBreachMention\",\"matched_term\":\"vendor-co.example\",\"source_type\":\"UndergroundBlog\",\"confidence\":\"high\",\"status\":\"NEW\",\"summary\":\"External watcher matched VendorBreachMention reference for vendor-co.example\",\"indicator\":\"vendor-co.example\"}",
+    "{\"uid\":\"i471-al-4004\",\"created\":\"2026-11-15T09:34:00Z\",\"watcher_group\":\"Data Leak\",\"severity\":\"CRITICAL\",\"category\":\"DocumentReference\",\"matched_term\":\"q4_forecast.xlsx\",\"source_type\":\"PasteSite\",\"confidence\":\"high\",\"status\":\"NEW\",\"summary\":\"External watcher matched DocumentReference reference for q4_forecast.xlsx\",\"indicator\":\"q4_forecast.xlsx\"}",
+    "{\"uid\":\"i471-al-4005\",\"created\":\"2026-11-15T09:38:00Z\",\"watcher_group\":\"Infrastructure\",\"severity\":\"MEDIUM\",\"category\":\"IPMention\",\"matched_term\":\"203.0.113.38\",\"source_type\":\"MessagingChannel\",\"confidence\":\"high\",\"status\":\"NEW\",\"summary\":\"External watcher matched IPMention reference for 203.0.113.38\",\"indicator\":\"203.0.113.38\"}",
+    "{\"uid\":\"i471-al-4006\",\"created\":\"2026-11-15T09:42:00Z\",\"watcher_group\":\"Brand & Domain Protection\",\"severity\":\"LOW\",\"category\":\"SubdomainDiscovery\",\"matched_term\":\"staging.corp.example\",\"source_type\":\"CertMonitor\",\"confidence\":\"high\",\"status\":\"NEW\",\"summary\":\"External watcher matched SubdomainDiscovery reference for staging.corp.example\",\"indicator\":\"staging.corp.example\"}",
+    "{\"uid\":\"i471-al-4007\",\"created\":\"2026-11-15T09:46:00Z\",\"watcher_group\":\"Credential Monitoring\",\"severity\":\"HIGH\",\"category\":\"StealerLogMatch\",\"matched_term\":\"grace@corp.example\",\"source_type\":\"StealerFeed\",\"confidence\":\"high\",\"status\":\"NEW\",\"summary\":\"External watcher matched StealerLogMatch reference for grace@corp.example\",\"indicator\":\"grace@corp.example\"}"
+  ]
+}

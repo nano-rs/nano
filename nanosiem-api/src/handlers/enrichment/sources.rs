@@ -148,32 +148,22 @@ pub async fn disable_enrichment_source(
     // UX, tombstone this source's CH payload rows so the dict drops them, then
     // reload the dict so the change takes effect immediately rather than after
     // its LIFETIME. Best-effort: a CH hiccup must not fail the config write.
-    if let Err(e) = enrichment.clear_ip_enrichments_for_source(&source_id).await {
-        tracing::warn!(source_id = %source_id, error = %e, "Failed to tombstone CH IP enrichment rows on disable");
-    } else {
-        // Fan the reload out to every node when clustered: the dict loads
-        // per-node, so a single-node reload would leave the other 5 nodes
-        // serving the disabled source's data until their LIFETIME expires
-        // (NAN-1728 H3). `on_cluster_clause()` is empty on single-node → the
-        // emitted `SYSTEM RELOAD DICTIONARY …` is byte-identical to before.
-        // TODO(NAN-1728 H3 follow-up): the dict sources from
-        // `ip_enrichment_dict_staging`, refreshed on a schedule (5m–6h); a
-        // `SYSTEM REFRESH VIEW ip_enrichment_dict_refresh` (+ WAIT) before the
-        // reload would make the tombstone visible immediately rather than at
-        // the next staging refresh. Deferred (async-refresh/reload race +
-        // pre-existing single-node staleness) — tracked separately.
-        // NAN-4957: the split geo dictionaries, never the old single
-        // ip_enrichment_dict (a reload loads 1.32 GiB).
-        let on_cluster = nanosiem_core::db::dual_pool::on_cluster_clause();
-        if let Err(e) =
-            nanosiem_core::enrichment::ip_geo::reload_pair(
-                state.dual_pool.clickhouse_admin(),
-                state.dual_pool.clickhouse(),
-                &on_cluster,
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{e:#}"), "Failed to reload the IP geo dictionaries after disable");
+    // NAN-6019: skip ClickHouse tombstoning/dictionary reload in stateless nano-ocsf mode.
+    if state.nano_ocsf.is_none() && !nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode() {
+        if let Err(e) = enrichment.clear_ip_enrichments_for_source(&source_id).await {
+            tracing::warn!(source_id = %source_id, error = %e, "Failed to tombstone CH IP enrichment rows on disable");
+        } else {
+            let on_cluster = nanosiem_core::db::dual_pool::on_cluster_clause();
+            if let Err(e) =
+                nanosiem_core::enrichment::ip_geo::reload_pair(
+                    state.dual_pool.clickhouse_admin(),
+                    state.dual_pool.clickhouse(),
+                    &on_cluster,
+                )
+                .await
+            {
+                tracing::warn!(error = %format!("{e:#}"), "Failed to reload the IP geo dictionaries after disable");
+            }
         }
     }
     drop(enrichment);
@@ -213,6 +203,30 @@ pub async fn get_enrichment_stats(
 ) -> Result<Json<EnrichmentStatsResponse>, ApiError> {
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
 
+    if state.nano_ocsf.is_some() || nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode() {
+        let enabled_sources = {
+            let enrichment = state.enrichment.read().await;
+            enrichment
+                .repository()
+                .count_enabled_sources()
+                .await
+                .map_err(|e| ApiError::InternalError(format!("Failed to get stats: {}", e)))?
+        };
+        // Mythos f027: enrichment hit stats read only the caller's tenant.
+        let hits = if let Some(ref nano) = state.nano_ocsf {
+            nano.for_tenant(auth.explicit_tenant_id())
+                .enrichment_hit_stats(&auth.effective_viewer_scope(), chrono::Utc::now())
+                .await
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        return Ok(Json(EnrichmentStatsResponse {
+            enabled_sources,
+            total_ip_records: i64::try_from(hits.unique_enriched_ips).unwrap_or(i64::MAX),
+        }));
+    }
+
     let enrichment = state.enrichment.read().await;
     let stats = enrichment
         .get_stats()
@@ -223,4 +237,75 @@ pub async fn get_enrichment_stats(
         enabled_sources: stats.enabled_sources,
         total_ip_records: stats.total_ip_records,
     }))
+}
+
+#[cfg(test)]
+mod nano_ocsf_enrichment_sources_tests {
+    use chrono::{Duration, Utc};
+    use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::storage::{
+        write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
+    };
+    use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+    use nanosiem_core::auth::ScopeSet;
+    use serde_json::json;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn nano_ocsf_enrichment_stats_read_live_hits_and_enforce_rbac() {
+        let dir = std::env::temp_dir().join(format!("nano_enrich_src_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let ts = (now - Duration::minutes(5)).timestamp_millis();
+
+        let mk = |st: &str, ip: &str, rand: u64| {
+            let payload = json!({
+                "class_uid": 4001,
+                "src_endpoint": { "ip": ip, "location": { "country": "DE" } }
+            });
+            OcsfRecord {
+                id: mint_uuidv8(ts, 4001, 1, rand),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 2,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: deterministic_source_type_id(st),
+                source_type: st.to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("es.seg"),
+            vec![
+                mk("firewall", "9.9.9.9", 1),
+                mk("secret_net", "4.4.4.4", 2),
+            ],
+            WriterConfig {
+                segment_id: "es".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "es.seg".into(), "l0"), None)
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let restricted = ScopeSet::from_denied(["secret_net".to_string()].into_iter().collect());
+        let stats = nano.enrichment_hit_stats(&restricted, now).await.unwrap();
+        assert_eq!(stats.unique_enriched_ips, 1);
+
+        let all = nano
+            .enrichment_hit_stats(&ScopeSet::unrestricted(), now)
+            .await
+            .unwrap();
+        assert_eq!(all.unique_enriched_ips, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

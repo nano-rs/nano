@@ -1,0 +1,23 @@
+{
+  "id": "palantir",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Palantir",
+  "description": "Google SecOps [PALANTIR] (JSON) — Palantir Foundry audit.2 API and dataset access JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    6001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"type\": \"audit.2\", \"time\": \"2026-11-15T18:45:01.412Z\", \"uid\": \"u-foundry-1042\", \"sid\": \"sess-882910\", \"origin\": \"10.14.14.25\", \"name\": \"FOUNDRY_DATASET_READ\", \"result\": \"SUCCESS\", \"categories\": [\"dataRead\"], \"requestParams\": {\"resourceRid\": \"ri.foundry.main.dataset.001\", \"branch\": \"master\"}, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"type\": \"audit.2\", \"time\": \"2026-11-15T18:45:29.412Z\", \"uid\": \"u-foundry-1043\", \"sid\": \"sess-882911\", \"origin\": \"10.14.14.30\", \"name\": \"FOUNDRY_DATASET_EXPORT\", \"result\": \"SUCCESS\", \"categories\": [\"dataExport\"], \"requestParams\": {\"resourceRid\": \"ri.foundry.main.dataset.002\", \"branch\": \"master\"}, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"type\": \"audit.2\", \"time\": \"2026-11-15T18:46:14.412Z\", \"uid\": \"u-foundry-1099\", \"sid\": \"sess-882912\", \"origin\": \"198.51.100.91\", \"name\": \"FOUNDRY_LOGIN\", \"result\": \"UNAUTHORIZED\", \"categories\": [\"authentication\"], \"requestParams\": {\"resourceRid\": \"ri.multipass.login\", \"branch\": \"master\"}, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"type\": \"audit.2\", \"time\": \"2026-11-15T18:46:48.412Z\", \"uid\": \"u-foundry-1001\", \"sid\": \"sess-882913\", \"origin\": \"10.10.2.40\", \"name\": \"MULTIPASS_ROLE_GRANT\", \"result\": \"SUCCESS\", \"categories\": [\"authorization\"], \"requestParams\": {\"resourceRid\": \"ri.foundry.main.project.010\", \"branch\": \"master\"}, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"type\": \"audit.2\", \"time\": \"2026-11-15T18:47:22.412Z\", \"uid\": \"u-foundry-1042\", \"sid\": \"sess-882914\", \"origin\": \"10.14.14.25\", \"name\": \"FOUNDRY_PIPELINE_BUILD\", \"result\": \"SUCCESS\", \"categories\": [\"compute\"], \"requestParams\": {\"resourceRid\": \"ri.foundry.main.build.9910\", \"branch\": \"master\"}, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"type\": \"audit.2\", \"time\": \"2026-11-15T18:48:08.412Z\", \"uid\": \"u-foundry-1045\", \"sid\": \"sess-882915\", \"origin\": \"10.14.14.44\", \"name\": \"FOUNDRY_DATASET_DELETE\", \"result\": \"DENIED\", \"categories\": [\"dataDelete\"], \"requestParams\": {\"resourceRid\": \"ri.foundry.main.dataset.001\", \"branch\": \"master\"}, \"userAgent\": \"Mozilla/5.0\"}",
+    "{\"type\": \"audit.2\", \"time\": \"2026-11-15T18:48:45.412Z\", \"uid\": \"u-foundry-1001\", \"sid\": \"sess-882916\", \"origin\": \"10.10.2.40\", \"name\": \"FOUNDRY_TOKEN_CREATE\", \"result\": \"SUCCESS\", \"categories\": [\"tokenMgmt\"], \"requestParams\": {\"resourceRid\": \"ri.multipass.token.412\", \"branch\": \"master\"}, \"userAgent\": \"Mozilla/5.0\"}"
+  ]
+}

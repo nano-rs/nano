@@ -77,10 +77,20 @@ const MAX_QUERY_LEN: usize = 1_048_576;
 /// the tighter admission limit.
 const MAX_FOLD_STEPS: usize = 16 * 1024;
 
+/// Maximum `query` (pipeline) parses in one parse attempt: the root plus every
+/// `join`/`append`/`IN [ … ]` subsearch, re-parses on backtrack included
+/// (f005). A linear parse enters `query` once per subsearch, so this is far
+/// above any real query, but it bounds the total work if some grammar
+/// ambiguity re-parses nested subsearches: without it that cost doubles per
+/// nesting level and a short query pinned a worker for minutes.
+const MAX_QUERY_PARSES: usize = 1024;
+
 thread_local! {
     static NESTING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Fold steps consumed by the current parse attempt (see MAX_FOLD_STEPS).
     static FOLD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `query` entries in the current parse attempt (see MAX_QUERY_PARSES).
+    static QUERY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Human-readable reason for the last limit `Failure` raised by the parser
     /// (pipe-stage / fold budget). Consumed by `parse_query` so the error says
     /// which limit tripped instead of the generic nesting message.
@@ -91,6 +101,7 @@ thread_local! {
 fn reset_parse_budgets() {
     NESTING_DEPTH.with(|d| d.set(0));
     FOLD_STEPS.with(|d| d.set(0));
+    QUERY_PARSES.with(|d| d.set(0));
     LIMIT_MESSAGE.with(|m| *m.borrow_mut() = None);
 }
 
@@ -428,6 +439,367 @@ pub fn parse_query(input: &str) -> Result<Query, ParseError> {
     super::complexity::with_query_stack(|| parse_query_unguarded(input))
 }
 
+/// Default bounded entry capacity of the global [`CompiledQueryCache`] (`4,096` ASTs).
+pub const COMPILED_QUERY_CACHE_CAPACITY: usize = 4_096;
+/// Default number of lock-striped LRU shards in [`CompiledQueryCache`].
+pub const COMPILED_QUERY_CACHE_SHARDS: usize = 16;
+/// Maximum raw nPL input byte length eligible for [`CompiledQueryCache`] (`16 KiB`).
+/// Queries larger than this bypass the cache so giant ad-hoc IOC lists never bloat RAM.
+pub const COMPILED_QUERY_CACHE_MAX_INPUT_BYTES: usize = 16 * 1024;
+
+/// Telemetry snapshot for a [`CompiledQueryCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompiledQueryCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub bypasses: u64,
+    pub entries: usize,
+    pub capacity: usize,
+}
+
+struct QueryLruNode {
+    key: String,
+    value: std::sync::Arc<Query>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Safe, zero-`unsafe` O(1) bounded LRU shard storing `String -> Arc<Query>`.
+struct QueryLruShard {
+    capacity: usize,
+    map: std::collections::HashMap<String, usize>,
+    nodes: Vec<Option<QueryLruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl QueryLruShard {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            map: std::collections::HashMap::with_capacity(capacity.min(256)),
+            nodes: Vec::with_capacity(capacity.min(256)),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_mut().expect("query lru node present");
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev node").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next node").prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let node = self.nodes[idx].as_mut().expect("query lru node present");
+            node.prev = None;
+            node.next = old_head;
+        }
+        match old_head {
+            Some(h) => self.nodes[h].as_mut().expect("old head").prev = Some(idx),
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn get(&mut self, key: &str) -> Option<std::sync::Arc<Query>> {
+        let &idx = self.map.get(key)?;
+        self.touch(idx);
+        self.nodes[idx]
+            .as_ref()
+            .map(|n| std::sync::Arc::clone(&n.value))
+    }
+
+    fn pop_lru(&mut self) -> bool {
+        let Some(tail_idx) = self.tail else {
+            return false;
+        };
+        self.unlink(tail_idx);
+        if let Some(node) = self.nodes[tail_idx].take() {
+            self.map.remove(&node.key);
+            self.free.push(tail_idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Insert `key -> value` if not already present (returning the resident `Arc<Query>` and
+    /// whether a single LRU entry was evicted).
+    fn insert_or_get(
+        &mut self,
+        key: String,
+        value: std::sync::Arc<Query>,
+    ) -> (std::sync::Arc<Query>, bool) {
+        if self.capacity == 0 {
+            return (value, false);
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            self.touch(idx);
+            let existing = self.nodes[idx]
+                .as_ref()
+                .map(|n| std::sync::Arc::clone(&n.value))
+                .unwrap_or(value);
+            return (existing, false);
+        }
+        let evicted = if self.map.len() >= self.capacity {
+            self.pop_lru()
+        } else {
+            false
+        };
+        let slot = if let Some(s) = self.free.pop() {
+            self.nodes[s] = Some(QueryLruNode {
+                key: key.clone(),
+                value: std::sync::Arc::clone(&value),
+                prev: None,
+                next: None,
+            });
+            s
+        } else {
+            let s = self.nodes.len();
+            self.nodes.push(Some(QueryLruNode {
+                key: key.clone(),
+                value: std::sync::Arc::clone(&value),
+                prev: None,
+                next: None,
+            }));
+            s
+        };
+        self.map.insert(key, slot);
+        self.push_front(slot);
+        (value, evicted)
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+}
+
+/// Thread-safe, lock-striped bounded LRU cache mapping raw nPL query strings to parsed
+/// `Arc<Query>` ASTs (NAN-6092).
+///
+/// - Bounded total capacity (default [`COMPILED_QUERY_CACHE_CAPACITY`] = `4,096`) split across
+///   independent LRU shards to minimize lock contention across concurrent search threads.
+/// - Queries larger than [`COMPILED_QUERY_CACHE_MAX_INPUT_BYTES`] (`16 KiB`) bypass the cache.
+/// - Parse errors are never cached; parsing runs strictly outside shard locks.
+pub struct CompiledQueryCache {
+    shards: Vec<std::sync::Mutex<QueryLruShard>>,
+    hasher: std::collections::hash_map::RandomState,
+    capacity: usize,
+    max_input_bytes: usize,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    evictions: std::sync::atomic::AtomicU64,
+    bypasses: std::sync::atomic::AtomicU64,
+}
+
+impl Default for CompiledQueryCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompiledQueryCache {
+    /// Construct a [`CompiledQueryCache`] with the production defaults (`4,096` entries across
+    /// `16` shards, `16 KiB` max cached query length).
+    pub fn new() -> Self {
+        Self::with_config(
+            COMPILED_QUERY_CACHE_CAPACITY,
+            COMPILED_QUERY_CACHE_SHARDS,
+            COMPILED_QUERY_CACHE_MAX_INPUT_BYTES,
+        )
+    }
+
+    /// Construct a [`CompiledQueryCache`] with a custom total entry capacity (uses 1 shard for
+    /// small capacities `< 256` to provide exact global LRU ordering, and 16 shards for `>= 256`).
+    pub fn with_capacity(capacity: usize) -> Self {
+        let shards = if capacity >= 256 {
+            COMPILED_QUERY_CACHE_SHARDS
+        } else {
+            1
+        };
+        Self::with_config(capacity, shards, COMPILED_QUERY_CACHE_MAX_INPUT_BYTES)
+    }
+
+    /// Construct a [`CompiledQueryCache`] with explicit capacity, shard count, and max input bytes.
+    pub fn with_config(capacity: usize, num_shards: usize, max_input_bytes: usize) -> Self {
+        let shard_count = if capacity == 0 {
+            1
+        } else {
+            num_shards.max(1).min(capacity)
+        };
+        let base = capacity / shard_count;
+        let rem = capacity % shard_count;
+        let mut shards = Vec::with_capacity(shard_count);
+        for i in 0..shard_count {
+            let cap = base + usize::from(i < rem);
+            shards.push(std::sync::Mutex::new(QueryLruShard::new(cap)));
+        }
+        Self {
+            shards,
+            hasher: std::collections::hash_map::RandomState::new(),
+            capacity,
+            max_input_bytes,
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+            evictions: std::sync::atomic::AtomicU64::new(0),
+            bypasses: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_index(&self, input: &str) -> usize {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        if self.shards.len() == 1 {
+            return 0;
+        }
+        let mut h = self.hasher.build_hasher();
+        input.hash(&mut h);
+        (h.finish() as usize) % self.shards.len()
+    }
+
+    /// Parse `input` into a shared `Arc<Query>`, serving cached ASTs in O(1) on hit and
+    /// bypassing the cache for oversized inputs (`> max_input_bytes`) or parse errors.
+    pub fn get_or_parse(&self, input: &str) -> Result<std::sync::Arc<Query>, ParseError> {
+        use std::sync::atomic::Ordering;
+        if self.capacity == 0 || input.len() > self.max_input_bytes {
+            self.bypasses.fetch_add(1, Ordering::Relaxed);
+            return parse_query(input).map(std::sync::Arc::new);
+        }
+
+        let shard_idx = self.shard_index(input);
+        {
+            let mut guard = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(input) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(cached);
+            }
+        }
+
+        // Parse strictly outside shard locks so heavy queries never block concurrent hits.
+        let parsed = match parse_query(input) {
+            Ok(q) => q,
+            Err(err) => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+
+        let ast = std::sync::Arc::new(parsed);
+        let (resident, evicted) = {
+            let mut guard = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert_or_get(input.to_owned(), ast)
+        };
+        if evicted {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        Ok(resident)
+    }
+
+    /// Total cached AST entries across all shards.
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    /// Returns `true` when no ASTs are cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Configured maximum entry capacity across all shards.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Configured maximum raw input byte length eligible for caching.
+    #[inline]
+    pub fn max_input_bytes(&self) -> usize {
+        self.max_input_bytes
+    }
+
+    /// Clear all cached AST entries across every shard.
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    /// Return a relaxed telemetry snapshot of hits, misses, evictions, bypasses, and occupancy.
+    pub fn stats(&self) -> CompiledQueryCacheStats {
+        use std::sync::atomic::Ordering;
+        CompiledQueryCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            bypasses: self.bypasses.load(Ordering::Relaxed),
+            entries: self.len(),
+            capacity: self.capacity,
+        }
+    }
+}
+
+static GLOBAL_COMPILED_QUERY_CACHE: std::sync::LazyLock<CompiledQueryCache> =
+    std::sync::LazyLock::new(CompiledQueryCache::new);
+
+/// Access the process-wide bounded sharded LRU [`CompiledQueryCache`].
+pub fn global_compiled_query_cache() -> &'static CompiledQueryCache {
+    &GLOBAL_COMPILED_QUERY_CACHE
+}
+
+/// Snapshot telemetry counters for the global [`CompiledQueryCache`].
+pub fn compiled_query_cache_stats() -> CompiledQueryCacheStats {
+    GLOBAL_COMPILED_QUERY_CACHE.stats()
+}
+
+/// Parse an nPL query string via the process-wide bounded sharded LRU [`CompiledQueryCache`].
+///
+/// Returns an `Arc<Query>` structurally identical to [`parse_query`], caching queries up to
+/// [`COMPILED_QUERY_CACHE_MAX_INPUT_BYTES`] (`16 KiB`) in a `4,096`-entry sharded LRU cache
+/// and bypassing the cache cleanly for oversized queries or syntax errors.
+pub fn parse_query_cached(input: &str) -> Result<std::sync::Arc<Query>, ParseError> {
+    GLOBAL_COMPILED_QUERY_CACHE.get_or_parse(input)
+}
+
 fn parse_query_unguarded(input: &str) -> Result<Query, ParseError> {
     // Reset nesting depth / fold / limit-message state at the start of each parse
     reset_parse_budgets();
@@ -636,6 +1008,21 @@ fn validate_pipe_depth(parsed_query: Query, input: &str) -> Result<Query, ParseE
 /// Also handles generating commands that start with | (e.g., | inputlookup ...)
 /// and bare leading commands with no pipe (e.g., stats count by src_ip) — NAN-1843
 fn query(input: &str) -> ParseResult<'_, Query> {
+    // f005: bound total subsearch (re-)parsing per attempt.
+    let parses = QUERY_PARSES.with(|d| {
+        let n = d.get() + 1;
+        d.set(n);
+        n
+    });
+    if parses > MAX_QUERY_PARSES {
+        return Err(limit_failure(
+            input,
+            format!(
+                "Query too complex: subsearches were parsed more than {MAX_QUERY_PARSES} times \
+                 (deeply nested join/append/IN [...] subsearches)"
+            ),
+        ));
+    }
     // Optionally consume leading "search" keyword (common in subsearches)
     // e.g., [search status=500] or just [status=500]
     let (input, explicit_search) = opt(terminated(tag_no_case("search"), multispace1)).parse(input)?;
@@ -736,6 +1123,16 @@ fn leading_command(input: &str) -> ParseResult<'_, Command> {
         ))
     };
 
+    // f005: decide from the first word BEFORE running the full command grammar.
+    // `command` tried every command — `where a IN [ … ]`, `search …`,
+    // `join … [ … ]`, `append [ … ]` — parsing all of its nested subsearches,
+    // only for Guard 1 to throw the result away and `search_expr` to parse the
+    // same text again. Each subsearch level re-entered `query`, so nesting
+    // doubled the work per level (`O(2^depth)`).
+    if !starts_with_opener_word(input) {
+        return Err(reject());
+    }
+
     let (rest, cmd) = command(input)?;
 
     // Guard 1: only aggregating/generating commands may open a query.
@@ -760,6 +1157,31 @@ fn leading_command(input: &str) -> ParseResult<'_, Command> {
     }
 
     Ok((rest, cmd))
+}
+
+/// Command keywords whose commands pass [`opens_a_query`]. Keep in sync with it:
+/// a keyword missing here only means the bare form is read as a search, and the
+/// `leading_command` tests pin every opener.
+const OPENER_WORDS: &[&str] = &[
+    "stats",
+    "streamstats",
+    "eventstats",
+    "chart",
+    "timechart",
+    "top",
+    "rare",
+    "inputlookup",
+];
+
+/// `true` when `input`'s first word (ASCII letters, digits, `_`) is one of
+/// [`OPENER_WORDS`]; a constant-time peek, no parsing.
+fn starts_with_opener_word(input: &str) -> bool {
+    let word_len = input
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    let word = &input[..word_len];
+    OPENER_WORDS.iter().any(|w| w.eq_ignore_ascii_case(word))
 }
 
 /// Whether a command is meaningful as the *first* thing in a query, and so may

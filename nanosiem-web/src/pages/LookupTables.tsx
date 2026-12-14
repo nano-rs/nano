@@ -6,7 +6,8 @@
 // + sort buttons + search-as-you-type.
 
 import { Term } from '@/components/ui/term';
-import { useMemo, useState } from 'react';
+import { queryReferencesLookupTable } from './lookup-table-helpers';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ChevronRight,
@@ -18,10 +19,12 @@ import {
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
+import { useAuth } from '@/contexts/AuthContext';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useDeleteLookupTable, useLookupTables } from '@/hooks/use-api';
 import { useToast } from '@/hooks/use-toast';
-import type { LookupTable } from '@/lib/api';
+import { api, type LookupTable } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { formatUTC } from '@/lib/date-utils';
 
@@ -53,23 +56,15 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-// Backend doesn't (yet) return `source` / `usedBy`. Derive what we can
-// client-side; remaining fields surface as `—` until the API catches up.
-// Owner is now wired (NAN-514) — the LookupRow renders `table.created_by`
-// directly with `—` fallback for legacy rows.
-// `STUB` chip pattern from the matches port: visible marker so design review
-// can see what's not wired.
-function deriveSource(_table: LookupTable): LookupSource {
-  // TODO(NAN-509-followup): infer from ingestion job presence; for now every
-  // table is presumed to come from "upload" since that's the legacy default.
-  return 'upload';
-}
-
 export function LookupTables() {
   useDocumentTitle('Lookup tables');
 
   const navigate = useNavigate();
   const { toast } = useToast();
+  const { user, hasPermission } = useAuth();
+  const canCreate = hasPermission('lookup:create');
+  const canDelete = hasPermission('lookup:delete');
+  const canViewDetections = hasPermission('detections:view');
   const { data: tables, loading, refetch } = useLookupTables();
   const { mutate: deleteTable } = useDeleteLookupTable();
 
@@ -77,35 +72,187 @@ export function LookupTables() {
   const [scope, setScope] = useState<Scope>('all');
   const [sort, setSort] = useState<SortKey>('updated');
   const [tableToDelete, setTableToDelete] = useState<LookupTable | null>(null);
+  const [usageCounts, setUsageCounts] = useState<Map<string, number> | null>(null);
+  const [sourceByTable, setSourceByTable] = useState<Map<string, LookupSource>>(new Map());
 
   const all = useMemo<LookupTable[]>(() => tables ?? [], [tables]);
 
-  // STUBs: backend doesn't return usedBy yet, so "used" / "unused" filters
-  // are no-ops until we wire it. Mine filter falls back to all today.
+  // Compute rule usage counts once when the user has detections:view.
+  useEffect(() => {
+    if (!canViewDetections || all.length === 0) {
+      setUsageCounts(canViewDetections ? new Map() : null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listDetections()
+      .then((rules) => {
+        if (cancelled) return;
+        const active = rules.filter((r) => !r.archived);
+        const countsMap = new Map<string, number>();
+        for (const t of all) {
+          let count = 0;
+          for (const rule of active) {
+            if (rule.query && queryReferencesLookupTable(rule.query, t.name)) {
+              count += 1;
+            }
+          }
+          countsMap.set(t.name.toLowerCase(), count);
+        }
+        setUsageCounts(countsMap);
+      })
+      .catch(() => {
+        if (!cancelled) setUsageCounts(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [all, canViewDetections]);
+
+  // Derive real source (URL vs Upload) from scheduled ingestion configuration.
+  useEffect(() => {
+    if (all.length === 0) {
+      setSourceByTable(new Map());
+      return;
+    }
+    let cancelled = false;
+    const toProbe = all.slice(0, 50);
+    Promise.allSettled(
+      toProbe.map(async (t) => {
+        const job = await api.getLookupIngestion(t.name);
+        return [t.name.toLowerCase(), job ? ('url' as LookupSource) : ('upload' as LookupSource)] as const;
+      }),
+    ).then((results) => {
+      if (cancelled) return;
+      const next = new Map<string, LookupSource>();
+      for (const res of results) {
+        if (res.status === 'fulfilled') {
+          next.set(res.value[0], res.value[1]);
+        }
+      }
+      setSourceByTable(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [all]);
+
+  const isOwnedByCurrentUser = (t: LookupTable): boolean => {
+    if (!user || !t.created_by) return false;
+    if (user.id && t.created_by.id === user.id) return true;
+    if (user.email && t.created_by.email?.toLowerCase() === user.email.toLowerCase()) return true;
+    return false;
+  };
+
+  const hasUsageData = canViewDetections && usageCounts !== null;
+  const visibleScopes = useMemo(
+    () => (hasUsageData ? SCOPES : SCOPES.filter((s) => s.id === 'all' || s.id === 'mine')),
+    [hasUsageData],
+  );
+  const visibleSortKeys = useMemo(
+    () => (hasUsageData ? SORT_KEYS : SORT_KEYS.filter((k) => k !== 'used')),
+    [hasUsageData],
+  );
+
+  // Reset scope/sort if usage data becomes unavailable.
+  const effectiveScope: Scope =
+    !hasUsageData && (scope === 'used' || scope === 'unused') ? 'all' : scope;
+  const effectiveSort: SortKey = !hasUsageData && sort === 'used' ? 'updated' : sort;
+
   const filtered = useMemo<LookupTable[]>(() => {
     let list = all.slice();
+    if (effectiveScope === 'mine') {
+      list = list.filter(isOwnedByCurrentUser);
+    } else if (effectiveScope === 'used' && usageCounts) {
+      list = list.filter((t) => (usageCounts.get(t.name.toLowerCase()) ?? 0) > 0);
+    } else if (effectiveScope === 'unused' && usageCounts) {
+      list = list.filter((t) => (usageCounts.get(t.name.toLowerCase()) ?? 0) === 0);
+    }
     const needle = query.trim().toLowerCase();
     if (needle) {
-      list = list.filter((t) =>
-        t.name.toLowerCase().includes(needle) ||
-        (t.description?.toLowerCase() ?? '').includes(needle),
+      list = list.filter(
+        (t) =>
+          t.name.toLowerCase().includes(needle) ||
+          (t.description?.toLowerCase() ?? '').includes(needle),
       );
     }
-    if (sort === 'name') list.sort((a, b) => a.name.localeCompare(b.name));
-    else if (sort === 'rows') list.sort((a, b) => b.row_count - a.row_count);
-    else if (sort === 'used') list.sort((a, b) => b.row_count - a.row_count); // STUB: usedBy proxy
-    else list.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    if (effectiveSort === 'name') list.sort((a, b) => a.name.localeCompare(b.name));
+    else if (effectiveSort === 'rows') list.sort((a, b) => b.row_count - a.row_count);
+    else if (effectiveSort === 'used' && usageCounts) {
+      list.sort(
+        (a, b) =>
+          (usageCounts.get(b.name.toLowerCase()) ?? 0) - (usageCounts.get(a.name.toLowerCase()) ?? 0) ||
+          a.name.localeCompare(b.name),
+      );
+    } else list.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return list;
-  }, [all, query, sort]);
+  }, [all, effectiveScope, effectiveSort, query, usageCounts, user]);
 
   const totalRows = useMemo(() => all.reduce((acc, t) => acc + t.row_count, 0), [all]);
 
-  const counts: Record<Scope, number> = {
-    all:    all.length,
-    used:   0,           // STUB: API doesn't expose usage today
-    unused: all.length,  // STUB: every table reads as "unused" until wired
-    mine:   all.length,  // STUB: ownership wiring not in API
-  };
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ scope?: Scope; query?: string }>({
+        name: 'lookups.filter',
+        description: 'Filter lookup tables by scope (all, used, unused, mine) or search text.',
+        params: {
+          scope: { type: 'enum', description: 'Lookup table scope', values: visibleScopes.map((s) => s.id) },
+          query: { type: 'string', description: 'Name/description filter (empty clears)', maxLength: 200 },
+        },
+        permission: 'lookup:view',
+        mutates: false,
+        run: async (p) => {
+          if (p.scope !== undefined) setScope(p.scope);
+          if (p.query !== undefined) setQuery(p.query);
+          return { summary: 'Filtered lookup tables' };
+        },
+      }),
+    ],
+    [visibleScopes],
+  );
+
+  usePivtPage({
+    icon: 'Grid',
+    getContext: () => ({
+      pageKey: 'lookup-tables',
+      title: 'Lookup Tables',
+      facts: [
+        { label: 'showing', value: `${filtered.length} of ${all.length} tables` },
+        { label: 'total rows', value: totalRows.toLocaleString() },
+        { label: 'filter', value: `${effectiveScope} · sort:${effectiveSort}${query ? ` · "${query}"` : ''}` },
+      ],
+      data: {
+        filters: { scope: effectiveScope, sort: effectiveSort, query: query || null },
+        counts: { total: all.length, showing: filtered.length, total_rows: totalRows },
+        tables: filtered.slice(0, 15).map((t) => ({
+          name: t.name,
+          row_count: t.row_count,
+          source: sourceByTable.get(t.name.toLowerCase()) ?? 'upload',
+          rule_usage: usageCounts?.get(t.name.toLowerCase()) ?? null,
+          description: t.description ?? null,
+        })),
+      },
+    }),
+    actions: pivtActions,
+    suggestions: [
+      'Which lookup tables are not used by any rule?',
+      'Show me how to join one of these lookup tables in nPL',
+    ],
+  });
+
+  const counts: Record<Scope, number> = useMemo(() => {
+    let used = 0;
+    let unused = 0;
+    let mine = 0;
+    for (const t of all) {
+      if (isOwnedByCurrentUser(t)) mine += 1;
+      if (usageCounts) {
+        if ((usageCounts.get(t.name.toLowerCase()) ?? 0) > 0) used += 1;
+        else unused += 1;
+      }
+    }
+    return { all: all.length, used, unused, mine };
+  }, [all, usageCounts, user]);
 
   const handleDelete = async () => {
     if (!tableToDelete) return;
@@ -153,20 +300,22 @@ export function LookupTables() {
             className="h-[30px] w-full pl-7 pr-2 rounded-md border border-border bg-card text-[12px] text-foreground placeholder:text-muted-foreground/60 outline-none focus:border-primary/50 font-mono"
           />
         </div>
-        <button
-          type="button"
-          onClick={() => navigate('/rules/lookup-tables/new')}
-          className="h-[30px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 flex items-center gap-1.5 text-[12px] font-semibold"
-        >
-          <Plus className="w-[13px] h-[13px]" strokeWidth={2} />
-          New lookup table
-        </button>
+        {canCreate && (
+          <button
+            type="button"
+            onClick={() => navigate('/rules/lookup-tables/new')}
+            className="h-[30px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 flex items-center gap-1.5 text-[12px] font-semibold"
+          >
+            <Plus className="w-[13px] h-[13px]" strokeWidth={2} />
+            New lookup table
+          </button>
+        )}
       </div>
 
       {/* Toolbar — scope filters + sort */}
       <div className="shrink-0 px-6 pb-3 flex items-center gap-2 flex-wrap">
-        {SCOPES.map((s) => {
-          const active = scope === s.id;
+        {visibleScopes.map((s) => {
+          const active = effectiveScope === s.id;
           return (
             <button
               key={s.id}
@@ -194,14 +343,14 @@ export function LookupTables() {
         <span className="flex-1" />
         <div className="flex items-center gap-1 text-[10.5px] font-mono text-muted-foreground/70">
           <span>sort</span>
-          {SORT_KEYS.map((s) => (
+          {visibleSortKeys.map((s) => (
             <button
               key={s}
               type="button"
               onClick={() => setSort(s)}
               className={cn(
                 'px-1.5 py-0.5 rounded-sm transition-colors',
-                sort === s ? 'bg-primary/10 text-primary' : 'hover:text-foreground',
+                effectiveSort === s ? 'bg-primary/10 text-primary' : 'hover:text-foreground',
               )}
             >
               {s}
@@ -240,6 +389,9 @@ export function LookupTables() {
                 <LookupRow
                   key={t.id}
                   table={t}
+                  source={sourceByTable.get(t.name.toLowerCase()) ?? 'upload'}
+                  usedByCount={usageCounts ? (usageCounts.get(t.name.toLowerCase()) ?? 0) : null}
+                  canDelete={canDelete}
                   isLast={i === filtered.length - 1}
                   onOpen={() => navigate(`/rules/lookup-tables/${encodeURIComponent(t.name)}`)}
                   onDelete={() => setTableToDelete(t)}
@@ -275,13 +427,15 @@ export function LookupTables() {
 
 interface LookupRowProps {
   table: LookupTable;
+  source: LookupSource;
+  usedByCount: number | null;
+  canDelete: boolean;
   isLast: boolean;
   onOpen: () => void;
   onDelete: () => void;
 }
 
-function LookupRow({ table, isLast, onOpen, onDelete }: LookupRowProps) {
-  const source = deriveSource(table);
+function LookupRow({ table, source, usedByCount, canDelete, isLast, onOpen, onDelete }: LookupRowProps) {
   return (
     <div
       className={cn(
@@ -329,8 +483,13 @@ function LookupRow({ table, isLast, onOpen, onDelete }: LookupRowProps) {
       >
         {table.created_by?.name || table.created_by?.email || '—'}
       </span>
-      <span className="w-[72px] text-[11px] font-mono text-right tabular-nums text-muted-foreground/60">
-        —
+      <span
+        className={cn(
+          'w-[72px] text-[11px] font-mono text-right tabular-nums',
+          usedByCount && usedByCount > 0 ? 'text-foreground/80' : 'text-muted-foreground/60',
+        )}
+      >
+        {usedByCount === null ? '—' : usedByCount === 0 ? '0' : `${usedByCount} rule${usedByCount === 1 ? '' : 's'}`}
       </span>
       <span className="w-[76px] text-[10.5px] font-mono text-muted-foreground text-right truncate">
         {formatRelativeUpdated(table.updated_at)}
@@ -351,13 +510,15 @@ function LookupRow({ table, isLast, onOpen, onDelete }: LookupRowProps) {
             <ChevronRight className="w-3.5 h-3.5 mr-2" strokeWidth={2} />
             Open
           </DropdownMenuItem>
-          <DropdownMenuItem
-            onClick={onDelete}
-            className="text-destructive focus:text-destructive focus:bg-destructive/10"
-          >
-            <Trash2 className="w-3.5 h-3.5 mr-2" strokeWidth={2} />
-            Delete
-          </DropdownMenuItem>
+          {canDelete && (
+            <DropdownMenuItem
+              onClick={onDelete}
+              className="text-destructive focus:text-destructive focus:bg-destructive/10"
+            >
+              <Trash2 className="w-3.5 h-3.5 mr-2" strokeWidth={2} />
+              Delete
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </div>

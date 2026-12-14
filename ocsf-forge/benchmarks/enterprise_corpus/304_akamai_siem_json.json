@@ -1,0 +1,22 @@
+{
+  "id": "akamai_siem_json",
+  "category": "proxies_swg_waf",
+  "vendor": "Akamai Siem JSON",
+  "description": "Enterprise proxies swg waf telemetry (JSON) for Akamai Siem JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"type\": \"akamai_siem\", \"format\": \"json\", \"version\": \"1.0\", \"attackData\": {\"configId\": \"90123\", \"policyId\": \"waf_prod_01\", \"clientIP\": \"203.0.113.88\", \"rules\": \"950001\", \"ruleActions\": \"deny\", \"ruleTags\": \"ASE/WEB_ATTACK/SQL_INJECTION\", \"ruleMessages\": \"SQL Injection Attack\"}, \"httpMessage\": {\"requestId\": \"req-ak-001\", \"start\": \"1795875721\", \"protocol\": \"HTTP/2\", \"method\": \"POST\", \"host\": \"app.example.com\", \"port\": \"443\", \"path\": \"/api/v1/login\", \"query\": \"user=admin\", \"status\": \"403\", \"bytes\": \"312\", \"requestHeaders\": \"User-Agent: curl/8.7.1\"}, \"geo\": {\"country\": \"US\", \"asn\": \"64512\"}}",
+    "{\"type\": \"akamai_siem\", \"format\": \"json\", \"version\": \"1.0\", \"attackData\": {\"configId\": \"90123\", \"policyId\": \"waf_prod_01\", \"clientIP\": \"203.0.113.91\", \"rules\": \"958001\", \"ruleActions\": \"deny\", \"ruleTags\": \"ASE/WEB_ATTACK/XSS\", \"ruleMessages\": \"Cross-site Scripting Attack\"}, \"httpMessage\": {\"requestId\": \"req-ak-002\", \"start\": \"1795875725\", \"protocol\": \"HTTP/2\", \"method\": \"GET\", \"host\": \"portal.example.com\", \"port\": \"443\", \"path\": \"/search\", \"query\": \"q=script\", \"status\": \"403\", \"bytes\": \"280\", \"requestHeaders\": \"User-Agent: Mozilla/5.0\"}, \"geo\": {\"country\": \"GB\", \"asn\": \"64513\"}}",
+    "{\"type\": \"akamai_siem\", \"format\": \"json\", \"version\": \"1.0\", \"attackData\": {\"configId\": \"90123\", \"policyId\": \"waf_prod_01\", \"clientIP\": \"192.0.2.40\", \"rules\": \"950103\", \"ruleActions\": \"alert\", \"ruleTags\": \"ASE/WEB_ATTACK/LFI\", \"ruleMessages\": \"Path Traversal Attempt\"}, \"httpMessage\": {\"requestId\": \"req-ak-003\", \"start\": \"1795875730\", \"protocol\": \"HTTP/1.1\", \"method\": \"GET\", \"host\": \"www.example.com\", \"port\": \"443\", \"path\": \"/static/../../etc/passwd\", \"query\": \"\", \"status\": \"200\", \"bytes\": \"1420\", \"requestHeaders\": \"User-Agent: python-requests/2.31.0\"}, \"geo\": {\"country\": \"DE\", \"asn\": \"64514\"}}",
+    "{\"type\": \"akamai_siem\", \"format\": \"json\", \"version\": \"1.0\", \"attackData\": {\"configId\": \"90123\", \"policyId\": \"api_rate_02\", \"clientIP\": \"203.0.113.120\", \"rules\": \"RATE_101\", \"ruleActions\": \"deny\", \"ruleTags\": \"ASE/RATE_CONTROL\", \"ruleMessages\": \"API Rate Limit Exceeded\"}, \"httpMessage\": {\"requestId\": \"req-ak-004\", \"start\": \"1795875735\", \"protocol\": \"HTTP/2\", \"method\": \"POST\", \"host\": \"api.example.com\", \"port\": \"443\", \"path\": \"/v2/orders\", \"query\": \"\", \"status\": \"429\", \"bytes\": \"190\", \"requestHeaders\": \"User-Agent: Go-http-client/2.0\"}, \"geo\": {\"country\": \"US\", \"asn\": \"64515\"}}",
+    "{\"type\": \"akamai_siem\", \"format\": \"json\", \"version\": \"1.0\", \"attackData\": {\"configId\": \"90123\", \"policyId\": \"bot_mit_01\", \"clientIP\": \"192.0.2.99\", \"rules\": \"BOT_300\", \"ruleActions\": \"deny\", \"ruleTags\": \"BOT/SCRAPER\", \"ruleMessages\": \"Automated Credential Stuffing\"}, \"httpMessage\": {\"requestId\": \"req-ak-005\", \"start\": \"1795875740\", \"protocol\": \"HTTP/1.1\", \"method\": \"POST\", \"host\": \"login.example.com\", \"port\": \"443\", \"path\": \"/auth\", \"query\": \"\", \"status\": \"403\", \"bytes\": \"210\", \"requestHeaders\": \"User-Agent: Mozilla/5.0\"}, \"geo\": {\"country\": \"FR\", \"asn\": \"64516\"}}",
+    "{\"type\": \"akamai_siem\", \"format\": \"json\", \"version\": \"1.0\", \"attackData\": {\"configId\": \"90123\", \"policyId\": \"waf_prod_01\", \"clientIP\": \"203.0.113.200\", \"rules\": \"950907\", \"ruleActions\": \"deny\", \"ruleTags\": \"ASE/WEB_ATTACK/CMD_INJECTION\", \"ruleMessages\": \"OS Command Injection\"}, \"httpMessage\": {\"requestId\": \"req-ak-006\", \"start\": \"1795875745\", \"protocol\": \"HTTP/2\", \"method\": \"POST\", \"host\": \"app.example.com\", \"port\": \"443\", \"path\": \"/api/v1/ping\", \"query\": \"host=10.20.9.5\", \"status\": \"403\", \"bytes\": \"260\", \"requestHeaders\": \"User-Agent: curl/8.7.1\"}, \"geo\": {\"country\": \"NL\", \"asn\": \"64517\"}}"
+  ]
+}

@@ -39,13 +39,13 @@ export const DATA_GLOSSARY = {
   vrl: {
     term: 'VRL',
     short: 'VRL is the small programming language that parsers use to read raw logs and turn them into fields.',
-    more: 'It comes from Vector, the open-source log collector inside nano.',
+    more: 'Used for custom parser steps alongside OCSF Forge declarative parsers.',
     guard: /\bVRL\b/,
     guardIn: DATA_SURFACES,
   },
   vector: {
-    term: 'Vector',
-    short: 'Vector is the open-source program inside nano that receives logs, runs parsers and saves the events.',
+    term: 'Ingest pipeline',
+    short: 'The native nanostore ingest pipeline receives logs over HEC, HTTP, OTLP, or Syslog, runs OCSF parsers, and stores events.',
   },
   'source-draft': {
     term: 'Draft',
@@ -108,7 +108,7 @@ export const DATA_GLOSSARY = {
   },
   'install-token': {
     term: 'Install token',
-    short: 'The install token is the shared token set up when nano was installed (VECTOR_AUTH_TOKEN).',
+    short: 'The install token is the shared token configured when nano was installed.',
     more: 'Give each sender its own credential instead, so you can tell senders apart and cut off just one.',
   },
   'legacy-multiplex': {

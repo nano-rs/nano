@@ -39,11 +39,10 @@ import { enrichTypeFor, openEnrich } from '@/enterprise/components/threat-intel/
 import { useEnrichEnabled } from '@/enterprise/components/threat-intel/use-threat-intel';
 import { useCapabilitiesOptional } from '@/hooks/use-capabilities';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import { EventInspectorPanel } from './EventInspectorPanel';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Filter, Clock } from 'lucide-react';
+import { Clock } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -82,7 +81,6 @@ const MetricPageView = lazy(() => import('./metric-page-view').then(m => ({ defa
 import {
   flattenEventFields,
   buildFieldCategories,
-  isFieldHidden,
   splitFieldKey,
 } from './event-flatten';
 
@@ -90,16 +88,16 @@ import {
 // Detail view mode — persisted to localStorage
 // ============================================================================
 
-type DetailViewMode = 'panel' | 'inline';
+type DetailViewMode = 'inline' | 'panel';
 
 const DETAIL_VIEW_MODE_KEY = 'nanosiem-detail-view-mode';
 
 function getDetailViewMode(): DetailViewMode {
   try {
     const saved = localStorage.getItem(DETAIL_VIEW_MODE_KEY);
-    if (saved === 'panel' || saved === 'inline') return saved;
+    if (saved === 'inline' || saved === 'panel') return saved;
   } catch {}
-  return 'panel';
+  return 'inline';
 }
 
 // Field flattening + categorization for the inline expand view lives in
@@ -107,7 +105,7 @@ function getDetailViewMode(): DetailViewMode {
 // can't drift (the inline copy previously never expanded the OCSF `unmapped`
 // spill — that's exactly what sharing prevents).
 
-import { extractHighlightTerms, highlightEventRowLine, highlightText, keywordsForField, EMPTY_HIGHLIGHT_TERMS, type HighlightTerms } from './keyword-highlight';
+import { extractHighlightTerms, highlightEventRowLine, renderThemeEventRowLine, highlightText, keywordsForField, EMPTY_HIGHLIGHT_TERMS, type HighlightTerms } from './keyword-highlight';
 import { buildEventRowLine } from './event-row-line';
 
 interface SearchResult {
@@ -156,6 +154,8 @@ interface SearchResultsProps {
   // Pagination for tabular views
   currentPage?: number;
   pageSize?: number;
+  /** Global 0-based offset of `results[0]` when the table holds one server-fetched page. */
+  resultsOffset?: number;
   onPageChange?: (page: number) => void;
   /** NAN-5701: load `count` rows as one page (aggregate views that render every row). */
   onLoadAllRows?: (count: number) => void;
@@ -225,8 +225,12 @@ function escapeCSV(value: string): string {
   return csvCell(value);
 }
 
-// Export results to CSV
-function exportToCSV(results: SearchResult[], isAggregate: boolean) {
+// Export results to CSV (merges any hydrated full log fields when available)
+function exportToCSV(
+  results: SearchResult[],
+  isAggregate: boolean,
+  fullLogData?: Map<string, Record<string, unknown>>,
+) {
   if (results.length === 0) return;
 
   // Flatten all results
@@ -237,7 +241,9 @@ function exportToCSV(results: SearchResult[], isAggregate: boolean) {
       base['timestamp'] = r.timestamp instanceof Date ? r.timestamp.toISOString() : String(r.timestamp);
       base['source'] = r.source;
     }
-    const flattened = r.fields ? flattenForCSV(r.fields) : {};
+    const hydrated = !isAggregate ? fullLogData?.get(r.id) : undefined;
+    const mergedFields = hydrated ? { ...r.fields, ...hydrated } : r.fields;
+    const flattened = mergedFields ? flattenForCSV(mergedFields) : {};
     return { ...base, ...flattened };
   });
 
@@ -663,6 +669,15 @@ export function FieldValueMenu({
             },
           });
         }
+        actions.push({
+          label: 'Check prevalence',
+          icon: <ChartColumn className="w-4 h-4" />,
+          onClick: () => {
+            if (onSetQuery) {
+              onSetQuery(buildPrevalenceQuery(fieldName, stringValue));
+            }
+          },
+        });
         break;
 
       case 'url':
@@ -767,7 +782,7 @@ export function FieldValueMenu({
           </DropdownMenuItem>
         )}
         <DropdownMenuItem
-          onClick={() => navigator.clipboard.writeText(stringValue)}
+          onClick={() => { void copyText(stringValue); }}
           className="gap-1.5 px-2 py-1 text-[12px]"
         >
           <Copy className="w-[13px] h-[13px]" />
@@ -900,6 +915,7 @@ export function SearchResults({
   onDrilldown,
   currentPage,
   pageSize,
+  resultsOffset,
   onPageChange,
   onLoadAllRows,
   onPageSizeChange,
@@ -963,17 +979,16 @@ export function SearchResults({
     effectiveDisplayType === 'trace' ||
     effectiveDisplayType === 'metric';
 
-  // ── Detail view mode (panel vs inline) ─────────────────────────────────
+  // ── Detail view mode (inline default, panel secondary) ────────────────
   const isMobile = useIsMobile();
   const [detailViewModeRaw, setDetailViewModeRaw] = React.useState<DetailViewMode>(getDetailViewMode);
   // Force inline mode on mobile — side panel doesn't fit
   const detailViewMode = isMobile ? 'inline' : detailViewModeRaw;
-  const toggleDetailViewMode = React.useCallback(() => {
-    setDetailViewModeRaw(prev => {
-      const next = prev === 'panel' ? 'inline' : 'panel';
+  const setDetailViewMode = React.useCallback((next: DetailViewMode) => {
+    setDetailViewModeRaw(next);
+    try {
       localStorage.setItem(DETAIL_VIEW_MODE_KEY, next);
-      return next;
-    });
+    } catch {}
     // Clear inspector selection when switching modes
     setSelectedEvent(null);
   }, []);
@@ -1058,35 +1073,6 @@ export function SearchResults({
     setSharedLoadingLogs(new Set());
   }, [results, selectedEvent]);
 
-  // Enrichment visibility preferences - persisted to localStorage
-  const [hiddenEnrichments, setHiddenEnrichments] = React.useState<Set<string>>(() => {
-    try {
-      const saved = localStorage.getItem('nanosiem-hidden-enrichments');
-      if (saved) {
-        return new Set(JSON.parse(saved));
-      }
-    } catch {}
-    // Default: hide lookup tables and metadata
-    return new Set(['lookup', 'metadata']);
-  });
-
-  // Save to localStorage when changed
-  React.useEffect(() => {
-    localStorage.setItem('nanosiem-hidden-enrichments', JSON.stringify([...hiddenEnrichments]));
-  }, [hiddenEnrichments]);
-
-  const toggleEnrichmentCategory = (category: string) => {
-    setHiddenEnrichments(prev => {
-      const next = new Set(prev);
-      if (next.has(category)) {
-        next.delete(category);
-      } else {
-        next.add(category);
-      }
-      return next;
-    });
-  };
-
   const [expandAllCells, setExpandAllCells] = React.useState(true);
 
   // Extract entities for bulk add (schema-aware: OCSF dotted columns included)
@@ -1168,87 +1154,44 @@ title="These results were saved from an earlier run. Click to run the search aga
                 </Tooltip>
               </TooltipProvider>
             )}
-            {/* Panel/Inline toggle - hidden on mobile (forced to inline) */}
+            {/* Inline (default) / Panel (secondary) toggle - hidden on mobile (forced to inline) */}
             {effectiveDisplayType === 'events' && !isMobile && (
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={toggleDetailViewMode}
-                      className={`h-7 px-2 gap-1.5 text-muted-foreground hover:text-primary hover:bg-accent`}
-                    >
-                      {detailViewMode === 'panel' ? (
-                        <PanelRight className="w-3.5 h-3.5" />
-                      ) : (
-                        <Rows3 className="w-3.5 h-3.5" />
-                      )}
-                      <span className="text-xs">{detailViewMode === 'panel' ? 'Panel' : 'Inline'}</span>
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom" className="bg-card border-border text-xs">
-                    <p>Switch to {detailViewMode === 'panel' ? 'inline expand' : 'side panel'} view</p>
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-            )}
-            {effectiveDisplayType === 'events' && (
-              <Popover>
-                <PopoverTrigger asChild>
-                  <button
-                    className="py-1 px-2 inline-flex items-center gap-1.5 rounded-sm text-[10px] font-medium cursor-pointer transition-colors text-primary bg-primary/8 hover:bg-primary/14 normal-case tracking-normal"
-                  >
-                    <Filter className="w-[11px] h-[11px]" />
-                    <span className="hidden md:inline">Enrichments</span>
-                    <span className="rounded-lg text-[9px] px-1 font-bold bg-primary/15 text-primary">
-                      {Object.keys(ENRICHMENT_CATEGORIES).length - hiddenEnrichments.size}
-                    </span>
-                  </button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="w-56 p-2">
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between px-2 py-1">
-                      <span className="text-xs font-medium text-foreground">Show Enrichments</span>
-                      <div className="flex gap-1">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-5 px-1.5 text-[10px]"
-                          onClick={() => setHiddenEnrichments(new Set())}
-                        >
-                          All
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-5 px-1.5 text-[10px]"
-                          onClick={() => setHiddenEnrichments(new Set(Object.keys(ENRICHMENT_CATEGORIES)))}
-                        >
-                          None
-                        </Button>
-                      </div>
-                    </div>
-                    <div className="border-t border-border my-1" />
-                    {(Object.entries(ENRICHMENT_CATEGORIES) as [EnrichmentCategory, { label: string; description: string }][]).map(([key, { label, description }]) => (
-                      <label
-                        key={key}
-                        className="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent cursor-pointer"
-                      >
-                        <Checkbox
-                          checked={!hiddenEnrichments.has(key)}
-                          onCheckedChange={() => toggleEnrichmentCategory(key)}
-                          className="h-3.5 w-3.5"
-                        />
-                        <div className="flex-1 min-w-0">
-                          <div className="text-xs font-medium">{label}</div>
-                          <div className="text-[10px] text-muted-foreground">{description}</div>
-                        </div>
-                      </label>
-                    ))}
-                  </div>
-                </PopoverContent>
-              </Popover>
+              <div
+                role="group"
+                aria-label="Event detail view"
+                className="inline-flex items-center rounded-md border border-border bg-foreground/[0.03] p-0.5 normal-case tracking-normal"
+              >
+                <button
+                  type="button"
+                  onClick={() => setDetailViewMode('inline')}
+                  aria-pressed={detailViewMode === 'inline'}
+                  title="Expand event fields inline"
+                  className={cn(
+                    'inline-flex items-center gap-1 h-[22px] px-2 rounded-sm text-[11px] font-medium transition-colors cursor-pointer',
+                    detailViewMode === 'inline'
+                      ? 'bg-primary/12 text-primary'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <Rows3 className="w-3 h-3" />
+                  <span>Inline</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailViewMode('panel')}
+                  aria-pressed={detailViewMode === 'panel'}
+                  title="Open event fields in side panel"
+                  className={cn(
+                    'inline-flex items-center gap-1 h-[22px] px-2 rounded-sm text-[11px] font-medium transition-colors cursor-pointer',
+                    detailViewMode === 'panel'
+                      ? 'bg-primary/12 text-primary'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <PanelRight className="w-3 h-3" />
+                  <span>Panel</span>
+                </button>
+              </div>
             )}
             {/* Expand all toggle for tabular views with long values */}
             {effectiveDisplayType === 'table' && hasExpandableCells && (
@@ -1281,24 +1224,29 @@ title="These results were saved from an earlier run. Click to run the search aga
                 {results.length}{totalCount > results.length ? ` of ${totalCount}` : ''} {effectiveDisplayType !== 'events' ? 'rows' : 'events'}
               </span>
             )}
-            {results.length > 0 && (
+            {results.length > 0 && (() => {
+              const csvExportLabel =
+                totalCount > results.length
+                  ? `Export ${results.length.toLocaleString()} loaded rows to CSV`
+                  : 'Export to CSV';
+              return (
               <>
                 <TooltipProvider>
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
                         data-testid="export-csv"
-                        aria-label="Export to CSV"
+                        aria-label={csvExportLabel}
                         variant="ghost"
                         size="sm"
-                        onClick={() => exportToCSV(results, isAggregateQuery)}
+                        onClick={() => exportToCSV(results, isAggregateQuery, sharedFullLogData)}
                         className="h-7 w-7 p-0 text-muted-foreground hover:text-primary hover:bg-accent"
                       >
                         <Download className="w-4 h-4" />
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent side="bottom" className="bg-card border-border text-xs">
-                      <p>Export to CSV</p>
+                      <p>{csvExportLabel}</p>
                     </TooltipContent>
                   </Tooltip>
                 </TooltipProvider>
@@ -1324,7 +1272,8 @@ title="These results were saved from an earlier run. Click to run the search aga
                   </TooltipProvider>
                 )}
               </>
-            )}
+              );
+            })()}
           </div>
         </div>
         )}
@@ -1629,7 +1578,7 @@ title="These results were saved from an earlier run. Click to run the search aga
               fieldsCollapsed={fieldsCollapsed}
               fieldsCount={fieldsCount}
               onExpandFields={onExpandFields}
-              onDownload={results.length > 0 ? () => exportToCSV(results, isAggregateQuery) : undefined}
+              onDownload={results.length > 0 ? () => exportToCSV(results, isAggregateQuery, sharedFullLogData) : undefined}
               onAddToQuery={onAddToQuery}
               onSetQuery={onSetQuery}
               notebookActive={notebookActive}
@@ -1642,6 +1591,7 @@ title="These results were saved from an earlier run. Click to run the search aga
               totalCount={totalCount}
               currentPage={currentPage ?? 0}
               pageSize={pageSize ?? 50}
+              resultsOffset={resultsOffset ?? 0}
               onPageChange={onPageChange}
               onPageSizeChange={onPageSizeChange}
               onDrilldown={onDrilldown}
@@ -1657,7 +1607,6 @@ title="These results were saved from an earlier run. Click to run the search aga
               onAddToQuery={onAddToQuery}
               onSetQuery={onSetQuery}
               query={query}
-              hiddenEnrichments={hiddenEnrichments}
               highlightTerms={highlightTerms}
               notebookActive={notebookActive}
               onAddToNotebook={onAddToNotebook}
@@ -1693,7 +1642,6 @@ title="These results were saved from an earlier run. Click to run the search aga
         highlightTerms={highlightTerms}
         notebookActive={notebookActive}
         onAddToNotebook={onAddToNotebook}
-        hiddenEnrichments={hiddenEnrichments}
         eventIndex={selectedEventIndex}
         totalCount={totalCount}
         FieldValueMenu={FieldValueMenu}
@@ -1774,20 +1722,6 @@ export function EmptyState({ hasSearched, isAggregateQuery, histogramHasData, qu
 }
 
 
-// Enrichment category definitions
-const ENRICHMENT_CATEGORIES = {
-  ioc: { label: 'IOC (Threat Intel)', description: 'Threat intelligence indicators' },
-  custom: { label: 'Custom Enrichments', description: 'User-defined enrichments' },
-  prevalence: { label: 'Prevalence', description: 'Prevalence/rarity data' },
-  identity: { label: 'Identity', description: 'Resolved identity from the user registry' },
-  geo: { label: 'Geo/ASN', description: 'Geographic and network info' },
-  lookup: { label: 'Lookup Tables', description: 'Lookup table enrichments' },
-  ext: { label: 'Extended Fields', description: 'Parser-extracted fields (ext JSON)' },
-  metadata: { label: 'Metadata', description: 'System metadata fields' },
-} as const;
-
-type EnrichmentCategory = keyof typeof ENRICHMENT_CATEGORIES;
-
 // Format value for display - handle objects, arrays, etc.
 function formatValue(value: unknown): string {
   if (value === null || value === undefined) return '';
@@ -1810,7 +1744,6 @@ function RawView({
   onAddToQuery,
   onSetQuery,
   query,
-  hiddenEnrichments: _hiddenEnrichments = new Set(),
   highlightTerms = EMPTY_HIGHLIGHT_TERMS,
   notebookActive,
   onAddToNotebook,
@@ -1830,7 +1763,6 @@ function RawView({
   onSetQuery?: (query: string) => void;
   query?: string;
   highlightTerms?: HighlightTerms;
-  hiddenEnrichments?: Set<string>;
   notebookActive?: boolean;
   onAddToNotebook?: (entityType: string, value: string) => void;
   totalCount?: number;
@@ -2019,11 +1951,44 @@ function RawView({
     return () => scrollElement.removeEventListener('scroll', handleScroll);
   }, [hasMore, isSearching, onLoadMore, scrollContainerRef]);
 
+  // Per-event field filter inside the inline expanded Field | Value table
+  const [inlineFieldFilters, setInlineFieldFilters] = useState<Record<string, string>>({});
+  const [copiedEventJsonId, setCopiedEventJsonId] = useState<string | null>(null);
+
+  // Format date & time cleanly into two stacked monospace lines for classic inline view
+  const formatInlineDateTime = (ts: Date) => {
+    const d = ts instanceof Date ? ts : new Date(ts);
+    if (Number.isNaN(d.getTime())) return { date: formatUTCShort(ts), time: '' };
+    const month = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    const yr = String(d.getUTCFullYear()).slice(-2);
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    const ss = String(d.getUTCSeconds()).padStart(2, '0');
+    const ms = String(d.getUTCMilliseconds()).padStart(3, '0');
+    return { date: `${month}/${day}/${yr}`, time: `${hh}:${mm}:${ss}.${ms} UTC` };
+  };
+
+  const severityToneClass = (val: string) => {
+    const low = val.toLowerCase();
+    if (low === 'critical' || low === 'fatal' || low === 'high') return 'text-destructive font-medium';
+    if (low === 'medium' || low === 'warning' || low === 'warn') return 'text-warning font-medium';
+    if (low === 'low') return 'text-fg-2';
+    return 'text-str';
+  };
+
   return (
     <TooltipProvider>
       <div
         ref={listRef}
       >
+        {isInlineMode && results.length > 0 && (
+          <div className="hidden sm:grid sm:grid-cols-[28px_142px_minmax(0,1fr)] text-[11px] font-medium text-muted-foreground bg-card-2/80 border-b border-border select-none">
+            <div className="px-2 py-1.5 text-center">i</div>
+            <div className="px-2 py-1.5">Time</div>
+            <div className="px-2.5 py-1.5">Event</div>
+          </div>
+        )}
         <div
           style={{
             height: `${virtualizer.getTotalSize()}px`,
@@ -2045,7 +2010,9 @@ function RawView({
           return {
             label: chip.label,
             apiField: chip.field,
-            value: chip.value as string | undefined,
+            // NAN-6140: chip values can be arrays/objects (`[object Object]`
+            // via a cast); keep the raw value for filters, format for display.
+            value: chip.value,
             accent: spec.accent,
           };
         });
@@ -2069,8 +2036,12 @@ function RawView({
               data-testid="event-row"
               className={`border-b border-border cursor-pointer transition-colors ${
                 isRowOpen
-                  ? 'border-l-2 border-l-primary'
-                  : 'hover:bg-muted/20'
+                  ? (isInlineMode
+                      ? 'bg-[color-mix(in_srgb,var(--primary)_7%,var(--card-2))] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--primary)_22%,var(--border))]'
+                      : 'border-l-2 border-l-primary')
+                  : (isInlineMode
+                      ? 'hover:bg-[color-mix(in_srgb,var(--primary)_4%,var(--card-2))]'
+                      : 'hover:bg-muted/20')
               }`}
               onMouseEnter={() => handleRowMouseEnter(result.id, result.fields?.id as string, result.timestamp, result.fields?.source_type as string | undefined)}
               onMouseLeave={handleRowMouseLeave}
@@ -2092,19 +2063,42 @@ function RawView({
                 handleRowClick(result, virtualRow.index);
               }}
             >
-            <div className="px-3 py-2">
-                {/* Timestamp row on top — expand chevron + date */}
-                <div className="text-muted-foreground text-[11.5px] font-mono mb-1 flex items-center gap-1">
+            {isInlineMode ? (() => {
+              const dt = formatInlineDateTime(result.timestamp);
+              const isOcsf = schemaFields?.schema === 'ocsf';
+              // Build compact Splunk-classic key = value strip: include class_name & severity alongside key chips
+              const classicSummary: Array<{ label: string; apiField: string; rawValue: unknown; displayValue: string; tone?: string }> = [];
+              const seenSummary = new Set<string>();
+              const pushSummary = (label: string, apiField: string, rawVal: unknown, tone?: string) => {
+                if (rawVal === undefined || rawVal === null || rawVal === '') return;
+                const strVal = formatValue(rawVal);
+                if (!strVal) return;
+                if (seenSummary.has(apiField)) return;
+                seenSummary.add(apiField);
+                classicSummary.push({ label, apiField, rawValue: rawVal, displayValue: strVal, tone });
+              };
+              const srcVal = displayFields?.['metadata.log_source'] ?? displayFields?.source_type;
+              if (srcVal) pushSummary('log_source', isOcsf ? 'metadata.log_source' : 'source_type', srcVal);
+              if (displayFields?.severity) pushSummary('severity', 'severity', displayFields.severity, severityToneClass(String(displayFields.severity)));
+              if (displayFields?.status) pushSummary('status', 'status', displayFields.status);
+              for (const chip of keyChips) {
+                if (chip.value !== undefined && chip.value !== null && chip.value !== '') {
+                  const shortLabel = chip.label === 'metadata.log_source' ? 'log_source' : chip.label;
+                  pushSummary(shortLabel, chip.apiField, chip.value);
+                }
+              }
+              if (displayFields?.class_name) pushSummary('class_name', 'class_name', displayFields.class_name);
+
+              return (
+                <div className="grid grid-cols-[28px_minmax(0,1fr)] sm:grid-cols-[28px_142px_minmax(0,1fr)] items-start">
+                  {/* Col 1: disclosure chevron */}
                   <button
                     type="button"
                     aria-expanded={isRowOpen}
-                    aria-label={isInlineMode
-                      ? (isRowOpen ? 'Collapse event' : 'Expand event')
-                      : 'Open event in inspector'}
-                    className="-ml-0.5 inline-flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                    aria-label={isRowOpen ? 'Collapse event' : 'Expand event'}
+                    className="mt-2 ml-1.5 inline-flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
                     onClick={(e) => {
                       e.stopPropagation();
-                      // Enter/Space were already handled on keydown.
                       if (e.detail === 0 && keyActivatedRef.current) {
                         keyActivatedRef.current = false;
                         return;
@@ -2120,9 +2114,293 @@ function RawView({
                       handleRowClick(result, virtualRow.index);
                     }}
                     onKeyUp={(e) => {
-                      // Space's synthesized click (if any) runs right after keyup;
-                      // clear the flag once it has passed so it can never swallow
-                      // a later assistive-tech click.
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        setTimeout(() => { keyActivatedRef.current = false; }, 0);
+                      }
+                    }}
+                    onBlur={() => { keyActivatedRef.current = false; }}
+                  >
+                    <ChevronRight className={`w-3.5 h-3.5 transition-transform duration-150 ${isRowOpen ? 'rotate-90 text-foreground' : ''}`} />
+                  </button>
+
+                  {/* Col 2: stacked Date + Time (direct nextElementSibling of chevron) */}
+                  <div className="px-2 pt-2 pb-1 sm:py-2 text-[11.5px] font-mono leading-[1.45] text-muted-foreground">
+                    <div className="text-foreground/85">{dt.date}</div>
+                    <div className="text-muted-foreground text-[11px]">{dt.time}</div>
+                  </div>
+
+                  {/* Col 3: Event body, inline key = value strip, and Field | Value expansion */}
+                  <div className="col-span-2 sm:col-span-1 px-2.5 pt-0.5 pb-2.5 sm:py-2 min-w-0">
+                    {(() => {
+                      const displayValue = buildEventRowLine(displayFields, false, isOcsf);
+                      if (!displayValue) return null;
+                      const isMessageExpanded = expandedMessages.has(result.id);
+                      const isLongMessage = displayValue.length > 500;
+                      const shouldTruncate = !isMessageExpanded && isLongMessage;
+                      return (
+                        <div data-row-text className="text-foreground font-mono text-[12px] leading-[1.6] break-words whitespace-pre-wrap cursor-text select-text">
+                          {renderThemeEventRowLine(displayFields, highlightTerms, shouldTruncate ? 500 : Infinity, isOcsf)}
+                          {isLongMessage && (
+                            <button
+                              type="button"
+                              onClick={(e) => { e.stopPropagation(); toggleMessage(result.id); }}
+                              className="ml-1 inline-flex items-center px-1 rounded-sm align-baseline whitespace-nowrap text-muted-foreground hover:text-primary hover:bg-foreground/10 cursor-pointer select-none"
+                              aria-expanded={isMessageExpanded}
+                              aria-label={isMessageExpanded ? 'Collapse message' : 'Expand message'}
+                              title={isMessageExpanded ? 'Collapse' : 'Expand'}
+                            >
+                              {isMessageExpanded ? 'less' : '…'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* Splunk-classic compact key = value strip (always visible below event line) */}
+                    {classicSummary.length > 0 && (
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 mt-1.5 text-[11.5px] font-sans">
+                        {classicSummary.slice(0, 9).map((item) => (
+                          <span key={item.apiField} className="inline-flex items-baseline gap-1">
+                            <span className="text-muted-foreground">{item.label} =</span>
+                            <FieldValueMenu
+                              fieldName={item.apiField}
+                              value={item.rawValue}
+                              displayValue={item.displayValue}
+                              onAddToQuery={onAddToQuery}
+                              onSetQuery={onSetQuery}
+                              query={query}
+                              highlightKeywords={[]}
+                              className={item.tone ?? 'text-str'}
+                              notebookActive={notebookActive}
+                              onAddToNotebook={onAddToNotebook}
+                              eventTimestamp={result.timestamp}
+                            />
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Splunk-classic bordered Field | Value inline expansion table */}
+                    {expandedFields.has(result.id) && (() => {
+                      const isLoadingFullData = loadingLogsSet.has(result.id);
+                      const knownSchemaFields = new Set((schemaFields?.fields ?? []).map((f) => f.name));
+                      const flattenedFields = displayFields ? flattenEventFields(displayFields, isOcsf, '', knownSchemaFields) : [];
+                      const categories = buildFieldCategories(flattenedFields, knownSchemaFields, isOcsf);
+                      const presentKeys = new Set(flattenedFields.map(([fk]) => fk));
+                      const fieldFilter = (inlineFieldFilters[result.id] ?? '').trim().toLowerCase();
+
+                      let totalDisplayFields = 0;
+                      const rows: Array<{
+                        key: string;
+                        value: unknown;
+                        displayValue: string;
+                      }> = [];
+                      for (const cat of categories) {
+                        for (const [k, v] of cat.fields) {
+                          if (Array.isArray(v) && v.length === 0) continue;
+                          totalDisplayFields += 1;
+                          const dv = formatValue(v);
+                          if (
+                            fieldFilter &&
+                            !k.toLowerCase().includes(fieldFilter) &&
+                            !dv.toLowerCase().includes(fieldFilter)
+                          ) {
+                            continue;
+                          }
+                          rows.push({
+                            key: k,
+                            value: v,
+                            displayValue: dv,
+                          });
+                        }
+                      }
+
+                      return (
+                        <div
+                          data-row-text
+                          className="mt-2.5 rounded-lg border border-border-2 bg-card dark:bg-inspector overflow-hidden cursor-auto"
+                        >
+                          {/* Action/filter toolbar */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-card-2/80 border-b border-border text-[11px]">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-muted-foreground font-medium">
+                                {rows.length}{fieldFilter ? ` / ${totalDisplayFields}` : ''} fields
+                              </span>
+                              <input
+                                type="text"
+                                value={inlineFieldFilters[result.id] ?? ''}
+                                onChange={(e) =>
+                                  setInlineFieldFilters((prev) => ({ ...prev, [result.id]: e.target.value }))
+                                }
+                                placeholder="Filter fields..."
+                                aria-label="Filter expanded fields"
+                                className="h-5 w-36 sm:w-48 rounded-sm border border-input-border bg-input px-1.5 text-[11px] text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:ring-1 focus:ring-primary"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void copyText(JSON.stringify(displayFields ?? {}, null, 2)).then((ok) => {
+                                  if (ok) {
+                                    setCopiedEventJsonId(result.id);
+                                    setTimeout(() => setCopiedEventJsonId((prev) => (prev === result.id ? null : prev)), 1500);
+                                  }
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[11px] text-muted-foreground hover:text-foreground hover:bg-foreground/10 transition-colors"
+                              title="Copy event JSON"
+                            >
+                              {copiedEventJsonId === result.id ? (
+                                <>
+                                  <Check className="w-3 h-3 text-success" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy JSON</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+
+                          {isLoadingFullData && !fullData ? (
+                            <div className="flex items-center gap-2 px-3 py-2.5 text-xs text-muted-foreground">
+                              <div className="w-3 h-3 border-2 border-muted-foreground/30 border-t-muted-foreground rounded-full animate-spin" />
+                              Loading fields...
+                            </div>
+                          ) : (
+                            <>
+                              {isLoadingFullData && (
+                                <div className="flex items-center gap-2 px-3 py-1.5 text-xs text-muted-foreground border-b border-border/50">
+                                  <div className="w-3 h-3 border-2 border-muted-foreground/30 border-t-muted-foreground rounded-full animate-spin" />
+                                  Loading remaining fields...
+                                </div>
+                              )}
+                              {/* Field | Value column headers */}
+                              <div className="hidden md:grid md:grid-cols-[240px_minmax(0,1fr)] text-[11px] font-medium text-muted-foreground px-2.5 py-1.5 border-b border-border/80 bg-panel">
+                                <span>Field</span>
+                                <span>Value</span>
+                              </div>
+                              {rows.length === 0 ? (
+                                <div className="px-3 py-2 text-xs text-muted-foreground">
+                                  No fields matching "{inlineFieldFilters[result.id]}"
+                                </div>
+                              ) : (
+                                <div className="divide-y divide-border/45">
+                                  {rows.map((row) => {
+                                    const detailKey = `${result.id}:${row.key}`;
+                                    const isValueExpanded = expandedDetailValues.has(detailKey);
+                                    const shouldTruncate = !isValueExpanded && row.displayValue.length > 220;
+                                    const truncatedValue = shouldTruncate
+                                      ? row.displayValue.substring(0, 220)
+                                      : row.displayValue;
+                                    const { namespace, leaf } = splitFieldKey(row.key);
+                                    return (
+                                      <div
+                                        key={row.key}
+                                        className="group/irow hover:bg-[color-mix(in_srgb,var(--primary)_6%,transparent)] px-2.5 py-1 grid grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)] gap-0.5 md:gap-2 items-baseline text-[12px]"
+                                      >
+                                        <div className="flex items-start gap-1 text-foreground/90 min-w-0 pr-2">
+                                          <span className="break-all leading-snug" title={row.key}>
+                                            {namespace ? (
+                                              <>
+                                                <span className="text-muted-foreground/75">{namespace}</span>
+                                                <span>{leaf}</span>
+                                              </>
+                                            ) : (
+                                              leaf
+                                            )}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void copyText(row.displayValue).then((ok) => {
+                                                if (ok) {
+                                                  setCopiedInlineField(detailKey);
+                                                  setTimeout(() => setCopiedInlineField((prev) => (prev === detailKey ? null : prev)), 1500);
+                                                }
+                                              });
+                                            }}
+                                            className="opacity-0 group-hover/irow:opacity-100 transition-opacity flex-shrink-0 mt-0.5"
+                                            title="Copy value"
+                                          >
+                                            {copiedInlineField === detailKey ? (
+                                              <Check className="w-3 h-3 text-success" />
+                                            ) : (
+                                              <Copy className="w-3 h-3 text-muted-foreground hover:text-foreground" />
+                                            )}
+                                          </button>
+                                        </div>
+                                        <div className="min-w-0 font-mono text-[12px] break-all whitespace-pre-wrap">
+                                          <FieldValueMenu
+                                            fieldName={row.key}
+                                            value={row.value}
+                                            displayValue={truncatedValue}
+                                            onAddToQuery={onAddToQuery}
+                                            onSetQuery={onSetQuery}
+                                            query={query}
+                                            highlightKeywords={keywordsForField(highlightTerms, row.key, presentKeys)}
+                                            className="text-str"
+                                            notebookActive={notebookActive}
+                                            onAddToNotebook={onAddToNotebook}
+                                            eventTimestamp={result.timestamp}
+                                          />
+                                          {shouldTruncate && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setExpandedDetailValues((prev) => new Set(prev).add(detailKey));
+                                              }}
+                                              className="ml-1 inline-flex items-center px-1 rounded-sm align-baseline whitespace-nowrap text-muted-foreground hover:text-primary hover:bg-foreground/10 cursor-pointer"
+                                              title="Show full value"
+                                            >
+                                              …
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+              );
+            })() : (
+            <div className="px-3 py-2">
+                {/* Timestamp row on top — expand chevron + date */}
+                <div className="text-muted-foreground text-[11.5px] font-mono mb-1 flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-expanded={isRowOpen}
+                    aria-label="Open event in inspector"
+                    className="-ml-0.5 inline-flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (e.detail === 0 && keyActivatedRef.current) {
+                        keyActivatedRef.current = false;
+                        return;
+                      }
+                      handleRowClick(result, virtualRow.index);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter' && e.key !== ' ') return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (e.repeat) return;
+                      keyActivatedRef.current = true;
+                      handleRowClick(result, virtualRow.index);
+                    }}
+                    onKeyUp={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         setTimeout(() => { keyActivatedRef.current = false; }, 0);
                       }
@@ -2135,8 +2413,6 @@ function RawView({
                 </div>
                 {/* Event body below */}
                 {(() => {
-                  // Every source renders the same JSON line; `message` is a
-                  // normal key inside it, never promoted to the row (NAN-3010).
                   const displayValue = buildEventRowLine(displayFields, false, schemaFields?.schema === 'ocsf');
                   if (!displayValue) return null;
                   const isMessageExpanded = expandedMessages.has(result.id);
@@ -2148,7 +2424,6 @@ function RawView({
                   const hasTerms = highlightTerms.free.length > 0 || highlightTerms.scoped.length > 0;
                   return (
                     <div data-row-text className="text-foreground font-mono text-[12px] leading-[1.55] break-words whitespace-pre-wrap cursor-text select-text">
-                      {/* NAN-5328: keys are never marked; a field=value term marks only its own field's value. */}
                       {hasTerms
                         ? highlightEventRowLine(displayFields, highlightTerms, shouldTruncate ? 500 : Infinity, schemaFields?.schema === 'ocsf')
                         : messageDisplayValue}
@@ -2167,12 +2442,12 @@ function RawView({
                     </div>
                   );
                 })()}
-                {/* Key fields summary row (profile-aware) - hidden when inline-expanded */}
-                {hasKeyFields && !(isInlineMode && expandedFields.has(result.id)) && (() => {
+                {/* Key fields summary row (profile-aware) */}
+                {hasKeyFields && (() => {
                   return (
                     <div className="flex flex-wrap gap-1 mt-3 font-mono text-[10.5px]">
                       {keyChips.map(({ label: field, apiField, value, accent }) => {
-                        if (!value) return null;
+                        if (!value || formatValue(value) === '') return null;
                         return (
                           <span
                             key={field}
@@ -2195,7 +2470,7 @@ function RawView({
                               <FieldValueMenu
                                 fieldName={apiField}
                                 value={value}
-                                displayValue={value}
+                                displayValue={formatValue(value)}
                                 onAddToQuery={onAddToQuery}
                                 onSetQuery={onSetQuery}
                                 query={query}
@@ -2212,125 +2487,8 @@ function RawView({
                     </div>
                   );
                 })()}
-                {/* Inline expanded fields table */}
-                {isInlineMode && expandedFields.has(result.id) && (() => {
-                  const isLoadingFullData = loadingLogsSet.has(result.id);
-                  const isOcsf = schemaFields?.schema === 'ocsf';
-                  const knownSchemaFields = new Set((schemaFields?.fields ?? []).map((f) => f.name));
-                  let flattenedFields = displayFields ? flattenEventFields(displayFields, isOcsf, '', knownSchemaFields) : [];
-                  if (_hiddenEnrichments.size > 0) {
-                    flattenedFields = flattenedFields.filter(([k]) => !isFieldHidden(k, _hiddenEnrichments));
-                  }
-                  // Same grouped categories / colors / tooltips as the Event Inspector.
-                  const categories = buildFieldCategories(flattenedFields, knownSchemaFields, isOcsf);
-                  const presentKeys = new Set(flattenedFields.map(([fk]) => fk));
-                  return (
-                    <div data-row-text className="mt-3 pt-3 border-t border-border/30 -mx-3 px-3 md:mx-0 md:px-0 cursor-auto">
-                      {isLoadingFullData && !fullData ? (
-                        <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-                          <div className="w-3 h-3 border-2 border-muted-foreground/30 border-t-muted-foreground rounded-full animate-spin" />
-                          Loading fields...
-                        </div>
-                      ) : flattenedFields.length > 0 ? (
-                      <>
-                      {isLoadingFullData && (
-                        <div className="flex items-center gap-2 pb-2 text-xs text-muted-foreground">
-                          <div className="w-3 h-3 border-2 border-muted-foreground/30 border-t-muted-foreground rounded-full animate-spin" />
-                          Loading remaining fields...
-                        </div>
-                      )}
-                      <div className="space-y-2">
-                        {categories.map(category => (
-                          <div key={category.label}>
-                            {/* Category header — same labels/colors/tooltips as the inspector */}
-                            <div className="py-1">
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span className={`text-[10px] font-semibold uppercase tracking-wider cursor-default ${category.color}`}>
-                                    {category.label}
-                                    <span className="text-muted-foreground ml-1">({category.fields.length})</span>
-                                  </span>
-                                </TooltipTrigger>
-                                <TooltipContent side="right" className="text-xs max-w-60">
-                                  {category.tooltip}
-                                </TooltipContent>
-                              </Tooltip>
-                            </div>
-                            <div className="text-xs font-mono">
-                              {category.fields
-                                .filter(([, v]) => !(Array.isArray(v) && v.length === 0))
-                                .map(([k, v]) => {
-                                  const dv = formatValue(v);
-                                  const detailKey = `${result.id}:${k}`;
-                                  const isValueExpanded = expandedDetailValues.has(detailKey);
-                                  const shouldTruncate = !isValueExpanded && dv.length > 200;
-                                  const truncatedValue = shouldTruncate ? dv.substring(0, 200) : dv;
-                                  const { namespace, leaf } = splitFieldKey(k);
-                                  return (
-                                    <div key={k} className="group/irow hover:bg-muted/20 py-1 flex flex-col gap-0.5 md:flex-row md:items-start md:gap-3">
-                                      {/* Key: capped column so the value keeps room (the wide
-                                          card has space for side-by-side). Full name always
-                                          visible — wraps instead of truncating — with the OCSF
-                                          namespace de-emphasized so the leaf reads clearly. */}
-                                      <div className="flex items-start gap-1 text-muted-foreground min-w-0 md:w-64 md:shrink-0">
-                                        <span className="break-all leading-tight" title={k}>
-                                          {namespace ? <><span className="opacity-50">{namespace}</span>{leaf}</> : leaf}
-                                        </span>
-                                        <button
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            navigator.clipboard.writeText(dv);
-                                            setCopiedInlineField(detailKey);
-                                            setTimeout(() => setCopiedInlineField(null), 1500);
-                                          }}
-                                          className="opacity-0 group-hover/irow:opacity-100 transition-opacity flex-shrink-0 mt-px"
-                                          title="Copy value"
-                                        >
-                                          {copiedInlineField === detailKey ? (
-                                            <Check className="w-3 h-3 text-green-400" />
-                                          ) : (
-                                            <Copy className="w-3 h-3 text-muted-foreground hover:text-foreground" />
-                                          )}
-                                        </button>
-                                      </div>
-                                      {/* Value: takes the rest of the row beside the key (stacks
-                                          under it only on a narrow/mobile card). */}
-                                      <div className="min-w-0 flex-1 break-all whitespace-pre-wrap pl-3 md:pl-0">
-                                        <FieldValueMenu
-                                          fieldName={k}
-                                          value={v}
-                                          displayValue={truncatedValue}
-                                          onAddToQuery={onAddToQuery}
-                                          onSetQuery={onSetQuery}
-                                          query={query}
-                                          highlightKeywords={keywordsForField(highlightTerms, k, presentKeys)}
-                                          className="text-str"
-                                          notebookActive={notebookActive}
-                                          onAddToNotebook={onAddToNotebook}
-                                          eventTimestamp={result.timestamp}
-                                        />
-                                        {shouldTruncate && (
-                                          <button
-                                            onClick={(e) => { e.stopPropagation(); setExpandedDetailValues(prev => new Set(prev).add(detailKey)); }}
-                                            className="ml-1 inline-flex items-center px-1 rounded-sm align-baseline whitespace-nowrap text-muted-foreground hover:text-primary hover:bg-foreground/10 cursor-pointer"
-                                            title="Show full value"
-                                          >
-                                            …
-                                          </button>
-                                        )}
-                                      </div>
-                                    </div>
-                                  );
-                                })}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                      </>) : null}
-                    </div>
-                  );
-                })()}
             </div>
+            )}
           </div>
           </div>
         );

@@ -204,9 +204,15 @@ fn is_fence_exempt(method: &Method, path: &str) -> bool {
     // audit; no PG-to-CH pointer), like the backup status above. Its sibling
     // `GET .../gate-config` is a safe method. Like the Vector config delivery
     // GETs (NAN-1931), these internal routes then never touch the fence.
+    // Automated ClickHouse -> nanostore cutover backfill handoff: authenticated
+    // by X-Nano-Internal-Token before parsing or touching PostgreSQL, so an
+    // unauthenticated POST must cost zero fence DB round-trips. Writes only
+    // PG-only `storage_migration_jobs` bookkeeping (no PG-to-CH pointer).
     is_safe_method(method)
         || is_authentication_lifecycle(method, path)
         || (*method == Method::POST && path == "/api/internal/backup-status")
+        || (*method == Method::POST && path == "/api/internal/storage-migration/start")
+        || (*method == Method::POST && path == "/api/internal/storage-migration/pause")
         || (*method == Method::POST && path == AGENTLANE_GATE_STATUS_PATH)
 }
 
@@ -312,6 +318,28 @@ mod tests {
     }
 
     #[test]
+    fn storage_migration_internal_start_bypasses_the_fence_exactly() {
+        assert!(is_fence_exempt(
+            &Method::POST,
+            "/api/internal/storage-migration/start"
+        ));
+        assert!(is_fence_exempt(
+            &Method::POST,
+            "/api/internal/storage-migration/pause"
+        ));
+        for (method, path) in [
+            (Method::PUT, "/api/internal/storage-migration/start"),
+            (Method::DELETE, "/api/internal/storage-migration/start"),
+            (Method::POST, "/api/internal/storage-migration/start/x"),
+            (Method::POST, "/api/internal/storage-migration/pause/x"),
+            (Method::PUT, "/api/internal/storage-migration/pause"),
+            (Method::POST, "/api/admin/storage-migration/start"),
+        ] {
+            assert!(!is_fence_exempt(&method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
     fn agentlane_gate_heartbeat_bypasses_the_fence_exactly() {
         assert!(is_fence_exempt(&Method::POST, "/api/internal/agentlane/gate-status"));
         assert!(is_fence_exempt(&Method::GET, "/api/internal/agentlane/gate-config"));
@@ -346,6 +374,10 @@ mod tests {
         let fence = BackupMutationFence::new(check_pool, "postgres://unused@127.0.0.1:1/unused");
         let app = Router::new()
             .route(AGENTLANE_GATE_STATUS_PATH, post(|| async { axum::http::StatusCode::UNAUTHORIZED }))
+            .route(
+                "/api/internal/storage-migration/start",
+                post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            )
             .route("/api/rules", post(|| async { axum::http::StatusCode::OK }))
             .layer(axum::middleware::from_fn_with_state(fence, backup_mutation_fence));
         let call = |uri: &'static str| {
@@ -358,6 +390,10 @@ mod tests {
             }
         };
         assert_eq!(call(AGENTLANE_GATE_STATUS_PATH).await, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call("/api/internal/storage-migration/start").await,
+            axum::http::StatusCode::UNAUTHORIZED
+        );
         // Control: a fenced mutation does reach the (unreachable) database.
         assert_eq!(call("/api/rules").await, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }

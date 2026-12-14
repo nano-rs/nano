@@ -1,0 +1,24 @@
+{
+  "id": "16_csv_firewall_traffic",
+  "vendor": "PerimeterFW",
+  "source_hint": "perimeter_csv_blind",
+  "description": "Headerless positional CSV firewall traffic logs (timestamp, src_ip, src_port, dst_ip, dst_port, proto, action, bytes_out, bytes_in, rule_name).",
+  "semantic_assertions": {
+    "expected_classes": [4001],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.55,
+    "min_coverage_live": 0.65,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "2026-11-30T21:35:01Z,10.30.1.12,51200,93.184.216.34,443,TCP,allow,1540,12480,allow-https-out",
+    "2026-11-30T21:35:02Z,198.51.100.77,44812,10.30.1.5,22,TCP,deny,64,0,block-ext-ssh",
+    "2026-11-30T21:35:03Z,10.30.2.19,59011,1.1.1.1,53,UDP,allow,88,210,allow-dns",
+    "2026-11-30T21:35:04Z,192.0.2.66,53120,10.30.1.8,3389,TCP,deny,60,0,drop-rdp-in",
+    "2026-11-30T21:35:05Z,10.30.3.22,48210,203.0.113.18,8443,TCP,allow,3120,9420,allow-partner-api",
+    "2026-11-30T21:35:06Z,10.30.4.41,61004,198.51.100.99,4444,TCP,drop,120,0,block-c2-egress"
+  ]
+}

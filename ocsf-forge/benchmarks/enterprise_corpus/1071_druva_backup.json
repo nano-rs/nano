@@ -1,0 +1,26 @@
+{
+  "id": "druva_backup",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Druva Backup",
+  "description": "Google SecOps [DRUVA_BACKUP] (JSON) — Druva inSync / Phoenix Cloud Backup Events API JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    1001,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventID\":6610200,\"timeStamp\":\"2026-11-15T18:00:05Z\",\"eventType\":\"Backup\",\"category\":\"DataProtection\",\"severity\":\"Info\",\"profileName\":\"Executive_Laptops\",\"inSyncUserName\":\"Alex Morgan\",\"inSyncUserEmail\":\"a.morgan@corp.example\",\"clientOS\":\"Windows 11\",\"ip\":\"192.0.2.27\",\"initiator\":\"a.morgan@corp.example\",\"eventState\":\"Completed\",\"details\":\"Incremental snapshot completed (482 MB)\"}",
+    "{\"eventID\":6610201,\"timeStamp\":\"2026-11-16T18:12:18Z\",\"eventType\":\"Restore\",\"category\":\"DataProtection\",\"severity\":\"Warning\",\"profileName\":\"Finance_Endpoints\",\"inSyncUserName\":\"Bina Patel\",\"inSyncUserEmail\":\"b.patel@corp.example\",\"clientOS\":\"Windows 11\",\"ip\":\"192.0.2.48\",\"initiator\":\"b.patel@corp.example\",\"eventState\":\"Completed\",\"details\":\"Admin initiated full folder restore to alternate device\"}",
+    "{\"eventID\":6610202,\"timeStamp\":\"2026-11-17T18:24:31Z\",\"eventType\":\"AdminLogin\",\"category\":\"Access\",\"severity\":\"Info\",\"profileName\":\"GlobalAdmin\",\"inSyncUserName\":\"Carlos Rivera\",\"inSyncUserEmail\":\"c.rivera@corp.example\",\"clientOS\":\"Web\",\"ip\":\"192.0.2.63\",\"initiator\":\"c.rivera@corp.example\",\"eventState\":\"Success\",\"details\":\"Administrator authenticated via Okta SAML\"}",
+    "{\"eventID\":6610203,\"timeStamp\":\"2026-11-18T18:36:44Z\",\"eventType\":\"LegalHold\",\"category\":\"Governance\",\"severity\":\"Info\",\"profileName\":\"Legal_Hold_2026\",\"inSyncUserName\":\"Dana Kim\",\"inSyncUserEmail\":\"d.kim@corp.example\",\"clientOS\":\"macOS 15\",\"ip\":\"192.0.2.77\",\"initiator\":\"d.kim@corp.example\",\"eventState\":\"Enabled\",\"details\":\"Placed custodian mailbox and OneDrive on legal hold\"}",
+    "{\"eventID\":6610204,\"timeStamp\":\"2026-11-19T18:48:57Z\",\"eventType\":\"UnusualDataActivity\",\"category\":\"Security\",\"severity\":\"Critical\",\"profileName\":\"Servers_Prod\",\"inSyncUserName\":\"Elena Vance\",\"inSyncUserEmail\":\"e.vance@corp.example\",\"clientOS\":\"Linux\",\"ip\":\"192.0.2.91\",\"initiator\":\"e.vance@corp.example\",\"eventState\":\"Alert\",\"details\":\"Anomalous mass file encryption ratio detected in backup delta\"}",
+    "{\"eventID\":6610205,\"timeStamp\":\"2026-11-15T18:01:11Z\",\"eventType\":\"PolicyModified\",\"category\":\"Admin\",\"severity\":\"Warning\",\"profileName\":\"Backup_Retention\",\"inSyncUserName\":\"Femi Okonkwo\",\"inSyncUserEmail\":\"f.okonkwo@corp.example\",\"clientOS\":\"Web\",\"ip\":\"192.0.2.104\",\"initiator\":\"f.okonkwo@corp.example\",\"eventState\":\"Success\",\"details\":\"Updated snapshot retention window to 90 days\"}",
+    "{\"eventID\":6610206,\"timeStamp\":\"2026-11-16T18:13:24Z\",\"eventType\":\"AdminLoginFailed\",\"category\":\"Access\",\"severity\":\"Warning\",\"profileName\":\"GlobalAdmin\",\"inSyncUserName\":\"Grace Chen\",\"inSyncUserEmail\":\"g.chen@corp.example\",\"clientOS\":\"Web\",\"ip\":\"192.0.2.118\",\"initiator\":\"g.chen@corp.example\",\"eventState\":\"Failure\",\"details\":\"Invalid MFA code entered at Druva console\"}"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "checkpoint_r81_log_exporter_kv",
+  "category": "firewalls_ngfw",
+  "vendor": "Checkpoint R81 Log",
+  "description": "Enterprise firewalls ngfw telemetry (KV) for Checkpoint R81 Log [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01Z cp-gw-01 CheckPoint 22410 - [action:\"Accept\"; flags:\"393216\"; ifdir:\"inbound\"; ifname:\"eth1\"; loguid:\"{0x67487d09,0x1,0x1014000a,0xc0000001}\"; origin:\"10.20.0.1\"; originsicname:\"CN=cp-gw-01,O=mgmt.example.com\"; sequencenum:\"101\"; time:\"1795875721\"; version:\"5\"; dst:\"198.51.100.44\"; inzone:\"Internal\"; layer_name:\"Network\"; match_id:\"14\"; outzone:\"External\"; product:\"VPN-1 & FireWall-1\"; proto:\"6\"; rule_name:\"Allow HTTPS Outbound\"; s_port:\"51422\"; service:\"443\"; service_id:\"https\"; src:\"10.20.1.15\"; user:\"alice\";]",
+    "<132>1 2026-11-28T14:22:05Z cp-gw-01 CheckPoint 22410 - [action:\"Drop\"; flags:\"393216\"; ifdir:\"inbound\"; ifname:\"eth0\"; loguid:\"{0x67487d0d,0x2,0x1014000a,0xc0000001}\"; origin:\"10.20.0.1\"; originsicname:\"CN=cp-gw-01,O=mgmt.example.com\"; sequencenum:\"102\"; time:\"1795875725\"; version:\"5\"; dst:\"198.51.100.10\"; inzone:\"External\"; layer_name:\"Network\"; match_id:\"99\"; outzone:\"DMZ\"; product:\"VPN-1 & FireWall-1\"; proto:\"6\"; rule_name:\"Cleanup Drop\"; s_port:\"44100\"; service:\"22\"; service_id:\"ssh\"; src:\"203.0.113.77\";]",
+    "<134>1 2026-11-28T14:22:10Z cp-gw-01 CheckPoint 22410 - [action:\"Accept\"; flags:\"393216\"; ifdir:\"inbound\"; ifname:\"eth1\"; loguid:\"{0x67487d12,0x3,0x1014000a,0xc0000001}\"; origin:\"10.20.0.1\"; originsicname:\"CN=cp-gw-01,O=mgmt.example.com\"; sequencenum:\"103\"; time:\"1795875730\"; version:\"5\"; dst:\"192.0.2.53\"; inzone:\"Internal\"; layer_name:\"Network\"; match_id:\"5\"; outzone:\"External\"; product:\"VPN-1 & FireWall-1\"; proto:\"17\"; rule_name:\"Allow DNS\"; s_port:\"53011\"; service:\"53\"; service_id:\"domain-udp\"; src:\"10.20.1.18\"; user:\"charlie\";]",
+    "<132>1 2026-11-28T14:22:15Z cp-gw-02 CheckPoint 22411 - [action:\"Reject\"; flags:\"393216\"; ifdir:\"inbound\"; ifname:\"eth2\"; loguid:\"{0x67487d17,0x4,0x1014000b,0xc0000001}\"; origin:\"10.20.0.2\"; originsicname:\"CN=cp-gw-02,O=mgmt.example.com\"; sequencenum:\"104\"; time:\"1795875735\"; version:\"5\"; dst:\"10.20.9.5\"; inzone:\"Internal\"; layer_name:\"East-West\"; match_id:\"42\"; outzone:\"Database\"; product:\"VPN-1 & FireWall-1\"; proto:\"6\"; rule_name:\"Deny Lateral SMB\"; s_port:\"49880\"; service:\"445\"; service_id:\"microsoft-ds\"; src:\"10.20.5.33\"; user:\"diana\";]",
+    "<134>1 2026-11-28T14:22:20Z cp-gw-02 CheckPoint 22411 - [action:\"Accept\"; flags:\"393216\"; ifdir:\"inbound\"; ifname:\"eth1\"; loguid:\"{0x67487d1c,0x5,0x1014000b,0xc0000001}\"; origin:\"10.20.0.2\"; originsicname:\"CN=cp-gw-02,O=mgmt.example.com\"; sequencenum:\"105\"; time:\"1795875740\"; version:\"5\"; dst:\"198.51.100.88\"; inzone:\"Internal\"; layer_name:\"Network\"; match_id:\"14\"; outzone:\"External\"; product:\"VPN-1 & FireWall-1\"; proto:\"6\"; rule_name:\"Allow CI HTTPS\"; s_port:\"55210\"; service:\"8443\"; service_id:\"https-alt\"; src:\"10.20.1.25\"; user:\"bob\";]",
+    "<132>1 2026-11-28T14:22:25Z cp-gw-01 CheckPoint 22410 - [action:\"Prevent\"; flags:\"393216\"; ifdir:\"inbound\"; ifname:\"eth0\"; loguid:\"{0x67487d21,0x6,0x1014000a,0xc0000001}\"; origin:\"10.20.0.1\"; originsicname:\"CN=cp-gw-01,O=mgmt.example.com\"; sequencenum:\"106\"; time:\"1795875745\"; version:\"5\"; dst:\"198.51.100.12\"; inzone:\"External\"; layer_name:\"Threat Prevention\"; match_id:\"3\"; outzone:\"DMZ\"; product:\"IPS\"; proto:\"6\"; rule_name:\"Strict IPS\"; s_port:\"48811\"; service:\"443\"; service_id:\"https\"; src:\"192.0.2.88\";]"
+  ]
+}

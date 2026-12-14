@@ -1,0 +1,26 @@
+{
+  "id": "zeek_smb_files_tsv",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Zeek SMB Files",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (TSV/CSV/Pipe/ELFF) for Zeek SMB Files [wave2]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tfuid\taction\tpath\tname\tsize\tprev_name\ttimes.modified\ttimes.accessed\ttimes.created\ttimes.changed",
+    "#types\ttime\tstring\taddr\tport\taddr\tport\tstring\tenum\tstring\tstring\tcount\tstring\ttime\ttime\ttime\ttime",
+    "1795875721.123456\tCsmb000001\t10.20.1.15\t51422\t10.20.9.5\t445\tFsmb001\tSMB::FILE_OPEN\t\\\\10.20.9.5\\Finance\tQ4_Budget.xlsx\t94208\t-\t1795875700.000000\t1795875721.000000\t1795800000.000000\t1795875700.000000",
+    "1795875725.234567\tCsmb000002\t10.20.5.33\t49880\t10.20.0.10\t445\tFsmb002\tSMB::FILE_OPEN\t\\\\10.20.0.10\\ADMIN$\tpsexesvc.exe\t245760\t-\t1795875725.000000\t1795875725.000000\t1795875725.000000\t1795875725.000000",
+    "1795875730.345678\tCsmb000003\t10.20.1.16\t51499\t10.20.9.5\t445\tFsmb003\tSMB::FILE_WRITE\t\\\\10.20.9.5\\Shared\tpayroll_export.csv\t524288\t-\t1795875730.000000\t1795875730.000000\t1795875730.000000\t1795875730.000000",
+    "1795875735.456789\tCsmb000004\t10.20.2.25\t49102\t10.20.9.5\t445\tFsmb004\tSMB::FILE_RENAME\t\\\\10.20.9.5\\Finance\tQ4_Budget.xlsx.locked\t94208\tQ4_Budget.xlsx\t1795875735.000000\t1795875735.000000\t1795800000.000000\t1795875735.000000",
+    "1795875740.567890\tCsmb000005\t10.20.1.18\t53011\t10.20.0.10\t445\tFsmb005\tSMB::FILE_OPEN\t\\\\10.20.0.10\\SYSVOL\tcorp.example.com\\Policies\\GptTmpl.inf\t4096\t-\t1795800100.000000\t1795875740.000000\t1795800100.000000\t1795800100.000000",
+    "1795875745.678901\tCsmb000006\t10.20.5.33\t49895\t10.20.9.5\t445\tFsmb006\tSMB::FILE_DELETE\t\\\\10.20.9.5\\Backups\tsql_full_20261128.bak\t104857600\t-\t1795875745.000000\t1795875745.000000\t1795800200.000000\t1795875745.000000",
+    "1795875750.789012\tCsmb000007\t10.20.1.40\t55321\t10.20.9.5\t445\tFsmb007\tSMB::FILE_OPEN\t\\\\10.20.9.5\\Legal\tMSA_2026.pdf\t184320\t-\t1795870000.000000\t1795875750.000000\t1795800300.000000\t1795870000.000000"
+  ]
+}

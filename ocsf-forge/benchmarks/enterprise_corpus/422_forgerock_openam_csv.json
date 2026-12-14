@@ -1,0 +1,24 @@
+{
+  "id": "forgerock_openam_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "ForgeRock OpenAM",
+  "description": "Google SecOps [OPENAM] (CSV) — ForgeRock OpenAM authentication.audit.csv log",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "_id,timestamp,eventName,transactionId,userId,realm,result,principal,trackingIds,http_remoteAddress,entries_info_authLevel,entries_info_moduleClass",
+    "evt-am-0001,2026-11-28T14:22:01.142Z,AM-LOGIN-COMPLETED,tx-9001,\"id=alice,ou=user,dc=example,dc=com\",/employees,SUCCESSFUL,alice,tr-1001,198.51.100.44,2,DataStore",
+    "evt-am-0002,2026-11-28T14:22:07.409Z,AM-LOGIN-COMPLETED,tx-9002,\"id=bob,ou=user,dc=example,dc=com\",/employees,FAILED,bob,tr-1002,203.0.113.77,0,DataStore",
+    "evt-am-0003,2026-11-28T14:22:13.812Z,AM-LOGIN-MODULE-COMPLETED,tx-9003,\"id=carol,ou=user,dc=example,dc=com\",/employees,SUCCESSFUL,carol,tr-1003,198.51.100.18,3,OATH",
+    "evt-am-0004,2026-11-28T14:22:19.225Z,AM-LOGOUT,tx-9004,\"id=dave,ou=user,dc=example,dc=com\",/employees,SUCCESSFUL,dave,tr-1004,10.20.2.25,2,Session",
+    "evt-am-0005,2026-11-28T14:22:25.630Z,AM-LOGIN-COMPLETED,tx-9005,\"id=eve,ou=user,dc=example,dc=com\",/admins,FAILED,eve,tr-1005,192.0.2.88,0,LDAP",
+    "evt-am-0006,2026-11-28T14:22:31.014Z,AM-LOGIN-COMPLETED,tx-9006,\"id=frank,ou=user,dc=example,dc=com\",/employees,SUCCESSFUL,frank,tr-1006,198.51.100.61,3,WebAuthn",
+    "evt-am-0007,2026-11-28T14:22:38.918Z,AM-LOGIN-MODULE-COMPLETED,tx-9007,\"id=grace,ou=user,dc=example,dc=com\",/partners,SUCCESSFUL,grace,tr-1007,198.51.100.90,2,SAML2"
+  ]
+}

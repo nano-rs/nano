@@ -1,0 +1,24 @@
+{
+  "id": "aws_ecs_metrics",
+  "category": "gsec_w5_aws",
+  "vendor": "AWS ECS Metrics",
+  "description": "Google SecOps [AWS_ECS_METRICS] (SYSLOG + KV) — AWS ECS container and task telemetry metrics in RFC5424 syslog + KV format",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    5001,
+    1007,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>1 2026-11-12T08:14:22Z ip-10-20-1-15.ec2.internal ecs-metrics 2100 - - account_id=123456789012 aws_region=us-east-1 cluster=prod-ecs-cluster-1 service=checkout-api task_id=8f3c2a1b9e4d0001 container_name=checkout-api-ctr container_id=c4f2a8b1d9e00001 host_ip=10.20.1.15 cpu_utilized=210 cpu_reserved=1024 memory_utilized=384 memory_reserved=2048 network_rx_bytes=1204000 network_tx_bytes=680000 status=RUNNING",
+    "<134>1 2026-11-14T11:37:05Z ip-10-20-2-28.ec2.internal ecs-metrics 2117 - - account_id=123456789012 aws_region=us-west-2 cluster=prod-ecs-cluster-2 service=auth-gateway task_id=8f3c2a1b9e4d0002 container_name=auth-gateway-ctr container_id=c4f2a8b1d9e00002 host_ip=10.20.2.28 cpu_utilized=285 cpu_reserved=1024 memory_utilized=494 memory_reserved=2048 network_rx_bytes=1554000 network_tx_bytes=870000 status=RUNNING",
+    "<134>1 2026-11-15T14:22:41Z ip-10-20-4-42.ec2.internal ecs-metrics 2134 - - account_id=123456789012 aws_region=eu-west-1 cluster=prod-ecs-cluster-1 service=billing-worker task_id=8f3c2a1b9e4d0003 container_name=billing-worker-ctr container_id=c4f2a8b1d9e00003 host_ip=10.20.4.42 cpu_utilized=360 cpu_reserved=1024 memory_utilized=604 memory_reserved=2048 network_rx_bytes=1904000 network_tx_bytes=1060000 status=RUNNING",
+    "<134>1 2026-11-17T16:48:19Z ip-10-20-8-71.ec2.internal ecs-metrics 2151 - - account_id=123456789012 aws_region=us-east-2 cluster=prod-ecs-cluster-2 service=search-indexer task_id=8f3c2a1b9e4d0004 container_name=search-indexer-ctr container_id=c4f2a8b1d9e00004 host_ip=10.20.8.71 cpu_utilized=435 cpu_reserved=1024 memory_utilized=714 memory_reserved=2048 network_rx_bytes=2254000 network_tx_bytes=1250000 status=PENDING",
+    "<134>1 2026-11-19T09:05:33Z ip-172-16-12-19.ec2.internal ecs-metrics 2168 - - account_id=123456789012 aws_region=ap-southeast-1 cluster=prod-ecs-cluster-1 service=notify-dispatcher task_id=8f3c2a1b9e4d0005 container_name=notify-dispatcher-ctr container_id=c4f2a8b1d9e00005 host_ip=172.16.12.19 cpu_utilized=510 cpu_reserved=1024 memory_utilized=824 memory_reserved=2048 network_rx_bytes=2604000 network_tx_bytes=1440000 status=RUNNING",
+    "<134>1 2026-11-21T19:51:12Z ip-172-16-18-64.ec2.internal ecs-metrics 2185 - - account_id=123456789012 aws_region=eu-central-1 cluster=prod-ecs-cluster-2 service=ledger-sync task_id=8f3c2a1b9e4d0006 container_name=ledger-sync-ctr container_id=c4f2a8b1d9e00006 host_ip=172.16.18.64 cpu_utilized=585 cpu_reserved=1024 memory_utilized=934 memory_reserved=2048 network_rx_bytes=2954000 network_tx_bytes=1630000 status=DEACTIVATING",
+    "<134>1 2026-11-24T22:18:47Z ip-10-24-6-103.ec2.internal ecs-metrics 2202 - - account_id=123456789012 aws_region=us-east-1 cluster=prod-ecs-cluster-1 service=fraud-engine task_id=8f3c2a1b9e4d0007 container_name=fraud-engine-ctr container_id=c4f2a8b1d9e00007 host_ip=10.24.6.103 cpu_utilized=660 cpu_reserved=1024 memory_utilized=1044 memory_reserved=2048 network_rx_bytes=3304000 network_tx_bytes=1820000 status=RUNNING"
+  ]
+}

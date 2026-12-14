@@ -1,0 +1,22 @@
+{
+  "id": "imperva_dam_syslog_cef",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Imperva Dam Syslog",
+  "description": "Enterprise db storage backup dataplane ot telemetry (CEF) for Imperva Dam Syslog [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 imp-mx-01 CEF:0|Imperva Inc.|SecureSphere|14.7|DB_AUDIT|Unauthorized Bulk Select|8|rt=2026-11-28T14:22:01Z src=10.20.3.12 spt=48112 dst=10.20.9.20 dpt=5432 duser=pg_analyst cs1=billing_prod cs1Label=Database cs2=SELECT * FROM cardholders cs2Label=Query cn1=125000 cn1Label=ResponseRows act=Alert",
+    "<130>Nov 28 14:22:05 imp-mx-01 CEF:0|Imperva Inc.|SecureSphere|14.7|DB_FIREWALL|SQL Injection Signature|9|rt=2026-11-28T14:22:05Z src=10.20.2.10 spt=51422 dst=10.20.9.21 dpt=1433 duser=app_user cs1=orders_db cs1Label=Database cs2=EXEC xp_cmdshell 'whoami' cs2Label=Query act=Block",
+    "<132>Nov 28 14:22:10 imp-mx-01 CEF:0|Imperva Inc.|SecureSphere|14.7|DB_AUDIT|Privileged User Login Outside Hours|7|rt=2026-11-28T14:22:10Z src=10.20.5.33 spt=49880 dst=10.20.9.20 dpt=1521 duser=SYS cs1=hr_oracle cs1Label=Database cs2=CONNECT SYS AS SYSDBA cs2Label=Query act=Alert",
+    "<132>Nov 28 14:22:15 imp-mx-01 CEF:0|Imperva Inc.|SecureSphere|14.7|DB_AUDIT|Database User Created|8|rt=2026-11-28T14:22:15Z src=10.20.1.15 spt=54321 dst=10.20.9.20 dpt=5432 duser=postgres cs1=billing_prod cs1Label=Database cs2=CREATE USER backdoor_ro WITH PASSWORD '***' cs2Label=Query act=Alert",
+    "<134>Nov 28 14:22:20 imp-mx-01 CEF:0|Imperva Inc.|SecureSphere|14.7|DB_AUDIT|Failed Login Burst|7|rt=2026-11-28T14:22:20Z src=10.20.5.33 spt=49912 dst=10.20.9.22 dpt=3306 duser=root cs1=crm_mysql cs1Label=Database cs2=Access denied for user root cs2Label=Query act=Block",
+    "<132>Nov 28 14:22:25 imp-mx-01 CEF:0|Imperva Inc.|SecureSphere|14.7|DB_AUDIT|Sensitive Table Export|8|rt=2026-11-28T14:22:25Z src=10.20.1.18 spt=53011 dst=10.20.9.20 dpt=5432 duser=charlie cs1=hr_prod cs1Label=Database cs2=COPY employees TO '/tmp/emp.csv' CSV cs2Label=Query act=Block"
+  ]
+}

@@ -115,3 +115,21 @@ fn install_token_mode_round_trips() {
         InstallTokenMode::Strict
     );
 }
+
+#[test]
+fn only_direct_ocsf_tokens_may_skip_processing() {
+    let new = IngestTokenPolicy::new;
+    assert_eq!(new(IngestMode::Standard, None, None).unwrap(), IngestTokenPolicy::default());
+    assert!(new(IngestMode::Standard, Some(false), Some(false)).is_ok());
+    assert!(new(IngestMode::Standard, Some(true), None).is_err());
+    assert!(new(IngestMode::Standard, None, Some(true)).is_err());
+
+    let direct = new(IngestMode::DirectOcsf, None, None).unwrap();
+    assert!(direct.skip_enrichment() && direct.skip_pipelines());
+    let partial = new(IngestMode::DirectOcsf, Some(false), None).unwrap();
+    assert!(!partial.skip_enrichment() && partial.skip_pipelines());
+
+    // A row this release does not understand gets the least privilege.
+    assert_eq!(IngestTokenPolicy::from_stored("standard", true, true), IngestTokenPolicy::default());
+    assert_eq!(IngestTokenPolicy::from_stored("future", true, true), IngestTokenPolicy::default());
+}

@@ -1,0 +1,26 @@
+{
+  "id": "jfrog_artifactory",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "JFrog Artifactory",
+  "description": "Google SecOps [JFROG_ARTIFACTORY] (SYSLOG) — JFrog Artifactory pipe-delimited request logs forwarded via syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 20:00:05 artifactory01.corp.internal jfrog-artifactory: 2026-11-15T20:00:05.042Z|7f534960fc3b384e|10.18.2.44|a.morgan|PUT|/docker-prod-local/payments/api/2.14.0/manifest.json|201|4812|128|45|Docker/26.1.0",
+    "<134>Nov 16 20:06:18 artifactory01.corp.internal jfrog-artifactory: 2026-11-16T20:06:18.179Z|8cdc885514d0ad10|10.22.5.14|b.patel|GET|/maven-central-remote/org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0.jar|200|0|672410|82|Apache-Maven/3.9.9",
+    "<134>Nov 17 20:12:31 artifactory01.corp.internal jfrog-artifactory: 2026-11-17T20:12:31.316Z|9be24cac455025e9|10.28.4.19|c.rivera|DELETE|/generic-staging-local/builds/temp-bundle-991.tar.gz|204|0|0|19|jfrog-cli-go/2.68.0",
+    "<134>Nov 18 20:18:44 artifactory01.corp.internal jfrog-artifactory: 2026-11-18T20:18:44.453Z|2b7df604a6d6a33b|10.30.1.22|d.kim|POST|/api/security/token|200|214|940|31|curl/8.9.1",
+    "<134>Nov 19 20:24:57 artifactory01.corp.internal jfrog-artifactory: 2026-11-19T20:24:57.590Z|bd437b7fd4043804|10.34.2.55|e.vance|GET|/npm-virtual/@corp/ui-kit/-/ui-kit-4.2.1.tgz|200|0|198420|64|npm/10.8.2",
+    "<134>Nov 15 20:30:11 artifactory01.corp.internal jfrog-artifactory: 2026-11-15T20:30:11.727Z|70c690873b86ff32|10.40.8.23|f.okonkwo|PUT|/pypi-prod-local/corp-ml-core/1.8.2/corp_ml_core-1.8.2-py3-none-any.whl|403|98120|312|14|twine/5.1.1",
+    "<134>Nov 16 20:36:24 artifactory01.corp.internal jfrog-artifactory: 2026-11-16T20:36:24.864Z|1cba56253b4d591c|10.44.2.18|g.chen|GET|/api/system/ping|200|0|2|3|kube-probe/1.31"
+  ]
+}

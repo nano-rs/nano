@@ -1,0 +1,22 @@
+{
+  "id": "dovecot_imap_pop3_syslog",
+  "category": "email_mta",
+  "vendor": "Dovecot Imap Pop3",
+  "description": "Enterprise email mta telemetry (Syslog prose) for Dovecot Imap Pop3 [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<22>Nov 28 14:22:01 mail-imap-01 dovecot: imap-login: Login: user=<alice@corp.example.com>, method=PLAIN, rip=10.20.1.15, lip=10.20.3.15, mpid=14201, TLS, session=<a1b2c3d4>",
+    "<20>Nov 28 14:22:05 mail-imap-01 dovecot: imap-login: Disconnected: Connection closed (auth failed, 1 attempts in 2 secs): user=<bob@corp.example.com>, method=PLAIN, rip=192.0.2.88, lip=10.20.3.15, TLS, session=<b2c3d4e5>",
+    "<22>Nov 28 14:22:10 mail-imap-01 dovecot: pop3-login: Login: user=<charlie@corp.example.com>, method=PLAIN, rip=10.20.1.18, lip=10.20.3.15, mpid=14210, TLS, session=<c3d4e5f6>",
+    "<20>Nov 28 14:22:15 mail-imap-01 dovecot: auth-worker(10377): sql(admin@corp.example.com,203.0.113.77): unknown user",
+    "<22>Nov 28 14:22:20 mail-imap-01 dovecot: imap(alice@corp.example.com)<14201><a1b2c3d4>: Disconnected: Logged out in=320 out=4821 deleted=0 expunged=0 trashed=0",
+    "<20>Nov 28 14:22:25 mail-imap-02 dovecot: pop3-login: Aborted login (auth failed, 2 attempts in 4 secs): user=<dave@corp.example.com>, method=PLAIN, rip=203.0.113.99, lip=10.20.3.16, TLS, session=<d4e5f6a7>"
+  ]
+}

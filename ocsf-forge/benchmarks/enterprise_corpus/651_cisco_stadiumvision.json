@@ -1,0 +1,23 @@
+{
+  "id": "cisco_stadiumvision",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco Vision Dynamic Signage Director",
+  "description": "Google SecOps [CISCO_STADIUMVISION] (SYSLOG, SYSLOG+KV) — Cisco Vision Dynamic Signage Director (StadiumVision) syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    5001,
+    6002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 12:10:01 sv-director01.corp.internal svdirector[2190]: event=\"DMP_STATUS\" dmp_ip=\"10.65.2.101\" dmp_name=\"signage-gate-a1\" zone=\"Concourse-A\" action=\"STATE_CHANGE\" status=\"ONLINE\" user=\"ops_signage\" severity=\"INFO\"",
+    "<134>Nov 15 12:10:29 sv-director01.corp.internal svdirector[2190]: event=\"CONTENT_PUSH\" dmp_ip=\"10.65.2.102\" dmp_name=\"signage-gate-a2\" zone=\"Concourse-A\" action=\"DEPLOY\" status=\"SUCCESS\" user=\"ops_signage\" severity=\"INFO\"",
+    "<134>Nov 15 12:11:14 sv-director01.corp.internal svdirector[2190]: event=\"DMP_STATUS\" dmp_ip=\"10.65.2.105\" dmp_name=\"signage-suite-10\" zone=\"Suites-North\" action=\"STATE_CHANGE\" status=\"OFFLINE\" user=\"system\" severity=\"WARNING\"",
+    "<134>Nov 15 12:11:48 sv-director01.corp.internal svdirector[2190]: event=\"AUTH_LOGIN\" dmp_ip=\"10.10.2.52\" dmp_name=\"sv-director01\" zone=\"Management\" action=\"LOGIN\" status=\"SUCCESS\" user=\"av_admin\" severity=\"INFO\"",
+    "<134>Nov 15 12:12:22 sv-director01.corp.internal svdirector[2190]: event=\"AUTH_LOGIN\" dmp_ip=\"10.10.9.88\" dmp_name=\"sv-director01\" zone=\"Management\" action=\"LOGIN\" status=\"FAILED\" user=\"unknown\" severity=\"ERROR\"",
+    "<134>Nov 15 12:13:08 sv-director01.corp.internal svdirector[2190]: event=\"SCRIPT_EXEC\" dmp_ip=\"10.65.2.108\" dmp_name=\"signage-bowl-01\" zone=\"Main-Bowl\" action=\"RUN_SCRIPT\" status=\"SUCCESS\" user=\"ops_signage\" severity=\"INFO\"",
+    "<134>Nov 15 12:13:45 sv-director01.corp.internal svdirector[2190]: event=\"DMP_REBOOT\" dmp_ip=\"10.65.2.105\" dmp_name=\"signage-suite-10\" zone=\"Suites-North\" action=\"REBOOT\" status=\"COMPLETED\" user=\"av_admin\" severity=\"INFO\""
+  ]
+}

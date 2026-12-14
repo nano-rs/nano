@@ -1,0 +1,24 @@
+{
+  "id": "infoblox_rpz",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Infoblox RPZ",
+  "description": "Google SecOps [INFOBLOX_RPZ] (SYSLOG) — Infoblox NIOS Response Policy Zone (RPZ) DNS rewrite syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "query.hostname"
+  ],
+  "samples": [
+    "<134>Nov 15 08:45:01 ibx-dns01.corp.internal named[8123]: 15-Nov-2026 08:45:01.412 rpz: info: client @0x7f1234001000 10.12.3.45#52011 (c2-drop.malicious.example): view _default: rpz QNAME NXDOMAIN rewrite c2-drop.malicious.example/A/IN via c2-drop.malicious.example.base.rpz.corp.internal",
+    "<134>Nov 15 08:45:29 ibx-dns01.corp.internal named[8123]: 15-Nov-2026 08:45:29.509 rpz: info: client @0x7f1234001001 10.12.4.18#54802 (phish-sso.bad.example): view _default: rpz QNAME Local-Data rewrite phish-sso.bad.example/A/IN via phish-sso.bad.example.phish.rpz.corp.internal",
+    "<134>Nov 15 08:46:15 ibx-dns01.corp.internal named[8123]: 15-Nov-2026 08:46:15.606 rpz: info: client @0x7f1234001002 10.12.5.22#60190 (dga-991a.suspicious.example): view _default: rpz QNAME NODATA rewrite dga-991a.suspicious.example/AAAA/IN via dga-991a.suspicious.example.dga.rpz.corp.internal",
+    "<134>Nov 15 08:47:04 ibx-dns01.corp.internal named[8123]: 15-Nov-2026 08:47:04.703 rpz: info: client @0x7f1234001003 10.12.6.11#49128 (cryptominer.pool.example): view _default: rpz QNAME NXDOMAIN rewrite cryptominer.pool.example/A/IN via cryptominer.pool.example.crypto.rpz.corp.internal",
+    "<134>Nov 15 08:47:42 ibx-dns01.corp.internal named[8123]: 15-Nov-2026 08:47:42.800 rpz: info: client @0x7f1234001004 10.12.7.33#55312 (trusted-override.partner.example): view _default: rpz QNAME PASSTHRU rewrite trusted-override.partner.example/A/IN via trusted-override.partner.example.allow.rpz.corp.internal",
+    "<134>Nov 15 08:48:19 ibx-dns01.corp.internal named[8123]: 15-Nov-2026 08:48:19.897 rpz: info: client @0x7f1234001005 10.12.8.19#51409 (staging.botnet.example): view _default: rpz IP NXDOMAIN rewrite staging.botnet.example/A/IN via 32.190.100.51.198.rpz-ip.threat.rpz.corp.internal",
+    "<134>Nov 15 08:49:08 ibx-dns01.corp.internal named[8123]: 15-Nov-2026 08:49:08.994 rpz: info: client @0x7f1234001006 10.12.9.25#58214 (exfil-data.tunnel.example): view _default: rpz QNAME NXDOMAIN rewrite exfil-data.tunnel.example/TXT/IN via exfil-data.tunnel.example.exfil.rpz.corp.internal"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_fortiauthenticator",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Fortinet FortiAuthenticator",
+  "description": "Google SecOps [FORTINET_FORTIAUTHENTICATOR] (SYSLOG + KV, KV) — Fortinet FortiAuthenticator RADIUS/SAML/MFA syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<189>Nov 15 15:10:01 fac01.corp.internal date=2026-11-15 time=15:10:01 devname=\"FAC-HQ-01\" devid=\"FACVM0000000001\" logid=\"20201\" type=\"event\" subtype=\"authentication\" level=\"information\" user=\"jdoe\" srcip=\"198.51.100.41\" nas=\"10.10.0.1\" action=\"authentication\" status=\"success\" authproto=\"RADIUS\" msg=\"Remote LDAP user authentication with FortiToken succeeded\"",
+    "<189>Nov 15 15:10:29 fac01.corp.internal date=2026-11-15 time=15:10:29 devname=\"FAC-HQ-01\" devid=\"FACVM0000000001\" logid=\"20202\" type=\"event\" subtype=\"authentication\" level=\"warning\" user=\"baduser\" srcip=\"198.51.100.91\" nas=\"10.10.0.1\" action=\"authentication\" status=\"failed\" authproto=\"RADIUS\" msg=\"Invalid password supplied for remote LDAP user\"",
+    "<189>Nov 15 15:11:14 fac01.corp.internal date=2026-11-15 time=15:11:14 devname=\"FAC-HQ-01\" devid=\"FACVM0000000001\" logid=\"20205\" type=\"event\" subtype=\"authentication\" level=\"information\" user=\"alvarez\" srcip=\"198.51.100.44\" nas=\"10.10.0.2\" action=\"sso-login\" status=\"success\" authproto=\"SAML\" msg=\"SAML IdP assertion issued for Corp-VPN\"",
+    "<189>Nov 15 15:11:48 fac01.corp.internal date=2026-11-15 time=15:11:48 devname=\"FAC-HQ-01\" devid=\"FACVM0000000001\" logid=\"20203\" type=\"event\" subtype=\"authentication\" level=\"warning\" user=\"rjohnson\" srcip=\"203.0.113.52\" nas=\"10.10.0.1\" action=\"mfa-verify\" status=\"failed\" authproto=\"RADIUS\" msg=\"FortiToken OTP verification failed\"",
+    "<189>Nov 15 15:12:22 fac01.corp.internal date=2026-11-15 time=15:12:22 devname=\"FAC-HQ-01\" devid=\"FACVM0000000001\" logid=\"20201\" type=\"event\" subtype=\"authentication\" level=\"information\" user=\"mchen\" srcip=\"10.10.2.30\" nas=\"10.10.0.5\" action=\"authentication\" status=\"success\" authproto=\"TACACS+\" msg=\"Administrator TACACS+ authentication succeeded\"",
+    "<189>Nov 15 15:13:08 fac01.corp.internal date=2026-11-15 time=15:13:08 devname=\"FAC-HQ-01\" devid=\"FACVM0000000001\" logid=\"20210\" type=\"event\" subtype=\"authentication\" level=\"notice\" user=\"secadmin\" srcip=\"10.10.2.40\" nas=\"10.10.0.1\" action=\"token-assign\" status=\"success\" authproto=\"ADMIN\" msg=\"Assigned FortiToken Mobile to user kpatel\"",
+    "<189>Nov 15 15:13:45 fac01.corp.internal date=2026-11-15 time=15:13:45 devname=\"FAC-HQ-01\" devid=\"FACVM0000000001\" logid=\"20206\" type=\"event\" subtype=\"authentication\" level=\"information\" user=\"jdoe\" srcip=\"198.51.100.41\" nas=\"10.10.0.1\" action=\"accounting-stop\" status=\"success\" authproto=\"RADIUS\" msg=\"RADIUS accounting session closed\""
+  ]
+}

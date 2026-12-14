@@ -1,0 +1,25 @@
+{
+  "id": "fireeye_etp",
+  "category": "gsec_w7_email_sec",
+  "vendor": "FireEye ETP",
+  "description": "Google SecOps [FIREEYE_ETP] (JSON + SYSLOG) — FireEye ETP (Email Threat Prevention) syslog-wrapped JSON mail verdict logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:55:00 fe-etp.corp.internal fireeye-etp: {\"id\":\"etp-77001\",\"timestamp\":\"2026-11-15T08:55:00Z\",\"attributes\":{\"email\":{\"headers\":{\"from\":\"partner@vendor-co.example\",\"to\":\"alice@corp.example\",\"subject\":\"Q4 Financial Review\"},\"source_ip\":\"203.0.113.10\",\"status\":\"quarantined\",\"verdict\":{\"AV\":true,\"AS\":false,\"AT\":true}},\"meta\":{\"legacy_id\":900110}}}",
+    "<134>Nov 15 08:58:00 fe-etp.corp.internal fireeye-etp: {\"id\":\"etp-77002\",\"timestamp\":\"2026-11-15T08:58:00Z\",\"attributes\":{\"email\":{\"headers\":{\"from\":\"ceo-urgent@spoof-mail.example\",\"to\":\"bob@corp.example\",\"subject\":\"Urgent Wire Transfer Request\"},\"source_ip\":\"203.0.113.24\",\"status\":\"delivered\",\"verdict\":{\"AV\":false,\"AS\":false,\"AT\":false}},\"meta\":{\"legacy_id\":900111}}}",
+    "<134>Nov 15 09:01:00 fe-etp.corp.internal fireeye-etp: {\"id\":\"etp-77003\",\"timestamp\":\"2026-11-15T09:01:00Z\",\"attributes\":{\"email\":{\"headers\":{\"from\":\"billing@invoice-portal.example\",\"to\":\"carol@corp.example\",\"subject\":\"Invoice #44210 Overdue\"},\"source_ip\":\"203.0.113.38\",\"status\":\"rejected\",\"verdict\":{\"AV\":false,\"AS\":true,\"AT\":false}},\"meta\":{\"legacy_id\":900112}}}",
+    "<134>Nov 15 09:04:00 fe-etp.corp.internal fireeye-etp: {\"id\":\"etp-77004\",\"timestamp\":\"2026-11-15T09:04:00Z\",\"attributes\":{\"email\":{\"headers\":{\"from\":\"hr-alerts@benefits-hub.example\",\"to\":\"dave@corp.example\",\"subject\":\"Updated Benefits Enrollment\"},\"source_ip\":\"203.0.113.52\",\"status\":\"quarantined\",\"verdict\":{\"AV\":false,\"AS\":true,\"AT\":true}},\"meta\":{\"legacy_id\":900113}}}",
+    "<134>Nov 15 09:07:00 fe-etp.corp.internal fireeye-etp: {\"id\":\"etp-77005\",\"timestamp\":\"2026-11-15T09:07:00Z\",\"attributes\":{\"email\":{\"headers\":{\"from\":\"pm@client-org.example\",\"to\":\"eve@corp.example\",\"subject\":\"Project Roadmap Sync\"},\"source_ip\":\"192.0.2.15\",\"status\":\"delivered\",\"verdict\":{\"AV\":false,\"AS\":false,\"AT\":false}},\"meta\":{\"legacy_id\":900114}}}",
+    "<134>Nov 15 09:10:00 fe-etp.corp.internal fireeye-etp: {\"id\":\"etp-77006\",\"timestamp\":\"2026-11-15T09:10:00Z\",\"attributes\":{\"email\":{\"headers\":{\"from\":\"updates@saas-notify.example\",\"to\":\"frank@corp.example\",\"subject\":\"Security Patch Notice\"},\"source_ip\":\"192.0.2.44\",\"status\":\"deleted\",\"verdict\":{\"AV\":true,\"AS\":true,\"AT\":false}},\"meta\":{\"legacy_id\":900115}}}",
+    "<134>Nov 15 09:13:00 fe-etp.corp.internal fireeye-etp: {\"id\":\"etp-77007\",\"timestamp\":\"2026-11-15T09:13:00Z\",\"attributes\":{\"email\":{\"headers\":{\"from\":\"counsel@law-firm.example\",\"to\":\"grace@corp.example\",\"subject\":\"Signed Vendor NDA\"},\"source_ip\":\"198.51.100.88\",\"status\":\"quarantined\",\"verdict\":{\"AV\":false,\"AS\":false,\"AT\":true}},\"meta\":{\"legacy_id\":900116}}}"
+  ]
+}

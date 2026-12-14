@@ -50,9 +50,10 @@ pub async fn panel_query(
 
     let is_sql = request.query_mode.as_str() == "sql";
 
-    // DSH19: substitution escapes per target language, so it must know the mode
-    // (the piped nPL arm and the SQL arm have different quoting/escaping rules).
-    let query = substitute_variables(&request.query, &request.variables, is_sql);
+    // DSH19 + Carbon-90 P0: substitution escapes per target language and caps expanded
+    // length to prevent quadratic variable-expansion OOM DoS.
+    let query = substitute_variables(&request.query, &request.variables, is_sql)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     // NAN-1799: compose the effective deny-set once for the PIPED arm — the
     // service injects it into the nPL query AST (per-source RBAC + the audit-log
@@ -70,9 +71,15 @@ pub async fn panel_query(
     let scope = auth.effective_viewer_scope();
 
     // Execute based on query mode. Each arm yields
-    // `(response, cached, cache_age_secs)` so the caller can report cache
-    // transparency (DSH8, CONTRACT 1).
-    let (response, cached, cache_age_secs): (SearchResponse, bool, Option<u64>) = if is_sql {
+    // `(response, cached, cache_age_secs, extra_truncated)` so the caller can
+    // report cache transparency (DSH8, CONTRACT 1) and nanostore SQL scan
+    // truncation accurately.
+    let (response, cached, cache_age_secs, extra_truncated): (
+        SearchResponse,
+        bool,
+        Option<u64>,
+        bool,
+    ) = if is_sql {
         // DSH1: raw SQL is a privileged surface. `panel_query` previously
         // gated only on `dashboards:view`, letting a dashboards-viewer (incl.
         // demo users, who are granted `dashboards:view` + `search:execute` but
@@ -82,52 +89,65 @@ pub async fn panel_query(
         // handler ("Raw SQL queries require the search:sql permission").
         ensure_permission(&auth, permissions::SEARCH_SQL)?;
 
-        // DSH60: bind SQL panels to the dashboard time picker via opt-in
-        // Grafana-style macros — `$__timeFilter(col)`, `$__timeFrom`,
-        // `$__timeTo` — expanded against the dashboard window. This must run
-        // BEFORE the SQL reaches the service, whose `validate_sql` parses it and
-        // cannot tolerate an un-expanded macro. SQL with no macro is unchanged
-        // (and still scans all time, as before); authors opt in with e.g.
-        // `... WHERE $__timeFilter(timestamp) ...`. The injected literals come
-        // from the dashboard window, not user input — no injection surface.
-        let query = nanosiem_core::sql_hygiene::expand_sql_time_macros(
-            &query,
-            &request.time_range.start,
-            &request.time_range.end,
-        );
-
-        // Execute raw SQL query.
-        //
-        // NAN-2001: the SQL arm must NOT fold `audit` into the scope — the shared
-        // audit-folded `scope` above would trip search_sql's per-source
-        // fail-closed guard (`scope.is_restricted()`) and REFUSE every caller
-        // without `audit:view`, instead of hiding audit rows. So pass a
-        // SOURCE-ONLY scope (per-source denials still fail closed via NAN-1799)
-        // plus an explicit RawSqlAuditAccess: audit rows are hidden by the
-        // ClickHouse `nanosiem_rawsql_noaudit` identity's RESTRICTIVE row policy.
-        // The audit-folded `scope` remains the PIPED arm's mechanism (unchanged).
-        let sql_scope =
-            nanosiem_core::auth::ScopeSet::from_denied(auth.denied_sources.deny_set().clone());
-        let audit_access = if auth.has_permission(permissions::AUDIT_VIEW) {
-            nanosiem_core::search::RawSqlAuditAccess::Visible
-        } else {
-            nanosiem_core::search::RawSqlAuditAccess::Hidden
-        };
-        let sql_request = nanosiem_core::RawSqlRequest {
-            sql: query,
-            time_range: request.time_range,
-            limit: Some(PANEL_ROW_LIMIT),
-            offset: None,
-        };
         // Raw SQL is neither cached nor routed through admission control here.
-        (
-            state
-                .user_search_service
-                .search_sql(sql_request, &sql_scope, audit_access)
-                .await?,
-            false,
-            None,
-        )
+        if let Some(ref nano) = state.nano_ocsf {
+            let (resp, sql_truncated) = execute_sql_panel_nano_ocsf(
+                nano,
+                &auth,
+                &query,
+                &request.time_range,
+                &scope,
+            )
+            .await?;
+            (resp, false, None, sql_truncated)
+        } else {
+            // DSH60: bind SQL panels to the dashboard time picker via opt-in
+            // Grafana-style macros — `$__timeFilter(col)`, `$__timeFrom`,
+            // `$__timeTo` — expanded against the dashboard window. This must run
+            // BEFORE the SQL reaches the service, whose `validate_sql` parses it and
+            // cannot tolerate an un-expanded macro. SQL with no macro is unchanged
+            // (and still scans all time, as before); authors opt in with e.g.
+            // `... WHERE $__timeFilter(timestamp) ...`. The injected literals come
+            // from the dashboard window, not user input — no injection surface.
+            let query = nanosiem_core::sql_hygiene::expand_sql_time_macros(
+                &query,
+                &request.time_range.start,
+                &request.time_range.end,
+            );
+
+            // Execute raw SQL query.
+            //
+            // NAN-2001: the SQL arm must NOT fold `audit` into the scope — the shared
+            // audit-folded `scope` above would trip search_sql's per-source
+            // fail-closed guard (`scope.is_restricted()`) and REFUSE every caller
+            // without `audit:view`, instead of hiding audit rows. So pass a
+            // SOURCE-ONLY scope (per-source denials still fail closed via NAN-1799)
+            // plus an explicit RawSqlAuditAccess: audit rows are hidden by the
+            // ClickHouse `nanosiem_rawsql_noaudit` identity's RESTRICTIVE row policy.
+            // The audit-folded `scope` remains the PIPED arm's mechanism (unchanged).
+            let sql_scope =
+                nanosiem_core::auth::ScopeSet::from_denied(auth.denied_sources.deny_set().clone());
+            let audit_access = if auth.has_permission(permissions::AUDIT_VIEW) {
+                nanosiem_core::search::RawSqlAuditAccess::Visible
+            } else {
+                nanosiem_core::search::RawSqlAuditAccess::Hidden
+            };
+            let sql_request = nanosiem_core::RawSqlRequest {
+                sql: query,
+                time_range: request.time_range,
+                limit: Some(PANEL_ROW_LIMIT),
+                offset: None,
+            };
+            (
+                state
+                    .user_search_service
+                    .search_sql(sql_request, &sql_scope, audit_access)
+                    .await?,
+                false,
+                None,
+                false,
+            )
+        }
     } else {
         // DSH1: the piped arm previously ran with only `dashboards:view`.
         // Require `search:execute` (the canonical piped-search permission) in
@@ -206,55 +226,93 @@ pub async fn panel_query(
         }
         let priority = classify_query_cost(&parsed, &search_request.time_range);
 
-        // NAN-702: reuse the same compressed cache the search HTTP handler
-        // populates. DSH8/CONTRACT 1: we inline the get/set that
-        // `SearchResultCache::execute_or_cache` does (rather than call it) so we
-        // can report hit-vs-miss and the entry age to the client, and honor a
-        // user-initiated `bypass_cache` (the panel Refresh affordance). Falls
-        // through to a plain `search_with_admission` when REDIS_URL is unset.
-        let user_id = auth.claims.sub;
-        let search_service = state.user_search_service.clone();
-        // NAN-1799: move a clone of the effective scope into the admission
-        // closure so the original `scope` stays available for the scoped
-        // cache-key computation below.
-        let run_scope = scope.clone();
-        let run = move |req: SearchRequest| async move {
-            search_service
-                .search_with_admission(req, user_id, priority, &run_scope)
-                .await
-        };
-
         let bypass = request.bypass_cache.unwrap_or(false);
-        match state.search_result_cache.as_ref() {
-            Some(cache) if !bypass => match cache.get(&search_request, &scope).await {
-                Some(hit) => {
-                    let age = cache
-                        .age_secs(&SearchResultCache::cache_key(&search_request, &scope))
-                        .await;
-                    (hit, true, age)
-                }
-                None => {
+        let caller_tenant = auth.explicit_tenant_id();
+        let (resp, cached, age) = if let Some(ref nano) = state.nano_ocsf {
+            let scoped_nano = nano.for_tenant(caller_tenant.clone());
+            execute_piped_panel_nano_ocsf(
+                &scoped_nano,
+                &search_request,
+                &scope,
+                caller_tenant.as_deref(),
+                state.search_result_cache.as_ref(),
+                state.user_search_service.admission_controller(),
+                auth.claims.sub,
+                priority,
+                bypass,
+            )
+            .await?
+        } else {
+            // NAN-702: reuse the same compressed cache the search HTTP handler
+            // populates. DSH8/CONTRACT 1: we inline the get/set that
+            // `SearchResultCache::execute_or_cache` does (rather than call it) so we
+            // can report hit-vs-miss and the entry age to the client, and honor a
+            // user-initiated `bypass_cache` (the panel Refresh affordance). Falls
+            // through to a plain `search_with_admission` when REDIS_URL is unset.
+            let user_id = auth.claims.sub;
+            let search_service = state.user_search_service.clone();
+            // NAN-1799: move a clone of the effective scope into the admission
+            // closure so the original `scope` stays available for the scoped
+            // cache-key computation below.
+            let run_scope = scope.clone();
+            let run = move |req: SearchRequest| async move {
+                search_service
+                    .search_with_admission(req, user_id, priority, &run_scope)
+                    .await
+            };
+
+            match state.search_result_cache.as_ref() {
+                Some(cache) if !bypass => match cache
+                    .get_for_tenant(&search_request, &scope, caller_tenant.as_deref())
+                    .await
+                {
+                    Some(hit) => {
+                        let age = cache
+                            .age_secs(&SearchResultCache::cache_key_for_tenant(
+                                &search_request,
+                                &scope,
+                                caller_tenant.as_deref(),
+                            ))
+                            .await;
+                        (hit, true, age)
+                    }
+                    None => {
+                        let resp = run(search_request.clone()).await?;
+                        spawn_cache_set(
+                            cache,
+                            &search_request,
+                            &resp,
+                            &scope,
+                            caller_tenant.as_deref(),
+                        );
+                        (resp, false, None)
+                    }
+                },
+                Some(cache) => {
+                    // Bypass: recompute live and repopulate the cache for the next
+                    // caller (mirrors the search handler's cache-bypass refresh).
                     let resp = run(search_request.clone()).await?;
-                    spawn_cache_set(cache, &search_request, &resp, &scope);
+                    spawn_cache_set(
+                        cache,
+                        &search_request,
+                        &resp,
+                        &scope,
+                        caller_tenant.as_deref(),
+                    );
                     (resp, false, None)
                 }
-            },
-            Some(cache) => {
-                // Bypass: recompute live and repopulate the cache for the next
-                // caller (mirrors the search handler's cache-bypass refresh).
-                let resp = run(search_request.clone()).await?;
-                spawn_cache_set(cache, &search_request, &resp, &scope);
-                (resp, false, None)
+                None => (run(search_request).await?, false, None),
             }
-            None => (run(search_request).await?, false, None),
-        }
+        };
+        (resp, cached, age, false)
     };
 
     // DSH40: a result is truncated only when it hits the hard row cap AND more
-    // rows matched. Aggregations that return fewer rows than the underlying
-    // record count are NOT truncated.
+    // rows matched (or when the nanostore DuckDB SQL sandbox hit its scan/row cap).
+    // Aggregations that return fewer rows than the underlying record count are NOT truncated.
     let shown = response.results.len();
-    let truncated = shown == PANEL_ROW_LIMIT && response.total_count > shown as u64;
+    let truncated =
+        extra_truncated || (shown == PANEL_ROW_LIMIT && response.total_count > shown as u64);
 
     Ok(Json(PanelQueryResponse {
         results: response.results,
@@ -269,6 +327,300 @@ pub async fn panel_query(
     }))
 }
 
+/// Shared bounded DuckDB SQL sandbox executor for nanostore dashboard SQL panels.
+/// Clamps `max_memory_mb`, `max_scan_rows`, per-principal concurrency, and global concurrency
+/// to the container's cgroup/host sizing (`nano_spool::sizing`, Carbon #480 #1).
+fn panel_sql_executor() -> &'static nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor {
+    static EXECUTOR: OnceLock<nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor> =
+        OnceLock::new();
+    EXECUTOR.get_or_init(|| {
+        let sizing = nano_spool::sizing::resolve_current_auto_sized_config();
+        let quota = nanosiem_search::nano_ocsf::agentlane::AgentLaneQuota::custom(
+            16,
+            600,
+            PANEL_ROW_LIMIT,
+            30,
+            512,
+        )
+        .clamped_to_sizing(&sizing);
+        let global_conc =
+            nanosiem_search::nano_ocsf::agentlane::AgentLaneQuota::sized_global_sql_concurrency(
+                32, &sizing,
+            );
+        nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor::with_global_concurrency(
+            quota,
+            global_conc,
+        )
+    })
+}
+
+/// Map `AgentLaneError` from nanostore DuckDB SQL execution onto `ApiError`.
+fn map_agentlane_sql_error(err: nanosiem_search::nano_ocsf::agentlane::AgentLaneError) -> ApiError {
+    use nanosiem_search::nano_ocsf::agentlane::AgentLaneError;
+    match err {
+        AgentLaneError::SqlRejected(msg) | AgentLaneError::BadRequest(msg) => {
+            ApiError::SqlValidationError(msg)
+        }
+        AgentLaneError::RateLimited { .. } | AgentLaneError::PoolBusy { .. } => {
+            ApiError::TooManyRequests(err.to_string())
+        }
+        AgentLaneError::QueryTimeout { timeout_secs } => ApiError::Timeout(format!(
+            "Query timeout after {}ms",
+            timeout_secs.saturating_mul(1000)
+        )),
+        AgentLaneError::QueryFailed(msg) => ApiError::BadRequest(msg),
+        AgentLaneError::BackendUnavailable => ApiError::ServiceUnavailable(err.to_string()),
+        AgentLaneError::Internal(msg) => ApiError::InternalError(msg),
+    }
+}
+
+/// Execute a read-only DuckDB SQL dashboard panel directly against `NanoOcsfBackend`
+/// (zero ClickHouse), enforcing identical security guards to `nanosiem-search`'s
+/// `POST /api/search/sql`:
+/// - `search:sql` permission
+/// - Fail-closed refusal for source-scoped principals (`auth.denied_sources.is_restricted()`)
+/// - `detections:view` (`!scope.signals_denied()`) guard on `ocsf_detection_finding` & class 2004
+/// - `audit:view` enforcement via the audit-folded `scope`
+/// - Strict tenant isolation (`nano.for_tenant`) and GDPR tombstone redaction
+/// - RFC3339 millisecond macro expansion + legacy `ocsf_logs` → `ocsf_events` alias rewrite
+async fn execute_sql_panel_nano_ocsf(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    auth: &AuthContext,
+    raw_sql: &str,
+    time_range: &nanosiem_core::TimeRangeInput,
+    scope: &nanosiem_core::auth::ScopeSet,
+) -> Result<(SearchResponse, bool), ApiError> {
+    use nanosiem_search::nano_ocsf::agentlane::{
+        sql_references_detection_finding, AgentLaneSqlRequest,
+    };
+
+    ensure_permission(auth, permissions::SEARCH_SQL)?;
+
+    if auth.denied_sources.is_restricted() {
+        nanosiem_core::search::denied_source_audit::observe_raw_sql_refused(raw_sql);
+        return Err(ApiError::SqlValidationError(
+            "Raw SQL is not permitted for source-scoped principals".to_string(),
+        ));
+    }
+
+    time_range.validate().map_err(ApiError::from)?;
+
+    let expanded = nanosiem_core::sql_hygiene::expand_sql_time_macros_rfc3339(
+        raw_sql,
+        &time_range.start,
+        &time_range.end,
+    );
+    let rewritten_sql =
+        nanosiem_core::sql_hygiene::rewrite_legacy_ocsf_table_refs(expanded.trim());
+    let cleaned_sql = rewritten_sql.trim().to_string();
+
+    if scope.signals_denied()
+        && matches!(sql_references_detection_finding(&cleaned_sql), Ok(true))
+    {
+        return Err(ApiError::Forbidden(
+            "Permission 'detections:view' is required to query ocsf_detection_finding".to_string(),
+        ));
+    }
+
+    let caller_tenant = auth.explicit_tenant_id();
+    let scoped_nano = nano.for_tenant(caller_tenant.clone());
+    let principal = format!("dashboard-sql:{}", auth.source_scope_principal());
+    let sql_req = AgentLaneSqlRequest {
+        sql: cleaned_sql,
+        time_range: Some(time_range.clone()),
+        limit: Some(PANEL_ROW_LIMIT),
+    };
+    let sql_resp = panel_sql_executor()
+        .execute_sql_with_quota(&scoped_nano, &principal, &sql_req, scope, None)
+        .await
+        .map_err(map_agentlane_sql_error)?;
+
+    let total_count = sql_resp.rows.len() as u64;
+    let sql_truncated = sql_resp.truncated;
+    let results: Vec<serde_json::Value> = sql_resp
+        .rows
+        .into_iter()
+        .take(PANEL_ROW_LIMIT)
+        .map(|row| serde_json::Value::Object(row.into_iter().collect()))
+        .collect();
+
+    let mut resp = SearchResponse {
+        results,
+        total_count,
+        execution_time_ms: sql_resp.execution_time_ms.round().max(0.0) as u64,
+        server_wall_ms: None,
+        queue_wait_ms: None,
+        fields: Vec::new(),
+        generated_sql: None,
+        histogram: None,
+        warnings: None,
+        cost_score: None,
+        display_type: None,
+        column_order: (!sql_resp.columns.is_empty()).then_some(sql_resp.columns),
+        truncated: sql_resp.truncated,
+    };
+    nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+        &mut resp,
+        caller_tenant.as_deref(),
+    )
+    .await;
+
+    Ok((resp, sql_truncated))
+}
+
+/// Map `nanosiem_search::SearchError` from `NanoOcsfBackend` onto `ApiError`.
+fn map_nano_search_error(err: nanosiem_search::SearchError) -> ApiError {
+    match err {
+        nanosiem_search::SearchError::ParseError(msg) => ApiError::ParseError(msg),
+        nanosiem_search::SearchError::StructuredParseError { formatted, .. } => {
+            ApiError::ParseError(formatted)
+        }
+        nanosiem_search::SearchError::BadRequest(msg) => ApiError::BadRequest(msg),
+        nanosiem_search::SearchError::Forbidden(msg) => ApiError::Forbidden(msg),
+        nanosiem_search::SearchError::NotFound(msg) => ApiError::NotFound(msg),
+        nanosiem_search::SearchError::AdmissionDenied(msg) => ApiError::TooManyRequests(msg),
+        // kestrel P0 (2026-12-05): scratch-quota / DuckDB memory backpressure and a busy view
+        // budget are retryable 503s, never a 500 that pages Sentry for every dashboard panel.
+        //
+        // NANO-SERVER-V / NANO-SERVER-K: transient backpressure is `ApiError::Backpressure`
+        // (WARN + `ExpectedServerError` + `Retry-After`) so it no longer double-fires Sentry.
+        // The low-disk circuit breaker is an operator-actionable outage: it stays a plain
+        // `ServiceUnavailable`, which logs at ERROR and pages.
+        nanosiem_search::SearchError::ResourceExhausted(msg) if is_low_disk_breaker(&msg) => {
+            ApiError::ServiceUnavailable(msg)
+        }
+        nanosiem_search::SearchError::ResourceExhausted(msg)
+        | nanosiem_search::SearchError::ViewMemoryBusy(msg) => ApiError::backpressure(msg),
+        nanosiem_search::SearchError::Cancelled => {
+            ApiError::Timeout("Panel query cancelled or timed out".to_string())
+        }
+        other => ApiError::InternalError(other.to_string()),
+    }
+}
+
+/// `true` for the scratch filesystem free-disk circuit breaker (`ScratchQuotaError::DiskSpaceLow`,
+/// "Scratch filesystem free space (…%) is below the …% safety circuit breaker").
+fn is_low_disk_breaker(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("free space") && lower.contains("circuit breaker")
+}
+
+/// Execute a single live piped dashboard panel query against `NanoOcsfBackend` under per-user
+/// admission control (`SEARCH_PER_USER_LIMIT`) AND a cooperative `AgentLaneCancelToken` +
+/// `CancelTokenDropGuard` so tab close / dashboard refresh / timeout cancels in-flight scans
+/// immediately instead of leaking zombie DuckDB workers (Carbon #480 #3).
+async fn run_live_piped_panel_nano_ocsf(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    search_request: &SearchRequest,
+    scope: &nanosiem_core::auth::ScopeSet,
+    tenant_id: Option<&str>,
+    admission: Option<&std::sync::Arc<nanosiem_core::search::AdmissionController>>,
+    user_id: uuid::Uuid,
+    priority: nanosiem_core::search::QueryPriority,
+) -> Result<SearchResponse, ApiError> {
+    let _adm_permit = if let Some(controller) = admission {
+        let adm_id = format!("dashboard-panel-{}", uuid::Uuid::now_v7());
+        Some(
+            controller
+                .acquire(&adm_id, user_id, priority)
+                .await
+                .map_err(|e| ApiError::TooManyRequests(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let cancel =
+        std::sync::Arc::new(nanosiem_search::nano_ocsf::agentlane::AgentLaneCancelToken::new());
+    let mut drop_cancel =
+        nanosiem_search::nano_ocsf::CancelTokenDropGuard::new(Some(std::sync::Arc::clone(&cancel)));
+    let mut resp = nano
+        .execute_search_with_cancel_and_tenant(search_request, scope, Some(cancel), tenant_id)
+        .await
+        .map_err(map_nano_search_error)?;
+    drop_cancel.disarm();
+    nanosiem_core::search::external_executor::redact_search_response_for_tenant(&mut resp, tenant_id)
+        .await;
+    Ok(resp)
+}
+
+/// Execute a piped dashboard panel query directly against `NanoOcsfBackend`
+/// (zero ClickHouse), honoring the caller's `ScopeSet`, tenant boundary, per-user admission,
+/// request cancellation, GDPR redaction, and optional result cache.
+#[allow(clippy::too_many_arguments)]
+async fn execute_piped_panel_nano_ocsf(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    search_request: &SearchRequest,
+    scope: &nanosiem_core::auth::ScopeSet,
+    tenant_id: Option<&str>,
+    cache: Option<&SearchResultCache>,
+    admission: Option<&std::sync::Arc<nanosiem_core::search::AdmissionController>>,
+    user_id: uuid::Uuid,
+    priority: nanosiem_core::search::QueryPriority,
+    bypass: bool,
+) -> Result<(SearchResponse, bool, Option<u64>), ApiError> {
+    match cache {
+        Some(cache) if !bypass => match cache.get_for_tenant(search_request, scope, tenant_id).await {
+            Some(mut hit) => {
+                // Carbon-14 P0-3: apply active GDPR tombstones on cached dashboard hits.
+                nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+                    &mut hit,
+                    tenant_id,
+                )
+                .await;
+                let age = cache
+                    .age_secs(&SearchResultCache::cache_key_for_tenant(
+                        search_request,
+                        scope,
+                        tenant_id,
+                    ))
+                    .await;
+                Ok((hit, true, age))
+            }
+            None => {
+                let resp = run_live_piped_panel_nano_ocsf(
+                    nano,
+                    search_request,
+                    scope,
+                    tenant_id,
+                    admission,
+                    user_id,
+                    priority,
+                )
+                .await?;
+                spawn_cache_set(cache, search_request, &resp, scope, tenant_id);
+                Ok((resp, false, None))
+            }
+        },
+        Some(cache) => {
+            let resp = run_live_piped_panel_nano_ocsf(
+                nano,
+                search_request,
+                scope,
+                tenant_id,
+                admission,
+                user_id,
+                priority,
+            )
+            .await?;
+            spawn_cache_set(cache, search_request, &resp, scope, tenant_id);
+            Ok((resp, false, None))
+        }
+        None => {
+            let resp = run_live_piped_panel_nano_ocsf(
+                nano,
+                search_request,
+                scope,
+                tenant_id,
+                admission,
+                user_id,
+                priority,
+            )
+            .await?;
+            Ok((resp, false, None))
+        }
+    }
+}
+
 /// Populate the result cache in the background — mirrors
 /// `SearchResultCache::execute_or_cache`'s fire-and-forget SET so the caller
 /// isn't blocked on the Redis write (DSH8).
@@ -277,13 +629,15 @@ fn spawn_cache_set(
     request: &SearchRequest,
     response: &SearchResponse,
     scope: &nanosiem_core::auth::ScopeSet,
+    tenant_id: Option<&str>,
 ) {
     let cache = cache.clone();
     let req = request.clone();
     let resp = response.clone();
     let scope = scope.clone();
+    let tenant = tenant_id.map(str::to_string);
     tokio::spawn(async move {
-        cache.set(&req, &resp, &scope).await;
+        cache.set_for_tenant_owned(req, resp, scope, tenant).await;
     });
 }
 
@@ -306,20 +660,25 @@ fn spawn_cache_set(
 ///   a quoted literal (preceded by `"` or `'`) is inserted un-wrapped. In both
 ///   cases the active quote char is STRIPPED from the value (not backslashed),
 ///   since nPL can't represent an escaped quote.
+const MAX_EXPANDED_PANEL_QUERY_BYTES: usize = 128 * 1024;
+
 fn substitute_variables(
     query: &str,
     variables: &Option<HashMap<String, String>>,
     is_sql: bool,
-) -> String {
+) -> Result<String, &'static str> {
+    if query.len() > MAX_EXPANDED_PANEL_QUERY_BYTES {
+        return Err("Panel query exceeds maximum allowed size");
+    }
     let vars = match variables {
         Some(v) => v,
-        None => return query.to_string(),
+        None => return Ok(query.to_string()),
     };
 
     static VAR_RE: OnceLock<Regex> = OnceLock::new();
     let re = VAR_RE.get_or_init(|| Regex::new(r"\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
 
-    let mut out = String::with_capacity(query.len());
+    let mut out = String::with_capacity(query.len().min(MAX_EXPANDED_PANEL_QUERY_BYTES));
     let mut last = 0;
     for caps in re.captures_iter(query) {
         let whole = caps.get(0).unwrap();
@@ -331,16 +690,27 @@ fn substitute_variables(
             None => continue,
         };
 
-        out.push_str(&query[last..whole.start()]);
-        if is_sql {
-            out.push_str(&escape_sql_value(value));
+        let prefix = &query[last..whole.start()];
+        let rendered = if is_sql {
+            escape_sql_value(value)
         } else {
-            out.push_str(&format_piped_value(value, query[..whole.start()].chars().next_back()));
+            format_piped_value(value, query[..whole.start()].chars().next_back())
+        };
+        if out.len().saturating_add(prefix.len()).saturating_add(rendered.len())
+            > MAX_EXPANDED_PANEL_QUERY_BYTES
+        {
+            return Err("Expanded panel query exceeds maximum allowed size");
         }
+        out.push_str(prefix);
+        out.push_str(&rendered);
         last = whole.end();
     }
-    out.push_str(&query[last..]);
-    out
+    let tail = &query[last..];
+    if out.len().saturating_add(tail.len()) > MAX_EXPANDED_PANEL_QUERY_BYTES {
+        return Err("Expanded panel query exceeds maximum allowed size");
+    }
+    out.push_str(tail);
+    Ok(out)
 }
 
 /// Format a substituted value for the piped (nPL) arm (DSH19). `preceding` is
@@ -365,6 +735,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scratch_quota_backpressure_maps_to_503_not_500() {
+        // Exact kestrel.nano.rs prod message (2026-12-05).
+        let msg = "Global scratch byte quota exceeded (reserved=21541945344, requested=10737418240, max=23689428992)";
+        let api = map_nano_search_error(nanosiem_search::SearchError::ResourceExhausted(
+            msg.to_string(),
+        ));
+        assert!(matches!(api, ApiError::Backpressure { .. }), "got {api:?}");
+        let busy = map_nano_search_error(nanosiem_search::SearchError::ViewMemoryBusy(
+            "busy".to_string(),
+        ));
+        assert!(matches!(busy, ApiError::Backpressure { .. }));
+        // Low disk stays a loud (ERROR, unmarked) 503.
+        let disk = map_nano_search_error(nanosiem_search::SearchError::ResourceExhausted(
+            "Scratch filesystem free space (9.0%) is below the 15.0% safety circuit breaker"
+                .to_string(),
+        ));
+        assert!(matches!(disk, ApiError::ServiceUnavailable(_)), "got {disk:?}");
+
+        // The request log treats backpressure as expected but a 500 / low disk as failures.
+        use axum::response::IntoResponse;
+        let bp = map_nano_search_error(nanosiem_search::SearchError::ResourceExhausted(
+            msg.to_string(),
+        ))
+        .into_response();
+        assert_eq!(bp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(bp.extensions().get::<nanosiem_api_lib::ExpectedServerError>().is_some());
+        assert!(bp.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert!(disk
+            .into_response()
+            .extensions()
+            .get::<nanosiem_api_lib::ExpectedServerError>()
+            .is_none());
+        let internal = map_nano_search_error(nanosiem_search::SearchError::InternalError(
+            "boom".to_string(),
+        ));
+        assert!(matches!(internal, ApiError::InternalError(_)));
+    }
+
+    #[test]
     fn test_substitute_variables_piped_quotes_and_isolates() {
         let query = "source_type = $source AND severity = $level";
         let mut vars = HashMap::new();
@@ -373,7 +782,7 @@ mod tests {
 
         // Piped arm quote-wraps bare values so multi-word / special-char values
         // stay a single term (DSH4/DSH19).
-        let result = substitute_variables(query, &Some(vars), false);
+        let result = substitute_variables(query, &Some(vars), false).unwrap();
         assert_eq!(result, "source_type = \"apache\" AND severity = \"error\"");
     }
 
@@ -384,14 +793,14 @@ mod tests {
         vars.insert("source".to_string(), "O'Brien".to_string());
 
         // SQL arm doubles single quotes; the author supplies the quotes.
-        let result = substitute_variables(query, &Some(vars), true);
+        let result = substitute_variables(query, &Some(vars), true).unwrap();
         assert_eq!(result, "source_type = 'O''Brien'");
     }
 
     #[test]
     fn test_substitute_variables_no_vars() {
         let query = "source_type = apache";
-        let result = substitute_variables(query, &None, false);
+        let result = substitute_variables(query, &None, false).unwrap();
         assert_eq!(result, "source_type = apache");
     }
 
@@ -402,7 +811,7 @@ mod tests {
         vars.insert("source".to_string(), "apache".to_string());
         // $level is not provided, should remain as-is.
 
-        let result = substitute_variables(query, &Some(vars), false);
+        let result = substitute_variables(query, &Some(vars), false).unwrap();
         assert_eq!(result, "source_type = \"apache\" AND severity = $level");
     }
 
@@ -414,7 +823,7 @@ mod tests {
         vars.insert("host".to_string(), "web1".to_string());
         vars.insert("host_group".to_string(), "prod".to_string());
 
-        let result = substitute_variables(query, &Some(vars), false);
+        let result = substitute_variables(query, &Some(vars), false).unwrap();
         assert_eq!(result, "src_host=\"web1\" AND group=\"prod\"");
     }
 
@@ -426,7 +835,7 @@ mod tests {
         let mut vars = HashMap::new();
         vars.insert("path".to_string(), r#"C:\Windows\a"b"#.to_string());
 
-        let result = substitute_variables(query, &Some(vars), false);
+        let result = substitute_variables(query, &Some(vars), false).unwrap();
         assert_eq!(result, r#"file_path="C:\Windows\ab""#);
     }
 
@@ -438,7 +847,460 @@ mod tests {
         let mut vars = HashMap::new();
         vars.insert("user".to_string(), "John \"JD\" Smith".to_string());
 
-        let result = substitute_variables(query, &Some(vars), false);
+        let result = substitute_variables(query, &Some(vars), false).unwrap();
         assert_eq!(result, "user=\"John JD Smith\"");
+    }
+
+    #[test]
+    fn test_substitute_variables_rejects_quadratic_expansion_bomb() {
+        let query = "$a ".repeat(200);
+        let mut vars = HashMap::new();
+        vars.insert("a".to_string(), "x".repeat(2000));
+        assert!(substitute_variables(&query, &Some(vars), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn panel_query_nano_ocsf_executes_npl_with_rbac_and_time_range() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::TimeRangeInput;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_ocsf_dash_panel_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let base_ms = (now - Duration::minutes(15)).timestamp_millis();
+        let sysmon_stid = deterministic_source_type_id("windows_sysmon");
+        let secret_stid = deterministic_source_type_id("hr_payroll");
+
+        let make_rec = |offset_ms: i64, st: &str, stid: u16, host: &str, rand: u64| {
+            let payload = json!({
+                "class_uid": 1007,
+                "device": { "hostname": host },
+                "process": { "name": "powershell.exe" },
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(base_ms + offset_ms, 1007, 1, rand),
+                event_time_ms: base_ms + offset_ms,
+                ingest_time_ms: base_ms + offset_ms + 5,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: stid,
+                source_type: st.to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let recs = vec![
+            make_rec(60_000, "windows_sysmon", sysmon_stid, "wkstn-01", 1),
+            make_rec(120_000, "windows_sysmon", sysmon_stid, "wkstn-01", 2),
+            make_rec(180_000, "windows_sysmon", sysmon_stid, "wkstn-02", 3),
+            make_rec(240_000, "hr_payroll", secret_stid, "payroll-01", 4),
+        ];
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("panel_seg.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "panel_seg".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "panel_seg.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let restricted = ScopeSet::from_denied(["hr_payroll".to_string()].into_iter().collect());
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(5));
+
+        // 1. Aggregation panel query with variable substitution & RBAC
+        let mut vars = HashMap::new();
+        vars.insert("host".to_string(), "wkstn-01".to_string());
+        let q = substitute_variables(
+            "device.hostname=$host | stats count by device.hostname",
+            &Some(vars),
+            false,
+        )
+        .unwrap();
+        let req = SearchRequest {
+            query: q,
+            time_range: tr.clone(),
+            limit: Some(PANEL_ROW_LIMIT),
+            offset: None,
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: true,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let test_uid = uuid::Uuid::now_v7();
+        let (resp, cached, _) = execute_piped_panel_nano_ocsf(
+            &nano,
+            &req,
+            &restricted,
+            None,
+            None,
+            None,
+            test_uid,
+            nanosiem_core::search::QueryPriority::Interactive,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!cached);
+        assert_eq!(resp.total_count, 1);
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0]["device.hostname"], "wkstn-01");
+        assert_eq!(resp.results[0]["count"], 2);
+
+        // 2. Wildcard panel query under restricted scope must hide hr_payroll
+        let star_req = SearchRequest {
+            query: "* | stats count by source_type".to_string(),
+            time_range: tr,
+            ..req
+        };
+        let (star_resp, _, _) = execute_piped_panel_nano_ocsf(
+            &nano,
+            &star_req,
+            &restricted,
+            None,
+            None,
+            None,
+            test_uid,
+            nanosiem_core::search::QueryPriority::Interactive,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(star_resp.results.len(), 1);
+        assert_eq!(star_resp.results[0]["source_type"], "windows_sysmon");
+        assert_eq!(star_resp.results[0]["count"], 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn panel_query_sql_nano_ocsf_enforces_rbac_audit_signals_and_table_alias() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::{ScopeSet, TokenClaims};
+        use nanosiem_core::TimeRangeInput;
+        use serde_json::json;
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_ocsf_dash_sql_panel_{}",
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let base_ms = (now - Duration::minutes(15)).timestamp_millis();
+        let sysmon_stid = deterministic_source_type_id("windows_sysmon");
+        let audit_stid = deterministic_source_type_id("audit");
+        let finding_stid = deterministic_source_type_id("detection_finding");
+
+        let make_rec = |offset_ms: i64, class_uid: u32, st: &str, stid: u16, host: &str, rand: u64| {
+            let payload = json!({
+                "class_uid": class_uid,
+                "device": { "hostname": host },
+                "process": { "name": "powershell.exe" },
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(base_ms + offset_ms, class_uid, 1, rand),
+                event_time_ms: base_ms + offset_ms,
+                ingest_time_ms: base_ms + offset_ms + 5,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: stid,
+                source_type: st.to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        // Write one segment per (class_uid, source_type), matching nano-spool's
+        // segment partitioning invariant.
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let batches = [
+            (
+                "sql_panel_sysmon",
+                vec![
+                    make_rec(60_000, 1007, "windows_sysmon", sysmon_stid, "wkstn-01", 1),
+                    make_rec(120_000, 1007, "windows_sysmon", sysmon_stid, "wkstn-02", 2),
+                ],
+            ),
+            (
+                "sql_panel_audit",
+                vec![make_rec(180_000, 6003, "audit", audit_stid, "ctrl-01", 3)],
+            ),
+            (
+                "sql_panel_finding",
+                vec![make_rec(
+                    240_000,
+                    2004,
+                    "detection_finding",
+                    finding_stid,
+                    "wkstn-01",
+                    4,
+                )],
+            ),
+        ];
+        for (seg_id, recs) in batches {
+            let rel = format!("{seg_id}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &dir.join(&rel),
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, rel, "l0"), None)
+                .unwrap();
+        }
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(5));
+
+        let make_auth = |perms: &[&str], denied: &[&str]| {
+            let mut auth = AuthContext::from_jwt(TokenClaims {
+                sid: None,
+                iss: "nanosiem".to_string(),
+                aud: "nanosiem".to_string(),
+                sub: Uuid::now_v7(),
+                roles: vec!["analyst".to_string()],
+                permissions: perms.iter().map(|s| s.to_string()).collect(),
+                exp: i64::MAX,
+                iat: 0,
+                jti: Uuid::now_v7(),
+                purpose: "access".to_string(),
+            });
+            if !denied.is_empty() {
+                auth.denied_sources =
+                    ScopeSet::from_denied(denied.iter().map(|s| s.to_string()).collect());
+            }
+            auth
+        };
+
+        // 1. Missing `search:sql` -> 403 Forbidden
+        let no_sql_auth = make_auth(&[permissions::DASHBOARDS_VIEW], &[]);
+        let err = execute_sql_panel_nano_ocsf(
+            &nano,
+            &no_sql_auth,
+            "SELECT COUNT(*) AS cnt FROM ocsf_events",
+            &tr,
+            &no_sql_auth.effective_viewer_scope(),
+        )
+        .await
+        .expect_err("missing search:sql must fail");
+        assert!(matches!(err, ApiError::Forbidden(_)), "got {err:?}");
+
+        // 2. Source-scoped principal -> 400 SqlValidationError (fail closed)
+        let scoped_auth = make_auth(
+            &[permissions::DASHBOARDS_VIEW, permissions::SEARCH_SQL],
+            &["hr_payroll"],
+        );
+        let err = execute_sql_panel_nano_ocsf(
+            &nano,
+            &scoped_auth,
+            "SELECT COUNT(*) AS cnt FROM ocsf_events",
+            &tr,
+            &scoped_auth.effective_viewer_scope(),
+        )
+        .await
+        .expect_err("source-scoped raw SQL must fail closed");
+        assert!(matches!(err, ApiError::SqlValidationError(_)), "got {err:?}");
+
+        // 3. Analyst without audit:view or detections:view:
+        //    - Legacy `ocsf_logs` + `$__timeFilter(timestamp)` succeeds
+        //    - Only the 2 windows_sysmon rows are visible (audit + 2004 hidden)
+        //    - Direct `ocsf_detection_finding` is 403 Forbidden
+        let basic_auth = make_auth(&[permissions::DASHBOARDS_VIEW, permissions::SEARCH_SQL], &[]);
+        let basic_scope = basic_auth.effective_viewer_scope();
+        let (resp, truncated) = execute_sql_panel_nano_ocsf(
+            &nano,
+            &basic_auth,
+            "SELECT source_type, COUNT(*) AS cnt FROM ocsf_logs WHERE $__timeFilter(timestamp) GROUP BY source_type",
+            &tr,
+            &basic_scope,
+        )
+        .await
+        .expect("basic SQL panel with ocsf_logs alias must succeed");
+        assert!(!truncated);
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0]["source_type"], "windows_sysmon");
+        assert_eq!(resp.results[0]["cnt"], 2);
+        assert_eq!(
+            resp.column_order,
+            Some(vec!["source_type".to_string(), "cnt".to_string()])
+        );
+
+        let err = execute_sql_panel_nano_ocsf(
+            &nano,
+            &basic_auth,
+            "SELECT COUNT(*) AS cnt FROM ocsf_detection_finding",
+            &tr,
+            &basic_scope,
+        )
+        .await
+        .expect_err("ocsf_detection_finding without detections:view must be 403");
+        assert!(matches!(err, ApiError::Forbidden(_)), "got {err:?}");
+
+        // 4. Full-privilege admin with audit:view + detections:view sees all 4 rows
+        let admin_auth = make_auth(
+            &[
+                permissions::DASHBOARDS_VIEW,
+                permissions::SEARCH_SQL,
+                permissions::AUDIT_VIEW,
+                permissions::DETECTIONS_VIEW,
+            ],
+            &[],
+        );
+        let admin_scope = admin_auth.effective_viewer_scope();
+        let (admin_resp, _) = execute_sql_panel_nano_ocsf(
+            &nano,
+            &admin_auth,
+            "SELECT COUNT(*) AS cnt FROM ocsf_events WHERE $__timeFilter(timestamp)",
+            &tr,
+            &admin_scope,
+        )
+        .await
+        .expect("admin SQL panel must succeed");
+        assert_eq!(admin_resp.results[0]["cnt"], 4);
+
+        // 5. Read-only SQL sandbox rejects DDL and external file reads
+        for bad_sql in [
+            "DROP TABLE ocsf_events",
+            "SELECT * FROM read_parquet('/tmp/evil.parquet')",
+        ] {
+            let err = execute_sql_panel_nano_ocsf(
+                &nano,
+                &admin_auth,
+                bad_sql,
+                &tr,
+                &admin_scope,
+            )
+            .await
+            .expect_err("unsafe SQL must be rejected");
+            assert!(matches!(err, ApiError::SqlValidationError(_)), "sql={bad_sql} got {err:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn carbon_480_panel_sql_executor_is_sized_and_piped_panel_enforces_admission() {
+        use chrono::{Duration, Utc};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::search::TimeRangeInput;
+        use uuid::Uuid;
+
+        let sizing = nano_spool::sizing::resolve_current_auto_sized_config();
+        let quota = panel_sql_executor().quota();
+        assert!(
+            quota.max_memory_mb <= sizing.duckdb_memory_limit_mib as usize,
+            "panel SQL executor memory {} MiB exceeded sizing {} MiB",
+            quota.max_memory_mb,
+            sizing.duckdb_memory_limit_mib
+        );
+        assert!(
+            quota.max_concurrent_queries <= sizing.max_concurrent_duckdb.max(1),
+            "panel SQL executor per-principal concurrency {} exceeded sizing {}",
+            quota.max_concurrent_queries,
+            sizing.max_concurrent_duckdb
+        );
+
+        // Verify `run_live_piped_panel_nano_ocsf` rejects with TooManyRequests when per-user
+        // admission slots are saturated!
+        let dir = std::env::temp_dir().join(format!(
+            "c480_panel_adm_{}",
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nano = std::sync::Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let admission = std::sync::Arc::new(nanosiem_core::search::AdmissionController::new(
+            nanosiem_core::search::AdmissionConfig {
+                global_adhoc_limit: 4,
+                per_user_limit: 1,
+                max_queue_depth: 0,
+                queue_timeout_ms: 50,
+            },
+        ));
+        let user_id = Uuid::now_v7();
+        let _held = admission
+            .acquire(
+                "occupy-user-slot",
+                user_id,
+                nanosiem_core::search::QueryPriority::Interactive,
+            )
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let search_req = SearchRequest {
+            query: "* | stats count()".to_string(),
+            time_range: TimeRangeInput::new(now - Duration::hours(1), now),
+            limit: Some(10),
+            offset: None,
+            include_sql: None,
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: true,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let err = run_live_piped_panel_nano_ocsf(
+            &nano,
+            &search_req,
+            &ScopeSet::unrestricted(),
+            None,
+            Some(&admission),
+            user_id,
+            nanosiem_core::search::QueryPriority::Interactive,
+        )
+        .await
+        .expect_err("saturated per-user admission must reject piped dashboard panel");
+        assert!(
+            matches!(err, ApiError::TooManyRequests(_)),
+            "expected TooManyRequests, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

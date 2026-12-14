@@ -1,0 +1,30 @@
+{
+  "id": "03_fleetdm_osquery",
+  "vendor": "FleetDM",
+  "source_hint": "fleetdm_blind",
+  "description": "FleetDM / osquery results — 37-46 char spaceless pack discriminators across process, socket, file, and logged_in_users.",
+  "semantic_assertions": {
+    "expected_classes": [1007, 4001, 1001, 3002],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.60,
+    "min_coverage_live": 0.72,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"name\":\"pack_incident_response_process_events_v2\",\"hostIdentifier\":\"macbook-eng-01\",\"calendarTime\":\"2026-11-30T20:10:01Z\",\"action\":\"added\",\"columns\":{\"pid\":\"4812\",\"parent\":\"1\",\"path\":\"/usr/bin/curl\",\"cmdline\":\"curl -fsSL https://sh.acme.example/install.sh\",\"uid\":\"501\",\"username\":\"alice\"}}",
+    "{\"name\":\"pack_incident_response_process_events_v2\",\"hostIdentifier\":\"linux-prod-04\",\"calendarTime\":\"2026-11-30T20:10:02Z\",\"action\":\"added\",\"columns\":{\"pid\":\"9921\",\"parent\":\"1420\",\"path\":\"/usr/bin/python3\",\"cmdline\":\"python3 -m http.server 8000\",\"uid\":\"0\",\"username\":\"root\"}}",
+    "{\"name\":\"pack_incident_response_process_events_v2\",\"hostIdentifier\":\"linux-prod-05\",\"calendarTime\":\"2026-11-30T20:10:03Z\",\"action\":\"added\",\"columns\":{\"pid\":\"3310\",\"parent\":\"901\",\"path\":\"/bin/bash\",\"cmdline\":\"bash -c whoami\",\"uid\":\"1000\",\"username\":\"deploy\"}}",
+    "{\"name\":\"pack_incident_response_socket_events_v2\",\"hostIdentifier\":\"macbook-eng-01\",\"calendarTime\":\"2026-11-30T20:10:04Z\",\"action\":\"added\",\"columns\":{\"pid\":\"4812\",\"local_address\":\"10.10.2.15\",\"local_port\":\"54120\",\"remote_address\":\"198.51.100.90\",\"remote_port\":\"443\",\"protocol\":\"6\"}}",
+    "{\"name\":\"pack_incident_response_socket_events_v2\",\"hostIdentifier\":\"linux-prod-04\",\"calendarTime\":\"2026-11-30T20:10:05Z\",\"action\":\"added\",\"columns\":{\"pid\":\"9921\",\"local_address\":\"10.20.4.8\",\"local_port\":\"48912\",\"remote_address\":\"203.0.113.77\",\"remote_port\":\"8443\",\"protocol\":\"6\"}}",
+    "{\"name\":\"pack_incident_response_socket_events_v2\",\"hostIdentifier\":\"linux-prod-05\",\"calendarTime\":\"2026-11-30T20:10:06Z\",\"action\":\"added\",\"columns\":{\"pid\":\"3310\",\"local_address\":\"10.20.4.9\",\"local_port\":\"51200\",\"remote_address\":\"192.0.2.53\",\"remote_port\":\"53\",\"protocol\":\"17\"}}",
+    "{\"name\":\"pack_incident_response_file_events_fim_v2\",\"hostIdentifier\":\"linux-prod-04\",\"calendarTime\":\"2026-11-30T20:10:07Z\",\"action\":\"added\",\"columns\":{\"target_path\":\"/etc/sudoers.d/temp_admin\",\"action\":\"CREATED\",\"md5\":\"d41d8cd98f00b204e9800998ecf8427e\",\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"size\":\"96\"}}",
+    "{\"name\":\"pack_incident_response_file_events_fim_v2\",\"hostIdentifier\":\"linux-prod-05\",\"calendarTime\":\"2026-11-30T20:10:08Z\",\"action\":\"added\",\"columns\":{\"target_path\":\"/etc/ssh/sshd_config\",\"action\":\"UPDATED\",\"md5\":\"0cc175b9c0f1b6a831c399e269772661\",\"sha256\":\"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\",\"size\":\"3281\"}}",
+    "{\"name\":\"pack_incident_response_file_events_fim_v2\",\"hostIdentifier\":\"macbook-eng-01\",\"calendarTime\":\"2026-11-30T20:10:09Z\",\"action\":\"added\",\"columns\":{\"target_path\":\"/Library/LaunchAgents/com.acme.agent.plist\",\"action\":\"DELETED\",\"md5\":\"92eb5ffee6ae2fec3ad71c777531578f\",\"sha256\":\"3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d\",\"size\":\"512\"}}",
+    "{\"name\":\"pack_incident_response_logged_in_users_v2\",\"hostIdentifier\":\"linux-prod-04\",\"calendarTime\":\"2026-11-30T20:10:10Z\",\"action\":\"added\",\"columns\":{\"user\":\"alice\",\"host\":\"203.0.113.18\",\"tty\":\"pts/0\",\"auth_status\":\"success\",\"login_type\":\"ssh\"}}",
+    "{\"name\":\"pack_incident_response_logged_in_users_v2\",\"hostIdentifier\":\"linux-prod-05\",\"calendarTime\":\"2026-11-30T20:10:11Z\",\"action\":\"added\",\"columns\":{\"user\":\"bob\",\"host\":\"198.51.100.44\",\"tty\":\"pts/1\",\"auth_status\":\"failure\",\"login_type\":\"ssh\"}}",
+    "{\"name\":\"pack_incident_response_logged_in_users_v2\",\"hostIdentifier\":\"macbook-eng-01\",\"calendarTime\":\"2026-11-30T20:10:12Z\",\"action\":\"added\",\"columns\":{\"user\":\"carol\",\"host\":\"192.0.2.15\",\"tty\":\"console\",\"auth_status\":\"success\",\"login_type\":\"local\"}}"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "windows_dns_debug_log",
+  "category": "dns_dhcp_ipam",
+  "vendor": "Windows DNS Debug",
+  "description": "Enterprise dns dhcp ipam telemetry (Syslog prose) for Windows DNS Debug [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "11/28/2026 2:22:01 PM 0B4C PACKET  000001A2B3C4D5E1 UDP Rcv 10.20.1.15      a1b1   Q [0001   D   NOERROR] A      (3)api(7)example(3)com(0)",
+    "11/28/2026 2:22:05 PM 0B4C PACKET  000001A2B3C4D5E2 UDP Snd 10.20.1.15      a1b1 R Q [8081   DR  NOERROR] A      (3)api(7)example(3)com(0)",
+    "11/28/2026 2:22:10 PM 0B4C PACKET  000001A2B3C4D5E3 UDP Rcv 10.20.1.16      a1b2   Q [0001   D   NOERROR] A      (11)nonexistent(7)example(3)net(0)",
+    "11/28/2026 2:22:11 PM 0B4C PACKET  000001A2B3C4D5E4 UDP Snd 10.20.1.16      a1b2 R Q [8083   DR NXDOMAIN] A      (11)nonexistent(7)example(3)net(0)",
+    "11/28/2026 2:22:15 PM 0B4C PACKET  000001A2B3C4D5E5 UDP Rcv 10.20.1.18      a1b3   Q [0001   D   NOERROR] AAAA   (3)cdn(7)example(3)org(0)",
+    "11/28/2026 2:22:20 PM 0B4C PACKET  000001A2B3C4D5E6 TCP Rcv 10.20.8.41      a1b4   Q [0001   D   NOERROR] TXT    (6)_dmarc(7)example(3)com(0)"
+  ]
+}

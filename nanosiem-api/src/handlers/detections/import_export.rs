@@ -76,6 +76,10 @@ pub async fn import_detections(
         }
     }
 
+    if imported > 0 {
+        state.spawn_nano_tier0_rules_sync();
+    }
+
     // Emit audit event
     state.emit_audit(
         AuditEvent::builder(AuditSource::Detection, RULES_IMPORTED)

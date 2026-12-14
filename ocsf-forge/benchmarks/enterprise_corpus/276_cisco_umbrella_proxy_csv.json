@@ -1,0 +1,23 @@
+{
+  "id": "cisco_umbrella_proxy_csv",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Cisco Umbrella Proxy",
+  "description": "Enterprise network firewall sase routing telemetry (TSV/CSV/Pipe/ELFF) for Cisco Umbrella Proxy [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "\"Timestamp\",\"Identities\",\"Internal IP\",\"External IP\",\"Destination IP\",\"Content Type\",\"Verdict\",\"URL\",\"Referer\",\"User Agent\",\"Status Code\",\"Request Size\",\"Response Size\",\"SHA-SHA256\",\"Categories\",\"AV Detections\",\"AMP Disposition\",\"Blocked Categories\"",
+    "\"2026-11-28 14:22:01\",\"alice@corp.example.com\",\"10.20.1.15\",\"198.51.100.10\",\"198.51.100.44\",\"application/json\",\"ALLOWED\",\"https://api.example.com/v2/orders\",\"https://portal.example.com/\",\"Mozilla/5.0\",\"200\",\"420\",\"8192\",\"\",\"Business Services\",\"\",\"Clean\",\"\"",
+    "\"2026-11-28 14:22:05\",\"bob@corp.example.com\",\"10.20.1.16\",\"198.51.100.10\",\"203.0.113.199\",\"application/x-dosexec\",\"BLOCKED\",\"https://drop.example.net/payload.exe\",\"\",\"CertUtil URL Agent\",\"403\",\"210\",\"0\",\"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa0001\",\"Malware\",\"Trojan.Win32.Dropper\",\"Malicious\",\"Malware\"",
+    "\"2026-11-28 14:22:10\",\"eve@corp.example.com\",\"10.20.5.33\",\"198.51.100.10\",\"192.0.2.66\",\"text/html\",\"BLOCKED\",\"https://phish.example.org/sso/login\",\"\",\"Mozilla/5.0\",\"403\",\"380\",\"0\",\"\",\"Phishing\",\"\",\"Unknown\",\"Phishing\"",
+    "\"2026-11-28 14:22:15\",\"charlie@corp.example.com\",\"10.20.1.18\",\"198.51.100.10\",\"198.51.100.55\",\"application/pdf\",\"ALLOWED\",\"https://docs.example.com/q4_report.pdf\",\"https://docs.example.com/\",\"Mozilla/5.0\",\"200\",\"312\",\"245760\",\"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb0002\",\"Cloud Storage\",\"\",\"Clean\",\"\"",
+    "\"2026-11-28 14:22:20\",\"dave@corp.example.com\",\"10.20.1.25\",\"198.51.100.10\",\"198.51.100.88\",\"text/plain\",\"ALLOWED\",\"https://updates.example.com/release.txt\",\"\",\"curl/8.7.1\",\"200\",\"180\",\"1024\",\"\",\"Software/Technology\",\"\",\"Clean\",\"\"",
+    "\"2026-11-28 14:22:25\",\"eve@corp.example.com\",\"10.20.5.33\",\"198.51.100.10\",\"203.0.113.199\",\"application/octet-stream\",\"BLOCKED\",\"https://c2.example.net/beacon?id=99\",\"\",\"python-urllib/3.12\",\"403\",\"290\",\"0\",\"\",\"Command and Control\",\"\",\"Malicious\",\"Command and Control\""
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "centripetal_ioc",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Centripetal Networks IOC",
+  "description": "Google SecOps [CENTRIPETAL_IOC] (SYSLOG + KV) — Centripetal RuleGATE threat intelligence IOC enforcement syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 21:50:01 rulegate01.corp.internal rulegate: timestamp=\"2026-11-15T21:50:01Z\" action=\"SHIELD\" direction=\"outbound\" src_ip=\"10.14.8.44\" src_port=\"53102\" dst_ip=\"198.51.100.175\" dst_port=\"443\" proto=\"TCP\" policy=\"ThreatIntel-Shield\" feed=\"RecordedFuture-C2\" ioc=\"198.51.100.175\" threat_category=\"Botnet C2\" severity=\"HIGH\"",
+    "<134>Nov 15 21:50:29 rulegate01.corp.internal rulegate: timestamp=\"2026-11-15T21:50:29Z\" action=\"SHIELD\" direction=\"inbound\" src_ip=\"192.0.2.144\" src_port=\"49102\" dst_ip=\"203.0.113.10\" dst_port=\"443\" proto=\"TCP\" policy=\"ThreatIntel-Shield\" feed=\"CrowdStrike-Intel\" ioc=\"192.0.2.144\" threat_category=\"Active Scanner\" severity=\"MEDIUM\"",
+    "<134>Nov 15 21:51:14 rulegate01.corp.internal rulegate: timestamp=\"2026-11-15T21:51:14Z\" action=\"MONITOR\" direction=\"outbound\" src_ip=\"10.14.3.19\" src_port=\"54120\" dst_ip=\"198.51.100.190\" dst_port=\"9001\" proto=\"TCP\" policy=\"ThreatIntel-Shield\" feed=\"Tor-Exit-List\" ioc=\"198.51.100.190\" threat_category=\"Anonymizer\" severity=\"MEDIUM\"",
+    "<134>Nov 15 21:51:48 rulegate01.corp.internal rulegate: timestamp=\"2026-11-15T21:51:48Z\" action=\"SHIELD\" direction=\"outbound\" src_ip=\"10.14.5.22\" src_port=\"59011\" dst_ip=\"198.51.100.182\" dst_port=\"80\" proto=\"TCP\" policy=\"ThreatIntel-Shield\" feed=\"AlienVault-OTX\" ioc=\"198.51.100.182\" threat_category=\"Malware Dropper\" severity=\"CRITICAL\"",
+    "<134>Nov 15 21:52:22 rulegate01.corp.internal rulegate: timestamp=\"2026-11-15T21:52:22Z\" action=\"SHIELD\" direction=\"inbound\" src_ip=\"198.51.100.195\" src_port=\"51400\" dst_ip=\"203.0.113.20\" dst_port=\"22\" proto=\"TCP\" policy=\"ThreatIntel-Shield\" feed=\"EmergingThreats-SSH\" ioc=\"198.51.100.195\" threat_category=\"Brute Force Host\" severity=\"HIGH\"",
+    "<134>Nov 15 21:53:08 rulegate01.corp.internal rulegate: timestamp=\"2026-11-15T21:53:08Z\" action=\"SHIELD\" direction=\"outbound\" src_ip=\"10.14.6.31\" src_port=\"60211\" dst_ip=\"192.0.2.188\" dst_port=\"53\" proto=\"UDP\" policy=\"ThreatIntel-Shield\" feed=\"PhishTank-DNS\" ioc=\"192.0.2.188\" threat_category=\"Phishing Infra\" severity=\"HIGH\"",
+    "<134>Nov 15 21:53:45 rulegate01.corp.internal rulegate: timestamp=\"2026-11-15T21:53:45Z\" action=\"ALLOW\" direction=\"outbound\" src_ip=\"10.14.2.15\" src_port=\"55410\" dst_ip=\"198.51.100.40\" dst_port=\"443\" proto=\"TCP\" policy=\"ThreatIntel-Shield\" feed=\"Partner-Allowlist\" ioc=\"198.51.100.40\" threat_category=\"Clean\" severity=\"LOW\""
+  ]
+}

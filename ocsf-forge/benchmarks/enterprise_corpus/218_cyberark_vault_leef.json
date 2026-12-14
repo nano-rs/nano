@@ -1,0 +1,22 @@
+{
+  "id": "cyberark_vault_leef",
+  "category": "identity_pam_vault",
+  "vendor": "Cyberark Vault LEEF",
+  "description": "Enterprise identity pam vault telemetry (LEEF) for Cyberark Vault LEEF [wave1]",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cyberark-vault01 LEEF:1.0|CyberArk|Vault|13.2|308|devTime=Nov 28 2026 14:22:01\tsev=5\tcat=Password\tusrName=alice\tsrc=10.20.1.15\tdst=10.20.2.10\taction=Retrieve password\tsafe=Prod-DB-Creds\taccount=svc_db_prod\treason=Ticket#INC-9921",
+    "<134>Nov 28 14:22:06 cyberark-vault01 LEEF:1.0|CyberArk|Vault|13.2|7|devTime=Nov 28 2026 14:22:06\tsev=3\tcat=Authentication\tusrName=bob\tsrc=10.20.1.20\tdst=10.20.0.50\taction=Logon\tapp=PVWA\treason=SSO SAML Auth",
+    "<132>Nov 28 14:22:11 cyberark-vault01 LEEF:1.0|CyberArk|Vault|13.2|9|devTime=Nov 28 2026 14:22:11\tsev=8\tcat=Authentication\tusrName=eve\tsrc=203.0.113.77\tdst=10.20.0.50\taction=Logon Failed\tapp=Vault\treason=Invalid credentials",
+    "<134>Nov 28 14:22:16 cyberark-vault02 LEEF:1.0|CyberArk|Vault|13.2|295|devTime=Nov 28 2026 14:22:16\tsev=5\tcat=Session\tusrName=charlie\tsrc=10.20.1.33\tdst=10.20.3.40\taction=Use password\tsafe=Linux-Root-Accounts\taccount=root\treason=CHG-4410",
+    "<134>Nov 28 14:22:21 cyberark-vault02 LEEF:1.0|CyberArk|Vault|13.2|24|devTime=Nov 28 2026 14:22:21\tsev=6\tcat=Administration\tusrName=secadmin\tsrc=10.20.1.5\tdst=10.20.0.51\taction=Add User\taccount=dave\treason=Onboarding",
+    "<134>Nov 28 14:22:26 cyberark-vault01 LEEF:1.0|CyberArk|Vault|13.2|8|devTime=Nov 28 2026 14:22:26\tsev=2\tcat=Authentication\tusrName=bob\tsrc=10.20.1.20\tdst=10.20.0.50\taction=Logoff\tapp=PVWA\treason=Session ended"
+  ]
+}

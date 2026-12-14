@@ -1,0 +1,24 @@
+{
+  "id": "f5_silverline",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "F5 Silverline",
+  "description": "Google SecOps [F5_SILVERLINE] (SYSLOG, SYSLOG + KV , JSON) — F5 Silverline managed WAF ASM syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:20:01 silverline-waf01 asm_log: timestamp=\"2026-11-15T17:20:01Z\" ip_client=\"198.51.100.47\" dest_ip=\"203.0.113.55\" dest_port=\"443\" method=\"GET\" uri=\"/search?q=<script>alert(1)</script>\" response_code=\"403\" request_status=\"blocked\" violations=\"Attack signature detected\" sig_ids=\"200001475\" policy_name=\"/Common/Silverline-Prod-WAF\" geo_location=\"US\"",
+    "<134>Nov 15 17:20:29 silverline-waf01 asm_log: timestamp=\"2026-11-15T17:20:29Z\" ip_client=\"198.51.100.88\" dest_ip=\"203.0.113.55\" dest_port=\"443\" method=\"POST\" uri=\"/api/login?user=admin'--\" response_code=\"403\" request_status=\"blocked\" violations=\"SQL Injection signature\" sig_ids=\"200002104\" policy_name=\"/Common/Silverline-Prod-WAF\" geo_location=\"DE\"",
+    "<134>Nov 15 17:21:14 silverline-waf01 asm_log: timestamp=\"2026-11-15T17:21:14Z\" ip_client=\"192.0.2.77\" dest_ip=\"203.0.113.55\" dest_port=\"443\" method=\"GET\" uri=\"/../../etc/shadow\" response_code=\"403\" request_status=\"blocked\" violations=\"Illegal meta character in URL\" sig_ids=\"200000098\" policy_name=\"/Common/Silverline-Prod-WAF\" geo_location=\"NL\"",
+    "<134>Nov 15 17:21:48 silverline-waf01 asm_log: timestamp=\"2026-11-15T17:21:48Z\" ip_client=\"198.51.100.25\" dest_ip=\"203.0.113.55\" dest_port=\"443\" method=\"GET\" uri=\"/index.html\" response_code=\"200\" request_status=\"passed\" violations=\"None\" sig_ids=\"0\" policy_name=\"/Common/Silverline-Prod-WAF\" geo_location=\"GB\"",
+    "<134>Nov 15 17:22:22 silverline-waf01 asm_log: timestamp=\"2026-11-15T17:22:22Z\" ip_client=\"203.0.113.92\" dest_ip=\"203.0.113.55\" dest_port=\"443\" method=\"POST\" uri=\"/upload.php\" response_code=\"403\" request_status=\"blocked\" violations=\"Illegal file type\" sig_ids=\"200003101\" policy_name=\"/Common/Silverline-Prod-WAF\" geo_location=\"FR\"",
+    "<134>Nov 15 17:23:08 silverline-waf01 asm_log: timestamp=\"2026-11-15T17:23:08Z\" ip_client=\"198.51.100.109\" dest_ip=\"203.0.113.55\" dest_port=\"443\" method=\"GET\" uri=\"/api/export\" response_code=\"403\" request_status=\"alerted\" violations=\"Bot signature matched\" sig_ids=\"200004220\" policy_name=\"/Common/Silverline-Prod-WAF\" geo_location=\"CA\"",
+    "<134>Nov 15 17:23:45 silverline-waf01 asm_log: timestamp=\"2026-11-15T17:23:45Z\" ip_client=\"198.51.100.115\" dest_ip=\"203.0.113.55\" dest_port=\"443\" method=\"PUT\" uri=\"/api/config\" response_code=\"403\" request_status=\"blocked\" violations=\"Illegal HTTP method\" sig_ids=\"200000044\" policy_name=\"/Common/Silverline-Prod-WAF\" geo_location=\"JP\""
+  ]
+}

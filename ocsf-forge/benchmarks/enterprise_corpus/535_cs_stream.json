@@ -1,0 +1,24 @@
+{
+  "id": "cs_stream",
+  "category": "gsec_w5_cloud_sec",
+  "vendor": "CrowdStrike Falcon Stream",
+  "description": "Google SecOps [CS_STREAM] (KV (LEEF, CEF), JSON) — CrowdStrike Falcon SIEM Connector event stream in CEF format",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    1007,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "CEF:0|CrowdStrike|FalconHost|1.0|DetectionSummaryEvent|Encoded PowerShell Execution|8|rt=1794471262142 cat=Execution act=Blocked src=10.20.1.15 dst=203.0.113.10 suser=alice.chen dhost=WKSTN-WIN-01.corp.internal fname=powershell.exe fileHash=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 cs1=winword.exe cs1Label=ParentProcessName cs2=acme-prod cs2Label=CustomerName cs5=https://falcon.crowdstrike.com/activity/detections/detail/ldt:a1b2c3d4-1111-4a2b-8c3d-000000000101 cs5Label=FalconLink externalId=a1b2c3d4-1111-4a2b-8c3d-000000000101",
+    "CEF:0|CrowdStrike|FalconHost|1.0|DetectionSummaryEvent|Credential Dumping LSASS Access|9|rt=1794656225819 cat=Credential Access act=Blocked src=10.20.2.28 dst=192.0.2.21 suser=bob.patel dhost=WKSTN-WIN-02.corp.internal fname=mimikatz.exe fileHash=2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae cs1=cmd.exe cs1Label=ParentProcessName cs2=acme-prod cs2Label=CustomerName cs5=https://falcon.crowdstrike.com/activity/detections/detail/ldt:b2c3d4e5-2222-4b3c-9d4e-000000000202 cs5Label=FalconLink externalId=b2c3d4e5-2222-4b3c-9d4e-000000000202",
+    "CEF:0|CrowdStrike|FalconHost|1.0|DetectionSummaryEvent|Suspicious Scheduled Task Created|6|rt=1794752561304 cat=Persistence act=Detected src=10.20.4.42 dst=198.51.100.62 suser=carol.kim dhost=WKSTN-WIN-03.corp.internal fname=schtasks.exe fileHash=4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce cs1=powershell.exe cs1Label=ParentProcessName cs2=acme-prod cs2Label=CustomerName cs5=https://falcon.crowdstrike.com/activity/detections/detail/ldt:c3d4e5f6-3333-4c4d-ae5f-000000000303 cs5Label=FalconLink externalId=c3d4e5f6-3333-4c4d-ae5f-000000000303",
+    "CEF:0|CrowdStrike|FalconHost|1.0|AuthActivityAuditEvent|Falcon Console Login Succeeded|3|rt=1794934099651 cat=Authentication act=Success src=10.20.8.71 dst=203.0.113.79 suser=dave.okafor dhost=WKSTN-WIN-04.corp.internal fname=console fileHash=6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b cs1=idp cs1Label=ParentProcessName cs2=acme-prod cs2Label=CustomerName cs5=https://falcon.crowdstrike.com/activity/detections/detail/ldt:d4e5f6a7-4444-4d5e-bf6a-000000000404 cs5Label=FalconLink externalId=d4e5f6a7-4444-4d5e-bf6a-000000000404",
+    "CEF:0|CrowdStrike|FalconHost|1.0|UserActivityAuditEvent|Host Containment Initiated|5|rt=1795079133092 cat=Response act=Success src=172.16.12.19 dst=192.0.2.118 suser=elena.rossi dhost=WKSTN-WIN-05.corp.internal fname=falcon-ui fileHash=d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35 cs1=api cs1Label=ParentProcessName cs2=acme-prod cs2Label=CustomerName cs5=https://falcon.crowdstrike.com/activity/detections/detail/ldt:e5f6a7b8-5555-4e6f-8a7b-000000000505 cs5Label=FalconLink externalId=e5f6a7b8-5555-4e6f-8a7b-000000000505",
+    "CEF:0|CrowdStrike|FalconHost|1.0|DetectionSummaryEvent|Cobalt Strike Beacon Network Activity|10|rt=1795290672488 cat=Command and Control act=Blocked src=172.16.18.64 dst=198.51.100.154 suser=frank.silva dhost=WKSTN-WIN-06.corp.internal fname=rundll32.exe fileHash=4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a cs1=explorer.exe cs1Label=ParentProcessName cs2=acme-prod cs2Label=CustomerName cs5=https://falcon.crowdstrike.com/activity/detections/detail/ldt:f6a7b8c9-6666-4f7a-9b8c-000000000606 cs5Label=FalconLink externalId=f6a7b8c9-6666-4f7a-9b8c-000000000606",
+    "CEF:0|CrowdStrike|FalconHost|1.0|IncidentSummaryEvent|Multi-Stage Lateral Movement Incident|9|rt=1795558727915 cat=Lateral Movement act=Detected src=10.24.6.103 dst=203.0.113.201 suser=grace.wu dhost=WKSTN-WIN-07.corp.internal fname=psexec.exe fileHash=ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d cs1=services.exe cs1Label=ParentProcessName cs2=acme-prod cs2Label=CustomerName cs5=https://falcon.crowdstrike.com/activity/detections/detail/ldt:07b8c9da-7777-408b-ac9d-000000000707 cs5Label=FalconLink externalId=07b8c9da-7777-408b-ac9d-000000000707"
+  ]
+}

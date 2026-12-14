@@ -1,0 +1,26 @@
+{
+  "id": "harness_io",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Harness IO",
+  "description": "Google SecOps [HARNESS_IO] (JSON) — Harness Platform CI/CD Audit Trail API JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3004,
+    1006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"auditId\":\"4be82a8b-1c69-4883-a662-292f694c8b1d\",\"timestamp\":1794780005042,\"eventTime\":\"2026-11-15T22:00:05Z\",\"accountIdentifier\":\"corp_harness_acct\",\"orgIdentifier\":\"engineering\",\"projectIdentifier\":\"payments_platform\",\"action\":\"EXECUTE\",\"module\":\"CD\",\"authenticationInfo\":{\"principal\":{\"type\":\"USER\",\"identifier\":\"a.morgan@corp.example\",\"username\":\"a.morgan\"}},\"resource\":{\"type\":\"PIPELINE\",\"identifier\":\"prod_k8s_rollout\"},\"httpRequestInfo\":{\"clientIpAddress\":\"192.0.2.77\",\"requestMethod\":\"POST\",\"requestUrl\":\"/pipeline/api/pipeline/execute/prod_k8s_rollout\"}}",
+    "{\"auditId\":\"239cfdbc-5748-4865-aea0-e497df0dcdfa\",\"timestamp\":1794866838179,\"eventTime\":\"2026-11-16T22:07:18Z\",\"accountIdentifier\":\"corp_harness_acct\",\"orgIdentifier\":\"engineering\",\"projectIdentifier\":\"payments_platform\",\"action\":\"UPDATE\",\"module\":\"PLATFORM\",\"authenticationInfo\":{\"principal\":{\"type\":\"USER\",\"identifier\":\"b.patel@corp.example\",\"username\":\"b.patel\"}},\"resource\":{\"type\":\"SECRET\",\"identifier\":\"db_migration_secret_ref\"},\"httpRequestInfo\":{\"clientIpAddress\":\"192.0.2.91\",\"requestMethod\":\"PUT\",\"requestUrl\":\"/ng/api/v2/secrets/db_migration_secret_ref\"}}",
+    "{\"auditId\":\"dcf37a87-3dd4-4958-a205-b5e549b3b232\",\"timestamp\":1794953671316,\"eventTime\":\"2026-11-17T22:14:31Z\",\"accountIdentifier\":\"corp_harness_acct\",\"orgIdentifier\":\"engineering\",\"projectIdentifier\":\"payments_platform\",\"action\":\"CREATE\",\"module\":\"PLATFORM\",\"authenticationInfo\":{\"principal\":{\"type\":\"USER\",\"identifier\":\"c.rivera@corp.example\",\"username\":\"c.rivera\"}},\"resource\":{\"type\":\"ROLE_ASSIGNMENT\",\"identifier\":\"prod_deployer_binding\"},\"httpRequestInfo\":{\"clientIpAddress\":\"192.0.2.104\",\"requestMethod\":\"POST\",\"requestUrl\":\"/authz/api/roleassignments\"}}",
+    "{\"auditId\":\"90b5c6df-f799-47b9-aea2-58d3e57101dd\",\"timestamp\":1795040504453,\"eventTime\":\"2026-11-18T22:21:44Z\",\"accountIdentifier\":\"corp_harness_acct\",\"orgIdentifier\":\"engineering\",\"projectIdentifier\":\"payments_platform\",\"action\":\"LOGIN\",\"module\":\"PLATFORM\",\"authenticationInfo\":{\"principal\":{\"type\":\"USER\",\"identifier\":\"d.kim@corp.example\",\"username\":\"d.kim\"}},\"resource\":{\"type\":\"USER\",\"identifier\":\"sso_session\"},\"httpRequestInfo\":{\"clientIpAddress\":\"192.0.2.118\",\"requestMethod\":\"POST\",\"requestUrl\":\"/ng/api/user/login\"}}",
+    "{\"auditId\":\"4d27e9d0-8835-4f10-a5f4-0595e1f80644\",\"timestamp\":1795127337590,\"eventTime\":\"2026-11-19T22:28:57Z\",\"accountIdentifier\":\"corp_harness_acct\",\"orgIdentifier\":\"engineering\",\"projectIdentifier\":\"payments_platform\",\"action\":\"DELETE\",\"module\":\"CI\",\"authenticationInfo\":{\"principal\":{\"type\":\"USER\",\"identifier\":\"e.vance@corp.example\",\"username\":\"e.vance\"}},\"resource\":{\"type\":\"PIPELINE\",\"identifier\":\"deprecated_build_job\"},\"httpRequestInfo\":{\"clientIpAddress\":\"192.0.2.131\",\"requestMethod\":\"DELETE\",\"requestUrl\":\"/pipeline/api/pipelines/deprecated_build_job\"}}",
+    "{\"auditId\":\"54d18cbb-f5c7-4a58-a37a-5126695ad184\",\"timestamp\":1794782111727,\"eventTime\":\"2026-11-15T22:35:11Z\",\"accountIdentifier\":\"corp_harness_acct\",\"orgIdentifier\":\"engineering\",\"projectIdentifier\":\"payments_platform\",\"action\":\"APPROVE\",\"module\":\"CD\",\"authenticationInfo\":{\"principal\":{\"type\":\"USER\",\"identifier\":\"f.okonkwo@corp.example\",\"username\":\"f.okonkwo\"}},\"resource\":{\"type\":\"APPROVAL\",\"identifier\":\"prod_release_gate_441\"},\"httpRequestInfo\":{\"clientIpAddress\":\"192.0.2.149\",\"requestMethod\":\"POST\",\"requestUrl\":\"/pipeline/api/approvals/approve\"}}",
+    "{\"auditId\":\"07b7f6a2-94b5-423d-a282-780751f5f066\",\"timestamp\":1794868944864,\"eventTime\":\"2026-11-16T22:42:24Z\",\"accountIdentifier\":\"corp_harness_acct\",\"orgIdentifier\":\"engineering\",\"projectIdentifier\":\"payments_platform\",\"action\":\"UPDATE\",\"module\":\"CCM\",\"authenticationInfo\":{\"principal\":{\"type\":\"USER\",\"identifier\":\"g.chen@corp.example\",\"username\":\"g.chen\"}},\"resource\":{\"type\":\"CONNECTOR\",\"identifier\":\"aws_prod_connector\"},\"httpRequestInfo\":{\"clientIpAddress\":\"192.0.2.162\",\"requestMethod\":\"PUT\",\"requestUrl\":\"/ng/api/connectors/aws_prod_connector\"}}"
+  ]
+}

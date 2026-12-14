@@ -1,0 +1,24 @@
+{
+  "id": "lenel_onguard",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Lenel Onguard Badge Management",
+  "description": "Google SecOps [LENEL_ONGUARD] (JSON) — LenelS2 OnGuard physical badge access control JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"event_id\":\"11319aa6-83fd-49d6-aa50-7f92e5c01b56\",\"event_time_utc\":\"2026-11-15T21:00:05.042Z\",\"event_type\":\"AccessGranted\",\"event_subtype\":\"ValidBadge\",\"panel_name\":\"LNL-X4420-01\",\"reader_name\":\"HQ-DataCenter-In\",\"badge_id\":\"BDG-61000\",\"cardholder_name\":\"Alex Morgan\",\"cardholder_email\":\"a.morgan@corp.example\",\"department\":\"Engineering\",\"result\":\"Granted\",\"location\":\"Building A Floor 3\"}",
+    "{\"event_id\":\"d28489c1-5aeb-4fa9-ab43-c495b9fe7113\",\"event_time_utc\":\"2026-11-16T21:10:18.179Z\",\"event_type\":\"AccessDenied\",\"event_subtype\":\"InvalidFacilityCode\",\"panel_name\":\"LNL-X4420-02\",\"reader_name\":\"HQ-ExecWing-In\",\"badge_id\":\"BDG-61001\",\"cardholder_name\":\"Bina Patel\",\"cardholder_email\":\"b.patel@corp.example\",\"department\":\"Operations\",\"result\":\"Denied\",\"location\":\"Building A Floor 9\"}",
+    "{\"event_id\":\"cbd5401c-4838-4d34-a0e1-fbe51aeb0758\",\"event_time_utc\":\"2026-11-17T21:20:31.316Z\",\"event_type\":\"AccessGranted\",\"event_subtype\":\"BadgeAndPIN\",\"panel_name\":\"LNL-X4420-01\",\"reader_name\":\"HQ-Vault-In\",\"badge_id\":\"BDG-61002\",\"cardholder_name\":\"Carlos Rivera\",\"cardholder_email\":\"c.rivera@corp.example\",\"department\":\"Finance\",\"result\":\"Granted\",\"location\":\"Building A Basement\"}",
+    "{\"event_id\":\"e35af973-0d37-483f-a9d1-99a59840ec05\",\"event_time_utc\":\"2026-11-18T21:30:44.453Z\",\"event_type\":\"DoorAlarm\",\"event_subtype\":\"DoorForcedOpen\",\"panel_name\":\"LNL-X4420-03\",\"reader_name\":\"Warehouse-Bay4\",\"badge_id\":\"BDG-61003\",\"cardholder_name\":\"Dana Kim\",\"cardholder_email\":\"d.kim@corp.example\",\"department\":\"Facilities\",\"result\":\"Alarm\",\"location\":\"Logistics Annex\"}",
+    "{\"event_id\":\"fd8c7ced-d40a-45c8-a8be-5f4f23838192\",\"event_time_utc\":\"2026-11-19T21:40:57.590Z\",\"event_type\":\"AccessGranted\",\"event_subtype\":\"ValidBadge\",\"panel_name\":\"LNL-X4420-04\",\"reader_name\":\"HQ-Lobby-Turnstile2\",\"badge_id\":\"BDG-61004\",\"cardholder_name\":\"Elena Vance\",\"cardholder_email\":\"e.vance@corp.example\",\"department\":\"Security\",\"result\":\"Granted\",\"location\":\"Building A Floor 1\"}",
+    "{\"event_id\":\"a147aa59-8270-495b-a0b4-9e9d9bb50985\",\"event_time_utc\":\"2026-11-15T21:50:11.727Z\",\"event_type\":\"AccessDenied\",\"event_subtype\":\"AntiPassbackViolation\",\"panel_name\":\"LNL-X4420-01\",\"reader_name\":\"HQ-DataCenter-In\",\"badge_id\":\"BDG-61005\",\"cardholder_name\":\"Femi Okonkwo\",\"cardholder_email\":\"f.okonkwo@corp.example\",\"department\":\"IT Ops\",\"result\":\"Denied\",\"location\":\"Building A Floor 3\"}",
+    "{\"event_id\":\"9536c993-5081-4a5e-a18f-fcf1d7d67e9e\",\"event_time_utc\":\"2026-11-16T21:01:24.864Z\",\"event_type\":\"BadgeModified\",\"event_subtype\":\"AccessLevelAdded\",\"panel_name\":\"OnGuardServer\",\"reader_name\":\"AdminConsole\",\"badge_id\":\"BDG-61006\",\"cardholder_name\":\"Grace Chen\",\"cardholder_email\":\"g.chen@corp.example\",\"department\":\"Security\",\"result\":\"Success\",\"location\":\"SOC Console\"}"
+  ]
+}

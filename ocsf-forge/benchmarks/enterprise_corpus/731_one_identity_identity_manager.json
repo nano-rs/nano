@@ -1,0 +1,23 @@
+{
+  "id": "one_identity_identity_manager",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "One Identity Identity Manager",
+  "description": "Google SecOps [ONE_IDENTITY_IDENTITY_MANAGER] (kv , SYSLOG + JSON) — One Identity Identity Manager lifecycle and entitlement syslog+JSON events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3005,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 15:30:01 oim01.corp.internal OneIdentityManager: {\"timestamp\": \"2026-11-15T15:30:01Z\", \"eventId\": \"OIM-1042\", \"eventType\": \"RoleAssignment\", \"actor\": \"iam_admin\", \"targetUser\": \"rjohnson\", \"roleName\": \"VPN-Production-Access\", \"srcIp\": \"10.10.2.70\", \"action\": \"GRANT\", \"status\": \"Success\"}",
+    "<134>Nov 15 15:30:29 oim01.corp.internal OneIdentityManager: {\"timestamp\": \"2026-11-15T15:30:29Z\", \"eventId\": \"OIM-1043\", \"eventType\": \"RoleRevocation\", \"actor\": \"iam_admin\", \"targetUser\": \"contractor04\", \"roleName\": \"VPN-Production-Access\", \"srcIp\": \"10.10.2.70\", \"action\": \"REVOKE\", \"status\": \"Success\"}",
+    "<134>Nov 15 15:31:14 oim01.corp.internal OneIdentityManager: {\"timestamp\": \"2026-11-15T15:31:14Z\", \"eventId\": \"OIM-1010\", \"eventType\": \"UserProvisioned\", \"actor\": \"hr_sync\", \"targetUser\": \"newhire01\", \"roleName\": \"Corp-Standard-Employee\", \"srcIp\": \"10.10.2.71\", \"action\": \"CREATE\", \"status\": \"Success\"}",
+    "<134>Nov 15 15:31:48 oim01.corp.internal OneIdentityManager: {\"timestamp\": \"2026-11-15T15:31:48Z\", \"eventId\": \"OIM-1022\", \"eventType\": \"AccountDisabled\", \"actor\": \"secops\", \"targetUser\": \"departed_usr\", \"roleName\": \"All-Entitled-Roles\", \"srcIp\": \"10.10.2.42\", \"action\": \"DISABLE\", \"status\": \"Success\"}",
+    "<134>Nov 15 15:32:22 oim01.corp.internal OneIdentityManager: {\"timestamp\": \"2026-11-15T15:32:22Z\", \"eventId\": \"OIM-1055\", \"eventType\": \"PrivilegeEscalationRequest\", \"actor\": \"mchen\", \"targetUser\": \"mchen\", \"roleName\": \"Network-Admin-TACACS\", \"srcIp\": \"10.14.2.15\", \"action\": \"REQUEST\", \"status\": \"PendingApproval\"}",
+    "<134>Nov 15 15:33:08 oim01.corp.internal OneIdentityManager: {\"timestamp\": \"2026-11-15T15:33:08Z\", \"eventId\": \"OIM-1056\", \"eventType\": \"PrivilegeEscalationApproved\", \"actor\": \"net_manager\", \"targetUser\": \"mchen\", \"roleName\": \"Network-Admin-TACACS\", \"srcIp\": \"10.10.2.35\", \"action\": \"APPROVE\", \"status\": \"Success\"}",
+    "<134>Nov 15 15:33:45 oim01.corp.internal OneIdentityManager: {\"timestamp\": \"2026-11-15T15:33:45Z\", \"eventId\": \"OIM-1099\", \"eventType\": \"AdminLoginFailed\", \"actor\": \"unknown\", \"targetUser\": \"oim_console\", \"roleName\": \"System-Admin\", \"srcIp\": \"10.10.9.88\", \"action\": \"LOGIN\", \"status\": \"Failure\"}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_fortigate_traffic_kv",
+  "category": "firewalls_ngfw",
+  "vendor": "Fortinet Fortigate Traffic",
+  "description": "Enterprise firewalls ngfw telemetry (KV) for Fortinet Fortigate Traffic [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<189>date=2026-11-28 time=14:22:01 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875721123456789 tz=\"+0000\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.1.15 srcport=51422 srcintf=\"port2\" srcintfrole=\"lan\" dstip=198.51.100.44 dstport=443 dstintf=\"port1\" dstintfrole=\"wan\" sessionid=410201 proto=6 action=\"close\" policyid=14 policytype=\"policy\" service=\"HTTPS\" dstcountry=\"United States\" srccountry=\"Reserved\" trandisp=\"snat\" transip=192.0.2.10 transport=41422 duration=18 sentbyte=1220 rcvdbyte=4800 sentpkt=8 rcvdpkt=12 user=\"alice\" app=\"HTTPS\"",
+    "<189>date=2026-11-28 time=14:22:05 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875725234567890 tz=\"+0000\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=203.0.113.77 srcport=44100 srcintf=\"port1\" srcintfrole=\"wan\" dstip=198.51.100.10 dstport=22 dstintf=\"port3\" dstintfrole=\"dmz\" sessionid=410202 proto=6 action=\"deny\" policyid=0 policytype=\"policy\" service=\"SSH\" dstcountry=\"United States\" srccountry=\"United States\" trandisp=\"noop\" duration=0 sentbyte=60 rcvdbyte=0 sentpkt=1 rcvdpkt=0 app=\"SSH\"",
+    "<189>date=2026-11-28 time=14:22:10 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875730345678901 tz=\"+0000\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.1.18 srcport=53011 srcintf=\"port2\" srcintfrole=\"lan\" dstip=192.0.2.53 dstport=53 dstintf=\"port1\" dstintfrole=\"wan\" sessionid=410203 proto=17 action=\"accept\" policyid=5 policytype=\"policy\" service=\"DNS\" trandisp=\"snat\" transip=192.0.2.10 transport=43011 duration=2 sentbyte=96 rcvdbyte=192 sentpkt=1 rcvdpkt=1 user=\"charlie\" app=\"DNS\"",
+    "<189>date=2026-11-28 time=14:22:15 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875735456789012 tz=\"+0000\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"warning\" vd=\"root\" srcip=10.20.5.33 srcport=49880 srcintf=\"port2\" srcintfrole=\"lan\" dstip=10.20.9.5 dstport=445 dstintf=\"port4\" dstintfrole=\"lan\" sessionid=410204 proto=6 action=\"deny\" policyid=99 policytype=\"policy\" service=\"SMB\" trandisp=\"noop\" duration=0 sentbyte=120 rcvdbyte=0 sentpkt=2 rcvdpkt=0 user=\"diana\" app=\"SMB\"",
+    "<189>date=2026-11-28 time=14:22:20 devname=\"FGT-200F-02\" devid=\"FG200FTK21005678\" eventtime=1795875740567890123 tz=\"+0000\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.1.25 srcport=55210 srcintf=\"port2\" srcintfrole=\"lan\" dstip=198.51.100.88 dstport=8443 dstintf=\"port1\" dstintfrole=\"wan\" sessionid=410205 proto=6 action=\"close\" policyid=14 policytype=\"policy\" service=\"HTTPS\" trandisp=\"snat\" transip=192.0.2.11 transport=45210 duration=42 sentbyte=2048 rcvdbyte=8192 sentpkt=14 rcvdpkt=20 user=\"bob\" app=\"HTTPS\"",
+    "<189>date=2026-11-28 time=14:22:25 devname=\"FGT-200F-02\" devid=\"FG200FTK21005678\" eventtime=1795875745678901234 tz=\"+0000\" logid=\"0000000020\" type=\"traffic\" subtype=\"local\" level=\"notice\" vd=\"root\" srcip=192.0.2.88 srcport=60112 srcintf=\"port1\" srcintfrole=\"wan\" dstip=192.0.2.11 dstport=443 dstintf=\"root\" dstintfrole=\"undefined\" sessionid=410206 proto=6 action=\"deny\" policyid=0 service=\"HTTPS\" duration=0 sentbyte=60 rcvdbyte=0 sentpkt=1 rcvdpkt=0 app=\"HTTPS\"",
+    "<189>date=2026-11-28 time=14:22:30 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875750789012345 tz=\"+0000\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.3.12 srcport=47210 srcintf=\"port3\" srcintfrole=\"dmz\" dstip=10.20.9.20 dstport=5432 dstintf=\"port4\" dstintfrole=\"lan\" sessionid=410207 proto=6 action=\"close\" policyid=22 policytype=\"policy\" service=\"PostgreSQL\" trandisp=\"noop\" duration=15 sentbyte=4096 rcvdbyte=16384 sentpkt=22 rcvdpkt=31 user=\"svc_app\" app=\"PostgreSQL\""
+  ]
+}

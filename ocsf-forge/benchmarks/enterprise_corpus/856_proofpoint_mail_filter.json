@@ -1,0 +1,24 @@
+{
+  "id": "proofpoint_mail_filter",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Proofpoint Email Filter",
+  "description": "Google SecOps [PROOFPOINT_MAIL_FILTER] (SYSLOG + KV, SYSLOG + JSON) — Proofpoint Protection Server email filter syslog KV disposition logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<22>Nov 15 10:20:00 pps01.corp.internal filter_instance[8120]: ts=2026-11-15T10:20:00Z qid=q4B12340 from=partner@vendor-co.example to=alice@corp.example src_ip=203.0.113.10 size=28140 proto=ESMTP verdict=clean action=deliver score=0.2 subject=\"Q4 Financial Review\"",
+    "<22>Nov 15 10:23:00 pps01.corp.internal filter_instance[8121]: ts=2026-11-15T10:23:00Z qid=q4B12341 from=ceo-urgent@spoof-mail.example to=bob@corp.example src_ip=203.0.113.24 size=14200 proto=ESMTP verdict=phish action=quarantine score=95.0 subject=\"Urgent Wire Transfer Request\"",
+    "<22>Nov 15 10:26:00 pps01.corp.internal filter_instance[8122]: ts=2026-11-15T10:26:00Z qid=q4B12342 from=billing@invoice-portal.example to=carol@corp.example src_ip=203.0.113.38 size=8120 proto=ESMTP verdict=spam action=reject score=99.1 subject=\"Invoice #44210 Overdue\"",
+    "<22>Nov 15 10:29:00 pps01.corp.internal filter_instance[8123]: ts=2026-11-15T10:29:00Z qid=q4B12343 from=hr-alerts@benefits-hub.example to=dave@corp.example src_ip=203.0.113.52 size=51400 proto=ESMTP verdict=clean action=deliver score=1.1 subject=\"Updated Benefits Enrollment\"",
+    "<22>Nov 15 10:32:00 pps01.corp.internal filter_instance[8124]: ts=2026-11-15T10:32:00Z qid=q4B12344 from=pm@client-org.example to=eve@corp.example src_ip=192.0.2.15 size=120400 proto=ESMTP verdict=malware action=quarantine score=100.0 subject=\"Project Roadmap Sync\"",
+    "<22>Nov 15 10:35:00 pps01.corp.internal filter_instance[8125]: ts=2026-11-15T10:35:00Z qid=q4B12345 from=updates@saas-notify.example to=frank@corp.example src_ip=192.0.2.44 size=11200 proto=ESMTP verdict=impostor action=discard score=92.5 subject=\"Security Patch Notice\"",
+    "<22>Nov 15 10:38:00 pps01.corp.internal filter_instance[8126]: ts=2026-11-15T10:38:00Z qid=q4B12346 from=counsel@law-firm.example to=grace@corp.example src_ip=198.51.100.88 size=33100 proto=ESMTP verdict=bulk action=deliver score=18.4 subject=\"Signed Vendor NDA\""
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "zscaler_nss_tsv",
+  "category": "proxies_swg_waf",
+  "vendor": "Zscaler Nss TSV",
+  "description": "Enterprise proxies swg waf telemetry (TSV/CSV/Pipe/ELFF) for Zscaler Nss TSV [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "datetime\tuser\tdepartment\tclientip\tserverip\taction\turlcategory\treqmethod\trespcode\treqsize\trespsize\turl\thostname\tuseragent",
+    "2026-11-28 14:22:01\talice@corp.example.com\tEngineering\t10.20.1.15\t198.51.100.44\tAllowed\tBusiness\tGET\t200\t512\t4821\thttps://api.example.com/v1/users\tapi.example.com\tMozilla/5.0",
+    "2026-11-28 14:22:05\tbob@corp.example.com\tFinance\t10.20.1.16\t203.0.113.88\tBlocked\tMalware\tGET\t403\t310\t0\thttps://malware.example.net/dropper.exe\tmalware.example.net\tcurl/8.7.1",
+    "2026-11-28 14:22:10\tcharlie@corp.example.com\tOperations\t10.20.1.18\t198.51.100.12\tAllowed\tInformation Technology\tPOST\t201\t1024\t18420\thttps://portal.example.com/api/upload\tportal.example.com\tMozilla/5.0",
+    "2026-11-28 14:22:15\tdave@corp.example.com\tSales\t10.20.2.25\t192.0.2.66\tBlocked\tPhishing\tGET\t403\t280\t0\thttp://phish.example.org/signin\tphish.example.org\tMozilla/5.0",
+    "2026-11-28 14:22:20\tfrank@corp.example.com\tLegal\t10.20.1.40\t198.51.100.90\tAllowed\tBusiness\tGET\t200\t420\t88200\thttps://docs.example.com/handbook.pdf\tdocs.example.com\tMozilla/5.0",
+    "2026-11-28 14:22:25\teve@corp.example.com\tMarketing\t10.20.8.41\t203.0.113.199\tBlocked\tCommand and Control\tPOST\t403\t210\t0\thttp://c2.example.net/beacon\tc2.example.net\tPython-urllib/3.11"
+  ]
+}

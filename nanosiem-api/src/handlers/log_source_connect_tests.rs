@@ -40,3 +40,122 @@ fn view_plus_any_inventory_capability_is_admitted() {
         );
     }
 }
+
+#[test]
+fn nano_ocsf_connect_status_and_unassigned_enforce_rbac() {
+    use chrono::{Duration, Utc};
+    use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::storage::{
+        write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
+    };
+    use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+    use nanosiem_core::auth::ScopeSet;
+    use nanosiem_core::log_sources::connect::{
+        connect_statuses, unassigned_sources, ConnectState, ACTIVITY_WINDOW_HOURS,
+    };
+    use nanosiem_core::log_sources::LogSource;
+    use serde_json::json;
+
+    let dir = std::env::temp_dir().join(format!("nano_ls_connect_{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = Utc::now();
+    let ts = (now - Duration::minutes(5)).timestamp_millis();
+
+    let mk = |st: &str, rand: u64| {
+        let payload = json!({ "class_uid": 1007, "process": { "name": "sshd" } });
+        OcsfRecord {
+            id: mint_uuidv8(ts, 1007, 1, rand),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 3,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: deterministic_source_type_id(st),
+            source_type: st.to_string(),
+            wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+            payload,
+            matched_rule_ids: Vec::new(),
+        }
+    };
+
+    let coord = ManifestCoordinator::open(&dir).unwrap();
+    let (meta, _) = write_segment_atomic_with_sidecar(
+        &dir.join("c.seg"),
+        vec![
+            mk("linux_syslog", 1),
+            mk("linux_syslog", 2),
+            mk("unregistered_app", 3),
+            mk("secret_src", 4),
+        ],
+        WriterConfig {
+            segment_id: "c".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    coord
+        .commit_segment(ManifestSegmentEntry::from_meta(&meta, "c.seg".into(), "l0"), None)
+        .unwrap();
+
+    let nano = nanosiem_search::NanoOcsfBackend::open(&dir).unwrap();
+    let restricted = ScopeSet::from_denied(["secret_src".to_string()].into_iter().collect());
+
+    let activity = nano.source_activity(None, ACTIVITY_WINDOW_HOURS, &restricted, now);
+    assert!(activity.iter().any(|a| a.route_key == "linux_syslog" && a.events_24h == 2));
+    assert!(activity.iter().any(|a| a.route_key == "unregistered_app" && a.events_24h == 1));
+    assert!(activity.iter().all(|a| a.route_key != "secret_src"));
+
+    let known_source = LogSource {
+        id: Uuid::now_v7(),
+        name: "linux_syslog".to_string(),
+        description: None,
+        namespace: "default".to_string(),
+        timezone: "UTC".to_string(),
+        source_type: "routed".to_string(),
+        dispatch_source_config_id: None,
+        dispatch_source_config_type: None,
+        parser_vrl: ".".to_string(),
+        output_fields: None,
+        extension_vrl: None,
+        extension_enabled: false,
+        category: None,
+        vendor: None,
+        product: None,
+        icon: None,
+        color: None,
+        match_field: None,
+        match_pattern: None,
+        match_values: Some(vec!["linux_syslog".to_string()]),
+        validated: true,
+        validation_error: None,
+        deployed: true,
+        deployed_at: Some(now),
+        enabled: true,
+        lifecycle_status: "active".to_string(),
+        stale_alert_enabled: false,
+        stale_threshold_minutes: 60,
+        sampling_ratio: None,
+        sampling_exclude_condition: None,
+        kind: "log".to_string(),
+        enrich_kind: None,
+        enrich_source: None,
+        target_table: None,
+        normalize_vrl: None,
+        source_parser_repository_id: None,
+        source_parser_path: None,
+        source_parser_linked: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let statuses = connect_statuses(std::slice::from_ref(&known_source), &activity, &[]);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].state, ConnectState::Receiving);
+    assert_eq!(statuses[0].events_24h, 2);
+    assert!(statuses[0].last_seen.is_some());
+
+    let unassigned = unassigned_sources(std::slice::from_ref(&known_source), &activity);
+    assert_eq!(unassigned.len(), 1);
+    assert_eq!(unassigned[0].route_key, "unregistered_app");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

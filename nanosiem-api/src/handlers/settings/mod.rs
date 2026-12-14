@@ -21,6 +21,7 @@ pub(crate) mod ai_providers;
 // NAN-3226: "Internal domains" (enterprise overlay migration 9000074).
 #[cfg(feature = "enterprise")]
 mod internal_domains;
+pub mod etch_auto_heal;
 mod ingestion;
 mod operational;
 mod retention;
@@ -37,6 +38,7 @@ mod webhooks;
 pub use ai_providers::*;
 #[cfg(feature = "enterprise")]
 pub use internal_domains::*;
+pub use etch_auto_heal::*;
 pub use ingestion::*;
 pub use operational::*;
 pub use retention::*;
@@ -147,6 +149,8 @@ impl utoipa::OpenApi for SettingsApiDoc {
                 operational::update_search_admission_settings,
                 operational::get_search_query_limits,
                 operational::update_search_query_limits,
+                etch_auto_heal::get_etch_auto_heal_settings,
+                etch_auto_heal::update_etch_auto_heal_settings,
                 tier::get_tier_status,
                 tier::set_tier,
                 tier::update_tier_limits,
@@ -186,6 +190,7 @@ impl utoipa::OpenApi for SettingsApiDoc {
                     ai_providers::UpdateProviderCredentialsRequest,
                     ai_providers::DiscoverModelsRequest,
                     ai_providers::DiscoverModelsResponse,
+                    ai_providers::DiscoveredModelInfo,
                     ai_providers::AgentModelConfigResponse,
                     ai_providers::RecommendedAgentModelsResponse,
                     ai_providers::RecommendedAgentTierResponse,
@@ -213,6 +218,8 @@ impl utoipa::OpenApi for SettingsApiDoc {
                     webhooks::UpdateNotificationConfigRequest,
                     nanosiem_core::settings::SearchAdmissionConfig,
                     nanosiem_core::settings::SearchQueryLimitsConfig,
+                    etch_auto_heal::EtchAutoHealSettingsResponse,
+                    etch_auto_heal::UpdateEtchAutoHealSettingsRequest,
                     retention::DiskPressureStatusResponse,
                     ingestion::IngestionPauseStatusResponse,
                     ingestion::PauseIngestionRequest,
@@ -299,6 +306,8 @@ impl utoipa::OpenApi for SettingsApiDoc {
                 operational::update_search_admission_settings,
                 operational::get_search_query_limits,
                 operational::update_search_query_limits,
+                etch_auto_heal::get_etch_auto_heal_settings,
+                etch_auto_heal::update_etch_auto_heal_settings,
                 tier::get_tier_status,
                 tier::set_tier,
                 tier::update_tier_limits,
@@ -333,6 +342,8 @@ impl utoipa::OpenApi for SettingsApiDoc {
                     webhooks::UpdateNotificationConfigRequest,
                     nanosiem_core::settings::SearchAdmissionConfig,
                     nanosiem_core::settings::SearchQueryLimitsConfig,
+                    etch_auto_heal::EtchAutoHealSettingsResponse,
+                    etch_auto_heal::UpdateEtchAutoHealSettingsRequest,
                     retention::DiskPressureStatusResponse,
                     ingestion::IngestionPauseStatusResponse,
                     ingestion::PauseIngestionRequest,

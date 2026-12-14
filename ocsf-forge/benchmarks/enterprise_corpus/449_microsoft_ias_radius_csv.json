@@ -1,0 +1,23 @@
+{
+  "id": "microsoft_ias_radius_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Microsoft IAS Server",
+  "description": "Google SecOps [MICROSOFT_IAS] (CSV) — Microsoft Internet Authentication Service RADIUS legacy CSV log",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "NPS-IAS01,IAS,11/28/2026,14:22:01,2,CORP\\alice,corp.example.com/Users/alice,00-1A-1E-00-01-01,00-15-5D-01-02-03,,10.20.50.11,WLC-01,10.10.0.5,12,0,10.10.0.5,Corp-WLC-01,,19,,1,2,5,Corp-WiFi-Policy,0",
+    "NPS-IAS01,IAS,11/28/2026,14:22:07,3,CORP\\bob,corp.example.com/Users/bob,00-1A-1E-00-01-02,00-15-5D-01-02-04,,10.20.50.12,VPN-01,10.10.0.6,14,0,10.10.0.6,Corp-VPN-01,,5,,1,2,4,Corp-VPN-Policy,16",
+    "NPS-IAS01,IAS,11/28/2026,14:22:13,1,CORP\\carol,corp.example.com/Users/carol,00-1A-1E-00-01-03,00-15-5D-01-02-05,,10.20.50.13,SW-FL2,10.10.0.8,24,0,10.10.0.8,HQ-Switch-FL2,,15,,1,2,5,Wired-8021X,0",
+    "NPS-IAS02,IAS,11/28/2026,14:22:19,2,CORP\\dave,corp.example.com/Users/dave,00-1A-1E-00-01-01,00-15-5D-01-02-06,,10.20.50.14,WLC-01,10.10.0.5,18,0,10.10.0.5,Corp-WLC-01,,19,,1,2,5,Corp-WiFi-Policy,0",
+    "NPS-IAS02,IAS,11/28/2026,14:22:25,3,CORP\\eve,corp.example.com/Users/eve,00-1A-1E-00-01-02,00-15-5D-01-02-09,,10.20.50.99,VPN-01,10.10.0.6,21,0,10.10.0.6,Corp-VPN-01,,5,,1,2,4,Corp-VPN-Policy,66",
+    "NPS-IAS01,IAS,11/28/2026,14:22:31,4,CORP\\frank,corp.example.com/Users/frank,00-1A-1E-00-01-04,00-15-5D-01-02-07,,10.20.50.16,WLC-02,10.10.0.9,8,0,10.10.0.9,Branch-WLC-LON,,19,,1,2,5,Branch-WiFi,0",
+    "NPS-IAS02,IAS,11/28/2026,14:22:38,2,CORP\\grace,corp.example.com/Users/grace,00-1A-1E-00-01-01,00-15-5D-01-02-08,,10.20.50.17,WLC-01,10.10.0.5,11,0,10.10.0.5,Corp-WLC-01,,19,,1,2,5,Corp-WiFi-Policy,0"
+  ]
+}

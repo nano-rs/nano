@@ -1,0 +1,24 @@
+{
+  "id": "aws_cloudfront_tsv",
+  "category": "enterprise_blind30",
+  "vendor": "AWS Cloudfront TSV",
+  "description": "Enterprise enterprise blind30 telemetry (TSV/CSV/Pipe/ELFF) for AWS Cloudfront TSV [blind30]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "#Version: 1.0",
+    "#Fields: date time x-edge-location sc-bytes c-ip cs-method cs(Host) cs-uri-stem sc-status cs(Referer) cs(User-Agent) cs-uri-query cs(Cookie) x-edge-result-type x-edge-request-id x-host-header cs-protocol cs-bytes time-taken x-forwarded-for ssl-protocol ssl-cipher x-edge-response-result-type cs-protocol-version",
+    "2026-11-28\t14:22:01\tIAD89-C1\t4821\t203.0.113.10\tGET\td111111abcdef8.cloudfront.net\t/assets/app.js\t200\thttps://www.example.com/\tMozilla/5.0\tver=2\t-\tHit\treq0001==\twww.example.com\thttps\t310\t0.004\t-\tTLSv1.3\tTLS_AES_128_GCM_SHA256\tHit\tHTTP/2.0",
+    "2026-11-28\t14:22:05\tSFO53-C1\t1024\t203.0.113.44\tPOST\td111111abcdef8.cloudfront.net\t/api/login\t403\t-\tcurl/8.7.1\t-\t-\tError\treq0002==\tapi.example.com\thttps\t512\t0.019\t-\tTLSv1.3\tTLS_AES_128_GCM_SHA256\tError\tHTTP/2.0",
+    "2026-11-28\t14:22:10\tLHR62-C2\t89200\t192.0.2.15\tGET\td111111abcdef8.cloudfront.net\t/docs/guide.pdf\t200\thttps://www.example.com/docs\tMozilla/5.0\t-\t-\tMiss\treq0003==\twww.example.com\thttps\t290\t0.142\t-\tTLSv1.2\tECDHE-RSA-AES128-GCM-SHA256\tMiss\tHTTP/1.1",
+    "2026-11-28\t14:22:15\tFRA56-P1\t340\t192.0.2.88\tGET\td111111abcdef8.cloudfront.net\t/wp-admin/install.php\t404\t-\tpython-requests/2.31.0\t-\t-\tError\treq0004==\twww.example.com\thttps\t220\t0.011\t-\tTLSv1.3\tTLS_AES_128_GCM_SHA256\tError\tHTTP/1.1",
+    "2026-11-28\t14:22:20\tNRT57-C3\t2048\t203.0.113.99\tGET\td111111abcdef8.cloudfront.net\t/api/v1/health\t200\t-\tUptimeRobot/2.0\t-\t-\tRefreshHit\treq0005==\tapi.example.com\thttps\t180\t0.008\t-\tTLSv1.3\tTLS_AES_128_GCM_SHA256\tRefreshHit\tHTTP/2.0",
+    "2026-11-28\t14:22:25\tDFW55-C1\t512\t203.0.113.120\tOPTIONS\td111111abcdef8.cloudfront.net\t/api/v1/orders\t204\thttps://app.example.com/\tMozilla/5.0\t-\t-\tMiss\treq0006==\tapi.example.com\thttps\t340\t0.022\t-\tTLSv1.3\tTLS_AES_128_GCM_SHA256\tMiss\tHTTP/2.0"
+  ]
+}

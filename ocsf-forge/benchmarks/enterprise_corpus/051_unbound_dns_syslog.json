@@ -1,0 +1,22 @@
+{
+  "id": "unbound_dns_syslog",
+  "category": "dns_dhcp_ipam",
+  "vendor": "Unbound DNS Syslog",
+  "description": "Enterprise dns dhcp ipam telemetry (Syslog prose) for Unbound DNS Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "<30>Nov 28 14:22:01 resolver-01 unbound[1840]: [1840:0] info: 10.20.1.15 api.example.com. A IN NOERROR 0.012410 0 65",
+    "<30>Nov 28 14:22:05 resolver-01 unbound[1840]: [1840:0] info: 10.20.1.16 nonexistent.example.net. A IN NXDOMAIN 0.008120 0 112",
+    "<30>Nov 28 14:22:10 resolver-01 unbound[1840]: [1840:1] info: 10.20.1.18 cdn.example.org. AAAA IN NOERROR 0.015300 0 77",
+    "<30>Nov 28 14:22:15 resolver-01 unbound[1840]: [1840:1] info: 10.20.8.41 malware.example.net. A IN REFUSED 0.000420 0 38",
+    "<30>Nov 28 14:22:20 resolver-01 unbound[1840]: [1840:0] info: 10.20.1.25 _dmarc.example.com. TXT IN NOERROR 0.021100 0 128",
+    "<30>Nov 28 14:22:25 resolver-01 unbound[1840]: [1840:1] info: 10.20.2.10 mail.example.com. MX IN NOERROR 0.018900 1 94"
+  ]
+}

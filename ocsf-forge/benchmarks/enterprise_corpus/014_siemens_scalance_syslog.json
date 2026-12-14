@@ -1,0 +1,23 @@
+{
+  "id": "siemens_scalance_syslog",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Siemens Scalance Syslog",
+  "description": "Enterprise databases storage mainframe ot telemetry (KV) for Siemens Scalance Syslog [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 scalance-sc646-01 Firewall: Rule=\"Allow-OPCUA\" Action=\"ACCEPT\" Src=\"10.30.2.15\" SrcPort=\"51422\" Dst=\"10.30.50.20\" DstPort=\"4840\" Proto=\"TCP\" InIf=\"vlan10-eng\" OutIf=\"vlan50-plc\" Len=\"60\"",
+    "<132>Nov 28 14:22:05 scalance-sc646-01 Firewall: Rule=\"Deny-IT-to-PLC\" Action=\"DROP\" Src=\"10.20.8.41\" SrcPort=\"50100\" Dst=\"10.30.50.12\" DstPort=\"102\" Proto=\"TCP\" InIf=\"vlan01-it\" OutIf=\"vlan50-plc\" Len=\"60\"",
+    "<134>Nov 28 14:22:10 scalance-sc646-01 Firewall: Rule=\"Allow-Modbus-HMI\" Action=\"ACCEPT\" Src=\"10.30.2.20\" SrcPort=\"52110\" Dst=\"10.30.50.10\" DstPort=\"502\" Proto=\"TCP\" InIf=\"vlan10-eng\" OutIf=\"vlan50-plc\" Len=\"72\"",
+    "<132>Nov 28 14:22:15 scalance-sc646-01 Firewall: Rule=\"Deny-SMB-OT\" Action=\"DROP\" Src=\"10.20.5.33\" SrcPort=\"49880\" Dst=\"10.30.2.20\" DstPort=\"445\" Proto=\"TCP\" InIf=\"vlan01-it\" OutIf=\"vlan10-eng\" Len=\"52\"",
+    "<134>Nov 28 14:22:20 scalance-sc646-01 Firewall: Rule=\"Allow-NTP-OT\" Action=\"ACCEPT\" Src=\"10.30.50.10\" SrcPort=\"41200\" Dst=\"10.30.2.5\" DstPort=\"123\" Proto=\"UDP\" InIf=\"vlan50-plc\" OutIf=\"vlan10-eng\" Len=\"76\"",
+    "<132>Nov 28 14:22:25 scalance-sc646-01 Firewall: Rule=\"Deny-Default\" Action=\"DROP\" Src=\"10.30.50.99\" SrcPort=\"60112\" Dst=\"10.30.50.12\" DstPort=\"22\" Proto=\"TCP\" InIf=\"vlan50-plc\" OutIf=\"vlan50-plc\" Len=\"60\"",
+    "<134>Nov 28 14:22:30 scalance-sc646-01 Firewall: Rule=\"Allow-Syslog-SIEM\" Action=\"ACCEPT\" Src=\"10.30.2.1\" SrcPort=\"51400\" Dst=\"10.20.0.20\" DstPort=\"514\" Proto=\"UDP\" InIf=\"vlan10-eng\" OutIf=\"vlan01-it\" Len=\"184\""
+  ]
+}

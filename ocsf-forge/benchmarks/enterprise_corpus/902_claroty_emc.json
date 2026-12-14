@@ -1,0 +1,26 @@
+{
+  "id": "claroty_emc",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Claroty Enterprise Management Console",
+  "description": "Google SecOps [CLAROTY_EMC] (SYSLOG+KV) — Claroty Enterprise Management Console (CTD/EMC) OT/ICS syslog key-value operational and security alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 20 09:05:22 claroty-emc01.corp.internal ClarotyEMC: timestamp=\"2026-11-20T09:05:22Z\" alert_id=\"48210\" site_name=\"Plant-Austin\" alert_type=\"PLC Program Download\" severity=\"Critical\" category=\"Operational\" src_ip=\"10.60.4.22\" src_host=\"eng-ws-02\" dst_ip=\"10.61.4.15\" dst_host=\"plc-turbine-01\" protocol=\"S7CommPlus\" dst_port=\"102\" status=\"Open\" description=\"Unauthorized logic download detected to Siemens S7-1500 PLC\"",
+    "<134>Nov 20 09:13:44 claroty-emc01.corp.internal ClarotyEMC: timestamp=\"2026-11-20T09:13:44Z\" alert_id=\"48211\" site_name=\"Plant-Chicago\" alert_type=\"Modbus Illegal Function Code\" severity=\"High\" category=\"Protocol Violation\" src_ip=\"10.60.2.44\" src_host=\"hmi-boiler-01\" dst_ip=\"10.61.2.12\" dst_host=\"plc-boiler-02\" protocol=\"Modbus\" dst_port=\"502\" status=\"Open\" description=\"Malformed Modbus TCP diagnostics function code sent to boiler controller\"",
+    "<134>Nov 20 09:22:09 claroty-emc01.corp.internal ClarotyEMC: timestamp=\"2026-11-20T09:22:09Z\" alert_id=\"48212\" site_name=\"Substation-North\" alert_type=\"IEC-104 Interrogation Flood\" severity=\"High\" category=\"Availability\" src_ip=\"10.60.5.31\" src_host=\"scada-fe-01\" dst_ip=\"10.61.5.10\" dst_host=\"rtu-sub-05\" protocol=\"IEC-60870-5-104\" dst_port=\"2404\" status=\"Open\" description=\"Abnormal burst of IEC-104 general interrogation commands\"",
+    "<134>Nov 20 09:30:51 claroty-emc01.corp.internal ClarotyEMC: timestamp=\"2026-11-20T09:30:51Z\" alert_id=\"48213\" site_name=\"Plant-Austin\" alert_type=\"Firmware Update Initiated\" severity=\"Critical\" category=\"Operational\" src_ip=\"10.60.4.25\" src_host=\"eng-ws-05\" dst_ip=\"10.61.4.18\" dst_host=\"plc-mixer-03\" protocol=\"EtherNet/IP\" dst_port=\"44818\" status=\"Open\" description=\"CIP firmware update command sent to Rockwell ControlLogix chassis\"",
+    "<134>Nov 20 09:39:18 claroty-emc01.corp.internal ClarotyEMC: timestamp=\"2026-11-20T09:39:18Z\" alert_id=\"48214\" site_name=\"Plant-Chicago\" alert_type=\"IT-to-OT Firewall Bypass Detected\" severity=\"Critical\" category=\"Security\" src_ip=\"10.20.8.77\" src_host=\"wks-eng-77\" dst_ip=\"10.61.2.15\" dst_host=\"hmi-line2-01\" protocol=\"RDP\" dst_port=\"3389\" status=\"Open\" description=\"Direct corporate IT workstation RDP session into Purdue Level 2 HMI\"",
+    "<134>Nov 20 09:47:44 claroty-emc01.corp.internal ClarotyEMC: timestamp=\"2026-11-20T09:47:44Z\" alert_id=\"48215\" site_name=\"Plant-Austin\" alert_type=\"PLC Keyswitch Mode Change\" severity=\"High\" category=\"Operational\" src_ip=\"10.60.4.22\" src_host=\"eng-ws-02\" dst_ip=\"10.61.4.15\" dst_host=\"plc-turbine-01\" protocol=\"S7CommPlus\" dst_port=\"102\" status=\"Open\" description=\"PLC mode switched from RUN to PROGRAM via network command\"",
+    "<134>Nov 20 09:56:22 claroty-emc01.corp.internal ClarotyEMC: timestamp=\"2026-11-20T09:56:22Z\" alert_id=\"48216\" site_name=\"Substation-North\" alert_type=\"New MAC Address on OT Network\" severity=\"Medium\" category=\"Asset Discovery\" src_ip=\"10.60.5.199\" src_host=\"unknown-ot-dev\" dst_ip=\"10.60.5.1\" dst_host=\"ot-gw-north\" protocol=\"ARP\" dst_port=\"0\" status=\"Open\" description=\"Unregistered MAC address observed broadcasting ARP on substation VLAN\""
+  ]
+}

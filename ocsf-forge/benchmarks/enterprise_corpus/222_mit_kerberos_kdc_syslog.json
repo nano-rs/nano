@@ -1,0 +1,22 @@
+{
+  "id": "mit_kerberos_kdc_syslog",
+  "category": "identity_pam_vault",
+  "vendor": "Mit Kerberos Kdc",
+  "description": "Enterprise identity pam vault telemetry (Syslog prose) for Mit Kerberos Kdc [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<38>Nov 28 14:22:01 kdc-01 krb5kdc[1510]: AS_REQ (4 etypes {aes256-cts-hmac-sha1-96(18), aes128-cts-hmac-sha1-96(17)}) 10.20.1.15: ISSUE: authtime 1795875721, etypes {rep=aes256-cts-hmac-sha1-96(18)}, alice@CORP.EXAMPLE.COM for krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM",
+    "<38>Nov 28 14:22:05 kdc-01 krb5kdc[1510]: TGS_REQ (4 etypes {aes256-cts-hmac-sha1-96(18)}) 10.20.1.15: ISSUE: authtime 1795875721, etypes {rep=aes256-cts-hmac-sha1-96(18)}, alice@CORP.EXAMPLE.COM for host/app01.corp.example.com@CORP.EXAMPLE.COM",
+    "<36>Nov 28 14:22:10 kdc-01 krb5kdc[1510]: AS_REQ (4 etypes {aes256-cts-hmac-sha1-96(18)}) 192.0.2.88: PREAUTH_FAILED: bob@CORP.EXAMPLE.COM for krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM, Decrypt integrity check failed",
+    "<36>Nov 28 14:22:15 kdc-01 krb5kdc[1510]: AS_REQ (4 etypes {aes256-cts-hmac-sha1-96(18)}) 203.0.113.77: CLIENT_NOT_FOUND: root@CORP.EXAMPLE.COM for krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM, Client not found in Kerberos database",
+    "<38>Nov 28 14:22:20 kdc-01 krb5kdc[1510]: TGS_REQ (4 etypes {aes256-cts-hmac-sha1-96(18)}) 10.20.5.33: ISSUE: authtime 1795875700, etypes {rep=aes256-cts-hmac-sha1-96(18)}, diana@CORP.EXAMPLE.COM for postgres/pg-prod-01.corp.example.com@CORP.EXAMPLE.COM",
+    "<38>Nov 28 14:22:25 kdc-01 krb5kdc[1510]: AS_REQ (4 etypes {aes256-cts-hmac-sha1-96(18)}) 10.20.1.18: ISSUE: authtime 1795875745, etypes {rep=aes256-cts-hmac-sha1-96(18)}, charlie@CORP.EXAMPLE.COM for krbtgt/CORP.EXAMPLE.COM@CORP.EXAMPLE.COM"
+  ]
+}

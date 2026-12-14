@@ -1,0 +1,23 @@
+{
+  "id": "kaspersky_av_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Kaspersky AV",
+  "description": "Google SecOps [KASPERSKY_AV] (CEF) — Kaspersky Security Center endpoint malware detection bare CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "CEF:0|KasperskyLab|SecurityCenter|14.2.0|GNRL_EV_VIRUS_FOUND|Malicious object detected|9|rt=Nov 28 2026 14:22:01 src=10.20.1.22 shost=WKSTN-FRANK06 suser=CORP\\frank fname=invoice_scan.exe filePath=C:\\Users\\frank\\Downloads\\invoice_scan.exe act=Disinfected cs1=HEUR:Trojan.Win32.Generic cs1Label=VirusName",
+    "CEF:0|KasperskyLab|SecurityCenter|14.2.0|GNRL_EV_OBJECT_QUARANTINED|Trojan quarantined|8|rt=Nov 28 2026 14:22:07 src=10.20.2.21 shost=WKSTN-BOB02 suser=CORP\\bob fname=payload.dll filePath=C:\\Temp\\payload.dll act=Quarantined cs1=Trojan-Dropper.Win64.Agent cs1Label=VirusName",
+    "CEF:0|KasperskyLab|SecurityCenter|14.2.0|GNRL_EV_ATTACK_DETECTED|Network intrusion blocked|8|rt=Nov 28 2026 14:22:13 src=203.0.113.77 dst=10.20.2.10 dpt=445 shost=SRV-WEB-01 suser=SYSTEM act=Blocked cs1=Intrusion.Win.MS17-010.exploit cs1Label=VirusName",
+    "CEF:0|KasperskyLab|SecurityCenter|14.2.0|GNRL_EV_VIRUS_FOUND|Ransomware behavior rolled back|10|rt=Nov 28 2026 14:22:19 src=10.20.8.41 shost=WKSTN-EVE05 suser=CORP\\eve fname=locker.exe filePath=C:\\Users\\eve\\AppData\\Local\\Temp\\locker.exe act=Terminated cs1=PDM:Trojan.Win32.Generic.nblk cs1Label=VirusName",
+    "CEF:0|KasperskyLab|SecurityCenter|14.2.0|GNRL_EV_WEB_THREAT|Phishing link blocked|6|rt=Nov 28 2026 14:22:25 src=10.20.1.18 shost=WKSTN-CAROL03 suser=CORP\\carol request=http://phish.example.org/reset act=Blocked cs1=Phishing.URL cs1Label=VirusName",
+    "CEF:0|KasperskyLab|SecurityCenter|14.2.0|GNRL_EV_VIRUS_FOUND|Linux miner deleted|8|rt=Nov 28 2026 14:22:31 src=10.20.3.12 shost=APP-PROD-02 suser=www-data fname=xmrig filePath=/var/tmp/xmrig act=Deleted cs1=UDS:RiskTool.Linux.BitCoinMiner cs1Label=VirusName",
+    "CEF:0|KasperskyLab|SecurityCenter|14.2.0|GNRL_EV_EXPLOIT_PREVENTED|Memory exploit blocked|9|rt=Nov 28 2026 14:22:38 src=10.20.2.25 shost=WKSTN-DAVE04 suser=CORP\\dave fname=WINWORD.EXE filePath=C:\\Program Files\\Microsoft Office\\WINWORD.EXE act=Blocked cs1=MEM:Trojan.Win32.Equation.gen cs1Label=VirusName"
+  ]
+}

@@ -4,7 +4,7 @@ import { ShieldCheck } from 'lucide-react';
 import type { AssetDossierAuth } from '@/lib/api/types';
 import { cn } from '@/lib/utils';
 import { SectionCard, EmptyCell, StatCell } from './_shared';
-import { formatCompact } from '../helpers';
+import { formatCompact, formatUtcDateTimeFull } from '../helpers';
 
 export type AuthStatKey = 'SUCCESS' | 'FAILURE' | 'INTERACT' | 'NETWORK';
 
@@ -91,8 +91,8 @@ export function AuthCard({ auth, onOpenAll, onStatClick }: AuthCardProps) {
                   key={`${r.ts}-${i}`}
                   className="flex items-center gap-2 text-[11.5px] font-mono"
                 >
-                  <span className="tabular-nums text-muted-foreground/70 w-[62px] shrink-0">
-                    {r.ts}
+                  <span className="tabular-nums text-muted-foreground/70 w-[150px] shrink-0 text-[10.5px]">
+                    {formatUtcDateTimeFull(r.ts)}
                   </span>
                   <span
                     className="w-1.5 h-1.5 rounded-full shrink-0"

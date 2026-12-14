@@ -1,0 +1,23 @@
+{
+  "id": "checkpoint_r81_ips_cef",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Checkpoint R81 IPS",
+  "description": "Enterprise firewalls ngfw network telemetry (CEF) for Checkpoint R81 IPS [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cp-gw-01 CEF:0|Check Point|IPS|R81.20|IPS-1001|HTTP SQL Injection Attempt|9|rt=1795875721000 src=203.0.113.77 spt=51422 dst=198.51.100.10 dpt=443 proto=TCP act=Prevent app=HTTPS request=https://app.example.com/search?filter=role=admin&tok=abc== cs1Label=ProtectionName cs1=SQL Injection Protection cs2Label=UserDN cs2=CN=alice,OU=Eng,DC=corp,DC=example,DC=com dvchost=cp-gw-01.corp.example.com",
+    "<134>Nov 28 14:22:05 cp-gw-01 CEF:0|Check Point|Anti-Bot|R81.20|AB-2044|Cobalt Strike Beacon C2|10|rt=1795875725000 src=10.20.8.41 spt=50100 dst=203.0.113.199 dpt=443 proto=TCP act=Prevent app=HTTPS request=https://c2.example.net/submit.php?id=99&mode=x=1 cs1Label=MalwareFamily cs1=CobaltStrike cs2Label=UserDN cs2=CN=eve,OU=Mktg,DC=corp,DC=example,DC=com dvchost=cp-gw-01.corp.example.com",
+    "<134>Nov 28 14:22:10 cp-gw-01 CEF:0|Check Point|IPS|R81.20|IPS-3012|Apache Log4j JNDI Injection|10|rt=1795875730000 src=192.0.2.88 spt=48811 dst=198.51.100.12 dpt=443 proto=TCP act=Prevent app=HTTPS request=https://portal.example.com/api?hdr=jndi=ldap://evil.example.net/a cs1Label=ProtectionName cs1=Apache Log4j Remote Code Execution cs2Label=UserDN cs2=CN=anonymous,OU=External,DC=example,DC=net dvchost=cp-gw-01.corp.example.com",
+    "<134>Nov 28 14:22:15 cp-gw-02 CEF:0|Check Point|Anti-Virus|R81.20|AV-4090|Trojan.Win32.Dropper|9|rt=1795875735000 src=10.20.1.16 spt=51499 dst=203.0.113.88 dpt=80 proto=TCP act=Prevent app=HTTP request=http://malware.example.net/dl?f=invoice.exe&sig=xyz== cs1Label=MalwareFamily cs1=AgentTesla cs2Label=UserDN cs2=CN=bob,OU=Finance,DC=corp,DC=example,DC=com dvchost=cp-gw-02.corp.example.com",
+    "<134>Nov 28 14:22:20 cp-gw-02 CEF:0|Check Point|IPS|R81.20|IPS-5018|SMB EternalBlue Exploit Attempt|10|rt=1795875740000 src=10.20.5.33 spt=49880 dst=10.20.9.5 dpt=445 proto=TCP act=Prevent app=SMB request=\\\\10.20.9.5\\IPC$?flag=a=1 cs1Label=ProtectionName cs1=Microsoft Windows SMB Remote Code Execution cs2Label=UserDN cs2=CN=diana,OU=Ops,DC=corp,DC=example,DC=com dvchost=cp-gw-02.corp.example.com",
+    "<134>Nov 28 14:22:25 cp-gw-01 CEF:0|Check Point|IPS|R81.20|IPS-6021|DNS Tunneling High Entropy Query|7|rt=1795875745000 src=10.20.8.41 spt=53099 dst=192.0.2.53 dpt=53 proto=UDP act=Detect app=DNS request=aGVsbG89d29ybGQ=.c2.example.net cs1Label=ProtectionName cs1=DNS Tunneling Detection cs2Label=UserDN cs2=CN=eve,OU=Mktg,DC=corp,DC=example,DC=com dvchost=cp-gw-01.corp.example.com",
+    "<134>Nov 28 14:22:30 cp-gw-01 CEF:0|Check Point|IPS|R81.20|IPS-7033|Cross Site Scripting Reflected|8|rt=1795875750000 src=203.0.113.91 spt=52110 dst=198.51.100.10 dpt=443 proto=TCP act=Prevent app=HTTPS request=https://app.example.com/profile?bio=a=1&next=https://phish.example.org/?k=v cs1Label=ProtectionName cs1=Cross Site Scripting cs2Label=UserDN cs2=CN=external,OU=Guests,DC=example,DC=org dvchost=cp-gw-01.corp.example.com"
+  ]
+}

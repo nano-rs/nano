@@ -1069,6 +1069,9 @@ impl MarketplaceRepository {
             ));
         }
 
+        // Carbon-35 P1-2: reject traversal/absolute enrichments_path values up front.
+        validate_enrichments_subpath(&request.enrichments_path)?;
+
         let result = sqlx::query_as::<_, EnrichmentMarketplaceRepo>(
             r#"
             INSERT INTO enrichment_marketplace_repos (
@@ -1112,6 +1115,11 @@ impl MarketplaceRepository {
         // edited or re-enabled.
         let existing = self.get_repo(id).await?;
         super::first_party::validate_first_party_repo_url(&existing.url)?;
+        // Carbon-35 P1-2: reject traversal/absolute enrichments_path values up front.
+        if let Some(ref ep) = request.enrichments_path {
+            validate_enrichments_subpath(ep)?;
+        }
+
         let result = sqlx::query_as::<_, EnrichmentMarketplaceRepo>(
             r#"
             UPDATE enrichment_marketplace_repos SET
@@ -1218,6 +1226,32 @@ fn custom_slug(name: &str) -> String {
     name.to_lowercase()
         .replace(' ', "-")
         .replace(|c: char| !c.is_alphanumeric() && c != '-', "")
+}
+
+/// Carbon-35 P1-2: reject absolute paths, `..` traversal, NULs, and drive prefixes
+/// in `enrichment_marketplace_repos.enrichments_path` before persisting.
+fn validate_enrichments_subpath(raw: &str) -> Result<(), MarketplaceError> {
+    use std::path::{Component, Path};
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err(MarketplaceError::InvalidUrl(
+            "enrichments_path contains invalid characters".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(MarketplaceError::InvalidUrl(
+                    "enrichments_path must be a relative path inside the repository".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn map_custom_collector_write_error(error: sqlx::Error, slug: &str) -> MarketplaceError {

@@ -417,8 +417,9 @@ export interface OtelSpan {
   span_kind: string;    // INTERNAL | SERVER | CLIENT | PRODUCER | CONSUMER
   status_code: string;  // UNSET | OK | ERROR
   status_message: string;
-  attributes: Record<string, string>;
-  resource_attributes: Record<string, string>;
+  attributes: Record<string, unknown>;
+  resource_attributes: Record<string, unknown>;
+  events?: string | Array<Record<string, unknown>>;
   // thin security-correlation entity overlay
   src_ip: string;
   dest_ip: string;
@@ -717,6 +718,8 @@ export interface SearchResponse {
   display_type?: DisplayType;
   /** Column order from | table command (preserves user-specified order) */
   column_order?: string[];
+  /** True when results were truncated at the server/agent-lane row cap. */
+  truncated?: boolean;
 }
 
 export interface FieldInfo {
@@ -913,10 +916,28 @@ export interface ArtifactPrevalence {
 export interface AssetArtifactsResponse {
   hashes: ArtifactOccurrence[];
   domains: ArtifactOccurrence[];
+  ips?: ArtifactOccurrence[];
+  registered_domains?: ArtifactOccurrence[];
+  src_ips?: ArtifactOccurrence[];
+  web_src_ips?: ArtifactOccurrence[];
+  processes?: ArtifactOccurrence[];
+  parent_child_processes?: ArtifactOccurrence[];
   /** Prevalence data for each unique hash */
   hash_prevalence: ArtifactPrevalence[];
   /** Prevalence data for each unique domain */
   domain_prevalence: ArtifactPrevalence[];
+  /** Prevalence data for each unique destination IP */
+  ip_prevalence?: ArtifactPrevalence[];
+  /** Prevalence data for each unique eTLD+1 registered domain */
+  registered_domain_prevalence?: ArtifactPrevalence[];
+  /** Prevalence data for each unique public source IP */
+  src_ip_prevalence?: ArtifactPrevalence[];
+  /** Prevalence data for each unique public web/HTTP source IP */
+  web_src_ip_prevalence?: ArtifactPrevalence[];
+  /** Prevalence data for each unique process basename */
+  process_prevalence?: ArtifactPrevalence[];
+  /** Prevalence data for each unique parent->child process pair */
+  parent_child_prevalence?: ArtifactPrevalence[];
   /** Rarity threshold from prevalence settings */
   rarity_threshold: number;
 }
@@ -1333,8 +1354,43 @@ export interface CloseAlertRequest {
 export interface BulkAlertRequest {
   alert_ids: string[];
   action: 'acknowledge' | 'close' | 'assign';
+  /** Required for `close`. */
   disposition?: 'true_positive' | 'false_positive' | 'benign';
+  /** Required for `assign`: the assignee's user id (`user_…`). */
   assigned_to?: string;
+}
+
+/** `POST /api/alerts/bulk` → how many alerts the action changed. */
+export interface BulkAlertResponse {
+  affected: number;
+}
+
+/** `GET /api/alerts/assignees` — a user an alert can be assigned to. */
+export interface AlertAssignee {
+  id: string;
+  username: string;
+  display_name: string;
+}
+
+/** `GET /api/alerts` sort order. `newest` (default) or severity-first. */
+export type AlertListSort = 'newest' | 'severity';
+
+export interface ListAlertsParams {
+  status?: string;
+  severity?: string;
+  rule_id?: string;
+  /** NAN-1541: filter by alert kind(s). Omit for all kinds.
+   *  'detection' = security detections; 'metric_monitor'|'slo'|'synthetic' = observability monitors. */
+  kinds?: string[];
+  /** RFC 3339: only alerts created at or after this time. */
+  created_after?: string;
+  /** RFC 3339: only alerts created before this time. */
+  created_before?: string;
+  /** Free text: rule name, matched event text, or an alert id. */
+  q?: string;
+  sort?: AlertListSort;
+  limit?: number;
+  offset?: number;
 }
 
 export interface BulkUpdateRulesRequest {
@@ -1523,6 +1579,10 @@ export interface DetectionMatch {
   reviewed?: boolean;
   /** When the match was last reviewed, RFC 3339 (NAN-494). */
   reviewed_at?: string;
+  /** Analyst disposition (NAN-498); absent on older APIs = unclassified. */
+  disposition?: 'unclassified' | 'true_positive' | 'false_positive' | 'benign';
+  /** The alert this match generated, when the backend joined one. */
+  alert_id?: string;
 }
 
 /** Response from POST/DELETE /api/matches/{id}/review (NAN-494). */
@@ -1576,6 +1636,8 @@ export interface Predicate {
   negated: boolean;
   /** "AND" / "OR" — null on the first predicate. */
   connector?: string | null;
+  /** Nesting level inside an explicit `( … )` group; undefined/0 at top level. */
+  group_depth?: number;
 }
 
 /** A pipe stage downstream of the search term (NAN-501). */
@@ -1596,6 +1658,10 @@ export interface RulePredicatesResponse {
 export interface DetectionMatchesResponse {
   total: number;
   matches: DetectionMatch[];
+  /** Alerts this rule generated (uncapped count, for the alert rate). */
+  alerts_total?: number;
+  /** Matches per UTC hour today (24 entries, 00..23). */
+  hourly_today?: number[];
 }
 
 export interface DailyStat {
@@ -2095,6 +2161,18 @@ export interface ProviderCredentials {
   /** NAN-6108: the row can serve a request right now (same rule as
    *  /api/settings/ai-availability). Optional for older APIs. */
   servable?: boolean;
+  /** True when Helm/Compose auto-wired NANO_AGENT_WORKER_URL + bridge token into nano-api. */
+  cluster_enclave_detected?: boolean;
+  /** Detected enclave sandbox runtime (`gvisor` | `kata` | `unverified`). */
+  sandbox_runtime?: string | null;
+  /** CLI auth health (`healthy` | `expiring_soon` | `expired` | `cli_incompatible`). */
+  auth_status?: string | null;
+  /** ISO-8601 expiry timestamp of the active CLI auth credential. */
+  auth_expires_at?: string | null;
+  /** Active CLI version reported by `nano-agent-worker probe`. */
+  cli_version?: string | null;
+  /** ISO-8601 timestamp of the latest successful or attempted `--probe`. */
+  last_probe_at?: string | null;
 }
 
 /** NAN-5136: list the models a provider's own endpoint serves. */
@@ -2105,17 +2183,30 @@ export interface DiscoverModelsRequest {
   api_key?: string;
 }
 
+export interface DiscoveredModelInfo {
+  id: string;
+  display_name?: string | null;
+  description?: string | null;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+  effort_levels?: string[];
+}
+
 export interface DiscoverModelsResponse {
   /** Model ids exactly as the server names them (no provider prefix). */
   models: string[];
-  /** `openai` (GET {base_url}/models) or `ollama` (GET /api/tags). */
-  source: 'openai' | 'ollama';
+  /** Optional rich per-model metadata (`display_name`, `context_window`, etc.) when reported. */
+  model_details?: DiscoveredModelInfo[];
+  /** `openai` (GET {base_url}/models), `cli_harness`, or `ollama` (GET /api/tags). */
+  source: 'openai' | 'ollama' | 'cli_harness';
   private_endpoints_allowed: boolean;
 }
 
 export interface UpdateProviderCredentialsRequest {
   /** Omit to keep the stored key; empty string removes it (NAN-2355). */
   api_key?: string;
+  /** Optional harness vendor API key for `cli_harness` when `auth_mode == "api_key"`. */
+  harness_api_key?: string;
   config?: Record<string, unknown>;
   enabled?: boolean;
 }
@@ -2307,12 +2398,26 @@ export interface ClickHouseStorageStats {
   retention_source?: 'deployment' | 'ui' | null;
   /** NAN-5449: the NANO_RETENTION_DAYS value the migrator last applied. */
   deployment_retention_days?: number | null;
+  hot_segments?: number | null;
+  hot_bytes?: number | null;
+  cold_segments?: number | null;
+  cold_bytes?: number | null;
+  cold_provider?: string | null;
+  effective_retention_days?: number | null;
+  engine_retention_days?: number | null;
+  pending_retention_days?: number | null;
+  retention_sync_status?: 'synced' | 'pending_engine_apply' | 'unconfigured' | string | null;
 }
 
 export interface UpdateClickHouseRetentionResponse {
   success: boolean;
   retention_days: number;
   message: string;
+  engine_retention_days?: number | null;
+  pending_retention_days?: number | null;
+  engine_synced?: boolean;
+  policy_file_written?: boolean;
+  sync_status?: 'synced' | 'pending_engine_apply' | string;
 }
 
 export interface DiskPressureStatus {
@@ -2357,9 +2462,9 @@ export interface UpdateClickHouseRetentionRequest {
   retention_days: number;
 }
 
-// Storage Tiering types (NAN-5445). Read-only: the cold tier is deployment
-// config (install.sh / scripts/nano tiering on Compose, clickhouse.coldStorage
-// on Helm); the write endpoints answer 409.
+// Storage Tiering types (NAN-5445 / NAN-6020 / NAN-6028). Read-only: the cold
+// object-store tier is deployment config (`NANO_COLD_TIER_*` on Compose,
+// `objectStore` in `values-nanostore.yaml` on Helm); write endpoints answer 409.
 export type TieringStatus = 'unconfigured' | 'active' | 'partial';
 
 export interface TableTiering {
@@ -2380,6 +2485,15 @@ export interface TieringConfig {
   move_factor: number | null;
   retention_days: number | null;
   tables: TableTiering[];
+  hot_segments?: number | null;
+  hot_bytes?: number | null;
+  cold_segments?: number | null;
+  cold_bytes?: number | null;
+  hot_days?: number | null;
+  effective_retention_days?: number | null;
+  last_tier_run_ms?: number | null;
+  tiered_segments_total?: number | null;
+  cold_format?: 'seg' | 'parquet' | (string & {}) | null;
 }
 
 export interface TierInfo {
@@ -2395,6 +2509,10 @@ export interface TierStats {
   total_size_pretty: string;
   total_row_count: number;
   last_updated: string;
+  hot_segments?: number | null;
+  cold_segments?: number | null;
+  cold_bytes?: number | null;
+  cold_provider?: string | null;
 }
 
 export interface TieringConnectionTestResult {
@@ -2794,6 +2912,8 @@ export interface MelodBuildQueryRequest {
   query_mode?: QueryOutputMode;
   /** Previous conversation turns for context in follow-up queries */
   conversation_history?: ConversationTurn[];
+  /** Optional notebook ID to persist the generated ai_query entry server-side */
+  notebook_id?: string;
 }
 
 /** Request to correct a failed search query using AI */
@@ -4087,6 +4207,10 @@ export interface AuditLogResponse {
   /** NAN-4954: ClickHouse could not answer; `logs` are the PostgreSQL record of security-critical events only. */
   degraded?: boolean;
   degraded_reason?: string;
+  /** True when the underlying nanostore audit scan hit its row/byte cap (`total` is a lower bound). */
+  truncated?: boolean;
+  /** Explicit warnings from the audit store (e.g. scan-cap truncation). */
+  warnings?: string[];
 }
 
 export interface AuditLogQuery {
@@ -4112,7 +4236,19 @@ export type AuditExportQuery = Omit<AuditLogQuery, 'offset'> & {
 // Prevalence Tracking Types
 // ============================================================================
 
-export type PrevalenceArtifactType = 'hash_md5' | 'hash_sha256' | 'hash_unknown' | 'domain' | 'subdomain' | 'ip_address' | 'ip_address_private';
+export type PrevalenceArtifactType =
+  | 'hash_md5'
+  | 'hash_sha256'
+  | 'hash_unknown'
+  | 'domain'
+  | 'subdomain'
+  | 'registered_domain'
+  | 'ip_address'
+  | 'ip_address_private'
+  | 'src_ip'
+  | 'web_src_ip'
+  | 'process_name'
+  | 'parent_child_process';
 
 /** Coverage of a prevalence read (NAN-4902 lane E). */
 export type PrevalenceCoverageState = 'ready' | 'warming' | 'partial' | 'stale';
@@ -4188,12 +4324,19 @@ export interface ArtifactListResponse {
   product_state?: PrevalenceProductState;
 }
 
+export interface ScatterArtifacts {
+  hashes: string[];
+  domains: string[];
+  ips: string[];
+  registered_domains?: string[];
+  src_ips?: string[];
+  web_src_ips?: string[];
+  processes?: string[];
+  parent_child_processes?: string[];
+}
+
 export interface ScatterPlotRequest {
-  artifacts: {
-    hashes: string[];
-    domains: string[];
-    ips: string[];
-  };
+  artifacts: ScatterArtifacts;
   window?: string;
 }
 
@@ -4213,8 +4356,35 @@ export interface PrevalenceScatterDataResponse {
   hash_points: PrevalenceScatterPoint[];
   domain_points: PrevalenceScatterPoint[];
   ip_points: PrevalenceScatterPoint[];
+  registered_domain_points?: PrevalenceScatterPoint[];
+  src_ip_points?: PrevalenceScatterPoint[];
+  web_src_ip_points?: PrevalenceScatterPoint[];
+  process_points?: PrevalenceScatterPoint[];
+  parent_child_points?: PrevalenceScatterPoint[];
   rarity_threshold: number;
   product_state?: PrevalenceProductState;
+}
+
+export interface QueryArtifactPoint {
+  artifact: string;
+  host_count: number | null;
+  first_seen: string;
+  last_seen: string;
+  total_occurrences: number;
+  is_rare: boolean;
+  prevalence_score: number;
+}
+
+export interface QueryArtifactsResponse {
+  hash_points: QueryArtifactPoint[];
+  domain_points: QueryArtifactPoint[];
+  ip_points?: QueryArtifactPoint[];
+  registered_domain_points?: QueryArtifactPoint[];
+  src_ip_points?: QueryArtifactPoint[];
+  web_src_ip_points?: QueryArtifactPoint[];
+  process_points?: QueryArtifactPoint[];
+  parent_child_points?: QueryArtifactPoint[];
+  rarity_threshold: number;
 }
 
 export interface PrevalenceSettingsResponse {
@@ -5139,6 +5309,8 @@ export interface InboxIncidentGroup {
 
 export interface InboxIncidentsResponse {
   incidents: InboxIncidentGroup[];
+  /** More grouped cases exist than the server read; the pills are partial. */
+  truncated?: boolean;
 }
 
 export interface AddAlertToCaseRequest {
@@ -5587,11 +5759,17 @@ export interface GenerateQuerySuggestionsRequest {
   rule_query?: string;
   severity?: string;
   sample_events: Record<string, unknown>[];
+  /** Optional notebook ID to persist generated ai_suggestion entries server-side */
+  notebook_id?: string;
 }
 
 export interface AnalyzeNoteRequest {
   note_text: string;
   recent_context?: Array<{ entry_type: string; summary: string }>;
+  /** Optional notebook ID to persist generated entries server-side */
+  notebook_id?: string;
+  /** Entry shape when notebook_id is set (default: 'pivot_suggestions') */
+  persist_as?: 'pivot_suggestions' | 'ai_suggestion';
 }
 
 // ============================================================================
@@ -5828,6 +6006,8 @@ export interface IngestEndpoint {
   scheme: string;
   /** `<base>/ingest` (`Authorization: Bearer <token>`). */
   nano_https_url: string;
+  /** `<base>/v1/direct-ocsf` (`Authorization: Bearer <direct_ocsf_token>`). */
+  direct_ocsf_url?: string;
   /** `<base>/otlp/v1/logs` (and traces / metrics). */
   otlp_logs_url: string;
   otlp_traces_url: string;
@@ -6024,6 +6204,28 @@ export interface RoutingRuleReachabilityRequest {
   match_value?: string;
 }
 
+/** Non-destructive Cloud Pull connection test & live sample peek request. */
+export interface TestPullSourceRequest {
+  source_config_id?: string;
+  config_type?: string;
+  connection_config?: Record<string, unknown>;
+  credential_id?: string;
+  inline_credential?: Record<string, unknown>;
+  max_samples?: number;
+}
+
+/** Non-destructive Cloud Pull connection test & live sample peek response. */
+export interface TestPullSourceResponse {
+  ok: boolean;
+  latency_ms: number;
+  provider: string;
+  summary: string;
+  samples: string[];
+  messages_inspected: number;
+  error?: string;
+  hint?: string;
+}
+
 export interface LiveTestResult {
   input: string;
   new_parse: LogSourceTestResult;
@@ -6110,6 +6312,7 @@ export interface SourceConfiguration {
   config_type: SourceConfigType;
   connection_config: Record<string, unknown>;
   credential_id?: string;
+  default_source_type?: string | null;
   enabled: boolean;
   deployed: boolean;
   deployed_at?: string;
@@ -6157,6 +6360,7 @@ export interface NewSourceConfiguration {
   config_type: string;
   connection_config: Record<string, unknown>;
   credential_id?: string;
+  default_source_type?: string;
   routing_rules?: NewRoutingRule[];
 }
 
@@ -6166,6 +6370,7 @@ export interface UpdateSourceConfiguration {
   config_type?: string;
   connection_config?: Record<string, unknown>;
   credential_id?: string;
+  default_source_type?: string;
   enabled?: boolean;
   /** Last-seen version; stale conditional updates return HTTP 409. */
   expected_updated_at?: string;
@@ -6483,7 +6688,7 @@ export interface InvestigationTimelineEvent {
   duration?: string;
   severity?: string;
   related_entries: string[];
-  entities: Array<{ type: string; value: string }>;
+  entities: Array<string | { type?: string; value: string }>;
 }
 
 export interface GenerateInvestigationTimelineRequest {
@@ -6525,8 +6730,12 @@ export type NotificationType =
   | 'search_completed'
   | 'search_failed'
   | 'notebook_mention'
+  | 'disk_pressure_warning'
+  | 'disk_pressure_partition_dropped'
+  | 'case_escalated'
   | 'report_ready'
   | 'model_deprecated'
+  | 'stuck_query_detected'
   // NAN-3230: the internal DNS suffix list changed (admins only).
   | 'internal_domains_changed';
 

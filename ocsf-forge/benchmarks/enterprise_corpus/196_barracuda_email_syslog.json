@@ -1,0 +1,23 @@
+{
+  "id": "barracuda_email_syslog",
+  "category": "identity_pam_email_devops",
+  "vendor": "Barracuda Email Syslog",
+  "description": "Enterprise identity pam email devops telemetry (Syslog prose) for Barracuda Email Syslog [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "<22>Nov 28 14:22:01 besg-01 inbound/pass1[3102]: 1795875721-01a2b3c4-0001[1234]: 203.0.113.25 billing@vendor.example.org alice@corp.example.com 0 2 18420 RECV mail.vendor.example.org Q4 Invoice Attached",
+    "<22>Nov 28 14:22:02 besg-01 inbound/pass2[3105]: 1795875721-01a2b3c4-0001[1234]: 203.0.113.25 billing@vendor.example.org alice@corp.example.com 0 2 18420 SEND 10.20.3.10 250 2.0.0 Ok: queued as 998877",
+    "<22>Nov 28 14:22:06 besg-01 inbound/pass1[3102]: 1795875726-01a2b3c4-0002[1235]: 192.0.2.66 bounce@phish.example.org bob@corp.example.com 2 4 6120 SCAN QUARANTINE Phishing URL detected: URGENT Password Reset",
+    "<22>Nov 28 14:22:11 besg-01 inbound/pass1[3102]: 1795875731-01a2b3c4-0003[1236]: 203.0.113.88 orders@malware.example.net charlie@corp.example.com 1 5 94208 SCAN BLOCKED Virus detected Trojan.Win64.Agent: Wire Receipt",
+    "<22>Nov 28 14:22:16 besg-01 outbound/smtp[3110]: 1795875736-01a2b3c4-0004[1237]: 10.20.3.10 dave@corp.example.com partner@vendor.example.org 0 2 12800 SEND 203.0.113.25 250 2.0.0 Ok: delivered",
+    "<22>Nov 28 14:22:21 besg-01 inbound/pass1[3102]: 1795875741-01a2b3c4-0005[1238]: 203.0.113.140 cfo@spoof.example.net finance@corp.example.com 2 5 3400 SCAN REJECT DMARC Policy Reject: Urgent Wire Transfer",
+    "<22>Nov 28 14:22:26 besg-01 inbound/pass1[3102]: 1795875746-01a2b3c4-0006[1239]: 198.51.100.77 news@bulk.example.net eve@corp.example.com 0 3 24100 SCAN TAGGED Bulk mail score 5.4: Weekly Offers"
+  ]
+}

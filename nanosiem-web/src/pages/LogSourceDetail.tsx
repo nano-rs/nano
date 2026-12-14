@@ -11,6 +11,7 @@ import {
   Copy,
   Edit,
   GitCommit,
+  History,
   Play,
   Power,
   Rocket,
@@ -53,6 +54,7 @@ import { DeployJobProgress } from '@/components/log-sources/DeployJobProgress';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import {
   useDiscardLogSourceDraft,
   useDeployLogSource,
@@ -80,6 +82,7 @@ import { useVrlDraftGuard } from '@/hooks/use-vrl-draft-guard';
 import { computeDiff, type DiffLine, type VrlUpdateInfo } from '@/lib/parser-diff';
 import { showInitialLoader } from '@/lib/detail-initial-loader';
 import { ParserTestLab } from '@/components/parser/ParserTestLab';
+import { OcsfForgePanel } from '@/components/parser/OcsfForgePanel';
 import {
   EMPTY_OCSF_GATE,
   OcsfAttestationBadge,
@@ -96,7 +99,12 @@ import { Send } from 'lucide-react';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import { useParserSidePanelTabs } from '@/components/log-sources/parserSidePanelTabs';
 
-import { api } from '@/lib/api';
+import { api, ApiClientError } from '@/lib/api';
+import {
+  isBackparseJobActive,
+  logSourceBackparseQueryKey,
+  type BackparseJobSnapshot,
+} from '@/lib/api/parsers-forge';
 import { toastDeployResult } from '@/lib/deploy-delivery';
 import type {
   LogSource,
@@ -150,20 +158,36 @@ const CATEGORY_OPTIONS = [
   { value: 'system', label: 'System' },
 ];
 
-const TAB_IDS = ['overview', 'config', 'vrl', 'extension', 'deployments', 'versions'] as const;
+const TAB_IDS = ['overview', 'forge', 'vrl', 'config', 'extension', 'deployments', 'versions'] as const;
 type TabId = (typeof TAB_IDS)[number];
 function isTabId(value: string | null): value is TabId {
   return value !== null && (TAB_IDS as readonly string[]).includes(value);
 }
 
+function canonicalLogSourceSlug(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length > 5 && trimmed.slice(-5).toLowerCase() === '_ocsf') {
+    return trimmed.slice(0, -5);
+  }
+  return trimmed;
+}
+
 // `LogSource.source_type` is overloaded: for routed parsers it stores the transport
 // sentinel `'routed'`, with the actual parsed identifier (what events get tagged with
-// in ClickHouse, e.g. `apache_http_server`) living in `match_values[0]`. Use this when
-// you mean "the source_type value that incoming events carry" — e.g. for log search
-// queries, ingestion-history filters, parser filenames, and the read-only
-// "Source type" display rows.
+// in storage, e.g. `apache_http_server`) living in `match_values[0]`. Use this when
+// you mean "the canonical metadata.log_source slug that incoming events carry" — never
+// the legacy `*_ocsf` parser name.
 function effectiveSourceType(source: LogSource): string {
-  return source.match_values?.[0] || source.source_type;
+  return effectiveSourceTypes(source)[0];
+}
+
+/** Every canonical `metadata.log_source` slug the source's events carry: one
+ *  per match value (a multi-alias source receives under all of them), else
+ *  its `source_type`. De-duplicated, first match value first. */
+function effectiveSourceTypes(source: Pick<LogSource, 'match_values' | 'source_type'>): string[] {
+  const values = (source.match_values ?? []).map((v) => v.trim()).filter((v) => v.length > 0);
+  const slugs = (values.length ? values : [source.source_type]).map(canonicalLogSourceSlug);
+  return [...new Set(slugs)];
 }
 
 type ValidationResult = { valid: boolean; errors: string[] } | null;
@@ -177,8 +201,8 @@ export function LogSourceDetail() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const { data: logSource, loading, refetch } = useLogSource(id);
-  // NAN-4903: Search scopes a source by `metadata.log_source` on OCSF, `source_type` on UDM.
-  const searchSourceField = useSchemaFieldMap().field('logSource');
+  // NAN-6107: Search links always scope on canonical `metadata.log_source` (never `*_ocsf`).
+  const searchSourceField = 'metadata.log_source';
   useDocumentTitle(logSource?.name || 'Log Source', [logSource?.id]);
   useBreadcrumbTitle(logSource?.name);
 
@@ -204,6 +228,28 @@ export function LogSourceDetail() {
     queryKey: ['source-configs-deployed'],
     queryFn: () => api.listSourceConfigs({ deployed: true }),
     staleTime: 60_000,
+  });
+
+  // NAN-6107: historical slow-lane back-parse status (nanostore deployments).
+  const [startingBackparse, setStartingBackparse] = useState(false);
+  const [cancellingBackparse, setCancellingBackparse] = useState(false);
+  const { data: backparseStatus } = useQuery<BackparseJobSnapshot | null>({
+    queryKey: logSourceBackparseQueryKey(id ?? ''),
+    enabled: Boolean(id && logSource?.deployed),
+    retry: false,
+    queryFn: async () => {
+      try {
+        return await api.logSourceBackparse.getStatus(id!);
+      } catch (err) {
+        // ClickHouse deployments without nanostore return 404/503 — hide cleanly.
+        if (err instanceof ApiClientError && (err.status === 404 || err.status === 503)) {
+          return null;
+        }
+        throw err;
+      }
+    },
+    refetchInterval: (query) =>
+      isBackparseJobActive(query.state.data?.status) ? 3000 : false,
   });
 
   const availableSourceTypes = useMemo(() => {
@@ -273,14 +319,123 @@ export function LogSourceDetail() {
   // The history endpoint keys rows by the source_type value events actually carry
   // (e.g. `apache_http_server`), which for routed parsers lives in `match_values[0]`,
   // not in `LogSource.source_type` (which is just the `'routed'` transport sentinel).
+  // A multi-alias source sums every alias per bucket.
   const sparklinePoints = useMemo(() => {
     if (!ingestionHistory?.length || !logSource) return [] as number[];
-    const want = effectiveSourceType(logSource).toLowerCase();
-    return ingestionHistory
-      .filter((p) => p.source_type.toLowerCase() === want)
-      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
-      .map((p) => p.count);
+    const want = new Set(effectiveSourceTypes(logSource).map((s) => s.toLowerCase()));
+    const byBucket = new Map<number, number>();
+    for (const p of ingestionHistory) {
+      if (!want.has(p.source_type.toLowerCase())) continue;
+      const t = new Date(p.timestamp).getTime();
+      byBucket.set(t, (byBucket.get(t) ?? 0) + p.count);
+    }
+    return [...byBucket.entries()].sort((a, b) => a[0] - b[0]).map(([, count]) => count);
   }, [ingestionHistory, logSource]);
+
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ tab: TabId }>({
+        name: 'log_sources.switch_tab',
+        description: 'Switch the active tab on this log source detail page (overview, forge, vrl, config, extension, deployments, versions).',
+        params: {
+          tab: {
+            type: 'enum',
+            description: 'Tab to open',
+            required: true,
+            values: [...TAB_IDS],
+          },
+        },
+        permission: 'log_sources:view',
+        mutates: false,
+        run: async (p) => {
+          setSearchParams({ tab: p.tab });
+          return { summary: `Switched to ${p.tab} tab` };
+        },
+      }),
+    ],
+    [setSearchParams],
+  );
+
+  usePivtPage({
+    icon: 'Package',
+    getContext: () => {
+      if (!logSource) {
+        return {
+          pageKey: 'log-source',
+          title: 'Log Source',
+          facts: [{ label: 'source', value: id ?? '' }],
+        };
+      }
+      const vrlText = isEditingVrl ? editedVrl : logSource.parser_vrl;
+      const sourceSlugs = effectiveSourceTypes(logSource);
+      const latestDeploy = deployments?.[0] ?? null;
+      return {
+        pageKey: 'log-source',
+        title: `Log Source · ${logSource.name}`,
+        entity: { kind: 'log_source', id: logSource.id, name: logSource.name },
+        facts: [
+          { label: 'source_type', value: sourceSlugs.join(', ') },
+          { label: 'status', value: `${logSource.deployed ? 'deployed' : 'undeployed'} · ${logSource.enabled ? 'enabled' : 'paused'}` },
+          { label: 'tab', value: activeTab },
+          ...(draftStatus?.has_draft_changes ? [{ label: 'draft', value: 'unpublished changes' }] : []),
+          ...(validationResult ? [{ label: 'vrl check', value: validationResult.valid ? 'valid' : `${validationResult.errors.length} error(s)` }] : []),
+        ],
+        data: {
+          active_tab: activeTab,
+          source: {
+            id: logSource.id,
+            name: logSource.name,
+            source_type: logSource.source_type,
+            effective_source_types: sourceSlugs,
+            vendor: logSource.vendor ?? null,
+            product: logSource.product ?? null,
+            category: logSource.category ?? null,
+            namespace: logSource.namespace ?? null,
+            enabled: logSource.enabled,
+            deployed: logSource.deployed,
+            has_draft_changes: draftStatus?.has_draft_changes ?? false,
+            is_raw_passthrough: isRawPassThroughVrl(vrlText),
+          },
+          vrl: {
+            editing: isEditingVrl,
+            length: vrlText.length,
+            snippet: vrlText.slice(0, 500),
+            validation_valid: validationResult?.valid ?? null,
+            validation_errors: (validationResult?.errors ?? []).slice(0, 8),
+          },
+          health: health
+            ? {
+                total_events: health.total_events,
+                fallback_rate: fallbackRate(health),
+                parse_errors_24h: health.parse_errors_24h ?? null,
+              }
+            : null,
+          latest_deployment: latestDeploy
+            ? {
+                status: latestDeploy.status,
+                action: latestDeploy.action,
+                error_message: latestDeploy.error_message ?? null,
+                deployed_at: latestDeploy.deployed_at,
+              }
+            : null,
+          backparse: backparseStatus
+            ? {
+                status: backparseStatus.status,
+                rows_reparsed: backparseStatus.rows_reparsed,
+                error: backparseStatus.error ?? null,
+              }
+            : null,
+        },
+      };
+    },
+    actions: logSource ? pivtActions : [],
+    suggestions: logSource
+      ? [
+          'Review this VRL parser for OCSF mapping gaps or errors',
+          'Why might events from this log source hit fallback or fail parsing?',
+        ]
+      : undefined,
+  });
 
   // ----- early return: loading / 404 -----
 
@@ -335,6 +490,50 @@ export function LogSourceDetail() {
     }
   };
 
+  const handleStartBackparse = async () => {
+    if (startingBackparse) return;
+    setStartingBackparse(true);
+    try {
+      const snap = await api.logSourceBackparse.start(logSource.id);
+      queryClient.setQueryData(logSourceBackparseQueryKey(logSource.id), snap);
+      void queryClient.invalidateQueries({ queryKey: logSourceBackparseQueryKey(logSource.id) });
+      toast({
+        title: 'Historical back-parse started',
+        description: 'Running in a throttled slow lane without impacting live ingest.',
+      });
+    } catch (err) {
+      toast({
+        title: 'Could not start historical back-parse',
+        description: err instanceof Error ? err.message : 'Failed to start back-parse',
+        variant: 'destructive',
+      });
+    } finally {
+      setStartingBackparse(false);
+    }
+  };
+
+  const handleCancelBackparse = async () => {
+    if (cancellingBackparse) return;
+    setCancellingBackparse(true);
+    try {
+      const snap = await api.logSourceBackparse.cancel(logSource.id);
+      queryClient.setQueryData(logSourceBackparseQueryKey(logSource.id), snap);
+      void queryClient.invalidateQueries({ queryKey: logSourceBackparseQueryKey(logSource.id) });
+      toast({
+        title: 'Historical back-parse cancelled',
+        description: `${snap.rows_reparsed.toLocaleString()} events already back-parsed remain parsed.`,
+      });
+    } catch (err) {
+      toast({
+        title: 'Could not cancel historical back-parse',
+        description: err instanceof Error ? err.message : 'Failed to cancel back-parse',
+        variant: 'destructive',
+      });
+    } finally {
+      setCancellingBackparse(false);
+    }
+  };
+
   const handleDeploy = async () => {
     // NAN-5132: the progress strip follows the job; the dialog need not.
     setDeployDialogOpen(false);
@@ -346,7 +545,7 @@ export function LogSourceDetail() {
       // NAN-5279: a role-split deploy still being installed reads as in progress, with a re-check.
       toastDeployResult(toast, (generation) => api.getDeliveryStatus(generation), result, {
         title: 'Deployed',
-        description: `"${logSource.name}" has been deployed to Vector.`,
+        description: `"${logSource.name}" has been deployed to the ingest pipeline.`,
       });
       setDeployDialogOpen(false);
       setOcsfGate(EMPTY_OCSF_GATE);
@@ -368,7 +567,7 @@ export function LogSourceDetail() {
     setUndeployDialogOpen(false);
     try {
       const result = await undeployLogSource(logSource.id);
-      toast({ title: 'Undeployed', description: result?.message || `"${logSource.name}" has been removed from Vector.` });
+      toast({ title: 'Undeployed', description: result?.message || `"${logSource.name}" has been removed from the ingest pipeline.` });
       setUndeployDialogOpen(false);
       refetch();
       refetchHealth();
@@ -692,11 +891,12 @@ export function LogSourceDetail() {
           onDeploy={() => setDeployDialogOpen(true)}
           onUndeploy={() => setUndeployDialogOpen(true)}
           onClone={() => navigate(`/ingestion/log-sources/new?clone=${logSource.id}`)}
-          onViewLogs={() =>
-            navigate(
-              `/search#q=${encodeURIComponent(`${searchSourceField}=${effectiveSourceType(logSource)}`)}`,
-            )
-          }
+          onViewLogs={hasPermission('search:view') ? () => {
+            const slugs = effectiveSourceTypes(logSource);
+            const clauses = slugs.map((slug) => nplFieldEquals(searchSourceField, slug));
+            const q = clauses.length > 1 ? `(${clauses.join(' OR ')})` : clauses[0];
+            navigate(`/search#q=${encodeURIComponent(q)}`);
+          } : undefined}
         />
         {deployJob && (
           <div className="px-4 pt-1.5">
@@ -752,7 +952,15 @@ export function LogSourceDetail() {
               sparklinePoints={sparklinePoints}
               canIssueToken={hasPermission('settings:system')}
               searchField={searchSourceField}
+              backparseStatus={backparseStatus ?? null}
+              startingBackparse={startingBackparse}
+              cancellingBackparse={cancellingBackparse}
+              onStartBackparse={handleStartBackparse}
+              onCancelBackparse={handleCancelBackparse}
             />
+          )}
+          {activeTab === 'forge' && (
+            <OcsfForgePanel initialSourceHint={effectiveSourceType(logSource)} />
           )}
           {activeTab === 'config' && (
             <ConfigurationTab
@@ -846,7 +1054,7 @@ export function LogSourceDetail() {
           open={undeployDialogOpen}
           onOpenChange={setUndeployDialogOpen}
           title="Undeploy log source"
-          description={`Remove "${logSource.name}" from Vector. Incoming logs for this source type will no longer be parsed until you redeploy.`}
+          description={`Remove "${logSource.name}" from the ingest pipeline. Incoming logs for this source type will no longer be parsed until you redeploy.`}
           confirmLabel={undeploying ? 'Undeploying…' : 'Undeploy'}
           confirmIcon={undeploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <Power className="w-3.5 h-3.5" />}
           confirmTone="warn"
@@ -867,7 +1075,7 @@ export function LogSourceDetail() {
           open={publishDialogOpen}
           onOpenChange={setPublishDialogOpen}
           title="Publish log source?"
-          description="Creates a version from the draft and deploys it to Vector. The previous version stays in history."
+          description="Creates a version from the draft and deploys it to the ingest pipeline. The previous version stays in history."
           confirmLabel={publishing ? 'Publishing…' : 'Publish'}
           confirmIcon={publishing ? <LoadingIcon className="w-3.5 h-3.5" /> : <Rocket className="w-3.5 h-3.5" />}
           onConfirm={handlePublish}
@@ -947,7 +1155,8 @@ function LogSourceHero({
   onDeploy: () => void;
   onUndeploy: () => void;
   onClone: () => void;
-  onViewLogs: () => void;
+  /** Absent when the role cannot search: the View logs action is hidden. */
+  onViewLogs?: () => void;
 }) {
   const transportLabel = logSourceTransportLabel(source);
   return (
@@ -1049,10 +1258,12 @@ function LogSourceHero({
           </span>
         </div>
         <div className="w-px h-4 bg-border mx-2" />
+        {onViewLogs && (
         <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-foreground/80" onClick={onViewLogs}>
           <Terminal className="w-3.5 h-3.5" />
           View logs
         </Button>
+        )}
         <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-foreground/80" onClick={onClone}>
           <Copy className="w-3.5 h-3.5" />
           Clone
@@ -1209,8 +1420,9 @@ function DraftBanner({
 function TabNav({ active, onChange }: { active: TabId; onChange: (id: TabId) => void }) {
   const tabs: Array<{ id: TabId; label: string }> = [
     { id: 'overview', label: 'Overview' },
-    { id: 'config', label: 'Configuration' },
+    { id: 'forge', label: 'OCSF Forge' },
     { id: 'vrl', label: 'VRL editor' },
+    { id: 'config', label: 'Configuration' },
     { id: 'extension', label: 'Extension' },
     { id: 'deployments', label: 'Deployments' },
     { id: 'versions', label: 'Versions' },
@@ -1290,11 +1502,21 @@ function OverviewTab({
   sparklinePoints,
   canIssueToken,
   searchField,
+  backparseStatus,
+  startingBackparse,
+  cancellingBackparse,
+  onStartBackparse,
+  onCancelBackparse,
 }: {
   source: LogSource;
   canIssueToken: boolean;
   /** The field Search scopes a source by (`metadata.log_source` on OCSF). */
   searchField: string;
+  backparseStatus: BackparseJobSnapshot | null;
+  startingBackparse: boolean;
+  cancellingBackparse: boolean;
+  onStartBackparse: () => void;
+  onCancelBackparse: () => void;
   health:
     | {
         health_status?: string;
@@ -1342,6 +1564,15 @@ function OverviewTab({
     <div className="p-4 space-y-4">
       {/* NAN-4922 (main's NAN-2597): the tokens that can write this source, with inline issuance. */}
       <SourceWritersCard logSourceId={source.id} canRevoke={canIssueToken} canIssue={canIssueToken} searchField={searchField} />
+      {backparseStatus && (backparseStatus.remaining_rows > 0 || backparseStatus.status !== 'idle') && (
+        <HistoricalBackparseCard
+          status={backparseStatus}
+          starting={startingBackparse}
+          cancelling={cancellingBackparse}
+          onStart={onStartBackparse}
+          onCancel={onCancelBackparse}
+        />
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <LSCard eyebrow="About" title="Feed details">
           <LSRow label="Description">
@@ -1593,6 +1824,162 @@ function OverviewTab({
       {/* NAN-4922 (main's NAN-3661 / NAN-3207): delivery paths, then volume vs the expected band. */}
       <LogSourceDelivery logSourceId={source.id} dispatchSourceConfigId={source.dispatch_source_config_id} matchValues={source.match_values} health={health as LogSourceHealth | null | undefined} />
       <LogSourceHealthPanel logSourceId={source.id} />
+    </div>
+  );
+}
+
+function HistoricalBackparseCard({
+  status,
+  starting,
+  cancelling,
+  onStart,
+  onCancel,
+}: {
+  status: BackparseJobSnapshot;
+  starting: boolean;
+  cancelling: boolean;
+  onStart: () => void;
+  onCancel: () => void;
+}) {
+  const active = isBackparseJobActive(status.status);
+  const canStart = !active && status.remaining_rows > 0;
+  const showProgressCounters =
+    active || status.rows_reparsed > 0 || status.rows_reclassified > 0 || status.segments_replaced > 0;
+  const progressPct =
+    active && status.initial_unparsed_rows > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round(
+              ((status.initial_unparsed_rows - status.remaining_rows) / status.initial_unparsed_rows) *
+                100,
+            ),
+          ),
+        )
+      : null;
+
+  const statusBadge = active ? (
+    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-primary bg-primary/15 rounded px-1.5 py-0.5">
+      <LoadingIcon className="w-3 h-3" strokeWidth={1.5} />
+      {status.status === 'queued' ? 'Queued' : 'Running'}
+    </span>
+  ) : status.status === 'completed' ? (
+    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-emerald-500 bg-emerald-500/15 rounded px-1.5 py-0.5">
+      <Check className="w-3 h-3" strokeWidth={1.5} />
+      Completed
+    </span>
+  ) : status.status === 'failed' ? (
+    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-red-500 bg-red-500/15 rounded px-1.5 py-0.5">
+      <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
+      Failed
+    </span>
+  ) : status.status === 'cancelled' ? (
+    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-0.5">
+      Cancelled
+    </span>
+  ) : (
+    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-amber-500 bg-amber-500/15 rounded px-1.5 py-0.5">
+      Unparsed data
+    </span>
+  );
+
+  return (
+    <div data-testid="log-source-backparse-card">
+      <LSCard eyebrow="Slow lane" title="Historical Back-Parse (Slow Lane)" action={statusBadge}>
+        <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1.5 min-w-0">
+            <div className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
+              {status.remaining_rows > 0 ? (
+                <>
+                  <strong className="text-foreground">{status.remaining_rows.toLocaleString()}</strong> unparsed raw event
+                  {status.remaining_rows === 1 ? '' : 's'} across{' '}
+                  <strong className="text-foreground">{status.remaining_segments.toLocaleString()}</strong> segment
+                  {status.remaining_segments === 1 ? '' : 's'}
+                </>
+              ) : status.status === 'completed' ? (
+                <span className="text-emerald-500">
+                  All historical raw events back-parsed into <Term id="ocsf">OCSF</Term>
+                </span>
+              ) : (
+                <span>0 unparsed raw events remaining</span>
+              )}
+            </div>
+
+            {showProgressCounters && (
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                <span>
+                  reparsed <strong className="text-foreground">{status.rows_reparsed.toLocaleString()}</strong>
+                </span>
+                <span>
+                  reclassified <strong className="text-emerald-500">{status.rows_reclassified.toLocaleString()}</strong>
+                </span>
+                <span>
+                  remaining <strong className="text-foreground">{status.remaining_rows.toLocaleString()}</strong>
+                </span>
+                <span>
+                  segments replaced <strong className="text-foreground">{status.segments_replaced.toLocaleString()}</strong>
+                </span>
+              </div>
+            )}
+
+            {progressPct !== null && (
+              <div className="h-1 w-full max-w-[360px] rounded-full bg-muted overflow-hidden">
+                <div
+                  className="h-full bg-primary transition-all duration-300"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            )}
+
+            {status.error && (
+              <div className="font-mono text-[10.5px] text-red-500">{status.error}</div>
+            )}
+
+            <div className="text-[11px] text-muted-foreground">
+              Runs in a throttled slow lane without impacting live ingest — may take a while.
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {active ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11.5px] shadow-none"
+                data-testid="log-source-cancel-backparse-btn"
+                disabled={cancelling}
+                onClick={onCancel}
+              >
+                {cancelling ? (
+                  <LoadingIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
+                ) : (
+                  <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+                )}
+                {cancelling ? 'Cancelling…' : 'Cancel'}
+              </Button>
+            ) : canStart ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11.5px] shadow-none"
+                data-testid="log-source-start-backparse-btn"
+                disabled={starting}
+                onClick={onStart}
+              >
+                {starting ? (
+                  <LoadingIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
+                ) : (
+                  <History className="w-3.5 h-3.5" strokeWidth={1.5} />
+                )}
+                {starting ? 'Starting…' : 'Back-parse all unparsed data'}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </LSCard>
     </div>
   );
 }
@@ -2206,7 +2593,9 @@ function VrlEditorTab({
               <ParserTestLab
                 logSourceId={source.id}
                 vrlCode={editedVrl || source.parser_vrl}
-                sourceType={source.match_values?.[0] || source.source_type}
+                // The canonical metadata.log_source slug events carry (never
+                // the `routed` transport sentinel or a legacy `*_ocsf` name).
+                sourceType={effectiveSourceType(source)}
                 currentDeployedVrl={source.parser_vrl}
               />
             </div>
@@ -2680,7 +3069,7 @@ function VrlAiDiffView({ prevVrl, newVrl }: { prevVrl: string; newVrl: string })
     <div className="flex flex-col h-full min-h-0">
       <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-border bg-foreground/[0.02]">
         <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
-          pivt diff
+          <span className="normal-case">pivt</span> diff
         </span>
         <span className="text-[10.5px] font-mono text-muted-foreground">current</span>
         <ChevronRight className="w-3 h-3 text-muted-foreground/70" />
@@ -3129,7 +3518,7 @@ function AiMessage({ message }: { message: AiChatMessage }) {
       </div>
       <div className="flex-1 min-w-0">
         <div className="text-[11.5px] text-foreground/80 leading-[1.55]">
-          <Markdown className="prose prose-invert prose-sm max-w-none [&_p]:text-[11.5px] [&_p]:my-1 [&_code]:text-[10.5px] [&_pre]:text-[10.5px]">
+          <Markdown className="prose dark:prose-invert prose-sm max-w-none [&_p]:text-[11.5px] [&_p]:my-1 [&_code]:text-[10.5px] [&_pre]:text-[10.5px]">
             {message.content}
           </Markdown>
         </div>

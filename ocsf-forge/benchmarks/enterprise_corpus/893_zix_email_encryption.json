@@ -1,0 +1,24 @@
+{
+  "id": "zix_email_encryption",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Zix Email Encryption",
+  "description": "Google SecOps [ZIX_EMAIL_ENCRYPTION] (SYSLOG) — OpenText ZixGateway syslog email encryption and policy enforcement logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<22>Nov 15 12:20:00 zixgw01.corp.internal ZixGateway[4100]: timestamp=\"2026-11-15T12:20:00Z\" action=Encrypt method=ZixPortal sender=alice@corp.example recipient=partner@vendor-co.example src_ip=10.10.5.28 policy=\"HIPAA Outbound\" msg_id=zix-33101 status=Delivered",
+    "<22>Nov 15 12:23:00 zixgw01.corp.internal ZixGateway[4101]: timestamp=\"2026-11-15T12:23:00Z\" action=Encrypt method=TLS_Opportunistic sender=bob@corp.example recipient=ceo-urgent@spoof-mail.example src_ip=10.10.5.29 policy=\"Financial PII\" msg_id=zix-33102 status=Delivered",
+    "<22>Nov 15 12:26:00 zixgw01.corp.internal ZixGateway[4102]: timestamp=\"2026-11-15T12:26:00Z\" action=Decrypt method=ZixVPM sender=carol@corp.example recipient=billing@invoice-portal.example src_ip=10.10.5.30 policy=\"Inbound Encrypted\" msg_id=zix-33103 status=Delivered",
+    "<22>Nov 15 12:29:00 zixgw01.corp.internal ZixGateway[4103]: timestamp=\"2026-11-15T12:29:00Z\" action=Quarantine method=ZixPolicy sender=dave@corp.example recipient=hr-alerts@benefits-hub.example src_ip=10.10.5.31 policy=\"Restricted SSN\" msg_id=zix-33104 status=Held",
+    "<22>Nov 15 12:32:00 zixgw01.corp.internal ZixGateway[4104]: timestamp=\"2026-11-15T12:32:00Z\" action=Encrypt method=ZixDirect sender=eve@corp.example recipient=pm@client-org.example src_ip=10.10.5.32 policy=\"Partner B2B\" msg_id=zix-33105 status=Delivered",
+    "<22>Nov 15 12:35:00 zixgw01.corp.internal ZixGateway[4105]: timestamp=\"2026-11-15T12:35:00Z\" action=Bypass method=AllowList sender=frank@corp.example recipient=updates@saas-notify.example src_ip=10.10.5.33 policy=\"Internal Relay\" msg_id=zix-33106 status=Delivered",
+    "<22>Nov 15 12:38:00 zixgw01.corp.internal ZixGateway[4106]: timestamp=\"2026-11-15T12:38:00Z\" action=Encrypt method=ZixPortal sender=grace@corp.example recipient=counsel@law-firm.example src_ip=10.10.5.34 policy=\"Legal Privileged\" msg_id=zix-33107 status=Delivered"
+  ]
+}

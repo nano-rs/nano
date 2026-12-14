@@ -101,9 +101,63 @@ fn brace_outside_literals(sql: &str) -> Option<usize> {
     None
 }
 
+/// Deepest recursion the converter's mutually recursive helpers may reach (f045).
+///
+/// sqlparser bounds parenthesis/subquery nesting itself, but infix and postfix
+/// chains (`a + b + c …`, `x = 1 OR x = 2 …`, `a IS NULL IS NULL …`) are built
+/// in a loop into a left-deep tree, so a 16 KiB query can be thousands of
+/// levels deep. Every recursive conversion step counts one level and the
+/// conversion is refused past this, instead of overflowing the stack (an
+/// uncatchable abort of the whole process).
+pub(super) const MAX_CONVERT_DEPTH: usize = 128;
+
+thread_local! {
+    static CONVERT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII level of converter recursion; restored on every exit path, `?` included.
+struct ConvertDepthGuard;
+
+impl ConvertDepthGuard {
+    fn enter() -> Result<Self, Unsupported> {
+        CONVERT_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur >= MAX_CONVERT_DEPTH {
+                return Err(Unsupported::new(format!(
+                    "the query nests expressions or subqueries more than {MAX_CONVERT_DEPTH} levels deep"
+                )));
+            }
+            d.set(cur + 1);
+            Ok(ConvertDepthGuard)
+        })
+    }
+}
+
+impl Drop for ConvertDepthGuard {
+    fn drop(&mut self) {
+        CONVERT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Stack segment every SQL-reading entry point runs on (f045). sqlparser
+/// builds infix/postfix chains left-deep in a loop, and every chain level costs
+/// at least two bytes (`b+`), so [`MAX_SQL_BYTES`] bounds an AST at about 8,192
+/// levels. sqlparser's own `Display` / `Drop` and the canonicalizer recurse
+/// over the whole tree, so give them 16 KiB per possible level. Virtual and
+/// lazily committed: only the pages a walk touches are used.
+const SQL_STACK_SIZE: usize = 128 * 1024 * 1024;
+
+/// Run `f` with at least half of [`SQL_STACK_SIZE`] free, moving to a fresh
+/// segment when the current stack has less (nested calls reuse the segment).
+pub(super) fn with_sql_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(SQL_STACK_SIZE / 2, SQL_STACK_SIZE, f)
+}
+
 /// Parse exactly one statement and return its query.
 pub(super) fn parse_one(sql: &str) -> Result<Box<Query>, Unsupported> {
-    let mut statements = Parser::parse_sql(&ClickHouseDialect {}, sql)
+    // f045: sqlparser's parser recurses too; callers own the AST (and its
+    // recursive `Drop`) on `with_sql_stack`.
+    let mut statements = with_sql_stack(|| Parser::parse_sql(&ClickHouseDialect {}, sql))
         .map_err(|e| Unsupported::new(format!("the SQL does not parse: {e}")))?;
     if statements.len() != 1 {
         return Err(Unsupported::new("exactly one statement can be converted"));
@@ -541,6 +595,7 @@ fn lowered_against_upper(expr: &Expr) -> bool {
 }
 
 fn translate_filter(scope: &Scope, expr: &Expr) -> Result<Option<Filter>, Unsupported> {
+    let _depth = ConvertDepthGuard::enter()?;
     let unsupported = |what: &str| Unsupported::at(format!("{what} cannot be converted: `{expr}`"), expr.span());
     if lowered_against_upper(expr) {
         return Err(Unsupported::at(
@@ -960,6 +1015,7 @@ fn agg_call(scope: &Scope, expr: &Expr) -> Result<(String, String), Unsupported>
 /// bound that names the run window (`{latest} - INTERVAL 1 DAY`), has no
 /// nPL spelling.
 fn eval_condition(scope: &Scope, expr: &Expr) -> Result<String, Unsupported> {
+    let _depth = ConvertDepthGuard::enter()?;
     let unsupported = |what: &str| Unsupported::at(format!("{what} in an aggregate condition: `{expr}`"), expr.span());
     if contains_subquery(expr) {
         return Err(unsupported("a subquery (nPL aggregates take no subsearch)"));
@@ -1057,6 +1113,12 @@ pub(super) struct Converted {
 }
 
 pub(super) fn convert(sql: &str, ctx: &ConvertContext) -> Result<Converted, Unsupported> {
+    // f045: the helpers below recurse over the SQL AST (and sqlparser's Display
+    // of it); run the pass on a grown stack, with depth capped by MAX_CONVERT_DEPTH.
+    with_sql_stack(|| convert_on_stack(sql, ctx))
+}
+
+fn convert_on_stack(sql: &str, ctx: &ConvertContext) -> Result<Converted, Unsupported> {
     let pre = preprocess(sql)?;
     let query = parse_one(&pre).map_err(|u| {
         // sqlparser does not read ClickHouse's `LIMIT n BY … LIMIT m`; name
@@ -1150,6 +1212,7 @@ fn positive_limit(l: &Expr) -> Result<u64, Unsupported> {
 }
 
 fn convert_query(query: &Query, cap: Option<u64>, ctx: &ConvertContext) -> Result<Converted, Unsupported> {
+    let _depth = ConvertDepthGuard::enter()?;
     if query.with.is_some() {
         return Err(Unsupported::new("a WITH clause (common table expression)"));
     }
@@ -1861,6 +1924,7 @@ fn is_aggregate_call(expr: &Expr) -> bool {
 /// argument becomes a hidden eval before `stats` (or the computed SELECT
 /// column with the same expression), and the aggregate reads that field.
 fn hoist_agg_args(scope: &Scope, plan: &mut Plan, expr: &Expr) -> Result<Expr, Unsupported> {
+    let _depth = ConvertDepthGuard::enter()?;
     let Expr::Function(f) = expr else { return Ok(expr.clone()) };
     let name = function_name(f).to_ascii_lowercase();
     // A condition argument (countIf) stays a condition; argMax's `by`
@@ -2014,6 +2078,7 @@ impl<'a> Ev<'a> {
     }
 
     fn expr(&self, e: &Expr) -> Result<String, Unsupported> {
+        let _depth = ConvertDepthGuard::enter()?;
         if let Some(aggs) = self.aggs {
             let text = e.to_string();
             if let Some((_, n)) = aggs.iter().find(|(s, _)| *s == text) {
@@ -2170,6 +2235,7 @@ impl<'a> Ev<'a> {
 
     /// A condition, as nPL writes one in `eval` / `where`.
     fn cond(&self, e: &Expr) -> Result<String, Unsupported> {
+        let _depth = ConvertDepthGuard::enter()?;
         let refuse = |what: &str| Unsupported::at(format!("{what} in an nPL condition: `{e}`"), e.span());
         if contains_subquery(e) {
             return Err(refuse("a subquery (only a plain `col IN (SELECT …)` filter is an nPL subsearch)"));
@@ -2387,11 +2453,13 @@ fn order_name(
 /// Best-effort: the time bounds of the outer SELECT, whatever else the query
 /// does (the AI path keeps this reading of the window).
 pub(super) fn window_only(sql: &str, _ctx: &ConvertContext) -> (Option<TimeBound>, Option<TimeBound>) {
-    let Ok(pre) = preprocess(sql) else { return (None, None) };
-    let Ok(query) = parse_one(&pre) else { return (None, None) };
-    let mut window = Window::default();
-    window_of(&query, &mut window, 0);
-    (window.earliest, window.latest)
+    with_sql_stack(|| {
+        let Ok(pre) = preprocess(sql) else { return (None, None) };
+        let Ok(query) = parse_one(&pre) else { return (None, None) };
+        let mut window = Window::default();
+        window_of(&query, &mut window, 0);
+        (window.earliest, window.latest)
+    })
 }
 
 /// The time bounds of a SELECT and of the subqueries it reads FROM (a bound

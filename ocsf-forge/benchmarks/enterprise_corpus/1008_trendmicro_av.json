@@ -1,0 +1,25 @@
+{
+  "id": "trendmicro_av",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "Trend Micro AV",
+  "description": "Google SecOps [TRENDMICRO_AV] (SYSLOG + KV, CEF) — Trend Micro Antivirus syslog key-value real-time and scheduled malware scan detections",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 15 17:05:11 tm-av01.corp.internal TrendMicroAV: timestamp=\"2026-11-15T17:05:11Z\" host=\"SRV-APP-11.corp.internal\" host_ip=\"10.30.1.11\" user=\"CORP\\svc_batch\" threat=\"Ransom.Win32.LOCKBIT.THG\" file_name=\"encryptor.exe\" file_path=\"C:\\Temp\\encryptor.exe\" sha256=\"467da69a7115d21c4722abe401a59eb602aaffeaa56264ed87eefd2d10a9eaad\" scan_type=\"Real-Time Scan\" action=\"Quarantined\" severity=\"Critical\" result=\"Success\"",
+    "<134>Nov 15 17:13:29 tm-av01.corp.internal TrendMicroAV: timestamp=\"2026-11-15T17:13:29Z\" host=\"WKS-FIN-033.corp.internal\" host_ip=\"10.24.3.33\" user=\"CORP\\b.foster\" threat=\"Trojan.W97M.QAKBOT.A\" file_name=\"remittance.docm\" file_path=\"C:\\Users\\b.foster\\Downloads\\remittance.docm\" sha256=\"c2267d5aa20546b0cbb299d697af7a2586562fd403f5cf6f10d16ae7316067dc\" scan_type=\"Real-Time Scan\" action=\"Cleaned\" severity=\"High\" result=\"Success\"",
+    "<134>Nov 15 17:22:04 tm-av01.corp.internal TrendMicroAV: timestamp=\"2026-11-15T17:22:04Z\" host=\"WKS-HR-014.corp.internal\" host_ip=\"10.22.1.14\" user=\"CORP\\a.scott\" threat=\"TrojanSpy.Win64.LUMMA.B\" file_name=\"viewer.exe\" file_path=\"C:\\Users\\a.scott\\AppData\\Local\\Temp\\viewer.exe\" sha256=\"edb07c399e5cde863df63b32307bf7769703cb019857616fffdfb95bee261fc5\" scan_type=\"Manual Scan\" action=\"Quarantined\" severity=\"High\" result=\"Success\"",
+    "<134>Nov 15 17:30:41 tm-av01.corp.internal TrendMicroAV: timestamp=\"2026-11-15T17:30:41Z\" host=\"SRV-MAIL-02.corp.internal\" host_ip=\"10.12.2.12\" user=\"CORP\\svc_mail\" threat=\"JS.Trojan.Nemucod.SM\" file_name=\"invoice.zip->invoice.js\" file_path=\"D:\\MailQueue\\msg8812.eml\" sha256=\"9467b81b357b3ff458a8e237281dfcff293abb2acbb6c43f0738fa3a0645d86d\" scan_type=\"Mail Scan\" action=\"Deleted\" severity=\"High\" result=\"Success\"",
+    "<134>Nov 15 17:39:15 tm-av01.corp.internal TrendMicroAV: timestamp=\"2026-11-15T17:39:15Z\" host=\"WKS-ENG-061.corp.internal\" host_ip=\"10.20.6.61\" user=\"CORP\\m.chen\" threat=\"HackTool.Win64.MIMIKATZ.C\" file_name=\"sekurlsa.dll\" file_path=\"C:\\Tools\\sekurlsa.dll\" sha256=\"ad8a355f442fc3b9e0ed6f7ac3856fc4edeadea9fa80a023cfd468a861f60040\" scan_type=\"Real-Time Scan\" action=\"Quarantined\" severity=\"Critical\" result=\"Success\"",
+    "<134>Nov 15 17:47:50 tm-av01.corp.internal TrendMicroAV: timestamp=\"2026-11-15T17:47:50Z\" host=\"prod-web-06.corp.internal\" host_ip=\"10.31.6.16\" user=\"www-data\" threat=\"Backdoor.PHP.WEBSHELL.AB\" file_name=\"cmd_ext.php\" file_path=\"/var/www/html/cmd_ext.php\" sha256=\"f77b8e475e19222e9eeab4ecdb5563ba8abd213bb5b39e585c224154c94d8847\" scan_type=\"Scheduled Scan\" action=\"Quarantined\" severity=\"High\" result=\"Success\"",
+    "<134>Nov 15 17:56:28 tm-av01.corp.internal TrendMicroAV: timestamp=\"2026-11-15T17:56:28Z\" host=\"WKS-SALES-048.corp.internal\" host_ip=\"10.26.4.48\" user=\"CORP\\k.brooks\" threat=\"PUA.Win32.Adware.Bundle\" file_name=\"free_pdf.exe\" file_path=\"C:\\Users\\k.brooks\\Downloads\\free_pdf.exe\" sha256=\"dd3a3ed06432f00fd856513e179e1fdaa656b1413cd98f293627355e44c30871\" scan_type=\"Real-Time Scan\" action=\"Deleted\" severity=\"Medium\" result=\"Success\""
+  ]
+}

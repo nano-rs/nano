@@ -86,6 +86,10 @@ pub struct RuleRepositoryService {
     pg_pool: PgPool,
     /// Track repositories currently being synced
     syncing_repos: Arc<RwLock<std::collections::HashSet<uuid::Uuid>>>,
+    /// When true (zero-ClickHouse `nanostore` mode), skip ClickHouse
+    /// `MaterializedViewGenerator` DDL when importing `RealTime` rules because
+    /// Tier-0 hot-swap evaluates them natively.
+    skip_materialized_views: bool,
 }
 
 impl RuleRepositoryService {
@@ -102,12 +106,20 @@ impl RuleRepositoryService {
             config: RuleRepositoryServiceConfig::default(),
             pg_pool,
             syncing_repos: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            skip_materialized_views: false,
         }
     }
 
     /// Set the detection service for importing rules
     pub fn with_detection_service(mut self, detection_service: Arc<DetectionService>) -> Self {
         self.detection_service = Some(detection_service);
+        self
+    }
+
+    /// Skip ClickHouse materialized view creation for `RealTime` rules (used in
+    /// zero-ClickHouse `nanostore` mode where Tier-0 hot-swap handles them).
+    pub fn with_skip_materialized_views(mut self, skip: bool) -> Self {
+        self.skip_materialized_views = skip;
         self
     }
 

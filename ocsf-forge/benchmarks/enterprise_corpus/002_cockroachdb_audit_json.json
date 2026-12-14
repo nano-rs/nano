@@ -1,0 +1,22 @@
+{
+  "id": "cockroachdb_audit_json",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Cockroachdb Audit JSON",
+  "description": "Enterprise databases storage mainframe ot telemetry (JSON) for Cockroachdb Audit JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"Timestamp\":\"2026-11-28T14:22:01.120000Z\",\"EventType\":\"sensitive_table_access\",\"NodeID\":1,\"User\":\"svc_app\",\"ClientIP\":\"10.20.3.12:47210\",\"Database\":\"prod_ledger\",\"Table\":\"public.accounts\",\"Operation\":\"SELECT\",\"Query\":\"SELECT account_id, balance FROM public.accounts LIMIT 100\",\"Status\":\"ok\",\"ApplicationName\":\"ledger-api\"}",
+    "{\"Timestamp\":\"2026-11-28T14:22:05.230000Z\",\"EventType\":\"client_authentication_failed\",\"NodeID\":1,\"User\":\"root\",\"ClientIP\":\"203.0.113.77:44100\",\"Database\":\"defaultdb\",\"Operation\":\"LOGIN\",\"Status\":\"failed\",\"Reason\":\"password authentication failed for user root\",\"ApplicationName\":\"psql\"}",
+    "{\"Timestamp\":\"2026-11-28T14:22:10.340000Z\",\"EventType\":\"grant_role\",\"NodeID\":2,\"User\":\"secadmin\",\"ClientIP\":\"10.20.0.5:54120\",\"Database\":\"system\",\"Operation\":\"GRANT\",\"Query\":\"GRANT admin TO alice\",\"Status\":\"ok\",\"ApplicationName\":\"cockroach-sql\"}",
+    "{\"Timestamp\":\"2026-11-28T14:22:15.450000Z\",\"EventType\":\"sensitive_table_access\",\"NodeID\":2,\"User\":\"eve\",\"ClientIP\":\"10.20.8.41:50100\",\"Database\":\"prod_ledger\",\"Table\":\"public.customer_pii\",\"Operation\":\"EXPORT\",\"Query\":\"EXPORT INTO CSV 'nodelocal://1/export' FROM SELECT * FROM public.customer_pii\",\"Status\":\"denied\",\"ApplicationName\":\"psql\"}",
+    "{\"Timestamp\":\"2026-11-28T14:22:20.560000Z\",\"EventType\":\"create_user\",\"NodeID\":1,\"User\":\"secadmin\",\"ClientIP\":\"10.20.0.5:54120\",\"Database\":\"system\",\"Operation\":\"CREATE USER\",\"Query\":\"CREATE USER svc_auditor WITH LOGIN\",\"Status\":\"ok\",\"ApplicationName\":\"cockroach-sql\"}",
+    "{\"Timestamp\":\"2026-11-28T14:22:25.670000Z\",\"EventType\":\"drop_table\",\"NodeID\":3,\"User\":\"bob\",\"ClientIP\":\"10.20.1.16:51499\",\"Database\":\"prod_ledger\",\"Table\":\"public.audit_log\",\"Operation\":\"DROP TABLE\",\"Query\":\"DROP TABLE public.audit_log\",\"Status\":\"denied\",\"ApplicationName\":\"psql\"}"
+  ]
+}

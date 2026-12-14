@@ -12,8 +12,9 @@ use tracing::Level;
 
 /// Server errors are failures (logged at ERROR as "response failed"), except
 /// a response marked [`nanosiem_api_lib::ExpectedServerError`] (NAN-5877: a
-/// feature that is not set up, such as AI): that is an expected state, and
-/// [`nanosiem_api_lib::ApiError`] already logged it at INFO.
+/// feature that is not set up, such as AI; NANO-SERVER-V/K: transient capacity
+/// backpressure): that is an expected state, and [`nanosiem_api_lib::ApiError`]
+/// already logged it at INFO / WARN.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExpectedAwareServerErrors;
 
@@ -85,5 +86,16 @@ mod tests {
         assert!(classify(unavailable));
         let ok = StatusCode::OK.into_response();
         assert!(!classify(ok));
+    }
+
+    /// NANO-SERVER-V / NANO-SERVER-K: transient backpressure 503s are not request failures
+    /// (no tower-http ERROR "response failed"); genuine 500s still are.
+    #[test]
+    fn backpressure_503_is_not_a_request_failure_but_500_is() {
+        let bp = nanosiem_api_lib::ApiError::backpressure("scratch quota busy").into_response();
+        assert_eq!(bp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!classify(bp));
+        let internal = nanosiem_api_lib::ApiError::InternalError("boom".into()).into_response();
+        assert!(classify(internal));
     }
 }

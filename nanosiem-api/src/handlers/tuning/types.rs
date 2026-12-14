@@ -43,6 +43,21 @@ pub(crate) fn default_limit() -> i64 {
     50
 }
 
+/// Largest page `GET /api/tuning/proposals` and `GET /api/tuning/logs` serve.
+pub(crate) const MAX_PAGE_LIMIT: i64 = 200;
+
+/// Clamp a caller-supplied page to `limit` in `1..=max` and a non-negative
+/// `offset`, so `limit=0`, `limit=-5` or `offset=-1` never reach SQL (Postgres
+/// rejects a negative LIMIT/OFFSET) and a huge limit cannot dump the table.
+pub(crate) fn clamp_page(limit: i64, offset: i64, max: i64) -> (i64, i64) {
+    (limit.clamp(1, max), offset.max(0))
+}
+
+/// Clamp an optional `limit` to `1..=max`, using `default` when it is absent.
+pub(crate) fn clamp_optional_limit(limit: Option<i64>, default: i64, max: i64) -> i64 {
+    limit.unwrap_or(default).clamp(1, max)
+}
+
 /// Query parameters for listing logs
 #[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
 pub struct ListLogsQuery {
@@ -162,4 +177,25 @@ pub struct RuleVersionResponse {
     pub change_reason: String,
     pub tuning_proposal_id: Option<Uuid>,
     pub reverted_from_version: Option<i32>,
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_page_bounds_limit_and_offset() {
+        assert_eq!(clamp_page(50, 0, MAX_PAGE_LIMIT), (50, 0));
+        assert_eq!(clamp_page(0, 0, MAX_PAGE_LIMIT), (1, 0));
+        assert_eq!(clamp_page(-5, -10, MAX_PAGE_LIMIT), (1, 0));
+        assert_eq!(clamp_page(10_000, 7, MAX_PAGE_LIMIT), (MAX_PAGE_LIMIT, 7));
+    }
+
+    #[test]
+    fn clamp_optional_limit_applies_default_and_bounds() {
+        assert_eq!(clamp_optional_limit(None, 100, 1000), 100);
+        assert_eq!(clamp_optional_limit(Some(0), 100, 1000), 1);
+        assert_eq!(clamp_optional_limit(Some(-3), 20, 100), 1);
+        assert_eq!(clamp_optional_limit(Some(5000), 100, 1000), 1000);
+    }
 }

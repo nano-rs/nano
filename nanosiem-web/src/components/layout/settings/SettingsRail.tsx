@@ -46,9 +46,10 @@ interface RailItemProps {
   isOpen: boolean;
   onToggle: () => void;
   filteredChildren: SettingsSectionChild[];
+  onNavigate?: () => void;
 }
 
-function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChildren }: RailItemProps) {
+function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChildren, onNavigate }: RailItemProps) {
   const navigate = useNavigate();
   const Icon = section.icon;
   const hasChildren = filteredChildren.length > 0;
@@ -58,6 +59,7 @@ function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChild
   const handleClick = () => {
     if (hasChildren) onToggle();
     navigate(section.href);
+    onNavigate?.();
   };
 
   return (
@@ -92,6 +94,7 @@ function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChild
               <Link
                 key={c.id}
                 to={c.href}
+                onClick={() => onNavigate?.()}
                 className={cn(
                   'h-6 px-2 rounded-md flex items-center gap-2 text-[11.5px] transition-colors',
                   cActive
@@ -116,9 +119,12 @@ function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChild
 
 interface SettingsRailProps {
   onBackToApp: () => void;
+  onNavigate?: () => void;
+  inDrawer?: boolean;
+  className?: string;
 }
 
-export function SettingsRail({ onBackToApp }: SettingsRailProps) {
+export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, className }: SettingsRailProps) {
   const location = useLocation();
   const { hasPermission, hasAnyPermission, isDemoUser, user } = useAuth();
   const { capabilities, edition } = useCapabilities();
@@ -179,10 +185,11 @@ export function SettingsRail({ onBackToApp }: SettingsRailProps) {
     return out;
   }, [filtered]);
 
-  // ⌘K focuses search.
+  // ⌘K focuses search (desktop rail only; drawer instance doesn't duplicate listener).
   useEffect(() => {
+    if (inDrawer) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         // Only steal ⌘K when the user is inside the settings shell. Other
         // pages (Search, etc.) might bind it themselves.
         if (location.pathname.startsWith('/settings')) {
@@ -193,7 +200,7 @@ export function SettingsRail({ onBackToApp }: SettingsRailProps) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [location.pathname]);
+  }, [inDrawer, location.pathname]);
 
   const initials = useMemo(() => {
     const name = user?.name?.trim() || user?.email?.trim() || '';
@@ -205,8 +212,13 @@ export function SettingsRail({ onBackToApp }: SettingsRailProps) {
 
   return (
     <aside
-      data-testid="settings-rail"
-      className="row-span-3 col-start-1 flex flex-col border-r border-border w-[232px] shrink-0"
+      data-testid={inDrawer ? 'settings-rail-mobile' : 'settings-rail'}
+      className={cn(
+        inDrawer
+          ? 'flex flex-col w-full h-full'
+          : 'row-span-3 col-start-1 flex flex-col border-r border-border w-[232px] shrink-0',
+        className,
+      )}
       style={{ background: 'var(--background)' }}
     >
       {/* Header — back-to-app + title */}
@@ -266,6 +278,7 @@ export function SettingsRail({ onBackToApp }: SettingsRailProps) {
                     isOpen={!!openGroups[s.id]}
                     onToggle={() => setOpenGroups(o => ({ ...o, [s.id]: !o[s.id] }))}
                     filteredChildren={s.children || []}
+                    onNavigate={onNavigate}
                   />
                 ))}
               </div>
@@ -285,7 +298,17 @@ export function SettingsRail({ onBackToApp }: SettingsRailProps) {
         {/* NAN-5858: the Settings shell's light/dark toggle and theme strip
             live here, matching the app rail (the topbar copy is gone). */}
         <RailThemeStrip className="mb-1.5 px-0.5" testId="settings-rail-theme" />
-        <div className="w-full h-10 px-1.5 rounded-md flex items-center gap-2.5">
+        <Link
+          to="/settings/user"
+          onClick={() => onNavigate?.()}
+          title="User settings"
+          className={cn(
+            'w-full h-10 px-1.5 rounded-md flex items-center gap-2.5 transition-colors',
+            location.pathname === '/settings/user'
+              ? 'bg-primary/10 text-primary'
+              : 'hover:bg-foreground/5',
+          )}
+        >
           <div className="w-7 h-7 rounded-full bg-primary/15 text-primary flex items-center justify-center font-mono font-semibold text-[10.5px] shrink-0">
             {initials}
           </div>
@@ -293,7 +316,7 @@ export function SettingsRail({ onBackToApp }: SettingsRailProps) {
             <div className="text-[12px] font-medium text-foreground truncate">{user?.name || user?.email || 'User'}</div>
             <div className="text-[10.5px] text-muted-foreground truncate">{user?.roles?.[0] || 'User'}</div>
           </div>
-        </div>
+        </Link>
       </div>
     </aside>
   );

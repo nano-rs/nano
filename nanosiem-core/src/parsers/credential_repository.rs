@@ -434,6 +434,9 @@ impl CredentialRepository {
         // or the next deploy silently runs on ambient credentials.
         let target_payload = self.decrypt_value(&target_ciphertext, target_nonce.clone())?;
         validate_payload(&existing.provider, &target_payload)?;
+        // Carbon-24 P1-2: re-encrypt the restored payload under the currently active encryption
+        // key so historical v1/old-key ciphertext is never copied verbatim past key rotation.
+        let (fresh_ciphertext, fresh_nonce) = self.encrypt_payload(&target_payload)?;
 
         let next_version: i32 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(version_number), 0) + 1 FROM cloud_credential_versions WHERE credential_id = $1",
@@ -464,8 +467,8 @@ impl CredentialRepository {
         )
         .bind(id)
         .bind(next_version)
-        .bind(&target_ciphertext)
-        .bind(&target_nonce)
+        .bind(&fresh_ciphertext)
+        .bind(&fresh_nonce)
         .bind(rolled_back_by)
         .bind(&note)
         .bind(req.version)
@@ -486,8 +489,8 @@ impl CredentialRepository {
         );
         let parent_row = sqlx::query(sqlx::AssertSqlSafe(parent_sql.as_str()))
             .bind(id)
-            .bind(&target_ciphertext)
-            .bind(&target_nonce)
+            .bind(&fresh_ciphertext)
+            .bind(&fresh_nonce)
             .bind(next_version)
             .bind(&target_external_id)
             .fetch_one(&mut *tx)

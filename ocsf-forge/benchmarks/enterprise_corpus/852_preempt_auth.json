@@ -1,0 +1,25 @@
+{
+  "id": "preempt_auth",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Preempt Auth",
+  "description": "Google SecOps [PREEMPT_AUTH] (SYSLOG + JSON) — Preempt Authentication Firewall syslog-wrapped JSON identity risk events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:20:00 preempt01.corp.internal preempt: {\"event_type\":\"AUTH_ACTIVITY\",\"timestamp\":\"2026-11-15T12:20:00Z\",\"user\":\"CORP\\\\alice\",\"source_ip\":\"10.14.2.11\",\"source_host\":\"wkst-011.corp.internal\",\"target_host\":\"dc01.corp.internal\",\"target_ip\":\"10.10.0.10\",\"protocol\":\"Kerberos\",\"action\":\"ALLOW\",\"risk_score\":15,\"outcome\":\"SUCCESS\"}",
+    "<134>Nov 15 12:23:00 preempt01.corp.internal preempt: {\"event_type\":\"AUTH_ACTIVITY\",\"timestamp\":\"2026-11-15T12:23:00Z\",\"user\":\"CORP\\\\bob\",\"source_ip\":\"10.14.2.12\",\"source_host\":\"wkst-012.corp.internal\",\"target_host\":\"dc01.corp.internal\",\"target_ip\":\"10.10.0.10\",\"protocol\":\"NTLM\",\"action\":\"MFA_CHALLENGE\",\"risk_score\":62,\"outcome\":\"CHALLENGED\"}",
+    "<134>Nov 15 12:26:00 preempt01.corp.internal preempt: {\"event_type\":\"INCIDENT_ALERT\",\"timestamp\":\"2026-11-15T12:26:00Z\",\"user\":\"CORP\\\\carol\",\"source_ip\":\"10.14.2.13\",\"source_host\":\"wkst-013.corp.internal\",\"target_host\":\"dc01.corp.internal\",\"target_ip\":\"10.10.0.10\",\"protocol\":\"Kerberos\",\"action\":\"BLOCK\",\"risk_score\":88,\"outcome\":\"BLOCKED\"}",
+    "<134>Nov 15 12:29:00 preempt01.corp.internal preempt: {\"event_type\":\"AUTH_ACTIVITY\",\"timestamp\":\"2026-11-15T12:29:00Z\",\"user\":\"CORP\\\\dave\",\"source_ip\":\"10.14.2.14\",\"source_host\":\"wkst-014.corp.internal\",\"target_host\":\"dc01.corp.internal\",\"target_ip\":\"10.10.0.10\",\"protocol\":\"LDAP\",\"action\":\"ALLOW\",\"risk_score\":10,\"outcome\":\"SUCCESS\"}",
+    "<134>Nov 15 12:32:00 preempt01.corp.internal preempt: {\"event_type\":\"AUTH_ACTIVITY\",\"timestamp\":\"2026-11-15T12:32:00Z\",\"user\":\"CORP\\\\eve\",\"source_ip\":\"10.14.2.15\",\"source_host\":\"wkst-015.corp.internal\",\"target_host\":\"dc01.corp.internal\",\"target_ip\":\"10.10.0.10\",\"protocol\":\"RDP\",\"action\":\"MFA_CHALLENGE\",\"risk_score\":54,\"outcome\":\"SUCCESS\"}",
+    "<134>Nov 15 12:35:00 preempt01.corp.internal preempt: {\"event_type\":\"INCIDENT_ALERT\",\"timestamp\":\"2026-11-15T12:35:00Z\",\"user\":\"CORP\\\\frank\",\"source_ip\":\"10.14.2.16\",\"source_host\":\"wkst-016.corp.internal\",\"target_host\":\"dc01.corp.internal\",\"target_ip\":\"10.10.0.10\",\"protocol\":\"NTLM\",\"action\":\"BLOCK\",\"risk_score\":91,\"outcome\":\"BLOCKED\"}",
+    "<134>Nov 15 12:38:00 preempt01.corp.internal preempt: {\"event_type\":\"AUTH_ACTIVITY\",\"timestamp\":\"2026-11-15T12:38:00Z\",\"user\":\"CORP\\\\grace\",\"source_ip\":\"10.14.2.17\",\"source_host\":\"wkst-017.corp.internal\",\"target_host\":\"dc01.corp.internal\",\"target_ip\":\"10.10.0.10\",\"protocol\":\"Kerberos\",\"action\":\"ALLOW\",\"risk_score\":12,\"outcome\":\"SUCCESS\"}"
+  ]
+}

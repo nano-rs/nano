@@ -6,6 +6,7 @@
 #   - search: The search microservice
 #   - jobs: Background jobs service (detection, enrichment, tuning, cleanup)
 #   - connector-runner: Pull-feed runner (NAN-4914; open core, no enterprise code)
+#   - ocsf: Native nanostore OCSF 1.10.0 ingest/search/compactor server (`nano-spool`)
 #
 # Uses cargo-chef for dependency caching: dependencies are only recompiled
 # when Cargo.toml/Cargo.lock change. Source-only changes rebuild in seconds.
@@ -221,7 +222,8 @@ RUN --mount=from=builder,source=/app/clickhouse-enterprise,target=/tmp/clickhous
 # Create non-root user with explicit UID for K8s runAsNonRoot validation
 RUN useradd -r -u 999 -s /bin/false nanosiem
 
-# Create writable directories for vector config staging and marketplace data
+# Create writable directories for vector config staging, marketplace data, nanostore scratch,
+# dedicated writable sovereign license witness dir, and canonical OCSF 1.10.0 parsers.
 RUN mkdir -p /app/config/vector/staging \
              /app/config/vector/backup \
              /app/config/vector/credentials \
@@ -229,7 +231,23 @@ RUN mkdir -p /app/config/vector/staging \
              /app/config/vector/sources/configs \
              /app/vector-validation \
              /app/data \
-    && chown -R nanosiem:nanosiem /app/config /app/data /app/vector-validation
+             /var/cache/nanostore \
+             /var/tmp/nanostore-scratch \
+             /var/lib/nanosiem-license-witness \
+             /var/lib/nano-license \
+             /var/lib/nanosiem/enrichment_feeds \
+             /etc/nanosiem/parsers \
+    && chown -R nanosiem:nanosiem /app/config \
+                                  /app/data \
+                                  /app/vector-validation \
+                                  /var/cache/nanostore \
+                                  /var/tmp/nanostore-scratch \
+                                  /var/lib/nanosiem-license-witness \
+                                  /var/lib/nano-license \
+                                  /var/lib/nanosiem \
+                                  /etc/nanosiem/parsers
+
+COPY --chown=nanosiem:nanosiem deploy/parsers-ocsf /etc/nanosiem/parsers
 
 USER 999
 
@@ -238,6 +256,8 @@ EXPOSE 3000
 ENV RUST_LOG=info
 ENV API_HOST=0.0.0.0
 ENV API_PORT=3000
+ENV NANO_PARSERS_DIR=/etc/nanosiem/parsers
+ENV MALLOC_ARENA_MAX=2
 
 CMD ["nanosiem-api"]
 
@@ -255,10 +275,12 @@ LABEL org.opencontainers.image.source="https://github.com/nano-rs/nano" \
 
 WORKDIR /app
 
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
+# Install runtime dependencies (`libstdc++6` for embedded MIT DuckDB, `curl` for healthchecks)
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
     wget \
+    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy binary from builder
@@ -270,13 +292,16 @@ COPY --from=builder /app/target/release/nanosiem-search /usr/local/bin/
 COPY --from=builder /app/clickhouse ./clickhouse
 
 # Create non-root user with explicit UID for K8s runAsNonRoot validation
-RUN useradd -r -u 999 -s /bin/false nanosiem
+RUN useradd -r -u 999 -s /bin/false nanosiem \
+    && mkdir -p /var/cache/nanostore /var/tmp/nanostore-scratch \
+    && chown -R nanosiem:nanosiem /var/cache/nanostore /var/tmp/nanostore-scratch
 USER 999
 
 EXPOSE 3002
 
 ENV RUST_LOG=info
 ENV SEARCH_PORT=3002
+ENV MALLOC_ARENA_MAX=2
 
 CMD ["nanosiem-search"]
 
@@ -331,9 +356,24 @@ RUN --mount=from=builder,source=/app/clickhouse-enterprise,target=/tmp/clickhous
 # Create non-root user with explicit UID for K8s runAsNonRoot validation
 RUN useradd -r -u 999 -s /bin/false nanosiem
 
-# Jobs needs data dir for repo syncs and marketplace
+# Jobs needs data dir for repo syncs/marketplace, nanostore scratch/cache, writable license witness dir,
+# and bundled built-in OCSF parsers (for local nano/etch drift repair + meloD AI selection).
 RUN mkdir -p /app/data \
-    && chown -R nanosiem:nanosiem /app/data
+             /var/cache/nanostore \
+             /var/tmp/nanostore-scratch \
+             /var/lib/nanosiem-license-witness \
+             /var/lib/nano-license \
+             /var/lib/nanosiem/enrichment_feeds \
+             /etc/nanosiem/parsers \
+    && chown -R nanosiem:nanosiem /app/data \
+                                  /var/cache/nanostore \
+                                  /var/tmp/nanostore-scratch \
+                                  /var/lib/nanosiem-license-witness \
+                                  /var/lib/nano-license \
+                                  /var/lib/nanosiem \
+                                  /etc/nanosiem/parsers
+
+COPY --chown=nanosiem:nanosiem deploy/parsers-ocsf /etc/nanosiem/parsers
 
 USER 999
 
@@ -341,6 +381,8 @@ EXPOSE 3001
 
 ENV RUST_LOG=info
 ENV JOBS_PORT=3001
+ENV NANO_PARSERS_DIR=/etc/nanosiem/parsers
+ENV MALLOC_ARENA_MAX=2
 
 CMD ["nanosiem-jobs"]
 
@@ -383,7 +425,68 @@ COPY --from=connector-builder /app/target/release/nano-connector-runner /usr/loc
 
 USER 999
 ENV RUST_LOG=info
+ENV MALLOC_ARENA_MAX=2
 ENTRYPOINT ["/usr/local/bin/nano-connector-runner"]
+
+# -----------------------------------------------------------------------------
+# Stage 7: Native nanostore OCSF server (`nano-spool`, NAN-6034)
+# -----------------------------------------------------------------------------
+# Open-core binary serving `--role all | ingest | search | compactor`. Scoped
+# explicitly with `-p nano-spool` so workspace feature unification never
+# pulls in enterprise features (NAN-2363).
+FROM chef AS ocsf-builder
+COPY --from=planner /app/recipe.json recipe.json
+COPY vendor ./vendor
+RUN cargo chef cook --release --recipe-path recipe.json -p nano-spool
+COPY . .
+RUN cargo update --workspace --offline \
+    && cargo auditable build --release --locked -p nano-spool --bin nano-spool
+
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ocsf
+
+LABEL org.opencontainers.image.source="https://github.com/nano-rs/nano" \
+      org.opencontainers.image.url="https://nano.rs" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.vendor="nano" \
+      org.opencontainers.image.title="nano-ocsf" \
+      org.opencontainers.image.description="nano native OCSF 1.10.0 nanostore server (ingest, columnar storage, compaction, Tier-0 signals, OTLP, ocsf-forge)"
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 999 -s /bin/false nanosiem \
+    && mkdir -p /var/lib/nanostore \
+                /var/lib/nanostore-wal \
+                /var/lib/nanostore-compactor \
+                /var/cache/nanostore \
+                /var/tmp/nanostore-scratch \
+                /var/lib/nanosiem/enrichment_feeds \
+                /etc/nanosiem/parsers \
+    && chown -R nanosiem:nanosiem /var/lib/nanostore \
+                                  /var/lib/nanostore-wal \
+                                  /var/lib/nanostore-compactor \
+                                  /var/cache/nanostore \
+                                  /var/tmp/nanostore-scratch \
+                                  /var/lib/nanosiem \
+                                  /etc/nanosiem/parsers
+
+COPY --from=ocsf-builder /app/target/release/nano-spool /usr/local/bin/nano-spool
+COPY --chown=nanosiem:nanosiem deploy/parsers-ocsf /etc/nanosiem/parsers
+
+USER 999
+
+EXPOSE 18080 18081
+
+ENV RUST_LOG=info
+ENV NANO_PARSERS_DIR=/etc/nanosiem/parsers
+ENV MALLOC_ARENA_MAX=2
+
+ENTRYPOINT ["/usr/local/bin/nano-spool"]
+CMD ["serve", "--role", "all", "--addr", "0.0.0.0:18080", "--out-dir", "/var/lib/nanostore", "--parsers-dir", "/etc/nanosiem/parsers"]
 
 # -----------------------------------------------------------------------------
 # nano-backup: scheduled backups (NAN-5204), opt-in `backup` Compose profile.

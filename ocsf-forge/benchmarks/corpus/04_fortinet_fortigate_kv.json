@@ -1,0 +1,27 @@
+{
+  "id": "fortinet_fortigate_kv",
+  "category": "cat1_syslog_network",
+  "vendor": "Fortinet FortiGate",
+  "description": "FortiGate key-value syslog with bare PRI, split date+time, quoted values with spaces, empty quoted strings, and mixed type=traffic / type=utm / type=event subtypes.",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001,
+    4003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "status_id"
+  ],
+  "samples": [
+    "<189>date=2026-11-27 time=09:54:00 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.10.1.50 srcport=54321 srcintf=\"lan\" dstip=198.51.100.42 dstport=443 dstintf=\"wan1\" sessionid=998877 proto=6 action=\"accept\" policyid=12 policyname=\"Corp LAN to Internet\" service=\"HTTPS\" app=\"SSL\" sentbyte=1420 rcvdbyte=8920 sentpkt=12 rcvdpkt=15 duration=30 crscore=\"\" reason=\"none\" msg=\"Allowed outbound HTTPS\"",
+    "<189>date=2026-11-27 time=09:54:05 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"warning\" vd=\"root\" srcip=10.10.1.51 srcport=54322 srcintf=\"lan\" dstip=203.0.113.99 dstport=22 dstintf=\"wan1\" sessionid=998878 proto=6 action=\"deny\" policyid=99 policyname=\"Block Outbound SSH\" service=\"SSH\" app=\"SSH\" sentbyte=64 rcvdbyte=0 sentpkt=1 rcvdpkt=0 duration=0 crscore=\"\" reason=\"none\" msg=\"Blocked outbound SSH\"",
+    "<189>date=2026-11-27 time=09:54:12 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.10.1.52 srcport=54323 srcintf=\"lan\" dstip=192.0.2.53 dstport=53 dstintf=\"wan1\" sessionid=998879 proto=17 action=\"accept\" policyid=5 policyname=\"Allow Corporate DNS\" service=\"DNS\" app=\"DNS\" sentbyte=88 rcvdbyte=144 sentpkt=1 rcvdpkt=1 duration=1 crscore=\"\" reason=\"none\" msg=\"Allowed DNS\"",
+    "<189>date=2026-11-27 time=09:54:20 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"1501054802\" type=\"utm\" subtype=\"dns\" eventtype=\"dns-response\" level=\"notice\" vd=\"root\" srcip=10.10.1.55 srcport=51000 dstip=192.0.2.53 dstport=53 proto=17 profile=\"default\" xid=42513 qname=\"api.example.com\" qtype=\"A\" qtypeval=1 qclass=\"IN\" ipaddr=\"198.51.100.42\" action=\"pass\" cat=52 catdesc=\"Information Technology\"",
+    "<189>date=2026-11-27 time=09:54:25 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"1501054802\" type=\"utm\" subtype=\"dns\" eventtype=\"dns-response\" level=\"warning\" vd=\"root\" srcip=10.10.1.60 srcport=51004 dstip=192.0.2.53 dstport=53 proto=17 profile=\"strict\" xid=42514 qname=\"c2.bad.example\" qtype=\"A\" qtypeval=1 qclass=\"IN\" ipaddr=\"\" action=\"block\" cat=26 catdesc=\"Malicious Websites\"",
+    "<189>date=2026-11-27 time=09:54:30 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"0316013056\" type=\"utm\" subtype=\"webfilter\" eventtype=\"ftgd_blk\" level=\"warning\" vd=\"root\" srcip=10.10.1.61 srcport=52110 dstip=203.0.113.70 dstport=443 proto=6 action=\"blocked\" hostname=\"phish.example.org\" url=\"/login/verify\" user=\"bob\" msg=\"URL belongs to a denied category\"",
+    "<189>date=2026-11-27 time=09:55:00 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"0100032001\" type=\"event\" subtype=\"system\" level=\"information\" vd=\"root\" logdesc=\"Admin login successful\" user=\"ops-admin\" ui=\"GUI(10.10.0.5)\" action=\"login\" status=\"success\" reason=\"none\" msg=\"Administrator ops-admin logged in successfully from https(10.10.0.5)\"",
+    "<189>date=2026-11-27 time=09:55:10 devname=\"FGT60F-EDGE\" devid=\"FGT60F0000001234\" logid=\"0100032002\" type=\"event\" subtype=\"system\" level=\"alert\" vd=\"root\" logdesc=\"Admin login failed\" user=\"root\" ui=\"ssh(203.0.113.66)\" action=\"login\" status=\"failed\" reason=\"name_invalid\" msg=\"Administrator root login failed from ssh(203.0.113.66) because of invalid user name\""
+  ]
+}

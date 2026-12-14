@@ -131,6 +131,14 @@ impl AppState {
                 Ok(_) => {}
                 Err(e) => tracing::warn!("Failed to release detection rule claims: {}", e),
             }
+        } else if self.nano_ocsf.is_some() {
+            let rule_repo =
+                nanosiem_core::db::repository::DetectionRuleRepository::new(self.pool.clone());
+            match rule_repo.release_all_claims(&self.node_id).await {
+                Ok(n) if n > 0 => tracing::info!("Released {} nanostore detection rule claims", n),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Failed to release nanostore detection rule claims: {}", e),
+            }
         }
 
         // Release scheduled job claims
@@ -337,18 +345,45 @@ impl AppState {
         // the leader with no signal -> alert pipeline for its whole term.
         // Retry with backoff instead; the task is aborted on step-down, and the
         // guard aborts the processor it started with it.
-        let processor = Arc::clone(&self.signal_processor);
-        handles.push(tokio::spawn(async move {
-            run_signal_processor_until_started(processor).await;
-        }));
+        // NAN-6002 / P1-8: in stateless `nano_ocsf` mode, ClickHouse is disabled and
+        // the Tier-0 real-time signal processor MUST run leader-only (fenced by `self.leader_fence`)
+        // so K replicas never duplicate `2004` findings, risk scores, or alerts.
+        if self.nano_ocsf.is_some() {
+            let signal_processor = self.shared_nano_signal_processor();
+            handles.push(self.start_nano_ocsf_realtime_signal_processor(signal_processor));
+            // Round 3 #7: physical GDPR erasure on every nanostore node, retried until verified.
+            handles.push(self.start_nanostore_gdpr_erasure_worker());
+            tracing::info!(
+                node_id = %self.node_id,
+                "Nanostore Tier-0 real-time signal processor started (leader-only, fenced)"
+            );
+        } else {
+            let processor = Arc::clone(&self.signal_processor);
+            handles.push(tokio::spawn(async move {
+                run_signal_processor_until_started(processor).await;
+            }));
+        }
 
         // Health monitoring can create notifications and perform paid AI
         // connectivity checks. Keep the entire check + transactional notify
         // path under leadership so replicas do not duplicate external work.
-        handles.push(self.start_health_scheduler());
+        // NAN-6063 / W10-P1-3c: `HealthScheduler` probes ClickHouse feeds,
+        // `system.processes`, and `system.disks` — skip it in zero-ClickHouse
+        // `nanostore` mode so jobs never spam `127.0.0.1:1` connection errors.
+        if self.nano_ocsf.is_some() {
+            handles.push(self.start_nano_health_scheduler());
+            tracing::info!(
+                "Nanostore health monitoring scheduler started (leader-only, zero ClickHouse)"
+            );
+        } else {
+            handles.push(self.start_health_scheduler());
+            tracing::info!("Health monitoring scheduler started (leader-only)");
+        }
         handles.push(self.start_system_health_dispatcher());
         tracing::info!("System health outbox dispatcher started (leader-only)");
-        tracing::info!("Health monitoring scheduler started (leader-only)");
+
+        handles.push(self.start_headroom_monitor());
+        tracing::info!("Proactive headroom monitor started (leader-only)");
 
         // Enterprise hosted/BYOC deployments may opt into a compact OTLP
         // health snapshot for the managed monitoring plane. Jobs leadership
@@ -383,12 +418,41 @@ impl AppState {
         // they run air-gapped too). One generic seam; the workers are named in
         // the enterprise crate. Not under the licensed-worker supervisor: they
         // receive the live license status and enforce the hard stop themselves.
+        // NAN-6063 / W10-P1-3c: in zero-ClickHouse `nanostore` mode, spawn ONLY
+        // the nanostore-native Agent Lane reconciler and skip the ClickHouse-only
+        // `agentlane::harvester` (`system.query_log`) and `risk::page_cache`
+        // precompute loops so jobs never spam `127.0.0.1:1`.
         #[cfg(feature = "enterprise")]
-        handles.extend(nanosiem_enterprise::handlers::extension_leader_jobs(
-            self,
-            self.leader_fence.clone(),
-            self.license_status.clone(),
-        ));
+        {
+            if self.nano_ocsf.is_some() {
+                handles.push(nanosiem_enterprise::handlers::agentlane::spawn_reconciler(
+                    self,
+                    self.leader_fence.clone(),
+                    self.license_status.clone(),
+                ));
+                if let Some(provider) =
+                    nanosiem_enterprise::handlers::risk::RiskAppState::nano_risk_provider(self)
+                {
+                    handles.push(
+                        nanosiem_enterprise::risk::page_cache::spawn_precompute_nano(
+                            self.dual_pool.clone(),
+                            provider,
+                            self.leader_fence.clone(),
+                            self.license_status.clone(),
+                        ),
+                    );
+                }
+                tracing::info!(
+                    "Started nanostore Agent Lane reconciler and risk::page_cache precompute; skipped ClickHouse agentlane::harvester (zero-ClickHouse nanostore mode active)"
+                );
+            } else {
+                handles.extend(nanosiem_enterprise::handlers::extension_leader_jobs(
+                    self,
+                    self.leader_fence.clone(),
+                    self.license_status.clone(),
+                ));
+            }
+        }
 
         // === Egress schedulers — skipped in air-gap mode ===
         // Air-gapped installs have no outbound internet, so any job that fetches
@@ -501,17 +565,34 @@ impl AppState {
         // per-(rule, entity) alert_cooldown_minutes throttle carrying the
         // scheduler's durable hysteresis, so no dedicated scheduler starts here.
 
-        // NAN-4948: nano's signed platform feed bundle (IPinfo Lite, ThreatFox,
-        // Tor). Leader-only so one node fetches and loads. NOT under the egress
-        // gate: the loop skips the online check itself in air-gap mode but
-        // still withdraws feeds that pass their hard expiry.
-        handles.push(
-            std::sync::Arc::new(
-                crate::handlers::enrichment::consumer(self).with_fence(self.leader_fence.clone()),
-            )
-            .start(self.shutdown_token()),
-        );
-        tracing::info!("Platform feed bundle consumer started (leader-only)");
+        // NAN-4948 / D30-7: nano's signed platform feed bundle (IPinfo Lite,
+        // ThreatFox, Tor). Leader-only so one node fetches and loads. NOT under
+        // the egress gate: the loop skips the online check itself in air-gap
+        // mode but still withdraws feeds that pass their hard expiry.
+        if let Some(ref nano) = self.nano_ocsf {
+            let out_dir = crate::handlers::enrichment::resolve_nano_enrichment_feeds_dir(
+                nano.store().data_dir(),
+            );
+            handles.push(
+                crate::handlers::enrichment::spawn_nano_platform_feeds_leader_loop(
+                    self,
+                    out_dir.clone(),
+                ),
+            );
+            tracing::info!(
+                output_dir = %out_dir.display(),
+                "Nanostore platform feed bundle consumer & expiry reconciler started (leader-only)"
+            );
+        } else {
+            handles.push(
+                std::sync::Arc::new(
+                    crate::handlers::enrichment::consumer(self)
+                        .with_fence(self.leader_fence.clone()),
+                )
+                .start(self.shutdown_token()),
+            );
+            tracing::info!("Platform feed bundle consumer started (leader-only)");
+        }
 
         // NAN-4955: nano content channels (parsers, rules, playbooks,
         // marketplace / model catalogs, extension channels) from the app
@@ -537,8 +618,19 @@ impl AppState {
         ));
 
         // Disk pressure scheduler
-        handles.push(Arc::clone(&self.disk_pressure_service).start(self.leader_fence.clone()));
-        tracing::info!("Disk pressure scheduler started (leader-only)");
+        // NAN-6063 / W10-P1-3c: `DiskPressureService` queries ClickHouse
+        // `system.disks`/`system.tables` and drops ClickHouse partitions; in
+        // zero-ClickHouse `nanostore` mode storage retention/pressure is managed
+        // natively by `nano-spool`.
+        if self.nano_ocsf.is_some() {
+            handles.push(self.start_nano_disk_pressure_scheduler());
+            tracing::info!(
+                "Nanostore disk pressure scheduler started (leader-only, zero ClickHouse)"
+            );
+        } else {
+            handles.push(Arc::clone(&self.disk_pressure_service).start(self.leader_fence.clone()));
+            tracing::info!("Disk pressure scheduler started (leader-only)");
+        }
 
         // NAN-5170: daily ingest metering (local `daily_usage` record).
         handles.push(self.start_usage_meter());
@@ -548,11 +640,289 @@ impl AppState {
         handles.push(self.start_siem_health_check_scheduler());
         tracing::info!("SIEM health check scheduler started (leader-only, 12h interval)");
 
+        // D30-16 (F-08): Leader-only hourly PostgreSQL operational hygiene scheduler
+        // (runs in BOTH ClickHouse and NanoStore modes to bound session, match,
+        // delivery, outbox, and run history tables).
+        handles.push(self.start_pg_hygiene_scheduler());
+        tracing::info!("PostgreSQL operational hygiene scheduler started (leader-only, hourly)");
+
         // Disabled means not constructed at all. When enabled, discovery and
         // replica failures are a degraded-coverage signal, never grounds for
         // terminating jobs. The leader-owned retry task is aborted with the
         // rest of this handle set when the lease is lost.
-        if nanosiem_core::ingest_watchdog::enabled_from_env() {
+        if self.nano_ocsf.is_some() {
+            let sync_state = self.clone();
+            let sync_fence = self.leader_fence.clone();
+            let sync_shutdown = self.shutdown_token();
+            let forge_reconcile_secs: u64 = std::env::var("NANO_FORGE_RECONCILE_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v >= 10)
+                .unwrap_or(300);
+            let token_reconcile_secs = resolve_nano_token_reconcile_interval_secs(
+                std::env::var("NANO_INGEST_TOKEN_RECONCILE_INTERVAL_SECS")
+                    .ok()
+                    .as_deref(),
+            );
+            handles.push(tokio::spawn(async move {
+                let tenant_id = crate::handlers::parsers_forge::resolve_deployment_tenant_id();
+                run_nano_leader_reconcile_loop(
+                    sync_shutdown,
+                    std::time::Duration::from_secs(token_reconcile_secs),
+                    std::time::Duration::from_secs(forge_reconcile_secs),
+                    || {
+                        let fence = sync_fence.clone();
+                        let pool = sync_state.pool.clone();
+                        async move { fence.still_leader(&pool).await }
+                    },
+                    |is_initial| {
+                        let state = sync_state.clone();
+                        let tid = tenant_id.clone();
+                        async move {
+                            if let Err(err) =
+                                crate::handlers::ingest_tokens::sync_ingest_tokens_to_nanostore_for_tenant(
+                                    &state,
+                                    Some(&tid),
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    tenant_id = %tid,
+                                    initial = is_initial,
+                                    "Nanostore dynamic ingest-token sync failed; will retry on next reconcile tick"
+                                );
+                            }
+                            if let Err(err) =
+                                crate::handlers::settings::sync_initial_ingestion_pause_to_nanostore(
+                                    &state,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    initial = is_initial,
+                                    "Nanostore ingestion-pause sync failed; will retry on next reconcile tick"
+                                );
+                            }
+                            match crate::handlers::vector_mtls::sync_vector_mtls_cas_to_nanostore(
+                                &state,
+                            )
+                            .await
+                            {
+                                Ok(rep) if rep.failed_nodes > 0 => {
+                                    tracing::warn!(
+                                        active_certs = rep.active_certs,
+                                        synced_nodes = rep.synced_nodes,
+                                        failed_nodes = rep.failed_nodes,
+                                        errors = %rep.errors.join("; "),
+                                        initial = is_initial,
+                                        "Nanostore Vector native mTLS client CA sync had node failures; will retry"
+                                    );
+                                }
+                                Ok(rep) if is_initial && rep.synced_nodes > 0 => {
+                                    tracing::info!(
+                                        active_certs = rep.active_certs,
+                                        synced_nodes = rep.synced_nodes,
+                                        "Synced active Vector native mTLS client CAs to nanostore ingest nodes"
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        initial = is_initial,
+                                        "Nanostore Vector native mTLS client CA sync failed; will retry on next reconcile tick"
+                                    );
+                                }
+                            }
+                        }
+                    },
+                    || {
+                        let pool = sync_state.pool.clone();
+                        let log_source_service = sync_state.log_source_service.clone();
+                        async move {
+                            match crate::handlers::parsers_forge::reconcile_pg_forged_parsers_to_ingest(
+                                &pool,
+                            )
+                            .await
+                            {
+                                Ok(rep)
+                                    if rep.synced_operations > 0
+                                        || rep.failed_operations > 0
+                                        || rep.skipped_rejected_422 > 0
+                                        || rep.healed > 0
+                                        || rep.pruned_orphans > 0 =>
+                                {
+                                    if rep.failed_operations > 0 {
+                                        tracing::warn!(
+                                            total = rep.total_parsers,
+                                            active = rep.active_parsers,
+                                            disabled = rep.disabled_parsers,
+                                            unchanged = rep.unchanged_operations,
+                                            synced_ops = rep.synced_operations,
+                                            failed_ops = rep.failed_operations,
+                                            skipped_rejected_422 = rep.skipped_rejected_422,
+                                            healed = rep.healed,
+                                            pruned_orphans = rep.pruned_orphans,
+                                            "Periodic PG forged_parsers reconciliation completed with partial node failures"
+                                        );
+                                    } else {
+                                        tracing::info!(
+                                            total = rep.total_parsers,
+                                            active = rep.active_parsers,
+                                            disabled = rep.disabled_parsers,
+                                            unchanged = rep.unchanged_operations,
+                                            synced_ops = rep.synced_operations,
+                                            skipped_rejected_422 = rep.skipped_rejected_422,
+                                            healed = rep.healed,
+                                            pruned_orphans = rep.pruned_orphans,
+                                            "Reconciled PG forged_parsers to nanostore ingest nodes"
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "Periodic PG forged_parsers reconciliation failed; will retry"
+                                    );
+                                }
+                            }
+                            // Run NanoStore pipeline reconciliation strictly AFTER forged parsers
+                            // so customized Nano Pipe overrides take precedence cleanly on restart.
+                            match crate::handlers::pipeline_sync::reconcile_pg_nanostore_pipelines_to_ingest(
+                                &pool,
+                                &log_source_service,
+                            )
+                            .await
+                            {
+                                Ok(rep)
+                                    if rep.synced_operations > 0
+                                        || rep.pruned_stray_pipelines > 0
+                                        || rep.failed_operations > 0 =>
+                                {
+                                    if rep.failed_operations > 0 {
+                                        tracing::warn!(
+                                            eligible = rep.eligible_pipelines,
+                                            skipped = rep.skipped_sources,
+                                            unchanged = rep.unchanged_operations,
+                                            synced_ops = rep.synced_operations,
+                                            pruned_strays = rep.pruned_stray_pipelines,
+                                            failed_ops = rep.failed_operations,
+                                            "Periodic PG NanoStore pipeline reconciliation completed with partial node failures"
+                                        );
+                                    } else {
+                                        tracing::info!(
+                                            eligible = rep.eligible_pipelines,
+                                            skipped = rep.skipped_sources,
+                                            unchanged = rep.unchanged_operations,
+                                            synced_ops = rep.synced_operations,
+                                            pruned_strays = rep.pruned_stray_pipelines,
+                                            "Reconciled PG NanoStore pipelines to ingest nodes"
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "Periodic PG NanoStore pipeline reconciliation failed; will retry"
+                                    );
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+            }));
+
+            // Separate leader-gated task for `nano/etch` autonomous self-healing so slow
+            // repairs/syntheses never stall ingest-token, pause, mTLS CA, or PG parser sync.
+            // Starts after an initial delay + jitter so initial PG reconciliation finishes first.
+            let heal_state = self.clone();
+            let heal_fence = self.leader_fence.clone();
+            let heal_shutdown = self.shutdown_token();
+            let auto_heal_interval_secs: u64 = std::env::var("NANO_ETCH_AUTO_HEAL_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v >= 30)
+                .unwrap_or(forge_reconcile_secs);
+            let auto_heal_initial_delay_secs = resolve_etch_auto_heal_initial_delay_secs(
+                std::env::var("NANO_ETCH_AUTO_HEAL_INITIAL_DELAY_SECS")
+                    .ok()
+                    .as_deref(),
+            );
+            handles.push(tokio::spawn(async move {
+                let etch_auto_heal_tracker = Arc::new(std::sync::Mutex::new(
+                    crate::handlers::parsers_forge_auto_heal::EtchAutoHealTracker::new(),
+                ));
+                run_etch_auto_heal_leader_loop(
+                    heal_shutdown,
+                    std::time::Duration::from_secs(auto_heal_initial_delay_secs),
+                    std::time::Duration::from_secs(auto_heal_interval_secs),
+                    || {
+                        let fence = heal_fence.clone();
+                        let pool = heal_state.pool.clone();
+                        async move { fence.still_leader(&pool).await }
+                    },
+                    || {
+                        let state = heal_state.clone();
+                        let tracker = Arc::clone(&etch_auto_heal_tracker);
+                        async move {
+                            let cycle_budget = std::time::Duration::from_secs(
+                                crate::handlers::parsers_forge_auto_heal::ETCH_AUTO_HEAL_CYCLE_DEADLINE_SECS,
+                            );
+                            let deadline = tokio::time::Instant::now() + cycle_budget;
+                            match tokio::time::timeout(
+                                cycle_budget,
+                                crate::handlers::parsers_forge_auto_heal::run_etch_auto_heal_cycle_with_deadline(
+                                    &state, &tracker, deadline,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(rep))
+                                    if rep.drift_repaired > 0
+                                        || rep.quarantine_forged > 0
+                                        || rep.attempted_failed > 0 =>
+                                {
+                                    tracing::info!(
+                                        drift_repaired = rep.drift_repaired,
+                                        quarantine_forged = rep.quarantine_forged,
+                                        attempted_failed = rep.attempted_failed,
+                                        last_action = ?rep.last_action,
+                                        "nano/etch auto-heal cycle completed"
+                                    );
+                                }
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "nano/etch auto-heal cycle failed; will retry on next tick"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "nano/etch auto-heal cycle timed out after 240s; will retry on next tick"
+                                    );
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+            }));
+
+            handles.push(self.start_nano_ingest_watchdog());
+            tracing::info!(
+                token_reconcile_secs,
+                forge_reconcile_secs,
+                auto_heal_initial_delay_secs,
+                auto_heal_interval_secs,
+                "Nanostore ingest watchdog + periodic dynamic token/pause, PG forged_parsers reconciler, and isolated nano/etch auto-heal loop started (leader-only)"
+            );
+        } else if nanosiem_core::ingest_watchdog::enabled_from_env() {
             handles.push(tokio::spawn(async move {
                 loop {
                     match nanosiem_core::ingest_watchdog::IngestWatchdog::from_env().await {
@@ -647,9 +1017,59 @@ impl AppState {
         handles.push(self.start_prevalence_dict_health_monitor());
         tracing::info!("Cleanup tasks started (leader-only)");
 
+        // NAN-6095 / NAN-6099: Automatically resume any `status = 'running'` ClickHouse ->
+        // nanostore storage migration jobs on leader startup and keep them supervised until
+        // leadership is lost or shutdown cancels (aborting local drainers on step-down).
+        {
+            struct StopDrainersOnDrop;
+            impl Drop for StopDrainersOnDrop {
+                fn drop(&mut self) {
+                    crate::storage_migration::stop_all_background_drainer_tasks();
+                }
+            }
+            let mig_pool = self.pool.clone();
+            let mig_nano = self.nano_ocsf.clone();
+            let mig_fence = self.leader_fence.clone();
+            let mig_shutdown = self.shutdown_token();
+            handles.push(tokio::spawn(async move {
+                let _stop_guard = StopDrainersOnDrop;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = mig_shutdown.cancelled() => break,
+                        _ = ticker.tick() => {}
+                    }
+                    if !mig_fence.still_leader(&mig_pool).await {
+                        crate::storage_migration::stop_all_background_drainer_tasks();
+                        continue;
+                    }
+                    let resumed = crate::storage_migration::resume_running_migration_jobs(
+                        mig_pool.clone(),
+                        mig_nano.clone(),
+                    )
+                    .await;
+                    if resumed > 0 {
+                        tracing::info!(
+                            resumed,
+                            "Resumed running ClickHouse -> nanostore migration drainer(s) on leader"
+                        );
+                    }
+                }
+            }));
+            tracing::info!(
+                "Storage migration leader auto-resume supervisor started (leader-only, 30s reconcile)"
+            );
+        }
+
         // NAN-4933: move stored secrets onto the active credential key.
         handles.push(self.start_credential_key_rewrap_scheduler());
         tracing::info!("Credential key re-wrap scheduler started (leader-only)");
+
+        // Silent-staleness, credential-expiry headroom & auth-circuit breaker monitor.
+        handles.push(self.start_freshness_monitor());
+        tracing::info!("Feed freshness & credential expiry monitor started (leader-only)");
 
         handles
     }
@@ -679,6 +1099,124 @@ impl AppState {
             failed = summary.failed,
             "All tracked background tasks stopped"
         );
+    }
+}
+
+/// Default cadence (30s) for periodic dynamic ingest-token & pause reconciliation to `nano-spool` (`A4.4`).
+const DEFAULT_NANO_TOKEN_RECONCILE_INTERVAL_SECS: u64 = 30;
+/// Lower bound (5s) for `NANO_INGEST_TOKEN_RECONCILE_INTERVAL_SECS` (`A4.4`).
+const MIN_NANO_TOKEN_RECONCILE_INTERVAL_SECS: u64 = 5;
+
+/// Parse `NANO_INGEST_TOKEN_RECONCILE_INTERVAL_SECS`, clamping to `>= 5s` with a `30s` default (`A4.4`).
+pub(crate) fn resolve_nano_token_reconcile_interval_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.max(MIN_NANO_TOKEN_RECONCILE_INTERVAL_SECS))
+        .unwrap_or(DEFAULT_NANO_TOKEN_RECONCILE_INTERVAL_SECS)
+}
+
+/// Leader-only reconciliation loop pushing BOTH dynamic ingest tokens + ingestion pause state
+/// (every `token_interval`, default 30s) AND PG `forged_parsers` (every `forge_interval`,
+/// default 5m) to `nano-spool` ingest nodes so independent ingest restarts recover automatically (`A4.4`).
+async fn run_nano_leader_reconcile_loop<
+    FLeader,
+    FToken,
+    FForge,
+    FutLeader,
+    FutToken,
+    FutForge,
+>(
+    shutdown: nanosiem_core::shutdown::ShutdownToken,
+    token_interval: std::time::Duration,
+    forge_interval: std::time::Duration,
+    still_leader: FLeader,
+    sync_tokens_and_pause: FToken,
+    reconcile_forged_parsers: FForge,
+) where
+    FLeader: Fn() -> FutLeader,
+    FutLeader: std::future::Future<Output = bool>,
+    FToken: Fn(bool) -> FutToken,
+    FutToken: std::future::Future<Output = ()>,
+    FForge: Fn() -> FutForge,
+    FutForge: std::future::Future<Output = ()>,
+{
+    if still_leader().await {
+        sync_tokens_and_pause(true).await;
+    }
+
+    let mut token_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + token_interval,
+        token_interval,
+    );
+    token_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut forge_ticker = tokio::time::interval(forge_interval);
+    forge_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = token_ticker.tick() => {
+                if still_leader().await {
+                    sync_tokens_and_pause(false).await;
+                }
+            }
+            _ = forge_ticker.tick() => {
+                if still_leader().await {
+                    reconcile_forged_parsers().await;
+                }
+            }
+        }
+    }
+}
+
+/// Default startup delay (45s + 0..15s jitter) before the first `nano/etch` auto-heal cycle so
+/// initial PG parser/pipeline reconciliation finishes first and restarts do not slam ingest at t=0.
+const DEFAULT_ETCH_AUTO_HEAL_INITIAL_DELAY_SECS: u64 = 45;
+const ETCH_AUTO_HEAL_JITTER_MAX_SECS: u64 = 15;
+
+pub(crate) fn resolve_etch_auto_heal_initial_delay_secs(raw: Option<&str>) -> u64 {
+    if let Some(parsed) = raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return parsed;
+    }
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 % (ETCH_AUTO_HEAL_JITTER_MAX_SECS + 1))
+        .unwrap_or(0);
+    DEFAULT_ETCH_AUTO_HEAL_INITIAL_DELAY_SECS + jitter
+}
+
+/// Dedicated leader-only periodic loop for `nano/etch` auto-heal, isolated from the fast
+/// token/pause/CA/reconcile loop so slow drift repairs cannot stall control-plane sync.
+async fn run_etch_auto_heal_leader_loop<FLeader, FHeal, FutLeader, FutHeal>(
+    shutdown: nanosiem_core::shutdown::ShutdownToken,
+    initial_delay: std::time::Duration,
+    interval: std::time::Duration,
+    still_leader: FLeader,
+    run_heal_cycle: FHeal,
+) where
+    FLeader: Fn() -> FutLeader,
+    FutLeader: std::future::Future<Output = bool>,
+    FHeal: Fn() -> FutHeal,
+    FutHeal: std::future::Future<Output = ()>,
+{
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + initial_delay, interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = ticker.tick() => {
+                if still_leader().await {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = run_heal_cycle() => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -737,6 +1275,87 @@ mod shutdown_tests {
             }
         );
         assert!(!running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a4_4_token_reconcile_interval_defaults_and_clamps() {
+        assert_eq!(resolve_nano_token_reconcile_interval_secs(None), 30);
+        assert_eq!(resolve_nano_token_reconcile_interval_secs(Some("")), 30);
+        assert_eq!(resolve_nano_token_reconcile_interval_secs(Some("bad")), 30);
+        assert_eq!(resolve_nano_token_reconcile_interval_secs(Some("1")), 5);
+        assert_eq!(resolve_nano_token_reconcile_interval_secs(Some("0")), 5);
+        assert_eq!(resolve_nano_token_reconcile_interval_secs(Some("45")), 45);
+    }
+
+    #[tokio::test]
+    async fn a4_4_leader_reconcile_loop_periodically_resyncs_dynamic_tokens_and_respects_leadership()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let shutdown = nanosiem_core::shutdown::ShutdownToken::default();
+        let is_leader = Arc::new(AtomicBool::new(true));
+        let token_syncs = Arc::new(AtomicUsize::new(0));
+        let periodic_token_syncs = Arc::new(AtomicUsize::new(0));
+        let forge_syncs = Arc::new(AtomicUsize::new(0));
+
+        let l_flag = Arc::clone(&is_leader);
+        let t_cnt = Arc::clone(&token_syncs);
+        let p_cnt = Arc::clone(&periodic_token_syncs);
+        let f_cnt = Arc::clone(&forge_syncs);
+        let sd = shutdown.clone();
+
+        let handle = tokio::spawn(async move {
+            run_nano_leader_reconcile_loop(
+                sd,
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(60),
+                move || {
+                    let f = Arc::clone(&l_flag);
+                    async move { f.load(Ordering::SeqCst) }
+                },
+                move |is_initial| {
+                    let tc = Arc::clone(&t_cnt);
+                    let pc = Arc::clone(&p_cnt);
+                    async move {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        if !is_initial {
+                            pc.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                },
+                move || {
+                    let fc = Arc::clone(&f_cnt);
+                    async move {
+                        fc.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .await;
+        });
+
+        // Allow startup + at least 2 periodic token reconcile cycles to run.
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        let synced_while_leader = token_syncs.load(Ordering::SeqCst);
+        let periodic_while_leader = periodic_token_syncs.load(Ordering::SeqCst);
+        assert!(
+            synced_while_leader >= 3 && periodic_while_leader >= 2,
+            "expected startup + >=2 periodic token syncs, got total={synced_while_leader}, periodic={periodic_while_leader}"
+        );
+        assert!(forge_syncs.load(Ordering::SeqCst) >= 1);
+
+        // Step down from leadership: periodic syncs must stop while non-leader.
+        is_leader.store(false, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        let after_step_down = token_syncs.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            token_syncs.load(Ordering::SeqCst),
+            after_step_down,
+            "non-leader must not push dynamic ingest tokens"
+        );
+
+        shutdown.cancel();
+        handle.await.unwrap();
     }
 }
 

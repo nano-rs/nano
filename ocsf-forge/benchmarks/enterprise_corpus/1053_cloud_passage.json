@@ -1,0 +1,26 @@
+{
+  "id": "cloud_passage",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Cloud Passage",
+  "description": "Google SecOps [CLOUD_PASSAGE] (JSON) — CloudPassage Halo workload security event API JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"e4c10eca-ca6e-47fc-a52a-0f27c5aece96\",\"type\":\"fim_target_integrity_changed\",\"name\":\"Fim Target Integrity Changed\",\"message\":\"Critical binary modified /usr/bin/sudo\",\"created_at\":\"2026-11-15T19:00:05.042Z\",\"critical\":true,\"server_id\":\"b8247057-ee52-492f-afd8-c7d074445afc\",\"server_hostname\":\"prod-app01.corp.internal\",\"server_ip_address\":\"10.12.4.28\",\"server_platform\":\"Linux\",\"actor_username\":\"a.morgan\",\"actor_ip_address\":\"192.0.2.48\",\"rule_name\":\"Linux_FIM_Baseline\"}",
+    "{\"id\":\"1937ef19-1147-4b2a-acc3-0313520ce7e2\",\"type\":\"csm_issue_found\",\"name\":\"Csm Issue Found\",\"message\":\"CIS benchmark failed: PermitRootLogin enabled\",\"created_at\":\"2026-11-16T19:08:18.179Z\",\"critical\":false,\"server_id\":\"3b0eda03-ab54-41bc-a090-4ef71c77754d\",\"server_hostname\":\"prod-app02.corp.internal\",\"server_ip_address\":\"10.15.8.21\",\"server_platform\":\"Linux\",\"actor_username\":\"b.patel\",\"actor_ip_address\":\"192.0.2.63\",\"rule_name\":\"CIS_Ubuntu_24\"}",
+    "{\"id\":\"da163846-1e5d-4f32-a7b6-9eb9df2247a0\",\"type\":\"svm_vulnerability_found\",\"name\":\"Svm Vulnerability Found\",\"message\":\"Critical CVE-2026-31042 detected in openssl\",\"created_at\":\"2026-11-17T19:16:31.316Z\",\"critical\":true,\"server_id\":\"a0e82a55-d5f9-4599-a8df-e5b5243bea87\",\"server_hostname\":\"prod-app03.corp.internal\",\"server_ip_address\":\"10.18.2.44\",\"server_platform\":\"Linux\",\"actor_username\":\"c.rivera\",\"actor_ip_address\":\"192.0.2.77\",\"rule_name\":\"SV_Policy_Prod\"}",
+    "{\"id\":\"e367b834-7849-4cce-a39e-578d03b4165e\",\"type\":\"server_login_success\",\"name\":\"Server Login Success\",\"message\":\"SSH login succeeded for ops_user\",\"created_at\":\"2026-11-18T19:24:44.453Z\",\"critical\":false,\"server_id\":\"0fdddf72-67ca-4f09-a504-ca2e259c1190\",\"server_hostname\":\"prod-app04.corp.internal\",\"server_ip_address\":\"10.22.5.14\",\"server_platform\":\"Linux\",\"actor_username\":\"d.kim\",\"actor_ip_address\":\"192.0.2.91\",\"rule_name\":\"LIDS_Auth_Policy\"}",
+    "{\"id\":\"cd903e65-726f-45a1-a9ca-eabf266e6438\",\"type\":\"server_login_failure\",\"name\":\"Server Login Failure\",\"message\":\"Multiple failed SSH attempts from 198.51.100.34\",\"created_at\":\"2026-11-19T19:32:57.590Z\",\"critical\":false,\"server_id\":\"d2983293-ee0b-483e-afc9-2145f63c9584\",\"server_hostname\":\"prod-app05.corp.internal\",\"server_ip_address\":\"10.28.4.19\",\"server_platform\":\"Linux\",\"actor_username\":\"e.vance\",\"actor_ip_address\":\"192.0.2.104\",\"rule_name\":\"LIDS_BruteForce\"}",
+    "{\"id\":\"fee5da8f-2164-4c9f-a9be-16cec364c54e\",\"type\":\"firewall_policy_applied\",\"name\":\"Firewall Policy Applied\",\"message\":\"Updated outbound egress policy on prod group\",\"created_at\":\"2026-11-15T19:40:11.727Z\",\"critical\":false,\"server_id\":\"3170e866-65b6-4766-aa4e-086df1e1a7f7\",\"server_hostname\":\"prod-app06.corp.internal\",\"server_ip_address\":\"10.30.1.22\",\"server_platform\":\"Linux\",\"actor_username\":\"f.okonkwo\",\"actor_ip_address\":\"192.0.2.118\",\"rule_name\":\"FW_Prod_Web\"}",
+    "{\"id\":\"d710bc39-361e-47a6-adca-0900f463ed8e\",\"type\":\"daemon_started\",\"name\":\"Daemon Started\",\"message\":\"Halo agent daemon initialized version 4.9.1\",\"created_at\":\"2026-11-16T19:48:24.864Z\",\"critical\":false,\"server_id\":\"8d93df35-894a-4a2e-ae6e-78d13a4a1ed8\",\"server_hostname\":\"prod-app07.corp.internal\",\"server_ip_address\":\"10.34.2.55\",\"server_platform\":\"Linux\",\"actor_username\":\"g.chen\",\"actor_ip_address\":\"192.0.2.131\",\"rule_name\":\"Agent_Health\"}"
+  ]
+}

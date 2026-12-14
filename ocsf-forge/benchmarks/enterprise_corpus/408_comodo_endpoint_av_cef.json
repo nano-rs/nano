@@ -1,0 +1,23 @@
+{
+  "id": "comodo_endpoint_av_cef",
+  "category": "gsec_cef_enterprise",
+  "vendor": "Comodo",
+  "description": "Google SecOps [COMODO_AV] (SYSLOG + CEF) — Comodo Endpoint Security antivirus and containment SYSLOG+CEF",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 comodo-ep-01 CEF:0|Comodo|Endpoint Security|12.2|AV-DETECTION|Malware Quarantined|8|rt=Nov 28 2026 14:22:01 src=10.20.2.25 shost=WKSTN-DAVE04 suser=dave fname=loader.dll filePath=C:\\Temp\\loader.dll act=Quarantine cs1=TrojWare.Win32.Agent.XYZ cs1Label=MalwareName",
+    "<130>Nov 28 14:22:07 comodo-ep-01 CEF:0|Comodo|Endpoint Security|12.2|CONTAINMENT|Unknown Binary Auto-Contained|7|rt=Nov 28 2026 14:22:07 src=10.20.8.41 shost=WKSTN-EVE05 suser=eve fname=untrusted_drop.exe filePath=C:\\Users\\eve\\Downloads\\untrusted_drop.exe act=Contained cs1=Unrecognized.PE.Binary cs1Label=MalwareName",
+    "<132>Nov 28 14:22:13 comodo-ep-01 CEF:0|Comodo|Endpoint Security|12.2|HIPS-BLOCK|Unauthorized Registry Modification|7|rt=Nov 28 2026 14:22:13 src=10.20.2.21 shost=WKSTN-BOB02 suser=bob fname=reg.exe filePath=C:\\Windows\\System32\\reg.exe act=Blocked cs1=HKLM\\Run_Persistence cs1Label=MalwareName",
+    "<130>Nov 28 14:22:19 comodo-ep-01 CEF:0|Comodo|Endpoint Security|12.2|AV-DETECTION|Ransomware Binary Deleted|10|rt=Nov 28 2026 14:22:19 src=10.20.1.18 shost=WKSTN-CAROL03 suser=carol fname=encryptor.exe filePath=C:\\Users\\carol\\AppData\\Local\\Temp\\encryptor.exe act=Delete cs1=TrojWare.Win64.Ransom.A cs1Label=MalwareName",
+    "<132>Nov 28 14:22:25 comodo-ep-01 CEF:0|Comodo|Endpoint Security|12.2|SCRIPT-ANALYSIS|Malicious PowerShell Blocked|8|rt=Nov 28 2026 14:22:25 src=10.20.4.12 shost=WKSTN-FRANK06 suser=frank fname=powershell.exe filePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe act=Blocked cs1=Heur.Script.PowerShell.Enc cs1Label=MalwareName",
+    "<134>Nov 28 14:22:31 comodo-ep-01 CEF:0|Comodo|Endpoint Security|12.2|FW-BLOCK|Outbound C2 Connection Blocked|8|rt=Nov 28 2026 14:22:31 src=10.20.8.41 dst=203.0.113.199 dpt=4444 shost=WKSTN-EVE05 suser=eve fname=beacon.exe act=Blocked cs1=HostFW.C2.Rule cs1Label=MalwareName",
+    "<132>Nov 28 14:22:38 comodo-ep-01 CEF:0|Comodo|Endpoint Security|12.2|AV-DETECTION|Macro Trojan Disinfected|7|rt=Nov 28 2026 14:22:38 src=10.20.1.32 shost=WKSTN-GRACE07 suser=grace fname=receipt.docm filePath=C:\\Users\\grace\\Downloads\\receipt.docm act=Disinfect cs1=TrojWare.VBA.Downloader.B cs1Label=MalwareName"
+  ]
+}

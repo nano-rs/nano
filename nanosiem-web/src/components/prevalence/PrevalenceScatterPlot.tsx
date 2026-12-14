@@ -1,13 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Hash, Globe, SlidersHorizontal } from 'lucide-react';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  GitBranch,
+  Globe,
+  Hash,
+  Layers,
+  SlidersHorizontal,
+  Terminal,
+  Wifi,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Slider } from '@/components/ui/slider';
+import { allScatterPoints } from './scatter-helpers';
+
+export type PrevalenceScatterArtifactType =
+  | 'hash'
+  | 'domain'
+  | 'registered_domain'
+  | 'ip'
+  | 'src_ip'
+  | 'web_src_ip'
+  | 'process_name'
+  | 'parent_child_process';
 
 export interface PrevalenceScatterPoint {
   artifact: string;
-  artifactType: 'hash' | 'domain';
+  artifactType: PrevalenceScatterArtifactType;
   hostCount: number;
   firstSeen: Date;
   lastSeen: Date;
@@ -27,15 +48,46 @@ export interface PrevalenceScatterPoint {
 export interface PrevalenceScatterData {
   hashPoints: PrevalenceScatterPoint[];
   domainPoints: PrevalenceScatterPoint[];
+  ipPoints?: PrevalenceScatterPoint[];
+  registeredDomainPoints?: PrevalenceScatterPoint[];
+  srcIpPoints?: PrevalenceScatterPoint[];
+  webSrcIpPoints?: PrevalenceScatterPoint[];
+  processPoints?: PrevalenceScatterPoint[];
+  parentChildPoints?: PrevalenceScatterPoint[];
   rarityThreshold: number;
   maxArtifactHostCount?: number;
   totalUnfilteredArtifacts?: number;
 }
 
+const SCATTER_KIND_ORDER: readonly PrevalenceScatterArtifactType[] = [
+  'hash',
+  'domain',
+  'registered_domain',
+  'ip',
+  'src_ip',
+  'web_src_ip',
+  'process_name',
+  'parent_child_process',
+] as const;
+
+const SCATTER_KIND_META: Record<
+  PrevalenceScatterArtifactType,
+  { shortLabel: string; chipLabel: string; icon: typeof Hash }
+> = {
+  hash: { shortLabel: 'HASH', chipLabel: 'Hashes', icon: Hash },
+  domain: { shortLabel: 'DOMAIN', chipLabel: 'Domains', icon: Globe },
+  registered_domain: { shortLabel: 'eTLD+1', chipLabel: 'eTLD+1', icon: Layers },
+  ip: { shortLabel: 'DST IP', chipLabel: 'Dest IPs', icon: ArrowUpRight },
+  src_ip: { shortLabel: 'SRC IP', chipLabel: 'Src IPs', icon: ArrowDownLeft },
+  web_src_ip: { shortLabel: 'WEB IP', chipLabel: 'Web IPs', icon: Wifi },
+  process_name: { shortLabel: 'PROC', chipLabel: 'Processes', icon: Terminal },
+  parent_child_process: { shortLabel: 'PARENT→CHILD', chipLabel: 'Parent→Child', icon: GitBranch },
+};
+
 interface PrevalenceScatterPlotProps {
   data: PrevalenceScatterData;
   onSelectionChange?: (selectedArtifacts: string[]) => void;
-  onArtifactClick?: (artifact: string, artifactType: 'hash' | 'domain', timestamp?: Date) => void;
+  onArtifactClick?: (artifact: string, artifactType: PrevalenceScatterArtifactType, timestamp?: Date) => void;
   height?: number;
   loading?: boolean;
   defaultMaxHostCount?: number;
@@ -45,7 +97,7 @@ interface PrevalenceScatterPlotProps {
 
 interface RarityDot {
   artifact: string;
-  artifactType: 'hash' | 'domain';
+  artifactType: PrevalenceScatterArtifactType;
   firstSeen: Date;
   hostCount: number;
   events: number;
@@ -98,6 +150,7 @@ export function PrevalenceScatterPlot({
   const [tip, setTip] = useState<TipState | null>(null);
   const [width, setWidth] = useState(1000);
   const [maxHostCount, setMaxHostCount] = useState(defaultMaxHostCount);
+  const [selectedKind, setSelectedKind] = useState<PrevalenceScatterArtifactType | 'all'>('all');
   const hostCountDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Debounced callback for asset mode — fires only after user stops dragging.
@@ -156,22 +209,42 @@ export function PrevalenceScatterPlot({
         });
       }
     };
-    data.hashPoints.forEach(ingest);
-    data.domainPoints.forEach(ingest);
+    allScatterPoints(data).forEach(ingest);
     return Array.from(map.values());
   }, [data]);
 
-  // Filter by host count slider — tunes out noisy / common artifacts.
+  const kindCounts = useMemo(() => {
+    const counts = new Map<PrevalenceScatterArtifactType, number>();
+    for (const d of dots) {
+      counts.set(d.artifactType, (counts.get(d.artifactType) ?? 0) + 1);
+    }
+    return counts;
+  }, [dots]);
+
+  const presentKinds = useMemo(
+    () => SCATTER_KIND_ORDER.filter((k) => (kindCounts.get(k) ?? 0) > 0),
+    [kindCounts],
+  );
+
+  const effectiveKind: PrevalenceScatterArtifactType | 'all' =
+    selectedKind !== 'all' && (kindCounts.get(selectedKind) ?? 0) > 0 ? selectedKind : 'all';
+
+  // Filter by artifact kind + host count slider — tunes out noisy / common artifacts.
   const filteredDots = useMemo(
-    () => dots.filter((d) => d.hostCount <= maxHostCount),
-    [dots, maxHostCount]
+    () =>
+      dots.filter(
+        (d) =>
+          d.hostCount <= maxHostCount &&
+          (effectiveKind === 'all' || d.artifactType === effectiveKind),
+      ),
+    [dots, maxHostCount, effectiveKind]
   );
 
   // Logarithmic slider: lots of precision at 1–100, still reaches 10k+ at the top.
   // Internal position is 0–1000 (linear), mapped to 1–maxPossible (log).
   const maxPossibleHostCount = useMemo(() => {
     if (data.maxArtifactHostCount) return Math.max(data.maxArtifactHostCount, 1000);
-    const all = [...data.hashPoints, ...data.domainPoints].map((p) => p.hostCount);
+    const all = allScatterPoints(data).map((p) => p.hostCount);
     return Math.max(...all, 1000);
   }, [data]);
   const LOG_STEPS = 1000;
@@ -277,6 +350,57 @@ export function PrevalenceScatterPlot({
   const shownArtifacts = filteredDots.length;
 
   return (
+    <div className="font-mono">
+      {presentKinds.length > 0 && (
+        <div
+          role="group"
+          aria-label="Filter artifacts by kind"
+          className="mb-1.5 flex flex-wrap items-center gap-1 pl-[60px] pr-4"
+        >
+          {presentKinds.length > 1 && (
+            <button
+              type="button"
+              aria-pressed={effectiveKind === 'all'}
+              onClick={() => setSelectedKind('all')}
+              className={cn(
+                'inline-flex h-[22px] items-center gap-1 rounded border px-1.5 font-mono text-[10px] tracking-[0.04em] transition-colors',
+                effectiveKind === 'all'
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-border bg-card text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <span>All</span>
+              <span className="tabular-nums opacity-75">{dots.length.toLocaleString()}</span>
+            </button>
+          )}
+          {presentKinds.map((kind) => {
+            const meta = SCATTER_KIND_META[kind];
+            const Icon = meta.icon;
+            const count = kindCounts.get(kind) ?? 0;
+            const active = effectiveKind === kind || (presentKinds.length === 1 && effectiveKind === 'all');
+            return (
+              <button
+                key={kind}
+                type="button"
+                aria-pressed={active}
+                disabled={presentKinds.length === 1}
+                onClick={() => setSelectedKind((prev) => (prev === kind ? 'all' : kind))}
+                className={cn(
+                  'inline-flex h-[22px] items-center gap-1 rounded border px-1.5 font-mono text-[10px] tracking-[0.04em] transition-colors',
+                  active
+                    ? 'border-primary/40 bg-primary/10 text-primary'
+                    : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                  presentKinds.length === 1 && 'cursor-default',
+                )}
+              >
+                <Icon className="h-2.5 w-2.5 shrink-0" strokeWidth={1.5} />
+                <span>{meta.chipLabel}</span>
+                <span className="tabular-nums opacity-75">{count.toLocaleString()}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     <div ref={plotRef} className="relative font-mono" style={{ height }}>
       {/* Compact host-count slider — tunes out common artifacts. Top-left so it
           doesn't collide with the COMMON · BASELINE legend in the top-right corner. */}
@@ -558,13 +682,15 @@ export function PrevalenceScatterPlot({
           TIP_W is an estimate of the rendered tooltip width; slight over-estimate is safe
           because the inner text truncates at 220px. */}
       {tip && (() => {
-        const TIP_W = 260;
+        const TIP_W = 280;
         const MARGIN = 8;
         const half = TIP_W / 2;
         const clampedLeft = Math.min(Math.max(tip.px, half + MARGIN), Math.max(half + MARGIN, W - half - MARGIN));
+        const kindMeta = SCATTER_KIND_META[tip.d.artifactType];
+        const KindIcon = kindMeta.icon;
         return (
         <div
-          className="pointer-events-none absolute z-10 w-max max-w-[260px] rounded-md border border-primary/35 bg-popover py-2 px-2.5 font-mono shadow-[0_10px_30px_rgba(0,0,0,0.6)]"
+          className="pointer-events-none absolute z-10 w-max max-w-[280px] rounded-md border border-primary/35 bg-popover py-2 px-2.5 font-mono shadow-[0_10px_30px_rgba(0,0,0,0.6)]"
           style={{
             left: clampedLeft,
             top: tip.py,
@@ -577,12 +703,11 @@ export function PrevalenceScatterPlot({
               tip.d.isRare ? 'text-primary' : 'text-foreground'
             )}
           >
-            {tip.d.artifactType === 'hash' ? (
-              <Hash className="w-3 h-3 shrink-0" />
-            ) : (
-              <Globe className="w-3 h-3 shrink-0" />
-            )}
-            <span className="truncate max-w-[220px]">{tip.d.artifact}</span>
+            <KindIcon className="w-3 h-3 shrink-0" strokeWidth={1.5} />
+            <span className="shrink-0 rounded-sm border border-border bg-card px-1 py-0 text-[9px] font-medium tracking-[0.06em] text-muted-foreground">
+              {kindMeta.shortLabel}
+            </span>
+            <span className="truncate max-w-[180px]">{tip.d.artifact}</span>
           </div>
           {/* Rarity verdict — the headline. Rarity is measured by how many
               distinct ASSETS (hosts) the artifact is on, not by age. */}
@@ -626,6 +751,7 @@ export function PrevalenceScatterPlot({
         </div>
         );
       })()}
+    </div>
     </div>
   );
 }

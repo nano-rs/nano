@@ -1,0 +1,22 @@
+{
+  "id": "brocade_serveriron",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Brocade ServerIron ADX",
+  "description": "Google SecOps [BROCADE_SERVERIRON] (SYSLOG) — Brocade ServerIron ADX load balancer real-server, SLB, and DoS syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 16:30:01 adx-lb01.corp.internal ServerIron: System: Real Server rs-web01 (10.20.1.11) port 443 is UP on VIP 203.0.113.100",
+    "<132>Nov 15 16:30:29 adx-lb01.corp.internal ServerIron: Security: SYN-Attack detected from 198.51.100.88 to VIP 203.0.113.100 port 443 action=drop",
+    "<134>Nov 15 16:31:14 adx-lb01.corp.internal ServerIron: System: Real Server rs-web02 (10.20.1.12) port 443 failed health check and marked DOWN",
+    "<134>Nov 15 16:31:48 adx-lb01.corp.internal ServerIron: Security: SSH login succeeded for user netadmin from 10.10.2.30",
+    "<134>Nov 15 16:32:22 adx-lb01.corp.internal ServerIron: System: Real Server rs-web02 (10.20.1.12) port 443 recovered and marked UP on VIP 203.0.113.100",
+    "<132>Nov 15 16:33:08 adx-lb01.corp.internal ServerIron: Security: ACL 101 denied TCP packet from 192.0.2.74:54102 to 203.0.113.100:22",
+    "<134>Nov 15 16:33:45 adx-lb01.corp.internal ServerIron: System: VIP 203.0.113.101 active connections reached 4200"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "beyondtrust_pm_cef",
+  "category": "identity_pam_vault",
+  "vendor": "Beyondtrust Pm CEF",
+  "description": "Enterprise identity pam vault telemetry (CEF) for Beyondtrust Pm CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 bt-pam-01 CEF:0|BeyondTrust|Password Safe|24.1|PasswordRelease|Credential Checkout Approved|5|rt=Nov 28 2026 14:22:01 suser=alice duser=sa_prod src=10.20.1.15 dst=10.20.9.20 dpt=1433 act=allow cs1Label=SystemName cs1=sql-prod-01.corp.example.com cs2Label=Reason cs2=INC-8812",
+    "<134>Nov 28 14:22:05 bt-pam-01 CEF:0|BeyondTrust|Password Safe|24.1|UserLogon|User Login Succeeded|3|rt=Nov 28 2026 14:22:05 suser=bob src=10.20.1.20 dst=10.20.0.60 dpt=443 act=allow cs1Label=AuthMethod cs1=SAML2",
+    "<132>Nov 28 14:22:10 bt-pam-01 CEF:0|BeyondTrust|Password Safe|24.1|UserLogonFailed|User Login Failed|8|rt=Nov 28 2026 14:22:10 suser=admin src=192.0.2.88 dst=10.20.0.60 dpt=443 act=deny cs1Label=FailureReason cs1=Invalid MFA Token",
+    "<134>Nov 28 14:22:15 bt-pam-01 CEF:0|BeyondTrust|Privilege Management|24.1|PrivilegeElevation|Application Elevated|5|rt=Nov 28 2026 14:22:15 suser=charlie shost=WKSTN-CHARLIE src=10.20.1.18 act=allow fname=mmc.exe cs1Label=Policy cs1=Workstyle-Developers",
+    "<132>Nov 28 14:22:20 bt-pam-01 CEF:0|BeyondTrust|Privilege Management|24.1|ApplicationBlocked|Unauthorized Elevation Blocked|7|rt=Nov 28 2026 14:22:20 suser=dave shost=WKSTN-DAVE src=10.20.2.25 act=block fname=mimikatz.exe cs1Label=Policy cs1=Block-HighRisk",
+    "<134>Nov 28 14:22:25 bt-pam-01 CEF:0|BeyondTrust|Password Safe|24.1|SessionClosed|RDP Proxy Session Ended|3|rt=Nov 28 2026 14:22:25 suser=alice duser=Administrator src=10.20.1.15 dst=10.20.2.10 dpt=3389 act=close cs1Label=SessionDuration cs1=912"
+  ]
+}

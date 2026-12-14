@@ -80,7 +80,10 @@ export function healthSearchHref(
     params.set('start', opts.start);
     params.set('end', opts.end);
   }
-  return `/search?${params.toString()}`;
+  // Fragment, not query string: Search keeps its state in `#…` so the query
+  // (which can name hosts/users) never reaches server logs or Referer.
+  const qs = params.toString();
+  return qs ? `/search#${qs}` : '/search';
 }
 
 export function hourWindow(points: HealthSeriesPoint[], idx?: number): { start?: string; end?: string } {

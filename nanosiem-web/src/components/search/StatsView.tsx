@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import React from 'react';
-import { ArrowUp, ArrowDown, ArrowUpDown, Check, ChevronRight, Copy, Download, Table as TableIcon } from 'lucide-react';
+import { ArrowUp, ArrowDown, ArrowUpDown, ChartColumn, Check, ChevronRight, Copy, Download, Table as TableIcon } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
+import { CHART_AXIS_LINE, CHART_AXIS_TEXT } from '@/lib/chart-colors';
 import { FieldValueMenu } from './SearchResults';
 import { completeColumnOrder } from './column-order';
+import { formatResultCell, isHiddenResultColumn, isTimeColumn, parseTimeValue } from './result-cell-format';
 
 interface SearchResultLike {
   fields?: Record<string, unknown>;
@@ -70,10 +74,9 @@ export function parseStatsCommand(query: string): ParsedStats | null {
 
 type SortDir = 'asc' | 'desc';
 
-function formatCell(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+// NAN-6140: scalar arrays comma-joined, time columns as UTC date-times.
+function formatCell(value: unknown, col?: string): string {
+  return formatResultCell(value, col);
 }
 
 function asNumber(value: unknown): number | null {
@@ -125,15 +128,19 @@ export function StatsView({
 
   // Derive columns from results: by-fields first (preserving query order, then columnOrder),
   // then the remaining keys as aggregation columns.
-  const { byCols, aggCols, numericCols } = React.useMemo(() => {
+  const { byCols, aggCols, numericCols, timeCols } = React.useMemo(() => {
     const rowsFields = results.map((r) => r.fields as Record<string, unknown> | undefined);
     // NAN-5702: every output column, including ones added after `stats`
     // (a `join`'s fields, a `rename`), not only the ones `column_order` names.
-    const ordered = completeColumnOrder(columnOrder, rowsFields);
+    const ordered = completeColumnOrder(columnOrder, rowsFields).filter((k) => !isHiddenResultColumn(k));
     const present = new Set(ordered);
+    // NAN-6140: epoch-ms time columns (first_seen, latest, ...) are points in
+    // time, not magnitudes: no bars, rendered as UTC date-times.
+    const timeCols = new Set(ordered.filter((k) => isTimeColumn(k)));
     // A column is numeric when every value it has is a number (sort + bars).
     const numericCols = new Set(
       ordered.filter((k) => {
+        if (timeCols.has(k)) return false;
         let seen = false;
         for (const f of rowsFields) {
           const v = f?.[k];
@@ -148,10 +155,10 @@ export function StatsView({
     // Review P2: when the declared `by` fields are gone (renamed after
     // `stats`), the text columns are the group keys; never guess by position,
     // which put `count` into the keys and the renamed key into the bars.
-    const textCols = ordered.filter((k) => !numericCols.has(k));
+    const textCols = ordered.filter((k) => !numericCols.has(k) && !timeCols.has(k));
     const byCols = declaredBy.length ? declaredBy : textCols.length ? textCols : ordered.slice(0, 1);
     const aggCols = ordered.filter((k) => !byCols.includes(k));
-    return { byCols, aggCols, numericCols };
+    return { byCols, aggCols, numericCols, timeCols };
   }, [results, parsed, columnOrder]);
 
   const primaryAgg = aggCols.find((c) => numericCols.has(c)) ?? aggCols[0] ?? '__count';
@@ -160,7 +167,8 @@ export function StatsView({
   const [sortDir, setSortDir] = React.useState<SortDir>('desc');
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(20);
-  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [copiedCellKey, setCopiedCellKey] = React.useState<string | null>(null);
+  const [viewMode, setViewMode] = React.useState<'table' | 'chart'>('table');
 
   // Reset sort column if results/columns change and current column disappears.
   React.useEffect(() => {
@@ -176,6 +184,7 @@ export function StatsView({
     // Numeric order only for a numeric column: a text column surfaced after
     // `stats` (a join's `dept`) sorts as text instead of all-NaN (no-op).
     const isNumericSort = numericCols.has(sortCol);
+    const isTimeSort = timeCols.has(sortCol);
     const out = [...raw];
     out.sort((a, b) => {
       const av = a[sortCol];
@@ -185,13 +194,18 @@ export function StatsView({
         const bn = asNumber(bv) ?? -Infinity;
         return sortDir === 'asc' ? an - bn : bn - an;
       }
-      const as = formatCell(av).toLowerCase();
-      const bs = formatCell(bv).toLowerCase();
+      if (isTimeSort) {
+        const at = parseTimeValue(av)?.getTime() ?? -Infinity;
+        const bt = parseTimeValue(bv)?.getTime() ?? -Infinity;
+        return sortDir === 'asc' ? at - bt : bt - at;
+      }
+      const as = formatCell(av, sortCol).toLowerCase();
+      const bs = formatCell(bv, sortCol).toLowerCase();
       const r = as < bs ? -1 : as > bs ? 1 : 0;
       return sortDir === 'asc' ? r : -r;
     });
     return out;
-  }, [results, sortCol, sortDir, numericCols]);
+  }, [results, sortCol, sortDir, numericCols, timeCols]);
 
   const total = rows.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -204,6 +218,7 @@ export function StatsView({
   const maxByAgg = React.useMemo(() => {
     const m: Record<string, number> = {};
     for (const col of aggCols) {
+      if (!numericCols.has(col)) continue;
       let max = 0;
       for (const r of rows) {
         const n = asNumber(r[col]);
@@ -212,7 +227,7 @@ export function StatsView({
       m[col] = max;
     }
     return m;
-  }, [rows, aggCols]);
+  }, [rows, aggCols, numericCols]);
 
   const toggleSort = (col: string) => {
     if (sortCol === col) {
@@ -223,16 +238,29 @@ export function StatsView({
     }
   };
 
-  const copyRow = async (key: string, row: Record<string, unknown>) => {
-    const parts = [...byCols, ...aggCols].map((c) => formatCell(row[c]));
-    try {
-      await navigator.clipboard?.writeText(parts.join('\t'));
-    } catch {
-      /* clipboard unavailable */
-    }
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 1200);
+  const copyCell = (key: string, text: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!text) return;
+    void copyText(text).then((ok) => {
+      if (ok) {
+        setCopiedCellKey(key);
+        setTimeout(() => setCopiedCellKey((k) => (k === key ? null : k)), 1200);
+      }
+    });
   };
+
+  const canRenderChart = rows.length > 0 && byCols.length > 0 && numericCols.has(primaryAgg);
+  const chartRows = React.useMemo(() => {
+    if (!canRenderChart) return [];
+    return rows.slice(0, 25).map((r) => {
+      const label = byCols.map((c) => formatCell(r[c], c) || '(empty)').join(' · ');
+      return {
+        label: label.length > 28 ? `${label.slice(0, 27)}…` : label,
+        fullLabel: label,
+        value: asNumber(r[primaryAgg]) ?? 0,
+      };
+    });
+  }, [canRenderChart, rows, byCols, primaryAgg]);
 
   const headerLabel = parsed?.headerLabel ?? (byCols.length ? `${aggCols.join(', ')} by ${byCols.join(', ')}` : aggCols.join(', '));
 
@@ -265,8 +293,48 @@ export function StatsView({
           </button>
         )}
         <span className="flex-1" aria-hidden />
+        {canRenderChart && (
+          <div
+            role="group"
+            aria-label="Stats display mode"
+            className="inline-flex items-center rounded-md border border-border bg-foreground/[0.03] p-0.5 normal-case tracking-normal"
+          >
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              aria-pressed={viewMode === 'table'}
+              className={cn(
+                'inline-flex items-center gap-1 h-[22px] px-2 rounded-sm text-[10.5px] font-medium transition-colors cursor-pointer',
+                viewMode === 'table'
+                  ? 'bg-primary/12 text-primary'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <TableIcon className="w-[11px] h-[11px]" />
+              <span>Table</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('chart')}
+              aria-pressed={viewMode === 'chart'}
+              className={cn(
+                'inline-flex items-center gap-1 h-[22px] px-2 rounded-sm text-[10.5px] font-medium transition-colors cursor-pointer',
+                viewMode === 'chart'
+                  ? 'bg-primary/12 text-primary'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <ChartColumn className="w-[11px] h-[11px]" />
+              <span>Chart</span>
+            </button>
+          </div>
+        )}
         <span className="text-foreground/70 text-[11px] font-medium tracking-wide">
-          {total === 0 ? '0 of 0' : `${start + 1}\u2013${end} of ${total}`}
+          {total === 0
+            ? '0 of 0'
+            : viewMode === 'chart' && canRenderChart
+              ? `1\u2013${Math.min(25, total)} of ${total}`
+              : `${start + 1}\u2013${end} of ${total}`}
         </span>
         {onDownload && (
           <button
@@ -306,6 +374,56 @@ export function StatsView({
         </div>
       )}
 
+      {viewMode === 'chart' && canRenderChart ? (
+        <div className="p-4">
+          <ResponsiveContainer width="100%" height={260}>
+            <BarChart data={chartRows} barCategoryGap="14%" margin={{ top: 8, right: 16, left: 4, bottom: 36 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" strokeOpacity={0.5} vertical={false} />
+              <XAxis
+                dataKey="label"
+                stroke={CHART_AXIS_LINE}
+                fontSize={10.5}
+                tickLine={false}
+                axisLine={false}
+                interval={0}
+                angle={chartRows.length > 6 ? -25 : 0}
+                textAnchor={chartRows.length > 6 ? 'end' : 'middle'}
+                tick={{ fill: CHART_AXIS_TEXT }}
+              />
+              <YAxis
+                stroke={CHART_AXIS_LINE}
+                fontSize={10.5}
+                tickLine={false}
+                axisLine={false}
+                width={52}
+                tick={{ fill: CHART_AXIS_TEXT }}
+              />
+              <Tooltip
+                cursor={{ fill: 'color-mix(in srgb, var(--primary) 8%, transparent)' }}
+                content={({ active, payload }) => {
+                  if (!active || !payload || !payload.length) return null;
+                  const item = payload[0].payload as { fullLabel: string; value: number };
+                  return (
+                    <div className="bg-popover border border-border rounded-md px-2.5 py-1.5 shadow-md font-mono text-[11px]">
+                      <div className="text-muted-foreground">{item.fullLabel}</div>
+                      <div className="text-primary font-semibold tabular-nums mt-0.5">
+                        {primaryAgg}: {item.value.toLocaleString()}
+                      </div>
+                    </div>
+                  );
+                }}
+              />
+              <Bar dataKey="value" fill="var(--primary)" radius={[2, 2, 0, 0]} maxBarSize={56} />
+            </BarChart>
+          </ResponsiveContainer>
+          {rows.length > 25 && (
+            <p className="text-[11px] font-mono text-muted-foreground text-right mt-1">
+              Showing top 25 of {rows.length.toLocaleString()} groups
+            </p>
+          )}
+        </div>
+      ) : (
+      <>
       {/* Table */}
       <div className="flex-1 overflow-auto min-h-0">
         <table className="w-full font-mono text-[11.5px] border-collapse">
@@ -330,82 +448,104 @@ export function StatsView({
                   onClick={() => toggleSort(col)}
                 />
               ))}
-              <th className="w-[28px]" />
             </tr>
           </thead>
           <tbody>
             {slice.map((row, i) => {
               const gi = start + i;
               const rowKey = byCols.length
-                ? byCols.map((c) => formatCell(row[c])).join('\u241F') + '|' + gi
+                ? byCols.map((c) => formatCell(row[c], c)).join('\u241F') + '|' + gi
                 : String(gi);
-              const isCopied = copiedKey === rowKey;
               return (
                 <tr key={rowKey} className="group border-b border-border/50 transition-colors hover:bg-foreground/[0.03]">
                   {byCols.map((col, ci) => {
                     const cellValue = row[col];
-                    const cellDisplay = formatCell(cellValue);
+                    const cellDisplay = formatCell(cellValue, col);
+                    const cellCopyKey = `${rowKey}::${col}`;
+                    const isCellCopied = copiedCellKey === cellCopyKey;
                     return (
                       <td
                         key={col}
                         className={cn(
-                          'py-1.5 pr-3 align-top text-foreground break-all',
+                          'group/cell py-1.5 pr-3 align-top text-foreground break-all',
                           ci === 0 ? 'pl-3' : '',
                         )}
                       >
-                        {onAddToQuery && cellValue != null && cellDisplay !== '' ? (
-                          <FieldValueMenu
-                            fieldName={col}
-                            value={cellValue}
-                            displayValue={cellDisplay}
-                            onAddToQuery={onAddToQuery}
-                            onSetQuery={onSetQuery}
-                            query={query}
-                            notebookActive={notebookActive}
-                            onAddToNotebook={onAddToNotebook}
-                          />
-                        ) : (
-                          cellDisplay
-                        )}
-                      </td>
-                    );
-                  })}
-                  {aggCols.map((col) => {
-                    const n = asNumber(row[col]);
-                    const max = maxByAgg[col] ?? 0;
-                    const pct = n != null && max > 0 ? (n / max) * 100 : 0;
-                    const label = n != null ? n.toLocaleString() : formatCell(row[col]);
-                    return (
-                      <td key={col} className="py-1.5 pr-3 align-top w-[200px]">
-                        <div className="relative">
-                          <div
-                            className="absolute inset-y-0 left-0 bg-primary/12 rounded-sm"
-                            style={{ width: `${pct}%` }}
-                          />
-                          <div className="relative px-1.5 tabular-nums text-foreground">{label}</div>
+                        <div className="flex items-start gap-1.5">
+                          <span className="min-w-0 flex-1">
+                            {onAddToQuery && cellValue != null && cellDisplay !== '' ? (
+                              <FieldValueMenu
+                                fieldName={col}
+                                value={cellValue}
+                                displayValue={cellDisplay}
+                                onAddToQuery={onAddToQuery}
+                                onSetQuery={onSetQuery}
+                                query={query}
+                                notebookActive={notebookActive}
+                                onAddToNotebook={onAddToNotebook}
+                              />
+                            ) : (
+                              cellDisplay
+                            )}
+                          </span>
+                          {cellDisplay !== '' && (
+                            <button
+                              type="button"
+                              onClick={(e) => copyCell(cellCopyKey, cellDisplay, e)}
+                              title={isCellCopied ? 'Copied' : 'Copy value'}
+                              aria-label={`Copy ${col}`}
+                              className={cn(
+                                'shrink-0 inline-flex items-center justify-center rounded p-0.5 hover:bg-foreground/10 transition-opacity cursor-pointer',
+                                isCellCopied
+                                  ? 'opacity-100 text-success'
+                                  : 'opacity-0 group-hover/cell:opacity-70 hover:!opacity-100 text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              {isCellCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            </button>
+                          )}
                         </div>
                       </td>
                     );
                   })}
-                  <td className="py-1.5 pr-2 align-top w-[28px] text-right">
-                    <button
-                      type="button"
-                      onClick={() => copyRow(rowKey, row)}
-                      title={isCopied ? 'Copied' : 'Copy row'}
-                      className={cn(
-                        'inline-flex items-center justify-center w-[22px] h-[22px] rounded hover:bg-foreground/6 transition-opacity',
-                        isCopied
-                          ? 'opacity-100 text-primary'
-                          : 'opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-foreground',
-                      )}
-                    >
-                      {isCopied ? (
-                        <Check className="w-[12px] h-[12px]" />
-                      ) : (
-                        <Copy className="w-[12px] h-[12px]" />
-                      )}
-                    </button>
-                  </td>
+                  {aggCols.map((col) => {
+                    // NAN-6140: only numeric aggregates get a bar and a
+                    // locale number; a time column shows its UTC date-time.
+                    const n = numericCols.has(col) ? asNumber(row[col]) : null;
+                    const max = maxByAgg[col] ?? 0;
+                    const pct = n != null && max > 0 ? (n / max) * 100 : 0;
+                    const label = n != null ? n.toLocaleString() : formatCell(row[col], col);
+                    const copyVal = n != null ? String(n) : formatCell(row[col], col);
+                    const cellCopyKey = `${rowKey}::${col}`;
+                    const isCellCopied = copiedCellKey === cellCopyKey;
+                    return (
+                      <td key={col} className="group/cell py-1.5 pr-3 align-top w-[200px]">
+                        <div className="relative flex items-center gap-1.5">
+                          <div
+                            className="absolute inset-y-0 left-0 bg-primary/12 rounded-sm"
+                            style={{ width: `${pct}%` }}
+                          />
+                          <div className="relative px-1.5 tabular-nums text-foreground flex-1">{label}</div>
+                          {copyVal !== '' && (
+                            <button
+                              type="button"
+                              onClick={(e) => copyCell(cellCopyKey, copyVal, e)}
+                              title={isCellCopied ? 'Copied' : 'Copy value'}
+                              aria-label={`Copy ${col}`}
+                              className={cn(
+                                'relative shrink-0 inline-flex items-center justify-center rounded p-0.5 hover:bg-foreground/10 transition-opacity cursor-pointer',
+                                isCellCopied
+                                  ? 'opacity-100 text-success'
+                                  : 'opacity-0 group-hover/cell:opacity-70 hover:!opacity-100 text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              {isCellCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    );
+                  })}
                 </tr>
               );
             })}
@@ -442,6 +582,8 @@ export function StatsView({
           <PageBtn disabled={safePage === totalPages} onClick={() => setPage(totalPages)} label="»" title="Last page" />
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

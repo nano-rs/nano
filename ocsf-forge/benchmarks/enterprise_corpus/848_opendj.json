@@ -1,0 +1,25 @@
+{
+  "id": "opendj",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "ForgeRock OpenDJ",
+  "description": "Google SecOps [OPENDJ] (SYSLOG + KV) — ForgeRock OpenDJ syslog KV LDAP directory access logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:00:00 opendj01.corp.internal opendj-access: timestamp=\"2026-11-15T12:00:00.125Z\" category=BIND seq=1020 conn=4410 op=0 msgID=1 type=SIMPLE dn=\"uid=alice,ou=people,dc=corp,dc=example\" client=\"10.14.2.11:53100\" result=0 etime=2",
+    "<134>Nov 15 12:03:00 opendj01.corp.internal opendj-access: timestamp=\"2026-11-15T12:03:00.125Z\" category=SEARCH seq=1021 conn=4411 op=1 msgID=2 type=SUB dn=\"uid=bob,ou=people,dc=corp,dc=example\" client=\"10.14.2.12:53101\" result=0 etime=3",
+    "<134>Nov 15 12:06:00 opendj01.corp.internal opendj-access: timestamp=\"2026-11-15T12:06:00.125Z\" category=BIND seq=1022 conn=4412 op=2 msgID=3 type=SIMPLE dn=\"uid=carol,ou=people,dc=corp,dc=example\" client=\"10.14.2.13:53102\" result=49 etime=4",
+    "<134>Nov 15 12:09:00 opendj01.corp.internal opendj-access: timestamp=\"2026-11-15T12:09:00.125Z\" category=MODIFY seq=1023 conn=4413 op=3 msgID=4 type=REPLACE dn=\"uid=dave,ou=people,dc=corp,dc=example\" client=\"10.14.2.14:53103\" result=0 etime=5",
+    "<134>Nov 15 12:12:00 opendj01.corp.internal opendj-access: timestamp=\"2026-11-15T12:12:00.125Z\" category=ADD seq=1024 conn=4414 op=4 msgID=5 type=ENTRY dn=\"uid=eve,ou=people,dc=corp,dc=example\" client=\"10.14.2.15:53104\" result=0 etime=6",
+    "<134>Nov 15 12:15:00 opendj01.corp.internal opendj-access: timestamp=\"2026-11-15T12:15:00.125Z\" category=SEARCH seq=1025 conn=4415 op=5 msgID=6 type=BASE dn=\"uid=frank,ou=people,dc=corp,dc=example\" client=\"10.14.2.16:53105\" result=0 etime=7",
+    "<134>Nov 15 12:18:00 opendj01.corp.internal opendj-access: timestamp=\"2026-11-15T12:18:00.125Z\" category=UNBIND seq=1026 conn=4416 op=6 msgID=7 type=CLOSE dn=\"uid=grace,ou=people,dc=corp,dc=example\" client=\"10.14.2.17:53106\" result=0 etime=8"
+  ]
+}

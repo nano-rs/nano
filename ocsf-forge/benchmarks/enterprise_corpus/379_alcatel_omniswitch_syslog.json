@@ -1,0 +1,23 @@
+{
+  "id": "alcatel_omniswitch_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Alcatel Switch",
+  "description": "Google SecOps [ALCATEL_SWITCH] (SYSLOG) — Alcatel-Lucent OmniSwitch AOS swlogd AAA authentication syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 aos-sw-01.corp.example.com swlogd: AAA info Authentication succeeded for user netadm_alice from 10.20.0.40 via SSH session 12",
+    "<132>Nov 28 14:22:07 aos-sw-01.corp.example.com swlogd: AAA alert Authentication failed for user bob from 203.0.113.77 via SSH session 13",
+    "<134>Nov 28 14:22:13 aos-sw-01.corp.example.com swlogd: AAA info Command 'show vlan' executed by user netadm_alice from 10.20.0.40 via SSH",
+    "<134>Nov 28 14:22:19 aos-sw-02.corp.example.com swlogd: AAA info Authentication succeeded for user netadm_dave from 10.20.0.42 via HTTPS session 4",
+    "<132>Nov 28 14:22:25 aos-sw-02.corp.example.com swlogd: AAA alert Authentication failed for user admin from 192.0.2.88 via SSH session 14",
+    "<134>Nov 28 14:22:31 aos-sw-01.corp.example.com swlogd: AAA info Session closed for user netadm_alice from 10.20.0.40 via SSH session 12",
+    "<134>Nov 28 14:22:38 aos-sw-02.corp.example.com swlogd: AAA info Authentication succeeded for user netadm_carol from 10.20.0.45 via CONSOLE session 1"
+  ]
+}

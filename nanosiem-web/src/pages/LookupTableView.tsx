@@ -9,7 +9,9 @@
 // All cell-editing / ingestion / paste / search-by-key handlers from the
 // pre-redesign page are preserved verbatim.
 import { useState, useRef, useEffect, useCallback, type ReactNode } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
+import { useAuth } from '@/contexts/AuthContext';
+import { usePivtPage } from '@/contexts/pivt-page';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { Card, CardContent } from '@/components/ui/card';
@@ -111,6 +113,10 @@ export function LookupTableView() {
   const { name } = useParams<{ name: string }>();
   const navigate = useNavigate();
   const { toast } = useToast();
+  const { hasPermission } = useAuth();
+  const canEdit = hasPermission('lookup:edit');
+  const canDelete = hasPermission('lookup:delete');
+  const canViewDetections = hasPermission('detections:view');
   const { data: table, loading: tableLoading, refetch: refetchTable } = useLookupTable(name);
 
   useDocumentTitle(table?.name || name || 'Lookup Table', [table?.id]);
@@ -118,11 +124,8 @@ export function LookupTableView() {
 
   const [page, setPage] = useState(1);
   const { data: rowsPage, loading: rowsLoading, refetch: refetchRows } = useLookupRows(name, page, PAGE_SIZE);
-  // NAN-511: rules referencing this table — feeds the Usage section of the
-  // forthcoming DetailInspector (NAN-510). Until that lands, the count
-  // surfaces as a small badge in the header so users know whether the table
-  // is still depended on before they edit/delete it.
-  const { data: usage } = useLookupUsage(name);
+  // NAN-511: rules referencing this table — gated on detections:view (backend requires it).
+  const { data: usage } = useLookupUsage(canViewDetections ? name : undefined);
   const { mutate: queryLookup, loading: queryLoading } = useLookupQuery();
   const { mutate: addRows } = useAddLookupRows();
   const { mutate: updateRow } = useUpdateLookupRow();
@@ -130,6 +133,46 @@ export function LookupTableView() {
 
   // Ingestion state
   const { data: ingestion, loading: ingestionLoading, refetch: refetchIngestion } = useLookupIngestion(name);
+
+  usePivtPage({
+    icon: 'Grid',
+    getContext: () => ({
+      pageKey: 'lookup-tables',
+      title: `Lookup Table · ${table?.name || name || ''}`,
+      entity: name ? { kind: 'lookup_table', id: table?.id ?? name, name: table?.name ?? name } : undefined,
+      facts: [
+        { label: 'table', value: table?.name ?? name ?? '' },
+        ...(table ? [{ label: 'rows', value: table.row_count.toLocaleString() }] : []),
+        ...(table?.columns ? [{ label: 'columns', value: table.columns.map((c) => c.name).slice(0, 6).join(', ') }] : []),
+        ...(ingestion ? [{ label: 'refresh', value: `${ingestion.cron_expression} · ${ingestion.last_run_status ?? 'never run'}` }] : []),
+      ],
+      data: {
+        table: table
+          ? {
+              id: table.id,
+              name: table.name,
+              description: table.description ?? null,
+              row_count: table.row_count,
+              primary_key: table.primary_key ?? null,
+              columns: (table.columns ?? []).slice(0, 20).map((c) => ({ name: c.name, data_type: c.data_type })),
+            }
+          : null,
+        rules_using_table: (usage ?? []).slice(0, 10).map((r) => ({ id: r.rule_id, name: r.rule_name })),
+        ingestion: ingestion
+          ? {
+              enabled: ingestion.enabled,
+              cron_expression: ingestion.cron_expression,
+              last_run_status: ingestion.last_run_status ?? null,
+              last_run_error: ingestion.last_run_error ?? null,
+            }
+          : null,
+      },
+    }),
+    suggestions: [
+      `Write an nPL query that enriches events with lookup("${table?.name ?? name ?? ''}")`,
+      'Which detection rules reference this lookup table?',
+    ],
+  });
   const { mutate: upsertIngestion, loading: savingIngestion } = useUpsertLookupIngestion();
   const { mutate: deleteIngestion } = useDeleteLookupIngestion();
   const { mutate: triggerIngestion, loading: triggering } = useTriggerLookupIngestion();
@@ -287,7 +330,13 @@ export function LookupTableView() {
   const [editValue, setEditValue] = useState('');
   const cellInputRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
-  const savingRef = useRef(false); // Guard against double-save from blur + keyboard nav
+  // Serialized save queue + per-row optimistic pending values so rapid keyboard
+  // navigation (Tab / Enter / Arrows) never drops edits or clobbers sibling cells.
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSaveCountRef = useRef(0);
+  const pendingEditsRef = useRef<Map<string, Record<string, unknown>>>(new Map());
+  const editSessionRef = useRef(0);
+  const handledSessionRef = useRef(-1);
 
   // New row being added (inline at bottom)
   const [addingRow, setAddingRow] = useState(false);
@@ -350,40 +399,93 @@ export function LookupTableView() {
     }
   }, [activeCell]);
 
+  // Keep a ref to the latest fetched rows so serialized keyboard saves never
+  // compare against a stale render closure during rapid Tab/Enter navigation.
+  const rowsRef = useRef<Record<string, unknown>[]>([]);
+
   // Inline edit handlers
+  const getCellDisplayValue = (row: Record<string, unknown>, col: string): unknown => {
+    const rowId = lookupRowId(row);
+    const pending = pendingEditsRef.current.get(rowId);
+    if (pending && col in pending) return pending[col];
+    return row[col];
+  };
+
   const startEdit = (rowIdx: number, col: string, currentValue: unknown) => {
-    setEditValue(currentValue === null || currentValue === undefined ? '' : String(currentValue));
+    if (!canEdit) return;
+    editSessionRef.current += 1;
+    const row = rowsRef.current[rowIdx];
+    const effectiveValue = row ? getCellDisplayValue(row, col) : currentValue;
+    setEditValue(effectiveValue === null || effectiveValue === undefined ? '' : String(effectiveValue));
     setActiveCell({ rowIdx, col });
   };
 
-  const saveEdit = async () => {
-    if (savingRef.current) return; // Prevent re-entrant calls from blur after keyboard nav
-    if (!activeCell || !table || !name) return;
+  const enqueueCellSave = (
+    targetCell: { rowIdx: number; col: string },
+    rawValue: string,
+    clearActive: boolean,
+  ) => {
+    if (!canEdit || !table || !name) return;
 
-    const currentRow = rows[activeCell.rowIdx];
+    const currentRow = rowsRef.current[targetCell.rowIdx];
     if (!currentRow) return;
     const rowId = lookupRowId(currentRow);
+    const targetColMeta = table.columns.find((c) => c.name === targetCell.col);
+    if (!targetColMeta) return;
+
+    const parsedNext = parseValueForType(rawValue, targetColMeta.data_type);
+    const prevValue = getCellDisplayValue(currentRow, targetCell.col);
+    if (clearActive) {
+      setActiveCell(null);
+    }
+    // Skip no-op saves when the cell value did not change.
+    if (Object.is(parsedNext, prevValue)) {
+      return;
+    }
+
+    const rowPending = {
+      ...(pendingEditsRef.current.get(rowId) ?? {}),
+      [targetCell.col]: parsedNext,
+    };
+    pendingEditsRef.current.set(rowId, rowPending);
 
     const fields: Record<string, unknown> = {};
     table.columns.forEach((col) => {
-      if (col.name === activeCell.col) {
-        fields[col.name] = parseValueForType(editValue, col.data_type);
+      if (col.name in rowPending) {
+        fields[col.name] = rowPending[col.name];
       } else {
         fields[col.name] = currentRow[col.name];
       }
     });
 
-    savingRef.current = true;
-    setActiveCell(null);
+    pendingSaveCountRef.current += 1;
+    const tableName = name;
+    saveQueueRef.current = saveQueueRef.current
+      .then(async () => {
+        try {
+          await updateRow({ name: tableName, rowId, fields });
+        } catch (err) {
+          toast({
+            title: 'Failed to update',
+            description: err instanceof Error ? err.message : 'Unknown error',
+            variant: 'destructive',
+          });
+        } finally {
+          pendingSaveCountRef.current -= 1;
+          if (pendingSaveCountRef.current === 0) {
+            pendingEditsRef.current.clear();
+            refetchRows();
+          }
+        }
+      });
+  };
 
-    try {
-      await updateRow({ name, rowId, fields });
-      refetchRows();
-    } catch (err) {
-      toast({ title: 'Failed to update', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
-    } finally {
-      savingRef.current = false;
-    }
+  const saveEdit = (sessionId?: number) => {
+    const sid = sessionId ?? editSessionRef.current;
+    if (handledSessionRef.current === sid) return;
+    handledSessionRef.current = sid;
+    if (!activeCell) return;
+    enqueueCellSave(activeCell, editValue, true);
   };
 
   // Cell keyboard navigation
@@ -393,57 +495,58 @@ export function LookupTableView() {
     const atEnd = input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
     const colIdx = displayColumns.findIndex((c) => c.name === colName);
 
+    const commitAndMove = (nextRowIdx: number, nextCol: string) => {
+      handledSessionRef.current = editSessionRef.current;
+      enqueueCellSave({ rowIdx, col: colName }, editValue, false);
+      const row = rows[nextRowIdx];
+      if (row) {
+        startEdit(nextRowIdx, nextCol, row[nextCol]);
+      } else {
+        setActiveCell(null);
+      }
+    };
+
     if (e.key === 'Tab') {
       e.preventDefault();
-      saveEdit();
       const nextColIdx = e.shiftKey ? colIdx - 1 : colIdx + 1;
       if (nextColIdx >= 0 && nextColIdx < displayColumns.length) {
-        const nextCol = displayColumns[nextColIdx].name;
-        const row = rows[rowIdx];
-        if (row) startEdit(rowIdx, nextCol, row[nextCol]);
+        commitAndMove(rowIdx, displayColumns[nextColIdx].name);
       } else if (!e.shiftKey && nextColIdx >= displayColumns.length && rowIdx + 1 < rows.length) {
-        const nextCol = displayColumns[0].name;
-        const row = rows[rowIdx + 1];
-        if (row) startEdit(rowIdx + 1, nextCol, row[nextCol]);
+        commitAndMove(rowIdx + 1, displayColumns[0].name);
+      } else {
+        handledSessionRef.current = editSessionRef.current;
+        enqueueCellSave({ rowIdx, col: colName }, editValue, true);
       }
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      saveEdit();
       if (rowIdx + 1 < rows.length) {
-        const row = rows[rowIdx + 1];
-        if (row) startEdit(rowIdx + 1, colName, row[colName]);
+        commitAndMove(rowIdx + 1, colName);
+      } else {
+        handledSessionRef.current = editSessionRef.current;
+        enqueueCellSave({ rowIdx, col: colName }, editValue, true);
       }
     } else if (e.key === 'Escape') {
+      handledSessionRef.current = editSessionRef.current;
       setActiveCell(null);
       input.blur();
     } else if (e.key === 'ArrowUp' && rowIdx > 0) {
       e.preventDefault();
-      saveEdit();
-      const row = rows[rowIdx - 1];
-      if (row) startEdit(rowIdx - 1, colName, row[colName]);
+      commitAndMove(rowIdx - 1, colName);
     } else if (e.key === 'ArrowDown' && rowIdx + 1 < rows.length) {
       e.preventDefault();
-      saveEdit();
-      const row = rows[rowIdx + 1];
-      if (row) startEdit(rowIdx + 1, colName, row[colName]);
+      commitAndMove(rowIdx + 1, colName);
     } else if (e.key === 'ArrowLeft' && atStart && colIdx > 0) {
       e.preventDefault();
-      saveEdit();
-      const prevCol = displayColumns[colIdx - 1].name;
-      const row = rows[rowIdx];
-      if (row) startEdit(rowIdx, prevCol, row[prevCol]);
+      commitAndMove(rowIdx, displayColumns[colIdx - 1].name);
     } else if (e.key === 'ArrowRight' && atEnd && colIdx < displayColumns.length - 1) {
       e.preventDefault();
-      saveEdit();
-      const nextCol = displayColumns[colIdx + 1].name;
-      const row = rows[rowIdx];
-      if (row) startEdit(rowIdx, nextCol, row[nextCol]);
+      commitAndMove(rowIdx, displayColumns[colIdx + 1].name);
     }
   };
 
   // Paste in grid
   const handleGridPaste = useCallback((e: React.ClipboardEvent) => {
-    if (!activeCell || !table || !name) return;
+    if (!canEdit || !activeCell || !table || !name) return;
 
     const text = e.clipboardData.getData('text/plain');
     if (!text) return;
@@ -457,7 +560,7 @@ export function LookupTableView() {
       return;
     }
     // Single value paste — let the browser handle it into the input
-  }, [activeCell, table, name]);
+  }, [canEdit, activeCell, table, name]);
 
   // Add row handlers
   const startAddRow = () => {
@@ -610,6 +713,7 @@ export function LookupTableView() {
   const keyField = table.primary_key || table.columns[0]?.name;
   const displayColumns = table.columns;
   const rows = rowsPage?.rows || [];
+  rowsRef.current = rows;
   const totalPages = rowsPage?.total_pages || 1;
   const total = rowsPage?.total || 0;
   const pageOffset = (page - 1) * PAGE_SIZE;
@@ -655,14 +759,16 @@ export function LookupTableView() {
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => navigate(`/rules/lookup-tables/new?update=${encodeURIComponent(table.name)}`)}
-              className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 flex items-center gap-1.5"
-            >
-              <RefreshCw className="w-[12px] h-[12px]" strokeWidth={2} />
-              Replace data
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => navigate(`/rules/lookup-tables/new?update=${encodeURIComponent(table.name)}`)}
+                className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-[12px] h-[12px]" strokeWidth={2} />
+                Replace data
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowInspector((s) => !s)}
@@ -712,13 +818,15 @@ export function LookupTableView() {
                     <p className="text-[11.5px] text-muted-foreground mb-3">
                       Keep this table in sync with a remote URL.
                     </p>
-                    <button
-                      type="button"
-                      onClick={startNewIngestion}
-                      className="h-[28px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[12px] font-semibold inline-flex items-center"
-                    >
-                      Configure ingestion
-                    </button>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        onClick={startNewIngestion}
+                        className="h-[28px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[12px] font-semibold inline-flex items-center"
+                      >
+                        Configure ingestion
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -740,32 +848,34 @@ export function LookupTableView() {
                             <p className="text-[11px] font-mono text-muted-foreground/70 italic">Not scheduled</p>
                           )}
                         </div>
-                        <div className="flex items-end gap-1.5 justify-end">
-                          <button
-                            type="button"
-                            onClick={handleTriggerIngestion}
-                            disabled={triggering}
-                            className="h-[26px] px-2 rounded-md border border-border text-[11px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-50"
-                          >
-                            {triggering ? <LoadingIcon className="w-3 h-3" strokeWidth={2} /> : <Play className="w-3 h-3" strokeWidth={2} />}
-                            Run now
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleToggleIngestion}
-                            className="h-[26px] px-2 rounded-md border border-border text-[11px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80"
-                          >
-                            {ingestion.enabled ? 'Disable' : 'Enable'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteIngestionDialog(true)}
-                            className="h-[26px] w-[26px] rounded-md border border-border text-destructive hover:bg-destructive/10 inline-flex items-center justify-center"
-                            aria-label="Remove ingestion"
-                          >
-                            <Trash2 className="w-3 h-3" strokeWidth={2} />
-                          </button>
-                        </div>
+                        {canEdit && (
+                          <div className="flex items-end gap-1.5 justify-end">
+                            <button
+                              type="button"
+                              onClick={handleTriggerIngestion}
+                              disabled={triggering}
+                              className="h-[26px] px-2 rounded-md border border-border text-[11px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              {triggering ? <LoadingIcon className="w-3 h-3" strokeWidth={2} /> : <Play className="w-3 h-3" strokeWidth={2} />}
+                              Run now
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleToggleIngestion}
+                              className="h-[26px] px-2 rounded-md border border-border text-[11px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80"
+                            >
+                              {ingestion.enabled ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteIngestionDialog(true)}
+                              className="h-[26px] w-[26px] rounded-md border border-border text-destructive hover:bg-destructive/10 inline-flex items-center justify-center"
+                              aria-label="Remove ingestion"
+                            >
+                              <Trash2 className="w-3 h-3" strokeWidth={2} />
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                     {ingestion?.last_run_error && (
@@ -777,7 +887,7 @@ export function LookupTableView() {
 
                     {/* Form */}
                     {ingestionForm && (
-                      <div className="space-y-3">
+                      <fieldset disabled={!canEdit} className="space-y-3 disabled:opacity-80">
                         <div className="space-y-1.5">
                           <Label className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">Source URL</Label>
                           <div className="flex items-center gap-2">
@@ -861,7 +971,7 @@ export function LookupTableView() {
                           />
                         </div>
 
-                        {ingestionDirty && (
+                        {canEdit && ingestionDirty && (
                           <div className="flex gap-2 pt-1">
                             <button
                               type="button"
@@ -899,7 +1009,7 @@ export function LookupTableView() {
                             </button>
                           </div>
                         )}
-                      </div>
+                      </fieldset>
                     )}
                   </div>
                 )}
@@ -951,14 +1061,16 @@ export function LookupTableView() {
           </button>
         )}
         <span className="flex-1" />
-        <button
-          type="button"
-          onClick={() => setPasteDialogOpen(true)}
-          className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1.5"
-        >
-          <ClipboardPaste className="w-3.5 h-3.5" strokeWidth={2} />
-          Paste
-        </button>
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() => setPasteDialogOpen(true)}
+            className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1.5"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" strokeWidth={2} />
+            Paste
+          </button>
+        )}
       </div>
 
       {/* Search Result */}
@@ -1033,17 +1145,24 @@ export function LookupTableView() {
                 <tr key={rowId} className="border-b border-border/40 group/row hover:bg-foreground/[0.02]">
                   {/* Row number / delete */}
                   <td className="w-10 min-w-[40px] h-[24px] px-2 py-0 bg-foreground/[0.02] border-r border-border/50 text-center text-[9.5px] text-muted-foreground select-none relative tabular-nums">
-                    <span className="group-hover/row:hidden">{rowNum}</span>
-                    <button
-                      onClick={() => confirmDelete(rowId)}
-                      className="hidden group-hover/row:flex items-center justify-center w-full text-muted-foreground hover:text-destructive transition-colors"
-                      title="Delete row"
-                    >
-                      <X className="w-3 h-3" strokeWidth={2} />
-                    </button>
+                    {canEdit ? (
+                      <>
+                        <span className="group-hover/row:hidden">{rowNum}</span>
+                        <button
+                          onClick={() => confirmDelete(rowId)}
+                          className="hidden group-hover/row:flex items-center justify-center w-full text-muted-foreground hover:text-destructive transition-colors"
+                          title="Delete row"
+                        >
+                          <X className="w-3 h-3" strokeWidth={2} />
+                        </button>
+                      </>
+                    ) : (
+                      <span>{rowNum}</span>
+                    )}
                   </td>
                   {displayColumns.map((col) => {
-                    const isActive = activeCell?.rowIdx === rowIdx && activeCell?.col === col.name;
+                    const isActive = canEdit && activeCell?.rowIdx === rowIdx && activeCell?.col === col.name;
+                    const displayVal = getCellDisplayValue(row, col.name);
                     return (
                       <td
                         key={col.name}
@@ -1052,7 +1171,7 @@ export function LookupTableView() {
                           isActive ? 'ring-2 ring-primary ring-inset bg-primary/5' : ''
                         }`}
                         onClick={() => {
-                          if (!isActive) startEdit(rowIdx, col.name, row[col.name]);
+                          if (canEdit && !isActive) startEdit(rowIdx, col.name, displayVal);
                         }}
                       >
                         {isActive ? (
@@ -1062,12 +1181,12 @@ export function LookupTableView() {
                             value={editValue}
                             onChange={(e) => setEditValue(e.target.value)}
                             onKeyDown={(e) => handleCellKeyDown(e, rowIdx, col.name)}
-                            onBlur={() => saveEdit()}
+                            onBlur={() => saveEdit(editSessionRef.current)}
                             className="w-full h-[24px] px-2.5 bg-transparent text-foreground font-mono text-[11px] outline-none"
                           />
                         ) : (
-                          <div className="px-2.5 py-[5px] h-[24px] cursor-cell truncate">
-                            <CellDisplay value={row[col.name]} />
+                          <div className={`px-2.5 py-[5px] h-[24px] truncate ${canEdit ? 'cursor-cell' : ''}`}>
+                            <CellDisplay value={displayVal} />
                           </div>
                         )}
                       </td>
@@ -1078,7 +1197,7 @@ export function LookupTableView() {
             })}
 
             {/* New row being added */}
-            {addingRow && (
+            {canEdit && addingRow && (
               <tr className="border-b border-border/40 bg-primary/5">
                 <td className="w-10 min-w-[40px] h-[24px] px-2 py-0 bg-foreground/[0.02] border-r border-border/50 text-center">
                   <button
@@ -1108,27 +1227,29 @@ export function LookupTableView() {
             )}
 
             {/* Add row button */}
-            <tr>
-              <td className="w-10 min-w-[40px] h-[26px] px-2 py-0 bg-foreground/[0.02] border-r border-border/50">
-                <button
-                  onClick={startAddRow}
-                  className="w-full h-full flex items-center justify-center text-muted-foreground hover:text-primary transition-colors"
-                  title="Add row"
-                  aria-label="Add row"
-                  data-testid="lookup-add-row"
-                  disabled={addingRow}
+            {canEdit && (
+              <tr>
+                <td className="w-10 min-w-[40px] h-[26px] px-2 py-0 bg-foreground/[0.02] border-r border-border/50">
+                  <button
+                    onClick={startAddRow}
+                    className="w-full h-full flex items-center justify-center text-muted-foreground hover:text-primary transition-colors"
+                    title="Add row"
+                    aria-label="Add row"
+                    data-testid="lookup-add-row"
+                    disabled={addingRow}
+                  >
+                    <Plus className="w-3 h-3" strokeWidth={2} />
+                  </button>
+                </td>
+                <td
+                  colSpan={displayColumns.length}
+                  className="text-[10.5px] text-muted-foreground px-2.5 py-1.5 h-[26px] cursor-pointer hover:text-foreground transition-colors"
+                  onClick={() => !addingRow && startAddRow()}
                 >
-                  <Plus className="w-3 h-3" strokeWidth={2} />
-                </button>
-              </td>
-              <td
-                colSpan={displayColumns.length}
-                className="text-[10.5px] text-muted-foreground px-2.5 py-1.5 h-[26px] cursor-pointer hover:text-foreground transition-colors"
-                onClick={() => !addingRow && startAddRow()}
-              >
-                {addingRow ? 'type values and press Enter to save' : 'click to add a row, or paste data (Ctrl+V)'}
-              </td>
-            </tr>
+                  {addingRow ? 'type values and press Enter to save' : 'click to add a row, or paste data (Ctrl+V)'}
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -1263,7 +1384,10 @@ export function LookupTableView() {
         source={source}
         total={total}
         cols={displayColumns}
-        usage={usage}
+        usage={canViewDetections ? usage : undefined}
+        canViewDetections={canViewDetections}
+        canEdit={canEdit}
+        canDelete={canDelete}
         triggering={triggering}
         onTrigger={handleTriggerIngestion}
         onDelete={() => setDeleteTableDialog(true)}
@@ -1310,6 +1434,9 @@ interface DetailInspectorProps {
   total: number;
   cols: { name: string }[];
   usage: { rule_id: string; rule_name: string }[] | null | undefined;
+  canViewDetections: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
   triggering: boolean;
   onTrigger: () => void;
   onDelete: () => void;
@@ -1338,6 +1465,9 @@ function DetailInspector({
   total,
   cols,
   usage,
+  canViewDetections,
+  canEdit,
+  canDelete,
   triggering,
   onTrigger,
   onDelete,
@@ -1356,7 +1486,7 @@ function DetailInspector({
             <span className="text-[11px] font-mono text-muted-foreground">· {SOURCE_LABELS[source]}</span>
           </div>
           <div className="text-[10.5px] font-mono text-muted-foreground/80 break-all">{sourceDetail}</div>
-          {source === 'url' && ingestion && (
+          {canEdit && source === 'url' && ingestion && (
             <button
               type="button"
               onClick={onTrigger}
@@ -1413,35 +1543,58 @@ function DetailInspector({
           </div>
         </InspectorSection>
 
-        <div className="h-px bg-border" />
+        {canViewDetections && (
+          <>
+            <div className="h-px bg-border" />
 
-        <InspectorSection label="Usage">
-          <div className="rounded-md border border-border bg-card p-2.5">
-            <div className="flex items-baseline gap-1">
-              {usage == null ? (
-                <span className="text-[20px] font-semibold text-muted-foreground/40 tabular-nums leading-none">—</span>
-              ) : (
-                <span className={`text-[20px] font-semibold tabular-nums leading-none ${usage.length === 0 ? 'text-muted-foreground/60' : 'text-foreground'}`}>
-                  {usage.length}
-                </span>
-              )}
-              <span className="text-[10.5px] font-mono text-muted-foreground">rule{usage?.length === 1 ? '' : 's'}</span>
-            </div>
-            <div className="text-[9.5px] font-mono text-muted-foreground/70 mt-0.5">reference this table</div>
-          </div>
-        </InspectorSection>
+            <InspectorSection label="Usage">
+              <div className="rounded-md border border-border bg-card p-2.5">
+                <div className="flex items-baseline gap-1">
+                  {usage == null ? (
+                    <span className="text-[20px] font-semibold text-muted-foreground/40 tabular-nums leading-none">—</span>
+                  ) : (
+                    <span className={`text-[20px] font-semibold tabular-nums leading-none ${usage.length === 0 ? 'text-muted-foreground/60' : 'text-foreground'}`}>
+                      {usage.length}
+                    </span>
+                  )}
+                  <span className="text-[10.5px] font-mono text-muted-foreground">rule{usage?.length === 1 ? '' : 's'}</span>
+                </div>
+                <div className="text-[9.5px] font-mono text-muted-foreground/70 mt-0.5">reference this table</div>
+                {usage && usage.length > 0 && (
+                  <ul className="mt-2 pt-2 border-t border-border/50 space-y-1">
+                    {usage.map((u) => (
+                      <li key={u.rule_id} className="truncate">
+                        <Link
+                          to={`/rules/${encodeURIComponent(u.rule_id)}`}
+                          className="text-[11px] font-mono text-primary hover:underline truncate block"
+                          title={u.rule_name}
+                        >
+                          {u.rule_name}
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </InspectorSection>
+          </>
+        )}
 
-        <div className="h-px bg-border" />
+        {canDelete && (
+          <>
+            <div className="h-px bg-border" />
 
-        <InspectorSection label="Danger zone">
-          <button
-            type="button"
-            onClick={onDelete}
-            className="w-full h-[26px] px-2.5 rounded-md border border-destructive/30 text-[11px] font-mono text-destructive hover:bg-destructive/10 text-left"
-          >
-            delete permanently
-          </button>
-        </InspectorSection>
+            <InspectorSection label="Danger zone">
+              <button
+                type="button"
+                onClick={onDelete}
+                className="w-full h-[26px] px-2.5 rounded-md border border-destructive/30 text-[11px] font-mono text-destructive hover:bg-destructive/10 text-left"
+              >
+                delete permanently
+              </button>
+            </InspectorSection>
+          </>
+        )}
       </div>
     </aside>
   );

@@ -1,0 +1,28 @@
+{
+  "id": "panther_gsuite_activityevent",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "GSuite ActivityEvent (Panther Analysis)",
+  "description": "Sanitized authentic GSuite.ActivityEvent JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/gsuite_activityevent_rules",
+  "samples": [
+    "{\"actor\":{\"email\":\"user-eca2c0@corp-5570.example.com\"},\"id\":{\"applicationName\":\"rules\"},\"parameters\":{\"severity\":\"HIGH\",\"triggered_actions\":null}}",
+    "{\"actor\":{\"email\":\"user-04f899@example.com\"},\"id\":{\"applicationName\":\"gmail\"},\"name\":\"download\"}",
+    "{\"actor\":{\"email\":\"user-04f899@example.com\"},\"id\":{\"applicationName\":\"drive\"},\"name\":\"download\",\"parameters\":{\"doc_title\":\"Q4 Financial Report\",\"doc_type\":\"spreadsheet\"}}",
+    "{\"actor\":{\"email\":\"user-04f899@example.com\"},\"id\":{\"applicationName\":\"gmail\"},\"name\":\"trash\"}",
+    "{\"actor\":{\"email\":\"user-04f899@example.com\"},\"id\":{\"applicationName\":\"drive\"},\"name\":\"trash\",\"parameters\":{\"doc_id\":\"1ABC123def456GHI789jkl\",\"doc_title\":\"Q4 Financial Report\",\"doc_type\":\"spreadsheet\",\"visibility\":\"shared_internally\"}}",
+    "{\"actor\":{\"email\":\"user-04f899@example.com\"},\"id\":{\"applicationName\":\"drive\"},\"name\":\"view\",\"parameters\":{\"doc_title\":\"Q4 Financial Report\",\"doc_type\":\"spreadsheet\"}}",
+    "{\"actor\":{\"callerType\":\"USER\",\"email\":\"user-eca2c0@corp-5570.example.com\"},\"id\":{\"applicationName\":\"user_accounts\"},\"kind\":\"admin#reports#activity\",\"name\":\"2sv_enroll\",\"type\":\"2sv_change\"}",
+    "{\"actor\":{\"email\":\"homer.simpson@.springfield.io\"},\"id\":{\"applicationName\":\"user_accounts\",\"customerId\":\"D12345\"},\"name\":\"2sv_enroll\",\"type\":\"2sv_change\"}"
+  ]
+}

@@ -33,8 +33,9 @@ use nanosiem_core::auth::{
 // dependency. Re-exported here so downstream `use crate::middleware::*`
 // imports continue to resolve.
 pub use nanosiem_api_lib::{
-    check_all_permissions, check_any_permission, check_permission, ensure_interactive_session,
-    ensure_permission, require_session_auth, require_session_or_self, AuthContext, AuthErrorResponse,
+    check_all_permissions, check_any_permission, check_permission, ensure_any_permission,
+    ensure_interactive_session, ensure_permission, require_session_auth, require_session_or_self,
+    AuthContext, AuthErrorResponse,
 };
 
 /// Public endpoints that don't require authentication.
@@ -49,6 +50,11 @@ const PUBLIC_ENDPOINTS: &[&str] = &[
     // NAN-5204: the nano-backup sidecar's status report. The handler gates on
     // its own NANO_BACKUP_STATUS_TOKEN bearer and 404s when none is set.
     "/api/internal/backup-status",
+    // Automated ClickHouse -> nanostore cutover backfill & rollback handoff. The
+    // handlers gate on X-Nano-Internal-Token against NANO_INTERNAL_CONTROL_TOKEN
+    // in constant time and 404 when unset; every nginx edge also 404s /api/internal/*.
+    "/api/internal/storage-migration/start",
+    "/api/internal/storage-migration/pause",
     "/health",
     // Kubernetes readiness probe (HA8, NAN-1777). Probes are unauthenticated;
     // without this the auth middleware 401s /ready before the handler's
@@ -217,6 +223,122 @@ pub struct AuthState {
     /// locked/deleted users and access tokens issued before a forced revocation.
     /// `None` in minimal setups (tests) — the gate is then skipped.
     pub user_status_resolver: Option<UserStatusResolver>,
+    /// Mythos f010 review: resolves an API key OWNER's `tenant:<id>` role
+    /// claims on `nanosiem-api` (mirroring `nanosiem-search`) so API keys run
+    /// in their owner's tenant instead of falling back to the deployment default.
+    /// `None` in minimal test setups.
+    pub owner_tenant_claims: Option<Arc<dyn ApiOwnerTenantClaimStore>>,
+}
+
+/// Boxed future returned by [`ApiOwnerTenantClaimStore`].
+pub type BoxApiTenantClaimFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'a>,
+>;
+
+/// Mythos f010 review: source of an API key owner's `tenant:<id>` role names.
+pub trait ApiOwnerTenantClaimStore: Send + Sync {
+    fn owner_tenant_roles(&self, owner: uuid::Uuid) -> BoxApiTenantClaimFuture<'_>;
+}
+
+/// PostgreSQL-backed [`ApiOwnerTenantClaimStore`] (owner -> groups -> roles).
+#[derive(Clone)]
+pub struct PgApiOwnerTenantClaims {
+    pool: sqlx::PgPool,
+}
+
+impl PgApiOwnerTenantClaims {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl ApiOwnerTenantClaimStore for PgApiOwnerTenantClaims {
+    fn owner_tenant_roles(&self, owner: uuid::Uuid) -> BoxApiTenantClaimFuture<'_> {
+        Box::pin(async move {
+            sqlx::query_scalar::<_, String>(
+                r#"
+                SELECT DISTINCT r.name
+                  FROM user_groups ug
+                  JOIN group_roles gr ON gr.group_id = ug.group_id
+                  JOIN roles r ON r.id = gr.role_id
+                 WHERE ug.user_id = $1
+                   AND lower(btrim(r.name)) LIKE 'tenant:%'
+                "#,
+            )
+            .bind(owner)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+}
+
+const INVALID_API_TENANT_ROLE: &str = "tenant:__invalid_tenant__";
+
+/// Pure tenant claim derivation for API key owners (fail-closed on conflicting
+/// or malformed `tenant:<id>` claims; `None` when the owner is unscoped).
+fn api_owner_tenant_role(owner_roles: &[String]) -> Option<String> {
+    let mut tenants: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for role in owner_roles {
+        let trimmed = role.trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
+        {
+            continue;
+        }
+        let tenant = trimmed[7..].trim();
+        let valid = !tenant.is_empty()
+            && tenant != "."
+            && tenant != ".."
+            && tenant.len() <= 64
+            && tenant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid {
+            return Some(INVALID_API_TENANT_ROLE.to_string());
+        }
+        tenants.insert(tenant.to_string());
+    }
+    match tenants.len() {
+        0 => None,
+        1 => tenants.into_iter().next().map(|t| format!("tenant:{t}")),
+        _ => Some(INVALID_API_TENANT_ROLE.to_string()),
+    }
+}
+
+/// Mythos f010 review: attach the API-key owner's `tenant:<id>` role claim,
+/// failing closed with 503 if the store errors.
+async fn attach_api_owner_tenant_claim(
+    auth_state: &AuthState,
+    owner: Option<uuid::Uuid>,
+    roles: &mut Vec<String>,
+) -> Result<(), Response> {
+    let (Some(store), Some(owner)) = (auth_state.owner_tenant_claims.as_ref(), owner) else {
+        return Ok(());
+    };
+    let owner_roles = match store.owner_tenant_roles(owner).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                owner = %owner,
+                "API key owner tenant lookup failed — failing closed (503)"
+            );
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(AuthErrorResponse {
+                    error: "tenant_scope_unavailable".to_string(),
+                    message: "Tenant authorization is temporarily unavailable".to_string(),
+                }),
+            )
+                .into_response());
+        }
+    };
+    if let Some(role) = api_owner_tenant_role(&owner_roles) {
+        roles.push(role);
+    }
+    Ok(())
 }
 
 impl AuthState {
@@ -233,6 +355,7 @@ impl AuthState {
             permission_resolver: None,
             source_scope_resolver: None,
             user_status_resolver: None,
+            owner_tenant_claims: None,
         }
     }
 
@@ -249,6 +372,7 @@ impl AuthState {
             permission_resolver: None,
             source_scope_resolver: None,
             user_status_resolver: None,
+            owner_tenant_claims: None,
         }
     }
 
@@ -264,6 +388,7 @@ impl AuthState {
             permission_resolver: None,
             source_scope_resolver: None,
             user_status_resolver: None,
+            owner_tenant_claims: None,
         }
     }
 
@@ -286,6 +411,12 @@ impl AuthState {
         self.user_status_resolver = Some(resolver);
         self
     }
+
+    /// Mythos f010 review: attach the API-key owner tenant claim resolver.
+    pub fn with_owner_tenant_claims(mut self, store: Arc<dyn ApiOwnerTenantClaimStore>) -> Self {
+        self.owner_tenant_claims = Some(store);
+        self
+    }
 }
 
 /// Resolve the caller's SOURCE-scope deny set to stamp onto `AuthContext`.
@@ -300,11 +431,15 @@ async fn resolve_source_scope(
     user_id: uuid::Uuid,
     roles: &[String],
     permissions: &[String],
+    known_generation: Option<i64>,
 ) -> Result<nanosiem_core::auth::ScopeSet, Response> {
     let Some(ref resolver) = auth_state.source_scope_resolver else {
         return Ok(nanosiem_core::auth::ScopeSet::default());
     };
-    match resolver.resolve(user_id, roles, permissions).await {
+    match resolver
+        .resolve_with_generation(user_id, roles, permissions, known_generation)
+        .await
+    {
         Ok(scope) => Ok(scope),
         Err(e) => {
             tracing::error!(
@@ -325,14 +460,17 @@ async fn resolve_source_scope(
     }
 }
 
-/// F-32: enforce that the JWT/cookie principal is still `active` and that the
-/// token was issued after any forced-revocation watermark.
+/// F-32 + CP-10: enforce that the JWT/cookie principal is still `active` and that
+/// the token was issued after any forced-revocation watermark, returning the
+/// freshly-fetched `users.authz_generation` so downstream `PermissionResolver`
+/// and `SourceScopeResolver` reuse it in 1 total PG round-trip while preserving
+/// 100% of NAN-3904 instant revocation.
 ///
 /// FAIL-CLOSED (mirrors [`resolve_source_scope`]): a resolver error returns the
 /// 503 [`Response`] the caller MUST return — the request is NEVER allowed to
 /// proceed as if the user were active. A non-active status or a pre-revocation
 /// token returns 401. When no resolver is configured (minimal `AuthState`, e.g.
-/// tests) the gate is skipped for back-compat.
+/// tests) the gate is skipped for back-compat and returns `Ok(None)`.
 ///
 /// ONLY the JWT/cookie paths call this (their `sub` is a real `users.id`). The
 /// API-key path checks the OWNER's status inside `ApiKeyService::validate_key`
@@ -342,9 +480,9 @@ async fn enforce_user_status(
     auth_state: &AuthState,
     user_id: uuid::Uuid,
     token_iat: i64,
-) -> Result<(), Response> {
+) -> Result<Option<i64>, Response> {
     let Some(ref resolver) = auth_state.user_status_resolver else {
-        return Ok(());
+        return Ok(None);
     };
     match resolver.resolve(user_id).await {
         Ok(snapshot) => {
@@ -362,7 +500,7 @@ async fn enforce_user_status(
                 )
                     .into_response());
             }
-            Ok(())
+            Ok(snapshot.authz_generation)
         }
         Err(e) => {
             tracing::error!(
@@ -459,30 +597,44 @@ pub async fn auth_middleware(
                     )
                         .into_response());
                 }
-                // F-32: reject disabled/locked/deleted users and pre-revocation
-                // tokens (fail-closed 503 on lookup error).
-                if let Err(response) =
-                    enforce_user_status(&auth_state, claims.sub, claims.iat).await
-                {
-                    return Err(response);
-                }
+                // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
+                // tokens (fail-closed 503 on lookup error) and reuse the fetched
+                // `users.authz_generation` for downstream permission & source-scope checks.
+                let authz_generation =
+                    enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
                 // Resolve permissions server-side (not stored in JWT)
                 if let Some(ref resolver) = auth_state.permission_resolver {
-                    claims.permissions = resolver.resolve_with_roles(claims.sub, &claims.roles).await;
+                    claims.permissions = resolver
+                        .resolve_with_roles_and_generation(
+                            claims.sub,
+                            &claims.roles,
+                            authz_generation,
+                        )
+                        .await;
                 }
                 // Resolve the caller's source-scope deny set (fail-closed 503).
-                let scope =
-                    match resolve_source_scope(&auth_state, claims.sub, &claims.roles, &claims.permissions)
-                        .await
-                    {
-                        Ok(scope) => scope,
-                        Err(response) => return Err(response),
-                    };
+                let scope = resolve_source_scope(
+                    &auth_state,
+                    claims.sub,
+                    &claims.roles,
+                    &claims.permissions,
+                    authz_generation,
+                )
+                .await?;
                 let mut auth_context = AuthContext::from_jwt(claims.clone());
                 auth_context.denied_sources = scope;
+                let req_tenant = auth_context
+                    .explicit_tenant_id()
+                    .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
                 request.extensions_mut().insert(auth_context);
                 request.extensions_mut().insert(claims);
-                return Ok(next.run(request).await);
+                return Ok(
+                    nanosiem_core::search::external_executor::with_gdpr_tenant(
+                        req_tenant,
+                        next.run(request),
+                    )
+                    .await,
+                );
             }
             Err(nanosiem_core::auth::TokenError::RevocationUnavailable) => {
                 return Err(revocation_unavailable_response());
@@ -503,6 +655,14 @@ pub async fn auth_middleware(
             {
                 Ok(info) => {
                     let mut auth_context = AuthContext::from_api_key(&info);
+                    // Mythos f010 review: preserve the key OWNER's `tenant:<id>` role
+                    // claim on `nanosiem-api` (fail-closed 503 on store error).
+                    attach_api_owner_tenant_claim(
+                        &auth_state,
+                        info.user_id,
+                        &mut auth_context.claims.roles,
+                    )
+                    .await?;
                     let claims = auth_context.claims.clone();
                     // NAN-2043: resolve SOURCE-scope grants against the KEY's own
                     // identity, not the key owner. `claims.sub` is the owner's
@@ -515,17 +675,27 @@ pub async fn auth_middleware(
                     // still drive the `source_scopes:view_all` positive bypass
                     // inside `resolve`. See `AuthContext::source_scope_principal`.
                     let scope_principal = auth_context.source_scope_principal();
-                    let scope =
-                        match resolve_source_scope(&auth_state, scope_principal, &claims.roles, &claims.permissions)
-                        .await
-                    {
-                            Ok(scope) => scope,
-                            Err(response) => return Err(response),
-                        };
+                    let scope = resolve_source_scope(
+                        &auth_state,
+                        scope_principal,
+                        &claims.roles,
+                        &claims.permissions,
+                        None,
+                    )
+                    .await?;
                     auth_context.denied_sources = scope;
+                    let req_tenant = auth_context
+                        .explicit_tenant_id()
+                        .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
                     request.extensions_mut().insert(auth_context);
                     request.extensions_mut().insert(claims);
-                    return Ok(next.run(request).await);
+                    return Ok(
+                        nanosiem_core::search::external_executor::with_gdpr_tenant(
+                            req_tenant,
+                            next.run(request),
+                        )
+                        .await,
+                    );
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "API key validation failed");
@@ -594,30 +764,44 @@ pub async fn auth_middleware(
                     )
                         .into_response());
                 }
-                // F-32: reject disabled/locked/deleted users and pre-revocation
-                // tokens (fail-closed 503 on lookup error).
-                if let Err(response) =
-                    enforce_user_status(&auth_state, claims.sub, claims.iat).await
-                {
-                    return Err(response);
-                }
+                // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
+                // tokens (fail-closed 503 on lookup error) and reuse the fetched
+                // `users.authz_generation` for downstream permission & source-scope checks.
+                let authz_generation =
+                    enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
                 // Resolve permissions server-side (not stored in JWT)
                 if let Some(ref resolver) = auth_state.permission_resolver {
-                    claims.permissions = resolver.resolve_with_roles(claims.sub, &claims.roles).await;
+                    claims.permissions = resolver
+                        .resolve_with_roles_and_generation(
+                            claims.sub,
+                            &claims.roles,
+                            authz_generation,
+                        )
+                        .await;
                 }
                 // Resolve the caller's source-scope deny set (fail-closed 503).
-                let scope =
-                    match resolve_source_scope(&auth_state, claims.sub, &claims.roles, &claims.permissions)
-                        .await
-                    {
-                        Ok(scope) => scope,
-                        Err(response) => return Err(response),
-                    };
+                let scope = resolve_source_scope(
+                    &auth_state,
+                    claims.sub,
+                    &claims.roles,
+                    &claims.permissions,
+                    authz_generation,
+                )
+                .await?;
                 let mut auth_context = AuthContext::from_jwt(claims.clone());
                 auth_context.denied_sources = scope;
+                let req_tenant = auth_context
+                    .explicit_tenant_id()
+                    .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
                 request.extensions_mut().insert(auth_context);
                 request.extensions_mut().insert(claims);
-                return Ok(next.run(request).await);
+                return Ok(
+                    nanosiem_core::search::external_executor::with_gdpr_tenant(
+                        req_tenant,
+                        next.run(request),
+                    )
+                    .await,
+                );
             }
             Err(nanosiem_core::auth::TokenError::RevocationUnavailable) => {
                 return Err(revocation_unavailable_response());
@@ -693,15 +877,33 @@ pub async fn optional_auth_middleware(
                 .validate_key(&api_key, ctx_ip.as_deref())
                 .await
             {
-                let auth_context = AuthContext::from_api_key(&info);
-                let claims = auth_context.claims.clone();
-                request.extensions_mut().insert(auth_context);
-                request.extensions_mut().insert(claims);
+                let mut auth_context = AuthContext::from_api_key(&info);
+                // Mythos f010 review: preserve owner's tenant claim (fail closed:
+                // if tenant lookup fails, do not attach an unscoped API-key context).
+                if attach_api_owner_tenant_claim(
+                    &auth_state,
+                    info.user_id,
+                    &mut auth_context.claims.roles,
+                )
+                .await
+                .is_ok()
+                {
+                    let claims = auth_context.claims.clone();
+                    request.extensions_mut().insert(auth_context);
+                    request.extensions_mut().insert(claims);
+                }
             }
         }
     }
 
-    next.run(request).await
+    // Bind the authenticated caller's tenant task-locally (or deployment default)
+    // so downstream SearchService / GDPR executors never drop to an unscoped scan.
+    let req_tenant = request
+        .extensions()
+        .get::<AuthContext>()
+        .and_then(|ctx| ctx.explicit_tenant_id())
+        .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
+    nanosiem_core::search::external_executor::with_gdpr_tenant(req_tenant, next.run(request)).await
 }
 
 // Authorization denials are audited centrally by the `audit_authz_failures`
@@ -787,6 +989,13 @@ mod tests {
         assert!(is_public_endpoint("/api/internal/ingest-admission"));
         assert!(!is_public_endpoint("/api/internal/ingest-admission/x"));
         assert!(!is_public_endpoint("/api/internal/backup-status/x"));
+        // Cutover backfill auto-start & rollback pause: exact paths only.
+        assert!(is_public_endpoint("/api/internal/storage-migration/start"));
+        assert!(is_public_endpoint("/api/internal/storage-migration/pause"));
+        assert!(!is_public_endpoint("/api/internal/storage-migration/start/x"));
+        assert!(!is_public_endpoint("/api/internal/storage-migration/pause/x"));
+        assert!(!is_public_endpoint("/api/internal/storage-migration/status"));
+        assert!(!is_public_endpoint("/api/admin/storage-migration/start"));
 
         assert!(!is_public_endpoint("/api/search"));
         assert!(!is_public_endpoint("/api/rules"));
@@ -798,6 +1007,125 @@ mod tests {
     // AuthContext / permission-helper tests moved with the types to
     // nanosiem-api-lib (NAN-751) — see `nanosiem-api-lib/src/auth_context.rs`
     // for the test module.
+
+    struct StubOwnerTenantClaims {
+        roles: Vec<String>,
+        fail: bool,
+    }
+
+    impl ApiOwnerTenantClaimStore for StubOwnerTenantClaims {
+        fn owner_tenant_roles(&self, _owner: uuid::Uuid) -> BoxApiTenantClaimFuture<'_> {
+            let res = if self.fail {
+                Err("pg unavailable".to_string())
+            } else {
+                Ok(self.roles.clone())
+            };
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn f010_api_middleware_attaches_owner_tenant_and_fails_closed() {
+        let owner = uuid::Uuid::now_v7();
+        let state = AuthState::from_jwt_secret("f010-api-test-secret-f010-api-test-secret")
+            .with_owner_tenant_claims(Arc::new(StubOwnerTenantClaims {
+                roles: vec!["TENANT: acme".to_string()],
+                fail: false,
+            }));
+        let mut roles = vec!["api_key".to_string()];
+        attach_api_owner_tenant_claim(&state, Some(owner), &mut roles)
+            .await
+            .unwrap();
+        assert_eq!(roles, vec!["api_key".to_string(), "tenant:acme".to_string()]);
+
+        // Conflicting/malformed claims map to unmatchable sentinel, never default.
+        assert_eq!(
+            api_owner_tenant_role(&["tenant:acme".into(), "tenant:globex".into()]).as_deref(),
+            Some(INVALID_API_TENANT_ROLE)
+        );
+        assert_eq!(
+            api_owner_tenant_role(&["tenant:../etc".into()]).as_deref(),
+            Some(INVALID_API_TENANT_ROLE)
+        );
+
+        // Store failure fails closed with 503.
+        let failing = AuthState::from_jwt_secret("f010-api-test-secret-f010-api-test-secret")
+            .with_owner_tenant_claims(Arc::new(StubOwnerTenantClaims {
+                roles: vec![],
+                fail: true,
+            }));
+        let mut roles2 = vec!["api_key".to_string()];
+        let err = attach_api_owner_tenant_claim(&failing, Some(owner), &mut roles2)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_binds_gdpr_tenant_task_locally() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use tower::ServiceExt;
+
+        let secret = "ws4-auth-middleware-tenant-test-secret-32b";
+        let state = AuthState::from_jwt_secret(secret);
+        let token_service = state.token_service.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/probe-tenant",
+                get(|| async {
+                    nanosiem_core::search::external_executor::current_gdpr_tenant()
+                        .unwrap_or_else(|| "NONE".to_string())
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+
+        let make_jwt = |roles: Vec<String>| {
+            let user_id = uuid::Uuid::now_v7();
+            token_service
+                .create_access_token_for_session(user_id, roles, uuid::Uuid::now_v7())
+                .expect("generate jwt")
+        };
+
+        // 1. Explicit tenant claim binds task-local tenant to "acme".
+        let req_acme = Request::builder()
+            .uri("/api/probe-tenant")
+            .header("authorization", format!("Bearer {}", make_jwt(vec!["tenant:acme".into()])))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req_acme).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), "acme");
+
+        // 2. Unscoped single-tenant JWT binds task-local to deployment default (never NONE).
+        let req_default = Request::builder()
+            .uri("/api/probe-tenant")
+            .header("authorization", format!("Bearer {}", make_jwt(vec!["analyst".into()])))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req_default).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id()
+        );
+
+        // 3. Malformed tenant claim fails closed to INVALID_TENANT_SENTINEL.
+        let req_bad = Request::builder()
+            .uri("/api/probe-tenant")
+            .header("authorization", format!("Bearer {}", make_jwt(vec!["tenant:../etc".into()])))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req_bad).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            nanosiem_core::auth::INVALID_TENANT_SENTINEL
+        );
+    }
 }
 
 #[cfg(test)]

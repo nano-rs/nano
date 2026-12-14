@@ -87,7 +87,7 @@ export function firstEventSteps(issuedAt: string, facts: FirstEventFacts | undef
     { key: 'issued', label: 'Token issued', state: 'done', at: issuedAt, elapsedMs: null, overTarget: false },
     {
       key: 'received',
-      label: 'First request accepted by Vector',
+      label: 'First request accepted by nanostore',
       state: receivedDone ? 'done' : 'active',
       at: facts?.receivedAt ?? null,
       elapsedMs: gap(issued, received),
@@ -117,23 +117,74 @@ export interface TroubleshootingHint {
   parserLink?: boolean;
 }
 
+const CLOUD_PULL_PROTOCOLS = new Set([
+  'aws_s3',
+  'aws_sqs',
+  'crowdstrike_fdr',
+  'gcp_pubsub',
+  'azure_event_hubs',
+  'kafka',
+]);
+
+export function isCloudPullProtocol(protocol?: string): boolean {
+  return Boolean(protocol && CLOUD_PULL_PROTOCOLS.has(protocol));
+}
+
+export interface TroubleshootingHintOptions {
+  /** True for transports without an HTTP ingest token (Syslog, Vector native mTLS, Cloud pull). */
+  tokenless?: boolean;
+  /** Optional wizard transport protocol (`hec` | `nano_https` | `otlp_http` | `syslog` | `vector_native` | pull driver). */
+  protocol?: string;
+}
+
 /** Hints from what has (not) arrived `waitedMs` after issuance. */
-export function troubleshootingHints(facts: FirstEventFacts | undefined, waitedMs: number): TroubleshootingHint[] {
+export function troubleshootingHints(
+  facts: FirstEventFacts | undefined,
+  waitedMs: number,
+  options?: TroubleshootingHintOptions,
+): TroubleshootingHint[] {
   const hints: TroubleshootingHint[] = [];
   if (!facts) return hints;
   if (facts.state === 'waiting' && waitedMs > 60_000) {
-    hints.push({
-      id: 'nothing-yet',
-      tone: 'info',
-      title: 'Nothing has arrived with this token yet',
-      detail: 'Check the sender points at the endpoint above and sends the header exactly as shown (HEC uses "Authorization: Splunk <token>", HTTP and OTLP use "Bearer"). A 401 means the token is wrong or revoked.',
-    });
+    if (isCloudPullProtocol(options?.protocol)) {
+      hints.push({
+        id: 'nothing-yet',
+        tone: 'info',
+        title: 'No pulled events have arrived yet',
+        detail:
+          'Check that the cloud queue, topic, or subscription has unread messages and that nano-connector-runner is running with valid cloud credentials. You can also click "Peek & auto-parse" to pull samples non-destructively right now.',
+      });
+    } else if (options?.protocol === 'vector_native') {
+      hints.push({
+        id: 'nothing-yet',
+        tone: 'info',
+        title: 'Nothing has arrived on the Vector native listener yet',
+        detail:
+          'Confirm you minted client mTLS certs on the nano host (`./scripts/nano vector-client-cert`), copied ca.crt / client.crt / client.key to the sender, and that port 6000 is reachable with metadata.log_source set to this source slug.',
+      });
+    } else if (options?.protocol === 'syslog' || options?.tokenless) {
+      hints.push({
+        id: 'nothing-yet',
+        tone: 'info',
+        title: 'Nothing has arrived from this sender yet',
+        detail:
+          'Check that your forwarder can reach nano’s listener (syslog TCP 514 / TLS 6514; local dev UDP 15514 / TCP 15515) and that events match this source’s route key. No HTTP ingest token is used for this transport.',
+      });
+    } else {
+      hints.push({
+        id: 'nothing-yet',
+        tone: 'info',
+        title: 'Nothing has arrived with this token yet',
+        detail:
+          'Check the sender points at the endpoint above and sends the header exactly as shown (HEC uses "Authorization: Splunk <token>", HTTP and OTLP use "Bearer"). A 401 means the token is wrong or revoked.',
+      });
+    }
   }
   if (facts.state === 'received' && waitedMs > SEARCHABLE_TARGET_MS) {
     hints.push({
       id: 'accepted-not-searchable',
       tone: 'warning',
-      title: 'Vector accepted requests but no event is searchable yet',
+      title: 'nanostore ingest accepted requests but no event is searchable yet',
       detail: 'The requests carried no events, or the events failed to write. HEC needs an "event" field; HTTP JSON needs a JSON object, array or NDJSON body.',
     });
   }

@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useTestLogSourceVrl, useTestLogSourceVrlLive } from '@/hooks/use-api';
+import { useAuth } from '@/contexts/AuthContext';
 import { runParserTests } from '@/lib/parser-test-pool';
 import { useToast } from '@/hooks/use-toast';
 import { extractFields } from './TestResultRow';
@@ -104,9 +105,9 @@ function FieldGrid({
 
     let valueBg = '';
     let valueColor = 'text-foreground';
-    if (isNew) { valueBg = 'bg-green-500/10'; valueColor = 'text-green-400'; }
-    else if (isRemoved) { valueBg = 'bg-red-500/10'; valueColor = 'text-red-400'; }
-    else if (isChanged) { valueBg = 'bg-yellow-500/10'; valueColor = 'text-yellow-400'; }
+    if (isNew) { valueBg = 'bg-green-500/10'; valueColor = 'text-green-700 dark:text-green-400'; }
+    else if (isRemoved) { valueBg = 'bg-red-500/10'; valueColor = 'text-red-600 dark:text-red-400'; }
+    else if (isChanged) { valueBg = 'bg-yellow-500/10'; valueColor = 'text-amber-700 dark:text-yellow-400'; }
 
     return (
       <div key={key} className={`flex items-baseline gap-2 px-3 py-1 rounded ${valueBg}`}>
@@ -190,9 +191,9 @@ function EventRowHeader({
       onClick={onToggle}
     >
       {result.success ? (
-        <CircleCheck className="w-3.5 h-3.5 text-green-400 shrink-0" />
+        <CircleCheck className="w-3.5 h-3.5 text-green-700 dark:text-green-400 shrink-0" />
       ) : (
-        <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+        <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
       )}
 
       <div className="flex items-center gap-1.5 flex-1 min-w-0 overflow-hidden">
@@ -207,7 +208,7 @@ function EventRowHeader({
           </span>
         ))}
         {previewEntries.length === 0 && result.error && (
-          <span className="text-red-400 text-[10px] truncate" title={result.error}>
+          <span className="text-red-600 dark:text-red-400 text-[10px] truncate" title={result.error}>
             {result.error}
           </span>
         )}
@@ -237,6 +238,8 @@ interface PasteResult {
 
 export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensionVrl, logSourceId }: ParserTestLabProps) {
   const { toast } = useToast();
+  const { hasPermission } = useAuth();
+  const canSearch = hasPermission('search:execute');
   const { mutate: testVrl, loading: testLoading } = useTestLogSourceVrl();
   const { mutate: testVrlLive, loading: liveLoading } = useTestLogSourceVrlLive();
 
@@ -289,6 +292,14 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
   };
 
   const handleLiveTest = async () => {
+    if (!canSearch) {
+      toast({
+        title: 'Permission required',
+        description: 'You need search:execute to fetch live ingested events.',
+        variant: 'destructive',
+      });
+      return;
+    }
     try {
       const results = await testVrlLive({
         vrlCode,
@@ -329,7 +340,7 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
           <span className="text-[11.5px] font-medium text-foreground"><Term id="test-lab">Test Lab</Term></span>
           {liveResults && (
             <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground">
-              <span className="text-green-400">{livePassed}</span>
+              <span className="text-green-700 dark:text-green-400">{livePassed}</span>
               <span>/</span>
               <span>{liveResults.length}</span>
               {liveFailed > 0 && (
@@ -345,11 +356,13 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
             size="sm"
             variant="outline"
             onClick={handleLiveTest}
-            disabled={liveLoading || !!extensionVrl}
+            disabled={!canSearch || liveLoading || !!extensionVrl}
             title={
-              extensionVrl
-                ? 'Live test is not supported for parser extensions; use paste mode'
-                : undefined
+              !canSearch
+                ? 'Requires search:execute permission to fetch live events'
+                : extensionVrl
+                  ? 'Live test is not supported for parser extensions; use paste mode'
+                  : undefined
             }
             className="h-7 text-[11.5px] rounded-md border-border gap-1"
           >
@@ -360,7 +373,7 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
             )}
             {liveLoading ? 'Fetching...' : 'Fetch Events'}
           </Button>
-          <Select value={liveLimit} onValueChange={setLiveLimit} disabled={!!extensionVrl}>
+          <Select value={liveLimit} onValueChange={setLiveLimit} disabled={!canSearch || !!extensionVrl}>
             <SelectTrigger className="w-16 h-7 text-[11.5px] rounded-md border-border">
               <SelectValue />
             </SelectTrigger>
@@ -443,9 +456,9 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
               >
                 <div className="flex items-center gap-2 px-3 py-2">
                   {r.success ? (
-                    <CircleCheck className="w-3.5 h-3.5 text-green-400 shrink-0" />
+                    <CircleCheck className="w-3.5 h-3.5 text-green-700 dark:text-green-400 shrink-0" />
                   ) : (
-                    <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                    <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
                   )}
                   <span className="font-mono text-[10.5px] text-muted-foreground">
                     Event {idx + 1}
@@ -486,11 +499,11 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
           </span>
           {pasteResults && pasteResults.length > 0 && (
             <span className="font-mono text-[10px] text-muted-foreground/80" data-testid="parser-test-summary" data-passed={pastePassed} data-total={pasteResults.length}>
-              <span className="text-green-400">{pastePassed}</span>
+              <span className="text-green-700 dark:text-green-400">{pastePassed}</span>
               <span className="text-muted-foreground/60"> / </span>
               <span>{pasteResults.length}</span>
               {pasteFailed > 0 && (
-                <span className="text-red-400"> · {pasteFailed} failed</span>
+                <span className="text-red-600 dark:text-red-400"> · {pasteFailed} failed</span>
               )}
             </span>
           )}

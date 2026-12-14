@@ -1,0 +1,26 @@
+{
+  "id": "sap_gateway",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "SAP Gateway",
+  "description": "Google SecOps [SAP_GATEWAY] (SYSLOG,SYSLOG+KV) — SAP NetWeaver RFC Gateway security syslog key-value reginfo/secinfo ACL logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    2004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 19 14:05:10 sap-s4p-01.corp.internal SAP_GATEWAY: timestamp=\"2026-11-19T14:05:10Z\" sysid=\"S4P\" client=\"100\" event_type=\"RFC_ACCESS_DENIED\" severity=\"HIGH\" src_ip=\"10.22.9.51\" src_host=\"wks-dev-51.corp.internal\" dst_host=\"sap-s4p-01.corp.internal\" dst_port=\"3300\" user=\"EXT_RFC_01\" tp_name=\"os_cmd_exec\" action=\"REJECTED\" rule=\"secinfo_default_deny\" msg=\"External program start rejected by secinfo rule\"",
+    "<134>Nov 19 14:13:28 sap-s4p-01.corp.internal SAP_GATEWAY: timestamp=\"2026-11-19T14:13:28Z\" sysid=\"S4P\" client=\"100\" event_type=\"REG_SERVER_DENIED\" severity=\"CRITICAL\" src_ip=\"10.20.8.88\" src_host=\"wks-eng-88.corp.internal\" dst_host=\"sap-s4p-01.corp.internal\" dst_port=\"3300\" user=\"UNKNOWN\" tp_name=\"RFCSERVER_ROGUE\" action=\"REJECTED\" rule=\"reginfo_strict\" msg=\"Unauthorized external RFC server registration blocked\"",
+    "<134>Nov 19 14:21:55 sap-s4p-01.corp.internal SAP_GATEWAY: timestamp=\"2026-11-19T14:21:55Z\" sysid=\"S4P\" client=\"100\" event_type=\"RFC_CALL_ALLOWED\" severity=\"INFO\" src_ip=\"10.35.4.12\" src_host=\"sap-bw-01.corp.internal\" dst_host=\"sap-s4p-01.corp.internal\" dst_port=\"3300\" user=\"SVC_BW_RFC\" tp_name=\"RFC_READ_TABLE\" action=\"ALLOWED\" rule=\"secinfo_bw_allow\" msg=\"Authorized RFC table read from SAP BW extractor\"",
+    "<134>Nov 19 14:30:19 sap-s4p-01.corp.internal SAP_GATEWAY: timestamp=\"2026-11-19T14:30:19Z\" sysid=\"S4P\" client=\"100\" event_type=\"GW_CONN_OPEN\" severity=\"INFO\" src_ip=\"10.35.1.15\" src_host=\"sap-s4p-app02.corp.internal\" dst_host=\"sap-s4p-01.corp.internal\" dst_port=\"3300\" user=\"SAPSYS\" tp_name=\"sapxpg\" action=\"ALLOWED\" rule=\"internal_trusted\" msg=\"Internal gateway connection opened between application servers\"",
+    "<134>Nov 19 14:38:44 sap-s4p-01.corp.internal SAP_GATEWAY: timestamp=\"2026-11-19T14:38:44Z\" sysid=\"S4P\" client=\"100\" event_type=\"RFC_ACCESS_DENIED\" severity=\"HIGH\" src_ip=\"198.51.100.144\" src_host=\"ext-host.example\" dst_host=\"sap-s4p-01.corp.internal\" dst_port=\"3300\" user=\"ANONYMOUS\" tp_name=\"gwrd_cmd\" action=\"REJECTED\" rule=\"gw_acl_block\" msg=\"Blocked external host attempting SAP Gateway port 3300 access\"",
+    "<134>Nov 19 14:47:12 sap-s4p-01.corp.internal SAP_GATEWAY: timestamp=\"2026-11-19T14:47:12Z\" sysid=\"S4P\" client=\"100\" event_type=\"GW_ADMIN_RELOAD\" severity=\"NOTICE\" src_ip=\"10.10.2.15\" src_host=\"mgmt-jump-01.corp.internal\" dst_host=\"sap-s4p-01.corp.internal\" dst_port=\"3300\" user=\"BASIS_ADM\" tp_name=\"SMGW\" action=\"ALLOWED\" rule=\"admin_policy\" msg=\"Reloaded secinfo and reginfo gateway ACL files\"",
+    "<134>Nov 19 14:55:39 sap-s4p-01.corp.internal SAP_GATEWAY: timestamp=\"2026-11-19T14:55:39Z\" sysid=\"S4P\" client=\"100\" event_type=\"RFC_TIMEOUT\" severity=\"WARNING\" src_ip=\"10.35.3.21\" src_host=\"sap-po-01.corp.internal\" dst_host=\"sap-s4p-01.corp.internal\" dst_port=\"3300\" user=\"SVC_PI_RFC\" tp_name=\"BAPI_ACC_DOC_POST\" action=\"FAILED\" rule=\"gw_timeout\" msg=\"RFC gateway connection timed out waiting for worker process\""
+  ]
+}

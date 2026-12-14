@@ -1,0 +1,209 @@
+# =============================================================================
+# Nano SIEM - 2-Container Zero-Credential CLI Harness Worker Compose Overlay
+# =============================================================================
+# Additive Docker Compose overlay deploying the real 2-container gVisor (`runsc`)
+# enclave split plus its dedicated Envoy L4 TLS SNI-allowlist egress proxy:
+#   1. `agent-worker-supervisor` (UID 999:999, `nano-internal` ONLY):
+#      - Holds read-only secret mounts (`bridge_token` via Docker secret file,
+#        `agent-auth`, `agent-api-keys`) and `NANO_API_URL`.
+#      - Serves the internal OpenAI-compatible bridge (`:8090`) and optional
+#        autonomous hunt runner loop (set `NANO_RUNNER_ID` +
+#        `NANO_AGENT_WORKER_RUNNER_TOKEN`, or mount read-only secret files at
+#        `/var/run/nano-worker-secrets/{runner_id,runner_token}` which take
+#        precedence over env vars).
+#      - Creates `0750` `/var/run/nano-worker/ctrl` (owned by `999:999`) and
+#        binds BOTH `/var/run/nano-worker/ctrl/exec.sock` (`0660`, `SO_PEERCRED`
+#        UID 1000, single-client pinned) and per-sweep `ctrl/shim-<id>.sock` (`0660`).
+#      - NEVER spawns CLI binaries in-process.
+#   2. `agent-worker-cli` (UID 1000:999, `agent-egress` ONLY):
+#      - Runs `nano-agent-worker exec-daemon --connect /var/run/nano-worker/ctrl/exec.sock`
+#        directly as PID 1 (exec-form ENTRYPOINT, zero wrapper shell) and reaps
+#        every other process in its PID namespace after every task.
+#      - ZERO network connectivity to `nano-api` or any SIEM datastore.
+#      - ZERO secret mounts, ZERO token env vars, ZERO `NANO_API_URL`.
+#      - Shares ONLY `worker-run` (`/var/run/nano-worker`) and `workbenches`
+#        (`/var/lib/nano-worker/workbenches`) volumes with `supervisor`.
+#   3. `agent-sni-proxy` (Envoy v3 on `agent-egress` + `agent-wan`):
+#      - Holds Docker DNS aliases for the 5 allowlisted vendor domains ONLY on
+#        `agent-egress` (`internal: true`).
+#      - Resolves real public upstream IPs over `agent-wan` (NO vendor aliases)
+#        using explicit c-ares resolvers (`1.1.1.1` / `8.8.8.8`), eliminating
+#        Docker embedded DNS self-loops completely!
+#
+# Usage (layered over your base stack; `NANO_AGENT_WORKER_BRIDGE_TOKEN` REQUIRED):
+#   export NANO_AGENT_WORKER_BRIDGE_TOKEN="$(openssl rand -hex 24)"
+#   docker compose \
+#     -f docker-compose.opensource.yml \
+#     -f deploy/compose/docker-compose.agent-worker.yml \
+#     up -d
+# =============================================================================
+
+services:
+  agent-sni-proxy:
+    image: ${NANO_AGENT_SNI_PROXY_IMAGE:-envoyproxy/envoy:v1.33.0}
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - "-c"
+      - "/etc/envoy/envoy.yaml"
+      - "--log-level"
+      - "warn"
+    volumes:
+      - ../docker/agent-sni-proxy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    networks:
+      agent-egress:
+        aliases:
+          - api.anthropic.com
+          - claude.ai
+          - api.openai.com
+          - chatgpt.com
+          - generativelanguage.googleapis.com
+      agent-wan: {}
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_AGENT_SNI_PROXY_MEM_LIMIT:-256M}
+          cpus: "${NANO_AGENT_SNI_PROXY_CPU_LIMIT:-0.5}"
+
+  # 1. Credential-holding supervisor (UID 999:999, `nano-internal` ONLY, zero internet).
+  agent-worker-supervisor:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-agent-worker:${NANO_VERSION:-latest}
+    runtime: ${NANO_AGENT_SANDBOX_RUNTIME:-runsc}
+    restart: unless-stopped
+    user: "999:999"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["serve"]
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      NANO_AGENT_REQUIRE_SANDBOX: "true"
+      NANO_AGENT_BRIDGE_LISTEN: "0.0.0.0:8090"
+      NANO_CLI_EXEC_SOCKET: "/var/run/nano-worker/ctrl/exec.sock"
+      NANO_API_URL: "${NANO_AGENT_API_URL:-http://nano-api:3000}"
+      # Optional autonomous hunt runner loop credentials (leave empty for bridge-only mode;
+      # mounted secret files at /var/run/nano-worker-secrets/{runner_id,runner_token} take precedence).
+      NANO_RUNNER_ID: "${NANO_RUNNER_ID:-}"
+      NANO_AGENT_WORKER_RUNNER_TOKEN: "${NANO_AGENT_WORKER_RUNNER_TOKEN:-}"
+      NANO_AGENT_ENGINE_ORDER: "${NANO_AGENT_ENGINE_ORDER:-claude,codex,agy}"
+      NANO_AGENT_DEFAULT_MODEL: "${NANO_AGENT_DEFAULT_MODEL:-claude/sonnet}"
+      NANO_AGENT_PROBE_INTERVAL_SECS: "${NANO_AGENT_PROBE_INTERVAL_SECS:-900}"
+      NANO_WORKER_AUTH_DIR: "/var/run/nano-agent-auth"
+      NANO_WORKER_API_KEYS_DIR: "/var/run/nano-agent-api-keys"
+      NANO_WORKER_SECRETS_DIR: "/var/run/nano-worker-secrets"
+      NANO_WORKER_RUN_DIR: "/var/run/nano-worker"
+      NANO_WORKER_WORKBENCH_DIR: "/var/lib/nano-worker/workbenches"
+    secrets:
+      - source: agent_worker_bridge_token
+        target: /var/run/nano-worker-secrets/bridge_token
+        uid: "999"
+        gid: "999"
+        mode: 0400
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    volumes:
+      - ${NANO_AGENT_AUTH_DIR:-./agent-auth}:/var/run/nano-agent-auth:ro
+      - ${NANO_AGENT_API_KEYS_DIR:-./agent-api-keys}:/var/run/nano-agent-api-keys:ro
+      - worker-run:/var/run/nano-worker
+      - workbenches:/var/lib/nano-worker/workbenches
+    networks:
+      - nano-internal
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/nano-agent-worker", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_AGENT_SUPERVISOR_MEM_LIMIT:-1G}
+          cpus: "${NANO_AGENT_SUPERVISOR_CPU_LIMIT:-1}"
+
+  # 2. Zero-credential isolated CLI runner (UID 1000:999, `agent-egress` ONLY).
+  #    Runs `exec-daemon` directly as PID 1 (no wrapper shell) and connects outbound to
+  #    supervisor's `0750` `ctrl/exec.sock`. ZERO connectivity to `nano-api`, ZERO secret
+  #    mounts, ZERO token env vars.
+  agent-worker-cli:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-agent-worker:${NANO_VERSION:-latest}
+    runtime: ${NANO_AGENT_SANDBOX_RUNTIME:-runsc}
+    restart: unless-stopped
+    user: "1000:999"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["exec-daemon", "--connect", "/var/run/nano-worker/ctrl/exec.sock"]
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      NANO_AGENT_REQUIRE_SANDBOX: "true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    volumes:
+      - worker-run:/var/run/nano-worker:ro
+      - workbenches:/var/lib/nano-worker/workbenches
+    networks:
+      - agent-egress
+    depends_on:
+      agent-sni-proxy:
+        condition: service_started
+      agent-worker-supervisor:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /var/run/nano-worker/ctrl/exec.sock"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: ${NANO_AGENT_WORKER_MEM_LIMIT:-2G}
+          cpus: "${NANO_AGENT_WORKER_CPU_LIMIT:-2}"
+          pids: 128
+
+  # Auto-wire nano-api to the internal enclave supervisor bridge on `nano-internal`.
+  # `NANO_AGENT_WORKER_URL` is natively origin-allowlisted by `ai_providers.rs`
+  # without disabling global SSRF protection for arbitrary private URLs!
+  nano-api:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-api:${NANO_VERSION:-latest}
+    environment:
+      NANO_AGENT_WORKER_URL: "http://agent-worker-supervisor:8090/v1"
+      NANO_AGENT_WORKER_BRIDGE_TOKEN: "${NANO_AGENT_WORKER_BRIDGE_TOKEN:?NANO_AGENT_WORKER_BRIDGE_TOKEN must be set}"
+    networks:
+      - default
+      - nano-internal
+
+secrets:
+  agent_worker_bridge_token:
+    environment: NANO_AGENT_WORKER_BRIDGE_TOKEN
+
+volumes:
+  worker-run: {}
+  workbenches: {}
+
+networks:
+  # Isolated internal link between `nano-api` and `agent-worker-supervisor` ONLY.
+  nano-internal:
+    driver: bridge
+    internal: true
+  # Isolated egress link between `agent-worker-cli` and `agent-sni-proxy` ONLY.
+  agent-egress:
+    driver: bridge
+    internal: true
+  # External WAN egress network attached ONLY to `agent-sni-proxy` (NO vendor aliases).
+  agent-wan:
+    driver: bridge

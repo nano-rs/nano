@@ -1,0 +1,23 @@
+{
+  "id": "secureauth_sso_xml",
+  "category": "gsec_xml_syslog_xml",
+  "vendor": "SecureAuth",
+  "description": "Google SecOps [SECUREAUTH_SSO] (XML) — SecureAuth IdP SSO and MFA AuditEvent XML logs",
+  "expected_format": "xml",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<AuditEvent><Timestamp>2026-11-28T14:22:01.512Z</Timestamp><EventID>20010</EventID><Realm>SecureAuth12</Realm><Appliance>idp-01.corp.example.com</Appliance><UserID>alice@example.com</UserID><SourceIP>198.51.100.42</SourceIP><AuthMethod>FIDO2_WebAuthn</AuthMethod><Result>Success</Result><Message>User authenticated successfully via 2FA</Message><TargetApp>https://sso.example.com/saml/sp</TargetApp><SessionID>sa-sess-99012a</SessionID></AuditEvent>",
+    "<AuditEvent><Timestamp>2026-11-28T14:22:07.204Z</Timestamp><EventID>20020</EventID><Realm>SecureAuth12</Realm><Appliance>idp-01.corp.example.com</Appliance><UserID>bob@example.com</UserID><SourceIP>203.0.113.77</SourceIP><AuthMethod>Password</AuthMethod><Result>Failure</Result><Message>Invalid password supplied during primary authentication</Message><TargetApp>https://vpn.example.com</TargetApp><SessionID>sa-sess-99012b</SessionID></AuditEvent>",
+    "<AuditEvent><Timestamp>2026-11-28T14:22:13.889Z</Timestamp><EventID>20040</EventID><Realm>SecureAuth15</Realm><Appliance>idp-02.corp.example.com</Appliance><UserID>carol@example.com</UserID><SourceIP>198.51.100.18</SourceIP><AuthMethod>PushToAccept</AuthMethod><Result>Success</Result><Message>SAML 2.0 assertion issued to service provider</Message><TargetApp>https://workday.example.com</TargetApp><SessionID>sa-sess-99012c</SessionID></AuditEvent>",
+    "<AuditEvent><Timestamp>2026-11-28T14:22:19.140Z</Timestamp><EventID>20050</EventID><Realm>SecureAuth12</Realm><Appliance>idp-01.corp.example.com</Appliance><UserID>dave@example.com</UserID><SourceIP>192.0.2.88</SourceIP><AuthMethod>PushToAccept</AuthMethod><Result>Denied</Result><Message>User explicitly rejected MFA push notification</Message><TargetApp>https://portal.example.com</TargetApp><SessionID>sa-sess-99012d</SessionID></AuditEvent>",
+    "<AuditEvent><Timestamp>2026-11-28T14:22:25.631Z</Timestamp><EventID>20030</EventID><Realm>SecureAuth12</Realm><Appliance>idp-01.corp.example.com</Appliance><UserID>eve@example.com</UserID><SourceIP>203.0.113.199</SourceIP><AuthMethod>Password</AuthMethod><Result>Locked</Result><Message>Account locked after 5 consecutive authentication failures</Message><TargetApp>https://sso.example.com</TargetApp><SessionID>sa-sess-99012e</SessionID></AuditEvent>",
+    "<AuditEvent><Timestamp>2026-11-28T14:22:31.902Z</Timestamp><EventID>20060</EventID><Realm>SecureAuth18</Realm><Appliance>idp-02.corp.example.com</Appliance><UserID>frank@example.com</UserID><SourceIP>198.51.100.99</SourceIP><AuthMethod>RiskEngine</AuthMethod><Result>Blocked</Result><Message>Impossible travel geo-velocity threshold exceeded</Message><TargetApp>https://mail.example.com</TargetApp><SessionID>sa-sess-99012f</SessionID></AuditEvent>",
+    "<AuditEvent><Timestamp>2026-11-28T14:22:38.445Z</Timestamp><EventID>20070</EventID><Realm>SecureAuth20</Realm><Appliance>idp-02.corp.example.com</Appliance><UserID>grace@example.com</UserID><SourceIP>10.20.1.32</SourceIP><AuthMethod>TOTP</AuthMethod><Result>Success</Result><Message>Self-service password reset completed</Message><TargetApp>https://account.example.com</TargetApp><SessionID>sa-sess-990130</SessionID></AuditEvent>"
+  ]
+}

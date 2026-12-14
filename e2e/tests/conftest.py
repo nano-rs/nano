@@ -56,6 +56,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         reason="--target existing runs only scenarios marked existing_target (the rest assume a throwaway stack)"
     )
     ocsf = schema.is_ocsf()
+    raw_backend = (os.environ.get("E2E_BACKEND") or "clickhouse").strip().lower()
+    is_spool = raw_backend in ("spool", "nanostore") or (
+        bool(os.environ.get("E2E_RUN_ID")) and not os.environ.get("CLICKHOUSE_URL")
+    )
     for item in items:
         if existing and not item.get_closest_marker("existing_target"):
             item.add_marker(not_existing)
@@ -68,6 +72,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             why = udm.args[0] if udm.args else "UDM-shaped scenario"
             reason = f"udm_only: {why}; stack is {schema.profile()}, run with NANO_SCHEMA_PROFILE=udm"
             item.add_marker(pytest.mark.skip(reason=reason))
+        ch_only = item.get_closest_marker("clickhouse_only")
+        if is_spool and ch_only:
+            why = ch_only.args[0] if ch_only.args else "requires ClickHouse HTTP / ClickHouse-only tables"
+            item.add_marker(
+                pytest.mark.skip(reason=f"clickhouse_only: {why}; stack runs --backend spool (no ClickHouse)")
+            )
 
 
 def _sentry_current_test(nodeid: str) -> None:
@@ -219,7 +229,7 @@ def token_source(
             def probe() -> list:
                 n["i"] += 1
                 ingest.hec(stack.hec_url, tok, {"message": f"token-settle {rk} {n['i']}"})
-                return nano.rows(f'source_type={rk} "token-settle"', limit=5, minutes_back=15)
+                return nano.rows(f'metadata.log_source={rk} "token-settle"', limit=5, minutes_back=15)
 
             eventually(
                 probe,
@@ -327,6 +337,7 @@ OCSF_AUTH_PARSER = """
 .type_uid = 300201
 .severity_id = 1
 .actor.user.name = del(.user)
+.user.name = .actor.user.name
 .src_endpoint.ip = del(.ip)
 .device.hostname = del(.host)
 .metadata.log_source = "{lane}"

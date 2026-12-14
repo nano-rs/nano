@@ -1,0 +1,25 @@
+{
+  "id": "teradata_db",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Teradata DB",
+  "description": "Google SecOps [TERADATA_DB] (SYSLOGgcert) — Teradata Database audit and DBQL syslog logon, privilege grant, and query records",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 19 20:05:11 td-prod01.corp.internal Teradata[4412]: 2026-11-19T20:05:11Z Node=td-prod01 Event=LOGON_SUCCESS UserName=ETL_SVC_01 LogonSource=\"TCP 10.32.5.41 51822\" SessionNo=88412 DatabaseName=EDW_CORE StatementType=\"SELECT\" TableName=\"EDW_CORE.CUSTOMER_DIM\" ReturnCode=0 Message=\"User ETL_SVC_01 logged on and queried EDW_CORE.CUSTOMER_DIM\"",
+    "<134>Nov 19 20:13:29 td-prod01.corp.internal Teradata[4412]: 2026-11-19T20:13:29Z Node=td-prod01 Event=LOGON_FAILURE UserName=FIN_ADMIN LogonSource=\"TCP 198.51.100.141 54910\" SessionNo=0 DatabaseName=DBC StatementType=\"LOGON\" TableName=\"DBC.SessionInfo\" ReturnCode=8017 Message=\"The UserId, Password or Account is invalid for FIN_ADMIN\"",
+    "<134>Nov 19 20:22:04 td-prod01.corp.internal Teradata[4412]: 2026-11-19T20:22:04Z Node=td-prod01 Event=GRANT_PRIVILEGE UserName=DBC LogonSource=\"TCP 10.10.2.15 49102\" SessionNo=88425 DatabaseName=EDW_FIN StatementType=\"GRANT\" TableName=\"EDW_FIN.REVENUE_FACT\" ReturnCode=0 Message=\"GRANT SELECT ON EDW_FIN.REVENUE_FACT TO BI_ANALYST04\"",
+    "<134>Nov 19 20:30:41 td-prod01.corp.internal Teradata[4412]: 2026-11-19T20:30:41Z Node=td-prod01 Event=QUERY_EXEC UserName=BI_ANALYST04 LogonSource=\"TCP 10.24.2.44 53104\" SessionNo=88431 DatabaseName=EDW_FIN StatementType=\"SELECT\" TableName=\"EDW_FIN.REVENUE_FACT\" ReturnCode=0 Message=\"Exported 48200 rows from EDW_FIN.REVENUE_FACT via FastExport\"",
+    "<134>Nov 19 20:39:18 td-prod01.corp.internal Teradata[4412]: 2026-11-19T20:39:18Z Node=td-prod01 Event=DDL_EXEC UserName=TD_DBA01 LogonSource=\"TCP 10.10.2.18 50214\" SessionNo=88440 DatabaseName=DBC StatementType=\"CREATE USER\" TableName=\"DBC.Users\" ReturnCode=0 Message=\"CREATE USER SVC_ML_RO FROM SYSDBA AS PERM=0\"",
+    "<134>Nov 19 20:47:55 td-prod01.corp.internal Teradata[4412]: 2026-11-19T20:47:55Z Node=td-prod01 Event=ACCESS_DENIED UserName=DEV_USER09 LogonSource=\"TCP 10.20.8.71 58210\" SessionNo=88448 DatabaseName=EDW_HR StatementType=\"DELETE\" TableName=\"EDW_HR.PAYROLL_HISTORY\" ReturnCode=3523 Message=\"The user does not have DELETE access to EDW_HR.PAYROLL_HISTORY\"",
+    "<134>Nov 19 20:56:32 td-prod01.corp.internal Teradata[4412]: 2026-11-19T20:56:32Z Node=td-prod01 Event=AUDIT_POLICY UserName=SECADMIN LogonSource=\"TCP 10.10.2.15 49218\" SessionNo=88455 DatabaseName=DBC StatementType=\"BEGIN LOGGING\" TableName=\"DBC.AccLogRules\" ReturnCode=0 Message=\"BEGIN LOGGING WITH TEXT ON ALL BY DBC ON TABLE EDW_HR.PAYROLL_HISTORY\""
+  ]
+}

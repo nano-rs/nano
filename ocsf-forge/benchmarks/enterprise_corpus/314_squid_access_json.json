@@ -1,0 +1,22 @@
+{
+  "id": "squid_access_json",
+  "category": "proxies_swg_waf",
+  "vendor": "Squid Access JSON",
+  "description": "Enterprise proxies swg waf telemetry (JSON) for Squid Access JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-28T14:22:01.123Z\", \"elapsed\": 142, \"client_ip\": \"10.20.1.15\", \"client_port\": 51422, \"code_status\": \"TCP_MISS/200\", \"status_code\": 200, \"bytes\": 4821, \"method\": \"GET\", \"url\": \"https://api.example.com/v1/users?active=true\", \"user\": \"alice\", \"hierarchy\": \"HIER_DIRECT/198.51.100.44\", \"dest_ip\": \"198.51.100.44\", \"dest_port\": 443, \"mime_type\": \"application/json\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:05.234Z\", \"elapsed\": 12, \"client_ip\": \"10.20.1.16\", \"client_port\": 51499, \"code_status\": \"TCP_DENIED/403\", \"status_code\": 403, \"bytes\": 320, \"method\": \"CONNECT\", \"url\": \"malware.example.net:443\", \"user\": \"bob\", \"hierarchy\": \"HIER_NONE/-\", \"dest_ip\": \"203.0.113.88\", \"dest_port\": 443, \"mime_type\": \"text/html\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:10.345Z\", \"elapsed\": 38, \"client_ip\": \"10.20.1.18\", \"client_port\": 53011, \"code_status\": \"TCP_HIT/200\", \"status_code\": 200, \"bytes\": 18200, \"method\": \"GET\", \"url\": \"https://cdn.example.org/bundle.js\", \"user\": \"charlie\", \"hierarchy\": \"HIER_NONE/-\", \"dest_ip\": \"198.51.100.12\", \"dest_port\": 443, \"mime_type\": \"application/javascript\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:15.456Z\", \"elapsed\": 210, \"client_ip\": \"10.20.2.25\", \"client_port\": 49102, \"code_status\": \"TCP_MISS/201\", \"status_code\": 201, \"bytes\": 1024, \"method\": \"POST\", \"url\": \"https://portal.example.com/api/orders\", \"user\": \"dave\", \"hierarchy\": \"HIER_DIRECT/198.51.100.10\", \"dest_ip\": \"198.51.100.10\", \"dest_port\": 443, \"mime_type\": \"application/json\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:20.567Z\", \"elapsed\": 55, \"client_ip\": \"10.20.1.40\", \"client_port\": 55321, \"code_status\": \"TCP_REFRESH_MODIFIED/200\", \"status_code\": 200, \"bytes\": 88200, \"method\": \"GET\", \"url\": \"https://docs.example.com/handbook.pdf\", \"user\": \"frank\", \"hierarchy\": \"HIER_DIRECT/198.51.100.90\", \"dest_ip\": \"198.51.100.90\", \"dest_port\": 443, \"mime_type\": \"application/pdf\"}",
+    "{\"timestamp\": \"2026-11-28T14:22:25.678Z\", \"elapsed\": 5, \"client_ip\": \"10.20.8.41\", \"client_port\": 50100, \"code_status\": \"TCP_DENIED/407\", \"status_code\": 407, \"bytes\": 410, \"method\": \"GET\", \"url\": \"http://external.example.org/\", \"user\": \"-\", \"hierarchy\": \"HIER_NONE/-\", \"dest_ip\": \"192.0.2.66\", \"dest_port\": 80, \"mime_type\": \"text/html\"}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "beyondtrust_beyondinsight",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "BeyondTrust BeyondInsight",
+  "description": "Google SecOps [BEYONDTRUST_BEYONDINSIGHT] (KV , SYSLOG + JSON) — BeyondInsight Password Safe syslog-wrapped JSON privileged access events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3003,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 08:00:00 bi-console.corp.internal BeyondInsight: {\"EventID\":1001,\"EventName\":\"Password Request Approved\",\"Timestamp\":\"2026-11-15T08:00:00Z\",\"UserName\":\"CORP\\\\alice\",\"TargetAccount\":\"svc_sql_prod\",\"TargetSystem\":\"db-prod-01.corp.internal\",\"SourceIP\":\"198.51.100.11\",\"Status\":\"Approved\",\"Severity\":\"Low\",\"RequestID\":\"REQ-40100\"}",
+    "<134>Nov 15 08:04:00 bi-console.corp.internal BeyondInsight: {\"EventID\":1002,\"EventName\":\"Password Checked Out\",\"Timestamp\":\"2026-11-15T08:04:00Z\",\"UserName\":\"CORP\\\\bob\",\"TargetAccount\":\"svc_sql_prod\",\"TargetSystem\":\"db-prod-01.corp.internal\",\"SourceIP\":\"198.51.100.12\",\"Status\":\"Success\",\"Severity\":\"Info\",\"RequestID\":\"REQ-40101\"}",
+    "<134>Nov 15 08:08:00 bi-console.corp.internal BeyondInsight: {\"EventID\":1003,\"EventName\":\"Password Checked In\",\"Timestamp\":\"2026-11-15T08:08:00Z\",\"UserName\":\"CORP\\\\carol\",\"TargetAccount\":\"svc_sql_prod\",\"TargetSystem\":\"db-prod-01.corp.internal\",\"SourceIP\":\"198.51.100.13\",\"Status\":\"Success\",\"Severity\":\"Info\",\"RequestID\":\"REQ-40102\"}",
+    "<134>Nov 15 08:12:00 bi-console.corp.internal BeyondInsight: {\"EventID\":1004,\"EventName\":\"Session Launched\",\"Timestamp\":\"2026-11-15T08:12:00Z\",\"UserName\":\"CORP\\\\dave\",\"TargetAccount\":\"root\",\"TargetSystem\":\"app-linux-02.corp.internal\",\"SourceIP\":\"198.51.100.14\",\"Status\":\"Success\",\"Severity\":\"Medium\",\"RequestID\":\"REQ-40103\"}",
+    "<134>Nov 15 08:16:00 bi-console.corp.internal BeyondInsight: {\"EventID\":1005,\"EventName\":\"Password Request Denied\",\"Timestamp\":\"2026-11-15T08:16:00Z\",\"UserName\":\"CORP\\\\eve\",\"TargetAccount\":\"Administrator\",\"TargetSystem\":\"dc01.corp.internal\",\"SourceIP\":\"198.51.100.15\",\"Status\":\"Denied\",\"Severity\":\"High\",\"RequestID\":\"REQ-40104\"}",
+    "<134>Nov 15 08:20:00 bi-console.corp.internal BeyondInsight: {\"EventID\":1006,\"EventName\":\"Managed Account Rotated\",\"Timestamp\":\"2026-11-15T08:20:00Z\",\"UserName\":\"CORP\\\\frank\",\"TargetAccount\":\"svc_backup\",\"TargetSystem\":\"nas-01.corp.internal\",\"SourceIP\":\"198.51.100.16\",\"Status\":\"Success\",\"Severity\":\"Info\",\"RequestID\":\"REQ-40105\"}",
+    "<134>Nov 15 08:24:00 bi-console.corp.internal BeyondInsight: {\"EventID\":1007,\"EventName\":\"Policy Violation Alert\",\"Timestamp\":\"2026-11-15T08:24:00Z\",\"UserName\":\"CORP\\\\grace\",\"TargetAccount\":\"svc_deploy\",\"TargetSystem\":\"k8s-ctrl-01.corp.internal\",\"SourceIP\":\"198.51.100.17\",\"Status\":\"Blocked\",\"Severity\":\"High\",\"RequestID\":\"REQ-40106\"}"
+  ]
+}

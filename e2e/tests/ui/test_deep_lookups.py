@@ -110,7 +110,7 @@ def test_lookup_upload_edit_search_and_rule(
             # 4. A rule that uses the table: only "eng" owners match.
             rule = expect(client.api.post("/api/rules", json={
                 "name": f"lookup_owner_eng_{sfx}", "description": "nano-e2e lookup rule (NAN-5686)",
-                "query": f'source_type="{ocsf_lane.lane}" "{mark}" | lookup {table} actor.user.name AS account | where owner="eng"',
+                "query": f'metadata.log_source="{ocsf_lane.lane}" "{mark}" | lookup {table} actor.user.name AS account | where owner="eng"',
                 "severity": "low", "mode": "live", "detection_mode": "scheduled", "schedule_cron": "* * * * *",
                 "lookback_minutes": 30, "folder": "Automated"}), 200, 201)
             rule_id = rule["id"]

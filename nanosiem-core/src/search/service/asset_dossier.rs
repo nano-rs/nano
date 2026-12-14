@@ -142,6 +142,8 @@ pub struct AssetAuthSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AuthRecent {
+    /// Full RFC3339 UTC event time (`2026-12-05T13:04:05.123000Z`), so rows from
+    /// different days in the range stay distinguishable (NAN-6140).
     pub ts: String,
     /// Auth type: interactive | network | vpn | saml | mfa | other
     pub auth_type: String,
@@ -162,6 +164,7 @@ pub struct AssetFilesSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct FileRecent {
+    /// Full RFC3339 UTC event time (NAN-6140); see [`AuthRecent::ts`].
     pub ts: String,
     pub path: String,
     pub size_bytes: u64,
@@ -468,6 +471,30 @@ async fn fetch_rows(
     Ok(rows)
 }
 
+/// ClickHouse `formatDateTime` pattern for the dossier "recent" lists: full RFC3339
+/// UTC (date + time + fraction), matching `first_seen_in_range` / `last_event`.
+const RECENT_TS_FORMAT: &str = "%Y-%m-%dT%H:%i:%S.%fZ";
+
+/// Latest observed IP for the asset. Under OCSF the reporting device's own IP
+/// (`device.ip`: Sysmon / Windows Security) is preferred, falling back to the
+/// source endpoint IP on network events (NAN-6140). UDM keeps `src_ip`.
+fn identity_ip_select(profile: &dyn SchemaProfile) -> String {
+    let src = profile.udm_column_sql("src_ip");
+    if profile.id() == crate::schema::SchemaId::Ocsf {
+        let dev = crate::query::escape_identifier("device.ip");
+        return match src {
+            Some(src) => format!(
+                "argMaxIf(if({dev} != '', {dev}, {src}), timestamp, {dev} != '' OR {src} != '') AS ip"
+            ),
+            None => format!("argMaxIf({dev}, timestamp, {dev} != '') AS ip"),
+        };
+    }
+    match src {
+        Some(col) => format!("argMaxIf({col}, timestamp, {col} != '') AS ip"),
+        None => "'' AS ip".to_string(),
+    }
+}
+
 async fn query_identity(
     ch: SourceScopedClient<'_>,
     profile: &dyn SchemaProfile,
@@ -506,7 +533,7 @@ async fn query_identity(
         WHERE timestamp BETWEEN '{start}' AND '{end}' AND ({ident})
         "#,
         hostname = arg_max("src_host", "hostname"),
-        ip = arg_max("src_ip", "ip"),
+        ip = identity_ip_select(profile),
         mac = arg_max("src_mac", "mac"),
         latest_user = arg_max("user", "latest_user"),
         vendor_product = arg_max("vendor_product", "vendor_product"),
@@ -1170,7 +1197,7 @@ async fn query_auth(
     let reason_select = action.clone().unwrap_or_else(|| "''".to_string());
     let recent_sql = format!(
         r#"SELECT
-            formatDateTime(timestamp, '%H:%i:%S') AS ts,
+            formatDateTime(timestamp, '{RECENT_TS_FORMAT}') AS ts,
             {auth_type_select} AS auth_type,
             {user_select},
             {src_expr} AS src,
@@ -1306,7 +1333,7 @@ async fn query_files(
         .unwrap_or_else(|| "''".to_string());
     let recent_sql = format!(
         r#"SELECT
-            formatDateTime(timestamp, '%H:%i:%S') AS ts,
+            formatDateTime(timestamp, '{RECENT_TS_FORMAT}') AS ts,
             {file_path} AS path,
             {size_select} AS size_bytes,
             {action_select} AS action,
@@ -1475,4 +1502,26 @@ fn bucket_seconds_for_range(range: &TimeRange) -> u32 {
     let per_bucket = (span / TIMELINE_BUCKETS as u64).max(1);
     // Cap at u32::MAX to be safe — anything over a century per bucket is nonsense
     per_bucket.min(u32::MAX as u64) as u32
+}
+
+#[cfg(test)]
+mod nan6140_tests {
+    use super::{identity_ip_select, RECENT_TS_FORMAT};
+    use crate::schema::{OcsfProfile, UdmProfile};
+
+    #[test]
+    fn ocsf_identity_ip_prefers_device_ip_then_src_endpoint() {
+        let sql = identity_ip_select(&OcsfProfile::new());
+        assert!(sql.contains("\"device.ip\""), "{sql}");
+        assert!(sql.contains("\"src_endpoint.ip\""), "{sql}");
+        assert!(sql.ends_with(" AS ip"), "{sql}");
+        let udm = identity_ip_select(&UdmProfile::new());
+        assert_eq!(udm, "argMaxIf(src_ip, timestamp, src_ip != '') AS ip");
+    }
+
+    #[test]
+    fn recent_lists_return_full_rfc3339_timestamps() {
+        // Date + time + fraction + UTC designator, not a bare HH:MM:SS.
+        assert_eq!(RECENT_TS_FORMAT, "%Y-%m-%dT%H:%i:%S.%fZ");
+    }
 }

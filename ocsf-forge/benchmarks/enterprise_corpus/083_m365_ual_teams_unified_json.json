@@ -1,0 +1,22 @@
+{
+  "id": "m365_ual_teams_unified_json",
+  "category": "email_collaboration_saas",
+  "vendor": "M365 Ual Teams",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for M365 Ual Teams [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"Id\":\"ual-0001\",\"RecordType\":25,\"CreationTime\":\"2026-11-28T14:22:01\",\"Operation\":\"MemberAdded\",\"OrganizationId\":\"00000000-0000-0000-0000-000000000001\",\"UserType\":0,\"UserKey\":\"alice@corp.example.com\",\"Workload\":\"MicrosoftTeams\",\"UserId\":\"alice@corp.example.com\",\"ClientIP\":\"203.0.113.15\",\"TeamName\":\"Finance-Exec\",\"ChannelName\":\"General\",\"Members\":[{\"UPN\":\"guest_ext@partner.example.org\",\"Role\":2}]}",
+    "{\"Id\":\"ual-0002\",\"RecordType\":25,\"CreationTime\":\"2026-11-28T14:22:05\",\"Operation\":\"TeamsSessionStarted\",\"OrganizationId\":\"00000000-0000-0000-0000-000000000001\",\"UserType\":0,\"UserKey\":\"bob@corp.example.com\",\"Workload\":\"MicrosoftTeams\",\"UserId\":\"bob@corp.example.com\",\"ClientIP\":\"198.51.100.44\",\"CommunicationType\":\"OneOnOne\",\"DeviceInformation\":\"macOS Teams 24295\"}",
+    "{\"Id\":\"ual-0003\",\"RecordType\":6,\"CreationTime\":\"2026-11-28T14:22:10\",\"Operation\":\"AnonymousLinkCreated\",\"OrganizationId\":\"00000000-0000-0000-0000-000000000001\",\"UserType\":0,\"UserKey\":\"eve@corp.example.com\",\"Workload\":\"SharePoint\",\"UserId\":\"eve@corp.example.com\",\"ClientIP\":\"203.0.113.77\",\"SiteUrl\":\"https://corp.example.com/sites/Finance/\",\"SourceFileName\":\"Q4_Earnings_Draft.xlsx\",\"EventSource\":\"SharePoint\"}",
+    "{\"Id\":\"ual-0004\",\"RecordType\":1,\"CreationTime\":\"2026-11-28T14:22:15\",\"Operation\":\"New-InboxRule\",\"OrganizationId\":\"00000000-0000-0000-0000-000000000001\",\"UserType\":0,\"UserKey\":\"eve@corp.example.com\",\"Workload\":\"Exchange\",\"UserId\":\"eve@corp.example.com\",\"ClientIP\":\"203.0.113.77:54120\",\"Parameters\":[{\"Name\":\"Name\",\"Value\":\"ArchiveInvoices\"},{\"Name\":\"ForwardTo\",\"Value\":\"drop@example.net\"},{\"Name\":\"MarkAsRead\",\"Value\":\"True\"}]}",
+    "{\"Id\":\"ual-0005\",\"RecordType\":4,\"CreationTime\":\"2026-11-28T14:22:20\",\"Operation\":\"FileDownloaded\",\"OrganizationId\":\"00000000-0000-0000-0000-000000000001\",\"UserType\":0,\"UserKey\":\"charlie@corp.example.com\",\"Workload\":\"OneDrive\",\"UserId\":\"charlie@corp.example.com\",\"ClientIP\":\"10.20.1.18\",\"SourceFileName\":\"Customer_List_2026.csv\",\"SourceRelativeUrl\":\"Documents/Exports\"}",
+    "{\"Id\":\"ual-0006\",\"RecordType\":25,\"CreationTime\":\"2026-11-28T14:22:25\",\"Operation\":\"BotAddedToTeam\",\"OrganizationId\":\"00000000-0000-0000-0000-000000000001\",\"UserType\":0,\"UserKey\":\"dave@corp.example.com\",\"Workload\":\"MicrosoftTeams\",\"UserId\":\"dave@corp.example.com\",\"ClientIP\":\"10.20.1.25\",\"TeamName\":\"SecOps-Alerts\",\"AddonName\":\"PagerWebhookBot\"}"
+  ]
+}

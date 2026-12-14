@@ -4,7 +4,10 @@
 //!
 //! Database operations for identity providers and the user registry.
 
-use sqlx::PgPool;
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, Utc};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use thiserror::Error;
 use tracing::instrument;
 
@@ -67,23 +70,228 @@ pub enum IdentityRepositoryError {
 /// IOC/IP enrichment writers).
 const CH_INSERT_CHUNK: usize = 1000;
 
+/// Chunk size for batched PostgreSQL `user_registry` upserts.
+/// 27 columns per row × 500 rows = 13,500 bind params (well below PG's 65,535 limit).
+const PG_UPSERT_CHUNK: usize = 500;
+
+/// Chunk size for batched PostgreSQL `ANY($2)` external_id reads.
+const PG_FETCH_CHUNK: usize = 1000;
+
+/// Compile-time SQL builder for `SELECT ... FROM public.user_registry <rest>`.
+/// Expands to a `&'static str` literal so `sqlx::query_as` accepts it under
+/// sqlx 0.9 `SqlSafeStr` without `AssertSqlSafe`.
+macro_rules! pg_select_user_registry {
+    ($rest:literal) => {
+        concat!(
+            "SELECT provider_id, external_id, username, upn, \
+             email, display_name, first_name, last_name, department, title, manager_upn, \
+             manager_display_name, company, office_location, city, country, groups, \
+             account_enabled, account_status, mfa_enabled, last_sign_in_at, \
+             created_in_directory_at, phone, employee_id, employee_type, last_synced_at, \
+             sync_hash, updated_at FROM public.user_registry ",
+            $rest
+        )
+    };
+}
+pub(crate) use pg_select_user_registry;
+
+/// Column list for reading `PgUserRegistryRow` from PostgreSQL `public.user_registry`.
+pub(crate) const PG_USER_REGISTRY_SELECT_COLS: &str = "provider_id, external_id, username, upn, \
+    email, display_name, first_name, last_name, department, title, manager_upn, \
+    manager_display_name, company, office_location, city, country, groups, \
+    account_enabled, account_status, mfa_enabled, last_sign_in_at, \
+    created_in_directory_at, phone, employee_id, employee_type, last_synced_at, \
+    sync_hash, updated_at";
+
+/// PostgreSQL row shape for `public.user_registry` (matches `000_open_init.sql`).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct PgUserRegistryRow {
+    pub provider_id: String,
+    pub external_id: String,
+    pub username: Option<String>,
+    pub upn: Option<String>,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub department: Option<String>,
+    pub title: Option<String>,
+    pub manager_upn: Option<String>,
+    pub manager_display_name: Option<String>,
+    pub company: Option<String>,
+    pub office_location: Option<String>,
+    pub city: Option<String>,
+    pub country: Option<String>,
+    pub groups: Option<Vec<String>>,
+    pub account_enabled: Option<bool>,
+    pub account_status: Option<String>,
+    pub mfa_enabled: Option<bool>,
+    pub last_sign_in_at: Option<DateTime<Utc>>,
+    pub created_in_directory_at: Option<DateTime<Utc>>,
+    pub phone: Option<String>,
+    pub employee_id: Option<String>,
+    pub employee_type: Option<String>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub sync_hash: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl From<PgUserRegistryRow> for UserRecord {
+    fn from(r: PgUserRegistryRow) -> Self {
+        let opt = |s: Option<String>| s.filter(|v| !v.is_empty());
+        let id = UserRecord::composite_id(&r.provider_id, &r.external_id);
+        let updated_at = r.updated_at.or(r.last_synced_at);
+        UserRecord {
+            id,
+            provider_id: r.provider_id,
+            external_id: r.external_id,
+            username: opt(r.username),
+            upn: opt(r.upn),
+            email: opt(r.email),
+            display_name: opt(r.display_name),
+            first_name: opt(r.first_name),
+            last_name: opt(r.last_name),
+            department: opt(r.department),
+            title: opt(r.title),
+            manager_upn: opt(r.manager_upn),
+            manager_display_name: opt(r.manager_display_name),
+            company: opt(r.company),
+            office_location: opt(r.office_location),
+            city: opt(r.city),
+            country: opt(r.country),
+            groups: Some(r.groups.unwrap_or_default()),
+            account_enabled: r.account_enabled,
+            account_status: opt(r.account_status),
+            mfa_enabled: r.mfa_enabled,
+            last_sign_in_at: r.last_sign_in_at,
+            created_in_directory_at: r.created_in_directory_at,
+            phone: opt(r.phone),
+            employee_id: opt(r.employee_id),
+            employee_type: opt(r.employee_type),
+            last_synced_at: r.last_synced_at,
+            sync_hash: opt(r.sync_hash),
+            updated_at,
+        }
+    }
+}
+
+impl From<&PgUserRegistryRow> for UserRegistryRow {
+    fn from(r: &PgUserRegistryRow) -> Self {
+        let to_ms = |ts: Option<DateTime<Utc>>| ts.map(|t| t.timestamp_millis()).unwrap_or(0);
+        let version = r
+            .updated_at
+            .or(r.last_synced_at)
+            .map(|t| t.timestamp_millis().max(0) as u64)
+            .unwrap_or(0);
+        UserRegistryRow {
+            provider_id: r.provider_id.clone(),
+            external_id: r.external_id.clone(),
+            username: r.username.clone().unwrap_or_default(),
+            upn: r.upn.clone().unwrap_or_default(),
+            email: r.email.clone().unwrap_or_default(),
+            display_name: r.display_name.clone().unwrap_or_default(),
+            first_name: r.first_name.clone().unwrap_or_default(),
+            last_name: r.last_name.clone().unwrap_or_default(),
+            department: r.department.clone().unwrap_or_default(),
+            title: r.title.clone().unwrap_or_default(),
+            manager_upn: r.manager_upn.clone().unwrap_or_default(),
+            manager_display_name: r.manager_display_name.clone().unwrap_or_default(),
+            company: r.company.clone().unwrap_or_default(),
+            office_location: r.office_location.clone().unwrap_or_default(),
+            city: r.city.clone().unwrap_or_default(),
+            country: r.country.clone().unwrap_or_default(),
+            groups: r.groups.clone().unwrap_or_default(),
+            account_enabled: if r.account_enabled.unwrap_or(false) { 1 } else { 0 },
+            account_status: r
+                .account_status
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string()),
+            mfa_enabled: if r.mfa_enabled.unwrap_or(false) { 1 } else { 0 },
+            last_sign_in_at: to_ms(r.last_sign_in_at),
+            created_in_directory_at: to_ms(r.created_in_directory_at),
+            phone: r.phone.clone().unwrap_or_default(),
+            employee_id: r.employee_id.clone().unwrap_or_default(),
+            employee_type: r.employee_type.clone().unwrap_or_default(),
+            sync_hash: r.sync_hash.clone().unwrap_or_default(),
+            last_synced_at: to_ms(r.last_synced_at),
+            version,
+        }
+    }
+}
+
+impl From<PgUserRegistryRow> for UserRegistryRow {
+    fn from(r: PgUserRegistryRow) -> Self {
+        Self::from(&r)
+    }
+}
+
+/// Strip NUL (`\0`) bytes (rejected by PostgreSQL UTF-8 `VARCHAR`/`TEXT`) and
+/// clamp an optional string to a PostgreSQL `VARCHAR(max_chars)` character
+/// ceiling, normalizing empty strings to `None`.
+pub(crate) fn clamp_pg_opt_str(val: Option<&str>, max_chars: usize) -> Option<String> {
+    let s = val?;
+    let cleaned = clamp_pg_str(s, max_chars);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Strip NUL (`\0`) bytes BEFORE clamping a string to a PostgreSQL
+/// `VARCHAR(max_chars)` UTF-8 character-boundary ceiling.
+pub(crate) fn clamp_pg_str(val: &str, max_chars: usize) -> String {
+    val.chars()
+        .filter(|&c| c != '\0')
+        .take(max_chars)
+        .collect()
+}
+
+/// Strip NUL (`\0`) bytes from every string in a PostgreSQL `TEXT[]` groups
+/// array so an anomalous IdP group entry can never abort a batched transaction.
+pub(crate) fn sanitize_pg_groups(groups: &[String]) -> Vec<String> {
+    groups.iter().map(|g| g.replace('\0', "")).collect()
+}
+
+/// Build an escaped case-insensitive PostgreSQL `LIKE ... ESCAPE '\'` substring
+/// pattern so `%`, `_`, and `\` in user search queries match literally and
+/// embedded `\0` bytes never trigger PostgreSQL UTF-8 encoding errors.
+pub(crate) fn pg_like_contains_pattern(search: &str) -> String {
+    let lower = search.to_lowercase();
+    let mut out = String::with_capacity(lower.len() + 2);
+    out.push('%');
+    for ch in lower.chars() {
+        match ch {
+            '\0' => continue,
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
 #[derive(Clone)]
 pub struct IdentityRepository {
-    /// PostgreSQL pool — config/metadata only (identity_providers, creds,
-    /// sync_status, delta_link). NAN-1117 moved the user_registry payload off
-    /// PG into ClickHouse.
+    /// PostgreSQL pool — always backs provider metadata (`identity_providers`,
+    /// creds, sync_status, delta_link) AND natively backs `public.user_registry`
+    /// when `clickhouse` is `None` (pure Postgres / `nanostore` mode).
     pool: PgPool,
-    /// ClickHouse client for the user_registry directory feed (read + write).
-    /// Optional so the marketplace install path (PG-only credential push) can
-    /// construct the repo without a CH client; the payload methods error with
-    /// `ClickHouseNotConfigured` rather than silently writing PG.
+    /// Optional ClickHouse client for legacy ClickHouse `user_registry` deployments
+    /// (NAN-1117). When `None`, all `user_registry` reads and writes target
+    /// PostgreSQL `public.user_registry` directly.
     clickhouse: Option<clickhouse::Client>,
     encryption: EncryptionService,
 }
 
 impl IdentityRepository {
-    /// Construct a PG-only repository (config/metadata; no user_registry
-    /// payload access). Used by the marketplace credential-push path.
+    /// Construct a PostgreSQL-native repository (provider metadata AND
+    /// PostgreSQL `public.user_registry` reads/writes for `nanostore` mode and
+    /// marketplace credential push).
     pub fn new(pool: PgPool) -> Self {
         Self {
             encryption: EncryptionService::from_env(),
@@ -92,14 +300,30 @@ impl IdentityRepository {
         }
     }
 
+    /// Construct a PostgreSQL-native repository with an explicit encryption
+    /// service (used in tests and callers that inject a pre-initialized cipher).
+    pub fn new_with_encryption(pool: PgPool, encryption: EncryptionService) -> Self {
+        Self {
+            encryption,
+            pool,
+            clickhouse: None,
+        }
+    }
+
     /// Construct a full repository with the ClickHouse client backing the
-    /// user_registry directory feed (NAN-1117). Used by the API state ctor.
+    /// user_registry directory feed (NAN-1117). Used by legacy ClickHouse API deployments.
     pub fn new_with_clickhouse(pool: PgPool, clickhouse: clickhouse::Client) -> Self {
         Self {
             encryption: EncryptionService::from_env(),
             pool,
             clickhouse: Some(clickhouse),
         }
+    }
+
+    /// Returns `true` when ClickHouse backs `user_registry`; `false` means
+    /// pure PostgreSQL (`public.user_registry`) mode.
+    pub(crate) fn has_clickhouse(&self) -> bool {
+        self.clickhouse.is_some()
     }
 
     /// Get the ClickHouse client or a typed error if it was never configured.
@@ -465,17 +689,188 @@ impl IdentityRepository {
         q.execute().await
     }
 
+    /// Build a multi-row PostgreSQL upsert `QueryBuilder` for `rows` (non-empty).
+    ///
+    /// Split out so SQL generation can be unit-tested without a live database.
+    pub(crate) fn build_pg_upsert_query(
+        provider_id: &str,
+        synced_at: DateTime<Utc>,
+        rows: &[UserRecordUpsert],
+    ) -> QueryBuilder<Postgres> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "INSERT INTO public.user_registry (\
+                provider_id, external_id, username, upn, email, \
+                display_name, first_name, last_name, department, title, \
+                manager_upn, manager_display_name, company, office_location, city, \
+                country, groups, account_enabled, account_status, mfa_enabled, \
+                last_sign_in_at, created_in_directory_at, phone, employee_id, employee_type, \
+                sync_hash, last_synced_at\
+            ) ",
+        );
+        qb.push_values(rows, |mut b, r| {
+            b.push_bind(provider_id)
+                .push_bind(clamp_pg_str(&r.external_id, 256))
+                .push_bind(clamp_pg_opt_str(r.username.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.upn.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.email.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.display_name.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.first_name.as_deref(), 128))
+                .push_bind(clamp_pg_opt_str(r.last_name.as_deref(), 128))
+                .push_bind(clamp_pg_opt_str(r.department.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.title.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.manager_upn.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.manager_display_name.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.company.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.office_location.as_deref(), 256))
+                .push_bind(clamp_pg_opt_str(r.city.as_deref(), 128))
+                .push_bind(clamp_pg_opt_str(r.country.as_deref(), 128))
+                .push_bind(sanitize_pg_groups(&r.groups))
+                .push_bind(r.account_enabled)
+                .push_bind(clamp_pg_str(&r.account_status, 20))
+                .push_bind(r.mfa_enabled)
+                .push_bind(r.last_sign_in_at)
+                .push_bind(r.created_in_directory_at)
+                .push_bind(clamp_pg_opt_str(r.phone.as_deref(), 64))
+                .push_bind(clamp_pg_opt_str(r.employee_id.as_deref(), 128))
+                .push_bind(clamp_pg_opt_str(r.employee_type.as_deref(), 50))
+                .push_bind(clamp_pg_opt_str(Some(r.sync_hash.as_str()), 64))
+                .push_bind(synced_at);
+        });
+        qb.push(
+            " ON CONFLICT (provider_id, external_id) DO UPDATE SET \
+                username = EXCLUDED.username, \
+                upn = EXCLUDED.upn, \
+                email = EXCLUDED.email, \
+                display_name = EXCLUDED.display_name, \
+                first_name = EXCLUDED.first_name, \
+                last_name = EXCLUDED.last_name, \
+                department = EXCLUDED.department, \
+                title = EXCLUDED.title, \
+                manager_upn = EXCLUDED.manager_upn, \
+                manager_display_name = EXCLUDED.manager_display_name, \
+                company = EXCLUDED.company, \
+                office_location = EXCLUDED.office_location, \
+                city = EXCLUDED.city, \
+                country = EXCLUDED.country, \
+                groups = EXCLUDED.groups, \
+                account_enabled = EXCLUDED.account_enabled, \
+                account_status = EXCLUDED.account_status, \
+                mfa_enabled = EXCLUDED.mfa_enabled, \
+                last_sign_in_at = EXCLUDED.last_sign_in_at, \
+                created_in_directory_at = EXCLUDED.created_in_directory_at, \
+                phone = EXCLUDED.phone, \
+                employee_id = EXCLUDED.employee_id, \
+                employee_type = EXCLUDED.employee_type, \
+                sync_hash = EXCLUDED.sync_hash, \
+                last_synced_at = EXCLUDED.last_synced_at, \
+                updated_at = NOW()",
+        );
+        qb
+    }
+
+    /// Upsert directory rows directly into PostgreSQL `public.user_registry`
+    /// inside an existing transaction (batched in chunks of [`PG_UPSERT_CHUNK`]).
+    pub(crate) async fn pg_upsert_user_rows_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        provider_id: &str,
+        synced_at: DateTime<Utc>,
+        rows: &[UserRecordUpsert],
+    ) -> Result<(), IdentityRepositoryError> {
+        for chunk in rows.chunks(PG_UPSERT_CHUNK) {
+            let mut qb = Self::build_pg_upsert_query(provider_id, synced_at, chunk);
+            qb.build().execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    /// Fetch PostgreSQL `public.user_registry` rows for `provider_id` matching
+    /// `ids` inside a transaction. When `for_update` is true, rows are locked
+    /// in `external_id` order to prevent concurrent deadlock.
+    pub(crate) async fn pg_fetch_rows_by_id_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        provider_id: &str,
+        ids: &[String],
+        for_update: bool,
+    ) -> Result<HashMap<String, PgUserRegistryRow>, IdentityRepositoryError> {
+        let mut out = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let sql: &'static str = if for_update {
+            pg_select_user_registry!(
+                "WHERE provider_id = $1 AND external_id = ANY($2) ORDER BY external_id FOR UPDATE"
+            )
+        } else {
+            pg_select_user_registry!("WHERE provider_id = $1 AND external_id = ANY($2)")
+        };
+        for chunk in ids.chunks(PG_FETCH_CHUNK) {
+            let sanitized: Vec<String> = chunk.iter().map(|id| clamp_pg_str(id, 256)).collect();
+            let rows: Vec<PgUserRegistryRow> = sqlx::query_as(sql)
+                .bind(provider_id)
+                .bind(&sanitized)
+                .fetch_all(&mut **tx)
+                .await?;
+            for r in rows {
+                out.insert(r.external_id.clone(), r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch PostgreSQL `public.user_registry` rows for `provider_id` matching `ids`.
+    pub(crate) async fn pg_fetch_rows_by_id(
+        &self,
+        provider_id: &str,
+        ids: &[String],
+    ) -> Result<HashMap<String, PgUserRegistryRow>, IdentityRepositoryError> {
+        let mut out = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(PG_FETCH_CHUNK) {
+            let sanitized: Vec<String> = chunk.iter().map(|id| clamp_pg_str(id, 256)).collect();
+            let rows: Vec<PgUserRegistryRow> = sqlx::query_as(pg_select_user_registry!(
+                "WHERE provider_id = $1 AND external_id = ANY($2)"
+            ))
+            .bind(provider_id)
+            .bind(&sanitized)
+            .fetch_all(&self.pool)
+            .await?;
+            for r in rows {
+                out.insert(r.external_id.clone(), r);
+            }
+        }
+        Ok(out)
+    }
+
     /// Mark users as deleted if they weren't touched during the current sync.
     /// Any live user whose last_synced_at is before `cutoff` wasn't in the
-    /// provider's response. CH version of the old PG soft-delete UPDATE: read
-    /// the deduped live rows, re-insert the stale ones as a higher-version
-    /// deleted row (full record carried forward).
+    /// provider's response. Runs directly on PostgreSQL `public.user_registry`
+    /// when `clickhouse` is `None` (`nanostore` mode), or uses the CH
+    /// ReplacingMergeTree tombstone path when ClickHouse is configured.
     #[instrument(skip(self))]
     pub async fn mark_absent_users_by_sync_time(
         &self,
         provider_id: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64, IdentityRepositoryError> {
+        if self.clickhouse.is_none() {
+            let affected = sqlx::query(
+                "UPDATE public.user_registry
+                 SET account_status = 'deleted',
+                     account_enabled = false,
+                     updated_at = NOW()
+                 WHERE provider_id = $1
+                   AND account_status IS DISTINCT FROM 'deleted'
+                   AND (last_synced_at IS NULL OR last_synced_at < $2)",
+            )
+            .bind(provider_id)
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            return Ok(affected);
+        }
         let cutoff_ms = cutoff.timestamp_millis();
         let live = self.fetch_live_rows_for_provider(provider_id).await?;
         let stale: Vec<UserRegistryRow> = live
@@ -485,13 +880,22 @@ impl IdentityRepository {
         self.soft_delete_rows(stale).await
     }
 
-    /// Read the current (deduped, non-deleted) rows for a provider via FINAL +
-    /// argMax-safe filtering. Returns the latest version of each
-    /// (provider_id, external_id) whose latest account_status is not 'deleted'.
+    /// Read the current (deduped, non-deleted) rows for a provider.
+    /// Routes to PostgreSQL `public.user_registry` when `clickhouse` is `None`,
+    /// or to ClickHouse `FINAL` (via `_distributed` on clusters) otherwise.
     pub(crate) async fn fetch_live_rows_for_provider(
         &self,
         provider_id: &str,
     ) -> Result<Vec<UserRegistryRow>, IdentityRepositoryError> {
+        if self.clickhouse.is_none() {
+            let rows: Vec<PgUserRegistryRow> = sqlx::query_as(pg_select_user_registry!(
+                "WHERE provider_id = $1 AND account_status IS DISTINCT FROM 'deleted'"
+            ))
+            .bind(provider_id)
+            .fetch_all(&self.pool)
+            .await?;
+            return Ok(rows.into_iter().map(UserRegistryRow::from).collect());
+        }
         // Routes through the `_distributed` wrapper on clusters (see
         // `user_registry_read_source`) so the read half of the soft-delete
         // read-mutate cycle sees every shard's live rows, cross-shard collapsed to
@@ -518,14 +922,47 @@ impl IdentityRepository {
         Ok(rows)
     }
 
-    /// Re-insert the given rows as higher-version tombstones (account_status =
-    /// 'deleted', account_enabled = 0), carrying the rest of the record forward.
+    /// Soft-delete the given rows (`account_status = 'deleted'`, `account_enabled = false`).
+    /// Runs an in-place `UPDATE` on PostgreSQL when `clickhouse` is `None`, or
+    /// inserts higher-version tombstones into ClickHouse otherwise.
     pub(crate) async fn soft_delete_rows(
         &self,
         rows: Vec<UserRegistryRow>,
     ) -> Result<u64, IdentityRepositoryError> {
         if rows.is_empty() {
             return Ok(0);
+        }
+        if self.clickhouse.is_none() {
+            let mut by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for r in rows {
+                by_provider
+                    .entry(r.provider_id)
+                    .or_default()
+                    .push(r.external_id);
+            }
+            let mut count = 0u64;
+            for (provider_id, external_ids) in by_provider {
+                for chunk in external_ids.chunks(PG_FETCH_CHUNK) {
+                    let sanitized: Vec<String> =
+                        chunk.iter().map(|id| clamp_pg_str(id, 256)).collect();
+                    let affected = sqlx::query(
+                        "UPDATE public.user_registry
+                         SET account_status = 'deleted',
+                             account_enabled = false,
+                             updated_at = NOW()
+                         WHERE provider_id = $1
+                           AND external_id = ANY($2)
+                           AND account_status IS DISTINCT FROM 'deleted'",
+                    )
+                    .bind(&provider_id)
+                    .bind(&sanitized)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+                    count += affected;
+                }
+            }
+            return Ok(count);
         }
         let ch = self.ch()?;
         let version_ms = chrono::Utc::now().timestamp_millis();
@@ -574,13 +1011,13 @@ impl IdentityRepository {
     // ========================================================================
     // User Registry — Queries
     //
-    // NAN-1728: `user_registry` is a per-shard ReplacingMergeTree with an additive
-    // `_distributed` wrapper (in DISTRIBUTED_TABLES). Every read below builds its
-    // FROM via `user_registry_read_source()`, which routes to the wrapper on
-    // clusters and cross-shard-collapses to the latest version per
-    // (provider_id, external_id) — because `FINAL` on a Distributed table only
-    // dedups within a shard. On single-node it degrades to `nanosiem.user_registry
-    // FINAL`, byte-identical to the pre-NAN-1728 queries.
+    // Pure Postgres (`clickhouse.is_none()`): queries `public.user_registry`
+    // directly using its `(provider_id, external_id)` unique index and
+    // functional `lower(username/upn/email)` indexes.
+    //
+    // Legacy ClickHouse (`clickhouse.is_some()`, NAN-1728): `user_registry` is
+    // a per-shard ReplacingMergeTree with an additive `_distributed` wrapper.
+    // Every read builds its FROM via `user_registry_read_source()`.
     // ========================================================================
 
     #[instrument(skip(self))]
@@ -588,15 +1025,86 @@ impl IdentityRepository {
         &self,
         params: &ListUsersParams,
     ) -> Result<UserListResponse, IdentityRepositoryError> {
-        let offset = (params.page.max(1) - 1) * params.page_size;
-        let (users, total) = self.list_users_inner(params, offset).await?;
+        let page = params.page.max(1);
+        let page_size = params.page_size.max(0);
+        let offset = (page - 1).saturating_mul(page_size);
+        let (users, total) = if self.clickhouse.is_none() {
+            self.pg_list_users_inner(params, page_size, offset).await?
+        } else {
+            self.list_users_inner(params, offset).await?
+        };
 
         Ok(UserListResponse {
             users,
             total,
-            page: params.page.max(1),
+            page,
             page_size: params.page_size,
         })
+    }
+
+    /// Push shared WHERE predicates for PostgreSQL `list_users` count & page queries.
+    fn push_pg_list_users_where(qb: &mut QueryBuilder<Postgres>, params: &ListUsersParams) {
+        qb.push(" WHERE account_status IS DISTINCT FROM 'deleted'");
+        if let Some(pid) = &params.provider_id {
+            qb.push(" AND provider_id = ").push_bind(pid.as_str());
+        }
+        if let Some(status) = &params.account_status {
+            qb.push(" AND account_status = ").push_bind(status.as_str());
+        }
+        if let Some(search) = params.search.as_deref().filter(|s| !s.is_empty()) {
+            let pattern = pg_like_contains_pattern(search);
+            qb.push(" AND (lower(username) LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR lower(display_name) LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR lower(email) LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR lower(department) LIKE ")
+                .push_bind(pattern)
+                .push(" ESCAPE '\\')");
+        }
+    }
+
+    /// Build the PostgreSQL count and page queries for `list_users` (pure; testable).
+    pub(crate) fn build_pg_list_users_queries(
+        params: &ListUsersParams,
+        limit: i64,
+        offset: i64,
+    ) -> (QueryBuilder<Postgres>, QueryBuilder<Postgres>) {
+        let mut count_qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("SELECT COUNT(*)::bigint FROM public.user_registry");
+        Self::push_pg_list_users_where(&mut count_qb, params);
+
+        let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {PG_USER_REGISTRY_SELECT_COLS} FROM public.user_registry"
+        ));
+        Self::push_pg_list_users_where(&mut data_qb, params);
+        data_qb
+            .push(" ORDER BY display_name ASC NULLS LAST, external_id ASC LIMIT ")
+            .push_bind(limit.max(0))
+            .push(" OFFSET ")
+            .push_bind(offset.max(0));
+
+        (count_qb, data_qb)
+    }
+
+    async fn pg_list_users_inner(
+        &self,
+        params: &ListUsersParams,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<UserRecord>, i64), IdentityRepositoryError> {
+        let (mut count_qb, mut data_qb) = Self::build_pg_list_users_queries(params, limit, offset);
+        let total: i64 = count_qb
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await?;
+        let rows: Vec<PgUserRegistryRow> = data_qb
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await?;
+        let users: Vec<UserRecord> = rows.into_iter().map(UserRecord::from).collect();
+        Ok((users, total))
     }
 
     /// Full SELECT column list for hydrating a `UserRegistryRow` from CH. The
@@ -684,15 +1192,29 @@ impl IdentityRepository {
     }
 
     /// Look up a user by username, UPN, or email (case-insensitive exact match).
-    /// Prefers active accounts if duplicates exist across providers. Reads the
-    /// deduped (FINAL) CH set and excludes deleted users.
+    /// Prefers active accounts if duplicates exist across providers and excludes
+    /// deleted users.
     #[instrument(skip(self))]
     pub async fn lookup_user_by_identifier(
         &self,
         identifier: &str,
     ) -> Result<Option<UserRecord>, IdentityRepositoryError> {
-        let ch = self.ch()?;
         let lower = identifier.to_lowercase();
+        if self.clickhouse.is_none() {
+            let row: Option<PgUserRegistryRow> = sqlx::query_as(pg_select_user_registry!(
+                "WHERE account_status IS DISTINCT FROM 'deleted' \
+                   AND (lower(username) = $1 OR lower(upn) = $1 OR lower(email) = $1) \
+                 ORDER BY (account_status = 'active') DESC NULLS LAST, \
+                          updated_at DESC NULLS LAST, \
+                          id DESC \
+                 LIMIT 1"
+            ))
+            .bind(&lower)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Ok(row.map(UserRecord::from));
+        }
+        let ch = self.ch()?;
         let src = user_registry_read_source();
         let sql = format!(
             "SELECT {cols} FROM {src} \
@@ -716,9 +1238,21 @@ impl IdentityRepository {
     /// (NAN-1117: replaced the BIGSERIAL id — CH has no synthetic key).
     #[instrument(skip(self))]
     pub async fn get_user(&self, id: &str) -> Result<UserRecord, IdentityRepositoryError> {
-        let ch = self.ch()?;
         let (provider_id, external_id) = UserRecord::split_composite_id(id)
             .ok_or_else(|| IdentityRepositoryError::ProviderNotFound(format!("User {}", id)))?;
+        if self.clickhouse.is_none() {
+            let row: Option<PgUserRegistryRow> = sqlx::query_as(pg_select_user_registry!(
+                "WHERE provider_id = $1 AND external_id = $2 LIMIT 1"
+            ))
+            .bind(provider_id)
+            .bind(external_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            return row
+                .map(UserRecord::from)
+                .ok_or_else(|| IdentityRepositoryError::ProviderNotFound(format!("User {}", id)));
+        }
+        let ch = self.ch()?;
         // Deduped source (wrapper + cross-shard collapse on clusters): without it
         // a `Distributed FINAL … LIMIT 1` could return a stale-version row from
         // one shard. The collapse keeps one latest-version row per user, so
@@ -743,6 +1277,16 @@ impl IdentityRepository {
 
     #[instrument(skip(self))]
     pub async fn get_user_count(&self, provider_id: &str) -> Result<i64, IdentityRepositoryError> {
+        if self.clickhouse.is_none() {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM public.user_registry \
+                 WHERE provider_id = $1 AND account_status IS DISTINCT FROM 'deleted'",
+            )
+            .bind(provider_id)
+            .fetch_one(&self.pool)
+            .await?;
+            return Ok(count);
+        }
         let ch = self.ch()?;
         let src = user_registry_read_source();
         let count: u64 = ch
@@ -762,6 +1306,60 @@ impl IdentityRepository {
 
     #[instrument(skip(self))]
     pub async fn get_stats(&self) -> Result<IdentityStats, IdentityRepositoryError> {
+        if self.clickhouse.is_none() {
+            let (total_users, active_users, disabled_users): (i64, i64, i64) = sqlx::query_as(
+                "SELECT
+                     COUNT(*) FILTER (WHERE account_status IS DISTINCT FROM 'deleted')::bigint,
+                     COUNT(*) FILTER (WHERE account_status = 'active')::bigint,
+                     COUNT(*) FILTER (WHERE account_status IN ('disabled', 'suspended'))::bigint
+                 FROM public.user_registry",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+
+            #[derive(sqlx::FromRow)]
+            struct PgProviderStatsRow {
+                provider_id: String,
+                provider_name: String,
+                provider_type: String,
+                last_sync_at: Option<DateTime<Utc>>,
+                sync_status: Option<String>,
+                user_count: i64,
+            }
+            let providers: Vec<PgProviderStatsRow> = sqlx::query_as(
+                "SELECT
+                     p.id AS provider_id,
+                     p.name AS provider_name,
+                     p.provider_type,
+                     p.last_sync_at,
+                     p.sync_status,
+                     COUNT(u.id) FILTER (WHERE u.account_status IS DISTINCT FROM 'deleted')::bigint AS user_count
+                 FROM public.identity_providers p
+                 LEFT JOIN public.user_registry u ON u.provider_id = p.id
+                 GROUP BY p.id, p.name, p.provider_type, p.last_sync_at, p.sync_status
+                 ORDER BY p.name",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+
+            return Ok(IdentityStats {
+                total_users,
+                active_users,
+                disabled_users,
+                providers: providers
+                    .into_iter()
+                    .map(|r| ProviderStatsSummary {
+                        provider_id: r.provider_id,
+                        provider_name: r.provider_name,
+                        provider_type: r.provider_type,
+                        user_count: r.user_count,
+                        last_sync_at: r.last_sync_at,
+                        sync_status: r.sync_status,
+                    })
+                    .collect(),
+            });
+        }
+
         let ch = self.ch()?;
 
         // Aggregate counts over the deduped CH set — wrapper + cross-shard
@@ -847,5 +1445,249 @@ impl IdentityRepository {
                 })
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    fn sample_pg_row() -> PgUserRegistryRow {
+        let now = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let synced = DateTime::from_timestamp_millis(1_700_000_500_000).unwrap();
+        PgUserRegistryRow {
+            provider_id: "cfeed_abc".into(),
+            external_id: "ext-1".into(),
+            username: Some("alice".into()),
+            upn: Some("alice@example.com".into()),
+            email: Some("alice@example.com".into()),
+            display_name: Some("Alice Example".into()),
+            first_name: Some("Alice".into()),
+            last_name: Some("Example".into()),
+            department: Some("Security".into()),
+            title: Some("Analyst".into()),
+            manager_upn: Some("boss@example.com".into()),
+            manager_display_name: Some("Boss".into()),
+            company: Some("Acme".into()),
+            office_location: Some("HQ".into()),
+            city: Some("NYC".into()),
+            country: Some("US".into()),
+            groups: Some(vec!["secops".into(), "admins".into()]),
+            account_enabled: Some(true),
+            account_status: Some("active".into()),
+            mfa_enabled: None,
+            last_sign_in_at: Some(now),
+            created_in_directory_at: Some(now),
+            phone: Some("".into()),
+            employee_id: Some("E123".into()),
+            employee_type: Some("employee".into()),
+            last_synced_at: Some(synced),
+            sync_hash: Some("a".repeat(64)),
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn pg_row_converts_to_user_record_with_composite_id_and_null_normalization() {
+        let row = sample_pg_row();
+        let rec = UserRecord::from(row.clone());
+        assert_eq!(rec.id, "cfeed_abc|ext-1");
+        assert_eq!(rec.username.as_deref(), Some("alice"));
+        assert_eq!(rec.phone, None, "empty string normalizes to None");
+        assert_eq!(rec.mfa_enabled, None, "PG nullable boolean is preserved");
+        assert_eq!(rec.groups, Some(vec!["secops".into(), "admins".into()]));
+        assert_eq!(
+            rec.updated_at, row.last_synced_at,
+            "updated_at falls back to last_synced_at when NULL"
+        );
+    }
+
+    #[test]
+    fn pg_row_converts_to_user_registry_row() {
+        let row = sample_pg_row();
+        let ch_row = UserRegistryRow::from(&row);
+        assert_eq!(ch_row.provider_id, "cfeed_abc");
+        assert_eq!(ch_row.external_id, "ext-1");
+        assert_eq!(ch_row.account_enabled, 1);
+        assert_eq!(ch_row.mfa_enabled, 0);
+        assert_eq!(ch_row.account_status, "active");
+        assert_eq!(ch_row.last_sign_in_at, 1_700_000_000_000);
+        assert_eq!(ch_row.last_synced_at, 1_700_000_500_000);
+        assert_eq!(ch_row.version, 1_700_000_500_000);
+    }
+
+    #[test]
+    fn clamp_pg_strings_respects_utf8_char_boundaries_and_empty_as_none() {
+        assert_eq!(clamp_pg_opt_str(None, 10), None);
+        assert_eq!(clamp_pg_opt_str(Some(""), 10), None);
+        assert_eq!(clamp_pg_opt_str(Some("hello"), 10).as_deref(), Some("hello"));
+        let multi = "é".repeat(300);
+        let clamped = clamp_pg_opt_str(Some(&multi), 128).unwrap();
+        assert_eq!(clamped.chars().count(), 128);
+        assert_eq!(clamp_pg_str("deleted_status_too_long_for_col", 20).chars().count(), 20);
+    }
+
+    #[test]
+    fn clamp_pg_strips_nul_before_clamping_and_clamps_over_256_byte_utf8_external_id() {
+        // NUL bytes must be stripped BEFORE applying max_chars ceiling so they do
+        // not consume character budget or reach PostgreSQL UTF-8 VARCHAR/TEXT.
+        assert_eq!(clamp_pg_str("\0a\0b\0c\0d", 3), "abc");
+        assert_eq!(clamp_pg_opt_str(Some("\0a\0b\0c\0d"), 3).as_deref(), Some("abc"));
+        assert_eq!(clamp_pg_opt_str(Some("\0\0\0"), 10), None);
+        assert_eq!(clamp_pg_str("\0\0\0", 10), "");
+
+        // >256-byte multi-byte UTF-8 external_id (255 ASCII + 4-byte emoji + tail)
+        // clamps cleanly on a UTF-8 char boundary to VARCHAR(256) with NUL stripped.
+        let raw_ext = format!("{}\0🚀{}", "x".repeat(255), "y".repeat(40));
+        assert!(raw_ext.len() > 256);
+        let clamped_ext = clamp_pg_str(&raw_ext, 256);
+        assert_eq!(clamped_ext.chars().count(), 256);
+        assert!(!clamped_ext.contains('\0'));
+        assert!(clamped_ext.ends_with('🚀'));
+
+        // Pure multi-byte UTF-8 external_id (>256 chars and >512 bytes).
+        let accented = format!("{}\0{}", "é".repeat(150), "é".repeat(150));
+        assert!(accented.len() > 600);
+        let clamped_accented = clamp_pg_str(&accented, 256);
+        assert_eq!(clamped_accented.chars().count(), 256);
+        assert!(!clamped_accented.contains('\0'));
+
+        // Groups array sanitization strips NUL from every element.
+        let dirty_groups = vec![
+            "sec\0ops".to_string(),
+            "\0admins\0".to_string(),
+            "clean-group".to_string(),
+        ];
+        assert_eq!(
+            sanitize_pg_groups(&dirty_groups),
+            vec!["secops", "admins", "clean-group"]
+        );
+
+        // LIKE pattern also strips embedded NULs.
+        assert_eq!(pg_like_contains_pattern("al\0ice"), "%alice%");
+    }
+
+    #[test]
+    fn build_pg_upsert_query_sanitizes_anomalous_external_id_and_groups() {
+        let huge_ext = format!("ext-\0-{}", "é".repeat(300));
+        let up = UserRecordUpsert {
+            external_id: huge_ext,
+            username: Some("al\0ice".into()),
+            upn: Some("alice\0@example.com".into()),
+            email: Some("alice@example.com".into()),
+            display_name: Some("Alice\0Example".into()),
+            first_name: None,
+            last_name: None,
+            department: None,
+            title: None,
+            manager_upn: None,
+            manager_display_name: None,
+            company: None,
+            office_location: None,
+            city: None,
+            country: None,
+            groups: vec!["sec\0ops".into(), "eng\0team".into()],
+            account_enabled: true,
+            account_status: "act\0ive".into(),
+            mfa_enabled: Some(true),
+            last_sign_in_at: None,
+            created_in_directory_at: None,
+            phone: None,
+            employee_id: None,
+            employee_type: None,
+            sync_hash: "c".repeat(64),
+        };
+        let qb = IdentityRepository::build_pg_upsert_query("cfeed_1", Utc::now(), &[up]);
+        let sql_str = qb.sql();
+        let sql = sql_str.as_str();
+        assert!(sql.starts_with("INSERT INTO public.user_registry ("));
+        assert!(sql.contains("ON CONFLICT (provider_id, external_id) DO UPDATE SET"));
+    }
+
+    #[test]
+    fn pg_like_pattern_escapes_wildcards_and_lowercases() {
+        assert_eq!(pg_like_contains_pattern("Alice"), "%alice%");
+        assert_eq!(pg_like_contains_pattern("svc_admin%1\\x"), "%svc\\_admin\\%1\\\\x%");
+    }
+
+    #[test]
+    fn build_pg_upsert_query_targets_unique_provider_external_id_constraint() {
+        let up = UserRecordUpsert {
+            external_id: "u-1".into(),
+            username: Some("alice".into()),
+            upn: Some("alice@example.com".into()),
+            email: Some("alice@example.com".into()),
+            display_name: Some("Alice".into()),
+            first_name: None,
+            last_name: None,
+            department: Some("Eng".into()),
+            title: None,
+            manager_upn: None,
+            manager_display_name: None,
+            company: None,
+            office_location: None,
+            city: None,
+            country: None,
+            groups: vec!["admins".into()],
+            account_enabled: true,
+            account_status: "active".into(),
+            mfa_enabled: Some(true),
+            last_sign_in_at: None,
+            created_in_directory_at: None,
+            phone: None,
+            employee_id: None,
+            employee_type: None,
+            sync_hash: "b".repeat(64),
+        };
+        let qb = IdentityRepository::build_pg_upsert_query("cfeed_1", Utc::now(), &[up]);
+        let sql_str = qb.sql();
+        let sql = sql_str.as_str();
+        assert!(sql.starts_with("INSERT INTO public.user_registry ("));
+        assert!(sql.contains("ON CONFLICT (provider_id, external_id) DO UPDATE SET"));
+        assert!(sql.contains("groups = EXCLUDED.groups"));
+        assert!(sql.contains("account_enabled = EXCLUDED.account_enabled"));
+        assert!(sql.contains("account_status = EXCLUDED.account_status"));
+        assert!(sql.contains("updated_at = NOW()"));
+    }
+
+    #[test]
+    fn build_pg_list_users_queries_applies_all_filters_and_deleted_guard() {
+        let params = ListUsersParams {
+            provider_id: Some("cfeed_1".into()),
+            search: Some("svc_user".into()),
+            account_status: Some("active".into()),
+            page: 2,
+            page_size: 25,
+        };
+        let (count_qb, data_qb) = IdentityRepository::build_pg_list_users_queries(&params, 25, 25);
+        let count_sql_str = count_qb.sql();
+        let data_sql_str = data_qb.sql();
+        let count_sql = count_sql_str.as_str();
+        let data_sql = data_sql_str.as_str();
+
+        for sql in [count_sql, data_sql] {
+            assert!(sql.contains("account_status IS DISTINCT FROM 'deleted'"));
+            assert!(sql.contains("AND provider_id = $1"));
+            assert!(sql.contains("AND account_status = $2"));
+            assert!(sql.contains("lower(username) LIKE $3 ESCAPE '\\'"));
+            assert!(sql.contains("lower(display_name) LIKE $4 ESCAPE '\\'"));
+            assert!(sql.contains("lower(email) LIKE $5 ESCAPE '\\'"));
+            assert!(sql.contains("lower(department) LIKE $6 ESCAPE '\\'"));
+        }
+        assert!(data_sql.contains("ORDER BY display_name ASC NULLS LAST, external_id ASC LIMIT $7 OFFSET $8"));
+    }
+
+    #[tokio::test]
+    async fn pg_only_constructor_reports_no_clickhouse() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:5432/nanosiem")
+            .expect("lazy pool");
+        let repo = IdentityRepository::new_with_encryption(
+            pool,
+            EncryptionService::new(&[7u8; 32]),
+        );
+        assert!(!repo.has_clickhouse());
+        assert!(repo.ch().is_err());
     }
 }

@@ -1,0 +1,26 @@
+{
+  "id": "comforte_securdps",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Comforte SecurDPS",
+  "description": "Google SecOps [COMFORTE_SECURDPS] (SYSLOG + KV, JSON) — Comforte SecurDPS data tokenization and DLP key-value syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2006,
+    6003,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 securdps01.corp.internal securdps: timestamp=2026-11-15T19:00:05Z event=DETOKENIZE user=svc_backup src_ip=10.28.4.19 policy=PCI_PAN_MASK data_element=CARD_PAN count=12 result=ALLOWED latency_ms=4",
+    "<134>Nov 16 19:07:18 securdps01.corp.internal securdps: timestamp=2026-11-16T19:07:18Z event=TOKENIZE user=svc_etl src_ip=10.30.1.22 policy=PCI_PAN_MASK data_element=CARD_PAN count=250 result=ALLOWED latency_ms=11",
+    "<134>Nov 17 19:14:31 securdps01.corp.internal securdps: timestamp=2026-11-17T19:14:31Z event=DETOKENIZE user=svc_deploy src_ip=10.34.2.55 policy=PII_SSN_PROTECT data_element=NATIONAL_ID count=1 result=DENIED latency_ms=2",
+    "<134>Nov 18 19:21:44 securdps01.corp.internal securdps: timestamp=2026-11-18T19:21:44Z event=REKEY user=svc_scanner src_ip=10.40.8.23 policy=KEY_ROTATION_Q4 data_element=FPE_KEY_01 count=1 result=ALLOWED latency_ms=38",
+    "<134>Nov 19 19:28:57 securdps01.corp.internal securdps: timestamp=2026-11-19T19:28:57Z event=TOKENIZE user=svc_sync src_ip=10.44.2.18 policy=PII_EMAIL_PROTECT data_element=EMAIL_ADDR count=1200 result=ALLOWED latency_ms=24",
+    "<134>Nov 15 19:35:11 securdps01.corp.internal securdps: timestamp=2026-11-15T19:35:11Z event=DETOKENIZE user=svc_billing src_ip=10.50.2.14 policy=PCI_PAN_MASK data_element=CARD_PAN count=5000 result=ALERTED latency_ms=42",
+    "<134>Nov 16 19:42:24 securdps01.corp.internal securdps: timestamp=2026-11-16T19:42:24Z event=POLICY_RELOAD user=svc_monitor src_ip=10.60.4.12 policy=ADMIN_SYNC data_element=POLICY_BUNDLE count=1 result=ALLOWED latency_ms=15"
+  ]
+}

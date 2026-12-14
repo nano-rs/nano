@@ -1,0 +1,24 @@
+{
+  "id": "jamf_protect",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Jamf Protect Alerts",
+  "description": "Google SecOps [JAMF_PROTECT] (JSON) — Jamf Protect JSON macOS endpoint security alert events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"input\":{\"eventType\":\"GPFSEvent\",\"host\":{\"hostname\":\"MAC-ENG-041\",\"serial\":\"C02ZN100MD6T\",\"ips\":[\"10.14.2.11\"],\"os\":\"macOS 15.1\",\"protectVersion\":\"5.3.0\"},\"match\":{\"event\":{\"timestamp\":1794732000,\"path\":\"/Users/alice/Downloads/updater.pkg\",\"action\":\"created\"},\"facts\":[{\"name\":\"UnsignedInstallerDownload\",\"severity\":2}],\"severity\":2,\"uuid\":\"jp-al-9001\"},\"related\":{\"users\":[{\"name\":\"alice\",\"uid\":501}]}}}",
+    "{\"input\":{\"eventType\":\"GPProcessEvent\",\"host\":{\"hostname\":\"MAC-ENG-042\",\"serial\":\"C02ZN101MD6T\",\"ips\":[\"10.14.2.12\"],\"os\":\"macOS 15.1\",\"protectVersion\":\"5.3.0\"},\"match\":{\"event\":{\"timestamp\":1794732240,\"path\":\"/tmp/helper_script.sh\",\"action\":\"exec\"},\"facts\":[{\"name\":\"TempDirectoryExecution\",\"severity\":3}],\"severity\":3,\"uuid\":\"jp-al-9002\"},\"related\":{\"users\":[{\"name\":\"bob\",\"uid\":502}]}}}",
+    "{\"input\":{\"eventType\":\"GPFSEvent\",\"host\":{\"hostname\":\"MAC-ENG-043\",\"serial\":\"C02ZN102MD6T\",\"ips\":[\"10.14.2.13\"],\"os\":\"macOS 15.1\",\"protectVersion\":\"5.3.0\"},\"match\":{\"event\":{\"timestamp\":1794732480,\"path\":\"/Library/LaunchAgents/com.ext.sync.plist\",\"action\":\"created\"},\"facts\":[{\"name\":\"LaunchAgentPersistence\",\"severity\":3}],\"severity\":3,\"uuid\":\"jp-al-9003\"},\"related\":{\"users\":[{\"name\":\"carol\",\"uid\":503}]}}}",
+    "{\"input\":{\"eventType\":\"GPLoginEvent\",\"host\":{\"hostname\":\"MAC-ENG-044\",\"serial\":\"C02ZN103MD6T\",\"ips\":[\"10.14.2.14\"],\"os\":\"macOS 15.1\",\"protectVersion\":\"5.3.0\"},\"match\":{\"event\":{\"timestamp\":1794732720,\"path\":\"/usr/bin/sudo\",\"action\":\"auth_fail\"},\"facts\":[{\"name\":\"RepeatedPrivilegeFailure\",\"severity\":2}],\"severity\":2,\"uuid\":\"jp-al-9004\"},\"related\":{\"users\":[{\"name\":\"dave\",\"uid\":504}]}}}",
+    "{\"input\":{\"eventType\":\"GPFSEvent\",\"host\":{\"hostname\":\"MAC-ENG-045\",\"serial\":\"C02ZN104MD6T\",\"ips\":[\"10.14.2.15\"],\"os\":\"macOS 15.1\",\"protectVersion\":\"5.3.0\"},\"match\":{\"event\":{\"timestamp\":1794732960,\"path\":\"/Users/eve/Documents/archive.zip\",\"action\":\"modified\"},\"facts\":[{\"name\":\"SuspiciousArchiveDrop\",\"severity\":1}],\"severity\":1,\"uuid\":\"jp-al-9005\"},\"related\":{\"users\":[{\"name\":\"eve\",\"uid\":505}]}}}",
+    "{\"input\":{\"eventType\":\"GPGatekeeperEvent\",\"host\":{\"hostname\":\"MAC-ENG-046\",\"serial\":\"C02ZN105MD6T\",\"ips\":[\"10.14.2.16\"],\"os\":\"macOS 15.1\",\"protectVersion\":\"5.3.0\"},\"match\":{\"event\":{\"timestamp\":1794733200,\"path\":\"/Applications/UnverifiedApp.app\",\"action\":\"blocked\"},\"facts\":[{\"name\":\"GatekeeperBlockedApp\",\"severity\":2}],\"severity\":2,\"uuid\":\"jp-al-9006\"},\"related\":{\"users\":[{\"name\":\"frank\",\"uid\":506}]}}}",
+    "{\"input\":{\"eventType\":\"GPProcessEvent\",\"host\":{\"hostname\":\"MAC-ENG-047\",\"serial\":\"C02ZN106MD6T\",\"ips\":[\"10.14.2.17\"],\"os\":\"macOS 15.1\",\"protectVersion\":\"5.3.0\"},\"match\":{\"event\":{\"timestamp\":1794733440,\"path\":\"/usr/bin/osascript\",\"action\":\"exec\"},\"facts\":[{\"name\":\"ScriptExecutionAlert\",\"severity\":2}],\"severity\":2,\"uuid\":\"jp-al-9007\"},\"related\":{\"users\":[{\"name\":\"grace\",\"uid\":507}]}}}"
+  ]
+}

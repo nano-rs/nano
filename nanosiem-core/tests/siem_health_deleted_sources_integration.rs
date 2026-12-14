@@ -207,11 +207,11 @@ async fn parser_repository_deletes_tombstone_and_old_tombstones_are_pruned() {
     let pool = common::migrated_pool().await;
     let suffix = Uuid::now_v7().simple().to_string();
 
-    // An orphan from long ago: older than any health window.
+    // An orphan from long ago: older than the 21-day tombstone retention window.
     let stale_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO log_source_tombstones (log_source_id, name, match_values, deleted_at)
-         VALUES ($1, $2, NULL, now() - INTERVAL '8 days')",
+         VALUES ($1, $2, NULL, now() - INTERVAL '22 days')",
     )
     .bind(stale_id)
     .bind(format!("stale {suffix}"))
@@ -219,15 +219,40 @@ async fn parser_repository_deletes_tombstone_and_old_tombstones_are_pruned() {
     .await
     .expect("seed stale tombstone");
 
+    // A 10-day-old tombstone must survive pruning so it still suppresses a deleted
+    // source across the 15-day SIEM Health baseline window (migration 428).
+    let active_10d_id = Uuid::now_v7();
+    let active_10d_key = format!("recent10d_{suffix}");
+    sqlx::query(
+        "INSERT INTO log_source_tombstones (log_source_id, name, match_values, deleted_at)
+         VALUES ($1, $2, $3, now() - INTERVAL '10 days')",
+    )
+    .bind(active_10d_id)
+    .bind(format!("recent10d {suffix}"))
+    .bind(vec![active_10d_key.clone()])
+    .execute(&pool)
+    .await
+    .expect("seed 10d tombstone");
+
     let key = format!("parser_{suffix}");
     let id = create_source(&pool, &format!("parser {suffix}"), Some(&[key.as_str()])).await;
     ParserRepository::new(pool.clone()).delete(id).await.expect("parser repository delete");
 
     assert_eq!(tombstone_count(&pool, id).await, 1);
-    assert_eq!(tombstone_count(&pool, stale_id).await, 0, "the delete pruned the stale tombstone");
-    assert!(RemovedSourceKeys::load_candidates(&pool).await.expect("load").contains(&key));
+    assert_eq!(tombstone_count(&pool, stale_id).await, 0, "the delete pruned the >21d stale tombstone");
+    assert_eq!(
+        tombstone_count(&pool, active_10d_id).await,
+        1,
+        "10d tombstone stays alive inside the 15-day health baseline window"
+    );
+    let candidates = RemovedSourceKeys::load_candidates(&pool).await.expect("load");
+    assert!(candidates.contains(&key));
+    assert!(candidates.contains(&active_10d_key));
 
-    let _ = sqlx::query("DELETE FROM log_source_tombstones WHERE log_source_id = $1").bind(id).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM log_source_tombstones WHERE log_source_id = ANY($1)")
+        .bind(vec![id, active_10d_id])
+        .execute(&pool)
+        .await;
 }
 
 #[tokio::test]

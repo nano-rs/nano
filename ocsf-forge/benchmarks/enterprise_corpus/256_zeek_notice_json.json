@@ -1,0 +1,22 @@
+{
+  "id": "zeek_notice_json",
+  "category": "ids_ips_ndr",
+  "vendor": "Zeek Notice JSON",
+  "description": "Enterprise ids ips ndr telemetry (JSON) for Zeek Notice JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"ts\": 1795875721.123456, \"uid\": \"CZn1a2b3c4d5e6f7\", \"id.orig_h\": \"203.0.113.77\", \"id.orig_p\": 44100, \"id.resp_h\": \"198.51.100.10\", \"id.resp_p\": 22, \"proto\": \"tcp\", \"note\": \"SSH::Password_Guessing\", \"msg\": \"203.0.113.77 appears to be guessing SSH passwords (seen in 30 connections).\", \"sub\": \"Sampled servers: 198.51.100.10\", \"src\": \"203.0.113.77\", \"dst\": \"198.51.100.10\", \"p\": 22, \"actions\": [\"Notice::ACTION_LOG\"], \"suppress_for\": 3600.0}",
+    "{\"ts\": 1795875725.234567, \"uid\": \"CZn2b3c4d5e6f7a8\", \"id.orig_h\": \"10.20.5.33\", \"id.orig_p\": 49880, \"id.resp_h\": \"10.20.9.5\", \"id.resp_p\": 445, \"proto\": \"tcp\", \"note\": \"Scan::Address_Scan\", \"msg\": \"10.20.5.33 scanned at least 25 unique hosts on port 445/tcp in 0m32s\", \"sub\": \"local\", \"src\": \"10.20.5.33\", \"dst\": \"10.20.9.5\", \"p\": 445, \"actions\": [\"Notice::ACTION_LOG\"], \"suppress_for\": 3600.0}",
+    "{\"ts\": 1795875730.345678, \"uid\": \"CZn3c4d5e6f7a8b9\", \"id.orig_h\": \"10.20.8.41\", \"id.orig_p\": 50100, \"id.resp_h\": \"203.0.113.199\", \"id.resp_p\": 443, \"proto\": \"tcp\", \"note\": \"Intel::Notice\", \"msg\": \"Intel hit on 203.0.113.199 at Conn::IN_RESP\", \"sub\": \"203.0.113.199\", \"src\": \"10.20.8.41\", \"dst\": \"203.0.113.199\", \"p\": 443, \"actions\": [\"Notice::ACTION_LOG\"], \"suppress_for\": 3600.0}",
+    "{\"ts\": 1795875735.456789, \"uid\": \"CZn4d5e6f7a8b9c0\", \"id.orig_h\": \"10.20.1.16\", \"id.orig_p\": 51499, \"id.resp_h\": \"203.0.113.88\", \"id.resp_p\": 443, \"proto\": \"tcp\", \"note\": \"SSL::Invalid_Server_Cert\", \"msg\": \"SSL certificate validation failed with (self signed certificate)\", \"sub\": \"CN=malware.example.net\", \"src\": \"10.20.1.16\", \"dst\": \"203.0.113.88\", \"p\": 443, \"actions\": [\"Notice::ACTION_LOG\"], \"suppress_for\": 3600.0}",
+    "{\"ts\": 1795875740.56789, \"uid\": \"CZn5e6f7a8b9c0d1\", \"id.orig_h\": \"192.0.2.88\", \"id.orig_p\": 48811, \"id.resp_h\": \"198.51.100.12\", \"id.resp_p\": 443, \"proto\": \"tcp\", \"note\": \"HTTP::SQL_Injection_Attacker\", \"msg\": \"Host 192.0.2.88 appears to be performing SQL injection attacks.\", \"sub\": \"/api/v1/login\", \"src\": \"192.0.2.88\", \"dst\": \"198.51.100.12\", \"p\": 443, \"actions\": [\"Notice::ACTION_LOG\"], \"suppress_for\": 3600.0}",
+    "{\"ts\": 1795875745.678901, \"uid\": \"CZn6f7a8b9c0d1e2\", \"id.orig_h\": \"10.20.1.15\", \"id.orig_p\": 53011, \"id.resp_h\": \"192.0.2.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"note\": \"DNS::External_Name_Query\", \"msg\": \"Unusual high-entropy DNS TXT tunneling detected\", \"sub\": \"a9f8e7d6.tunnel.example.net\", \"src\": \"10.20.1.15\", \"dst\": \"192.0.2.53\", \"p\": 53, \"actions\": [\"Notice::ACTION_LOG\"], \"suppress_for\": 3600.0}"
+  ]
+}

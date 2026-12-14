@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_bind9_logs",
+  "category": "cat1_syslog_network",
+  "vendor": "Bind9 (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (mstilkerich/bind9-logs): Parse bind9 logs.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/mstilkerich/bind9-logs.yaml",
+  "samples": [
+    "06-Feb-2025 10:32:43.896 security: info: client 192.168.1.1#44717 (wr_test): query (cache) 'wr_test/A/IN' denied (allow-query-cache did not match)",
+    "06-Feb-2025 10:32:43.895 security: info: client @0x7fcb602f4168 192.168.1.1#44717 (wr_test): query (cache) 'wr_test/A/IN' denied (allow-query-cache did not match)",
+    "03-Nov-2022 13:38:37.525 client @0x7fa0a4137838 ::1#61738 (example.com): bad zone transfer request: 'example.com/IN': non-authoritative zone (NOTAUTH)",
+    "03-Nov-2022 13:37:23.345 error: client @0x7f7b200091e8 ::1#62465 (example.com): zone transfer 'example.com/AXFR/IN' denied",
+    "03-Nov-2022 13:37:37.525 security: client @0x7f3f9c009168 ::1#62466 (example.com): zone transfer 'example.com/AXFR/IN' denied",
+    "03-Nov-2022 13:34:52.235 security: error: client @0x7fb04c007328 ::1#62449 (example.com): zone transfer 'example.com/AXFR/IN' denied",
+    "19-Oct-2022 05:34:03.426 client 192.168.1.1#3076 (example.com): query 'example.com/ANY/IN' denied",
+    "19-Oct-2022 05:34:02.426 client 192.168.1.1#3076 (example.com): query (cache) 'example.com/ANY/IN' denied"
+  ]
+}

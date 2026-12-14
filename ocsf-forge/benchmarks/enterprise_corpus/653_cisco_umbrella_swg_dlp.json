@@ -1,0 +1,24 @@
+{
+  "id": "cisco_umbrella_swg_dlp",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Cisco Umbrella SWG DLP",
+  "description": "Google SecOps [CISCO_UMBRELLA_SWG_DLP] (CSV) — Cisco Umbrella Secure Web Gateway DLP incident CSV logs",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2001,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "Timestamp,Event ID,Identity,Source IP,Destination,URL,Action,Severity,Rule Name,Data Classification,File Name,File Size,Direction",
+    "2026-11-15T16:50:01Z,dlp-90101,alvarez@corp.example,10.14.2.50,upload.fileshare.example,https://upload.fileshare.example/api/upload,BLOCK,High,Outbound-Finance-DLP,Financial_Records,Q4_Ledger.xlsx,248120,Upload",
+    "2026-11-15T16:50:29Z,dlp-90102,rjohnson@corp.example,10.14.3.19,paste.public.example,https://paste.public.example/new,BLOCK,Critical,Block-Source-Code-Exfil,Source_Code,auth_service.py,18420,Upload",
+    "2026-11-15T16:51:14Z,dlp-90103,mgarcia@corp.example,10.14.4.22,mail.webmail.example,https://mail.webmail.example/compose,MONITOR,Medium,Monitor-HR-Docs,HR_Confidential,benefits_2026.pdf,512000,Upload",
+    "2026-11-15T16:51:48Z,dlp-90104,ekim@corp.example,10.14.5.14,ai.chat-tool.example,https://ai.chat-tool.example/v1/prompt,BLOCK,High,Block-PII-GenAI,Customer_PII,prompt_payload.txt,4120,Upload",
+    "2026-11-15T16:52:22Z,dlp-90105,kpatel@corp.example,10.14.6.31,storage.partner.example,https://storage.partner.example/drop,ALLOW,Low,Approved-Partner-Transfer,Internal_Report,audit_summary.pdf,84200,Upload",
+    "2026-11-15T16:53:08Z,dlp-90106,lpatel@corp.example,10.14.7.18,drive.personal.example,https://drive.personal.example/upload,BLOCK,High,Block-Personal-Cloud,Intellectual_Property,design_specs.zip,1048576,Upload"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "clickhouse_query_audit_json",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Clickhouse Query Audit",
+  "description": "Enterprise db storage backup dataplane ot telemetry (JSON) for Clickhouse Query Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"event_time\":\"2026-11-28 14:22:01\",\"event_time_microseconds\":\"2026-11-28 14:22:01.112345\",\"type\":\"QueryFinish\",\"query_id\":\"ch-q-0001\",\"query_kind\":\"Select\",\"user\":\"svc_search\",\"initial_user\":\"svc_search\",\"address\":\"10.20.4.18\",\"port\":51422,\"client_hostname\":\"search-api-01.corp.example.com\",\"databases\":[\"siem\"],\"tables\":[\"siem.logs\"],\"query\":\"SELECT count() FROM siem.logs WHERE timestamp >= now() - INTERVAL 1 HOUR\",\"read_rows\":142000,\"read_bytes\":18432000,\"result_rows\":1,\"query_duration_ms\":48,\"exception_code\":0}",
+    "{\"event_time\":\"2026-11-28 14:22:05\",\"event_time_microseconds\":\"2026-11-28 14:22:05.224567\",\"type\":\"ExceptionBeforeStart\",\"query_id\":\"ch-q-0002\",\"query_kind\":\"Drop\",\"user\":\"eve\",\"initial_user\":\"eve\",\"address\":\"10.20.5.33\",\"port\":49880,\"client_hostname\":\"wkstn-eve.corp.example.com\",\"databases\":[\"siem\"],\"tables\":[\"siem.logs\"],\"query\":\"DROP TABLE siem.logs\",\"read_rows\":0,\"read_bytes\":0,\"result_rows\":0,\"query_duration_ms\":2,\"exception_code\":497,\"exception\":\"Access denied: not enough privileges\"}",
+    "{\"event_time\":\"2026-11-28 14:22:10\",\"event_time_microseconds\":\"2026-11-28 14:22:10.336789\",\"type\":\"QueryFinish\",\"query_id\":\"ch-q-0003\",\"query_kind\":\"Grant\",\"user\":\"admin\",\"initial_user\":\"admin\",\"address\":\"10.20.0.15\",\"port\":54321,\"client_hostname\":\"bastion-01.corp.example.com\",\"databases\":[\"siem\"],\"tables\":[],\"query\":\"GRANT SELECT ON siem.* TO analyst_ro\",\"read_rows\":0,\"read_bytes\":0,\"result_rows\":0,\"query_duration_ms\":5,\"exception_code\":0}",
+    "{\"event_time\":\"2026-11-28 14:22:15\",\"event_time_microseconds\":\"2026-11-28 14:22:15.448901\",\"type\":\"QueryFinish\",\"query_id\":\"ch-q-0004\",\"query_kind\":\"Insert\",\"user\":\"svc_ingest\",\"initial_user\":\"svc_ingest\",\"address\":\"10.20.4.20\",\"port\":52104,\"client_hostname\":\"vector-01.corp.example.com\",\"databases\":[\"siem\"],\"tables\":[\"siem.logs\"],\"query\":\"INSERT INTO siem.logs FORMAT JSONEachRow\",\"written_rows\":5000,\"written_bytes\":4194304,\"query_duration_ms\":92,\"exception_code\":0}",
+    "{\"event_time\":\"2026-11-28 14:22:20\",\"event_time_microseconds\":\"2026-11-28 14:22:20.560123\",\"type\":\"QueryFinish\",\"query_id\":\"ch-q-0005\",\"query_kind\":\"Select\",\"user\":\"bob\",\"initial_user\":\"bob\",\"address\":\"10.20.1.16\",\"port\":55110,\"client_hostname\":\"wkstn-bob.corp.example.com\",\"databases\":[\"system\"],\"tables\":[\"system.users\"],\"query\":\"SELECT name, auth_type FROM system.users\",\"read_rows\":14,\"read_bytes\":2048,\"result_rows\":14,\"query_duration_ms\":3,\"exception_code\":0}",
+    "{\"event_time\":\"2026-11-28 14:22:25\",\"event_time_microseconds\":\"2026-11-28 14:22:25.672345\",\"type\":\"ExceptionWhileProcessing\",\"query_id\":\"ch-q-0006\",\"query_kind\":\"Select\",\"user\":\"charlie\",\"initial_user\":\"charlie\",\"address\":\"10.20.1.18\",\"port\":53011,\"client_hostname\":\"wkstn-charlie.corp.example.com\",\"databases\":[\"siem\"],\"tables\":[\"siem.logs\"],\"query\":\"SELECT * FROM siem.logs\",\"read_rows\":1000000,\"read_bytes\":536870912,\"query_duration_ms\":4210,\"exception_code\":158,\"exception\":\"Limit for result rows exceeded\"}"
+  ]
+}

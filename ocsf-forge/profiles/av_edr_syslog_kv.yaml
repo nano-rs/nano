@@ -1,0 +1,67 @@
+schema_version: 1
+id: av_edr_syslog_kv
+display_name: "Antivirus / EDR Syslog KV & Pipe-KV"
+vendor: "Generic AV / EDR"
+product: "Endpoint Detection"
+description: "Matches syslog-wrapped KV and pipe-delimited AV/EDR alerts with Windows file paths, hashes, processes, and C2 endpoints."
+match:
+  any_regex:
+    - '(?i)\b(sig|threat|malware|spyware|adware|trojan|ransomware)='
+    - '(?i)\b(sha256|hash_sha256)=[0-9a-f]{64}\b'
+  any_leaves:
+    - sig
+    - threat
+    - hash_sha256
+    - disposition
+    - malware_family
+    - target_path
+  min_sample_ratio: 0.4
+framing:
+  strip_prefixes:
+    - '^(?:\[[^\]]+\]\s*)+'
+    - '^[A-Z][A-Z0-9_-]{1,24}\s*[|:]\s*'
+  kv_pipe_separator: true
+  escape_windows_backslashes: true
+ocsf:
+  class_uid: 2004
+  score_boost: 16.0
+  bindings:
+    - target: "finding_info.uid"
+      leaves: ["id", "alert_id", "finding_uid", "detection_id"]
+      transform: "to_string"
+    - target: "finding_info.title"
+      leaves: ["sig", "threat", "rule", "threat_name", "signature"]
+    - target: "finding_info.types"
+      leaves: ["category", "type", "threat_type"]
+      transform: "wrap_array"
+    - target: "device.hostname"
+      leaves: ["host", "endpoint_name", "ep", "hostname"]
+    - target: "device.ip"
+      leaves: ["ip", "endpoint_ip", "device_ip"]
+      transform: "ip_guard"
+    - target: "device.os.name"
+      leaves: ["os", "os_name", "device_os"]
+    - target: "remediation.desc"
+      leaves: ["action", "disposition", "outcome"]
+    - target: "evidences.file.path"
+      leaves: ["file", "target_path", "path"]
+    - target: "evidences.file.name"
+      leaves: ["file", "target_path", "path"]
+      transform: "basename"
+    - target: "evidences.file.hashes"
+      leaves: ["sha256", "hash_sha256"]
+      transform: "hash_sha256"
+    - target: "evidences.process.name"
+      leaves: ["proc", "parent_proc"]
+      transform: "basename"
+    - target: "evidences.process.pid"
+      leaves: ["pid"]
+      transform: "to_int"
+    - target: "evidences.actor.user.name"
+      leaves: ["user", "account", "usr"]
+    - target: "evidences.dst_endpoint.ip"
+      leaves: ["c2", "remote_dst", "net"]
+      transform: "split_host_port_ip"
+    - target: "evidences.dst_endpoint.port"
+      leaves: ["c2", "remote_dst", "net"]
+      transform: "split_host_port_port"

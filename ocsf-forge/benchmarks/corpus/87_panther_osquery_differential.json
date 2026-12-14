@@ -1,0 +1,28 @@
+{
+  "id": "panther_osquery_differential",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Osquery Differential (Panther Analysis)",
+  "description": "Sanitized authentic Osquery.Differential JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/osquery_rules",
+  "samples": [
+    "{\"action\":\"added\",\"calendarTime\":\"Tue Sep 11 16:14:21 2018 UTC\",\"columns\":{\"build_distro\":\"10.12\",\"build_platform\":\"darwin\",\"config_hash\":\"1111\",\"config_valid\":\"1\",\"counter\":\"14\",\"extensions\":\"active\",\"global_state\":\"0\",\"instance_id\":\"1111\",\"pid\":\"223\",\"port\":\"22\",\"resident_size\":\"54894592\",\"start_time\":\"1536634519\",\"system_time\":\"12472\",\"user_time\":\"31800\",\"uuid\":\"37821E12-CC8A-5AA3-A90C-FAB28A5BF8F9\",\"version\":\"Not Supported\",\"watcher\":\"92\"},\"counter\":\"255\",\"decorations\":{\"environment\":\"corp\",\"host_uuid\":\"1111\"},\"epoch\":\"0\",\"hostIdentifier\":\"test.lan\",\"log_type\":\"result\",\"name\":\"pack_unwanted-chrome-extensions_pup1\",\"unixTime\":\"1536682461\"}",
+    "{\"action\":\"added\",\"calendarTime\":\"2020-04-10 23:26:11.000000000\",\"columns\":{\"blocks\":\"61202533\",\"blocks_available\":\"22755926\",\"blocks_free\":\"58479522\",\"blocks_size\":\"4096\",\"device\":\"/dev/disk1s5\",\"device_alias\":\"/dev/disk1s5\",\"flags\":\"75550721\",\"inodes\":\"2448101320\",\"inodes_free\":\"2447613763\",\"path\":\"/\",\"type\":\"apfs\"},\"counter\":28,\"decorations\":{\"host_uuid\":\"0ec3540f-1dd9-4462-bd28-0f63b2611621\",\"hostname\":\"MacBook-Pro.local\"},\"epoch\":0,\"hostIdentifier\":\"MacBook-Pro.local\",\"name\":\"pack/incident-response/mounts\",\"unixTime\":1586561171}",
+    "{\"action\":\"added\",\"columns\":{\"command\":\"aws sts get-caller-identity\",\"directory\":\"/home/ubuntu\",\"uid\":\"1000\",\"username\":\"ubuntu\"},\"decorations\":{\"platform\":\"darwin\"},\"name\":\"pack_incident-response_shell_history\"}",
+    "{\"action\":\"added\",\"columns\":{\"name\":\"liblzma.so\",\"source\":\"test-host\",\"status\":\"Potentially vulnerable\",\"version\":\"5.6.1.000\"},\"hostIdentifier\":\"test-host\",\"name\":\"pack_vuln-management_rpm_packages\"}",
+    "{\"action\":\"added\",\"columns\":{\"command\":\"aws s3 ls\",\"directory\":\"/home/ubuntu\",\"uid\":\"1000\",\"username\":\"ubuntu\"},\"name\":\"pack_incident-response_shell_history\"}",
+    "{\"action\":\"added\",\"calendarTime\":\"Tue Sep 11 16:14:21 2018 UTC\",\"columns\":{\"build_distro\":\"10.12\",\"build_platform\":\"darwin\",\"config_hash\":\"1111\",\"config_valid\":\"1\",\"counter\":\"14\",\"extensions\":\"active\",\"global_state\":\"2\",\"instance_id\":\"1111\",\"pid\":\"223\",\"port\":\"443\",\"resident_size\":\"54894592\",\"start_time\":\"1536634519\",\"system_time\":\"12472\",\"user_time\":\"31800\",\"uuid\":\"37821E12-CC8A-5AA3-A90C-FAB28A5BF8F9\",\"version\":\"10.14.2\",\"watcher\":\"92\"},\"counter\":\"255\",\"decorations\":{\"environment\":\"corp\",\"host_uuid\":\"1111\"},\"epoch\":\"0\",\"hostIdentifier\":\"test.lan\",\"log_type\":\"result\",\"name\":\"pack_incident-response_listening_ports\",\"unixTime\":\"1536682461\"}",
+    "{\"action\":\"added\",\"columns\":{\"name\":\"xz\",\"source\":\"test-host\",\"status\":\"Potentially vulnerable\",\"version\":\"5.6.0.000\"},\"hostIdentifier\":\"test-host\",\"name\":\"pack_vuln-management_deb_packages\"}",
+    "{\"action\":\"added\",\"columns\":{\"command\":\"tail -f /var/log/all\",\"directory\":\"/home/ubuntu\",\"uid\":\"1000\",\"username\":\"ubuntu\"},\"name\":\"pack_incident-response_shell_history\"}"
+  ]
+}

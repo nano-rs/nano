@@ -1,0 +1,35 @@
+{
+  "id": "06_linear_audit",
+  "vendor": "Linear",
+  "source_hint": "linear_blind",
+  "description": "Linear Enterprise Audit Log — polymorphic 3002 SSO/session auth + 6003 API key/OAuth/team CRUD with dotted types and organizationId.",
+  "semantic_assertions": {
+    "expected_classes": [3002, 6003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["user", "oauthApp"],
+      "metadata.event_code": ["user", "oauthApp"]
+    },
+    "expected_activities": [
+      {"raw_contains": "apiKey.created", "activity_id": 1},
+      {"raw_contains": "apiKey.revoked", "activity_id": 4},
+      {"raw_contains": "team.updated", "activity_id": 3}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.58,
+    "min_coverage_live": 0.68,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"id\":\"lin_01\",\"createdAt\":\"2026-11-30T20:40:01Z\",\"type\":\"user.login\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_1\",\"type\":\"user\",\"email\":\"alice@acme.example\",\"name\":\"Alice\"},\"ip\":\"203.0.113.60\",\"userAgent\":\"Mozilla/5.0\",\"auth\":{\"provider\":\"google_sso\",\"mfa_verified\":true,\"outcome\":\"success\"}}",
+    "{\"id\":\"lin_02\",\"createdAt\":\"2026-11-30T20:40:02Z\",\"type\":\"user.login\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_2\",\"type\":\"user\",\"email\":\"bob@acme.example\",\"name\":\"Bob\"},\"ip\":\"198.51.100.61\",\"userAgent\":\"Mozilla/5.0\",\"auth\":{\"provider\":\"saml\",\"mfa_verified\":true,\"outcome\":\"success\"}}",
+    "{\"id\":\"lin_03\",\"createdAt\":\"2026-11-30T20:40:03Z\",\"type\":\"user.logout\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_1\",\"type\":\"user\",\"email\":\"alice@acme.example\",\"name\":\"Alice\"},\"ip\":\"203.0.113.60\",\"userAgent\":\"Mozilla/5.0\",\"auth\":{\"provider\":\"google_sso\",\"mfa_verified\":true,\"outcome\":\"success\"}}",
+    "{\"id\":\"lin_04\",\"createdAt\":\"2026-11-30T20:40:04Z\",\"type\":\"user.logout\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_2\",\"type\":\"user\",\"email\":\"bob@acme.example\",\"name\":\"Bob\"},\"ip\":\"198.51.100.61\",\"userAgent\":\"Mozilla/5.0\",\"auth\":{\"provider\":\"saml\",\"mfa_verified\":true,\"outcome\":\"success\"}}",
+    "{\"id\":\"lin_05\",\"createdAt\":\"2026-11-30T20:40:05Z\",\"type\":\"apiKey.created\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_1\",\"type\":\"user\",\"email\":\"alice@acme.example\",\"name\":\"Alice\"},\"ip\":\"203.0.113.60\",\"userAgent\":\"Mozilla/5.0\",\"metadata_obj\":{\"label\":\"ci-sync-key\"}}",
+    "{\"id\":\"lin_06\",\"createdAt\":\"2026-11-30T20:40:06Z\",\"type\":\"apiKey.created\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_2\",\"type\":\"user\",\"email\":\"bob@acme.example\",\"name\":\"Bob\"},\"ip\":\"198.51.100.61\",\"userAgent\":\"Mozilla/5.0\",\"metadata_obj\":{\"label\":\"deploy-key\"}}",
+    "{\"id\":\"lin_07\",\"createdAt\":\"2026-11-30T20:40:07Z\",\"type\":\"apiKey.revoked\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_1\",\"type\":\"user\",\"email\":\"alice@acme.example\",\"name\":\"Alice\"},\"ip\":\"203.0.113.60\",\"userAgent\":\"Mozilla/5.0\",\"metadata_obj\":{\"label\":\"old-key\"}}",
+    "{\"id\":\"lin_08\",\"createdAt\":\"2026-11-30T20:40:08Z\",\"type\":\"apiKey.revoked\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_2\",\"type\":\"user\",\"email\":\"bob@acme.example\",\"name\":\"Bob\"},\"ip\":\"198.51.100.61\",\"userAgent\":\"Mozilla/5.0\",\"metadata_obj\":{\"label\":\"stale-key\"}}",
+    "{\"id\":\"lin_09\",\"createdAt\":\"2026-11-30T20:40:09Z\",\"type\":\"team.updated\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_1\",\"type\":\"user\",\"email\":\"alice@acme.example\",\"name\":\"Alice\"},\"ip\":\"203.0.113.60\",\"userAgent\":\"Mozilla/5.0\",\"team\":{\"id\":\"tm_sec\",\"name\":\"Security\"}}",
+    "{\"id\":\"lin_10\",\"createdAt\":\"2026-11-30T20:40:10Z\",\"type\":\"team.updated\",\"organizationId\":\"org_linear_99\",\"actor\":{\"id\":\"u_lin_2\",\"type\":\"user\",\"email\":\"bob@acme.example\",\"name\":\"Bob\"},\"ip\":\"198.51.100.61\",\"userAgent\":\"Mozilla/5.0\",\"team\":{\"id\":\"tm_eng\",\"name\":\"Engineering\"}}"
+  ]
+}

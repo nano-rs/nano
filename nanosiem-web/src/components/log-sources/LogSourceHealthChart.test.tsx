@@ -111,7 +111,7 @@ const FIXTURE: LogSourceHealthSeries[] = [
 
 function Loc() {
   const l = useLocation();
-  return <div data-testid="loc">{l.pathname + l.search}</div>;
+  return <div data-testid="loc">{l.pathname + l.search + l.hash}</div>;
 }
 
 function wrap(ui: React.ReactNode, initial = '/') {
@@ -180,7 +180,7 @@ describe('LogSourceHealthRows', () => {
     expect(within(segs[2]).queryByTestId('health-segment-search')).toBeNull();
     // Segment search link scopes to the source and the segment field.
     const href = within(segs[0]).getByTestId('health-segment-search').getAttribute('href') ?? '';
-    const q = new URLSearchParams(href.split('?')[1]).get('q');
+    const q = new URLSearchParams(href.split('#')[1]).get('q');
     expect(q).toBe('metadata.log_source="aws_cloudtrail" cloud.region="us-east-1"');
   });
 
@@ -235,8 +235,8 @@ describe('LogSourceHealthPanel', () => {
     fireEvent.mouseMove(chart, { clientX: 44 });
     expect(within(chart).getByTestId('health-chart-tooltip')).toBeTruthy();
     fireEvent.click(chart);
-    await waitFor(() => expect(screen.getByTestId('loc').textContent).toMatch(/^\/search\?/));
-    const params = new URLSearchParams(screen.getByTestId('loc').textContent!.split('?')[1]);
+    await waitFor(() => expect(screen.getByTestId('loc').textContent).toMatch(/^\/search#/));
+    const params = new URLSearchParams(screen.getByTestId('loc').textContent!.split('#')[1]);
     expect(params.get('q')).toBe('metadata.log_source="aws_cloudtrail"');
     expect(params.get('start')).toBe('2026-10-07T00:00:00.000Z');
     expect(params.get('end')).toBe('2026-10-07T01:00:00.000Z');
@@ -251,8 +251,8 @@ describe('LogSourceHealthPanel', () => {
       const chart = within(panel).getAllByTestId('health-band-chart')[0];
       fireEvent.mouseMove(chart, { clientX: 44 });
       fireEvent.click(chart);
-      await waitFor(() => expect(screen.getByTestId('loc').textContent).toMatch(/^\/search\?/));
-      const params = new URLSearchParams(screen.getByTestId('loc').textContent!.split('?')[1]);
+      await waitFor(() => expect(screen.getByTestId('loc').textContent).toMatch(/^\/search#/));
+      const params = new URLSearchParams(screen.getByTestId('loc').textContent!.split('#')[1]);
       expect(params.get('q')).toBe('source_type="aws_cloudtrail"');
     } finally {
       schema.profile = 'ocsf';
@@ -276,11 +276,11 @@ describe('helpers', () => {
 
   it('ORs multiple slugs in parentheses', () => {
     const href = healthSearchHref(['a', 'b'], { sourceField: 'metadata.log_source', field: 'class_name', value: 'Process Activity' });
-    expect(new URLSearchParams(href.split('?')[1]).get('q')).toBe(
+    expect(new URLSearchParams(href.split('#')[1]).get('q')).toBe(
       '(metadata.log_source="a" OR metadata.log_source="b") class_name="Process Activity"',
     );
     const udm = healthSearchHref(['a'], { sourceField: 'source_type' });
-    expect(new URLSearchParams(udm.split('?')[1]).get('q')).toBe('source_type="a"');
+    expect(new URLSearchParams(udm.split('#')[1]).get('q')).toBe('source_type="a"');
   });
 });
 

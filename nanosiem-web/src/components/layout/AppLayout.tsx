@@ -11,27 +11,19 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import {
-  Shield as LucideShield,
   ChevronDown,
-  Bot,
   Book,
   Bell,
-  Database,
   Table,
   List,
   FolderInput,
-  TrendingUp,
   LogOut,
   User,
   PenTool,
-  Activity,
   ExternalLink,
   Code,
-  Briefcase,
   Inbox,
   Target,
-  Webhook,
-  Gauge,
   ShieldCheck,
   Menu,
   Siren,
@@ -88,7 +80,12 @@ import { NotificationBell } from '@/components/NotificationBell';
 import { HelpMenu } from '@/components/support/HelpMenu';
 
 import { SettingsLayout } from '@/components/layout/settings/SettingsLayout';
-import { SETTINGS_LANDING_PERMISSIONS, settingsHomeHref } from '@/components/layout/settings/sections';
+import {
+  SETTINGS_LANDING_PERMISSIONS,
+  SETTINGS_SECTIONS,
+  isSectionVisible,
+  settingsHomeHref,
+} from '@/components/layout/settings/sections';
 const CommandPalette = lazy(() => import('@/components/shared/CommandPalette').then(m => ({ default: m.CommandPalette })));
 import { Button } from '@/components/ui/button';
 import { BetaBadge } from '@/components/ui/beta-badge';
@@ -379,9 +376,8 @@ const navigation: NavItem[] = [
   { name: 'Alerts', href: '/alerts', icon: Bell, permissions: 'alerts:view' },
   // Observability is a single top-level entry (NAN-1536) routing to the tabbed
   // console at /observability (Services · Traces · Metrics · Alerts · SLOs).
-  // Collapsed the NAN-1534 expandable Traces/Metrics group. Gated on search:view
-  // (same as Search) — observability rides the search service.
-  { name: 'Observability', href: '/observability', icon: NavActivity, permissions: 'search:view' },
+  // Gated on search:execute matching all backend OTel/SLO/Synthetics/Signals handlers.
+  { name: 'Observability', href: '/observability', icon: NavActivity, permissions: 'search:execute' },
 ];
 
 // Cases is an expandable group (per design-ref/shadcn/playbook-new-app.jsx)
@@ -405,7 +401,7 @@ const secondaryMainNavigation: NavItem[] = [
   // NAN-2357: every /api/siem-health handler requires SETTINGS_SYSTEM, so the
   // nav must too — otherwise settings:view holders get a menu item that leads
   // to an empty page (the 403 renders as "No health reports yet").
-  { name: 'Health', href: '/platform/health', icon: NavInfo, permissions: 'settings:system', capability: 'siemHealth' },
+  { name: 'Health', href: '/platform/health', icon: NavInfo, permissions: 'settings:system' },
 ];
 
 /**
@@ -449,27 +445,12 @@ const detectionNavigation: NavItem[] = [
 
 
 
-/**
- * Settings section navigation items with permission requirements
- * Requirements: 5.3
- */
-const settingsNavigation: NavItem[] = [
-  { name: 'Case Management', href: '/settings/cases', icon: Briefcase, permissions: 'settings:system', capability: 'cases' },
-  { name: 'Queues & Routing', href: '/settings/cases/queues', icon: Inbox, permissions: 'settings:system', capability: 'cases' },
-  { name: 'Playbook Repositories', href: '/playbooks/repositories', icon: FolderInput, permissions: 'playbooks:view', capability: 'playbooks' },
-  { name: 'Rarity Thresholds', href: '/settings/prevalence', icon: Activity, permissions: 'prevalence:configure' },
-  { name: 'Risk Scoring', href: '/settings/risk', icon: TrendingUp, permissions: 'risk:configure', capability: 'risk' },
-  { name: 'Storage', href: '/settings/storage', icon: Database, permissions: 'settings:retention' },
-  { name: 'Search', href: '/settings/search', icon: Gauge, permissions: 'settings:system' },
-  { name: 'AI', href: '/settings/ai', icon: Bot, permissions: ['settings:ai', 'settings:ai_providers', 'settings:agent_models'], capability: 'melod' },
-  { name: 'Webhooks', href: '/settings/webhooks', icon: Webhook, permissions: 'settings:webhooks' },
-  { name: 'GDPR', href: '/settings/gdpr', icon: ShieldCheck, permissions: 'gdpr:anonymize' },
-  { name: 'Access Control', href: '/settings/access-control', icon: LucideShield, permissions: ['users:view', 'groups:view', 'roles:view', 'apikeys:view', 'audit:view'] },
-  // NAN-5850: Settings > Hunting (runners, charter) moved out of the Hunts
-  // group, so a hunts:view role with no settings:* permission still needs the
-  // Settings link to reach it. Only the Hunting section shows for them.
-  { name: 'Hunting', href: '/settings/hunts', icon: NavCrosshair, permissions: 'hunts:view', capability: 'hunts' },
-];
+/** Rail active rule for a Cases entry (Investigate owns /inbox and /cases/:id, never /cases/search). */
+function isCasesItemActive(pathname: string, item: NavItem): boolean {
+  return item.href === '/inbox'
+    ? pathname === '/inbox' || (pathname.startsWith('/cases') && !pathname.startsWith('/cases/search'))
+    : pathname.startsWith(item.href);
+}
 
 
 /**
@@ -624,8 +605,7 @@ function UserMenuContent({
         <LogOut className="w-3.5 h-3.5" />
         Sign out
       </DropdownMenuItem>
-      <DropdownMenuSeparator />
-      <VersionBadge />
+      <VersionBadge withSeparator />
     </DropdownMenuContent>
   );
 }
@@ -639,13 +619,16 @@ function MainAppShell({ children }: AppLayoutProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pivt = usePivtState();
 
+  const { capabilities, edition } = useCapabilities();
+
   // ── PIVT keyboard shortcuts ─────────────────────────────────────────────
   // ⌘. / ctrl+.            → toggle open/close
   // ⌘⇧. / ctrl+shift+.     → switch dock ↔ float (and open if closed)
   // Escape hatch: don't fire while the user is typing into an input /
-  // textarea / contenteditable — ⌘. is a common page-search shortcut in
+  // textarea / contenteditable / CodeMirror — ⌘. is a common shortcut in
   // those contexts, and hijacking it while typing would be surprising.
   useEffect(() => {
+    if (!capabilities.melod) return;
     const handler = (e: KeyboardEvent) => {
       const action = pivtShortcutFor(e);
       if (!action) return;
@@ -655,7 +638,8 @@ function MainAppShell({ children }: AppLayoutProps) {
         tag === 'input' ||
         tag === 'textarea' ||
         tag === 'select' ||
-        target?.isContentEditable === true;
+        target?.isContentEditable === true ||
+        Boolean(target?.closest?.('.cm-editor'));
       if (isEditable) return;
       e.preventDefault();
       if (action === 'switch') {
@@ -666,14 +650,13 @@ function MainAppShell({ children }: AppLayoutProps) {
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [pivt]);
+  }, [capabilities.melod, pivt]);
 
 
   /**
    * Filter navigation items based on user permissions
    * Requirements: 5.3 - Hide menu items user cannot access
    */
-  const { capabilities } = useCapabilities();
   const filterNavItems = useCallback((items: NavItem[]): NavItem[] => {
     return items.filter(item => {
       // Build-time capability gate — open-core builds drop enterprise items.
@@ -712,10 +695,29 @@ function MainAppShell({ children }: AppLayoutProps) {
       item.href === LOG_SOURCES_PATH ? { ...item, href: ingestionHomeFor(hasPermission) } : item),
     [filterNavItems, hasPermission],
   );
-  const filteredSettingsNavigation = useMemo(() => filterNavItems(settingsNavigation), [filterNavItems]);
+  // Derive Settings rail visibility directly from SETTINGS_SECTIONS so every
+  // Settings section (source_scopes:view, agentlane:manage, compliance:export,
+  // soar:view, hunts:view, etc.) stays in lockstep with SettingsRail and never
+  // drifts or misroutes non-settings pages into Settings.
+  const filteredSettingsNavigation = useMemo(
+    () => SETTINGS_SECTIONS.filter((s) =>
+      isSectionVisible(s, {
+        capabilities,
+        edition,
+        isDemoUser,
+        isAirGap: false,
+        hasPermission,
+        hasAnyPermission,
+      })),
+    [capabilities, edition, isDemoUser, hasPermission, hasAnyPermission],
+  );
   // NAN-4540 / NAN-4925: empty unless automation is enabled; flips live with its setting.
   const automationNav = useAutomationNav();
   const automationItems = automationNav.items;
+  const automationBadges = useMemo(
+    () => (automationNav.pendingApprovals ? { '/automation/approvals': automationNav.pendingApprovals } : undefined),
+    [automationNav.pendingApprovals],
+  );
 
 
   const isCasesActive = location.pathname.startsWith('/inbox')
@@ -725,8 +727,9 @@ function MainAppShell({ children }: AppLayoutProps) {
   const isHuntsActive = isUnder(location.pathname, '/hunts');
   const isAutomationActive = location.pathname.startsWith('/automation');
   const isIngestionActive = filteredIngestionNavigation.some(item => location.pathname.startsWith(item.href));
-  const isSettingsActive = filteredSettingsNavigation.some(item => location.pathname.startsWith(item.href));
-  // NAN-5850: a role that cannot open the /settings landing (hunts:view only)
+  const isSettingsActive = location.pathname === '/settings' || location.pathname.startsWith('/settings/');
+  // NAN-5850: a role that cannot open the /settings landing (hunts:view,
+  // source_scopes:view, agentlane:manage, compliance:export, soar:view only)
   // enters Settings at the first section it can see.
   const settingsHome = settingsHomeHref(hasAnyPermission([...SETTINGS_LANDING_PERMISSIONS]), filteredSettingsNavigation[0]?.href);
 
@@ -869,7 +872,16 @@ function MainAppShell({ children }: AppLayoutProps) {
   // Keyboard shortcut to toggle sidebar (Ctrl/Cmd + B)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key === 'b') {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase();
+        const isEditable =
+          tag === 'input' ||
+          tag === 'textarea' ||
+          tag === 'select' ||
+          target?.isContentEditable === true ||
+          Boolean(target?.closest?.('.cm-editor'));
+        if (isEditable) return;
         event.preventDefault();
         autoCollapsedRef.current = false;
         localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
@@ -957,6 +969,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                   isActive={isCasesActive}
                   location={location}
                   handleNavClick={handleNavClick}
+                  isItemActive={isCasesItemActive}
                 />
               ) : (
                 <button
@@ -981,12 +994,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                 <div className="mt-1 ml-6 space-y-0.5 border-l border-border/40 pl-2">
                   {filteredCasesNavigation.map((item) => {
                     const Icon = item.icon;
-                    // Investigate owns /inbox and case detail pages, but not the
-                    // sibling Case search route (which is its own nav item).
-                    const isActive = item.href === '/inbox'
-                      ? location.pathname === '/inbox'
-                        || (location.pathname.startsWith('/cases') && !location.pathname.startsWith('/cases/search'))
-                      : location.pathname.startsWith(item.href);
+                    const isActive = isCasesItemActive(location.pathname, item);
                     return (
                       <Link
                         key={item.name}
@@ -1207,6 +1215,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                   location={location}
                   handleNavClick={handleNavClick}
                   iconSize="w-[15px] h-[15px]"
+                  badges={automationBadges}
                   beta
                 />
               ) : (
@@ -1527,9 +1536,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                   <div className="mt-1 ml-4 space-y-1">
                     {filteredCasesNavigation.map((item) => {
                       const Icon = item.icon;
-                      const isActive = item.href === '/inbox'
-                        ? location.pathname === '/inbox' || location.pathname.startsWith('/cases')
-                        : location.pathname.startsWith(item.href);
+                      const isActive = isCasesItemActive(location.pathname, item);
                       return (
                         <Link
                           key={item.name}
@@ -1732,7 +1739,10 @@ function MainAppShell({ children }: AppLayoutProps) {
                           )}
                         >
                           <Icon className="w-3.5 h-3.5" />
-                          {item.name}
+                          <span className="flex-1">{item.name}</span>
+                          {item.href === '/automation/approvals' && automationNav.pendingApprovals && (
+                            <span className="font-mono text-[10px] tabular-nums text-warn">{automationNav.pendingApprovals}</span>
+                          )}
                         </Link>
                       );
                     })}
@@ -1818,7 +1828,7 @@ function MainAppShell({ children }: AppLayoutProps) {
             <RailThemeStrip className="mb-3" testId="mobile-rail-theme" />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button data-testid="mobile-user-menu" className="flex items-center gap-3 w-full hover:bg-accent/50 rounded-xl p-2 -m-2 transition-colors">
+                <button data-testid="mobile-user-menu" className="flex items-center gap-3 w-full hover:bg-accent/50 rounded-md p-2 -m-2 transition-colors">
                   <div className="w-8 h-8 bg-primary/20 rounded-full flex items-center justify-center">
                     <span className="text-xs font-medium text-primary">{getUserInitials()}</span>
                   </div>

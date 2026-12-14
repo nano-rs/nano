@@ -1,0 +1,23 @@
+{
+  "id": "cisco_vcs",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco VCS Expressway",
+  "description": "Google SecOps [CISCO_VCS] (SYSLOG) — Cisco VCS Expressway SIP/H.323 call and registration syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:25:01 vcs-exp01.corp.internal tvcs: Event=\"Call Attempted\" Service=\"SIP\" Src-ip=\"10.45.1.12\" Src-port=\"5061\" Src-alias=\"sip:jdoe@corp.example\" Dst-alias=\"sip:partner@external.example\" Protocol=\"TLS\" Level=\"1\" UTCTime=\"2026-11-15 12:25:01,115\"",
+    "<134>Nov 15 12:25:19 vcs-exp01.corp.internal tvcs: Event=\"Call Connected\" Service=\"SIP\" Src-ip=\"10.45.1.12\" Src-port=\"5061\" Src-alias=\"sip:jdoe@corp.example\" Dst-alias=\"sip:partner@external.example\" Protocol=\"TLS\" Level=\"1\" UTCTime=\"2026-11-15 12:25:19,115\"",
+    "<134>Nov 15 12:26:08 vcs-exp01.corp.internal tvcs: Event=\"Call Disconnected\" Service=\"SIP\" Src-ip=\"10.45.1.12\" Src-port=\"5061\" Src-alias=\"sip:jdoe@corp.example\" Dst-alias=\"sip:partner@external.example\" Protocol=\"TLS\" Level=\"1\" UTCTime=\"2026-11-15 12:26:08,115\"",
+    "<134>Nov 15 12:26:44 vcs-exp01.corp.internal tvcs: Event=\"Call Rejected\" Service=\"SIP\" Src-ip=\"198.51.100.91\" Src-port=\"5060\" Src-alias=\"sip:scanner@bad.example\" Dst-alias=\"sip:admin@corp.example\" Protocol=\"UDP\" Level=\"2\" UTCTime=\"2026-11-15 12:26:44,115\"",
+    "<134>Nov 15 12:27:15 vcs-exp01.corp.internal tvcs: Event=\"Registration Requested\" Service=\"SIP\" Src-ip=\"10.45.2.25\" Src-port=\"5061\" Src-alias=\"sip:mchen@corp.example\" Dst-alias=\"sip:vcs-exp01.corp.example\" Protocol=\"TLS\" Level=\"1\" UTCTime=\"2026-11-15 12:27:15,115\"",
+    "<134>Nov 15 12:28:04 vcs-exp01.corp.internal tvcs: Event=\"Call Attempted\" Service=\"H323\" Src-ip=\"10.45.3.18\" Src-port=\"1720\" Src-alias=\"h323:room-ny@corp.example\" Dst-alias=\"h323:room-ldn@corp.example\" Protocol=\"TCP\" Level=\"1\" UTCTime=\"2026-11-15 12:28:04,115\"",
+    "<134>Nov 15 12:28:41 vcs-exp01.corp.internal tvcs: Event=\"Authentication Failure\" Service=\"SIP\" Src-ip=\"192.0.2.84\" Src-port=\"5060\" Src-alias=\"sip:probe@unknown.example\" Dst-alias=\"sip:vcs-exp01.corp.example\" Protocol=\"UDP\" Level=\"3\" UTCTime=\"2026-11-15 12:28:41,115\""
+  ]
+}

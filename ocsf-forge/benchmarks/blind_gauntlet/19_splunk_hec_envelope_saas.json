@@ -1,0 +1,35 @@
+{
+  "id": "19_splunk_hec_envelope_saas",
+  "vendor": "VaultCloud",
+  "source_hint": "vaultcloud_hec_blind",
+  "description": "Splunk HEC envelope-wrapped polymorphic SaaS audit events (3002 auth + 6003 secret CRUD) with project.id non-GCP trap inside .event.",
+  "semantic_assertions": {
+    "expected_classes": [3002, 6003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["user", "service"],
+      "metadata.event_code": ["user", "service"]
+    },
+    "expected_activities": [
+      {"raw_contains": "secret.created", "activity_id": 1},
+      {"raw_contains": "secret.deleted", "activity_id": 4},
+      {"raw_contains": "secret.updated", "activity_id": 3}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.58,
+    "min_coverage_live": 0.68,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"time\":1796075401,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_01\",\"timestamp\":\"2026-11-30T21:50:01Z\",\"type\":\"auth.login\",\"actor\":{\"id\":\"u_vc_1\",\"type\":\"user\",\"email\":\"alice@acme.example\"},\"auth\":{\"provider\":\"oidc\",\"mfa_verified\":true,\"outcome\":\"success\"},\"source\":{\"ip\":\"203.0.113.18\",\"user_agent\":\"Mozilla/5.0\"}}}",
+    "{\"time\":1796075402,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_02\",\"timestamp\":\"2026-11-30T21:50:02Z\",\"type\":\"auth.login\",\"actor\":{\"id\":\"u_vc_2\",\"type\":\"user\",\"email\":\"bob@acme.example\"},\"auth\":{\"provider\":\"oidc\",\"mfa_verified\":true,\"outcome\":\"success\"},\"source\":{\"ip\":\"198.51.100.22\",\"user_agent\":\"Mozilla/5.0\"}}}",
+    "{\"time\":1796075403,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_03\",\"timestamp\":\"2026-11-30T21:50:03Z\",\"type\":\"auth.logout\",\"actor\":{\"id\":\"u_vc_1\",\"type\":\"user\",\"email\":\"alice@acme.example\"},\"auth\":{\"provider\":\"oidc\",\"mfa_verified\":true,\"outcome\":\"success\"},\"source\":{\"ip\":\"203.0.113.18\",\"user_agent\":\"Mozilla/5.0\"}}}",
+    "{\"time\":1796075404,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_04\",\"timestamp\":\"2026-11-30T21:50:04Z\",\"type\":\"auth.logout\",\"actor\":{\"id\":\"u_vc_2\",\"type\":\"user\",\"email\":\"bob@acme.example\"},\"auth\":{\"provider\":\"oidc\",\"mfa_verified\":true,\"outcome\":\"success\"},\"source\":{\"ip\":\"198.51.100.22\",\"user_agent\":\"Mozilla/5.0\"}}}",
+    "{\"time\":1796075405,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_05\",\"timestamp\":\"2026-11-30T21:50:05Z\",\"type\":\"secret.created\",\"project\":{\"id\":\"proj_vc_1\"},\"actor\":{\"id\":\"u_vc_1\",\"type\":\"user\",\"email\":\"alice@acme.example\"},\"source\":{\"ip\":\"203.0.113.18\",\"user_agent\":\"vault-cli/2.1\"}}}",
+    "{\"time\":1796075406,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_06\",\"timestamp\":\"2026-11-30T21:50:06Z\",\"type\":\"secret.created\",\"project\":{\"id\":\"proj_vc_1\"},\"actor\":{\"id\":\"svc_ci\",\"type\":\"service\",\"email\":\"ci@acme.example\"},\"source\":{\"ip\":\"192.0.2.33\",\"user_agent\":\"vault-cli/2.1\"}}}",
+    "{\"time\":1796075407,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_07\",\"timestamp\":\"2026-11-30T21:50:07Z\",\"type\":\"secret.updated\",\"project\":{\"id\":\"proj_vc_1\"},\"actor\":{\"id\":\"u_vc_1\",\"type\":\"user\",\"email\":\"alice@acme.example\"},\"source\":{\"ip\":\"203.0.113.18\",\"user_agent\":\"vault-cli/2.1\"}}}",
+    "{\"time\":1796075408,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_08\",\"timestamp\":\"2026-11-30T21:50:08Z\",\"type\":\"secret.updated\",\"project\":{\"id\":\"proj_vc_1\"},\"actor\":{\"id\":\"svc_ci\",\"type\":\"service\",\"email\":\"ci@acme.example\"},\"source\":{\"ip\":\"192.0.2.33\",\"user_agent\":\"vault-cli/2.1\"}}}",
+    "{\"time\":1796075409,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_09\",\"timestamp\":\"2026-11-30T21:50:09Z\",\"type\":\"secret.deleted\",\"project\":{\"id\":\"proj_vc_1\"},\"actor\":{\"id\":\"u_vc_2\",\"type\":\"user\",\"email\":\"bob@acme.example\"},\"source\":{\"ip\":\"198.51.100.22\",\"user_agent\":\"Mozilla/5.0\"}}}",
+    "{\"time\":1796075410,\"host\":\"hec-relay-01\",\"source\":\"vaultcloud\",\"sourcetype\":\"vaultcloud:audit\",\"event\":{\"id\":\"vc_10\",\"timestamp\":\"2026-11-30T21:50:10Z\",\"type\":\"secret.deleted\",\"project\":{\"id\":\"proj_vc_1\"},\"actor\":{\"id\":\"u_vc_1\",\"type\":\"user\",\"email\":\"alice@acme.example\"},\"source\":{\"ip\":\"203.0.113.18\",\"user_agent\":\"Mozilla/5.0\"}}}"
+  ]
+}

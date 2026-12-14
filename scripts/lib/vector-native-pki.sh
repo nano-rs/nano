@@ -779,6 +779,36 @@ pki_restart_hint() {
     for argument in "$@"; do NANO_VQ_PKI_RESTART_HINT+=" $(printf '%q' "$argument")"; done
     NANO_VQ_PKI_RESTART_HINT+=' restart vector'
 }
+# NAN-6105: detect pure nanostore Compose topologies (single-VM or multi-VM).
+# nano-spool has no Vector container: it hot-reloads client-ca.crt every ~5s
+# and drains existing persistent HTTP/2 :6000 connections via GOAWAY on CA
+# reload, so certificate issue/revocation never restarts a `vector` service.
+is_nanostore_topology() {
+    local install="$1" engine compose_file overlays inplace val
+    engine="${NANO_STORAGE_ENGINE:-$(env_file_value "$install/.env" NANO_STORAGE_ENGINE)}"
+    engine="$(printf '%s' "$engine" | tr '[:upper:]' '[:lower:]')"
+    case "$engine" in
+        nanostore|spool|nano/spool|nano-spool|ocsf|nano-ocsf) return 0 ;;
+    esac
+    inplace="${NANO_STORAGE_INPLACE:-$(env_file_value "$install/.env" NANO_STORAGE_INPLACE)}"
+    [[ "$inplace" == "1" ]] && return 0
+    compose_file="${COMPOSE_FILE:-$(env_file_value "$install/.env" COMPOSE_FILE)}"
+    overlays="${NANO_COMPOSE_OVERLAYS:-$(env_file_value "$install/.env" NANO_COMPOSE_OVERLAYS)}"
+    case "$compose_file $overlays" in
+        *docker-compose.nanostore*|*docker-compose.inplace-nanostore.yml*) return 0 ;;
+    esac
+    for val in NANO_OCSF_DATA_DIR NANO_OCSF_INGEST_URLS NANO_OCSF_INGEST_URL NANO_INTERNAL_CONTROL_TOKEN; do
+        [[ -n "$(env_file_value "$install/.env" "$val")" ]] && return 0
+    done
+    if [[ ! -f "$install/docker-compose.opensource.yml" ]] && {
+        [[ -f "$install/deploy/compose/docker-compose.nanostore.yml" ]] \
+            || [[ -f "$install/deploy/compose/docker-compose.nanostore-multivm.yml" ]]
+    }; then
+        return 0
+    fi
+    return 1
+}
+
 # NAN-5966: a single host's Compose arguments: the install's overlays too (TLS,
 # Agent Lane gate), read and checked by scripts/lib/compose-overlays.sh exactly
 # as scripts/nano does (NAN-5968), so a Compose call here (and the hints it
@@ -809,11 +839,14 @@ pki_single_host_args() {
         ${NANO_OVERLAY_ARGS[@]+"${NANO_OVERLAY_ARGS[@]}"})
 }
 compose_restart_vector() {
-    local install="$1" args=() rc=0
+    local install="$1" args=() rc=0 services=""
     NANO_VQ_PKI_RESTART_HINT=""
     if [[ ! -f "$install/.env" ]]; then
         note "!! $install/.env is missing; run install.sh first."
         return 1
+    fi
+    if is_nanostore_topology "$install"; then
+        return 0
     fi
     if [[ -f "$install/.nano-role.env" ]]; then
         args=(--project-directory "$install/deploy/compose" --env-file "$install/.env"
@@ -824,6 +857,12 @@ compose_restart_vector() {
     fi
     pki_single_host_args "$install" || return 1
     args=("${PKI_COMPOSE_ARGS[@]}")
+    services=$(docker compose "${args[@]}" config --services </dev/null 2>/dev/null || true)
+    if [[ -n "$services" ]] && ! printf '%s\n' "$services" | grep -qx vector; then
+        # Topology has no `vector` service (e.g. custom nanostore compose file);
+        # rely on nano-spool native client-ca.crt hot-reload + HTTP/2 GOAWAY drain.
+        return 0
+    fi
     pki_restart_hint "${args[@]}"
     if [[ ! -r "$LIB_DIR/vector-quiesce.sh" ]]; then
         note "!! scripts/lib/vector-quiesce.sh is missing: restarting Vector without closing ingest first"
@@ -938,7 +977,9 @@ cmd_client_cert() {
                 ((this_ingest == 0)) || apply_local_ingest "$install"
             elif [[ -n "$tls" && -d "$tls" ]]; then
                 install_bundle "$pki/client-ca.crt" "$tls" || true
-                if compose_restart_vector "$install"; then
+                if is_nanostore_topology "$install"; then
+                    note "Updated $tls/client-ca.crt: nanostore hot-reloads client-ca.crt and drains active :6000 HTTP/2 connections via GOAWAY (no Vector restart required); '$name' is refused from now on."
+                elif compose_restart_vector "$install"; then
                     note "Restarted Vector: '$name' is refused from now on."
                 else
                     note "!! The revocation is NOT effective yet: Vector could not be restarted here."
@@ -977,7 +1018,9 @@ cmd_client_cert() {
             # NAN-5966: on a single host the issue ends with a Vector restart; a
             # .env that restart cannot use stops here, before anything is issued,
             # so running the same command again after fixing it works.
+            # NAN-6105: nanostore hot-reloads client-ca.crt natively (no Vector).
             if ((!external && !role_split)) && [[ -n "$tls" && -d "$tls" ]] \
+                && ! is_nanostore_topology "$install" \
                 && ! pki_single_host_args "$install"; then
                 note "!! Nothing was issued."
                 exit 1
@@ -991,7 +1034,9 @@ cmd_client_cert() {
                 role_split_publish "$install" "$pki" "the new sender '$name'"
                 ((this_ingest == 0)) || apply_local_ingest "$install"
             elif [[ -n "$tls" && -d "$tls" ]]; then
-                if compose_restart_vector "$install"; then
+                if is_nanostore_topology "$install"; then
+                    note "Updated $tls/client-ca.crt: nanostore hot-reloads client-ca.crt automatically (no Vector restart required); the listener accepts '$name' shortly."
+                elif compose_restart_vector "$install"; then
                     note "Restarted Vector: the listener now accepts '$name'."
                 else
                     if [[ -n "$NANO_VQ_PKI_RESTART_HINT" ]]; then

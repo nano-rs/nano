@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Patroni on_start / on_role_change callback (NAN-5214).
+
+On the primary only:
+* ensure the replication role exists with the shared password (a converted
+  single-postgres cluster predates it; Patroni creates it only on initdb);
+* make the inventory's dynamic settings authoritative (synchronous mode and
+  max_connections live in etcd after the first bootstrap, so a changed
+  inventory is applied here, through the local REST API).
+
+Best effort and idempotent: a failure is logged and retried at the next
+role change or restart; it never stops PostgreSQL.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import ssl
+import subprocess
+import sys
+import urllib.request
+
+
+def log(message: str) -> None:
+    print(f"nano-patroni-callback: {message}", file=sys.stderr, flush=True)
+
+
+def ensure_replication_role() -> None:
+    user = os.environ.get("NANO_PG_REPLICATION_USER", "nano_replicator")
+    password = os.environ.get("NANO_PG_REPLICATION_PASSWORD", "")
+    superuser = os.environ.get("NANO_PG_SUPERUSER", "nanosiem")
+    if not password:
+        log("no replication password in the environment; skipping role check")
+        return
+    # psql reads the password from the environment (\\getenv), so it never
+    # appears on a command line.
+    script = """
+\\getenv password NANO_PG_REPLICATION_PASSWORD
+SELECT format('CREATE ROLE %I WITH REPLICATION LOGIN', :'user')
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'user') \\gexec
+SELECT format('ALTER ROLE %I WITH REPLICATION LOGIN PASSWORD %L', :'user', :'password') \\gexec
+"""
+    subprocess.run(
+        [
+            "psql", "-h", "/var/run/postgresql", "-U", superuser, "-d", "postgres",
+            "-v", "ON_ERROR_STOP=1", "-q", "-v", f"user={user}",
+        ],
+        input=script.encode(),
+        check=True,
+        timeout=30,
+        stdout=subprocess.DEVNULL,
+    )
+
+
+def patch_dynamic_config() -> None:
+    mode = os.environ.get("NANO_POSTGRES_HA_SYNC_MODE", "on")
+    desired = {
+        "synchronous_mode": mode in {"on", "strict"},
+        "synchronous_mode_strict": mode == "strict",
+        "synchronous_node_count": 1,
+        "failsafe_mode": True,
+        "ttl": int(os.environ.get("NANO_PATRONI_TTL", "20")),
+        "loop_wait": int(os.environ.get("NANO_PATRONI_LOOP_WAIT", "2")),
+        "retry_timeout": int(os.environ.get("NANO_PATRONI_RETRY_TIMEOUT", "4")),
+        "postgresql": {
+            "use_pg_rewind": True,
+            "use_slots": True,
+            "parameters": {"max_connections": int(os.environ.get("POSTGRES_MAX_CONNECTIONS", "200"))},
+        },
+    }
+    context = ssl.create_default_context(cafile="/run/nano-tls/ca.crt")
+    context.check_hostname = False
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    auth = base64.b64encode(
+        f"{os.environ.get('NANO_PATRONI_API_USER', '')}:{os.environ.get('NANO_PATRONI_API_PASSWORD', '')}".encode()
+    ).decode()
+    request = urllib.request.Request(
+        "https://127.0.0.1:8008/config",
+        data=json.dumps(desired).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Basic {auth}"},
+        method="PATCH",
+    )
+    with urllib.request.urlopen(request, timeout=10, context=context) as response:
+        response.read()
+
+
+def record_cluster_marker() -> None:
+    """NAN-5214: remember that this install was initialised (any role).
+
+    The bootstrap member refuses to initdb while this marker (on its own
+    volume, not the data volume) names a system identifier.
+    """
+    marker = "/var/lib/nano-ha-state/cluster.json"
+    if os.path.exists(marker):
+        return
+    output = subprocess.run(
+        ["pg_controldata", "-D", "/var/lib/postgresql/data"],
+        capture_output=True, text=True, timeout=30, check=True,
+    ).stdout
+    system_id = next(
+        (line.split(":", 1)[1].strip() for line in output.splitlines()
+         if line.startswith("Database system identifier")), "",
+    )
+    if not system_id:
+        return
+    temporary = marker + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump({"system_identifier": system_id, "scope": os.environ.get("NANO_POSTGRES_HA_SCOPE", "")}, handle)
+    os.replace(temporary, marker)
+    log(f"recorded cluster system identifier {system_id}")
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        return 0
+    action, role = sys.argv[1], sys.argv[2]
+    try:
+        record_cluster_marker()
+    except Exception as error:  # noqa: BLE001 - best effort, see docstring
+        log(f"record_cluster_marker failed: {error}")
+    if role not in {"primary", "master"}:
+        return 0
+    log(f"{action}: primary; reconciling replication role and dynamic configuration")
+    for step in (ensure_replication_role, patch_dynamic_config):
+        try:
+            step()
+        except Exception as error:  # noqa: BLE001 - best effort, see docstring
+            log(f"{step.__name__} failed: {error}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

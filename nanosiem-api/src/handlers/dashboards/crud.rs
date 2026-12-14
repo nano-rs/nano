@@ -29,6 +29,7 @@ use crate::{error::ApiError, state::AppState};
 ///
 /// Query params:
 /// - filter: "my" (default) for user's own dashboards, "all" for all accessible dashboards
+/// - limit: page size, 1..=1000 (default 1000); offset: rows to skip (default 0)
 #[utoipa::path(
     get,
     path = "/api/dashboards",
@@ -49,9 +50,15 @@ pub async fn list_dashboards(
 
     let repo = DashboardRepository::new(state.pool.clone());
 
+    // Bounded (limit 1..=1000, default 1000; offset >= 0): never an unbounded
+    // read of every dashboard's JSONB panels/layout.
+    let (limit, offset) = nanosiem_core::db::repository::dashboards::clamp_list_page(
+        query.limit,
+        query.offset,
+    );
     let dashboards = match query.filter.as_str() {
-        "all" => repo.list_for_user(auth.user_id()).await?,
-        _ => repo.list_owned_by_user(auth.user_id()).await?, // "my" or default
+        "all" => repo.list_for_user(auth.user_id(), limit, offset).await?,
+        _ => repo.list_owned_by_user(auth.user_id(), limit, offset).await?, // "my" or default
     };
 
     let mut summaries: Vec<DashboardSummary> =

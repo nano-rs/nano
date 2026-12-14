@@ -1,0 +1,29 @@
+{
+  "id": "panther_onelogin_events",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "OneLogin Events (Panther Analysis)",
+  "description": "Sanitized authentic OneLogin.Events JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/indicator_creation_rules",
+  "samples": [
+    "{\"actor_user_id\":123456,\"actor_user_name\":\"Bob Cat\",\"authentication_factor_description\":\"2FA Name\",\"event_type_id\":\"172\",\"user_id\":123456,\"user_name\":\"Bob Cat\"}",
+    "{\"actor_user_id\":123456,\"actor_user_name\":\"Bob Cat\",\"event_type_id\":5,\"ipaddr\":\"192.168.1.1\",\"user_id\":12345,\"user_name\":\"Bob Cat\"}",
+    "{\"actor_user_id\":123456,\"actor_user_name\":\"Bob Cat\",\"event_type_id\":\"24\",\"otp_device_name\":\"2FA Name\",\"user_id\":123456,\"user_name\":\"Bob Cat\"}",
+    "{\"actor_user_id\":123456,\"actor_user_name\":\"Bob Cat\",\"event_type_id\":\"6\",\"risk_score\":55,\"user_id\":123456,\"user_name\":\"Bob Cat\"}",
+    "{\"actor_user_id\":123456,\"actor_user_name\":\"Bob Cat\",\"event_type_id\":13,\"user_id\":12345,\"user_name\":\"Bob Cat\"}",
+    "{\"actor_user_name\":\"Bobert O'Bobly\",\"event_type_id\":72,\"privilege_name\":\"Super user\",\"user_name\":\"Evil Bob\"}",
+    "{\"app_name\":\"confluence\",\"event_type_id\":\"8\",\"user_id\":123456,\"user_name\":\"Bob Cat\"}",
+    "{\"actor_user_id\":123456,\"actor_user_name\":\"Bob Cat\",\"event_type_id\":\"5\",\"ipaddr\":\"203.0.113.55\",\"user_id\":123456,\"user_name\":\"Bob Cat\"}"
+  ]
+}

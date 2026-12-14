@@ -1,0 +1,22 @@
+{
+  "id": "forgerock_am_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Forgerock Am Audit",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Forgerock Am Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"_id\":\"fr-am-0001\",\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"eventName\":\"AM-TREE-LOGIN-COMPLETED\",\"transactionId\":\"fr-tx-0001\",\"userId\":\"id=alice,ou=user,dc=corp,dc=example,dc=com\",\"realm\":\"/alpha\",\"component\":\"Authentication\",\"client\":{\"ip\":\"203.0.113.15\",\"port\":54321},\"result\":\"SUCCESSFUL\",\"entries\":[{\"moduleId\":\"WebAuthn\",\"result\":\"SUCCESSFUL\"}]}",
+    "{\"_id\":\"fr-am-0002\",\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"eventName\":\"AM-TREE-LOGIN-FAILED\",\"transactionId\":\"fr-tx-0002\",\"userId\":\"id=bob,ou=user,dc=corp,dc=example,dc=com\",\"realm\":\"/alpha\",\"component\":\"Authentication\",\"client\":{\"ip\":\"203.0.113.77\",\"port\":48210},\"result\":\"FAILED\",\"entries\":[{\"moduleId\":\"DataStoreDecision\",\"result\":\"FAILED\",\"info\":{\"failureReason\":\"INVALID_PASSWORD\"}}]}",
+    "{\"_id\":\"fr-am-0003\",\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"eventName\":\"AM-ACCESS-OUTCOME\",\"transactionId\":\"fr-tx-0003\",\"userId\":\"id=charlie,ou=user,dc=corp,dc=example,dc=com\",\"realm\":\"/alpha\",\"component\":\"OAuth\",\"client\":{\"ip\":\"198.51.100.44\",\"port\":55110},\"http\":{\"request\":{\"method\":\"POST\",\"path\":\"/am/oauth2/alpha/access_token\"}},\"response\":{\"status\":\"SUCCESSFUL\",\"statusCode\":\"200\"}}",
+    "{\"_id\":\"fr-am-0004\",\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"eventName\":\"AM-CONFIG-CHANGE\",\"transactionId\":\"fr-tx-0004\",\"userId\":\"id=amadmin,ou=user,dc=corp,dc=example,dc=com\",\"realm\":\"/\",\"component\":\"Configuration\",\"client\":{\"ip\":\"10.20.0.15\",\"port\":51204},\"operation\":\"UPDATE\",\"objectId\":\"realm/alpha/services/OAuth2Provider\",\"result\":\"SUCCESSFUL\"}",
+    "{\"_id\":\"fr-am-0005\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"eventName\":\"AM-SESSION-LOGOUT\",\"transactionId\":\"fr-tx-0005\",\"userId\":\"id=dave,ou=user,dc=corp,dc=example,dc=com\",\"realm\":\"/alpha\",\"component\":\"Session\",\"client\":{\"ip\":\"10.20.1.25\",\"port\":52104},\"result\":\"SUCCESSFUL\"}",
+    "{\"_id\":\"fr-am-0006\",\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"eventName\":\"AM-ACCESS-OUTCOME\",\"transactionId\":\"fr-tx-0006\",\"userId\":\"id=eve,ou=user,dc=corp,dc=example,dc=com\",\"realm\":\"/alpha\",\"component\":\"Policy\",\"client\":{\"ip\":\"192.0.2.88\",\"port\":59102},\"http\":{\"request\":{\"method\":\"GET\",\"path\":\"/am/json/realms/root/users\"}},\"response\":{\"status\":\"FAILED\",\"statusCode\":\"403\"}}"
+  ]
+}

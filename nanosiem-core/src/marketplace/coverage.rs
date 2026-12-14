@@ -584,14 +584,10 @@ impl MarketplaceCoverageService {
 
     /// Recompute coverage unconditionally, bypassing the cache.
     pub async fn recompute(&self) -> Result<MarketplaceCoverage, MarketplaceError> {
-        // 1. Look up installed slug → name from Postgres so the hero chips can
-        // render display labels rather than raw slugs. We pull both because
-        // the recommended map is keyed by slug but the chips show the name.
-        let installed: Vec<(String, String)> = sqlx::query_as(
-            "SELECT slug, name FROM marketplace_catalog WHERE installed = true",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        // 1. Collect all active enrichment providers: installed marketplace
+        // catalog entries, active signed platform feeds (`ipinfo_lite`,
+        // `threatfox`, `tor_exit_nodes`), and enabled `threat_intel_providers`.
+        let installed = load_covered_provider_slugs(&self.pool).await?;
 
         // 2. Fan one query at ClickHouse — built against the active schema.
         let fetched =
@@ -599,8 +595,8 @@ impl MarketplaceCoverageService {
         let telemetry_available = fetched.is_some();
         let counts = fetched.unwrap_or_default();
 
-        // 3. Project each artifact row using the counts + installed set + the
-        // recommended map.
+        // 3. Project each artifact row using the counts + covered providers +
+        // the recommended map.
         let artifacts = ARTIFACTS
             .iter()
             .map(|(id, label, recommended)| {
@@ -619,15 +615,7 @@ impl MarketplaceCoverageService {
                     ((enriched as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8
                 };
 
-                let mut have = Vec::new();
-                let mut missing = Vec::new();
-                for slug in *recommended {
-                    if let Some((_, name)) = installed.iter().find(|(s, _)| s == slug) {
-                        have.push(name.clone());
-                    } else {
-                        missing.push(human_name_for(slug));
-                    }
-                }
+                let (have, missing) = partition_recommended_providers(recommended, &installed);
 
                 ArtifactCoverage {
                     id: (*id).to_string(),
@@ -649,9 +637,139 @@ impl MarketplaceCoverageService {
     }
 }
 
+/// Normalize a catalog slug, platform feed id, or threat-intel provider id to
+/// the canonical slug used in [`ARTIFACTS`].
+pub fn canonical_coverage_slug(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ipinfo_lite" | "ipinfo-lite" => "ipinfo_lite".to_string(),
+        "tor_exit_nodes" | "tor-exit-nodes" | "tor" => "tor-exit-nodes".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Merge installed catalog rows, active platform feed ids, and enabled
+/// threat-intel provider ids into a deduplicated `(canonical_slug, display_name)`
+/// list. Explicit catalog display names win when both exist.
+pub fn merge_covered_providers(
+    catalog_installed: &[(String, String)],
+    active_platform_feeds: &[String],
+    enabled_threat_intel: &[String],
+) -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    let mut merged = Vec::new();
+
+    for (slug, name) in catalog_installed {
+        let canonical = canonical_coverage_slug(slug);
+        if seen.insert(canonical.clone()) {
+            merged.push((canonical, name.clone()));
+        }
+    }
+
+    for feed_id in active_platform_feeds {
+        let canonical = canonical_coverage_slug(feed_id);
+        if seen.insert(canonical.clone()) {
+            let label = human_name_for(&canonical);
+            merged.push((canonical, label));
+        }
+    }
+
+    for provider in enabled_threat_intel {
+        let canonical = canonical_coverage_slug(provider);
+        if seen.insert(canonical.clone()) {
+            let label = human_name_for(&canonical);
+            merged.push((canonical, label));
+        }
+    }
+
+    merged
+}
+
+/// Partition a row's recommended slugs into `(have, missing)` display names
+/// using canonical slug matching.
+pub fn partition_recommended_providers(
+    recommended: &[&str],
+    covered: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
+    let mut have = Vec::new();
+    let mut missing = Vec::new();
+    for slug in recommended {
+        let canonical = canonical_coverage_slug(slug);
+        if let Some((_, name)) = covered
+            .iter()
+            .find(|(s, _)| canonical_coverage_slug(s) == canonical)
+        {
+            have.push(name.clone());
+        } else {
+            missing.push(human_name_for(slug));
+        }
+    }
+    (have, missing)
+}
+
+/// Load every active enrichment provider counted by the Marketplace Coverage
+/// Hero:
+/// 1. `marketplace_catalog WHERE installed = true`
+/// 2. Active feeds in `platform_feed_state` (`ipinfo_lite`, `threatfox`, `tor_exit_nodes`)
+/// 3. Enabled providers in `threat_intel_providers` (enterprise table; skipped
+///    gracefully on open-core installs where the table does not exist).
+pub async fn load_covered_provider_slugs(
+    pool: &PgPool,
+) -> Result<Vec<(String, String)>, MarketplaceError> {
+    let catalog_installed: Vec<(String, String)> = sqlx::query_as(
+        "SELECT slug, name FROM marketplace_catalog WHERE installed = true",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut active_platform_feeds = Vec::new();
+    match crate::platform_enrichment::state::StateRepository::new(pool.clone())
+        .get()
+        .await
+    {
+        Ok(Some(row)) => {
+            for (feed_id, install) in row.feeds {
+                if install.active {
+                    active_platform_feeds.push(feed_id);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(error = %err, "marketplace_coverage: could not read platform_feed_state");
+        }
+    }
+
+    let mut enabled_threat_intel = Vec::new();
+    let has_ti_table: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.threat_intel_providers') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    if has_ti_table {
+        match sqlx::query_scalar::<_, String>(
+            "SELECT provider FROM threat_intel_providers WHERE enabled = true",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => enabled_threat_intel = rows,
+            Err(err) => {
+                warn!(error = %err, "marketplace_coverage: could not read threat_intel_providers");
+            }
+        }
+    }
+
+    Ok(merge_covered_providers(
+        &catalog_installed,
+        &active_platform_feeds,
+        &enabled_threat_intel,
+    ))
+}
+
 /// Best-effort display name for a slug that isn't installed yet (so it has no
 /// row in `marketplace_catalog`). Falls back to a Title-cased slug.
-fn human_name_for(slug: &str) -> String {
+pub fn human_name_for(slug: &str) -> String {
     match slug {
         "abuseipdb" => "AbuseIPDB".to_string(),
         "greynoise" => "GreyNoise".to_string(),
@@ -818,6 +936,48 @@ mod tests {
             sql.contains("NOT IN {nano_source_deny:Array(String)}") && !sql.contains("weird"),
             "scope values must be bound, not SQL text:\n{sql}"
         );
+    }
+
+    #[test]
+    fn merge_covered_providers_includes_active_platform_feeds_and_threat_intel() {
+        let catalog_installed = vec![("okta".to_string(), "Okta".to_string())];
+        let active_platform_feeds = vec![
+            "ipinfo_lite".to_string(),
+            "threatfox".to_string(),
+            "tor_exit_nodes".to_string(),
+        ];
+        let enabled_threat_intel = vec![
+            "virustotal".to_string(),
+            "abuseipdb".to_string(),
+            // Duplicate of active platform feed should dedupe cleanly
+            "threatfox".to_string(),
+        ];
+
+        let covered = merge_covered_providers(
+            &catalog_installed,
+            &active_platform_feeds,
+            &enabled_threat_intel,
+        );
+
+        let (ip_have, ip_missing) = partition_recommended_providers(
+            &["abuseipdb", "greynoise", "virustotal", "ipinfo_lite", "tor-exit-nodes"],
+            &covered,
+        );
+        assert_eq!(
+            ip_have,
+            vec!["AbuseIPDB", "VirusTotal", "IPinfo Lite", "Tor Exit Nodes"]
+        );
+        assert_eq!(ip_missing, vec!["GreyNoise"]);
+
+        let (domain_have, domain_missing) =
+            partition_recommended_providers(&["virustotal", "urlhaus", "threatfox"], &covered);
+        assert_eq!(domain_have, vec!["VirusTotal", "ThreatFox"]);
+        assert_eq!(domain_missing, vec!["URLhaus"]);
+
+        let (asn_have, asn_missing) =
+            partition_recommended_providers(&["ipinfo_lite", "shodan"], &covered);
+        assert_eq!(asn_have, vec!["IPinfo Lite"]);
+        assert_eq!(asn_missing, vec!["Shodan"]);
     }
 }
 

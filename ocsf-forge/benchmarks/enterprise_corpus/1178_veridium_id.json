@@ -1,0 +1,24 @@
+{
+  "id": "veridium_id",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "VeridiumID by Veridium",
+  "description": "Google SecOps [VERIDIUM_ID] (Syslog + KV) — VeridiumID passwordless biometric authentication syslog key-value",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 veridium01.corp.internal veridiumid: timestamp=2026-11-15T22:00:05Z event=BIOMETRIC_AUTH user=a.morgan@corp.example src_ip=192.0.2.201 device_os=iOS auth_factor=4F_TouchlessID app=CitrixGateway status=SUCCESS",
+    "<134>Nov 16 22:07:18 veridium01.corp.internal veridiumid: timestamp=2026-11-16T22:07:18Z event=BIOMETRIC_AUTH user=b.patel@corp.example src_ip=192.0.2.219 device_os=Android auth_factor=FaceID_Liveness app=CorporateVPN status=SUCCESS",
+    "<134>Nov 17 22:14:31 veridium01.corp.internal veridiumid: timestamp=2026-11-17T22:14:31Z event=BIOMETRIC_AUTH_FAIL user=c.rivera@corp.example src_ip=198.51.100.19 device_os=iOS auth_factor=4F_TouchlessID app=CorporateVPN status=FAILURE",
+    "<134>Nov 18 22:21:44 veridium01.corp.internal veridiumid: timestamp=2026-11-18T22:21:44Z event=DEVICE_ENROLLMENT user=d.kim@corp.example src_ip=198.51.100.34 device_os=iOS auth_factor=FIDO2_Passkey app=VeridiumEnroll status=SUCCESS",
+    "<134>Nov 19 22:28:57 veridium01.corp.internal veridiumid: timestamp=2026-11-19T22:28:57Z event=BIOMETRIC_AUTH user=e.vance@corp.example src_ip=198.51.100.52 device_os=Android auth_factor=BiometricPush app=SAP_Portal status=SUCCESS",
+    "<134>Nov 15 22:35:11 veridium01.corp.internal veridiumid: timestamp=2026-11-15T22:35:11Z event=STEP_UP_CHALLENGE user=f.okonkwo@corp.example src_ip=198.51.100.74 device_os=iOS auth_factor=4F_TouchlessID app=TreasuryApp status=SUCCESS",
+    "<134>Nov 16 22:42:24 veridium01.corp.internal veridiumid: timestamp=2026-11-16T22:42:24Z event=DEVICE_REVOKED user=g.chen@corp.example src_ip=198.51.100.99 device_os=Android auth_factor=AdminAction app=VeridiumAdmin status=SUCCESS"
+  ]
+}

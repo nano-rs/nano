@@ -1,0 +1,22 @@
+{
+  "id": "netskope_web_json",
+  "category": "enterprise_blind30",
+  "vendor": "Netskope Web JSON",
+  "description": "Enterprise enterprise blind30 telemetry (JSON) for Netskope Web JSON [blind30]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"timestamp\": 1764339721, \"type\": \"nspolicy\", \"srcip\": \"10.20.1.15\", \"dstip\": \"198.51.100.44\", \"dstport\": 443, \"user\": \"alice@corp.example.com\", \"url\": \"https://drive.example.com/upload\", \"app\": \"Example Drive\", \"appcategory\": \"Cloud Storage\", \"action\": \"allow\", \"http_method\": \"POST\", \"status\": 200, \"client_bytes\": 12400, \"server_bytes\": 512, \"browser\": \"Chrome\", \"os\": \"macOS\", \"useragent\": \"Mozilla/5.0\", \"device\": \"MacBook-Pro-01\"}",
+    "{\"timestamp\": 1764339725, \"type\": \"nspolicy\", \"srcip\": \"10.20.1.16\", \"dstip\": \"203.0.113.88\", \"dstport\": 443, \"user\": \"bob@corp.example.com\", \"url\": \"https://drop.example.net/malware.zip\", \"app\": \"Unknown\", \"appcategory\": \"Malware\", \"action\": \"block\", \"http_method\": \"GET\", \"status\": 403, \"client_bytes\": 320, \"server_bytes\": 0, \"browser\": \"Edge\", \"os\": \"Windows 11\", \"useragent\": \"Mozilla/5.0\", \"device\": \"WIN-LAP-04\"}",
+    "{\"timestamp\": 1764339730, \"type\": \"page\", \"srcip\": \"10.20.1.18\", \"dstip\": \"198.51.100.12\", \"dstport\": 443, \"user\": \"charlie@corp.example.com\", \"url\": \"https://slack.example.com/messages\", \"app\": \"Slack\", \"appcategory\": \"Collaboration\", \"action\": \"allow\", \"http_method\": \"GET\", \"status\": 200, \"client_bytes\": 480, \"server_bytes\": 18420, \"browser\": \"Chrome\", \"os\": \"macOS\", \"useragent\": \"Mozilla/5.0\", \"device\": \"MacBook-Pro-02\"}",
+    "{\"timestamp\": 1764339735, \"type\": \"nspolicy\", \"srcip\": \"10.20.2.25\", \"dstip\": \"192.0.2.66\", \"dstport\": 443, \"user\": \"dave@corp.example.com\", \"url\": \"https://paste.example.org/new\", \"app\": \"PasteSite\", \"appcategory\": \"File Sharing\", \"action\": \"alert\", \"http_method\": \"POST\", \"status\": 200, \"client_bytes\": 45200, \"server_bytes\": 256, \"browser\": \"Firefox\", \"os\": \"Linux\", \"useragent\": \"Mozilla/5.0\", \"device\": \"LNX-DEV-09\"}",
+    "{\"timestamp\": 1764339740, \"type\": \"page\", \"srcip\": \"10.20.1.40\", \"dstip\": \"198.51.100.90\", \"dstport\": 443, \"user\": \"eve@corp.example.com\", \"url\": \"https://github.example.com/org/repo\", \"app\": \"GitHub\", \"appcategory\": \"Developer Tools\", \"action\": \"allow\", \"http_method\": \"GET\", \"status\": 200, \"client_bytes\": 390, \"server_bytes\": 9410, \"browser\": \"Chrome\", \"os\": \"macOS\", \"useragent\": \"Mozilla/5.0\", \"device\": \"MacBook-Pro-05\"}",
+    "{\"timestamp\": 1764339745, \"type\": \"nspolicy\", \"srcip\": \"10.20.8.41\", \"dstip\": \"203.0.113.199\", \"dstport\": 80, \"user\": \"frank@corp.example.com\", \"url\": \"http://phish.example.org/login\", \"app\": \"Unknown\", \"appcategory\": \"Phishing\", \"action\": \"block\", \"http_method\": \"GET\", \"status\": 403, \"client_bytes\": 280, \"server_bytes\": 0, \"browser\": \"Safari\", \"os\": \"macOS\", \"useragent\": \"Mozilla/5.0\", \"device\": \"MacBook-Air-11\"}"
+  ]
+}

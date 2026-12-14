@@ -290,7 +290,7 @@ function compileSequence(steps: PipelineStep[], depth = 0): string {
   let code: string;
   if (['dedupe', 'combine', 'route', 'lookup'].includes(step.kind)) {
     nativeStepConfig(step);
-    code = `# Native Vector ${step.kind} step; emitted as a transform at publication.\n${tail}`;
+    code = `# Native pipeline ${step.kind} step; compiled at publication.\n${tail}`;
   } else if (step.kind === 'split') {
     const config = step.config;
     const field = vrlField(config.field ?? 'items');

@@ -1,0 +1,25 @@
+{
+  "id": "corelight",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Corelight",
+  "description": "Google SecOps [CORELIGHT] (JSON) — Corelight NDR Zeek multi-protocol JSON telemetry (conn, dns, http, ssl, notice, ssh, suricata)",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    4002,
+    4003,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"_path\": \"conn\", \"_system_name\": \"corelight-sensor01\", \"_write_ts\": \"2026-11-15T22:05:01.114Z\", \"ts\": 1794780301.11, \"uid\": \"C9A8B7C6D5E4F301\", \"id.orig_h\": \"10.14.2.33\", \"id.orig_p\": 54120, \"id.resp_h\": \"198.51.100.44\", \"id.resp_p\": 443, \"proto\": \"tcp\", \"service\": \"ssl\", \"duration\": 2.14, \"orig_bytes\": 1420, \"resp_bytes\": 18940, \"conn_state\": \"SF\"}",
+    "{\"_path\": \"dns\", \"_system_name\": \"corelight-sensor01\", \"_write_ts\": \"2026-11-15T22:05:22.210Z\", \"ts\": 1794780322.21, \"uid\": \"C9A8B7C6D5E4F302\", \"id.orig_h\": \"10.14.3.19\", \"id.orig_p\": 59011, \"id.resp_h\": \"10.10.0.53\", \"id.resp_p\": 53, \"proto\": \"udp\", \"query\": \"api.vendor.example\", \"qtype_name\": \"A\", \"rcode_name\": \"NOERROR\", \"answers\": [\"198.51.100.44\"]}",
+    "{\"_path\": \"http\", \"_system_name\": \"corelight-sensor01\", \"_write_ts\": \"2026-11-15T22:06:08.315Z\", \"ts\": 1794780368.31, \"uid\": \"C9A8B7C6D5E4F303\", \"id.orig_h\": \"10.14.4.18\", \"id.orig_p\": 51400, \"id.resp_h\": \"198.51.100.65\", \"id.resp_p\": 80, \"method\": \"GET\", \"host\": \"updates.vendor.example\", \"uri\": \"/manifest.json\", \"status_code\": 200, \"response_body_len\": 4820}",
+    "{\"_path\": \"ssl\", \"_system_name\": \"corelight-sensor01\", \"_write_ts\": \"2026-11-15T22:06:44.418Z\", \"ts\": 1794780404.41, \"uid\": \"C9A8B7C6D5E4F304\", \"id.orig_h\": \"10.14.5.22\", \"id.orig_p\": 52811, \"id.resp_h\": \"198.51.100.70\", \"id.resp_p\": 443, \"version\": \"TLSv13\", \"server_name\": \"api.saas.example\", \"ja3\": \"e7d705a3286e19ea42f587b344ee6865\", \"established\": true}",
+    "{\"_path\": \"ssh\", \"_system_name\": \"corelight-sensor01\", \"_write_ts\": \"2026-11-15T22:07:19.522Z\", \"ts\": 1794780439.52, \"uid\": \"C9A8B7C6D5E4F305\", \"id.orig_h\": \"10.10.2.30\", \"id.orig_p\": 53810, \"id.resp_h\": \"10.20.1.10\", \"id.resp_p\": 22, \"auth_success\": true, \"client\": \"SSH-2.0-OpenSSH_9.6\", \"server\": \"SSH-2.0-OpenSSH_9.6\"}",
+    "{\"_path\": \"notice\", \"_system_name\": \"corelight-sensor01\", \"_write_ts\": \"2026-11-15T22:08:05.614Z\", \"ts\": 1794780485.61, \"uid\": \"C9A8B7C6D5E4F306\", \"id.orig_h\": \"10.14.8.44\", \"id.orig_p\": 60211, \"id.resp_h\": \"192.0.2.144\", \"id.resp_p\": 443, \"note\": \"C2::Suspicious_Beaconing\", \"msg\": \"Periodic TLS beacon observed every 60s\", \"actions\": [\"Notice::ACTION_LOG\"]}",
+    "{\"_path\": \"suricata_corelight\", \"_system_name\": \"corelight-sensor01\", \"_write_ts\": \"2026-11-15T22:08:41.719Z\", \"ts\": 1794780521.71, \"uid\": \"C9A8B7C6D5E4F307\", \"id.orig_h\": \"198.51.100.88\", \"id.orig_p\": 49102, \"id.resp_h\": \"10.20.1.15\", \"id.resp_p\": 443, \"alert.signature_id\": 2024897, \"alert.signature\": \"ET EXPLOIT Apache Log4j RCE\", \"alert.severity\": 1}"
+  ]
+}

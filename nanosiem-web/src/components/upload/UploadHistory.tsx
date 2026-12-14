@@ -33,11 +33,11 @@ function formatFileSize(bytes: number): string {
 function getStatusIcon(status: string) {
   switch (status) {
     case 'completed':
-      return <CircleCheck className="w-4 h-4 text-green-400" />;
+      return <CircleCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
     case 'failed':
-      return <XCircle className="w-4 h-4 text-red-400" />;
+      return <XCircle className="w-4 h-4 text-red-600 dark:text-red-400" />;
     case 'processing':
-      return <Clock className="w-4 h-4 text-yellow-400 animate-pulse" />;
+      return <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 animate-pulse" />;
     default:
       return <CircleAlert className="w-4 h-4 text-muted-foreground" />;
   }
@@ -48,18 +48,18 @@ function getStatusBadge(status: string) {
     case 'completed':
       return <Badge className="bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 rounded-lg">Completed</Badge>;
     case 'failed':
-      return <Badge className="bg-red-500/10 text-red-400 rounded-lg">Failed</Badge>;
+      return <Badge className="bg-red-50 dark:bg-red-500/10 text-red-700 dark:text-red-400 rounded-lg">Failed</Badge>;
     case 'processing':
-      return <Badge className="bg-yellow-500/10 text-yellow-400 rounded-lg">Processing</Badge>;
+      return <Badge className="bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 rounded-lg">Processing</Badge>;
     default:
-      return <Badge className="bg-gray-500/10 text-muted-foreground rounded-lg">{status}</Badge>;
+      return <Badge className="bg-muted text-muted-foreground rounded-lg">{status}</Badge>;
   }
 }
 
 function getFormatIcon(format: string) {
   switch (format.toLowerCase()) {
     case 'csv':
-      return <FileSpreadsheet className="w-4 h-4 text-green-400" />;
+      return <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
     case 'json':
     case 'ndjson':
       return <FileJson className="w-4 h-4 text-primary" />;
@@ -81,7 +81,7 @@ export function UploadHistory({ filter: initialFilter, showFilters = true, limit
   });
   const [searchQuery, setSearchQuery] = useState('');
 
-  const { data: uploads, loading, refetch } = useUploadHistory(filter);
+  const { data: uploads, loading, error, refetch } = useUploadHistory(filter);
 
   const filteredUploads = uploads?.filter((upload) => {
     if (!searchQuery) return true;
@@ -96,13 +96,6 @@ export function UploadHistory({ filter: initialFilter, showFilters = true, limit
     setFilter((prev) => ({
       ...prev,
       status: status === 'all' ? undefined : status,
-    }));
-  };
-
-  const handleDestinationTypeFilter = (type: string) => {
-    setFilter((prev) => ({
-      ...prev,
-      destination_type: type === 'all' ? undefined : type,
     }));
   };
 
@@ -140,22 +133,26 @@ export function UploadHistory({ filter: initialFilter, showFilters = true, limit
                 <SelectItem value="processing" className="text-foreground ">Processing</SelectItem>
               </SelectContent>
             </Select>
-            <Select value={filter.destination_type || 'all'} onValueChange={handleDestinationTypeFilter}>
-              <SelectTrigger className="w-[140px] border-border rounded-xl">
-                <SelectValue placeholder="Type" />
-              </SelectTrigger>
-              <SelectContent className=" rounded-xl">
-                <SelectItem value="all" className="text-foreground ">All Types</SelectItem>
-                <SelectItem value="logs" className="text-foreground ">Logs</SelectItem>
-                <SelectItem value="lookup" className="text-foreground ">Lookup</SelectItem>
-              </SelectContent>
-            </Select>
           </div>
         )}
 
         {loading ? (
           <div className="flex items-center justify-center py-12">
             <LoadingIcon className="w-8 h-8 text-primary" />
+          </div>
+        ) : error ? (
+          <div
+            role="alert"
+            data-testid="upload-history-error"
+            className="flex items-center justify-between gap-3 rounded-xl border border-red-500/40 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-400"
+          >
+            <div className="flex items-center gap-2">
+              <CircleAlert className="w-4 h-4 shrink-0" />
+              <span>Failed to load upload history: {error instanceof Error ? error.message : String(error)}</span>
+            </div>
+            <Button variant="outline" size="sm" onClick={() => refetch()} className="rounded-xl border-border shrink-0">
+              Retry
+            </Button>
           </div>
         ) : !filteredUploads || filteredUploads.length === 0 ? (
           <div className="text-center py-12">
@@ -174,7 +171,7 @@ export function UploadHistory({ filter: initialFilter, showFilters = true, limit
                   <TableHead className="text-muted-foreground">Destination</TableHead>
                   <TableHead className="text-muted-foreground">Records</TableHead>
                   <TableHead className="text-muted-foreground">Size</TableHead>
-                  <TableHead className="text-muted-foreground">Date</TableHead>
+                  <TableHead className="text-muted-foreground">Date (UTC)</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -236,11 +233,11 @@ function UploadRow({ upload }: { upload: UploadRecord }) {
           <Tooltip>
             <TooltipTrigger asChild>
               <div className="cursor-help">
-                <span className="text-green-400">{upload.records_success.toLocaleString()}</span>
+                <span className="text-emerald-600 dark:text-emerald-400">{upload.records_success.toLocaleString()}</span>
                 <span className="text-muted-foreground"> / </span>
                 <span className="text-foreground">{upload.records_total.toLocaleString()}</span>
                 {upload.records_failed > 0 && (
-                  <span className="text-red-400 ml-1">({upload.records_failed} failed)</span>
+                  <span className="text-red-600 dark:text-red-400 ml-1">({upload.records_failed} failed)</span>
                 )}
               </div>
             </TooltipTrigger>
@@ -260,8 +257,8 @@ function UploadRow({ upload }: { upload: UploadRecord }) {
         <TooltipProvider>
           <Tooltip>
             <TooltipTrigger asChild>
-              <span className="text-muted-foreground text-sm cursor-help">
-                {new Date(upload.created_at).toLocaleDateString()}
+              <span className="text-muted-foreground text-sm font-mono tabular-nums cursor-help">
+                {formatUTC(upload.created_at)}
               </span>
             </TooltipTrigger>
             <TooltipContent className="bg-card border-border text-foreground">
@@ -269,7 +266,7 @@ function UploadRow({ upload }: { upload: UploadRecord }) {
                 <p>Started: {formatUTC(upload.created_at)}</p>
                 {upload.completed_at && <p>Completed: {formatUTC(upload.completed_at)}</p>}
                 {upload.error_message && (
-                  <p className="text-red-400">Error: {upload.error_message}</p>
+                  <p className="text-red-600 dark:text-red-400">Error: {upload.error_message}</p>
                 )}
               </div>
             </TooltipContent>

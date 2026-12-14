@@ -1,0 +1,22 @@
+{
+  "id": "snyk_audit_vuln_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Snyk Audit Vuln",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Snyk Audit Vuln [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "severity_id"
+  ],
+  "samples": [
+    "{\"event\":\"org.project.issue.created\",\"created\":\"2026-11-28T14:22:01.112Z\",\"orgId\":\"org-sec-01\",\"groupId\":\"grp-corp-01\",\"userId\":\"u-snyk-01\",\"content\":{\"projectName\":\"corp/payments-api:package.json\",\"issueId\":\"SNYK-JS-AXIOS-7361793\",\"cve\":\"CVE-2024-39338\",\"cwe\":\"CWE-918\",\"packageName\":\"axios\",\"packageVersion\":\"1.6.2\",\"severity\":\"high\",\"cvssScore\":7.5,\"isFixable\":true,\"fixedIn\":[\"1.7.4\"],\"sourceIp\":\"10.20.4.40\"}}",
+    "{\"event\":\"org.project.issue.created\",\"created\":\"2026-11-28T14:22:05.224Z\",\"orgId\":\"org-sec-01\",\"groupId\":\"grp-corp-01\",\"userId\":\"u-snyk-01\",\"content\":{\"projectName\":\"corp/auth-svc:pom.xml\",\"issueId\":\"SNYK-JAVA-ORGSPRING-81234\",\"cve\":\"CVE-2024-38816\",\"cwe\":\"CWE-22\",\"packageName\":\"org.springframework:spring-webmvc\",\"packageVersion\":\"6.1.11\",\"severity\":\"critical\",\"cvssScore\":9.1,\"isFixable\":true,\"fixedIn\":[\"6.1.13\"],\"sourceIp\":\"10.20.4.40\"}}",
+    "{\"event\":\"org.project.ignore.create\",\"created\":\"2026-11-28T14:22:10.336Z\",\"orgId\":\"org-sec-01\",\"groupId\":\"grp-corp-01\",\"userId\":\"alice@corp.example.com\",\"content\":{\"projectName\":\"corp/web-ui:package.json\",\"issueId\":\"SNYK-JS-LODASH-590103\",\"cve\":\"CVE-2020-8203\",\"reason\":\"Mitigated by input sanitizer\",\"expires\":\"2027-01-01T00:00:00Z\",\"sourceIp\":\"203.0.113.10\"}}",
+    "{\"event\":\"org.project.issue.created\",\"created\":\"2026-11-28T14:22:15.448Z\",\"orgId\":\"org-sec-01\",\"groupId\":\"grp-corp-01\",\"userId\":\"u-snyk-01\",\"content\":{\"projectName\":\"corp/infra:Dockerfile\",\"issueId\":\"SNYK-DEBIAN12-OPENSSL-7412\",\"cve\":\"CVE-2024-5535\",\"cwe\":\"CWE-125\",\"packageName\":\"openssl\",\"packageVersion\":\"3.0.11\",\"severity\":\"medium\",\"cvssScore\":6.5,\"isFixable\":true,\"fixedIn\":[\"3.0.14\"],\"sourceIp\":\"10.20.4.40\"}}",
+    "{\"event\":\"group.user.role.edit\",\"created\":\"2026-11-28T14:22:20.560Z\",\"orgId\":\"org-sec-01\",\"groupId\":\"grp-corp-01\",\"userId\":\"bob@corp.example.com\",\"content\":{\"targetUser\":\"charlie@corp.example.com\",\"beforeRole\":\"Collaborator\",\"afterRole\":\"Org Admin\",\"sourceIp\":\"10.20.1.16\"}}",
+    "{\"event\":\"org.project.issue.created\",\"created\":\"2026-11-28T14:22:25.672Z\",\"orgId\":\"org-sec-01\",\"groupId\":\"grp-corp-01\",\"userId\":\"u-snyk-01\",\"content\":{\"projectName\":\"corp/ml-worker:requirements.txt\",\"issueId\":\"SNYK-PYTHON-URLLIB3-7267250\",\"cve\":\"CVE-2024-37891\",\"cwe\":\"CWE-200\",\"packageName\":\"urllib3\",\"packageVersion\":\"2.2.1\",\"severity\":\"medium\",\"cvssScore\":5.3,\"isFixable\":true,\"fixedIn\":[\"2.2.2\"],\"sourceIp\":\"10.20.4.40\"}}"
+  ]
+}

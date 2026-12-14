@@ -1,0 +1,26 @@
+{
+  "id": "18_windows_xml_sysmon",
+  "vendor": "Microsoft",
+  "source_hint": "sysmon_xml_blind",
+  "description": "Polymorphic Windows Event XML (Sysmon EventID 1 ProcessCreate, 3 NetworkConnect, 11 FileCreate, 22 DNSQuery) with EventData <Data Name=...> KV arrays.",
+  "semantic_assertions": {
+    "expected_classes": [1007, 4001, 1001, 4003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.55,
+    "min_coverage_live": 0.65,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>1</EventID><TimeCreated SystemTime='2026-11-30T21:45:01.100Z'/><Computer>WIN-WKSTN-01.corp.local</Computer></System><EventData><Data Name='ProcessId'>4120</Data><Data Name='Image'>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Data><Data Name='CommandLine'>powershell.exe -NoP -Command Get-Process</Data><Data Name='User'>CORP\\alice</Data><Data Name='ParentProcessId'>1804</Data><Data Name='ParentImage'>C:\\Windows\\explorer.exe</Data></EventData></Event>",
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>1</EventID><TimeCreated SystemTime='2026-11-30T21:45:02.100Z'/><Computer>WIN-WKSTN-02.corp.local</Computer></System><EventData><Data Name='ProcessId'>5290</Data><Data Name='Image'>C:\\Windows\\System32\\cmd.exe</Data><Data Name='CommandLine'>cmd.exe /c whoami /all</Data><Data Name='User'>CORP\\bob</Data><Data Name='ParentProcessId'>2100</Data><Data Name='ParentImage'>C:\\Windows\\System32\\services.exe</Data></EventData></Event>",
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>3</EventID><TimeCreated SystemTime='2026-11-30T21:45:03.100Z'/><Computer>WIN-WKSTN-01.corp.local</Computer></System><EventData><Data Name='ProcessId'>4120</Data><Data Name='Image'>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Data><Data Name='User'>CORP\\alice</Data><Data Name='Protocol'>tcp</Data><Data Name='SourceIp'>10.50.1.15</Data><Data Name='SourcePort'>54120</Data><Data Name='DestinationIp'>198.51.100.88</Data><Data Name='DestinationPort'>443</Data></EventData></Event>",
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>3</EventID><TimeCreated SystemTime='2026-11-30T21:45:04.100Z'/><Computer>WIN-WKSTN-02.corp.local</Computer></System><EventData><Data Name='ProcessId'>5290</Data><Data Name='Image'>C:\\Windows\\System32\\curl.exe</Data><Data Name='User'>CORP\\bob</Data><Data Name='Protocol'>tcp</Data><Data Name='SourceIp'>10.50.1.16</Data><Data Name='SourcePort'>54125</Data><Data Name='DestinationIp'>203.0.113.44</Data><Data Name='DestinationPort'>8443</Data></EventData></Event>",
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>11</EventID><TimeCreated SystemTime='2026-11-30T21:45:05.100Z'/><Computer>WIN-WKSTN-01.corp.local</Computer></System><EventData><Data Name='ProcessId'>4120</Data><Data Name='Image'>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Data><Data Name='TargetFilename'>C:\\Users\\alice\\AppData\\Local\\Temp\\payload.ps1</Data><Data Name='User'>CORP\\alice</Data></EventData></Event>",
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>11</EventID><TimeCreated SystemTime='2026-11-30T21:45:06.100Z'/><Computer>WIN-WKSTN-02.corp.local</Computer></System><EventData><Data Name='ProcessId'>5290</Data><Data Name='Image'>C:\\Windows\\System32\\cmd.exe</Data><Data Name='TargetFilename'>C:\\Windows\\Temp\\out.txt</Data><Data Name='User'>CORP\\bob</Data></EventData></Event>",
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>22</EventID><TimeCreated SystemTime='2026-11-30T21:45:07.100Z'/><Computer>WIN-WKSTN-01.corp.local</Computer></System><EventData><Data Name='ProcessId'>4120</Data><Data Name='Image'>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Data><Data Name='QueryName'>updates.evil-test.example</Data><Data Name='QueryStatus'>0</Data><Data Name='QueryResults'>type: 1 198.51.100.88;</Data><Data Name='User'>CORP\\alice</Data></EventData></Event>",
+    "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Sysmon'/><EventID>22</EventID><TimeCreated SystemTime='2026-11-30T21:45:08.100Z'/><Computer>WIN-WKSTN-02.corp.local</Computer></System><EventData><Data Name='ProcessId'>5290</Data><Data Name='Image'>C:\\Windows\\System32\\curl.exe</Data><Data Name='QueryName'>cdn.acme.example</Data><Data Name='QueryStatus'>0</Data><Data Name='QueryResults'>type: 1 203.0.113.44;</Data><Data Name='User'>CORP\\bob</Data></EventData></Event>"
+  ]
+}

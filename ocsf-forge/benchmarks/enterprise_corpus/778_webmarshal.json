@@ -1,0 +1,23 @@
+{
+  "id": "webmarshal",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Trustwave webmarshal",
+  "description": "Google SecOps [WEBMARSHAL] (SYSLOG + CSV) — Trustwave WebMarshal proxy syslog+CSV access events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:55:01 webmarshal01.corp.internal WebMarshal: 2026-11-15 19:55:01,10.14.20.15,CORP\\jdoe,GET,https://cdn.partner.example/assets/app.js,200,14820,Allowed,Business,Default-Rule",
+    "<134>Nov 15 19:55:29 webmarshal01.corp.internal WebMarshal: 2026-11-15 19:55:29,10.14.20.19,CORP\\rjohnson,GET,http://phish-login.bad.example/auth,403,512,Blocked,Phishing,Block-Phishing",
+    "<134>Nov 15 19:56:14 webmarshal01.corp.internal WebMarshal: 2026-11-15 19:56:14,10.14.20.22,CORP\\alvarez,POST,https://erp.vendor.example/api/sync,200,28410,Allowed,Finance,Allow-ERP",
+    "<134>Nov 15 19:56:48 webmarshal01.corp.internal WebMarshal: 2026-11-15 19:56:48,10.14.20.28,CORP\\mchen,GET,http://drop.malware.example/loader.exe,403,0,Blocked,Malware,AV-Block-Rule",
+    "<134>Nov 15 19:57:22 webmarshal01.corp.internal WebMarshal: 2026-11-15 19:57:22,10.14.20.31,CORP\\kpatel,GET,https://docs.security.example/advisory,200,18940,Allowed,Technology,Default-Rule",
+    "<134>Nov 15 19:58:08 webmarshal01.corp.internal WebMarshal: 2026-11-15 19:58:08,10.14.20.38,CORP\\lpatel,GET,https://stream.media.example/video,403,480,Blocked,Streaming Media,Bandwidth-Limit",
+    "<134>Nov 15 19:58:45 webmarshal01.corp.internal WebMarshal: 2026-11-15 19:58:45,10.14.20.44,CORP\\ekim,GET,https://packages.mirror.example/v2.json,200,9420,Allowed,Technology,Default-Rule"
+  ]
+}

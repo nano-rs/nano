@@ -23,6 +23,8 @@ from nano_e2e.client import Nano, expect, row_text
 from nano_e2e.stack import Stack
 from nano_e2e.waits import INGEST_VISIBLE, eventually
 
+pytestmark = pytest.mark.clickhouse_only("tests Vector pull-source quarantine and Vector cold restart")
+
 # authorized_user-shaped JSON: well-formed and accepted by nano's credential
 # store; the Vector fork cannot build a source with it (Google refuses the
 # token request), so the source must be quarantined, not deployed.

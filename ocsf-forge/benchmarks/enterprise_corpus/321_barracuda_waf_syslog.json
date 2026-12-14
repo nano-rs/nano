@@ -1,0 +1,23 @@
+{
+  "id": "barracuda_waf_syslog",
+  "category": "proxies_waf_sase",
+  "vendor": "Barracuda WAF Syslog",
+  "description": "Enterprise proxies waf sase telemetry (Syslog prose) for Barracuda WAF Syslog [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 bwaf-01 bwaf: 2026-11-28 14:22:01.123 +0000 bwaf-01 WF HIGH SQL_INJECTION 203.0.113.77 51422 198.51.100.10 443 prod-waf-rule DENY LOG \"POST https://app.example.com/api/v1/login\" \"sqlmap/1.8\" \"SQL Injection in parameter user\"",
+    "<134>Nov 28 14:22:05 bwaf-01 bwaf: 2026-11-28 14:22:05.234 +0000 bwaf-01 TR INFO ACCESS 10.20.1.15 55120 198.51.100.10 443 prod-https-svc ALLOW 200 4821 512 \"GET https://app.example.com/api/v1/orders HTTP/1.1\" \"Mozilla/5.0\" 14ms",
+    "<132>Nov 28 14:22:10 bwaf-01 bwaf: 2026-11-28 14:22:10.345 +0000 bwaf-01 WF HIGH CROSS_SITE_SCRIPTING 192.0.2.88 48811 198.51.100.10 443 prod-waf-rule DENY LOG \"GET https://portal.example.com/search?q=script\" \"Mozilla/5.0\" \"XSS signature matched\"",
+    "<134>Nov 28 14:22:15 bwaf-01 bwaf: 2026-11-28 14:22:15.456 +0000 bwaf-01 TR INFO ACCESS 10.20.1.18 53011 198.51.100.12 443 docs-https-svc ALLOW 200 88200 420 \"GET https://docs.example.com/manual.pdf HTTP/1.1\" \"Mozilla/5.0\" 28ms",
+    "<132>Nov 28 14:22:20 bwaf-01 bwaf: 2026-11-28 14:22:20.567 +0000 bwaf-01 WF CRITICAL COMMAND_INJECTION 203.0.113.120 53901 198.51.100.10 443 prod-waf-rule DENY LOG \"POST https://app.example.com/api/v1/ping\" \"curl/8.7.1\" \"OS Command Injection detected\"",
+    "<132>Nov 28 14:22:25 bwaf-01 bwaf: 2026-11-28 14:22:25.678 +0000 bwaf-01 WF MEDIUM DIRECTORY_TRAVERSAL 203.0.113.91 49210 198.51.100.12 443 docs-waf-rule DENY LOG \"GET https://docs.example.com/../../etc/passwd\" \"curl/8.7.1\" \"Path traversal blocked\"",
+    "<134>Nov 28 14:22:30 bwaf-01 bwaf: 2026-11-28 14:22:30.789 +0000 bwaf-01 TR INFO ACCESS 10.20.1.25 55210 198.51.100.10 443 prod-https-svc ALLOW 201 256 1240 \"POST https://api.example.com/v2/events HTTP/1.1\" \"Go-http-client/2.0\" 9ms"
+  ]
+}

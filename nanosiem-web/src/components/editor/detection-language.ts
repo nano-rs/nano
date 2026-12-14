@@ -7,12 +7,13 @@
 import { StreamLanguage, StringStream } from '@codemirror/language';
 import { tags, Tag } from '@lezer/highlight';
 import { UDM_COLUMNS } from '@/lib/udm-fields';
+import { CURATED_OCSF_FIELDS } from '@/lib/field-suggestion-ranking';
+import { SEMANTIC_FIELDS } from '@/lib/schema-fields';
 import {
   PIPE_COMMANDS_SET,
   COMMAND_PARAMS_SET,
   EVAL_FUNCTIONS_SET,
   ENRICHED_FIELDS_SET,
-  IOC_FIELDS_SET,
   COMPUTED_FIELDS_SET,
   FIELD_ALIASES_SET,
   TREE_STEP_PATTERN,
@@ -20,8 +21,31 @@ import {
   isDottedFieldReference,
 } from '@/lib/query-tokens';
 
-// Combined UDM field names (includes enriched, IOC, computed, and aliases)
-const UDM_FIELD_NAMES = new Set([...UDM_COLUMNS, ...ENRICHED_FIELDS_SET, ...IOC_FIELDS_SET, ...COMPUTED_FIELDS_SET, ...FIELD_ALIASES_SET]);
+// OCSF columns the detection editor highlights out of the box — before (or
+// without) `registerDetectionDynamicFields` seeding the tenant's promoted set.
+// Top-level enum / routing columns are plain identifiers (`class_uid`), the
+// rest are the curated dotted paths plus every concept column.
+const OCSF_TOP_LEVEL_FIELDS = [
+  'class_uid', 'class_name', 'category_uid', 'category_name', 'activity_id', 'activity_name',
+  'type_uid', 'type_name', 'status_id', 'status', 'status_code', 'status_detail',
+  'severity_id', 'disposition_id', 'disposition', 'action_id', 'logon_type_id', 'logon_type',
+  'auth_protocol', 'auth_protocol_id', 'is_mfa', 'message', 'raw_data', 'time', 'count',
+];
+const OCSF_FIELD_NAMES = new Set<string>([
+  ...OCSF_TOP_LEVEL_FIELDS,
+  ...CURATED_OCSF_FIELDS.map((f) => f.value),
+  ...Object.values(SEMANTIC_FIELDS).flatMap((f) => f.ocsf),
+]);
+
+// Combined known field names: UDM (legacy alias layer), OCSF, enriched,
+// computed, and aliases.
+const UDM_FIELD_NAMES = new Set([
+  ...UDM_COLUMNS,
+  ...OCSF_FIELD_NAMES,
+  ...ENRICHED_FIELDS_SET,
+  ...COMPUTED_FIELDS_SET,
+  ...FIELD_ALIASES_SET,
+]);
 
 /**
  * Register additional field names for detection-editor syntax highlighting
@@ -38,7 +62,7 @@ export function registerDetectionDynamicFields(fields: string[]) {
 
 // YAML keywords for value highlighting (sorted by length descending so longer matches are tried first)
 const YAML_KEYWORDS = [
-  'auto-detect', 'per_event', 'scheduled', 'alerting', 'realtime', 'critical', 'staging',
+  'informational', 'auto-detect', 'per_event', 'scheduled', 'alerting', 'realtime', 'critical', 'staging',
   'grouped', 'paused', 'medium', 'live', 'high', 'auto', 'low',
 ];
 
@@ -351,7 +375,8 @@ function tokenizeQuery(stream: StringStream, state: DetectionState): string | nu
       return 'function(variableName)';
     }
 
-    // UDM field names (direct columns or UDM schema fields accessible via ext.*)
+    // Known field names — OCSF columns (`class_uid`, `status_id`) and the
+    // legacy UDM names.
     if (UDM_FIELD_NAMES.has(word)) {
       return 'special(propertyName)';
     }

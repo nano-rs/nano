@@ -1,0 +1,23 @@
+{
+  "id": "claude_compliance_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "Claude Compliance Logs",
+  "description": "Google SecOps [CLAUDE_COMPLIANCE_LOGS] (SYSLOG + JSON) — Anthropic Claude Enterprise compliance API audit RFC 5424 syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.312Z ai-gw-01.corp.example.com claude-compliance - - - {\"event_id\":\"cc-evt-0001\",\"created_at\":\"2026-11-28T14:22:01.312Z\",\"event_type\":\"chat_message_created\",\"organization_id\":\"org_example_001\",\"actor\":{\"type\":\"user\",\"email\":\"alice@example.com\",\"ip_address\":\"198.51.100.44\"},\"resource\":{\"type\":\"conversation\",\"id\":\"conv_99001\"},\"model\":\"claude-sonnet-4\",\"workspace_id\":\"ws_eng_01\",\"status\":\"allowed\"}",
+    "<134>1 2026-11-28T14:22:07.510Z ai-gw-01.corp.example.com claude-compliance - - - {\"event_id\":\"cc-evt-0002\",\"created_at\":\"2026-11-28T14:22:07.510Z\",\"event_type\":\"file_uploaded\",\"organization_id\":\"org_example_001\",\"actor\":{\"type\":\"user\",\"email\":\"bob@example.com\",\"ip_address\":\"10.20.2.21\"},\"resource\":{\"type\":\"file\",\"id\":\"file_44102\",\"name\":\"architecture.pdf\"},\"model\":\"claude-opus-4\",\"workspace_id\":\"ws_eng_01\",\"status\":\"allowed\"}",
+    "<132>1 2026-11-28T14:22:13.805Z ai-gw-01.corp.example.com claude-compliance - - - {\"event_id\":\"cc-evt-0003\",\"created_at\":\"2026-11-28T14:22:13.805Z\",\"event_type\":\"policy_violation_blocked\",\"organization_id\":\"org_example_001\",\"actor\":{\"type\":\"user\",\"email\":\"eve@example.com\",\"ip_address\":\"10.20.8.41\"},\"resource\":{\"type\":\"conversation\",\"id\":\"conv_99003\"},\"model\":\"claude-sonnet-4\",\"workspace_id\":\"ws_fin_01\",\"status\":\"blocked\"}",
+    "<134>1 2026-11-28T14:22:19.220Z ai-gw-01.corp.example.com claude-compliance - - - {\"event_id\":\"cc-evt-0004\",\"created_at\":\"2026-11-28T14:22:19.220Z\",\"event_type\":\"project_created\",\"organization_id\":\"org_example_001\",\"actor\":{\"type\":\"user\",\"email\":\"carol@example.com\",\"ip_address\":\"10.20.1.18\"},\"resource\":{\"type\":\"project\",\"id\":\"proj_7701\"},\"model\":\"claude-sonnet-4\",\"workspace_id\":\"ws_sec_01\",\"status\":\"allowed\"}",
+    "<134>1 2026-11-28T14:22:25.619Z ai-gw-01.corp.example.com claude-compliance - - - {\"event_id\":\"cc-evt-0005\",\"created_at\":\"2026-11-28T14:22:25.619Z\",\"event_type\":\"api_key_rotated\",\"organization_id\":\"org_example_001\",\"actor\":{\"type\":\"admin\",\"email\":\"adm_dave@example.com\",\"ip_address\":\"10.20.0.42\"},\"resource\":{\"type\":\"api_key\",\"id\":\"key_meta_005\"},\"model\":\"admin\",\"workspace_id\":\"ws_eng_01\",\"status\":\"succeeded\"}",
+    "<134>1 2026-11-28T14:22:31.044Z ai-gw-01.corp.example.com claude-compliance - - - {\"event_id\":\"cc-evt-0006\",\"created_at\":\"2026-11-28T14:22:31.044Z\",\"event_type\":\"compliance_export_requested\",\"organization_id\":\"org_example_001\",\"actor\":{\"type\":\"admin\",\"email\":\"adm_alice@example.com\",\"ip_address\":\"10.20.0.40\"},\"resource\":{\"type\":\"export\",\"id\":\"exp_20261128\"},\"model\":\"admin\",\"workspace_id\":\"org_root\",\"status\":\"succeeded\"}",
+    "<134>1 2026-11-28T14:22:38.912Z ai-gw-01.corp.example.com claude-compliance - - - {\"event_id\":\"cc-evt-0007\",\"created_at\":\"2026-11-28T14:22:38.912Z\",\"event_type\":\"user_role_updated\",\"organization_id\":\"org_example_001\",\"actor\":{\"type\":\"admin\",\"email\":\"adm_alice@example.com\",\"ip_address\":\"10.20.0.40\"},\"resource\":{\"type\":\"member\",\"id\":\"mem_frank\"},\"model\":\"admin\",\"workspace_id\":\"ws_sec_01\",\"status\":\"succeeded\"}"
+  ]
+}

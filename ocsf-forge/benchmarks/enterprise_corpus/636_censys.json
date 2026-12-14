@@ -1,0 +1,23 @@
+{
+  "id": "censys",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "CENSYS",
+  "description": "Google SecOps [CENSYS] (SYSLOG + KV) — Censys Attack Surface Management risk exposure syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2001,
+    2002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 21:45:01 censys-asm01 censys_asm: timestamp=\"2026-11-15T21:45:01Z\" risk_id=\"rsk-49101\" risk_name=\"Exposed RDP Service\" severity=\"HIGH\" status=\"OPEN\" asset_ip=\"203.0.113.22\" port=\"3389\" protocol=\"TCP\" domain=\"rdp-lab.corp.example\" category=\"Exposed Service\"",
+    "<134>Nov 15 21:45:29 censys-asm01 censys_asm: timestamp=\"2026-11-15T21:45:29Z\" risk_id=\"rsk-49102\" risk_name=\"Expired TLS Certificate\" severity=\"MEDIUM\" status=\"OPEN\" asset_ip=\"203.0.113.25\" port=\"443\" protocol=\"TCP\" domain=\"legacy.corp.example\" category=\"Certificate Hygiene\"",
+    "<134>Nov 15 21:46:14 censys-asm01 censys_asm: timestamp=\"2026-11-15T21:46:14Z\" risk_id=\"rsk-49103\" risk_name=\"Exposed Elasticsearch Cluster\" severity=\"CRITICAL\" status=\"OPEN\" asset_ip=\"203.0.113.30\" port=\"9200\" protocol=\"TCP\" domain=\"search-dev.corp.example\" category=\"Database Exposure\"",
+    "<134>Nov 15 21:46:48 censys-asm01 censys_asm: timestamp=\"2026-11-15T21:46:48Z\" risk_id=\"rsk-49104\" risk_name=\"Open SSH Weak Cipher\" severity=\"LOW\" status=\"OPEN\" asset_ip=\"203.0.113.15\" port=\"22\" protocol=\"TCP\" domain=\"sftp.corp.example\" category=\"Weak Cryptography\"",
+    "<134>Nov 15 21:47:22 censys-asm01 censys_asm: timestamp=\"2026-11-15T21:47:22Z\" risk_id=\"rsk-49105\" risk_name=\"Vulnerable VPN Gateway CVE\" severity=\"CRITICAL\" status=\"OPEN\" asset_ip=\"203.0.113.20\" port=\"443\" protocol=\"TCP\" domain=\"vpn-eu.corp.example\" category=\"Software Vulnerability\"",
+    "<134>Nov 15 21:48:08 censys-asm01 censys_asm: timestamp=\"2026-11-15T21:48:08Z\" risk_id=\"rsk-49106\" risk_name=\"Public S3 Storage Reference\" severity=\"MEDIUM\" status=\"INVESTIGATING\" asset_ip=\"203.0.113.40\" port=\"443\" protocol=\"TCP\" domain=\"assets.corp.example\" category=\"Cloud Misconfiguration\"",
+    "<134>Nov 15 21:48:45 censys-asm01 censys_asm: timestamp=\"2026-11-15T21:48:45Z\" risk_id=\"rsk-49101\" risk_name=\"Exposed RDP Service\" severity=\"HIGH\" status=\"CLOSED\" asset_ip=\"203.0.113.22\" port=\"3389\" protocol=\"TCP\" domain=\"rdp-lab.corp.example\" category=\"Exposed Service\""
+  ]
+}

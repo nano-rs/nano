@@ -21,6 +21,8 @@ use std::path::Path;
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::IngestTokenPolicy;
+
 /// Where nano-api writes the file. Vector reads the same path through the
 /// shared `nano-vector-dynamic` volume (`/etc/vector/dynamic`).
 pub const DEFAULT_TOKENS_FILE: &str = "/etc/vector/dynamic/ingest-tokens/tokens.json";
@@ -38,6 +40,10 @@ pub struct TokenFileEntry {
     /// The bound source's route key (stamped as `%nano_credential_name`).
     #[serde(rename = "name")]
     pub route: String,
+    /// Pushed to nano/spool only. Vector has no direct-OCSF door, so its file
+    /// never carries the policy.
+    #[serde(skip)]
+    pub policy: IngestTokenPolicy,
 }
 
 #[derive(Serialize)]

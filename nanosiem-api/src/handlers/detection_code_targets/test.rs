@@ -97,6 +97,12 @@ pub async fn test_connection(
 ) -> Result<Json<TestConnectionResponse>, ApiError> {
     ensure_test_connection_permission(&auth)?;
 
+    // Air-gap enforcement: refuse outbound GitHub probes early with 409 Conflict
+    // before touching credentials or DNS.
+    crate::handlers::system::git_egress_allowed(
+        state.config.airgap || nanosiem_core::ai_provider::airgap_mode_enabled(),
+    )?;
+
     let repo = get_target_repo(&state);
     let target = match repo.get(id).await {
         Ok(target) => target,

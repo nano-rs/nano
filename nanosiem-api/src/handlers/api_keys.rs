@@ -318,22 +318,59 @@ pub async fn get_key_usage(
     })?;
 
     let days = query.days.unwrap_or(14).clamp(1, 90);
-    let start_date = chrono::Utc::now().date_naive() - chrono::Duration::days(days - 1);
+    let now = chrono::Utc::now();
+    let start_date = now.date_naive() - chrono::Duration::days(days - 1);
     let start_ts = start_date
         .and_hms_opt(0, 0, 0)
         .expect("midnight is always a valid time")
         .and_utc();
 
-    let rows = state
-        .audit_query_service
-        .api_key_daily_usage(*id, start_ts)
+    let rows = if let Some(ref nano) = state.nano_ocsf {
+        let mut counts = nanostore_api_key_daily_usage(
+            nano.for_tenant(auth.explicit_tenant_id()),
+            *id,
+            start_ts,
+            now,
+        )
         .await
         .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiKeyApiError::new("query_error", &e.to_string())),
+                Json(ApiKeyApiError::new("query_error", &e)),
             )
         })?;
+        // Include any recent security-critical audit events still waiting in the
+        // PostgreSQL outbox before their first nanostore segment flush.
+        let outbox_query = nanosiem_core::audit::ClickHouseAuditQuery {
+            start_time: Some(start_ts),
+            end_time: Some(now),
+            limit: Some(10_000),
+            offset: Some(0),
+            ..Default::default()
+        };
+        if let Ok((pg_entries, _)) = state.audit_emitter.outbox().query(&outbox_query).await {
+            let key_str = id.to_string();
+            for entry in pg_entries {
+                if entry.api_key_id.as_deref() == Some(key_str.as_str())
+                    && counts.seen_ids.insert(entry.event_id)
+                {
+                    *counts.by_day.entry(entry.timestamp.date_naive()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts.by_day.into_iter().collect()
+    } else {
+        state
+            .audit_query_service
+            .api_key_daily_usage(*id, start_ts)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiKeyApiError::new("query_error", &e.to_string())),
+                )
+            })?
+    };
 
     let counts: std::collections::HashMap<chrono::NaiveDate, i64> = rows.into_iter().collect();
 
@@ -350,6 +387,57 @@ pub async fn get_key_usage(
     }
 
     Ok(Json(ApiKeyUsageResponse { days, total, series }))
+}
+
+/// Daily audited-action counts for a single API key queried from `nanostore`,
+/// together with the observed event IDs so pending PostgreSQL outbox rows can be
+/// folded in without double counting.
+pub(crate) struct NanoApiKeyUsageCounts {
+    pub by_day: std::collections::HashMap<chrono::NaiveDate, i64>,
+    pub seen_ids: std::collections::HashSet<String>,
+}
+
+pub(crate) async fn nanostore_api_key_daily_usage(
+    nano: std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    api_key_id: Uuid,
+    start_ts: chrono::DateTime<chrono::Utc>,
+    end_ts: chrono::DateTime<chrono::Utc>,
+) -> Result<NanoApiKeyUsageCounts, String> {
+    let key_str = api_key_id.to_string();
+    let query = nanosiem_core::audit::ClickHouseAuditQuery {
+        start_time: Some(start_ts),
+        end_time: Some(end_ts),
+        search: Some(key_str.clone()),
+        limit: Some(50_000),
+        offset: Some(0),
+        ..Default::default()
+    };
+    let scope = nanosiem_core::auth::ScopeSet::unrestricted();
+
+    let (entries, _) = tokio::task::spawn_blocking(move || {
+        nano.query_audit_logs_sync_at(&query, &scope, None, end_ts, 50_000, 50_000)
+    })
+    .await
+    .map_err(|e| format!("nanostore API key usage worker failed: {e}"))?
+    .map_err(|e| format!("nanostore API key usage query failed: {e}"))?;
+
+    let mut by_day: std::collections::HashMap<chrono::NaiveDate, i64> =
+        std::collections::HashMap::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for entry in entries {
+        if entry.api_key_id.as_deref() != Some(key_str.as_str()) {
+            continue;
+        }
+        if entry.timestamp < start_ts || entry.timestamp > end_ts {
+            continue;
+        }
+        if seen_ids.insert(entry.event_id) {
+            *by_day.entry(entry.timestamp.date_naive()).or_insert(0) += 1;
+        }
+    }
+
+    Ok(NanoApiKeyUsageCounts { by_day, seen_ids })
 }
 
 /// Create a new API key
@@ -578,6 +666,7 @@ pub async fn update_key(
     // NAN-5029 (cross-user): editing ANOTHER user's key is managing that user —
     // the editor needs authority over the owner (NAN-5027).
     ensure_can_manage_key_owner(&state, &auth, &current).await?;
+    ensure_key_permissions_within_bound(&state, &auth, &current).await?;
 
     // Prevent privilege escalation. NAN-5044: the new set is bounded by what
     // the key's OWNER holds now (not by the editor), so a key can never be
@@ -890,6 +979,34 @@ async fn key_permission_bound(
     Ok(owner_perms.into_iter().filter(|p| caller.contains(p)).collect())
 }
 
+/// Carbon-21 P0-2: re-enabling or resetting a key hands out a live credential with
+/// `key.permissions`. Require every stored permission on `key` to fall within the
+/// caller's (and owner's) current `key_permission_bound`, closing ownerless and
+/// demoted-owner privilege escalation.
+async fn ensure_key_permissions_within_bound(
+    state: &AppState,
+    auth: &AuthContext,
+    key: &ApiKey,
+) -> Result<(), (StatusCode, Json<ApiKeyApiError>)> {
+    let bound = key_permission_bound(state, auth, key).await?;
+    let excess: Vec<&str> = key
+        .permissions
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !bound.contains(*p))
+        .collect();
+    if !excess.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiKeyApiError::new(
+                "permission_denied",
+                "Cannot activate or reset an API key holding permissions beyond current authority",
+            )),
+        ));
+    }
+    Ok(())
+}
+
 /// Delete an API key
 ///
 /// Requirements: 12.9 - Immediately reject requests using deleted key
@@ -922,6 +1039,9 @@ pub async fn delete_key(
 
     // Get key name for audit before deleting
     let existing = state.api_key_service.get_key(*id).await.ok();
+    if let Some(ref key) = existing {
+        ensure_can_manage_key_owner(&state, &auth, key).await?;
+    }
     let key_name = existing
         .as_ref()
         .map(|k| k.name.clone())
@@ -986,6 +1106,7 @@ pub async fn enable_key(
         (status, Json(err))
     })?;
     ensure_can_manage_key_owner(&state, &auth, &current).await?;
+    ensure_key_permissions_within_bound(&state, &auth, &current).await?;
 
     // Use IP from ClientContext (populated by auth middleware with ConnectInfo fallback)
     let ip_address = client.ip_address.clone();
@@ -1047,6 +1168,11 @@ pub async fn disable_key(
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
     check_permission(&auth, permissions::APIKEYS_EDIT)
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
+    let current = state.api_key_service.get_key(*id).await.map_err(|e| {
+        let (status, err) = ApiKeyApiError::from_service_error(&e);
+        (status, Json(err))
+    })?;
+    ensure_can_manage_key_owner(&state, &auth, &current).await?;
 
     // Use IP from ClientContext (populated by auth middleware with ConnectInfo fallback)
     let ip_address = client.ip_address.clone();
@@ -1114,6 +1240,7 @@ pub async fn reset_key(
         (status, Json(err))
     })?;
     ensure_can_manage_key_owner(&state, &auth, &current).await?;
+    ensure_key_permissions_within_bound(&state, &auth, &current).await?;
 
     let user_id = if auth.is_api_key {
         None
@@ -1212,6 +1339,15 @@ pub async fn update_owner_clamp(
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
     check_permission(&auth, permissions::APIKEYS_EDIT)
         .map_err(|(s, j)| (s, Json(ApiKeyApiError::new(&j.error, &j.message))))?;
+    // Carbon-22 P1-6: changing global owner-clamp policy requires full admin authority.
+    crate::handlers::grant_authz::ensure_admin_authority(
+        &auth,
+        &state.pool,
+        permissions::SETTINGS_SYSTEM,
+        "Changing API key owner-clamp policy",
+    )
+    .await
+    .map_err(|g| (g.status, Json(ApiKeyApiError::new(g.code, &g.message))))?;
 
     state
         .api_key_service
@@ -1345,5 +1481,97 @@ mod tests {
         // The driver's rendering goes to the log, never into the response.
         assert_eq!(body.message, "An internal error occurred");
         assert!(!body.message.to_lowercase().contains("pool"));
+    }
+
+    #[tokio::test]
+    async fn nanostore_api_key_daily_usage_counts_matching_key_by_utc_day() {
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("nano_api_key_usage_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let day_today = now - Duration::minutes(10);
+        let day_prev = now - Duration::days(1) - Duration::minutes(10);
+        let key_a = Uuid::now_v7();
+        let key_b = Uuid::now_v7();
+        let key_c = Uuid::now_v7();
+        let dup_event_id = Uuid::now_v7();
+
+        let make = |ev_id: Uuid, ts: chrono::DateTime<Utc>, key_id: Uuid, rand: u64| {
+            let ts_ms = ts.timestamp_millis();
+            let payload = serde_json::json!({
+                "class_uid": 6003,
+                "activity_id": 1,
+                "activity_name": "rule_created",
+                "message": format!("API key {key_id} created rule"),
+                "time": ts_ms,
+                "unmapped": {
+                    "audit_id": ev_id.to_string(),
+                    "action": "rule_created",
+                    "source": "detection",
+                    "api_key_id": key_id.to_string(),
+                    "success": true
+                }
+            });
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms, 6003, 1, rand),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms + 5,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: deterministic_source_type_id("audit"),
+                source_type: "audit".to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("audit.seg"),
+            vec![
+                make(dup_event_id, day_today, key_a, 1),
+                make(Uuid::now_v7(), day_today, key_a, 2),
+                make(Uuid::now_v7(), day_prev, key_a, 3),
+                make(Uuid::now_v7(), day_today, key_b, 4),
+            ],
+            WriterConfig {
+                segment_id: "audit".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "audit.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let start_ts = now - Duration::days(3);
+
+        let usage_a = nanostore_api_key_daily_usage(Arc::clone(&nano), key_a, start_ts, now)
+            .await
+            .expect("query key A usage");
+        assert_eq!(usage_a.by_day.get(&day_today.date_naive()).copied(), Some(2));
+        assert_eq!(usage_a.by_day.get(&day_prev.date_naive()).copied(), Some(1));
+        assert_eq!(usage_a.seen_ids.len(), 3);
+
+        let usage_c = nanostore_api_key_daily_usage(Arc::clone(&nano), key_c, start_ts, now)
+            .await
+            .expect("query unused key C usage");
+        assert!(usage_c.by_day.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

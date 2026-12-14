@@ -1,0 +1,22 @@
+{
+  "id": "fortinet_fortigate_vpn_kv",
+  "category": "firewalls_ngfw",
+  "vendor": "Fortinet Fortigate VPN",
+  "description": "Enterprise firewalls ngfw telemetry (KV) for Fortinet Fortigate VPN [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4014
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "class_uid"
+  ],
+  "samples": [
+    "<189>date=2026-11-28 time=14:22:01 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875721123456789 tz=\"+0000\" logid=\"0101039947\" type=\"event\" subtype=\"vpn\" level=\"information\" vd=\"root\" logdesc=\"SSL VPN tunnel up\" action=\"tunnel-up\" tunneltype=\"ssl-tunnel\" tunnelid=901001 remip=203.0.113.10 tunnelip=10.20.99.14 user=\"alice\" group=\"VPN-Engineering\" dst_host=\"N/A\" reason=\"tunnel established\" msg=\"SSL tunnel established\"",
+    "<188>date=2026-11-28 time=14:22:05 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875725234567890 tz=\"+0000\" logid=\"0101039426\" type=\"event\" subtype=\"vpn\" level=\"alert\" vd=\"root\" logdesc=\"SSL VPN login fail\" action=\"ssl-login-fail\" tunneltype=\"ssl-web\" tunnelid=0 remip=192.0.2.88 user=\"admin\" group=\"N/A\" reason=\"sslvpn_login_permission_denied\" msg=\"SSL user failed to logged in\"",
+    "<189>date=2026-11-28 time=14:22:10 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875730345678901 tz=\"+0000\" logid=\"0101039948\" type=\"event\" subtype=\"vpn\" level=\"information\" vd=\"root\" logdesc=\"SSL VPN tunnel down\" action=\"tunnel-down\" tunneltype=\"ssl-tunnel\" tunnelid=900812 remip=203.0.113.44 tunnelip=10.20.99.22 user=\"charlie\" group=\"VPN-Ops\" duration=1842 sentbyte=142000 rcvdbyte=892100 reason=\"user logout\" msg=\"SSL tunnel shutdown\"",
+    "<189>date=2026-11-28 time=14:22:15 devname=\"FGT-200F-01\" devid=\"FG200FTK21001234\" eventtime=1795875735456789012 tz=\"+0000\" logid=\"0101037127\" type=\"event\" subtype=\"vpn\" level=\"notice\" vd=\"root\" logdesc=\"Progress IPsec phase 2\" action=\"negotiate\" remip=198.51.100.250 locip=192.0.2.10 remport=500 locport=500 outintf=\"port1\" vpntunnel=\"S2S-Branch-NYC\" status=\"success\" init=\"local\" mode=\"quick\" dir=\"outbound\" stage=1 role=\"initiator\" result=\"OK\" msg=\"progress IPsec phase 2\"",
+    "<188>date=2026-11-28 time=14:22:20 devname=\"FGT-200F-02\" devid=\"FG200FTK21005678\" eventtime=1795875740567890123 tz=\"+0000\" logid=\"0101037128\" type=\"event\" subtype=\"vpn\" level=\"error\" vd=\"root\" logdesc=\"IPsec phase 1 error\" action=\"negotiate\" remip=203.0.113.200 locip=192.0.2.11 remport=500 locport=500 outintf=\"port1\" vpntunnel=\"S2S-Partner\" status=\"negotiate_error\" reason=\"peer SA proposal not match local policy\" msg=\"IPsec phase 1 failure\"",
+    "<189>date=2026-11-28 time=14:22:25 devname=\"FGT-200F-02\" devid=\"FG200FTK21005678\" eventtime=1795875745678901234 tz=\"+0000\" logid=\"0101039947\" type=\"event\" subtype=\"vpn\" level=\"information\" vd=\"root\" logdesc=\"SSL VPN tunnel up\" action=\"tunnel-up\" tunneltype=\"ssl-tunnel\" tunnelid=901002 remip=203.0.113.120 tunnelip=10.20.99.31 user=\"bob\" group=\"VPN-Engineering\" reason=\"tunnel established\" msg=\"SSL tunnel established\""
+  ]
+}

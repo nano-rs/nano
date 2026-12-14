@@ -1,0 +1,24 @@
+{
+  "id": "zeek_dns_tsv",
+  "category": "ids_ips_ndr",
+  "vendor": "Zeek DNS TSV",
+  "description": "Enterprise ids ips ndr telemetry (TSV/CSV/Pipe/ELFF) for Zeek DNS TSV [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\ttrans_id\trtt\tquery\tqclass\tqclass_name\tqtype\tqtype_name\trcode\trcode_name\tAA\tTC\tRD\tRA\tZ\tanswers\tTTLs\trejected",
+    "1795875721.111222\tCZd1a2b3c4d5e6f7\t10.20.1.15\t53011\t192.0.2.53\t53\tudp\t41201\t0.012\tapi.example.com\t1\tC_INTERNET\t1\tA\t0\tNOERROR\tF\tF\tT\tT\t0\t198.51.100.44\t300.0\tF",
+    "1795875725.222333\tCZd2b3c4d5e6f7a8\t10.20.1.16\t53012\t192.0.2.53\t53\tudp\t41202\t0.008\tnonexistent.example.net\t1\tC_INTERNET\t1\tA\t3\tNXDOMAIN\tF\tF\tT\tT\t0\t-\t-\tF",
+    "1795875730.333444\tCZd3c4d5e6f7a8b9\t10.20.1.18\t53013\t192.0.2.53\t53\tudp\t41203\t0.015\tcdn.example.org\t1\tC_INTERNET\t28\tAAAA\t0\tNOERROR\tF\tF\tT\tT\t0\t2001:db8::10\t600.0\tF",
+    "1795875735.444555\tCZd4d5e6f7a8b9c0\t10.20.1.25\t53014\t192.0.2.53\t53\tudp\t41204\t0.022\t_dmarc.example.com\t1\tC_INTERNET\t16\tTXT\t0\tNOERROR\tF\tF\tT\tT\t0\tv=DMARC1; p=reject\t3600.0\tF",
+    "1795875740.555666\tCZd5e6f7a8b9c0d1\t10.20.8.41\t53015\t192.0.2.53\t53\tudp\t41205\t0.005\tblocked.example.net\t1\tC_INTERNET\t1\tA\t5\tREFUSED\tF\tF\tT\tF\t0\t-\t-\tT",
+    "1795875745.666777\tCZd6f7a8b9c0d1e2\t10.20.2.10\t53016\t192.0.2.53\t53\ttcp\t41206\t0.031\tmail.example.com\t1\tC_INTERNET\t15\tMX\t0\tNOERROR\tF\tF\tT\tT\t0\t10 mx1.example.com\t300.0\tF"
+  ]
+}

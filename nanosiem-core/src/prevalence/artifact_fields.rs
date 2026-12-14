@@ -81,7 +81,31 @@ pub const OCSF_URL_FIELDS: &[&str] = &[
 pub const UDM_IP_FIELDS: &[&str] = &["dest_ip", "src_ip"];
 
 /// OCSF fields carrying an IP artifact (NAN-5293). Server-only, see above.
+/// `device.ip` is deliberately absent (NAN-6140): it is the REPORTING host's
+/// own address, seen by exactly one host, so as a lookup-key fallback it would
+/// make every process / file / registry row "rare" through
+/// `host_count = least(..)`. Asset identity matches `device.ip` separately
+/// (`search::service::asset`).
 pub const OCSF_IP_FIELDS: &[&str] = &["dst_endpoint.ip", "src_endpoint.ip"];
+
+/// OCSF fields carrying a process executable name or path (spool v2.6.1).
+/// Server-only: not part of the six ClickHouse/TS parity lists above.
+pub const OCSF_PROCESS_FIELDS: &[&str] = &[
+    "process.name",
+    "process.file.name",
+    "process.file.path",
+];
+
+/// OCSF fields carrying a parent process executable name or path (spool v2.6.1).
+/// Server-only: not part of the six ClickHouse/TS parity lists above.
+pub const OCSF_PARENT_PROCESS_FIELDS: &[&str] = &[
+    "process.parent_process.name",
+    "process.parent_process.file.name",
+    "process.parent_process.file.path",
+    "actor.process.name",
+    "actor.process.file.name",
+    "actor.process.file.path",
+];
 
 /// Every result-row key `kind` may be read from, in COALESCE priority order:
 /// the UDM list, then the OCSF list (NAN-5293). These are the bare paths, NOT
@@ -235,6 +259,76 @@ impl ArtifactColumns {
             })
             .collect();
         Some(format!("({})", preds.join(" OR ")))
+    }
+
+    /// Mythos f038: bound single-value counterpart to [`Self::match_sql`].
+    /// Emits `{col} = ?` / `hasAny({elems}, [?])` placeholders and returns the
+    /// exact number of `?` slots so caller-supplied log/artifact values
+    /// (including `?`, `?fields`, quotes, or backslashes) are always bound via
+    /// `clickhouse::query::Query::bind` instead of interpolated into the template.
+    pub fn match_single_bound_sql(&self, kind: ArtifactKind) -> Option<(String, usize)> {
+        let cols = self.of(kind);
+        if cols.is_empty() {
+            return None;
+        }
+        let fold = kind != ArtifactKind::Ip;
+        let preds: Vec<String> = cols
+            .iter()
+            .map(|c| {
+                let col = if fold && !c.lowered { lowered(&c.sql) } else { c.sql.clone() };
+                if c.is_array {
+                    let elems = if fold && !c.lowered {
+                        format!("arrayMap(x -> lower(x), {})", c.sql)
+                    } else {
+                        c.sql.clone()
+                    };
+                    format!("hasAny({elems}, [?])")
+                } else {
+                    format!("{col} = ?")
+                }
+            })
+            .collect();
+        Some((format!("({})", preds.join(" OR ")), preds.len()))
+    }
+
+    /// Mythos f038: counterpart to [`Self::match_any_sql`] referencing a
+    /// pre-bound ClickHouse array expression (e.g. a server-side `Array(String)`
+    /// query parameter `{nano_artifacts:Array(String)}`) so bulk artifact lists
+    /// are bound ONCE without interpolating raw values into the query template
+    /// or multiplying query size by column count.
+    pub fn match_any_expr_sql(&self, kind: ArtifactKind, array_expr: &str) -> Option<String> {
+        let cols = self.of(kind);
+        if cols.is_empty() {
+            return None;
+        }
+        let fold = kind != ArtifactKind::Ip;
+        let preds: Vec<String> = cols
+            .iter()
+            .map(|c| {
+                let col = if fold && !c.lowered { lowered(&c.sql) } else { c.sql.clone() };
+                if c.is_array {
+                    let elems = if fold && !c.lowered {
+                        format!("arrayMap(x -> lower(x), {})", c.sql)
+                    } else {
+                        c.sql.clone()
+                    };
+                    format!("hasAny({elems}, {array_expr})")
+                } else {
+                    format!("{col} IN {array_expr}")
+                }
+            })
+            .collect();
+        Some(format!("({})", preds.join(" OR ")))
+    }
+
+    /// Normalize a single artifact key the same way MV storage & `value_list_sql` do:
+    /// lowercased for hash and domain, raw for IP.
+    pub fn normalize_value(kind: ArtifactKind, value: &str) -> String {
+        if kind == ArtifactKind::Ip {
+            value.to_string()
+        } else {
+            value.to_lowercase()
+        }
     }
 
     /// Every distinct non-empty `kind` artifact a row carries, as one

@@ -1,0 +1,26 @@
+{
+  "id": "threatlocker",
+  "category": "gsec_w9_security_infra",
+  "vendor": "ThreatLocker Platform",
+  "description": "Google SecOps [THREATLOCKER] (JSON) — ThreatLocker Zero Trust allowlisting and ringfencing unified audit JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007,
+    1001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"actionLogId\":\"271b649a-d443-4866-ad20-eaab29299a0f\",\"dateTime\":\"2026-11-15T20:00:05.042Z\",\"organizationName\":\"CorpEnterprise\",\"computerName\":\"WKSTN-TL-01.corp.internal\",\"username\":\"CORP\\\\a.morgan\",\"ipAddress\":\"10.22.5.14\",\"actionType\":\"Deny\",\"policyName\":\"Default_Deny_Workstations\",\"fullPath\":\"C:\\\\Users\\\\a.morgan\\\\Downloads\\\\unsigned_tool.exe\",\"sha256\":\"f95e5da71854d9568e6b5389155f8b5a34846a881f87dcf06be945b89f8cf913\",\"processName\":\"unsigned_tool.exe\",\"parentProcessName\":\"explorer.exe\",\"ringfenced\":false,\"elevationStatus\":\"None\"}",
+    "{\"actionLogId\":\"ff078e70-a391-4feb-aad6-5f23e171aaef\",\"dateTime\":\"2026-11-16T20:09:18.179Z\",\"organizationName\":\"CorpEnterprise\",\"computerName\":\"WKSTN-TL-02.corp.internal\",\"username\":\"CORP\\\\b.patel\",\"ipAddress\":\"10.28.4.19\",\"actionType\":\"Permit\",\"policyName\":\"Approved_Office_Suite\",\"fullPath\":\"C:\\\\Program Files\\\\Microsoft Office\\\\root\\\\Office16\\\\EXCEL.EXE\",\"sha256\":\"179c108f76b71b4ab94faa7ce960bead2f8a2732f9c4f29d8da7afe34bb1eb31\",\"processName\":\"EXCEL.EXE\",\"parentProcessName\":\"explorer.exe\",\"ringfenced\":true,\"elevationStatus\":\"None\"}",
+    "{\"actionLogId\":\"2f0ea1cc-2536-4d42-a8a1-0eac190aee6f\",\"dateTime\":\"2026-11-17T20:18:31.316Z\",\"organizationName\":\"CorpEnterprise\",\"computerName\":\"WKSTN-TL-03.corp.internal\",\"username\":\"CORP\\\\c.rivera\",\"ipAddress\":\"10.30.1.22\",\"actionType\":\"Deny\",\"policyName\":\"Ringfence_PowerShell\",\"fullPath\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\",\"sha256\":\"031342c147d4c268ded6447fa4dc5f8556cf7dbcf2e61132da523ae03f2ac89a\",\"processName\":\"powershell.exe\",\"parentProcessName\":\"WINWORD.EXE\",\"ringfenced\":true,\"elevationStatus\":\"Blocked\"}",
+    "{\"actionLogId\":\"1710f995-5a2c-478f-ab55-fbb07da68ec2\",\"dateTime\":\"2026-11-18T20:27:44.453Z\",\"organizationName\":\"CorpEnterprise\",\"computerName\":\"WKSTN-TL-04.corp.internal\",\"username\":\"CORP\\\\d.kim\",\"ipAddress\":\"10.34.2.55\",\"actionType\":\"Elevate\",\"policyName\":\"IT_Admin_Elevation\",\"fullPath\":\"C:\\\\Windows\\\\System32\\\\mmc.exe\",\"sha256\":\"3cad474d3cbdc2a9a262f9340eba8ba8bac4e9af4a6114f0e7f5dcea5bec756d\",\"processName\":\"mmc.exe\",\"parentProcessName\":\"explorer.exe\",\"ringfenced\":false,\"elevationStatus\":\"Approved\"}",
+    "{\"actionLogId\":\"247f3d8a-8efa-49a4-aae5-062307271aa3\",\"dateTime\":\"2026-11-19T20:36:57.590Z\",\"organizationName\":\"CorpEnterprise\",\"computerName\":\"WKSTN-TL-05.corp.internal\",\"username\":\"CORP\\\\e.vance\",\"ipAddress\":\"10.40.8.23\",\"actionType\":\"Deny\",\"policyName\":\"Storage_Control_USB\",\"fullPath\":\"E:\\\\secret_export.zip\",\"sha256\":\"726c82b761cd76e6009bc33611afe0d42912cb9c889dc5816e30f9f9b8a8176f\",\"processName\":\"explorer.exe\",\"parentProcessName\":\"explorer.exe\",\"ringfenced\":false,\"elevationStatus\":\"None\"}",
+    "{\"actionLogId\":\"3da554f2-11ab-47da-a7ad-681c98998236\",\"dateTime\":\"2026-11-15T20:45:11.727Z\",\"organizationName\":\"CorpEnterprise\",\"computerName\":\"WKSTN-TL-06.corp.internal\",\"username\":\"CORP\\\\f.okonkwo\",\"ipAddress\":\"10.44.2.18\",\"actionType\":\"Permit\",\"policyName\":\"Approved_Browsers\",\"fullPath\":\"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\",\"sha256\":\"4ba15d7d98555e6be7551381704fa381435f9739fc7b1e9b5793ca302875360a\",\"processName\":\"chrome.exe\",\"parentProcessName\":\"explorer.exe\",\"ringfenced\":true,\"elevationStatus\":\"None\"}",
+    "{\"actionLogId\":\"89b886b6-b770-4d55-ab68-074d721d4a83\",\"dateTime\":\"2026-11-16T20:54:24.864Z\",\"organizationName\":\"CorpEnterprise\",\"computerName\":\"WKSTN-TL-07.corp.internal\",\"username\":\"CORP\\\\g.chen\",\"ipAddress\":\"10.50.2.14\",\"actionType\":\"Deny\",\"policyName\":\"Network_Control_Strict\",\"fullPath\":\"C:\\\\Temp\\\\beacon.exe\",\"sha256\":\"01ab2efe33ead36a3468ac4b03825c7d21e2a3c2f15b54e190d98ef3aa50b322\",\"processName\":\"beacon.exe\",\"parentProcessName\":\"cmd.exe\",\"ringfenced\":false,\"elevationStatus\":\"Blocked\"}"
+  ]
+}

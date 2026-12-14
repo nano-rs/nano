@@ -319,6 +319,9 @@ export function PipelineEditor(props: PipelineEditorProps) {
   const settingsMax = Math.max(SETTINGS_MIN, width - stepsColumn - PREVIEW_MIN);
   const settingsShown = Math.min(settingsWidth, settingsMax);
   const compact = width < stepsColumn + SETTINGS_MIN + PREVIEW_MIN;
+  useEffect(() => {
+    if (!compact && settingsOpen) setSettingsOpen(false);
+  }, [compact, settingsOpen]);
   const stepStatus = stepPreviewStatus(preview);
   const selected =
     draft.steps.find((step) => step.id === selectedId) ?? draft.steps[0];
@@ -466,7 +469,7 @@ export function PipelineEditor(props: PipelineEditorProps) {
         <span className="text-muted-foreground">→</span>
         <span className="rounded-sm border border-border px-2 py-0.5 text-muted-foreground"><Term id="parser-extension">Extension</Term> · if enabled</span>
         <span className="text-muted-foreground">→</span>
-        <span>ClickHouse</span>
+        <span>nano/spool</span>
       </div>
       {banners && (
         <div className="max-h-[35%] shrink-0 space-y-2 overflow-y-auto border-b border-border px-4 py-2">
@@ -596,7 +599,9 @@ export function PipelineEditor(props: PipelineEditorProps) {
                 status={stepStatus}
                 onSelect={setSelectedId}
                 onChange={(steps) => onDraftChange({ ...draft, steps })}
-                onConfigure={() => setSettingsOpen(true)}
+                onConfigure={() => {
+                  if (compact) setSettingsOpen(true);
+                }}
                 onCollapsePanel={() => setStepsCollapsed(true)}
               />
             </div>

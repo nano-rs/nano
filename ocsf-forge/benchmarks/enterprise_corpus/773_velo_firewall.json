@@ -1,0 +1,24 @@
+{
+  "id": "velo_firewall",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Velo Firewall",
+  "description": "Google SecOps [VELO_FIREWALL] (SYSLOG + KV, SYSLOG) — VMware VeloCloud Edge Firewall syslog+KV flow events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 11:00:02 vce-branch01 fw_log: timestamp=\"2026-11-15T11:00:02Z\" enterprise=\"CorpGlobal\" edge=\"vce-branch01\" segment=\"Corporate\" rule=\"Allow-SaaS\" action=\"ALLOW\" proto=\"TCP\" src_ip=\"10.32.4.19\" src_port=\"54811\" dst_ip=\"198.51.100.61\" dst_port=\"443\" bytes_sent=\"1820\" bytes_rcvd=\"9420\" app=\"Salesforce\"",
+    "<134>Nov 15 11:00:29 vce-branch01 fw_log: timestamp=\"2026-11-15T11:00:29Z\" enterprise=\"CorpGlobal\" edge=\"vce-branch01\" segment=\"Corporate\" rule=\"Deny-Outbound-SSH\" action=\"DENY\" proto=\"TCP\" src_ip=\"10.32.4.25\" src_port=\"51204\" dst_ip=\"198.51.100.90\" dst_port=\"22\" bytes_sent=\"60\" bytes_rcvd=\"0\" app=\"SSH\"",
+    "<134>Nov 15 11:01:14 vce-branch01 fw_log: timestamp=\"2026-11-15T11:01:14Z\" enterprise=\"CorpGlobal\" edge=\"vce-branch01\" segment=\"Corporate\" rule=\"Allow-Corp-DNS\" action=\"ALLOW\" proto=\"UDP\" src_ip=\"10.32.5.12\" src_port=\"59011\" dst_ip=\"198.51.100.53\" dst_port=\"53\" bytes_sent=\"112\" bytes_rcvd=\"310\" app=\"DNS\"",
+    "<134>Nov 15 11:01:48 vce-branch01 fw_log: timestamp=\"2026-11-15T11:01:48Z\" enterprise=\"CorpGlobal\" edge=\"vce-branch01\" segment=\"Corporate\" rule=\"Block-Malicious-Egress\" action=\"DROP\" proto=\"TCP\" src_ip=\"10.32.6.18\" src_port=\"52410\" dst_ip=\"192.0.2.144\" dst_port=\"8443\" bytes_sent=\"240\" bytes_rcvd=\"0\" app=\"Unknown\"",
+    "<134>Nov 15 11:02:22 vce-branch01 fw_log: timestamp=\"2026-11-15T11:02:22Z\" enterprise=\"CorpGlobal\" edge=\"vce-branch01\" segment=\"Corporate\" rule=\"Allow-M365\" action=\"ALLOW\" proto=\"TCP\" src_ip=\"10.32.4.31\" src_port=\"60211\" dst_ip=\"198.51.100.70\" dst_port=\"443\" bytes_sent=\"4120\" bytes_rcvd=\"28900\" app=\"Office365\"",
+    "<134>Nov 15 11:03:08 vce-branch01 fw_log: timestamp=\"2026-11-15T11:03:08Z\" enterprise=\"CorpGlobal\" edge=\"vce-branch01\" segment=\"Corporate\" rule=\"Allow-VoIP\" action=\"ALLOW\" proto=\"UDP\" src_ip=\"10.32.7.14\" src_port=\"5060\" dst_ip=\"10.10.9.10\" dst_port=\"5060\" bytes_sent=\"1420\" bytes_rcvd=\"1480\" app=\"SIP\"",
+    "<134>Nov 15 11:03:45 vce-branch01 fw_log: timestamp=\"2026-11-15T11:03:45Z\" enterprise=\"CorpGlobal\" edge=\"vce-branch01\" segment=\"Corporate\" rule=\"Deny-Default\" action=\"DENY\" proto=\"TCP\" src_ip=\"10.32.8.40\" src_port=\"55410\" dst_ip=\"203.0.113.88\" dst_port=\"3389\" bytes_sent=\"60\" bytes_rcvd=\"0\" app=\"RDP\""
+  ]
+}

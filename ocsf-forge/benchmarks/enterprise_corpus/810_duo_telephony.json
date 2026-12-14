@@ -1,0 +1,23 @@
+{
+  "id": "duo_telephony",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Duo Telephony Logs",
+  "description": "Google SecOps [DUO_TELEPHONY] (JSON) — Duo Telephony Logs JSON SMS and voice MFA delivery records",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"telephony_id\":\"tel-55001\",\"txid\":\"tx-88201\",\"ts\":\"2026-11-15T10:00:00Z\",\"context\":\"authentication\",\"type\":\"sms\",\"credits\":1,\"phone\":\"+15550100101\",\"username\":\"alice@corp.example\",\"status\":\"delivered\",\"ip\":\"198.51.100.11\"}",
+    "{\"telephony_id\":\"tel-55002\",\"txid\":\"tx-88202\",\"ts\":\"2026-11-15T10:02:00Z\",\"context\":\"authentication\",\"type\":\"phone\",\"credits\":2,\"phone\":\"+15550100102\",\"username\":\"bob@corp.example\",\"status\":\"answered\",\"ip\":\"198.51.100.12\"}",
+    "{\"telephony_id\":\"tel-55003\",\"txid\":\"tx-88203\",\"ts\":\"2026-11-15T10:04:00Z\",\"context\":\"enrollment\",\"type\":\"sms\",\"credits\":1,\"phone\":\"+15550100103\",\"username\":\"carol@corp.example\",\"status\":\"delivered\",\"ip\":\"198.51.100.13\"}",
+    "{\"telephony_id\":\"tel-55004\",\"txid\":\"tx-88204\",\"ts\":\"2026-11-15T10:06:00Z\",\"context\":\"authentication\",\"type\":\"sms\",\"credits\":1,\"phone\":\"+15550100104\",\"username\":\"dave@corp.example\",\"status\":\"delivered\",\"ip\":\"198.51.100.14\"}",
+    "{\"telephony_id\":\"tel-55005\",\"txid\":\"tx-88205\",\"ts\":\"2026-11-15T10:08:00Z\",\"context\":\"authentication\",\"type\":\"phone\",\"credits\":2,\"phone\":\"+15550100105\",\"username\":\"eve@corp.example\",\"status\":\"no_answer\",\"ip\":\"198.51.100.15\"}",
+    "{\"telephony_id\":\"tel-55006\",\"txid\":\"tx-88206\",\"ts\":\"2026-11-15T10:10:00Z\",\"context\":\"administrator_login\",\"type\":\"sms\",\"credits\":1,\"phone\":\"+15550100106\",\"username\":\"frank@corp.example\",\"status\":\"delivered\",\"ip\":\"198.51.100.16\"}",
+    "{\"telephony_id\":\"tel-55007\",\"txid\":\"tx-88207\",\"ts\":\"2026-11-15T10:12:00Z\",\"context\":\"authentication\",\"type\":\"sms\",\"credits\":1,\"phone\":\"+15550100107\",\"username\":\"grace@corp.example\",\"status\":\"delivered\",\"ip\":\"198.51.100.17\"}"
+  ]
+}

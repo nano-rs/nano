@@ -1,0 +1,22 @@
+{
+  "id": "infoblox_nios_dhcp_syslog",
+  "category": "dns_dhcp_ipam",
+  "vendor": "Infoblox Nios Dhcp",
+  "description": "Enterprise dns dhcp ipam telemetry (Syslog prose) for Infoblox Nios Dhcp [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 infoblox-dhcp-01 dhcpd[4120]: DHCPDISCOVER from 00:11:22:33:44:55 (laptop-alice) via 10.20.5.1 TransID a1b2c3d4",
+    "<134>Nov 28 14:22:02 infoblox-dhcp-01 dhcpd[4120]: DHCPOFFER on 10.20.5.42 to 00:11:22:33:44:55 (laptop-alice) via 10.20.5.1 relay 10.20.5.1 lease-duration 28800",
+    "<134>Nov 28 14:22:03 infoblox-dhcp-01 dhcpd[4120]: DHCPREQUEST for 10.20.5.42 from 00:11:22:33:44:55 (laptop-alice) via 10.20.5.1 TransID a1b2c3d4",
+    "<134>Nov 28 14:22:04 infoblox-dhcp-01 dhcpd[4120]: DHCPACK on 10.20.5.42 to 00:11:22:33:44:55 (laptop-alice) via 10.20.5.1 relay 10.20.5.1 lease-duration 28800",
+    "<132>Nov 28 14:22:15 infoblox-dhcp-01 dhcpd[4120]: DHCPNAK on 10.20.6.99 to 11:22:33:44:55:66 via 10.20.6.1",
+    "<134>Nov 28 14:22:25 infoblox-dhcp-01 dhcpd[4120]: DHCPRELEASE of 10.20.5.44 from 00:11:22:33:44:77 (macbook-charlie) via 10.20.5.1 (found)"
+  ]
+}

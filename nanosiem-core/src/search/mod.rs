@@ -19,6 +19,7 @@ pub mod companion_query_id;
 mod config;
 pub mod denied_source_audit;
 pub mod display_sql;
+pub mod external_executor;
 mod evaluator;
 /// NAN-5304: the real-time OCSF matched event applies the same empty-value
 /// stripping the search executor applies to scheduled rows.
@@ -70,6 +71,7 @@ pub use admission::{
     AdmissionStats, ClickHouseQuerySettings, QueryClass, QueryPriority,
 };
 pub use config::{SearchBackend, SearchConfig};
+pub use external_executor::ExternalSearchExecutor;
 // NAN-2001: `inject_audit_filter` retired — the audit gate is enforced by the
 // ClickHouse `nanosiem_rawsql_noaudit` row policy, not by AST rewriting.
 pub use execution::validate_sql_query;
@@ -81,7 +83,7 @@ pub use processing::validate_lookup_tables;
 // NAN-4933: the Nano-side replay and lookup merge, exposed for the real-
 // ClickHouse SQL vs post-processing parity suite (tests/npl_bc_ch.rs).
 #[doc(hidden)]
-pub use processing::{apply_post_prevalence_commands, merge_lookup_batch};
+pub use processing::{apply_post_prevalence_commands, merge_lookup_batch, post_processing};
 pub use jobs::{
     AdminSearchJobSummary, AsyncSearchResponse, InMemoryJobStore, RedisJobStore, SearchJob,
     SearchJobProgress, SearchJobRegistry, SearchJobStatus, SearchJobStatusResponse, SearchJobStore,
@@ -108,17 +110,21 @@ pub use service::cloud_dossier::{
     CloudDossierTimeline, CloudDossierTimelineLane, CloudDossierTimelineMarker,
     CloudDossierUserAgent,
 };
-pub use service::{touches_signals_dataset, RawSqlAuditAccess, SearchService};
+pub use service::{
+    touches_signals_dataset, touches_signals_dataset_parsed, RawSqlAuditAccess, SearchService,
+};
 // NAN-4943: prevalence pushdown predicate SQL, for the cross-path parity suite.
 #[doc(hidden)]
 pub use service::prevalence_where_sql;
 pub use streaming::{is_query_streamable, SearchStreamEvent, StreamingChunk};
 pub use types::{
-    client_error_message, clickhouse_error_code, parse_clickhouse_error, search_error_from_error,
+    client_error_message, clickhouse_error_code, compute_truncated_from_warnings,
+    parse_clickhouse_error, search_error_from_error,
     classify_clickhouse_failure, sql_gen_message_is_user_error, sql_gen_message_is_user_facing,
     AssetEventFilters, AssetFacets, AssetPagination, CloudEventFilters,
     CloudFacets, CloudUserActivity, CloudUserSessionSummary, DisplayType, EntityCrossReference,
-    FieldInfo, FieldStatistics, FieldValueInfo, HistogramBucket, QueryWarningOutput, RawSqlRequest,
+    ErrorSuggestion, FieldInfo, FieldStatistics, FieldValueInfo, HistogramBucket,
+    QueryWarningOutput, RawSqlRequest,
     RetroFeedCandidate, RetroHuntHit, RetroIndicatorSummary, RetroListRow, RetroPivotRow,
     RetroRequest, RetroResponse, RetroTopEntity, RetroVerdict, SearchError, SearchRequest,
     SearchResponse, TimeRangeInput, UdmFieldQueryRequest, UdmQueryOperator,

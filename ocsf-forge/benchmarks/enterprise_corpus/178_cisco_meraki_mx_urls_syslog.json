@@ -1,0 +1,23 @@
+{
+  "id": "cisco_meraki_mx_urls_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Cisco Meraki Mx",
+  "description": "Enterprise firewalls ngfw network telemetry (Syslog prose) for Cisco Meraki Mx [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>1 1795875721.123456 mx85-hq-01 urls src=10.20.1.15:51422 dst=198.51.100.44:443 mac=00:11:22:33:44:55 agent='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' request: GET https://api.example.com/v1/users",
+    "<134>1 1795875725.234567 mx85-hq-01 urls src=10.20.1.16:51499 dst=203.0.113.88:443 mac=00:11:22:33:44:66 agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64)' request: GET https://malware.example.net/dl/dropper.exe",
+    "<134>1 1795875730.345678 mx85-hq-01 urls src=10.20.2.25:49102 dst=192.0.2.66:443 mac=00:11:22:33:44:77 agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64)' request: POST https://phish.example.org/oauth/login?u=dave",
+    "<134>1 1795875735.456789 mx85-hq-01 urls src=10.20.1.18:53011 dst=198.51.100.12:443 mac=00:11:22:33:44:88 agent='Mozilla/5.0 (X11; Linux x86_64)' request: GET https://docs.example.com/manual.pdf",
+    "<134>1 1795875740.567890 mx85-hq-01 urls src=10.20.8.41:50100 dst=203.0.113.199:80 mac=00:11:22:33:44:99 agent='curl/8.7.1' request: POST http://c2.example.net/beacon?id=42",
+    "<134>1 1795875745.678901 mx85-hq-01 urls src=10.20.1.25:55210 dst=198.51.100.88:443 mac=00:11:22:33:44:AA agent='pip/24.2' request: GET https://registry.example.com/simple/requests/",
+    "<134>1 1795875750.789012 mx85-hq-01 urls src=10.20.1.40:55321 dst=198.51.100.90:443 mac=00:11:22:33:44:BB agent='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' request: PUT https://storage.example.net/upload/q4.pdf"
+  ]
+}

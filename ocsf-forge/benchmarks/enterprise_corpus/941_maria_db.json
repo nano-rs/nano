@@ -1,0 +1,24 @@
+{
+  "id": "maria_db",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Maria Database",
+  "description": "Google SecOps [MARIA_DB] (SYSLOG) — MariaDB Server Audit Plugin syslog CSV-structured query, DDL/DCL, and connection logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "<134>Nov 19 08:05:19 mariadb-01.corp.internal mysql-server_auditing: mariadb-01.corp.internal,app_billing,10.30.2.44,41822,994120,QUERY,billing_db,'SELECT customer_id, tax_id FROM billing_customers LIMIT 50',0",
+    "<134>Nov 19 08:13:44 mariadb-01.corp.internal mysql-server_auditing: mariadb-01.corp.internal,svc_orders,10.30.4.18,41829,994155,QUERY,orders_db,'UPDATE orders SET status = ''SHIPPED'' WHERE order_id = 88412',0",
+    "<134>Nov 19 08:22:09 mariadb-01.corp.internal mysql-server_auditing: mariadb-01.corp.internal,root,198.51.100.141,41835,0,FAILED_CONNECT,,,1045",
+    "<134>Nov 19 08:30:51 mariadb-01.corp.internal mysql-server_auditing: mariadb-01.corp.internal,dba_admin,10.10.2.15,41840,994201,QUERY_DCL,mysql,'GRANT SELECT ON billing_db.* TO ''bi_reader''@''10.30.%''',0",
+    "<134>Nov 19 08:39:18 mariadb-01.corp.internal mysql-server_auditing: mariadb-01.corp.internal,app_billing,10.30.2.44,41844,994240,CONNECT,billing_db,,0",
+    "<134>Nov 19 08:47:44 mariadb-01.corp.internal mysql-server_auditing: mariadb-01.corp.internal,dba_admin,10.10.2.15,41848,994288,QUERY_DDL,billing_db,'ALTER TABLE invoices ADD INDEX idx_due_date (due_date)',0",
+    "<134>Nov 19 08:56:22 mariadb-01.corp.internal mysql-server_auditing: mariadb-01.corp.internal,bi_reader,10.24.2.19,41852,994312,QUERY,billing_db,'DROP TABLE billing_customers',1142"
+  ]
+}

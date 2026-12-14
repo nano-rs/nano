@@ -157,16 +157,21 @@ pub struct TriggerReportResponse {
 // ============================================================================
 
 fn report_service(state: &AppState) -> ReportService {
-    ReportService::with_node_id(
-        state.pool.clone(),
-        state.user_search_service.clone(),
-        state.node_id.clone(),
-    )
-    .with_denied_source_audit(
-        nanosiem_core::search::denied_source_audit::EmitterDeniedSourceAuditSink::new(
-            state.audit_emitter.clone(),
-        ),
-    )
+    // In nanostore mode, reports execute through the trusted internal search
+    // service so `priority: Some("analytics")` enters `QueryLane::Background` /
+    // `SearchLane::HeavyLongHaul` (supporting REPORT_RESULT_ROW_CAP = 50,000
+    // rows cleanly). ClickHouse mode keeps `user_search_service`.
+    let search = if state.nano_ocsf.is_some() {
+        state.search_service.clone()
+    } else {
+        state.user_search_service.clone()
+    };
+    ReportService::with_node_id(state.pool.clone(), search, state.node_id.clone())
+        .with_denied_source_audit(
+            nanosiem_core::search::denied_source_audit::EmitterDeniedSourceAuditSink::new(
+                state.audit_emitter.clone(),
+            ),
+        )
 }
 
 fn is_admin(auth: &AuthContext) -> bool {
@@ -243,13 +248,72 @@ async fn ensure_report_dashboard_access(
     Ok(authorization.requires_search_sql())
 }
 
-/// Load a definition and enforce owner-or-admin access.
+/// Check whether a report definition belongs to the caller's tenant boundary (fail-closed).
+///
+/// - When `report_tenant` is explicitly stored (post-migration-422), it must match the caller's
+///   effective tenant (`caller_tenant`, or `default_tenant` for unscoped callers) exactly — even
+///   for admins or an owner whose tenant claim was later changed or revoked!
+/// - For legacy pre-migration-422 definitions (`report_tenant == None`):
+///   - Unscoped single-tenant callers (`caller_tenant == None`) retain access.
+///   - Multi-tenant callers (`caller_tenant == Some(_)`) retain access only for the report owner
+///     (execution re-verifies their live tenant claims from PostgreSQL), while cross-user admin
+///     access fails closed.
+fn report_tenant_allows_caller_with_default(
+    caller_tenant: Option<&str>,
+    default_tenant: &str,
+    caller_user_id: Uuid,
+    report_owner_id: Uuid,
+    report_tenant: Option<&str>,
+) -> bool {
+    let explicit = caller_tenant.map(str::trim).filter(|s| !s.is_empty());
+    let effective_caller = explicit.unwrap_or_else(|| {
+        let trimmed = default_tenant.trim();
+        if trimmed.is_empty() {
+            "default"
+        } else {
+            trimmed
+        }
+    });
+    match report_tenant.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => effective_caller == tid,
+        None => explicit.is_none() || caller_user_id == report_owner_id,
+    }
+}
+
+fn report_tenant_allows_caller(
+    caller_tenant: Option<&str>,
+    caller_user_id: Uuid,
+    report_owner_id: Uuid,
+    report_tenant: Option<&str>,
+) -> bool {
+    let default_tenant =
+        nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
+    report_tenant_allows_caller_with_default(
+        caller_tenant,
+        &default_tenant,
+        caller_user_id,
+        report_owner_id,
+        report_tenant,
+    )
+}
+
+/// Load a definition and enforce owner-or-admin + tenant-boundary access.
 async fn load_owned_definition(
     service: &ReportService,
     auth: &AuthContext,
     def_id: Uuid,
 ) -> Result<ReportDefinition, ApiError> {
     let def = service.get_definition(def_id).await.map_err(map_report_err)?;
+    if !report_tenant_allows_caller(
+        auth.explicit_tenant_id().as_deref(),
+        auth.user_id(),
+        def.owner_id,
+        def.tenant_id.as_deref(),
+    ) {
+        return Err(ApiError::Forbidden(
+            "you do not have access to this report".to_string(),
+        ));
+    }
     if def.owner_id != auth.user_id() && !is_admin(auth) {
         return Err(ApiError::Forbidden(
             "you do not own this report".to_string(),
@@ -347,6 +411,10 @@ pub async fn create_report(
         time_range_seconds,
         cron_expression: request.cron_expression.trim().to_string(),
         owner_id: auth.user_id(),
+        tenant_id: Some(
+            auth.explicit_tenant_id()
+                .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id),
+        ),
         enabled: request.enabled.unwrap_or(true),
         retention_runs,
     };
@@ -394,10 +462,20 @@ pub async fn list_reports(
     };
 
     let service = report_service(&state);
-    let reports = service
+    let mut reports = service
         .list_definitions(owner_scope)
         .await
         .map_err(map_report_err)?;
+    let caller_tenant = auth.explicit_tenant_id();
+    let caller_id = auth.user_id();
+    reports.retain(|def| {
+        report_tenant_allows_caller(
+            caller_tenant.as_deref(),
+            caller_id,
+            def.owner_id,
+            def.tenant_id.as_deref(),
+        )
+    });
     Ok(Json(ReportListResponse { reports }))
 }
 
@@ -1045,5 +1123,59 @@ mod authorization_tests {
                     < position(artifact, "get_artifact_content(*artifact_id)"),
             "artifact authorization facts, capabilities, and frozen SQL gate must precede BYTEA loading"
         );
+    }
+
+    #[test]
+    fn report_tenant_boundary_isolates_cross_tenant_and_preserves_legacy_owner_access() {
+        let alice = Uuid::now_v7();
+        let bob = Uuid::now_v7();
+
+        // Matching tenant allowed; foreign tenant denied (even for owner/admin).
+        assert!(report_tenant_allows_caller(Some("acme"), alice, bob, Some("acme")));
+        assert!(!report_tenant_allows_caller(Some("acme"), bob, bob, Some("globex")));
+        assert!(!report_tenant_allows_caller(Some("acme"), alice, bob, Some("globex")));
+
+        // Legacy pre-422 row (`tenant_id: None`): owner keeps access; cross-user admin denied fail-closed.
+        assert!(report_tenant_allows_caller(Some("acme"), alice, alice, None));
+        assert!(!report_tenant_allows_caller(Some("acme"), alice, bob, None));
+
+        // Unscoped single-tenant caller sees reports belonging to the deployment default tenant
+        // (or legacy unscoped reports), and fails closed on foreign tenant-scoped reports (e.g.
+        // when an owner's `tenant:acme` role is revoked or a default-tenant admin lists reports).
+        assert!(report_tenant_allows_caller_with_default(
+            None,
+            "default",
+            alice,
+            bob,
+            Some("default")
+        ));
+        assert!(report_tenant_allows_caller_with_default(
+            None,
+            "default",
+            alice,
+            bob,
+            None
+        ));
+        assert!(report_tenant_allows_caller_with_default(
+            None,
+            "acme",
+            alice,
+            bob,
+            Some("acme")
+        ));
+        assert!(!report_tenant_allows_caller_with_default(
+            None,
+            "default",
+            bob,
+            bob,
+            Some("acme")
+        ));
+        assert!(!report_tenant_allows_caller_with_default(
+            None,
+            "default",
+            alice,
+            bob,
+            Some("globex")
+        ));
     }
 }

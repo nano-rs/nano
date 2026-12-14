@@ -1,0 +1,25 @@
+{
+  "id": "cloudm",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "CloudM",
+  "description": "Google SecOps [CLOUDM] (JSON) — CloudM Manage JSON identity lifecycle and directory administration events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3001,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"cm-evt-7001\",\"timestamp\":\"2026-11-15T08:50:00Z\",\"domain\":\"corp.example\",\"actor\":\"secadmin@corp.example\",\"target\":\"alice@corp.example\",\"action\":\"User.Create\",\"module\":\"Lifecycle\",\"ipAddress\":\"198.51.100.11\",\"status\":\"Completed\",\"details\":\"Provisioned corporate workspace account\"}",
+    "{\"id\":\"cm-evt-7002\",\"timestamp\":\"2026-11-15T08:53:00Z\",\"domain\":\"corp.example\",\"actor\":\"secadmin@corp.example\",\"target\":\"bob@corp.example\",\"action\":\"User.Offboard\",\"module\":\"Lifecycle\",\"ipAddress\":\"198.51.100.12\",\"status\":\"Completed\",\"details\":\"Transferred drive ownership and suspended user\"}",
+    "{\"id\":\"cm-evt-7003\",\"timestamp\":\"2026-11-15T08:56:00Z\",\"domain\":\"corp.example\",\"actor\":\"secadmin@corp.example\",\"target\":\"carol@corp.example\",\"action\":\"Group.MemberAdd\",\"module\":\"Directory\",\"ipAddress\":\"198.51.100.13\",\"status\":\"Completed\",\"details\":\"Added user to Engineering-All group\"}",
+    "{\"id\":\"cm-evt-7004\",\"timestamp\":\"2026-11-15T08:59:00Z\",\"domain\":\"corp.example\",\"actor\":\"secadmin@corp.example\",\"target\":\"dave@corp.example\",\"action\":\"Group.MemberRemove\",\"module\":\"Directory\",\"ipAddress\":\"198.51.100.14\",\"status\":\"Completed\",\"details\":\"Removed user from Legacy-VPN group\"}",
+    "{\"id\":\"cm-evt-7005\",\"timestamp\":\"2026-11-15T09:02:00Z\",\"domain\":\"corp.example\",\"actor\":\"secadmin@corp.example\",\"target\":\"eve@corp.example\",\"action\":\"Policy.Apply\",\"module\":\"Governance\",\"ipAddress\":\"198.51.100.15\",\"status\":\"Completed\",\"details\":\"Applied email signature and archive policy\"}",
+    "{\"id\":\"cm-evt-7006\",\"timestamp\":\"2026-11-15T09:05:00Z\",\"domain\":\"corp.example\",\"actor\":\"secadmin@corp.example\",\"target\":\"frank@corp.example\",\"action\":\"User.PasswordReset\",\"module\":\"Security\",\"ipAddress\":\"198.51.100.16\",\"status\":\"Completed\",\"details\":\"Admin triggered forced password change\"}",
+    "{\"id\":\"cm-evt-7007\",\"timestamp\":\"2026-11-15T09:08:00Z\",\"domain\":\"corp.example\",\"actor\":\"secadmin@corp.example\",\"target\":\"grace@corp.example\",\"action\":\"Migration.BatchComplete\",\"module\":\"Migrate\",\"ipAddress\":\"198.51.100.17\",\"status\":\"Completed\",\"details\":\"Completed mailbox archive migration\"}"
+  ]
+}

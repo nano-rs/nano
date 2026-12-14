@@ -1,0 +1,25 @@
+{
+  "id": "tines",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Tines",
+  "description": "Google SecOps [TINES] (JSON) — Tines SOAR Tenant Audit Logs JSON automation story and admin events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    6002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":77001,\"created_at\":\"2026-11-15T12:10:00Z\",\"operation_name\":\"StoryRun\",\"user_email\":\"alice@corp.example\",\"user_id\":14,\"source_ip\":\"198.51.100.11\",\"tenant_name\":\"corp-secops\",\"story_name\":\"Phishing Auto-Triage\",\"action_name\":\"Quarantine Message\",\"status\":\"success\",\"inputs\":{\"ticket_id\":\"INC-4010\"}}",
+    "{\"id\":77002,\"created_at\":\"2026-11-15T12:14:00Z\",\"operation_name\":\"CredentialAccess\",\"user_email\":\"bob@corp.example\",\"user_id\":15,\"source_ip\":\"198.51.100.12\",\"tenant_name\":\"corp-secops\",\"story_name\":\"Okta Offboarding\",\"action_name\":\"Revoke Sessions\",\"status\":\"success\",\"inputs\":{\"ticket_id\":\"INC-4011\"}}",
+    "{\"id\":77003,\"created_at\":\"2026-11-15T12:18:00Z\",\"operation_name\":\"StoryUpdated\",\"user_email\":\"carol@corp.example\",\"user_id\":16,\"source_ip\":\"198.51.100.13\",\"tenant_name\":\"corp-secops\",\"story_name\":\"DLP Alert Enrichment\",\"action_name\":\"Notify Slack\",\"status\":\"success\",\"inputs\":{\"ticket_id\":\"INC-4012\"}}",
+    "{\"id\":77004,\"created_at\":\"2026-11-15T12:22:00Z\",\"operation_name\":\"UserLogin\",\"user_email\":\"dave@corp.example\",\"user_id\":17,\"source_ip\":\"198.51.100.14\",\"tenant_name\":\"corp-secops\",\"story_name\":\"Platform Console\",\"action_name\":\"SSO Login\",\"status\":\"success\",\"inputs\":{\"ticket_id\":\"INC-4013\"}}",
+    "{\"id\":77005,\"created_at\":\"2026-11-15T12:26:00Z\",\"operation_name\":\"ApiKeyCreated\",\"user_email\":\"eve@corp.example\",\"user_id\":18,\"source_ip\":\"198.51.100.15\",\"tenant_name\":\"corp-secops\",\"story_name\":\"SIEM Integration\",\"action_name\":\"Create Token\",\"status\":\"success\",\"inputs\":{\"ticket_id\":\"INC-4014\"}}",
+    "{\"id\":77006,\"created_at\":\"2026-11-15T12:30:00Z\",\"operation_name\":\"StoryRun\",\"user_email\":\"frank@corp.example\",\"user_id\":19,\"source_ip\":\"198.51.100.16\",\"tenant_name\":\"corp-secops\",\"story_name\":\"Malware Containment\",\"action_name\":\"Isolate Host\",\"status\":\"success\",\"inputs\":{\"ticket_id\":\"INC-4015\"}}",
+    "{\"id\":77007,\"created_at\":\"2026-11-15T12:34:00Z\",\"operation_name\":\"RoleChanged\",\"user_email\":\"grace@corp.example\",\"user_id\":20,\"source_ip\":\"198.51.100.17\",\"tenant_name\":\"corp-secops\",\"story_name\":\"Platform Admin\",\"action_name\":\"Update Role\",\"status\":\"success\",\"inputs\":{\"ticket_id\":\"INC-4016\"}}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "aware_audit",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Aware Audit",
+  "description": "Google SecOps [AWARE_AUDIT] (JSON) — Aware collaboration governance platform audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"0311bc99-5092-4b5e-ad57-a6b2622c2f15\",\"timestamp\":\"2026-11-15T20:00:05.042Z\",\"eventType\":\"POLICY_CREATED\",\"platform\":\"Slack\",\"actorEmail\":\"a.morgan@corp.example\",\"actorIp\":\"192.0.2.77\",\"targetResource\":\"DLP-CreditCard-Monitor\",\"result\":\"SUCCESS\",\"orgName\":\"CorpEnterprise\"}",
+    "{\"eventId\":\"6f379613-7638-43b4-a92a-72edbd1b886d\",\"timestamp\":\"2026-11-16T20:07:18.179Z\",\"eventType\":\"SEARCH_EXECUTED\",\"platform\":\"MicrosoftTeams\",\"actorEmail\":\"b.patel@corp.example\",\"actorIp\":\"192.0.2.91\",\"targetResource\":\"LegalHold-Case-2026-14\",\"result\":\"SUCCESS\",\"orgName\":\"CorpEnterprise\"}",
+    "{\"eventId\":\"0bec9c4c-78e4-4dab-a61e-5a937a1c6df8\",\"timestamp\":\"2026-11-17T20:14:31.316Z\",\"eventType\":\"EXPORT_DOWNLOADED\",\"platform\":\"Slack\",\"actorEmail\":\"c.rivera@corp.example\",\"actorIp\":\"192.0.2.104\",\"targetResource\":\"eDiscovery-Export-882.zip\",\"result\":\"SUCCESS\",\"orgName\":\"CorpEnterprise\"}",
+    "{\"eventId\":\"19eb8179-845c-41c8-a881-a9d1e6a2637c\",\"timestamp\":\"2026-11-18T20:21:44.453Z\",\"eventType\":\"USER_LOGIN\",\"platform\":\"AwareConsole\",\"actorEmail\":\"d.kim@corp.example\",\"actorIp\":\"192.0.2.118\",\"targetResource\":\"AdminPortal\",\"result\":\"SUCCESS\",\"orgName\":\"CorpEnterprise\"}",
+    "{\"eventId\":\"d7092891-4367-447b-ae7e-88e578d19a55\",\"timestamp\":\"2026-11-19T20:28:57.590Z\",\"eventType\":\"ROLE_UPDATED\",\"platform\":\"AwareConsole\",\"actorEmail\":\"e.vance@corp.example\",\"actorIp\":\"192.0.2.131\",\"targetResource\":\"ComplianceReviewer\",\"result\":\"SUCCESS\",\"orgName\":\"CorpEnterprise\"}",
+    "{\"eventId\":\"8e6bf6c0-9dec-44b2-a479-f7ca831967af\",\"timestamp\":\"2026-11-15T20:35:11.727Z\",\"eventType\":\"RETENTION_CHANGED\",\"platform\":\"Workplace\",\"actorEmail\":\"f.okonkwo@corp.example\",\"actorIp\":\"192.0.2.149\",\"targetResource\":\"Exec-Channels-7Yr\",\"result\":\"SUCCESS\",\"orgName\":\"CorpEnterprise\"}",
+    "{\"eventId\":\"586c70ff-de56-4a85-afa8-9433e5c3e9ed\",\"timestamp\":\"2026-11-16T20:42:24.864Z\",\"eventType\":\"LOGIN_FAILED\",\"platform\":\"AwareConsole\",\"actorEmail\":\"g.chen@corp.example\",\"actorIp\":\"192.0.2.162\",\"targetResource\":\"AdminPortal\",\"result\":\"FAILURE\",\"orgName\":\"CorpEnterprise\"}"
+  ]
+}

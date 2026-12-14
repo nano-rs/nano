@@ -1,0 +1,28 @@
+{
+  "id": "panther_wiz_audit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Wiz Audit (Panther Analysis)",
+  "description": "Sanitized authentic Wiz.Audit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/wiz_rules",
+  "samples": [
+    "{\"action\":\"CreateUser\",\"actionParameters\":{\"input\":{\"assignedProjectIds\":null,\"email\":\"user-c91bde@corp-e19e.example.com\",\"expiresAt\":null,\"name\":\"Test User\",\"role\":\"GLOBAL_ADMIN\"},\"selection\":[\"__typename\",{\"user\":[\"__typename\",\"id\"]}]},\"id\":\"220d23be-f07c-4d97-b4a6-87ad04eddb14\",\"requestId\":\"0d9521b2-c3f8-4a73-bf7c-20257788752e\",\"serviceAccount\":null,\"sourceIP\":\"203.0.113.141\",\"status\":\"SUCCESS\",\"timestamp\":\"2024-07-29T09:40:15.66643Z\",\"user\":{\"id\":\"user-c3ffd3@corp-e19e.example.com\",\"name\":\"user-c3ffd3@corp-e19e.example.com\"},\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"}",
+    "{\"action\":\"DeleteCICDScanPolicy\",\"actionparameters\":{\"input\":{\"id\":\"12345-cd1f-4a4b-b3e4-12345\"}},\"id\":\"12345-de20-4e00-b958-12345\",\"log_type\":null,\"requestid\":\"12345-284b-4166-aea7-12345\",\"serviceaccount\":null,\"sourceip\":\"203.0.113.141\",\"status\":\"SUCCESS\",\"timestamp\":\"2023-09-01 14:27:42.694\",\"user\":{\"id\":\"user-cf5b09@corp-e19e.example.com\",\"name\":\"user-cf5b09@corp-e19e.example.com\"}}",
+    "{\"action\":\"DeleteCloudConfigurationRule\",\"actionparameters\":{\"input\":{\"id\":\"12345-3fd7-4063-8e06-12345\"},\"selection\":[\"__typename\",\"_stub\"]},\"id\":\"12345-0301-491d-9fe6-12345\",\"log_type\":\"auditLogEntries\",\"requestid\":\"12345-c18f-4ce0-9288-12345\",\"serviceaccount\":null,\"sourceip\":\"203.0.113.141\",\"status\":\"SUCCESS\",\"timestamp\":\"2024-03-24 10:58:31.347\",\"user\":{\"id\":\"user-c91bde@corp-e19e.example.com\",\"name\":\"user-c91bde@corp-e19e.example.com\"},\"useragent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36\"}",
+    "{\"action\":\"DeleteCloudConfigurationRule\",\"id\":\"12345-0301-491d-9fe6-12345\",\"log_type\":\"auditLogEntries\",\"requestid\":\"12345-c18f-4ce0-9288-12345\",\"serviceaccount\":null,\"sourceip\":\"203.0.113.141\",\"status\":\"FAILED\",\"timestamp\":\"2024-03-24 10:58:31.347\",\"user\":{\"id\":\"user-c91bde@corp-e19e.example.com\",\"name\":\"user-c91bde@corp-e19e.example.com\"},\"useragent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36\"}",
+    "{\"action\":\"DeleteConnector\",\"actionParameters\":{\"input\":{\"id\":\"7a55031b-98f4-4a64-b77c-ad0bc9d7b54b\"},\"selection\":[\"__typename\",\"_stub\"]},\"id\":\"c4fe1656-23a3-4b60-a689-d59a337c5551\",\"requestId\":\"471b9148-887a-49ff-ad83-162d7e38cf4e\",\"serviceAccount\":null,\"sourceIP\":\"192.0.2.3\",\"status\":\"SUCCESS\",\"timestamp\":\"2024-07-09T08:03:09.825336Z\",\"user\":{\"id\":\"user-4ff880@corp-e19e.example.com\",\"name\":\"user-549c55@corp-e19e.example.com\"},\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"}",
+    "{\"action\":\"DeleteDataClassifier\",\"actionparameters\":{\"input\":{\"id\":\"CUSTOM-12345-c697-4c0f-9689-12345\"},\"selection\":[\"__typename\",\"_stub\"]},\"id\":\"12345-2df6-4c45-838f-12345\",\"log_type\":\"auditLogEntries\",\"requestid\":\"12435-b44f-4216-ad13-12345\",\"serviceaccount\":null,\"sourceip\":\"203.0.113.141\",\"status\":\"SUCCESS\",\"timestamp\":\"2024-07-31 18:10:36.936\",\"user\":{\"id\":\"user-cf5b09@corp-e19e.example.com\",\"name\":\"user-cf5b09@corp-e19e.example.com\"},\"useragent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36\"}",
+    "{\"action\":\"DeleteImageIntegrityValidator\",\"actionparameters\":{\"input\":{\"id\":\"12345-5273-4bcb-9bd6-12345\"},\"selection\":[\"_stub\"]},\"id\":\"12345-362c-494a-b601-12345\",\"log_type\":\"auditLogEntries\",\"requestid\":\"12345-6532-4130-bb3a-12345\",\"serviceaccount\":{\"id\":\"test\",\"name\":\"test1\"},\"sourceip\":\"203.0.113.141\",\"status\":\"SUCCESS\",\"timestamp\":\"2024-04-16 21:45:03.392\",\"user\":null,\"useragent\":\"Terraform-Provider/1.10.2360\"}",
+    "{\"action\":\"DeleteIntegration\",\"actionParameters\":{\"input\":{\"id\":\"ab4ab152-509c-425b-aa1f-601b386dfe3f\"},\"selection\":[\"__typename\",\"_stub\"]},\"id\":\"62e490d5-484c-4c21-a2ed-b6ebcaaa5aad\",\"log_type\":\"auditLogEntries\",\"requestId\":\"bc968f65-060c-40a0-85de-3d74d02d6a54\",\"sourceIP\":\"192.0.2.3\",\"status\":\"SUCCESS\",\"timestamp\":\"2024-06-27 09:19:08.731355000\",\"user\":{\"id\":\"user-4ff880@corp-e19e.example.com\",\"name\":\"user-549c55@corp-e19e.example.com\"},\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"}"
+  ]
+}

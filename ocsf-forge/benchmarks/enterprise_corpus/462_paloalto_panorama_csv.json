@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_panorama_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Palo Alto Panorama",
+  "description": "Google SecOps [PAN_PANORAMA] (CSV) — Palo Alto Networks Panorama CONFIG and SYSTEM audit CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "1,2026/11/28 14:22:01,007200001042,CONFIG,0,2561,2026/11/28 14:22:01,10.20.0.40,shared,commit,adm_alice,Web,Succeeded,/config/devices/entry/device-group/Prod-DG,7391001,0x0,0,0,0,0,,panorama-01",
+    "1,2026/11/28 14:22:07,007200001042,CONFIG,0,2561,2026/11/28 14:22:07,10.20.0.42,shared,edit,adm_dave,Web,Succeeded,/config/shared/security-rules/Allow-HTTPS,7391002,0x0,0,0,0,0,,panorama-01",
+    "1,2026/11/28 14:22:13,007200001042,CONFIG,0,2561,2026/11/28 14:22:13,10.20.0.45,shared,set,adm_carol,CLI,Succeeded,/config/shared/address/Corp-Web-VIP,7391003,0x0,0,0,0,0,,panorama-01",
+    "1,2026/11/28 14:22:19,007200001042,CONFIG,0,2561,2026/11/28 14:22:19,10.20.0.40,shared,delete,adm_alice,Web,Succeeded,/config/shared/address/Legacy-NAT-Host,7391004,0x0,0,0,0,0,,panorama-01",
+    "1,2026/11/28 14:22:25,007200001042,CONFIG,0,2561,2026/11/28 14:22:25,10.20.0.42,shared,commit-all,adm_dave,Web,Succeeded,/config/devices/entry/template/HQ-Template,7391005,0x0,0,0,0,0,,panorama-01",
+    "1,2026/11/28 14:22:31,007200001042,CONFIG,0,2561,2026/11/28 14:22:31,10.20.8.41,shared,delete,eve,API,Failed,/config/shared/security-rules/Block-C2,7391006,0x0,0,0,0,0,,panorama-01",
+    "1,2026/11/28 14:22:38,007200001042,CONFIG,0,2561,2026/11/28 14:22:38,10.20.0.45,shared,move,adm_carol,Web,Succeeded,/config/shared/security-rules/Permit-DNS,7391007,0x0,0,0,0,0,,panorama-01"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "ca_ldap",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "CA LDAP",
+  "description": "Google SecOps [CA_LDAP] (JSON) — Broadcom CA LDAP Server JSON directory bind and modification events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T08:30:00Z\",\"server\":\"ldap01.corp.internal\",\"conn\":4810,\"op\":1,\"operation\":\"BIND\",\"auth_method\":\"SIMPLE\",\"dn\":\"uid=alice,ou=people,dc=corp,dc=example\",\"client_ip\":\"10.14.2.11\",\"result_code\":0,\"result_msg\":\"Success\",\"etime_ms\":2}",
+    "{\"timestamp\":\"2026-11-15T08:32:00Z\",\"server\":\"ldap01.corp.internal\",\"conn\":4811,\"op\":2,\"operation\":\"SEARCH\",\"auth_method\":\"SUBTREE\",\"dn\":\"uid=bob,ou=people,dc=corp,dc=example\",\"client_ip\":\"10.14.2.12\",\"result_code\":0,\"result_msg\":\"Success\",\"etime_ms\":3}",
+    "{\"timestamp\":\"2026-11-15T08:34:00Z\",\"server\":\"ldap01.corp.internal\",\"conn\":4812,\"op\":3,\"operation\":\"BIND\",\"auth_method\":\"SIMPLE\",\"dn\":\"uid=carol,ou=people,dc=corp,dc=example\",\"client_ip\":\"10.14.2.13\",\"result_code\":49,\"result_msg\":\"Invalid Credentials\",\"etime_ms\":4}",
+    "{\"timestamp\":\"2026-11-15T08:36:00Z\",\"server\":\"ldap01.corp.internal\",\"conn\":4813,\"op\":4,\"operation\":\"MODIFY\",\"auth_method\":\"REPLACE\",\"dn\":\"uid=dave,ou=people,dc=corp,dc=example\",\"client_ip\":\"10.14.2.14\",\"result_code\":0,\"result_msg\":\"Success\",\"etime_ms\":5}",
+    "{\"timestamp\":\"2026-11-15T08:38:00Z\",\"server\":\"ldap01.corp.internal\",\"conn\":4814,\"op\":5,\"operation\":\"ADD\",\"auth_method\":\"ENTRY\",\"dn\":\"uid=eve,ou=people,dc=corp,dc=example\",\"client_ip\":\"10.14.2.15\",\"result_code\":0,\"result_msg\":\"Success\",\"etime_ms\":6}",
+    "{\"timestamp\":\"2026-11-15T08:40:00Z\",\"server\":\"ldap01.corp.internal\",\"conn\":4815,\"op\":6,\"operation\":\"COMPARE\",\"auth_method\":\"ATTR\",\"dn\":\"uid=frank,ou=people,dc=corp,dc=example\",\"client_ip\":\"10.14.2.16\",\"result_code\":6,\"result_msg\":\"Compare True\",\"etime_ms\":7}",
+    "{\"timestamp\":\"2026-11-15T08:42:00Z\",\"server\":\"ldap01.corp.internal\",\"conn\":4816,\"op\":7,\"operation\":\"UNBIND\",\"auth_method\":\"SESSION_CLOSE\",\"dn\":\"uid=grace,ou=people,dc=corp,dc=example\",\"client_ip\":\"10.14.2.17\",\"result_code\":0,\"result_msg\":\"Success\",\"etime_ms\":8}"
+  ]
+}

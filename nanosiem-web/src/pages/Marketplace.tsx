@@ -27,6 +27,7 @@ import { ArrowDownToLine, Bot, Box, Cloud, KeyRound, Package, Plus, Users } from
 import { api } from '@/lib/api';
 import { useAirGap } from '@/hooks/use-air-gap';
 import { useAuth } from '@/contexts/AuthContext';
+import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
@@ -148,11 +149,13 @@ export function Marketplace() {
 
   // ── Permissions ─────────────────────────────────────────────────────
   const canConfigure = hasPermission('enrichments:configure');
+  const canViewConnections = hasPermission('log_sources:view');
   const canAuthor = capabilities.customEnrichment && hasAllPermissions(['enrichments:view', 'enrichments:configure', 'enrichments:code']);
   const canOpenCreate = (canAuthor && hasPermission('enrichments:custom:create')) || hasAllPermissions(['lookup:view', 'lookup:create']);
   const editing = (canOpenCreate && author === 'new')
     || (canAuthor && author === 'edit' && selected?.source === 'custom_enrichment' && selected.can_edit);
-  const connecting = author === 'connect' && selected?.source === 'catalog' && canConfigure;
+  const connecting = author === 'connect' && selected?.source === 'catalog'
+    && (connectionTab === 'connections' ? canViewConnections : canConfigure);
 
   // ── Mutations ───────────────────────────────────────────────────────
   const install = async (slug: string, credentials?: Record<string, string>) => {
@@ -228,6 +231,83 @@ export function Marketplace() {
   const threatIntelSection = threatIntel && (categoryFilter === 'all' || categoryFilter === 'agent')
     ? <ThreatIntelProvidersSection searchQuery={searchQuery} installedOnly={installedOnly} /> : null;
 
+  const pivtActions = useMemo(
+    () => [
+      definePivtAction<{ category?: Category; search?: string; installed?: boolean }>({
+        name: 'marketplace.filter',
+        description: 'Filter marketplace integrations by category, search query, or installed-only toggle.',
+        params: {
+          category: { type: 'enum', description: 'Integration category', values: ['all', 'platform', 'custom', 'pull', 'agent'] },
+          search: { type: 'string', description: 'Search text (empty clears)', maxLength: 200 },
+          installed: { type: 'boolean', description: 'Show installed integrations only' },
+        },
+        permission: 'enrichments:view',
+        mutates: false,
+        run: async (p) => {
+          if (p.search !== undefined) setSearchQuery(p.search);
+          if (p.category !== undefined || p.installed !== undefined) {
+            update((next) => {
+              if (p.category !== undefined) {
+                if (p.category === 'all') next.delete('category');
+                else next.set('category', p.category);
+              }
+              if (p.installed !== undefined) {
+                if (p.installed) next.set('installed', 'true');
+                else next.delete('installed');
+              }
+            });
+          }
+          return { summary: 'Filtered marketplace' };
+        },
+      }),
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [params],
+  );
+
+  usePivtPage({
+    icon: 'Bolt',
+    getContext: () => ({
+      pageKey: 'marketplace',
+      title: selected ? `Marketplace · ${selected.name}` : 'Marketplace',
+      entity: selected ? { kind: 'marketplace_item', id: selected.id, name: selected.name } : undefined,
+      facts: [
+        { label: 'category', value: `${categoryFilter}${installedOnly ? ' · installed only' : ''}` },
+        { label: 'showing', value: `${filtered.length} enrichments · ${filteredCollectors.length} collectors` },
+        ...(selected ? [{ label: 'selected', value: `${selected.name} (${selected.enabled ? 'enabled' : 'available'})` }] : []),
+      ],
+      data: {
+        filters: { category: categoryFilter, installed_only: installedOnly, search: searchQuery || null },
+        counts: {
+          total_items: items.length,
+          installed_items: items.filter((i) => i.enabled).length,
+          collectors: pullCount,
+          threat_intel_providers: threatIntelCount,
+        },
+        selected_item: selected
+          ? {
+              id: selected.id,
+              name: selected.name,
+              kind: selected.kind,
+              enabled: selected.enabled,
+              description: selected.description ? selected.description.slice(0, 300) : null,
+            }
+          : null,
+        items: filtered.slice(0, 15).map((i) => ({
+          id: i.id,
+          name: i.name,
+          kind: i.kind,
+          enabled: i.enabled,
+          installed: i.installed,
+        })),
+      },
+    }),
+    actions: pivtActions,
+    suggestions: selected
+      ? [`Explain what ${selected.name} enriches and what fields it adds`]
+      : ['Which enrichments are currently installed and active?', 'What threat intel feeds can I enable here?'],
+  });
+
   const grouped = useMemo(() => {
     const byId = new Map(items.map(item => [item.id, item]));
     const assigned = new Set<string>();
@@ -277,7 +357,7 @@ export function Marketplace() {
     onInstall: selected.source === 'catalog' && canConfigure && !airGap && !selected.provided_by_bundle && !selected.requirement ? () => startInstall(selected) : undefined,
     onToggle: canConfigure ? () => setConfirm({ item: selected, action: 'toggle' }) : undefined,
     onConfigure: selected.source === 'catalog' && canConfigure && !bundleManaged && !selected.requirement ? () => openAuthor('connect', { tab: 'config' }) : undefined,
-    onConnect: selected.source === 'catalog' && selected.category === 'collector' && canConfigure && !selected.requirement ? () => openAuthor('connect', { tab: 'connections' }) : undefined,
+    onConnect: selected.source === 'catalog' && selected.category === 'collector' && canViewConnections && !selected.requirement ? () => openAuthor('connect', { tab: 'connections' }) : undefined,
     onEdit: canAuthor && selected.source === 'custom_enrichment' ? () => openAuthor('edit') : undefined,
     onUninstall: selected.source === 'catalog' && canConfigure && (!bundleManaged || keepsUninstall) ? () => setConfirm({ item: selected, action: 'uninstall' }) : undefined,
   } : {};

@@ -1,0 +1,23 @@
+{
+  "id": "gcp_cloudidentity_deviceusers",
+  "category": "gsec_w5_gcp",
+  "vendor": "Cloud Identity Device Users",
+  "description": "Google SecOps [GCP_CLOUDIDENTITY_DEVICEUSERS] (JSON) — Google Cloud Identity DeviceUsers API device-user binding context JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    5003,
+    5001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"name\":\"devices/gci-dev-00001/deviceUsers/du-00001\",\"userEmail\":\"alice.chen@acme.example\",\"clientState\":\"APPROVED\",\"compromisedState\":\"UNCOMPROMISED\",\"createTime\":\"2026-03-01T12:00:00Z\",\"firstSyncTime\":\"2026-03-01T12:05:00Z\",\"lastSyncTime\":\"2026-11-12T08:14:22Z\",\"managementState\":\"MANAGED\",\"passwordState\":\"PASSWORD_SET\",\"userAgent\":\"GoogleEndpointVerification/131.0\",\"languageCode\":\"en-US\"}",
+    "{\"name\":\"devices/gci-dev-00002/deviceUsers/du-00002\",\"userEmail\":\"bob.patel@acme.example\",\"clientState\":\"APPROVED\",\"compromisedState\":\"UNCOMPROMISED\",\"createTime\":\"2026-03-01T12:00:00Z\",\"firstSyncTime\":\"2026-03-01T12:05:00Z\",\"lastSyncTime\":\"2026-11-14T11:37:05Z\",\"managementState\":\"MANAGED\",\"passwordState\":\"PASSWORD_SET\",\"userAgent\":\"GoogleEndpointVerification/131.0\",\"languageCode\":\"en-US\"}",
+    "{\"name\":\"devices/gci-dev-00003/deviceUsers/du-00003\",\"userEmail\":\"carol.kim@acme.example\",\"clientState\":\"PENDING_APPROVAL\",\"compromisedState\":\"UNCOMPROMISED\",\"createTime\":\"2026-03-01T12:00:00Z\",\"firstSyncTime\":\"2026-03-01T12:05:00Z\",\"lastSyncTime\":\"2026-11-15T14:22:41Z\",\"managementState\":\"MANAGED\",\"passwordState\":\"PASSWORD_SET\",\"userAgent\":\"GoogleEndpointVerification/131.0\",\"languageCode\":\"en-US\"}",
+    "{\"name\":\"devices/gci-dev-00004/deviceUsers/du-00004\",\"userEmail\":\"dave.okafor@acme.example\",\"clientState\":\"BLOCKED\",\"compromisedState\":\"COMPROMISED\",\"createTime\":\"2026-03-01T12:00:00Z\",\"firstSyncTime\":\"2026-03-01T12:05:00Z\",\"lastSyncTime\":\"2026-11-17T16:48:19Z\",\"managementState\":\"MANAGED\",\"passwordState\":\"PASSWORD_SET\",\"userAgent\":\"GoogleEndpointVerification/131.0\",\"languageCode\":\"en-US\"}",
+    "{\"name\":\"devices/gci-dev-00005/deviceUsers/du-00005\",\"userEmail\":\"elena.rossi@acme.example\",\"clientState\":\"APPROVED\",\"compromisedState\":\"UNCOMPROMISED\",\"createTime\":\"2026-03-01T12:00:00Z\",\"firstSyncTime\":\"2026-03-01T12:05:00Z\",\"lastSyncTime\":\"2026-11-19T09:05:33Z\",\"managementState\":\"MANAGED\",\"passwordState\":\"PASSWORD_SET\",\"userAgent\":\"GoogleEndpointVerification/131.0\",\"languageCode\":\"en-US\"}",
+    "{\"name\":\"devices/gci-dev-00006/deviceUsers/du-00006\",\"userEmail\":\"frank.silva@acme.example\",\"clientState\":\"WIPED\",\"compromisedState\":\"UNCOMPROMISED\",\"createTime\":\"2026-03-01T12:00:00Z\",\"firstSyncTime\":\"2026-03-01T12:05:00Z\",\"lastSyncTime\":\"2026-11-21T19:51:12Z\",\"managementState\":\"MANAGED\",\"passwordState\":\"PASSWORD_SET\",\"userAgent\":\"GoogleEndpointVerification/131.0\",\"languageCode\":\"en-US\"}",
+    "{\"name\":\"devices/gci-dev-00007/deviceUsers/du-00007\",\"userEmail\":\"grace.wu@acme.example\",\"clientState\":\"APPROVED\",\"compromisedState\":\"UNCOMPROMISED\",\"createTime\":\"2026-03-01T12:00:00Z\",\"firstSyncTime\":\"2026-03-01T12:05:00Z\",\"lastSyncTime\":\"2026-11-24T22:18:47Z\",\"managementState\":\"MANAGED\",\"passwordState\":\"PASSWORD_SET\",\"userAgent\":\"GoogleEndpointVerification/131.0\",\"languageCode\":\"en-US\"}"
+  ]
+}

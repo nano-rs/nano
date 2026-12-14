@@ -26,6 +26,7 @@ const css = readFileSync(join(process.cwd(), 'src/index.css'), 'utf8');
 const THEME_BLOCKS = [
   '.paper',
   ':root',
+  '.catppuccin-latte',
   '.dark',
   '.matte',
   '.mono',
@@ -33,6 +34,7 @@ const THEME_BLOCKS = [
   '.dark-violet',
   '.dark-emerald',
   '.dark-amber',
+  '.catppuccin-mocha',
 ];
 
 /**
@@ -111,10 +113,18 @@ test('dark-appearance themes all drive the `dark:` variant', () => {
     '.dark-violet',
     '.dark-emerald',
     '.dark-amber',
+    '.catppuccin-mocha',
   ]) {
     assert.ok(
       variant[1].includes(selector),
       `${selector} is a dark-appearance theme but is not in the \`dark:\` variant`,
+    );
+  }
+  // Light-appearance themes must NOT trigger `dark:` utilities.
+  for (const lightSelector of ['.paper', '.catppuccin-latte']) {
+    assert.ok(
+      !variant[1].includes(lightSelector),
+      `${lightSelector} is a light-appearance theme and must not be in the \`dark:\` variant`,
     );
   }
 });
@@ -213,4 +223,92 @@ test('theme swatches paint without gradients', () => {
   const src = readFileSync(join(process.cwd(), 'src/components/ui/theme-swatches.tsx'), 'utf8');
   const code = src.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l));
   assert.deepEqual(code.filter((l) => /gradient/.test(l)), []);
+});
+
+const DARK_SELECTORS = [
+  '.dark',
+  '.matte',
+  '.mono',
+  '.dark-pink',
+  '.dark-violet',
+  '.dark-emerald',
+  '.dark-amber',
+  '.catppuccin-mocha',
+];
+
+function relLum(hex: string): number {
+  const clean = hex.replace('#', '');
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(clean.slice(i, i + 2), 16) / 255);
+  const lin = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function contrastRatio(hex1: string, hex2: string): number {
+  const l1 = relLum(hex1);
+  const l2 = relLum(hex2);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function tokenValuesOf(selector: string): Map<string, string> {
+  const start = css.indexOf(`\n  ${selector} {`);
+  assert.notEqual(start, -1, `no \`${selector}\` block in index.css`);
+  let depth = 0;
+  let i = css.indexOf('{', start);
+  const open = i;
+  for (; i < css.length; i++) {
+    if (css[i] === '{') depth++;
+    else if (css[i] === '}' && --depth === 0) break;
+  }
+  const body = css.slice(open, i);
+  return new Map(
+    Array.from(body.matchAll(/^\s*(--[\w-]+)\s*:\s*([^;]+);/gm), (m) => [m[1], m[2].trim()]),
+  );
+}
+
+test('every `:is(.dark, ...)` rule in index.css includes all 8 dark-appearance themes', () => {
+  const matches = Array.from(css.matchAll(/:is\(([^)]*\.dark[^)]*)\)/g));
+  assert.ok(matches.length > 0, 'expected dark-theme :is(...) selectors in index.css');
+  for (const m of matches) {
+    for (const sel of DARK_SELECTORS) {
+      assert.ok(
+        m[1].includes(sel),
+        `selector \`:is(${m[1]})\` omits dark-appearance theme ${sel}`,
+      );
+    }
+  }
+});
+
+test('chart.tsx THEMES covers all 3 light themes and all 8 dark-appearance themes', () => {
+  const chartSrc = readFileSync(join(process.cwd(), 'src/components/ui/chart.tsx'), 'utf8');
+  const themesMatch = chartSrc.match(/const THEMES\s*=\s*\{([\s\S]*?)\}\s*as const/);
+  assert.ok(themesMatch, 'no `const THEMES = { ... } as const` in chart.tsx');
+  const block = themesMatch[1];
+  for (const sel of [':root', '.paper', '.catppuccin-latte', ...DARK_SELECTORS]) {
+    assert.ok(block.includes(sel), `chart.tsx THEMES omits ${sel}`);
+  }
+});
+
+test('warning and syntax-comment tokens meet WCAG AA (>= 4.5:1) across all 11 themes', () => {
+  for (const selector of THEME_BLOCKS) {
+    const tokens = tokenValuesOf(selector);
+    const bg = tokens.get('--background')!;
+    const card = tokens.get('--card')!;
+    const panel = tokens.get('--panel')!;
+    const warning = tokens.get('--warning')!;
+    const warningFg = tokens.get('--warning-foreground')!;
+    const comment = tokens.get('--syntax-comment')!;
+
+    assert.ok(
+      contrastRatio(comment, card) >= 4.5 && contrastRatio(comment, bg) >= 4.5,
+      `${selector} --syntax-comment (${comment}) fails 4.5:1 on bg=${bg} / card=${card}`,
+    );
+    assert.ok(
+      contrastRatio(warning, panel) >= 4.5 && contrastRatio(warning, card) >= 4.5,
+      `${selector} --warning (${warning}) fails 4.5:1 on panel=${panel} / card=${card}`,
+    );
+    assert.ok(
+      contrastRatio(warningFg, warning) >= 4.5,
+      `${selector} --warning-foreground (${warningFg}) on --warning (${warning}) fails 4.5:1`,
+    );
+  }
 });

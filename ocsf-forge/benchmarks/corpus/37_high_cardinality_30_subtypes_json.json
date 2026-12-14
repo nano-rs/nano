@@ -1,0 +1,49 @@
+{
+  "id": "high_cardinality_30_subtypes_json",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Synthetic Multi-Domain SaaS (30 Subtypes)",
+  "description": "High-cardinality stress feed with 30 distinct event_type discriminator values spanning Authentication (3002), API Activity (6003), HTTP Activity (4002), and Network Activity (4001) to stress MI sub-splitting, EqualsAny compaction, and VRL compiler scaling.",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    6003,
+    4002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-27T13:45:01Z\", \"event_type\": \"auth_sso_login\", \"username\": \"user0\", \"src_ip\": \"198.51.100.10\", \"auth_method\": \"sso_login\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:02Z\", \"event_type\": \"auth_password_login\", \"username\": \"user1\", \"src_ip\": \"198.51.100.11\", \"auth_method\": \"password_login\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:03Z\", \"event_type\": \"auth_mfa_totp\", \"username\": \"user2\", \"src_ip\": \"198.51.100.12\", \"auth_method\": \"mfa_totp\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:04Z\", \"event_type\": \"auth_mfa_webauthn\", \"username\": \"user3\", \"src_ip\": \"198.51.100.13\", \"auth_method\": \"mfa_webauthn\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:05Z\", \"event_type\": \"auth_mfa_push\", \"username\": \"user4\", \"src_ip\": \"198.51.100.14\", \"auth_method\": \"mfa_push\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:06Z\", \"event_type\": \"auth_oauth_token\", \"username\": \"user5\", \"src_ip\": \"198.51.100.15\", \"auth_method\": \"otoken\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:07Z\", \"event_type\": \"auth_saml_assert\", \"username\": \"user6\", \"src_ip\": \"198.51.100.16\", \"auth_method\": \"saml_assert\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:08Z\", \"event_type\": \"auth_session_refresh\", \"username\": \"user7\", \"src_ip\": \"198.51.100.17\", \"auth_method\": \"session_refresh\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:09Z\", \"event_type\": \"auth_user_logout\", \"username\": \"user8\", \"src_ip\": \"198.51.100.18\", \"auth_method\": \"user_logout\", \"outcome\": \"success\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:10Z\", \"event_type\": \"auth_login_failed\", \"username\": \"user9\", \"src_ip\": \"198.51.100.19\", \"auth_method\": \"login_failed\", \"outcome\": \"failure\", \"service\": \"acme-idp\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:11Z\", \"event_type\": \"api_user_create\", \"actor_user\": \"admin0\", \"src_ip\": \"192.0.2.10\", \"api_operation\": \"api_user_create\", \"resource_name\": \"res/api_user_create/0\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:12Z\", \"event_type\": \"api_user_delete\", \"actor_user\": \"admin1\", \"src_ip\": \"192.0.2.11\", \"api_operation\": \"api_user_delete\", \"resource_name\": \"res/api_user_delete/1\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:13Z\", \"event_type\": \"api_role_grant\", \"actor_user\": \"admin2\", \"src_ip\": \"192.0.2.12\", \"api_operation\": \"api_role_grant\", \"resource_name\": \"res/api_role_grant/2\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:14Z\", \"event_type\": \"api_role_revoke\", \"actor_user\": \"admin3\", \"src_ip\": \"192.0.2.13\", \"api_operation\": \"api_role_revoke\", \"resource_name\": \"res/api_role_revoke/3\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:15Z\", \"event_type\": \"api_key_create\", \"actor_user\": \"admin4\", \"src_ip\": \"192.0.2.14\", \"api_operation\": \"api_key_create\", \"resource_name\": \"res/api_key_create/4\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:16Z\", \"event_type\": \"api_key_rotate\", \"actor_user\": \"admin5\", \"src_ip\": \"192.0.2.15\", \"api_operation\": \"api_key_rotate\", \"resource_name\": \"res/api_key_rotate/5\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:17Z\", \"event_type\": \"api_policy_update\", \"actor_user\": \"admin6\", \"src_ip\": \"192.0.2.16\", \"api_operation\": \"api_policy_update\", \"resource_name\": \"res/api_policy_update/6\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:18Z\", \"event_type\": \"api_webhook_create\", \"actor_user\": \"admin7\", \"src_ip\": \"192.0.2.17\", \"api_operation\": \"api_webhook_create\", \"resource_name\": \"res/api_webhook_create/7\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:19Z\", \"event_type\": \"api_org_invite\", \"actor_user\": \"admin8\", \"src_ip\": \"192.0.2.18\", \"api_operation\": \"api_org_invite\", \"resource_name\": \"res/api_org_invite/8\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:20Z\", \"event_type\": \"api_audit_export\", \"actor_user\": \"admin9\", \"src_ip\": \"192.0.2.19\", \"api_operation\": \"api_audit_export\", \"resource_name\": \"res/api_audit_export/9\", \"status\": \"success\"}",
+    "{\"timestamp\": \"2026-11-27T13:45:21Z\", \"event_type\": \"http_get_asset\", \"client_ip\": \"203.0.113.10\", \"http_method\": \"GET\", \"host\": \"api.example.com\", \"url_path\": \"/v1/http_get_asset\", \"http_status\": 200}",
+    "{\"timestamp\": \"2026-11-27T13:45:22Z\", \"event_type\": \"http_post_order\", \"client_ip\": \"203.0.113.11\", \"http_method\": \"POST\", \"host\": \"api.example.com\", \"url_path\": \"/v1/http_post_order\", \"http_status\": 200}",
+    "{\"timestamp\": \"2026-11-27T13:45:23Z\", \"event_type\": \"http_put_config\", \"client_ip\": \"203.0.113.12\", \"http_method\": \"PUT\", \"host\": \"api.example.com\", \"url_path\": \"/v1/http_put_config\", \"http_status\": 200}",
+    "{\"timestamp\": \"2026-11-27T13:45:24Z\", \"event_type\": \"http_delete_session\", \"client_ip\": \"203.0.113.13\", \"http_method\": \"DELETE\", \"host\": \"api.example.com\", \"url_path\": \"/v1/http_delete_session\", \"http_status\": 200}",
+    "{\"timestamp\": \"2026-11-27T13:45:25Z\", \"event_type\": \"http_waf_block\", \"client_ip\": \"203.0.113.14\", \"http_method\": \"POST\", \"host\": \"api.example.com\", \"url_path\": \"/v1/http_waf_block\", \"http_status\": 403}",
+    "{\"timestamp\": \"2026-11-27T13:45:26Z\", \"event_type\": \"net_conn_open\", \"src_ip\": \"10.20.1.10\", \"src_port\": 50000, \"dst_ip\": \"198.51.100.50\", \"dst_port\": 443, \"protocol\": \"TCP\", \"action\": \"allow\", \"bytes_out\": 1024}",
+    "{\"timestamp\": \"2026-11-27T13:45:27Z\", \"event_type\": \"net_conn_close\", \"src_ip\": \"10.20.1.11\", \"src_port\": 50001, \"dst_ip\": \"198.51.100.51\", \"dst_port\": 443, \"protocol\": \"TCP\", \"action\": \"allow\", \"bytes_out\": 2048}",
+    "{\"timestamp\": \"2026-11-27T13:45:28Z\", \"event_type\": \"net_conn_deny\", \"src_ip\": \"10.20.1.12\", \"src_port\": 50002, \"dst_ip\": \"198.51.100.52\", \"dst_port\": 443, \"protocol\": \"TCP\", \"action\": \"deny\", \"bytes_out\": 3072}",
+    "{\"timestamp\": \"2026-11-27T13:45:29Z\", \"event_type\": \"net_vpn_tunnel_up\", \"src_ip\": \"10.20.1.13\", \"src_port\": 50003, \"dst_ip\": \"198.51.100.53\", \"dst_port\": 443, \"protocol\": \"TCP\", \"action\": \"allow\", \"bytes_out\": 4096}",
+    "{\"timestamp\": \"2026-11-27T13:45:30Z\", \"event_type\": \"net_vpn_tunnel_down\", \"src_ip\": \"10.20.1.14\", \"src_port\": 50004, \"dst_ip\": \"198.51.100.54\", \"dst_port\": 443, \"protocol\": \"TCP\", \"action\": \"allow\", \"bytes_out\": 5120}"
+  ]
+}

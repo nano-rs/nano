@@ -1,0 +1,29 @@
+{
+  "id": "panther_gravitational_teleportaudit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Gravitational TeleportAudit (Panther Analysis)",
+  "description": "Sanitized authentic Gravitational.TeleportAudit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/gravitational_teleport_rules",
+  "samples": [
+    "{\"addr_remote\":\"192.0.2.1:35194\",\"cluster_name\":\"teleport.example.com\",\"code\":\"t2000i\",\"ei\":0,\"event\":\"session.start\",\"initial_command\":[\"\"],\"login\":\"root\",\"namespace\":\"default\",\"proto\":\"ssh\",\"server_hostname\":\"ip-10-0-0-1.us-west-2.compute.internal\",\"server_id\":\"12345678-1111-2222-3333-54e9467ff0e6\",\"server_labels\":{\"env\":\"prod\",\"role\":\"project123\"},\"session_recording\":\"node-sync\",\"sid\":\"12345678-1111-2222-3333-54e9467ff0e6\",\"size\":\"80:25\",\"time\":\"2023-09-18 11:22:33\",\"uid\":\"12345678-1111-2222-3333-54e9467ff0e6\",\"user\":\"user-0ca8d3@corp-1ec1.example.com\"}",
+    "{\"argv\":[],\"cgroup_id\":4294967537,\"code\":\"T4000I\",\"ei\":15,\"event\":\"session.command\",\"login\":\"root\",\"namespace\":\"default\",\"path\":\"/bin/echo\",\"pid\":7143,\"ppid\":7115,\"program\":\"echo\",\"return_code\":0,\"server_id\":\"e75992b4-9e27-456f-b1c9-7a32da83c661\",\"sid\":\"8a3fc038-785b-43f3-8737-827b3e25fe5b\",\"time\":\"2020-08-17T17:40:37.491Z\",\"uid\":\"8eaf8f39-09d4-4a42-a22a-65163d2af702\",\"user\":\"panther\"}",
+    "{\"cert_type\":\"user\",\"cluster_name\":\"teleport.example.com\",\"code\":\"TC000I\",\"ei\":0,\"event\":\"cert.create\",\"identity\":{\"disallow_reissue\":true,\"expires\":\"2023-09-17T22:00:00.444444428Z\",\"impersonator\":\"bot-application\",\"kubernetes_cluster\":\"staging\",\"kubernetes_groups\":[\"application\"],\"logins\":[\"-teleport-nologin-88888888-4444-4444-4444-222222222222\",\"-teleport-internal-join\"],\"prev_identity_expires\":\"0001-01-01T00:00:00Z\",\"roles\":[\"application\"],\"route_to_cluster\":\"teleport.example.com\",\"teleport_cluster\":\"teleport.example.com\",\"traits\":{},\"user\":\"bot-application\"},\"time\":\"2023-09-17 21:00:00.000000\",\"uid\":\"88888888-4444-4444-4444-222222222222\"}",
+    "{\"cgroup_id\":4294967792,\"code\":\"T4002I\",\"dst_addr\":\"192.0.2.37\",\"dst_port\":1723,\"ei\":32,\"event\":\"host-5f8c5b.example.net\",\"login\":\"root\",\"namespace\":\"default\",\"pid\":15412,\"program\":\"nmap\",\"server_id\":\"e75992b4-9e27-456f-b1c9-7a32da83c661\",\"sid\":\"a3562a0e-e57f-4273-9f69-eedb6cd029cb\",\"src_addr\":\"172.31.9.159\",\"time\":\"2020-08-18T17:37:35.883Z\",\"uid\":\"3e067d21-a5fb-47a3-af09-e6b9da39753c\",\"user\":\"panther\",\"version\":4}",
+    "{\"addr.remote\":\"[2001:db8:feed:face:c0ff:eeb0:baf00:00d]:65123\",\"cluster_name\":\"teleport.example.com\",\"code\":\"T1000I\",\"ei\":0,\"event\":\"user.login\",\"method\":\"local\",\"mfa_device\":{\"mfa_device_name\":\"1Password\",\"mfa_device_type\":\"WebAuthn\",\"mfa_device_uuid\":\"88888888-4444-4444-4444-222222222222\"},\"success\":true,\"time\":\"2023-09-20T19:00:00.123456Z\",\"uid\":\"88888888-4444-4444-4444-222222222222\",\"user\":\"max.mustermann\",\"user_agent\":\"Examplecorp Spacedeck-web/99.9 (Hackintosh; ARM Cortex A1000)\"}",
+    "{\"addr.remote\":\"[2001:db8:face:face:face:face:face:face]:65123\",\"cluster_name\":\"teleport.example.com\",\"code\":\"T1000I\",\"ei\":0,\"event\":\"user.login\",\"method\":\"local\",\"success\":true,\"time\":\"2023-09-20T19:00:00.123456Z\",\"uid\":\"88888888-4444-4444-4444-222222222222\",\"user\":\"max.mustermann\",\"user_agent\":\"Examplecorp Spacedeck-web/99.9 (Hackintosh; ARM Cortex A1000)\"}",
+    "{\"cluster_name\":\"teleport.example.com\",\"code\":\"T1001I\",\"ei\":0,\"event\":\"user.login\",\"method\":\"local\",\"success\":true,\"time\":\"2023-09-18 00:00:00\",\"uid\":\"88888888-4444-4444-4444-222222222222\",\"user\":\"user-d48722@example.com\"}",
+    "{\"attributes\":{\"firstName\":[\"\"],\"groups\":[\"employees\"]},\"cluster_name\":\"teleport.example.com\",\"code\":\"T1001I\",\"ei\":0,\"event\":\"user.login\",\"method\":\"saml\",\"success\":true,\"time\":\"2023-09-18 00:00:00\",\"uid\":\"88888888-4444-4444-4444-222222222222\",\"user\":\"user-d48722@example.com\"}"
+  ]
+}

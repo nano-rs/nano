@@ -1,0 +1,24 @@
+{
+  "id": "jamf_telemetry",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Jamf Protect Telemetry",
+  "description": "Google SecOps [JAMF_TELEMETRY] (JSON) — Jamf Protect Telemetry JSON macOS process execution and file events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T09:10:00Z\",\"host\":\"MAC-ENG-041\",\"serial\":\"C02ZN100MD6T\",\"ip\":\"10.14.2.11\",\"event_type\":\"exec\",\"process\":{\"pid\":4820,\"ppid\":1200,\"path\":\"/usr/bin/curl\",\"args\":[\"-s\",\"https://api.corp.example/health\"],\"signing_id\":\"com.apple.curl\"},\"user\":{\"name\":\"alice\",\"uid\":501}}",
+    "{\"timestamp\":\"2026-11-15T09:14:00Z\",\"host\":\"MAC-ENG-042\",\"serial\":\"C02ZN101MD6T\",\"ip\":\"10.14.2.12\",\"event_type\":\"exec\",\"process\":{\"pid\":4821,\"ppid\":1201,\"path\":\"/usr/bin/ssh\",\"args\":[\"bastion.corp.internal\"],\"signing_id\":\"com.apple.ssh\"},\"user\":{\"name\":\"bob\",\"uid\":502}}",
+    "{\"timestamp\":\"2026-11-15T09:18:00Z\",\"host\":\"MAC-ENG-043\",\"serial\":\"C02ZN102MD6T\",\"ip\":\"10.14.2.13\",\"event_type\":\"exec\",\"process\":{\"pid\":4822,\"ppid\":1202,\"path\":\"/usr/bin/python3\",\"args\":[\"scripts/audit.py\"],\"signing_id\":\"com.apple.python3\"},\"user\":{\"name\":\"carol\",\"uid\":503}}",
+    "{\"timestamp\":\"2026-11-15T09:22:00Z\",\"host\":\"MAC-ENG-044\",\"serial\":\"C02ZN103MD6T\",\"ip\":\"10.14.2.14\",\"event_type\":\"file_write\",\"process\":{\"pid\":4823,\"ppid\":1203,\"path\":\"/usr/local/bin/deploy\",\"args\":[\"--check\"],\"signing_id\":\"com.corp.deploy\"},\"user\":{\"name\":\"dave\",\"uid\":504}}",
+    "{\"timestamp\":\"2026-11-15T09:26:00Z\",\"host\":\"MAC-ENG-045\",\"serial\":\"C02ZN104MD6T\",\"ip\":\"10.14.2.15\",\"event_type\":\"exec\",\"process\":{\"pid\":4824,\"ppid\":1204,\"path\":\"/usr/bin/git\",\"args\":[\"pull\",\"origin\",\"main\"],\"signing_id\":\"com.apple.git\"},\"user\":{\"name\":\"eve\",\"uid\":505}}",
+    "{\"timestamp\":\"2026-11-15T09:30:00Z\",\"host\":\"MAC-ENG-046\",\"serial\":\"C02ZN105MD6T\",\"ip\":\"10.14.2.16\",\"event_type\":\"exec\",\"process\":{\"pid\":4825,\"ppid\":1205,\"path\":\"/usr/bin/scp\",\"args\":[\"report.pdf\",\"srv01.corp.internal:/tmp/\"],\"signing_id\":\"com.apple.scp\"},\"user\":{\"name\":\"frank\",\"uid\":506}}",
+    "{\"timestamp\":\"2026-11-15T09:34:00Z\",\"host\":\"MAC-ENG-047\",\"serial\":\"C02ZN106MD6T\",\"ip\":\"10.14.2.17\",\"event_type\":\"exec\",\"process\":{\"pid\":4826,\"ppid\":1206,\"path\":\"/bin/zsh\",\"args\":[\"-c\",\"uname -a\"],\"signing_id\":\"com.apple.zsh\"},\"user\":{\"name\":\"grace\",\"uid\":507}}"
+  ]
+}

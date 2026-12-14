@@ -24,6 +24,9 @@
 pub mod baseline;
 #[cfg(feature = "enterprise")]
 pub mod cache;
+
+#[cfg(feature = "enterprise")]
+mod field_patterns;
 #[cfg(feature = "enterprise")]
 pub mod metrics;
 pub mod mode;
@@ -33,6 +36,7 @@ pub mod notifications;
 pub mod rate_limiter;
 #[cfg(feature = "enterprise")]
 pub mod repository;
+pub mod rollup;
 #[cfg(feature = "enterprise")]
 pub mod scheduler;
 pub mod scope;
@@ -59,6 +63,7 @@ pub use notifications::*;
 pub use rate_limiter::*;
 #[cfg(feature = "enterprise")]
 pub use repository::*;
+pub use rollup::*;
 #[cfg(feature = "enterprise")]
 pub use scheduler::*;
 pub use scope::*;

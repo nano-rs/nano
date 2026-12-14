@@ -1,0 +1,54 @@
+[package]
+name = "nano-agent-worker"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Hardened zero-cred sandboxed CLI-harness enclave daemon (OpenAI bridge + autonomous hunt runner) and nano-shim CLI"
+
+[lib]
+name = "nano_agent_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nano-agent-worker"
+path = "src/bin/nano-agent-worker.rs"
+
+[[bin]]
+name = "nano-shim"
+path = "src/bin/nano-shim.rs"
+
+[dependencies]
+# Async runtime & web server (ZERO sqlx, clickhouse, duckdb, or nanosiem-core!)
+tokio = { workspace = true }
+axum = { workspace = true }
+futures = "0.3"
+async-trait = "0.1"
+
+# HTTP client (matching workspace rustls feature set — zero new crates)
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# Error handling & logging
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Time, IDs, crypto, encoding, OS isolation
+chrono = { workspace = true }
+uuid = { workspace = true }
+sha2 = "0.11"
+hex = "0.4"
+base64 = "0.22"
+subtle = "2.6"
+libc = "0.2"
+regex = "1.12"
+tempfile = "3.25"

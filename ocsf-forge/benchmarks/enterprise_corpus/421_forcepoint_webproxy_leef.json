@@ -1,0 +1,23 @@
+{
+  "id": "forcepoint_webproxy_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "Forcepoint Proxy",
+  "description": "Google SecOps [FORCEPOINT_WEBPROXY] (LEEF) — Forcepoint Web Security proxy transaction LEEF 1.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 fp-swg-01 LEEF:1.0|Forcepoint|Security|8.5.5|transaction:permitted|cat=Information Technology\tdevTime=Nov 28 2026 14:22:01\tsrc=10.20.1.15\tsrcPort=52401\tdst=198.51.100.44\tdstPort=443\tproto=TCP\tusrName=CORP\\alice\tmethod=GET\turl=https://api.example.com/v1/health\tstatus=200\tsrcBytes=412\tdstBytes=8920\taction=permitted",
+    "<132>Nov 28 14:22:07 fp-swg-01 LEEF:1.0|Forcepoint|Security|8.5.5|transaction:blocked|cat=Malicious Web Sites\tdevTime=Nov 28 2026 14:22:07\tsrc=10.20.8.41\tsrcPort=53112\tdst=203.0.113.88\tdstPort=443\tproto=TCP\tusrName=CORP\\eve\tmethod=GET\turl=https://dropper.example.net/payload.exe\tstatus=403\tsrcBytes=320\tdstBytes=410\taction=blocked",
+    "<134>Nov 28 14:22:13 fp-swg-01 LEEF:1.0|Forcepoint|Security|8.5.5|transaction:permitted|cat=Business and Economy\tdevTime=Nov 28 2026 14:22:13\tsrc=10.20.1.18\tsrcPort=54120\tdst=198.51.100.12\tdstPort=443\tproto=TCP\tusrName=CORP\\carol\tmethod=POST\turl=https://portal.example.com/api/orders\tstatus=201\tsrcBytes=4820\tdstBytes=1024\taction=permitted",
+    "<132>Nov 28 14:22:19 fp-swg-01 LEEF:1.0|Forcepoint|Security|8.5.5|transaction:blocked|cat=Phishing\tdevTime=Nov 28 2026 14:22:19\tsrc=10.20.2.21\tsrcPort=51990\tdst=192.0.2.66\tdstPort=80\tproto=TCP\tusrName=CORP\\bob\tmethod=POST\turl=http://login.example.org/auth\tstatus=403\tsrcBytes=580\tdstBytes=310\taction=blocked",
+    "<134>Nov 28 14:22:25 fp-swg-01 LEEF:1.0|Forcepoint|Security|8.5.5|transaction:permitted|cat=Cloud Storage\tdevTime=Nov 28 2026 14:22:25\tsrc=10.20.2.25\tsrcPort=50214\tdst=198.51.100.55\tdstPort=443\tproto=TCP\tusrName=CORP\\dave\tmethod=PUT\turl=https://storage.example.com/v2/blob\tstatus=204\tsrcBytes=32768\tdstBytes=212\taction=permitted",
+    "<132>Nov 28 14:22:31 fp-swg-01 LEEF:1.0|Forcepoint|Security|8.5.5|transaction:blocked|cat=Command and Control\tdevTime=Nov 28 2026 14:22:31\tsrc=10.20.4.12\tsrcPort=55102\tdst=203.0.113.199\tdstPort=8080\tproto=TCP\tusrName=CORP\\frank\tmethod=POST\turl=http://c2.example.net/poll\tstatus=403\tsrcBytes=240\tdstBytes=190\taction=blocked",
+    "<134>Nov 28 14:22:38 fp-swg-01 LEEF:1.0|Forcepoint|Security|8.5.5|transaction:permitted|cat=Reference\tdevTime=Nov 28 2026 14:22:38\tsrc=10.20.1.32\tsrcPort=56110\tdst=198.51.100.90\tdstPort=443\tproto=TCP\tusrName=CORP\\grace\tmethod=DELETE\turl=https://api.example.com/v1/cache/9\tstatus=200\tsrcBytes=310\tdstBytes=512\taction=permitted"
+  ]
+}

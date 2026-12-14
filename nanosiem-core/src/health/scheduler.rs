@@ -160,8 +160,10 @@ impl HealthScheduler {
                 let issue_key = Self::disk_issue_key(volume, step);
                 match disk_step_action(volume, step, threshold) {
                     DiskStepAction::Notify => {
-                        if volume.component == DiskComponent::Clickhouse
-                            && step == DiskLevel::Critical
+                        if matches!(
+                            volume.component,
+                            DiskComponent::Clickhouse | DiskComponent::Nanostore
+                        ) && step == DiskLevel::Critical
                             && !forecast_escalated
                         {
                             continue;
@@ -183,9 +185,13 @@ impl HealthScheduler {
                 }
             }
 
-            // The per-volume event (80 % / 90 %). For ClickHouse only when the
+            // The per-volume event (80 % / 90 %). For ClickHouse/NanoStore only when the
             // forecast escalated it: the disk-pressure event covers the rest.
-            if volume.component != DiskComponent::Clickhouse || forecast_escalated {
+            if !matches!(
+                volume.component,
+                DiskComponent::Clickhouse | DiskComponent::Nanostore
+            ) || forecast_escalated
+            {
                 let dedup = Self::disk_dedup_key(volume);
                 match volume.level {
                     DiskLevel::Warning | DiskLevel::Critical | DiskLevel::Imminent => {
@@ -845,6 +851,10 @@ fn disk_remediation(component: DiskComponent) -> &'static str {
         DiskComponent::Clickhouse => {
             "Free space or grow the disk. The disk-pressure service drops the oldest partitions above its \
              high watermark; see docs/administration/disk-full-recovery.md."
+        }
+        DiskComponent::Nanostore => {
+            "Free space or grow the nano/spool volume, lower hot-tier / cache retention in Settings -> Storage, \
+             or verify compactor GC is running. See docs/administration/disk-full-recovery.md."
         }
         DiskComponent::Postgres => {
             "Free space or grow the PostgreSQL volume before it fills: a full WAL disk stops PostgreSQL and \

@@ -1,0 +1,22 @@
+{
+  "id": "servicenow_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Servicenow Audit JSON",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Servicenow Audit JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"sys_id\":\"snow-0001\",\"sys_created_on\":\"2026-11-28 14:22:01\",\"sys_created_by\":\"alice@corp.example.com\",\"tablename\":\"sys_user_has_role\",\"fieldname\":\"role\",\"oldvalue\":\"itil\",\"newvalue\":\"admin\",\"documentkey\":\"u-bob-001\",\"reason\":\"CHG0041201\",\"client_ip\":\"203.0.113.10\",\"url\":\"/api/now/table/sys_user_has_role\",\"response_status\":201}",
+    "{\"sys_id\":\"snow-0002\",\"sys_created_on\":\"2026-11-28 14:22:05\",\"sys_created_by\":\"eve@corp.example.com\",\"tablename\":\"sysevent\",\"fieldname\":\"login.failed\",\"oldvalue\":\"\",\"newvalue\":\"invalid_password\",\"documentkey\":\"u-eve-005\",\"client_ip\":\"203.0.113.77\",\"url\":\"/login.do\",\"response_status\":401}",
+    "{\"sys_id\":\"snow-0003\",\"sys_created_on\":\"2026-11-28 14:22:10\",\"sys_created_by\":\"bob@corp.example.com\",\"tablename\":\"sys_security_acl\",\"fieldname\":\"active\",\"oldvalue\":\"true\",\"newvalue\":\"false\",\"documentkey\":\"acl-0091\",\"client_ip\":\"10.20.1.16\",\"url\":\"/sys_security_acl.do\",\"response_status\":200}",
+    "{\"sys_id\":\"snow-0004\",\"sys_created_on\":\"2026-11-28 14:22:15\",\"sys_created_by\":\"svc_secops\",\"tablename\":\"sn_si_incident\",\"fieldname\":\"state\",\"oldvalue\":\"10\",\"newvalue\":\"18\",\"documentkey\":\"SIR0010442\",\"client_ip\":\"10.20.4.20\",\"url\":\"/api/now/table/sn_si_incident\",\"response_status\":200}",
+    "{\"sys_id\":\"snow-0005\",\"sys_created_on\":\"2026-11-28 14:22:20\",\"sys_created_by\":\"charlie@corp.example.com\",\"tablename\":\"sys_script\",\"fieldname\":\"script\",\"oldvalue\":\"// old\",\"newvalue\":\"gs.log('sync');\",\"documentkey\":\"br-4412\",\"client_ip\":\"10.20.1.18\",\"url\":\"/sys_script.do\",\"response_status\":200}",
+    "{\"sys_id\":\"snow-0006\",\"sys_created_on\":\"2026-11-28 14:22:25\",\"sys_created_by\":\"dave@corp.example.com\",\"tablename\":\"sys_export_history\",\"fieldname\":\"rows\",\"oldvalue\":\"\",\"newvalue\":\"50000\",\"documentkey\":\"exp-991\",\"client_ip\":\"10.20.1.25\",\"url\":\"/sys_user_list.do?CSV\",\"response_status\":200}"
+  ]
+}

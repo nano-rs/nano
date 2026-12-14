@@ -207,16 +207,40 @@ async fn edit_only_cannot_change_routing_rules_of_deployed_source() {
         ..Default::default()
     };
     let err = service
-        .update_rule(existing.id, patch, EDIT_ONLY)
+        .update_rule(id, existing.id, patch.clone(), EDIT_ONLY)
         .await
         .expect_err("editing a deployed source's rule is a deploy");
     assert!(matches!(err, SourceConfigServiceError::DeployPermissionRequired));
 
     let err = service
-        .delete_rule(existing.id, EDIT_ONLY)
+        .delete_rule(id, existing.id, EDIT_ONLY)
         .await
         .expect_err("deleting a deployed source's rule is a deploy");
     assert!(matches!(err, SourceConfigServiceError::DeployPermissionRequired));
+
+    // Cross-config IDOR check: using another source_config_id must fail with RuleNotFound
+    // even for a deployer.
+    let other_config_id = Uuid::now_v7();
+    let err = service
+        .update_rule(other_config_id, existing.id, patch, DEPLOYER)
+        .await
+        .expect_err("cross-config update_rule must fail with RuleNotFound");
+    assert!(matches!(
+        err,
+        SourceConfigServiceError::RepositoryError(
+            nanosiem_core::source_configs::SourceConfigRepositoryError::RuleNotFound(_)
+        )
+    ));
+    let err = service
+        .delete_rule(other_config_id, existing.id, DEPLOYER)
+        .await
+        .expect_err("cross-config delete_rule must fail with RuleNotFound");
+    assert!(matches!(
+        err,
+        SourceConfigServiceError::RepositoryError(
+            nanosiem_core::source_configs::SourceConfigRepositoryError::RuleNotFound(_)
+        )
+    ));
 
     let err = service
         .reorder_rules(id, vec![existing.id], EDIT_ONLY)
@@ -226,7 +250,7 @@ async fn edit_only_cannot_change_routing_rules_of_deployed_source() {
     assert_eq!(rule_count(&pool, id).await, 1);
 
     service
-        .delete_rule(existing.id, DEPLOYER)
+        .delete_rule(id, existing.id, DEPLOYER)
         .await
         .expect("a deployer may delete the rule");
 

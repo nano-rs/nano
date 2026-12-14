@@ -15,9 +15,9 @@ import { useDetections, fromApiDetection } from '@/hooks/use-api';
 import { useMemo } from 'react';
 
 const SEVERITY_STYLE: Record<string, { label: string; color: string }> = {
-  critical: { label: 'critical', color: 'text-red-400' },
-  high: { label: 'high', color: 'text-orange-400' },
-  medium: { label: 'medium', color: 'text-yellow-400' },
+  critical: { label: 'critical', color: 'text-red-700 dark:text-red-400' },
+  high: { label: 'high', color: 'text-orange-700 dark:text-orange-400' },
+  medium: { label: 'medium', color: 'text-amber-700 dark:text-yellow-400' },
   low: { label: 'low', color: 'text-primary' },
   informational: { label: 'info', color: 'text-muted-foreground' },
 };
@@ -49,7 +49,7 @@ export function TopFiringRules() {
     <Card className="bg-card border-0 rounded-2xl shadow-lg h-full">
       <CardHeader className="pb-1 pt-4 px-4">
         <CardTitle className="text-foreground flex items-center gap-2 text-sm font-medium">
-          <Flame className="w-4 h-4 text-orange-400" />
+          <Flame className="w-4 h-4 text-orange-700 dark:text-orange-400" />
           Top Firing Rules
         </CardTitle>
       </CardHeader>
@@ -83,7 +83,7 @@ export function TopFiringRules() {
                     {sev.label}
                   </span>
                   {rule.mode === 'live' && (
-                    <span className="text-[10px] text-emerald-400 shrink-0">live</span>
+                    <span className="text-[10px] text-emerald-700 dark:text-emerald-400 shrink-0">live</span>
                   )}
                   <span className="text-xs font-semibold text-foreground w-10 text-right shrink-0">
                     {formatCount(rule.totalMatches)}
@@ -96,7 +96,7 @@ export function TopFiringRules() {
         {topRules.length > 0 && (
           <Link
             to="/rules"
-            className="block text-center text-[10px] text-primary hover:text-blue-300 mt-2 pt-2 border-t border-border/50"
+            className="block text-center text-[10px] text-primary hover:text-blue-700 dark:hover:text-blue-300 mt-2 pt-2 border-t border-border/50"
           >
             View all rules →
           </Link>

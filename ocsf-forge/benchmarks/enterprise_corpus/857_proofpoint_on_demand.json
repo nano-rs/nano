@@ -1,0 +1,24 @@
+{
+  "id": "proofpoint_on_demand",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Proofpoint On Demand",
+  "description": "Google SecOps [PROOFPOINT_ON_DEMAND] (JSON) — Proofpoint On Demand JSON WebSocket message stream logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"guid\":\"pod-90101\",\"ts\":\"2026-11-15T10:30:00.125Z\",\"type\":\"message\",\"connection\":{\"ip\":\"203.0.113.10\",\"host\":\"mx1.vendor-co.example\",\"protocol\":\"smtp:smtp\"},\"envelope\":{\"from\":\"partner@vendor-co.example\",\"rcpts\":[\"alice@corp.example\"]},\"msg\":{\"sizeBytes\":22000,\"header\":{\"subject\":[\"Q4 Financial Review\"]}},\"filter\":{\"disposition\":\"continue\",\"modules\":{\"spam\":{\"scores\":{\"overall\":2,\"classifiers\":{\"phish\":0,\"malware\":0}}}}}}",
+    "{\"guid\":\"pod-90102\",\"ts\":\"2026-11-15T10:33:00.125Z\",\"type\":\"message\",\"connection\":{\"ip\":\"203.0.113.24\",\"host\":\"mx2.vendor-co.example\",\"protocol\":\"smtp:smtp\"},\"envelope\":{\"from\":\"ceo-urgent@spoof-mail.example\",\"rcpts\":[\"bob@corp.example\"]},\"msg\":{\"sizeBytes\":25500,\"header\":{\"subject\":[\"Urgent Wire Transfer Request\"]}},\"filter\":{\"disposition\":\"quarantine\",\"modules\":{\"spam\":{\"scores\":{\"overall\":92,\"classifiers\":{\"phish\":95,\"malware\":0}}}}}}",
+    "{\"guid\":\"pod-90103\",\"ts\":\"2026-11-15T10:36:00.125Z\",\"type\":\"message\",\"connection\":{\"ip\":\"203.0.113.38\",\"host\":\"mx3.vendor-co.example\",\"protocol\":\"smtp:smtp\"},\"envelope\":{\"from\":\"billing@invoice-portal.example\",\"rcpts\":[\"carol@corp.example\"]},\"msg\":{\"sizeBytes\":29000,\"header\":{\"subject\":[\"Invoice #44210 Overdue\"]}},\"filter\":{\"disposition\":\"discard\",\"modules\":{\"spam\":{\"scores\":{\"overall\":88,\"classifiers\":{\"phish\":10,\"malware\":0}}}}}}",
+    "{\"guid\":\"pod-90104\",\"ts\":\"2026-11-15T10:39:00.125Z\",\"type\":\"message\",\"connection\":{\"ip\":\"203.0.113.52\",\"host\":\"mx4.vendor-co.example\",\"protocol\":\"smtp:smtp\"},\"envelope\":{\"from\":\"hr-alerts@benefits-hub.example\",\"rcpts\":[\"dave@corp.example\"]},\"msg\":{\"sizeBytes\":32500,\"header\":{\"subject\":[\"Updated Benefits Enrollment\"]}},\"filter\":{\"disposition\":\"continue\",\"modules\":{\"spam\":{\"scores\":{\"overall\":4,\"classifiers\":{\"phish\":0,\"malware\":0}}}}}}",
+    "{\"guid\":\"pod-90105\",\"ts\":\"2026-11-15T10:42:00.125Z\",\"type\":\"message\",\"connection\":{\"ip\":\"192.0.2.15\",\"host\":\"mx5.vendor-co.example\",\"protocol\":\"smtp:smtp\"},\"envelope\":{\"from\":\"pm@client-org.example\",\"rcpts\":[\"eve@corp.example\"]},\"msg\":{\"sizeBytes\":36000,\"header\":{\"subject\":[\"Project Roadmap Sync\"]}},\"filter\":{\"disposition\":\"quarantine\",\"modules\":{\"spam\":{\"scores\":{\"overall\":30,\"classifiers\":{\"phish\":15,\"malware\":100}}}}}}",
+    "{\"guid\":\"pod-90106\",\"ts\":\"2026-11-15T10:45:00.125Z\",\"type\":\"message\",\"connection\":{\"ip\":\"192.0.2.44\",\"host\":\"mx6.vendor-co.example\",\"protocol\":\"smtp:smtp\"},\"envelope\":{\"from\":\"updates@saas-notify.example\",\"rcpts\":[\"frank@corp.example\"]},\"msg\":{\"sizeBytes\":39500,\"header\":{\"subject\":[\"Security Patch Notice\"]}},\"filter\":{\"disposition\":\"reject\",\"modules\":{\"spam\":{\"scores\":{\"overall\":97,\"classifiers\":{\"phish\":80,\"malware\":0}}}}}}",
+    "{\"guid\":\"pod-90107\",\"ts\":\"2026-11-15T10:48:00.125Z\",\"type\":\"message\",\"connection\":{\"ip\":\"198.51.100.88\",\"host\":\"mx7.vendor-co.example\",\"protocol\":\"smtp:smtp\"},\"envelope\":{\"from\":\"counsel@law-firm.example\",\"rcpts\":[\"grace@corp.example\"]},\"msg\":{\"sizeBytes\":43000,\"header\":{\"subject\":[\"Signed Vendor NDA\"]}},\"filter\":{\"disposition\":\"continue\",\"modules\":{\"spam\":{\"scores\":{\"overall\":1,\"classifiers\":{\"phish\":0,\"malware\":0}}}}}}"
+  ]
+}

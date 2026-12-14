@@ -1,0 +1,25 @@
+{
+  "id": "fireeye_px",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "FireEye PX",
+  "description": "Google SecOps [FIREEYE_PX] (JSON) — FireEye PX packet capture appliance session and alert JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T10:05:02Z\", \"appliance\": \"px-sensor01.corp.internal\", \"event_type\": \"alert\", \"src_ip\": \"10.14.2.33\", \"src_port\": 51204, \"dst_ip\": \"198.51.100.91\", \"dst_port\": 443, \"protocol\": \"TCP\", \"signature\": \"ET MALWARE Suspicious TLS JA3\", \"severity\": \"high\", \"action\": \"alert\", \"bytes_in\": 1204, \"bytes_out\": 4820, \"session_id\": \"px-90281700\"}",
+    "{\"timestamp\": \"2026-11-15T10:05:28Z\", \"appliance\": \"px-sensor01.corp.internal\", \"event_type\": \"alert\", \"src_ip\": \"198.51.100.84\", \"src_port\": 54120, \"dst_ip\": \"10.20.1.15\", \"dst_port\": 80, \"protocol\": \"TCP\", \"signature\": \"ET EXPLOIT Path Traversal Attempt\", \"severity\": \"critical\", \"action\": \"alert\", \"bytes_in\": 840, \"bytes_out\": 210, \"session_id\": \"px-90281701\"}",
+    "{\"timestamp\": \"2026-11-15T10:06:15Z\", \"appliance\": \"px-sensor01.corp.internal\", \"event_type\": \"alert\", \"src_ip\": \"10.14.4.19\", \"src_port\": 59012, \"dst_ip\": \"192.0.2.88\", \"dst_port\": 53, \"protocol\": \"UDP\", \"signature\": \"ET DNS Unusual TXT Query Burst\", \"severity\": \"medium\", \"action\": \"alert\", \"bytes_in\": 512, \"bytes_out\": 1024, \"session_id\": \"px-90281702\"}",
+    "{\"timestamp\": \"2026-11-15T10:07:04Z\", \"appliance\": \"px-sensor01.corp.internal\", \"event_type\": \"session\", \"src_ip\": \"10.14.6.22\", \"src_port\": 49120, \"dst_ip\": \"203.0.113.50\", \"dst_port\": 443, \"protocol\": \"TCP\", \"signature\": \"TLS Session Capture Normal\", \"severity\": \"low\", \"action\": \"capture\", \"bytes_in\": 2410, \"bytes_out\": 18940, \"session_id\": \"px-90281703\"}",
+    "{\"timestamp\": \"2026-11-15T10:07:41Z\", \"appliance\": \"px-sensor01.corp.internal\", \"event_type\": \"alert\", \"src_ip\": \"10.14.8.44\", \"src_port\": 52801, \"dst_ip\": \"198.51.100.175\", \"dst_port\": 8080, \"protocol\": \"TCP\", \"signature\": \"ET TROJAN Cobalt Strike Beacon\", \"severity\": \"critical\", \"action\": \"alert\", \"bytes_in\": 1620, \"bytes_out\": 3240, \"session_id\": \"px-90281704\"}",
+    "{\"timestamp\": \"2026-11-15T10:08:19Z\", \"appliance\": \"px-sensor01.corp.internal\", \"event_type\": \"alert\", \"src_ip\": \"10.14.3.12\", \"src_port\": 55410, \"dst_ip\": \"10.10.0.10\", \"dst_port\": 445, \"protocol\": \"TCP\", \"signature\": \"ET POLICY SMB Lateral Enumeration\", \"severity\": \"high\", \"action\": \"alert\", \"bytes_in\": 980, \"bytes_out\": 4120, \"session_id\": \"px-90281705\"}",
+    "{\"timestamp\": \"2026-11-15T10:09:07Z\", \"appliance\": \"px-sensor01.corp.internal\", \"event_type\": \"session\", \"src_ip\": \"10.14.5.29\", \"src_port\": 60114, \"dst_ip\": \"198.51.100.44\", \"dst_port\": 22, \"protocol\": \"TCP\", \"signature\": \"SSH Outbound Session Captured\", \"severity\": \"low\", \"action\": \"capture\", \"bytes_in\": 3200, \"bytes_out\": 7420, \"session_id\": \"px-90281706\"}"
+  ]
+}

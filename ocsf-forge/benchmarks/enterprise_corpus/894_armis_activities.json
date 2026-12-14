@@ -1,0 +1,25 @@
+{
+  "id": "armis_activities",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Armis Activities",
+  "description": "Google SecOps [ARMIS_ACTIVITIES] (JSON) — Armis Centrix OT/IoT/IoMT network activity and industrial protocol anomaly JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"activityUUID\":\"e8bdb3aa-d159-436a-aea0-5e20413db11f\",\"timestamp\":\"2026-11-20T08:05:12Z\",\"type\":\"Network Connection\",\"title\":\"Unauthorized Modbus Write to PLC\",\"severity\":\"High\",\"protocol\":\"Modbus\",\"srcIp\":\"10.60.2.44\",\"srcPort\":54120,\"dstIp\":\"10.61.2.12\",\"dstPort\":502,\"sensor\":{\"name\":\"armis-collector-01\",\"type\":\"Collector\"},\"site\":{\"name\":\"Plant-Chicago\"},\"devices\":[{\"id\":44100,\"name\":\"plc-boiler-02\",\"type\":\"PLC\",\"ipAddress\":\"10.61.2.12\",\"macAddress\":\"00:1b:1b:44:12:0a\"}],\"description\":\"Engineering workstation initiated Modbus Write Single Register to production PLC\"}",
+    "{\"activityUUID\":\"3c7650ce-25ea-4e6b-a6d4-bc102b96fd4d\",\"timestamp\":\"2026-11-20T08:13:29Z\",\"type\":\"Protocol Anomaly\",\"title\":\"S7Comm CPU Stop Command Detected\",\"severity\":\"Critical\",\"protocol\":\"S7Comm\",\"srcIp\":\"10.60.4.22\",\"srcPort\":51890,\"dstIp\":\"10.61.4.15\",\"dstPort\":102,\"sensor\":{\"name\":\"armis-collector-02\",\"type\":\"Collector\"},\"site\":{\"name\":\"Plant-Austin\"},\"devices\":[{\"id\":44101,\"name\":\"plc-turbine-01\",\"type\":\"PLC\",\"ipAddress\":\"10.61.4.15\",\"macAddress\":\"00:1b:1b:44:12:0b\"}],\"description\":\"Unscheduled Siemens S7 CPU STOP command sent outside maintenance window\"}",
+    "{\"activityUUID\":\"90cedb97-e0b3-4233-ac66-c7d61388a801\",\"timestamp\":\"2026-11-20T08:22:04Z\",\"type\":\"Device Behavior\",\"title\":\"Medical Infusion Pump SMB Scan\",\"severity\":\"Critical\",\"protocol\":\"SMB\",\"srcIp\":\"10.62.4.31\",\"srcPort\":49104,\"dstIp\":\"10.62.4.12\",\"dstPort\":445,\"sensor\":{\"name\":\"armis-collector-03\",\"type\":\"Collector\"},\"site\":{\"name\":\"Hospital-North\"},\"devices\":[{\"id\":44102,\"name\":\"pump-icu-04\",\"type\":\"Infusion Pump\",\"ipAddress\":\"10.62.4.12\",\"macAddress\":\"00:1b:1b:44:12:0c\"}],\"description\":\"IoMT infusion pump attempted lateral SMB port 445 connections\"}",
+    "{\"activityUUID\":\"06ed0cb5-b956-4274-af92-6b5aca4ab045\",\"timestamp\":\"2026-11-20T08:30:41Z\",\"type\":\"Network Connection\",\"title\":\"IP Camera External C2 Beaconing\",\"severity\":\"High\",\"protocol\":\"HTTPS\",\"srcIp\":\"10.63.1.44\",\"srcPort\":58210,\"dstIp\":\"203.0.113.177\",\"dstPort\":443,\"sensor\":{\"name\":\"armis-collector-01\",\"type\":\"Collector\"},\"site\":{\"name\":\"HQ-Campus\"},\"devices\":[{\"id\":44103,\"name\":\"cam-lobby-04\",\"type\":\"IP Camera\",\"ipAddress\":\"203.0.113.177\",\"macAddress\":\"00:1b:1b:44:12:0d\"}],\"description\":\"Security camera established periodic TLS sessions to suspicious external IP\"}",
+    "{\"activityUUID\":\"487c5216-eecc-4999-a3f8-6bb4b0316ec5\",\"timestamp\":\"2026-11-20T08:39:18Z\",\"type\":\"Configuration Change\",\"title\":\"New Unmanaged Device on OT VLAN\",\"severity\":\"Medium\",\"protocol\":\"ARP\",\"srcIp\":\"10.60.3.199\",\"srcPort\":0,\"dstIp\":\"10.60.3.1\",\"dstPort\":0,\"sensor\":{\"name\":\"armis-collector-02\",\"type\":\"Collector\"},\"site\":{\"name\":\"Plant-Chicago\"},\"devices\":[{\"id\":44104,\"name\":\"unknown-laptop-99\",\"type\":\"Laptop\",\"ipAddress\":\"10.60.3.1\",\"macAddress\":\"00:1b:1b:44:12:0e\"}],\"description\":\"Unapproved vendor laptop connected directly to Level 2 OT switch\"}",
+    "{\"activityUUID\":\"0504fcdd-e3cf-4805-a11a-40bf4ce6520e\",\"timestamp\":\"2026-11-20T08:47:55Z\",\"type\":\"Protocol Anomaly\",\"title\":\"DNP3 Unsolicited Cold Restart\",\"severity\":\"Critical\",\"protocol\":\"DNP3\",\"srcIp\":\"10.60.5.31\",\"srcPort\":52410,\"dstIp\":\"10.61.5.10\",\"dstPort\":20000,\"sensor\":{\"name\":\"armis-collector-03\",\"type\":\"Collector\"},\"site\":{\"name\":\"Substation-North\"},\"devices\":[{\"id\":44105,\"name\":\"rtu-sub-05\",\"type\":\"RTU\",\"ipAddress\":\"10.61.5.10\",\"macAddress\":\"00:1b:1b:44:12:0f\"}],\"description\":\"DNP3 function code 13 cold restart issued to substation RTU\"}",
+    "{\"activityUUID\":\"43b7c9cb-2934-4984-ad80-a002b540680c\",\"timestamp\":\"2026-11-20T08:56:32Z\",\"type\":\"Network Connection\",\"title\":\"BACnet Device Reinitialization Broadcast\",\"severity\":\"High\",\"protocol\":\"BACnet\",\"srcIp\":\"10.64.1.88\",\"srcPort\":47808,\"dstIp\":\"10.64.1.255\",\"dstPort\":47808,\"sensor\":{\"name\":\"armis-collector-01\",\"type\":\"Collector\"},\"site\":{\"name\":\"HQ-Campus\"},\"devices\":[{\"id\":44106,\"name\":\"hvac-ctrl-02\",\"type\":\"BMS Controller\",\"ipAddress\":\"10.64.1.255\",\"macAddress\":\"00:1b:1b:44:12:10\"}],\"description\":\"Unauthorized BACnet ReinitializeDevice broadcast on building automation LAN\"}"
+  ]
+}

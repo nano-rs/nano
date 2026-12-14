@@ -1,0 +1,23 @@
+{
+  "id": "huawei_switch",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Huawei Switches",
+  "description": "Google SecOps [HUAWEI_SWITCH] (JSON+SYSLOG, JSON+KV, SYSLOG+KV, SYSLOG) — Huawei CloudEngine VRP switch SSH, ACL, and interface syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<188>Nov 15 13:15:01 hw-ce6850-01 %%01SSH/4/SSH_LOGIN(s)[412]: The user netadmin succeeded in logging in through SSH. (IP=10.10.2.31, UserName=netadmin, ServiceType=stelnet)",
+    "<188>Nov 15 13:15:29 hw-ce6850-01 %%01SSH/4/SSH_FAIL(s)[413]: Failed to login through SSH. (IP=198.51.100.91, UserName=root, Reason=AuthenticationFailed)",
+    "<188>Nov 15 13:16:14 hw-ce6850-01 %%01IFNET/4/LINK_STATE(l)[414]: The line protocol IP on the interface 10GE1/0/12 has entered the UP state.",
+    "<188>Nov 15 13:16:48 hw-ce6850-01 %%01SHELL/5/CMDRECORD(l)[415]: Record command information. (Task=vt0, Ip=10.10.2.31, User=netadmin, Command=\"display acl all\")",
+    "<188>Nov 15 13:17:22 hw-ce6850-01 %%01ACL/4/ACL_DENY(l)[416]: ACL 3001 denied TCP packet from 198.51.100.88:54102 to 10.20.1.15:22 on 10GE1/0/1.",
+    "<188>Nov 15 13:18:08 hw-ce6850-01 %%01BGP/4/ESTABLISHED(l)[417]: The BGP FSM enters the Established state. (BgpPeer=10.1.0.2)",
+    "<188>Nov 15 13:18:45 hw-ce6850-01 %%01SSH/4/SSH_LOGOUT(s)[418]: The user netadmin logged out through SSH. (IP=10.10.2.31, UserName=netadmin)"
+  ]
+}

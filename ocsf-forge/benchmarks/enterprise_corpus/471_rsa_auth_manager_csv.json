@@ -1,0 +1,24 @@
+{
+  "id": "rsa_auth_manager_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "RSA",
+  "description": "Google SecOps [RSA_AUTH_MANAGER] (CSV) — RSA Authentication Manager runtime and admin CSV audit export",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "Timestamp,EventType,Action,Result,UserID,SourceIP,AgentName,AgentIP,AuthMethod,PolicyName,Message",
+    "2026-11-28T14:22:01Z,RUNTIME,AUTHN_LOGIN_EVENT,SUCCESS,alice,10.20.1.15,vpn-gw-01.corp.example.com,10.10.0.2,SecurID_Native,Default_MFA_Policy,Passcode verified",
+    "2026-11-28T14:22:07Z,RUNTIME,AUTHN_LOGIN_EVENT,FAILURE,bob,203.0.113.77,vpn-gw-01.corp.example.com,10.10.0.2,SecurID_Native,Default_MFA_Policy,Invalid passcode",
+    "2026-11-28T14:22:13Z,RUNTIME,AUTHN_NEXT_TOKENCODE,CHALLENGE,carol,10.20.1.18,citrix-gw-01.corp.example.com,10.10.0.3,SecurID_Native,Citrix_MFA_Policy,Next tokencode mode entered",
+    "2026-11-28T14:22:19Z,ADMIN,TOKEN_ASSIGN,SUCCESS,adm_dave,10.20.0.42,am-primary-01.corp.example.com,10.10.0.10,AdminConsole,TokenLifecycle,Software token assigned to frank",
+    "2026-11-28T14:22:25Z,RUNTIME,AUTHN_LOGIN_EVENT,FAILURE,eve,192.0.2.88,ssh-bastion-01.corp.example.com,10.10.0.4,RADIUS,Bastion_MFA_Policy,User disabled in identity source",
+    "2026-11-28T14:22:31Z,RUNTIME,AUTHN_LOGIN_EVENT,SUCCESS,frank,10.20.4.12,vpn-gw-02.corp.example.com,10.10.0.7,SecurID_Native,Default_MFA_Policy,Passcode verified",
+    "2026-11-28T14:22:38Z,ADMIN,USER_UNLOCK,SUCCESS,adm_alice,10.20.0.40,am-primary-01.corp.example.com,10.10.0.10,AdminConsole,HelpdeskPolicy,Cleared lockout for user bob"
+  ]
+}

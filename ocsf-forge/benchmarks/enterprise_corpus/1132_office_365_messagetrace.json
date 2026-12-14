@@ -1,0 +1,23 @@
+{
+  "id": "office_365_messagetrace",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Office 365 Message Trace",
+  "description": "Google SecOps [OFFICE_365_MESSAGETRACE] (JSON) — Exchange Online Office 365 Message Trace Reporting API JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"Organization\":\"corp.onmicrosoft.example\",\"MessageId\":\"<f6960231-c818-4289-a4e5-9015f5abf43c@mail.corp.example>\",\"Received\":\"2026-11-15T22:00:05.042Z\",\"SenderAddress\":\"vendor.billing@supplier.example\",\"RecipientAddress\":\"a.morgan@corp.example\",\"Subject\":\"Invoice #44219 Due\",\"Status\":\"Delivered\",\"FromIP\":\"192.0.2.27\",\"ToIP\":\"192.0.2.131\",\"Size\":48210,\"MessageTraceId\":\"0958dff5-04f5-4a07-aa0c-1b3d8c601dc1\",\"StartDate\":\"2026-11-15T22:00:05Z\",\"EndDate\":\"2026-11-15T23:00:05Z\",\"Index\":0}",
+    "{\"Organization\":\"corp.onmicrosoft.example\",\"MessageId\":\"<e2e6229e-5799-4670-a390-4b73a2ad93c9@mail.corp.example>\",\"Received\":\"2026-11-16T22:08:18.179Z\",\"SenderAddress\":\"alerts@security-notify.example\",\"RecipientAddress\":\"b.patel@corp.example\",\"Subject\":\"Action Required: Verify Password\",\"Status\":\"Quarantined\",\"FromIP\":\"192.0.2.48\",\"ToIP\":\"192.0.2.149\",\"Size\":18940,\"MessageTraceId\":\"8b4b1f6d-3b64-4d28-a60e-f503bce5c0a1\",\"StartDate\":\"2026-11-16T22:00:18Z\",\"EndDate\":\"2026-11-16T23:00:18Z\",\"Index\":1}",
+    "{\"Organization\":\"corp.onmicrosoft.example\",\"MessageId\":\"<d1a0489a-a005-41ce-ac94-889626e9842d@mail.corp.example>\",\"Received\":\"2026-11-17T22:16:31.316Z\",\"SenderAddress\":\"c.rivera@corp.example\",\"RecipientAddress\":\"partner.legal@lawfirm.example\",\"Subject\":\"Executed NDA Copy\",\"Status\":\"Delivered\",\"FromIP\":\"192.0.2.63\",\"ToIP\":\"192.0.2.162\",\"Size\":284110,\"MessageTraceId\":\"173b659c-d6c8-4a01-ad41-9525ecf120c4\",\"StartDate\":\"2026-11-17T22:00:31Z\",\"EndDate\":\"2026-11-17T23:00:31Z\",\"Index\":2}",
+    "{\"Organization\":\"corp.onmicrosoft.example\",\"MessageId\":\"<65b92622-ad52-4d2b-a6a2-c143f4b61d18@mail.corp.example>\",\"Received\":\"2026-11-18T22:24:44.453Z\",\"SenderAddress\":\"noreply@cloud-mailer.example\",\"RecipientAddress\":\"d.kim@corp.example\",\"Subject\":\"Weekly Analytics Digest\",\"Status\":\"Delivered\",\"FromIP\":\"192.0.2.77\",\"ToIP\":\"192.0.2.188\",\"Size\":91204,\"MessageTraceId\":\"6b6d0496-75b4-41ad-aeaa-ad671fe9a851\",\"StartDate\":\"2026-11-18T22:00:44Z\",\"EndDate\":\"2026-11-18T23:00:44Z\",\"Index\":3}",
+    "{\"Organization\":\"corp.onmicrosoft.example\",\"MessageId\":\"<0b7a4bc4-23fc-417a-acf3-c35670164357@mail.corp.example>\",\"Received\":\"2026-11-19T22:32:57.590Z\",\"SenderAddress\":\"spoofed@untrusted.example\",\"RecipientAddress\":\"e.vance@corp.example\",\"Subject\":\"Urgent Wire Request\",\"Status\":\"Failed\",\"FromIP\":\"192.0.2.91\",\"ToIP\":\"192.0.2.201\",\"Size\":12410,\"MessageTraceId\":\"c033b32d-f32e-45bd-aa30-62091249d8c7\",\"StartDate\":\"2026-11-19T22:00:57Z\",\"EndDate\":\"2026-11-19T23:00:57Z\",\"Index\":4}",
+    "{\"Organization\":\"corp.onmicrosoft.example\",\"MessageId\":\"<6fd4d639-8efc-46da-a330-b79e586cac6e@mail.corp.example>\",\"Received\":\"2026-11-15T22:40:11.727Z\",\"SenderAddress\":\"f.okonkwo@corp.example\",\"RecipientAddress\":\"team-eng@corp.example\",\"Subject\":\"Release 4.18 Deployment Window\",\"Status\":\"Expanded\",\"FromIP\":\"192.0.2.104\",\"ToIP\":\"192.0.2.219\",\"Size\":22901,\"MessageTraceId\":\"a422915f-cd83-4ac2-a665-f3dcef813dac\",\"StartDate\":\"2026-11-15T22:00:11Z\",\"EndDate\":\"2026-11-15T23:00:11Z\",\"Index\":5}",
+    "{\"Organization\":\"corp.onmicrosoft.example\",\"MessageId\":\"<59300015-38ce-4686-a8c7-8975844f5da3@mail.corp.example>\",\"Received\":\"2026-11-16T22:48:24.864Z\",\"SenderAddress\":\"hr-benefits@corp.example\",\"RecipientAddress\":\"g.chen@corp.example\",\"Subject\":\"Open Enrollment Confirmation\",\"Status\":\"Delivered\",\"FromIP\":\"192.0.2.118\",\"ToIP\":\"198.51.100.19\",\"Size\":65120,\"MessageTraceId\":\"dbb1dd0c-d46c-47a8-a86b-c8094053fcd4\",\"StartDate\":\"2026-11-16T22:00:24Z\",\"EndDate\":\"2026-11-16T23:00:24Z\",\"Index\":6}"
+  ]
+}

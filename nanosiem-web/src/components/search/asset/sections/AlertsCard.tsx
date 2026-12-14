@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { useState } from 'react';
 import { AlertTriangle, ExternalLink } from 'lucide-react';
 import type { EntityAlertSummary } from '@/lib/api/types';
 import { cn } from '@/lib/utils';
+import { shortAlertId } from '@/lib/alert-id';
 import { sevTone, formatTimeRelative } from '../helpers';
 import { SectionCard, EmptyCell } from './_shared';
 
@@ -13,14 +15,24 @@ interface AlertsCardProps {
   onOpenSequence?: () => void;
 }
 
+/** Alerts shown before "Show N more". */
+const COLLAPSED_COUNT = 5;
+
+/** Open = anything not closed (`new` and `acknowledged` alerts both still
+ *  need work; the API never says `open`). */
+function isOpenAlertStatus(status: string | undefined): boolean {
+  return (status ?? '').toLowerCase() !== 'closed';
+}
+
 export function AlertsCard({ alerts, total, onAlertClick, onOpenSequence }: AlertsCardProps) {
+  const [expanded, setExpanded] = useState(false);
   const bySev = {
     critical: alerts.filter((a) => a.severity.toLowerCase() === 'critical').length,
     high: alerts.filter((a) => a.severity.toLowerCase() === 'high').length,
     medium: alerts.filter((a) => a.severity.toLowerCase() === 'medium').length,
     low: alerts.filter((a) => a.severity.toLowerCase() === 'low').length,
   };
-  const open = alerts.filter((a) => (a.status ?? '').toLowerCase() === 'open').length;
+  const open = alerts.filter((a) => isOpenAlertStatus(a.status)).length;
   const closed = alerts.length - open;
 
   const top = [...alerts]
@@ -30,7 +42,7 @@ export function AlertsCard({ alerts, total, onAlertClick, onOpenSequence }: Aler
       const bi = order.indexOf(b.severity.toLowerCase());
       return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
     })
-    .slice(0, 5);
+    .slice(0, expanded ? alerts.length : COLLAPSED_COUNT);
 
   return (
     <SectionCard
@@ -69,7 +81,7 @@ export function AlertsCard({ alerts, total, onAlertClick, onOpenSequence }: Aler
                       <SevPill sev={a.severity} />
                     </div>
                     <div className="text-[10.5px] font-mono text-muted-foreground/70 mt-0.5">
-                      {a.alert_id.slice(0, 8)} · {formatTimeRelative(a.created_at)} ·{' '}
+                      <span title={a.alert_id}>{shortAlertId(a.alert_id)}</span> · {formatTimeRelative(a.created_at)} ·{' '}
                       <span className="text-foreground/70">{a.status}</span>
                     </div>
                   </div>
@@ -92,9 +104,17 @@ export function AlertsCard({ alerts, total, onAlertClick, onOpenSequence }: Aler
                 </li>
               );
             })}
-            {alerts.length > top.length && (
-              <li className="text-[11px] text-muted-foreground/70 pl-3.5 pt-1">
-                Show {alerts.length - top.length} more →
+            {alerts.length > COLLAPSED_COUNT && (
+              <li className="pl-3.5 pt-1">
+                <button
+                  type="button"
+                  data-testid="asset-alerts-toggle"
+                  aria-expanded={expanded}
+                  onClick={() => setExpanded((v) => !v)}
+                  className="text-[11px] text-muted-foreground hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-primary rounded-sm"
+                >
+                  {expanded ? 'Show fewer' : `Show ${alerts.length - top.length} more →`}
+                </button>
               </li>
             )}
           </ul>

@@ -1,0 +1,25 @@
+{
+  "id": "microsoft_casb",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Microsoft CASB",
+  "description": "Google SecOps [MICROSOFT_CASB] (SYSLOG + KV (CEF)) — Microsoft Defender for Cloud Apps (MCAS) CEF syslog alert events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:52:00 mcas-siem.corp.internal CEF:0|MCAS|SIEM_IP|0.111.53|ALERT_MASS_DOWNLOAD|Mass Download by a Single User|6|rt=Nov 15 2026 09:52:00 UTC suser=alice@corp.example src=198.51.100.11 app=SharePoint Online act=FileDownloaded cs1=Mass Download Policy cs1Label=policyName msg=Mass Download by a Single User detected for alice@corp.example",
+    "<134>Nov 15 09:56:00 mcas-siem.corp.internal CEF:0|MCAS|SIEM_IP|0.111.53|ALERT_IMPOSSIBLE_TRAVEL|Impossible Travel Activity|8|rt=Nov 15 2026 09:56:00 UTC suser=bob@corp.example src=198.51.100.12 app=Microsoft Entra ID act=UserLoggedIn cs1=Impossible Travel cs1Label=policyName msg=Impossible Travel Activity detected for bob@corp.example",
+    "<134>Nov 15 10:00:00 mcas-siem.corp.internal CEF:0|MCAS|SIEM_IP|0.111.53|ALERT_EXTERNAL_SHARE|Sensitive File Shared Externally|7|rt=Nov 15 2026 10:00:00 UTC suser=carol@corp.example src=198.51.100.13 app=OneDrive for Business act=SharingSet cs1=DLP Confidential cs1Label=policyName msg=Sensitive File Shared Externally detected for carol@corp.example",
+    "<134>Nov 15 10:04:00 mcas-siem.corp.internal CEF:0|MCAS|SIEM_IP|0.111.53|ALERT_INBOX_RULE|Suspicious Inbox Forwarding Rule|8|rt=Nov 15 2026 10:04:00 UTC suser=dave@corp.example src=198.51.100.14 app=Exchange Online act=New-InboxRule cs1=Malicious Inbox Rule cs1Label=policyName msg=Suspicious Inbox Forwarding Rule detected for dave@corp.example",
+    "<134>Nov 15 10:08:00 mcas-siem.corp.internal CEF:0|MCAS|SIEM_IP|0.111.53|ALERT_OAUTH_APP|Unusual OAuth App Consent|7|rt=Nov 15 2026 10:08:00 UTC suser=eve@corp.example src=198.51.100.15 app=Microsoft 365 act=Consent to application cs1=App Governance cs1Label=policyName msg=Unusual OAuth App Consent detected for eve@corp.example",
+    "<134>Nov 15 10:12:00 mcas-siem.corp.internal CEF:0|MCAS|SIEM_IP|0.111.53|ALERT_ADMIN_ACTIVITY|Multiple Failed Admin Logins|6|rt=Nov 15 2026 10:12:00 UTC suser=frank@corp.example src=198.51.100.16 app=Microsoft 365 act=UserLoginFailed cs1=Admin Brute Force cs1Label=policyName msg=Multiple Failed Admin Logins detected for frank@corp.example",
+    "<134>Nov 15 10:16:00 mcas-siem.corp.internal CEF:0|MCAS|SIEM_IP|0.111.53|ALERT_DATA_EXPORT|Sensitive Report Exported|5|rt=Nov 15 2026 10:16:00 UTC suser=grace@corp.example src=198.51.100.17 app=Power BI act=ExportReport cs1=BI Data Exfiltration cs1Label=policyName msg=Sensitive Report Exported detected for grace@corp.example"
+  ]
+}

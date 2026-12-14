@@ -1,0 +1,25 @@
+{
+  "id": "mobileiron",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Mobileiron",
+  "description": "Google SecOps [MOBILEIRON] (JSON , SYSLOG, SYSLOG+KV) — MobileIron (Ivanti EPMM) syslog KV MDM enrollment and compliance events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2003,
+    5001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:50:00 mi-core01.corp.internal MobileIron: eventTime=\"2026-11-15T09:50:00Z\" actionType=\"ComplianceCheck\" deviceUuid=\"mi-uuid-1001\" deviceModel=\"iPhone 16\" osVersion=\"18.1\" user=\"alice@corp.example\" srcIp=\"198.51.100.11\" complianceStatus=\"Compliant\" policy=\"Corp_iOS_Baseline\" result=\"SUCCESS\"",
+    "<134>Nov 15 09:54:00 mi-core01.corp.internal MobileIron: eventTime=\"2026-11-15T09:54:00Z\" actionType=\"DeviceEnrollment\" deviceUuid=\"mi-uuid-1002\" deviceModel=\"Pixel 9\" osVersion=\"15\" user=\"bob@corp.example\" srcIp=\"198.51.100.12\" complianceStatus=\"Compliant\" policy=\"Android_Enterprise\" result=\"SUCCESS\"",
+    "<134>Nov 15 09:58:00 mi-core01.corp.internal MobileIron: eventTime=\"2026-11-15T09:58:00Z\" actionType=\"ComplianceViolation\" deviceUuid=\"mi-uuid-1003\" deviceModel=\"iPhone 15\" osVersion=\"17.6\" user=\"carol@corp.example\" srcIp=\"198.51.100.13\" complianceStatus=\"NonCompliant\" policy=\"OS_Min_Version\" result=\"QUARANTINED\"",
+    "<134>Nov 15 10:02:00 mi-core01.corp.internal MobileIron: eventTime=\"2026-11-15T10:02:00Z\" actionType=\"AppInstall\" deviceUuid=\"mi-uuid-1004\" deviceModel=\"iPad Pro\" osVersion=\"18.1\" user=\"dave@corp.example\" srcIp=\"198.51.100.14\" complianceStatus=\"Compliant\" policy=\"Managed_App_Catalog\" result=\"SUCCESS\"",
+    "<134>Nov 15 10:06:00 mi-core01.corp.internal MobileIron: eventTime=\"2026-11-15T10:06:00Z\" actionType=\"DeviceWipe\" deviceUuid=\"mi-uuid-1005\" deviceModel=\"iPhone 14\" osVersion=\"18.0\" user=\"eve@corp.example\" srcIp=\"198.51.100.15\" complianceStatus=\"Retired\" policy=\"Lost_Device_Policy\" result=\"EXECUTED\"",
+    "<134>Nov 15 10:10:00 mi-core01.corp.internal MobileIron: eventTime=\"2026-11-15T10:10:00Z\" actionType=\"CertIssued\" deviceUuid=\"mi-uuid-1006\" deviceModel=\"iPhone 16 Pro\" osVersion=\"18.1\" user=\"frank@corp.example\" srcIp=\"198.51.100.16\" complianceStatus=\"Compliant\" policy=\"SCEP_Identity_Cert\" result=\"SUCCESS\"",
+    "<134>Nov 15 10:14:00 mi-core01.corp.internal MobileIron: eventTime=\"2026-11-15T10:14:00Z\" actionType=\"AdminLogin\" deviceUuid=\"mi-uuid-1007\" deviceModel=\"mi-core01\" osVersion=\"N/A\" user=\"grace@corp.example\" srcIp=\"198.51.100.17\" complianceStatus=\"Compliant\" policy=\"Admin_Audit\" result=\"SUCCESS\""
+  ]
+}

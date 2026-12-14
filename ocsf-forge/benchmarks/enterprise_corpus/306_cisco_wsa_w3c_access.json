@@ -1,0 +1,24 @@
+{
+  "id": "cisco_wsa_w3c_access",
+  "category": "proxies_swg_waf",
+  "vendor": "Cisco Wsa W3c",
+  "description": "Enterprise proxies swg waf telemetry (TSV/CSV/Pipe/ELFF) for Cisco Wsa W3c [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "#Version: 1.0",
+    "#Fields: timestamp elapsed c-ip sc-http-status sc-bytes cs-method cs-uri cs-username s-hierarchy s-ip cs-mime-type x-acltag x-wbrs-score x-webcat-code-abbr",
+    "1795875721.123 142 10.20.1.15 TCP_MISS/200 4821 GET https://api.example.com/v1/users alice DIRECT 198.51.100.44 application/json ALLOW_CORP 5.2 IW_bus",
+    "1795875725.234 12 10.20.1.16 TCP_DENIED/403 320 GET https://malware.example.net/dropper.exe bob NONE 203.0.113.88 text/html BLOCK_MALWARE -9.4 IW_mal",
+    "1795875730.345 88 10.20.1.18 TCP_MISS/201 18420 POST https://portal.example.com/api/upload charlie DIRECT 198.51.100.12 application/json ALLOW_CORP 6.1 IW_tech",
+    "1795875735.456 9 10.20.2.25 TCP_DENIED/403 290 GET http://phish.example.org/signin dave NONE 192.0.2.66 text/html BLOCK_PHISH -8.7 IW_phs",
+    "1795875740.567 55 10.20.1.40 TCP_HIT/200 88200 GET https://docs.example.com/handbook.pdf frank NONE 198.51.100.90 application/pdf ALLOW_CORP 7.0 IW_bus",
+    "1795875745.678 4 10.20.8.41 TCP_DENIED/403 240 POST http://c2.example.net/beacon eve NONE 203.0.113.199 text/html BLOCK_C2 -9.8 IW_bot"
+  ]
+}

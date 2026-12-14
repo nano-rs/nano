@@ -1,0 +1,24 @@
+{
+  "id": "zeek_conn_tsv",
+  "category": "ids_ips_ndr",
+  "vendor": "Zeek Conn TSV",
+  "description": "Enterprise ids ips ndr telemetry (TSV/CSV/Pipe/ELFF) for Zeek Conn TSV [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "#separator \\x09",
+    "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tservice\tduration\torig_bytes\tresp_bytes\tconn_state\tlocal_orig\tlocal_resp\tmissed_bytes\thistory\torig_pkts\torig_ip_bytes\tresp_pkts\tresp_ip_bytes\ttunnel_parents",
+    "1795875721.123456\tCZc1a2b3c4d5e6f7\t10.20.1.15\t51422\t198.51.100.44\t443\ttcp\tssl\t12.450\t1220\t4800\tSF\tT\tF\t0\tShADadFf\t8\t1636\t12\t5424\t-",
+    "1795875725.234567\tCZc2b3c4d5e6f7a8\t203.0.113.77\t44100\t198.51.100.10\t22\ttcp\t-\t0.000\t0\t0\tS0\tF\tT\t0\tS\t1\t60\t0\t0\t-",
+    "1795875730.345678\tCZc3c4d5e6f7a8b9\t10.20.1.18\t53011\t192.0.2.53\t53\tudp\tdns\t0.015\t96\t192\tSF\tT\tF\t0\tDd\t1\t124\t1\t220\t-",
+    "1795875735.456789\tCZc4d5e6f7a8b9c0\t10.20.5.33\t49880\t10.20.9.5\t445\ttcp\tsmb\t0.002\t0\t0\tREJ\tT\tT\t0\tSr\t1\t60\t1\t40\t-",
+    "1795875740.567890\tCZc5e6f7a8b9c0d1\t10.20.1.25\t55210\t198.51.100.88\t8443\ttcp\tssl\t42.100\t2048\t8192\tSF\tT\tF\t0\tShADadFf\t14\t2776\t20\t9232\t-",
+    "1795875745.678901\tCZc6f7a8b9c0d1e2\t10.20.3.12\t47210\t10.20.9.20\t5432\ttcp\t-\t15.320\t4096\t16384\tRSTO\tT\tT\t0\tShADadR\t22\t5240\t31\t17996\t-"
+  ]
+}

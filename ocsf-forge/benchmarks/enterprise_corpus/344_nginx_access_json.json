@@ -1,0 +1,22 @@
+{
+  "id": "nginx_access_json",
+  "category": "web_lb_api_cdn",
+  "vendor": "Nginx Access JSON",
+  "description": "Enterprise web lb api cdn telemetry (JSON) for Nginx Access JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"time_iso8601\": \"2026-11-28T14:22:01+00:00\", \"remote_addr\": \"203.0.113.10\", \"remote_user\": \"alice\", \"request_method\": \"GET\", \"request_uri\": \"/api/v1/users?active=true\", \"server_protocol\": \"HTTP/2.0\", \"status\": 200, \"body_bytes_sent\": 4821, \"request_time\": 0.014, \"upstream_addr\": \"10.20.9.10:8080\", \"upstream_status\": \"200\", \"http_host\": \"api.example.com\", \"http_referer\": \"https://portal.example.com/\", \"http_user_agent\": \"Mozilla/5.0\"}",
+    "{\"time_iso8601\": \"2026-11-28T14:22:05+00:00\", \"remote_addr\": \"192.0.2.88\", \"remote_user\": \"-\", \"request_method\": \"POST\", \"request_uri\": \"/admin/login\", \"server_protocol\": \"HTTP/1.1\", \"status\": 403, \"body_bytes_sent\": 312, \"request_time\": 0.002, \"upstream_addr\": \"-\", \"upstream_status\": \"-\", \"http_host\": \"api.example.com\", \"http_referer\": \"-\", \"http_user_agent\": \"python-requests/2.31.0\"}",
+    "{\"time_iso8601\": \"2026-11-28T14:22:10+00:00\", \"remote_addr\": \"203.0.113.44\", \"remote_user\": \"bob\", \"request_method\": \"POST\", \"request_uri\": \"/api/v1/orders\", \"server_protocol\": \"HTTP/2.0\", \"status\": 201, \"body_bytes_sent\": 1024, \"request_time\": 0.023, \"upstream_addr\": \"10.20.9.11:8080\", \"upstream_status\": \"201\", \"http_host\": \"api.example.com\", \"http_referer\": \"https://portal.example.com/orders\", \"http_user_agent\": \"Mozilla/5.0\"}",
+    "{\"time_iso8601\": \"2026-11-28T14:22:15+00:00\", \"remote_addr\": \"203.0.113.77\", \"remote_user\": \"-\", \"request_method\": \"GET\", \"request_uri\": \"/.git/config\", \"server_protocol\": \"HTTP/1.1\", \"status\": 404, \"body_bytes_sent\": 162, \"request_time\": 0.001, \"upstream_addr\": \"-\", \"upstream_status\": \"-\", \"http_host\": \"www.example.com\", \"http_referer\": \"-\", \"http_user_agent\": \"curl/8.7.1\"}",
+    "{\"time_iso8601\": \"2026-11-28T14:22:20+00:00\", \"remote_addr\": \"10.20.1.15\", \"remote_user\": \"charlie\", \"request_method\": \"DELETE\", \"request_uri\": \"/api/v1/tokens/99\", \"server_protocol\": \"HTTP/1.1\", \"status\": 204, \"body_bytes_sent\": 0, \"request_time\": 0.008, \"upstream_addr\": \"10.20.9.10:8080\", \"upstream_status\": \"204\", \"http_host\": \"internal.example.com\", \"http_referer\": \"-\", \"http_user_agent\": \"Go-http-client/2.0\"}",
+    "{\"time_iso8601\": \"2026-11-28T14:22:25+00:00\", \"remote_addr\": \"203.0.113.99\", \"remote_user\": \"-\", \"request_method\": \"GET\", \"request_uri\": \"/api/v1/reports\", \"server_protocol\": \"HTTP/2.0\", \"status\": 502, \"body_bytes_sent\": 552, \"request_time\": 5.002, \"upstream_addr\": \"10.20.9.12:8080\", \"upstream_status\": \"502\", \"http_host\": \"api.example.com\", \"http_referer\": \"https://portal.example.com/reports\", \"http_user_agent\": \"Mozilla/5.0\"}"
+  ]
+}

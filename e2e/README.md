@@ -21,6 +21,45 @@ scripts/e2e.sh run ingest -- -k rotate -x   # reuses the live stack from `up`
 scripts/e2e.sh down --run <runid> [--purge]
 ```
 
+### Running against `nano/spool` (`--backend spool`)
+
+`--backend spool` (alias `--backend nanostore`) runs the zero-ClickHouse /
+zero-Vector stack backed by `nano-spool`, PostgreSQL, and Dragonfly/Valkey.
+It requires `--app native` (the macOS default; pass `--app native` explicitly
+on Linux).
+
+```bash
+# Verify host prerequisites (Bash >=4, Docker, Python >=3.11, Rust, Node 20+, Chrome, psql)
+scripts/e2e.sh doctor
+
+# Fast spool smoke (open or enterprise)
+scripts/e2e.sh run fast --backend spool --app native
+
+# Targeted v2.5 + spool UI specs
+scripts/e2e.sh run ui --backend spool --app native -- -k "test_v25 or test_spool"
+
+# Spool enterprise API specs (Agent Lane, SOAR, direct-OCSF)
+scripts/e2e.sh run enterprise/api --backend spool --app native -- -k "test_spool_"
+
+# Iterative dev loop against a kept spool stack
+scripts/e2e.sh up --backend spool --app native --defer-admin
+scripts/e2e.sh run ui --backend spool -- -k "test_v25_settings_enterprise_suite"
+scripts/e2e.sh down --purge
+```
+
+Notes and prerequisites for `--backend spool`:
+
+- **Enterprise suites** (`--edition enterprise`, default) require offline C05
+  license env vars (`NANO_E2E_C05_LICENSE_FILE` with `0600` permissions outside
+  the repo, `NANO_E2E_INSTALLATION_ID`, `NANO_E2E_INSTALLATION_ORG_ID`).
+- **`test_spool_direct_ocsf_e2e.py`** pulls `tenzir/tenzir:v6.23.3` and
+  `cribl/cribl:4.21.0` unless `NANO_E2E_SKIP_EXTERNAL_CONTAINERS=1` is set.
+- **ClickHouse-only scenarios** are marked `@pytest.mark.clickhouse_only` and
+  automatically skipped on `--backend spool` so `run ui` / `run all` never crash
+  on an empty `CLICKHOUSE_URL`.
+- **Reusing a kept stack (`--run <id>`):** `--backend spool` refuses to reuse a
+  ClickHouse run ID (and vice versa); omit `--run` or pass `--fresh`.
+
 A Linux VM for a release-candidate lane (Ubuntu 24.04) is prepared with
 `scripts/e2e/vm-bootstrap.sh` (build tools, Docker, Node, Chrome, rustup and
 `psql`); `doctor` then passes.

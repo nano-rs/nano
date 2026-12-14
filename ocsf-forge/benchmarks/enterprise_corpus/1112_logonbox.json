@@ -1,0 +1,25 @@
+{
+  "id": "logonbox",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "LogonBox",
+  "description": "Google SecOps [LOGONBOX] (SYSLOG + KV) — LogonBox SSPR and directory authentication key-value syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    3002,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 logonbox01.corp.internal logonbox: timestamp=2026-11-15T22:00:05Z event=AUTHENTICATION_COMPLETE username=a.morgan realm=corp.example src_ip=192.0.2.104 scheme=TOTP_MFA status=SUCCESS session=lb-44910",
+    "<134>Nov 16 22:06:18 logonbox01.corp.internal logonbox: timestamp=2026-11-16T22:06:18Z event=PASSWORD_RESET username=b.patel realm=corp.example src_ip=192.0.2.118 scheme=EMAIL_CODE status=SUCCESS session=lb-44911",
+    "<134>Nov 17 22:12:31 logonbox01.corp.internal logonbox: timestamp=2026-11-17T22:12:31Z event=AUTHENTICATION_FAILED username=c.rivera realm=corp.example src_ip=192.0.2.131 scheme=PASSWORD status=FAILURE session=lb-44912",
+    "<134>Nov 18 22:18:44 logonbox01.corp.internal logonbox: timestamp=2026-11-18T22:18:44Z event=ACCOUNT_UNLOCKED username=d.kim realm=corp.example src_ip=192.0.2.149 scheme=SMS_OTP status=SUCCESS session=lb-44913",
+    "<134>Nov 19 22:24:57 logonbox01.corp.internal logonbox: timestamp=2026-11-19T22:24:57Z event=MFA_ENROLLED username=e.vance realm=corp.example src_ip=192.0.2.162 scheme=FIDO2 status=SUCCESS session=lb-44914",
+    "<134>Nov 15 22:30:11 logonbox01.corp.internal logonbox: timestamp=2026-11-15T22:30:11Z event=ADMIN_POLICY_UPDATED username=f.okonkwo realm=corp.example src_ip=192.0.2.188 scheme=SSO status=SUCCESS session=lb-44915",
+    "<134>Nov 16 22:36:24 logonbox01.corp.internal logonbox: timestamp=2026-11-16T22:36:24Z event=SESSION_EXPIRED username=g.chen realm=corp.example src_ip=192.0.2.201 scheme=TOTP_MFA status=CLOSED session=lb-44916"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "vandyke_sftp",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "VanDyke SFTP",
+  "description": "Google SecOps [VANDYKE_SFTP] (JSON, SYSLOG) — VanDyke VShell SFTP server session and transfer syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4008,
+    4007,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 sftp01.corp.internal VShell[3120]: 2026-11-15 22:00:05,00140,sftp,198.51.100.19,51400,a.morgan,Uploaded /dropoff/settlement_20261115.pgp (124928 bytes) in 0.42 seconds",
+    "<134>Nov 16 22:06:18 sftp01.corp.internal VShell[3121]: 2026-11-16 22:06:18,00141,auth,198.51.100.34,51401,b.patel,Public key authentication succeeded for user corp_partner",
+    "<134>Nov 17 22:12:31 sftp01.corp.internal VShell[3122]: 2026-11-17 22:12:31,00142,sftp,198.51.100.52,51402,c.rivera,Downloaded /pickup/ack_20261115.xml (4820 bytes) in 0.08 seconds",
+    "<134>Nov 18 22:18:44 sftp01.corp.internal VShell[3123]: 2026-11-18 22:18:44,00143,auth,198.51.100.74,51403,d.kim,Password authentication failed for user unknown_ext",
+    "<134>Nov 19 22:24:57 sftp01.corp.internal VShell[3124]: 2026-11-19 22:24:57,00144,sftp,198.51.100.99,51404,e.vance,Created directory /dropoff/archive_nov",
+    "<134>Nov 15 22:30:11 sftp01.corp.internal VShell[3125]: 2026-11-15 22:30:11,00145,sftp,198.51.100.118,51405,f.okonkwo,Removed file /dropoff/temp_01.tmp",
+    "<134>Nov 16 22:36:24 sftp01.corp.internal VShell[3126]: 2026-11-16 22:36:24,00146,conn,198.51.100.140,51406,g.chen,Session closed by remote client cleanly"
+  ]
+}

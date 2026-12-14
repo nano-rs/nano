@@ -1,0 +1,25 @@
+{
+  "id": "17_pipe_delimited_http",
+  "vendor": "FastProxy",
+  "source_hint": "fastproxy_pipe_blind",
+  "description": "Pipe-delimited reverse proxy HTTP access logs across GET/POST/PUT/DELETE with mixed 2xx/4xx/5xx statuses.",
+  "semantic_assertions": {
+    "expected_classes": [4002],
+    "forbidden_values": {
+      "class_uid": [4003],
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.55,
+    "min_coverage_live": 0.65,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "2026-11-30T21:40:01Z|203.0.113.18|GET|https://api.acme.example/v1/users|200|1420|Mozilla/5.0",
+    "2026-11-30T21:40:02Z|203.0.113.19|POST|https://api.acme.example/v1/tokens|201|512|curl/8.7.1",
+    "2026-11-30T21:40:03Z|198.51.100.44|DELETE|https://api.acme.example/v1/tokens/old|403|128|python-httpx/0.27",
+    "2026-11-30T21:40:04Z|192.0.2.55|PUT|https://api.acme.example/v1/settings|200|890|Mozilla/5.0",
+    "2026-11-30T21:40:05Z|203.0.113.20|GET|https://api.acme.example/v1/health|502|64|kube-probe/1.30",
+    "2026-11-30T21:40:06Z|198.51.100.77|HEAD|https://api.acme.example/v1/status|200|0|uptime-bot/2.1"
+  ]
+}

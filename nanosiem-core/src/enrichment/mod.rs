@@ -13,6 +13,7 @@
 pub mod ioc;
 pub mod ip_geo;
 pub mod lane_client;
+pub mod nano_feeds;
 pub mod repository;
 pub mod service;
 pub mod types;

@@ -1,0 +1,22 @@
+{
+  "id": "suricata_fast_syslog",
+  "category": "ids_ips_ndr",
+  "vendor": "Suricata Fast Syslog",
+  "description": "Enterprise ids ips ndr telemetry (Syslog prose) for Suricata Fast Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 ids-suricata-01 suricata[2234]: [1:2024364:4] ET MALWARE Possible Cobalt Strike Beacon Activity [Classification: A Network Trojan was detected] [Priority: 1] {TCP} 10.20.8.41:50100 -> 203.0.113.199:8080",
+    "<132>Nov 28 14:22:05 ids-suricata-01 suricata[2234]: [1:2010935:3] ET SCAN Suspicious inbound to MSSQL port 1433 [Classification: Potentially Bad Traffic] [Priority: 2] {TCP} 203.0.113.77:44100 -> 198.51.100.10:1433",
+    "<132>Nov 28 14:22:10 ids-suricata-01 suricata[2234]: [1:2027863:2] ET DNS Query for Suspicious TLD [Classification: Potential Corporate Privacy Violation] [Priority: 3] {UDP} 10.20.1.15:53011 -> 192.0.2.53:53",
+    "<132>Nov 28 14:22:15 ids-suricata-02 suricata[2235]: [1:2019401:5] ET EXPLOIT Apache Log4j RCE Attempt [Classification: Attempted Administrator Privilege Gain] [Priority: 1] {TCP} 192.0.2.88:48811 -> 198.51.100.12:443",
+    "<132>Nov 28 14:22:20 ids-suricata-02 suricata[2235]: [1:2024218:2] ET EXPLOIT Possible ETERNALBLUE MS17-010 SMB [Classification: Attempted Administrator Privilege Gain] [Priority: 1] {TCP} 10.20.5.33:49880 -> 10.20.9.5:445",
+    "<132>Nov 28 14:22:25 ids-suricata-01 suricata[2234]: [1:2001219:20] ET SCAN Potential SSH Scan [Classification: Attempted Information Leak] [Priority: 2] {TCP} 203.0.113.50:55123 -> 10.20.2.10:22"
+  ]
+}

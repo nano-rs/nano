@@ -1,0 +1,25 @@
+{
+  "id": "knowbe4_phisher",
+  "category": "gsec_w7_email_sec",
+  "vendor": "KnowBe4 PhishER",
+  "description": "Google SecOps [KNOWBE4_PHISHER] (JSON) — KnowBe4 PhishER JSON user-reported phishing triage events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2005,
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event\":\"message_updated\",\"timestamp\":\"2026-11-15T09:05:00Z\",\"id\":\"kb4-msg-5001\",\"reportedBy\":\"alice@corp.example\",\"from\":\"partner@vendor-co.example\",\"subject\":\"Q4 Financial Review\",\"category\":\"THREAT\",\"status\":\"RESOLVED\",\"disposition\":\"PhishRIP_Quarantined\",\"senderIp\":\"203.0.113.10\",\"priority\":\"High\"}",
+    "{\"event\":\"message_updated\",\"timestamp\":\"2026-11-15T09:08:00Z\",\"id\":\"kb4-msg-5002\",\"reportedBy\":\"bob@corp.example\",\"from\":\"ceo-urgent@spoof-mail.example\",\"subject\":\"Urgent Wire Transfer Request\",\"category\":\"SPAM\",\"status\":\"RESOLVED\",\"disposition\":\"MarkedSpam\",\"senderIp\":\"203.0.113.24\",\"priority\":\"Low\"}",
+    "{\"event\":\"message_updated\",\"timestamp\":\"2026-11-15T09:11:00Z\",\"id\":\"kb4-msg-5003\",\"reportedBy\":\"carol@corp.example\",\"from\":\"billing@invoice-portal.example\",\"subject\":\"Invoice #44210 Overdue\",\"category\":\"CLEAN\",\"status\":\"RESOLVED\",\"disposition\":\"NoActionRequired\",\"senderIp\":\"203.0.113.38\",\"priority\":\"Low\"}",
+    "{\"event\":\"message_updated\",\"timestamp\":\"2026-11-15T09:14:00Z\",\"id\":\"kb4-msg-5004\",\"reportedBy\":\"dave@corp.example\",\"from\":\"hr-alerts@benefits-hub.example\",\"subject\":\"Updated Benefits Enrollment\",\"category\":\"THREAT\",\"status\":\"IN_REVIEW\",\"disposition\":\"EscalatedToSOC\",\"senderIp\":\"203.0.113.52\",\"priority\":\"High\"}",
+    "{\"event\":\"message_updated\",\"timestamp\":\"2026-11-15T09:17:00Z\",\"id\":\"kb4-msg-5005\",\"reportedBy\":\"eve@corp.example\",\"from\":\"pm@client-org.example\",\"subject\":\"Project Roadmap Sync\",\"category\":\"SIMULATION\",\"status\":\"RESOLVED\",\"disposition\":\"SimulatedPhish\",\"senderIp\":\"192.0.2.15\",\"priority\":\"Info\"}",
+    "{\"event\":\"message_updated\",\"timestamp\":\"2026-11-15T09:20:00Z\",\"id\":\"kb4-msg-5006\",\"reportedBy\":\"frank@corp.example\",\"from\":\"updates@saas-notify.example\",\"subject\":\"Security Patch Notice\",\"category\":\"THREAT\",\"status\":\"RESOLVED\",\"disposition\":\"PhishRIP_Deleted\",\"senderIp\":\"192.0.2.44\",\"priority\":\"Critical\"}",
+    "{\"event\":\"message_updated\",\"timestamp\":\"2026-11-15T09:23:00Z\",\"id\":\"kb4-msg-5007\",\"reportedBy\":\"grace@corp.example\",\"from\":\"counsel@law-firm.example\",\"subject\":\"Signed Vendor NDA\",\"category\":\"CLEAN\",\"status\":\"RESOLVED\",\"disposition\":\"ReleasedToInbox\",\"senderIp\":\"198.51.100.88\",\"priority\":\"Low\"}"
+  ]
+}

@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Example load-balancer drain/rejoin hook for `scripts/nano upgrade` on a
+# multi-server cluster (NAN-5269), for the HAProxy example beside this file.
+#
+# Install ONE copy under both names on every app and ingest server:
+#   sudo install -m 0755 nano-lb-hook /usr/local/sbin/nano-lb-drain
+#   sudo install -m 0755 nano-lb-hook /usr/local/sbin/nano-lb-rejoin
+# and pass them to the upgrade:
+#   --lb-drain-command /usr/local/sbin/nano-lb-drain
+#   --lb-rejoin-command /usr/local/sbin/nano-lb-rejoin
+#
+# The upgrade runs the hook ON the server it is upgrading, with that server's
+# INVENTORY name (hosts[].name in inventory.yaml) as the only argument, and
+# stops when the hook exits non-zero. The load balancer knows the server by
+# its own name (app-1, ingest-1, ... in haproxy.cfg and in the nano-deploy
+# planner's output), so the hook maps one to the other: edit SERVERS.
+#
+# Each load balancer needs the runtime socket at `level admin` (haproxy.cfg:
+# stats socket /run/haproxy/admin.sock mode 600 level admin) and the
+# load-balancer side of this hook, `nano-lb-haproxy` (beside this file; its
+# header has the install steps). The upgrade user on every app and ingest
+# server needs an SSH key that the load-balancer hosts accept for LB_USER,
+# restricted to that wrapper with a forced command in authorized_keys:
+#   command="/usr/local/sbin/nano-lb-haproxy",restrict ssh-ed25519 AAAA...
+# Do NOT force `sudo socat` itself: a forced command replaces the command this
+# hook sends and gets no stdin, so socat would read nothing, exit 0, and the
+# drain would silently do nothing. The wrapper reads the state back from
+# HAProxy, so a drain that did not take effect fails the hook (and the
+# upgrade, and its dry run) instead.
+# With a managed cloud load balancer, replace lb_set with a call to its API
+# (deregister / re-register the target) and check the result the same way.
+set -eu
+
+# <inventory name> <haproxy backend>/<haproxy server>, one per line.
+SERVERS='
+nano-1   nano_app_hosts/app-1
+nano-2   nano_ingest_hosts/ingest-1
+nano-3   nano_ingest_hosts/ingest-2
+'
+# Every HAProxy in front of the cluster (both of a keepalived pair).
+LBS=${NANO_LB_HOSTS:-"lb-1.example.internal lb-2.example.internal"}
+LB_USER=${NANO_LB_USER:-nano-lb}
+# The wrapper on the load balancers (see nano-lb-haproxy).
+LB_COMMAND=${NANO_LB_COMMAND:-/usr/local/sbin/nano-lb-haproxy}
+
+case "$(basename "$0")" in
+    nano-lb-drain) state=drain ;;
+    nano-lb-rejoin) state=ready ;;
+    *) echo "install this file as nano-lb-drain and nano-lb-rejoin" >&2; exit 2 ;;
+esac
+[ $# -eq 1 ] || { echo "usage: $(basename "$0") <inventory host name>" >&2; exit 2; }
+target=$(printf '%s\n' "$SERVERS" | awk -v h="$1" '$1 == h { print $2; exit }')
+[ -n "$target" ] || { echo "$1 is not in SERVERS (edit $0)" >&2; exit 2; }
+
+lb_set() {
+    # The reply is "<backend>/<server> <state>" only when HAProxy confirms it.
+    reply=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$LB_USER@$1" \
+        "$LB_COMMAND set $target $state") || return 1
+    [ "$reply" = "$target $state" ] || {
+        echo "$1 did not confirm $target $state (reply: ${reply:-none}); is $LB_COMMAND installed as the forced command?" >&2
+        return 1
+    }
+}
+for lb in $LBS; do
+    lb_set "$lb" || { echo "could not set $target to $state on $lb" >&2; exit 1; }
+done
+echo "$target: $state on $LBS"

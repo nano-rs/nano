@@ -1,0 +1,24 @@
+{
+  "id": "spur_feeds",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Spur data feeds",
+  "description": "Google SecOps [SPUR_FEEDS] (JSON) — Spur Intelligence IP anonymization, residential proxy, VPN, and Tor context feed JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"ip\":\"198.51.100.175\",\"timestamp\":\"2026-11-16T18:50:00Z\",\"organization\":\"Example Hosting LLC\",\"as\":{\"number\":64514,\"organization\":\"Example Hosting LLC\"},\"location\":{\"country\":\"NL\",\"city\":\"Amsterdam\"},\"infrastructure\":\"DATACENTER\",\"risks\":[\"TUNNEL\",\"CALLBACK_PROXY\"],\"tunnels\":[{\"operator\":\"MULLVAD_VPN\",\"type\":\"VPN\",\"anonymous\":true}],\"client\":{\"behaviors\":[\"TOR_PROXY_USER\",\"SCRAPER\"],\"count\":14,\"types\":[\"DESKTOP\"]}}",
+    "{\"ip\":\"203.0.113.188\",\"timestamp\":\"2026-11-16T18:55:00Z\",\"organization\":\"Nordic Transit AS\",\"as\":{\"number\":64515,\"organization\":\"Nordic Transit AS\"},\"location\":{\"country\":\"SE\",\"city\":\"Stockholm\"},\"infrastructure\":\"DATACENTER\",\"risks\":[\"TUNNEL\"],\"tunnels\":[{\"operator\":\"PROTON_VPN\",\"type\":\"VPN\",\"anonymous\":true}],\"client\":{\"behaviors\":[\"FILE_SHARING\"],\"count\":42,\"types\":[\"DESKTOP\"]}}",
+    "{\"ip\":\"198.51.100.209\",\"timestamp\":\"2026-11-16T19:00:00Z\",\"organization\":\"Metro Broadband Net\",\"as\":{\"number\":64516,\"organization\":\"Metro Broadband Net\"},\"location\":{\"country\":\"US\",\"city\":\"Miami\"},\"infrastructure\":\"RESIDENTIAL\",\"risks\":[\"CALLBACK_PROXY\",\"GEO_MISMATCH\"],\"tunnels\":[{\"operator\":\"LUMINATI_PROXY\",\"type\":\"PROXY\",\"anonymous\":true}],\"client\":{\"behaviors\":[\"BOT_NETWORK\",\"CREDENTIAL_STUFFING\"],\"count\":8,\"types\":[\"DESKTOP\"]}}",
+    "{\"ip\":\"203.0.113.219\",\"timestamp\":\"2026-11-16T19:05:00Z\",\"organization\":\"Cloud Compute Euro\",\"as\":{\"number\":64517,\"organization\":\"Cloud Compute Euro\"},\"location\":{\"country\":\"DE\",\"city\":\"Frankfurt\"},\"infrastructure\":\"DATACENTER\",\"risks\":[\"TUNNEL\"],\"tunnels\":[{\"operator\":\"TOR_EXIT\",\"type\":\"TOR\",\"anonymous\":true}],\"client\":{\"behaviors\":[\"TOR_PROXY_USER\"],\"count\":120,\"types\":[\"DESKTOP\"]}}",
+    "{\"ip\":\"198.51.100.233\",\"timestamp\":\"2026-11-16T19:10:00Z\",\"organization\":\"Global Mobile Tel\",\"as\":{\"number\":64518,\"organization\":\"Global Mobile Tel\"},\"location\":{\"country\":\"GB\",\"city\":\"London\"},\"infrastructure\":\"MOBILE\",\"risks\":[\"CALLBACK_PROXY\"],\"tunnels\":[{\"operator\":\"OXYLABS_MOBILE\",\"type\":\"PROXY\",\"anonymous\":true}],\"client\":{\"behaviors\":[\"SCRAPER\"],\"count\":5,\"types\":[\"DESKTOP\"]}}",
+    "{\"ip\":\"203.0.113.241\",\"timestamp\":\"2026-11-16T19:15:00Z\",\"organization\":\"Apex VPS Networks\",\"as\":{\"number\":64519,\"organization\":\"Apex VPS Networks\"},\"location\":{\"country\":\"SG\",\"city\":\"Singapore\"},\"infrastructure\":\"DATACENTER\",\"risks\":[\"TUNNEL\",\"MALWARE_INFRA\"],\"tunnels\":[{\"operator\":\"WIREGUARD_ANON\",\"type\":\"VPN\",\"anonymous\":true}],\"client\":{\"behaviors\":[\"SCANNER\"],\"count\":19,\"types\":[\"DESKTOP\"]}}",
+    "{\"ip\":\"198.51.100.248\",\"timestamp\":\"2026-11-16T19:20:00Z\",\"organization\":\"Home Fiber Telecom\",\"as\":{\"number\":64520,\"organization\":\"Home Fiber Telecom\"},\"location\":{\"country\":\"BR\",\"city\":\"Sao Paulo\"},\"infrastructure\":\"RESIDENTIAL\",\"risks\":[\"CALLBACK_PROXY\"],\"tunnels\":[{\"operator\":\"IPROYAL_PAWNS\",\"type\":\"PROXY\",\"anonymous\":true}],\"client\":{\"behaviors\":[\"AD_FRAUD\"],\"count\":3,\"types\":[\"DESKTOP\"]}}"
+  ]
+}

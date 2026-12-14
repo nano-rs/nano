@@ -91,6 +91,7 @@ export function useMitreData() {
     data: query.data ?? null,
     loading: authLoading || (isAuthenticated && query.isPending),
     error: errorMessage(query.error),
+    refetch: query.refetch,
   };
 }
 
@@ -111,7 +112,11 @@ export function techniquesToOptions(techniques: MitreTechnique[]) {
   }));
 }
 
-export function useMitreCoverage(filters: CoverageFilters) {
+/**
+ * `skip` holds the read for a role that cannot make it (needs `mitre:view`
+ * AND `detections:view` server-side), so Home never fires a guaranteed 403.
+ */
+export function useMitreCoverage(filters: CoverageFilters, options?: { skip?: boolean }) {
   const { user, isAuthenticated, isLoading: authLoading } = useAuth();
   const authScope = mitreAuthScope(user?.id, getAccessToken());
   const severities = normalizeMitreFilter(filters.severity);
@@ -131,7 +136,7 @@ export function useMitreCoverage(filters: CoverageFilters) {
         { signal },
       );
     },
-    enabled: isAuthenticated && !authLoading,
+    enabled: isAuthenticated && !authLoading && !options?.skip,
     // NAN-5717: coverage follows rule promote / demote / pause, which happen
     // on other pages that do not invalidate this query. Refetch on every mount
     // instead of serving the 1-minute global staleTime (the response is also
@@ -142,8 +147,9 @@ export function useMitreCoverage(filters: CoverageFilters) {
 
   return {
     data: query.data ?? null,
-    loading: authLoading || (isAuthenticated && query.isPending),
+    loading: !options?.skip && (authLoading || (isAuthenticated && query.isPending)),
     error: errorMessage(query.error),
+    refetch: query.refetch,
   };
 }
 

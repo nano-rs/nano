@@ -1,0 +1,23 @@
+{
+  "id": "f5_bigip_afm_syslog",
+  "category": "proxies_waf_sase",
+  "vendor": "F5 BIG-IP AFM",
+  "description": "Enterprise proxies waf sase telemetry (KV) for F5 BIG-IP AFM [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 f5-afm-01.corp.example.com tmm[1234]: date_time=\"2026-11-28 14:22:01\" action=\"Accept\" hostname=\"f5-afm-01.corp.example.com\" bigip_mgmt_ip=\"10.20.0.10\" context_type=\"Virtual Server\" context_name=\"/Common/vs_https\" src_ip=\"203.0.113.44\" src_port=\"54321\" dest_ip=\"198.51.100.10\" dest_port=\"443\" ip_protocol=\"TCP\" acl_policy_type=\"Enforced\" acl_policy_name=\"/Common/dmz_fw_policy\" acl_rule_name=\"allow_https\" drop_reason=\"\" vlan=\"/Common/external\"",
+    "<132>Nov 28 14:22:05 f5-afm-01.corp.example.com tmm[1234]: date_time=\"2026-11-28 14:22:05\" action=\"Drop\" hostname=\"f5-afm-01.corp.example.com\" bigip_mgmt_ip=\"10.20.0.10\" context_type=\"Global\" context_name=\"Global\" src_ip=\"203.0.113.77\" src_port=\"44100\" dest_ip=\"198.51.100.10\" dest_port=\"22\" ip_protocol=\"TCP\" acl_policy_type=\"Enforced\" acl_policy_name=\"/Common/global_fw_policy\" acl_rule_name=\"deny_inbound_ssh\" drop_reason=\"Policy\" vlan=\"/Common/external\"",
+    "<134>Nov 28 14:22:10 f5-afm-01.corp.example.com tmm[1234]: date_time=\"2026-11-28 14:22:10\" action=\"Accept\" hostname=\"f5-afm-01.corp.example.com\" bigip_mgmt_ip=\"10.20.0.10\" context_type=\"Virtual Server\" context_name=\"/Common/vs_dns\" src_ip=\"10.20.1.18\" src_port=\"53011\" dest_ip=\"198.51.100.53\" dest_port=\"53\" ip_protocol=\"UDP\" acl_policy_type=\"Enforced\" acl_policy_name=\"/Common/dns_fw_policy\" acl_rule_name=\"allow_dns\" drop_reason=\"\" vlan=\"/Common/internal\"",
+    "<132>Nov 28 14:22:15 f5-afm-01.corp.example.com tmm[1234]: date_time=\"2026-11-28 14:22:15\" action=\"Reject\" hostname=\"f5-afm-01.corp.example.com\" bigip_mgmt_ip=\"10.20.0.10\" context_type=\"Route Domain\" context_name=\"/Common/0\" src_ip=\"10.20.5.33\" src_port=\"49880\" dest_ip=\"10.20.9.5\" dest_port=\"445\" ip_protocol=\"TCP\" acl_policy_type=\"Enforced\" acl_policy_name=\"/Common/internal_fw_policy\" acl_rule_name=\"block_lateral_smb\" drop_reason=\"Policy\" vlan=\"/Common/internal\"",
+    "<132>Nov 28 14:22:20 f5-afm-02.corp.example.com tmm[1235]: date_time=\"2026-11-28 14:22:20\" action=\"Drop\" hostname=\"f5-afm-02.corp.example.com\" bigip_mgmt_ip=\"10.20.0.11\" context_type=\"Virtual Server\" context_name=\"/Common/vs_https\" src_ip=\"192.0.2.88\" src_port=\"60112\" dest_ip=\"198.51.100.12\" dest_port=\"443\" ip_protocol=\"TCP\" acl_policy_type=\"DoS\" acl_policy_name=\"/Common/dos_profile\" acl_rule_name=\"tcp_syn_flood\" drop_reason=\"DoS\" vlan=\"/Common/external\"",
+    "<134>Nov 28 14:22:25 f5-afm-02.corp.example.com tmm[1235]: date_time=\"2026-11-28 14:22:25\" action=\"Accept\" hostname=\"f5-afm-02.corp.example.com\" bigip_mgmt_ip=\"10.20.0.11\" context_type=\"Virtual Server\" context_name=\"/Common/vs_api\" src_ip=\"10.20.1.25\" src_port=\"55210\" dest_ip=\"198.51.100.88\" dest_port=\"8443\" ip_protocol=\"TCP\" acl_policy_type=\"Enforced\" acl_policy_name=\"/Common/api_fw_policy\" acl_rule_name=\"allow_api\" drop_reason=\"\" vlan=\"/Common/internal\"",
+    "<132>Nov 28 14:22:30 f5-afm-01.corp.example.com tmm[1234]: date_time=\"2026-11-28 14:22:30\" action=\"Drop\" hostname=\"f5-afm-01.corp.example.com\" bigip_mgmt_ip=\"10.20.0.10\" context_type=\"Global\" context_name=\"Global\" src_ip=\"203.0.113.199\" src_port=\"33445\" dest_ip=\"198.51.100.10\" dest_port=\"161\" ip_protocol=\"UDP\" acl_policy_type=\"Enforced\" acl_policy_name=\"/Common/global_fw_policy\" acl_rule_name=\"deny_snmp_ext\" drop_reason=\"Policy\" vlan=\"/Common/external\""
+  ]
+}

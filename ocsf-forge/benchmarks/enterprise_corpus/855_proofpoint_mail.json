@@ -1,0 +1,25 @@
+{
+  "id": "proofpoint_mail",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Proofpoint Tap Alerts",
+  "description": "Google SecOps [PROOFPOINT_MAIL] (SYSLOG+KV, JSON, SYSLOG+JSON) — Proofpoint TAP Alerts JSON blocked/delivered message and click events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventType\":\"messagesBlocked\",\"GUID\":\"pp-guid-9001\",\"QID\":\"q-44101\",\"messageTime\":\"2026-11-15T10:10:00.125Z\",\"sender\":\"partner@vendor-co.example\",\"senderIP\":\"203.0.113.10\",\"recipient\":[\"alice@corp.example\"],\"subject\":\"Q4 Financial Review\",\"spamScore\":85,\"phishScore\":95,\"impostorScore\":90,\"malwareScore\":0,\"threatsInfoMap\":[{\"classification\":\"phish\",\"threat\":\"https://verify-login.example/auth\",\"threatStatus\":\"active\"}],\"completelyRewritten\":true}",
+    "{\"eventType\":\"messagesDelivered\",\"GUID\":\"pp-guid-9002\",\"QID\":\"q-44102\",\"messageTime\":\"2026-11-15T10:13:00.125Z\",\"sender\":\"ceo-urgent@spoof-mail.example\",\"senderIP\":\"203.0.113.24\",\"recipient\":[\"bob@corp.example\"],\"subject\":\"Urgent Wire Transfer Request\",\"spamScore\":12,\"phishScore\":70,\"impostorScore\":0,\"malwareScore\":0,\"threatsInfoMap\":[{\"classification\":\"phish\",\"threat\":\"https://doc-share.example/view\",\"threatStatus\":\"active\"}],\"completelyRewritten\":true}",
+    "{\"eventType\":\"clicksBlocked\",\"GUID\":\"pp-guid-9003\",\"QID\":\"q-44103\",\"messageTime\":\"2026-11-15T10:16:00.125Z\",\"sender\":\"billing@invoice-portal.example\",\"senderIP\":\"203.0.113.38\",\"recipient\":[\"carol@corp.example\"],\"subject\":\"Invoice #44210 Overdue\",\"spamScore\":0,\"phishScore\":92,\"impostorScore\":0,\"malwareScore\":0,\"threatsInfoMap\":[{\"classification\":\"phish\",\"threat\":\"https://payroll-update.example/login\",\"threatStatus\":\"active\"}],\"completelyRewritten\":true}",
+    "{\"eventType\":\"clicksPermitted\",\"GUID\":\"pp-guid-9004\",\"QID\":\"q-44104\",\"messageTime\":\"2026-11-15T10:19:00.125Z\",\"sender\":\"hr-alerts@benefits-hub.example\",\"senderIP\":\"203.0.113.52\",\"recipient\":[\"dave@corp.example\"],\"subject\":\"Updated Benefits Enrollment\",\"spamScore\":0,\"phishScore\":65,\"impostorScore\":0,\"malwareScore\":0,\"threatsInfoMap\":[{\"classification\":\"spam\",\"threat\":\"https://promo-tracker.example/click\",\"threatStatus\":\"active\"}],\"completelyRewritten\":true}",
+    "{\"eventType\":\"messagesBlocked\",\"GUID\":\"pp-guid-9005\",\"QID\":\"q-44105\",\"messageTime\":\"2026-11-15T10:22:00.125Z\",\"sender\":\"pm@client-org.example\",\"senderIP\":\"192.0.2.15\",\"recipient\":[\"eve@corp.example\"],\"subject\":\"Project Roadmap Sync\",\"spamScore\":40,\"phishScore\":20,\"impostorScore\":0,\"malwareScore\":100,\"threatsInfoMap\":[{\"classification\":\"malware\",\"threat\":\"invoice_q4.zip\",\"threatStatus\":\"active\"}],\"completelyRewritten\":true}",
+    "{\"eventType\":\"messagesBlocked\",\"GUID\":\"pp-guid-9006\",\"QID\":\"q-44106\",\"messageTime\":\"2026-11-15T10:25:00.125Z\",\"sender\":\"updates@saas-notify.example\",\"senderIP\":\"192.0.2.44\",\"recipient\":[\"frank@corp.example\"],\"subject\":\"Security Patch Notice\",\"spamScore\":50,\"phishScore\":88,\"impostorScore\":95,\"malwareScore\":0,\"threatsInfoMap\":[{\"classification\":\"impostor\",\"threat\":\"ceo-urgent@spoof-mail.example\",\"threatStatus\":\"active\"}],\"completelyRewritten\":true}",
+    "{\"eventType\":\"messagesDelivered\",\"GUID\":\"pp-guid-9007\",\"QID\":\"q-44107\",\"messageTime\":\"2026-11-15T10:28:00.125Z\",\"sender\":\"counsel@law-firm.example\",\"senderIP\":\"198.51.100.88\",\"recipient\":[\"grace@corp.example\"],\"subject\":\"Signed Vendor NDA\",\"spamScore\":5,\"phishScore\":10,\"impostorScore\":0,\"malwareScore\":0,\"threatsInfoMap\":[{\"classification\":\"toadz\",\"threat\":\"https://remote-help.example/dl\",\"threatStatus\":\"active\"}],\"completelyRewritten\":true}"
+  ]
+}

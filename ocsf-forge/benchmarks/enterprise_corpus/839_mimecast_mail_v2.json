@@ -1,0 +1,25 @@
+{
+  "id": "mimecast_mail_v2",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Mimecast Mail V2",
+  "description": "Google SecOps [MIMECAST_MAIL_V2] (SYSLOG + JSON) — Mimecast Mail V2 syslog-wrapped JSON receipt, processing, and protection events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:45:00 mimecast-v2.corp.internal mimecast: {\"processingId\":\"mc2-proc-1001\",\"aggregateId\":\"agg-1001\",\"timestamp\":1794735900000,\"accountId\":\"C100A1\",\"type\":\"receipt\",\"direction\":\"inbound\",\"senderEnvelope\":\"partner@vendor-co.example\",\"recipients\":\"alice@corp.example\",\"senderIp\":\"203.0.113.10\",\"subject\":\"Q4 Financial Review\",\"action\":\"Allow\",\"tlsVersion\":\"TLSv1.3\",\"spamScore\":1}",
+    "<134>Nov 15 09:48:00 mimecast-v2.corp.internal mimecast: {\"processingId\":\"mc2-proc-1002\",\"aggregateId\":\"agg-1002\",\"timestamp\":1794736080000,\"accountId\":\"C100A1\",\"type\":\"process\",\"direction\":\"inbound\",\"senderEnvelope\":\"ceo-urgent@spoof-mail.example\",\"recipients\":\"bob@corp.example\",\"senderIp\":\"203.0.113.24\",\"subject\":\"Urgent Wire Transfer Request\",\"action\":\"Hold\",\"tlsVersion\":\"TLSv1.3\",\"spamScore\":82}",
+    "<134>Nov 15 09:51:00 mimecast-v2.corp.internal mimecast: {\"processingId\":\"mc2-proc-1003\",\"aggregateId\":\"agg-1003\",\"timestamp\":1794736260000,\"accountId\":\"C100A1\",\"type\":\"delivery\",\"direction\":\"outbound\",\"senderEnvelope\":\"billing@invoice-portal.example\",\"recipients\":\"carol@corp.example\",\"senderIp\":\"203.0.113.38\",\"subject\":\"Invoice #44210 Overdue\",\"action\":\"Allow\",\"tlsVersion\":\"TLSv1.3\",\"spamScore\":0}",
+    "<134>Nov 15 09:54:00 mimecast-v2.corp.internal mimecast: {\"processingId\":\"mc2-proc-1004\",\"aggregateId\":\"agg-1004\",\"timestamp\":1794736440000,\"accountId\":\"C100A1\",\"type\":\"receipt\",\"direction\":\"inbound\",\"senderEnvelope\":\"hr-alerts@benefits-hub.example\",\"recipients\":\"dave@corp.example\",\"senderIp\":\"203.0.113.52\",\"subject\":\"Updated Benefits Enrollment\",\"action\":\"Reject\",\"tlsVersion\":\"TLSv1.3\",\"spamScore\":95}",
+    "<134>Nov 15 09:57:00 mimecast-v2.corp.internal mimecast: {\"processingId\":\"mc2-proc-1005\",\"aggregateId\":\"agg-1005\",\"timestamp\":1794736620000,\"accountId\":\"C100A1\",\"type\":\"av\",\"direction\":\"inbound\",\"senderEnvelope\":\"pm@client-org.example\",\"recipients\":\"eve@corp.example\",\"senderIp\":\"192.0.2.15\",\"subject\":\"Project Roadmap Sync\",\"action\":\"Block\",\"tlsVersion\":\"TLSv1.3\",\"spamScore\":99}",
+    "<134>Nov 15 10:00:00 mimecast-v2.corp.internal mimecast: {\"processingId\":\"mc2-proc-1006\",\"aggregateId\":\"agg-1006\",\"timestamp\":1794736800000,\"accountId\":\"C100A1\",\"type\":\"ttp_url\",\"direction\":\"inbound\",\"senderEnvelope\":\"updates@saas-notify.example\",\"recipients\":\"frank@corp.example\",\"senderIp\":\"192.0.2.44\",\"subject\":\"Security Patch Notice\",\"action\":\"Block\",\"tlsVersion\":\"TLSv1.3\",\"spamScore\":88}",
+    "<134>Nov 15 10:03:00 mimecast-v2.corp.internal mimecast: {\"processingId\":\"mc2-proc-1007\",\"aggregateId\":\"agg-1007\",\"timestamp\":1794736980000,\"accountId\":\"C100A1\",\"type\":\"delivery\",\"direction\":\"inbound\",\"senderEnvelope\":\"counsel@law-firm.example\",\"recipients\":\"grace@corp.example\",\"senderIp\":\"198.51.100.88\",\"subject\":\"Signed Vendor NDA\",\"action\":\"Allow\",\"tlsVersion\":\"TLSv1.3\",\"spamScore\":2}"
+  ]
+}

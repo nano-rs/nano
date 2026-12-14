@@ -1,0 +1,24 @@
+{
+  "id": "cybergatekeeper_nac",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Cybergatekeeper NAC",
+  "description": "Google SecOps [CYBERGATEKEEPER_NAC] (SYSLOG + KV) — Cybergatekeeper NAC 802.1X and posture enforcement syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 14:55:01 cgk-nac01.corp.internal cgk_nac: time=\"2026-11-15T14:55:01Z\" action=\"ALLOW\" src_ip=\"10.28.1.19\" mac=\"00:50:56:ee:11:01\" switch_ip=\"10.28.0.2\" port=\"Gi1/0/14\" vlan=\"280\" user=\"kpatel\" posture=\"COMPLIANT\" reason=\"802.1X EAP-TLS verified\"",
+    "<134>Nov 15 14:55:29 cgk-nac01.corp.internal cgk_nac: time=\"2026-11-15T14:55:29Z\" action=\"QUARANTINE\" src_ip=\"10.28.99.12\" mac=\"00:50:56:ee:11:02\" switch_ip=\"10.28.0.2\" port=\"Gi1/0/18\" vlan=\"999\" user=\"rjohnson\" posture=\"NON_COMPLIANT\" reason=\"Antivirus definition outdated\"",
+    "<134>Nov 15 14:56:14 cgk-nac01.corp.internal cgk_nac: time=\"2026-11-15T14:56:14Z\" action=\"DENY\" src_ip=\"10.28.1.99\" mac=\"de:ad:be:ef:11:09\" switch_ip=\"10.28.0.3\" port=\"Gi1/0/22\" vlan=\"999\" user=\"unknown\" posture=\"UNREGISTERED\" reason=\"MAC address not in asset registry\"",
+    "<134>Nov 15 14:56:48 cgk-nac01.corp.internal cgk_nac: time=\"2026-11-15T14:56:48Z\" action=\"ALLOW\" src_ip=\"10.28.2.24\" mac=\"00:50:56:ee:11:04\" switch_ip=\"10.28.0.3\" port=\"Gi1/0/8\" vlan=\"280\" user=\"alvarez\" posture=\"COMPLIANT\" reason=\"802.1X machine certificate valid\"",
+    "<134>Nov 15 14:57:22 cgk-nac01.corp.internal cgk_nac: time=\"2026-11-15T14:57:22Z\" action=\"ALLOW\" src_ip=\"10.28.3.15\" mac=\"00:50:56:ee:11:05\" switch_ip=\"10.28.0.4\" port=\"Gi2/0/1\" vlan=\"285\" user=\"printer_svc\" posture=\"MAB_APPROVED\" reason=\"Printer MAB profile matched\"",
+    "<134>Nov 15 14:58:08 cgk-nac01.corp.internal cgk_nac: time=\"2026-11-15T14:58:08Z\" action=\"ISOLATE\" src_ip=\"10.28.1.44\" mac=\"00:50:56:ee:11:06\" switch_ip=\"10.28.0.2\" port=\"Gi1/0/5\" vlan=\"999\" user=\"mchen\" posture=\"COMPROMISED\" reason=\"EDR high-risk posture flag\"",
+    "<134>Nov 15 14:58:45 cgk-nac01.corp.internal cgk_nac: time=\"2026-11-15T14:58:45Z\" action=\"ALLOW\" src_ip=\"10.28.1.51\" mac=\"00:50:56:ee:11:07\" switch_ip=\"10.28.0.4\" port=\"Gi2/0/12\" vlan=\"280\" user=\"lpatel\" posture=\"COMPLIANT\" reason=\"802.1X EAP-TLS verified\""
+  ]
+}

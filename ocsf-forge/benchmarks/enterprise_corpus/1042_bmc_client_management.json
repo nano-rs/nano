@@ -1,0 +1,25 @@
+{
+  "id": "bmc_client_management",
+  "category": "gsec_w9_security_infra",
+  "vendor": "BMC Client Management",
+  "description": "Google SecOps [BMC_CLIENT_MANAGEMENT] (SYSLOG) — BMC Client Management endpoint patch and compliance syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    5004,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 16:00:05 bcm01.corp.internal bmc-cm: 2026-11-15T16:00:05Z Severity=INFO Module=PatchManagement Admin=a.morgan Device=wkstn-hr-021.corp.internal IP=10.12.4.28 Action=PATCH_INSTALLED Package=\"KB5044285\" Status=SUCCESS",
+    "<134>Nov 16 16:14:18 bcm01.corp.internal bmc-cm: 2026-11-16T16:14:18Z Severity=INFO Module=SoftwareDistribution Admin=b.patel Device=wkstn-fin-014.corp.internal IP=10.15.8.21 Action=PACKAGE_DEPLOYED Package=\"Chrome_130_Enterprise\" Status=SUCCESS",
+    "<134>Nov 17 16:28:31 bcm01.corp.internal bmc-cm: 2026-11-17T16:28:31Z Severity=WARN Module=Compliance Admin=c.rivera Device=wkstn-eng-088.corp.internal IP=10.18.2.44 Action=COMPLIANCE_FAIL Package=\"BitLocker_Check\" Status=FAILED",
+    "<134>Nov 18 16:42:44 bcm01.corp.internal bmc-cm: 2026-11-18T16:42:44Z Severity=INFO Module=RemoteControl Admin=d.kim Device=wkstn-ops-009.corp.internal IP=10.22.5.14 Action=REMOTE_SESSION_START Package=\"HelpdeskSession\" Status=SUCCESS",
+    "<134>Nov 19 16:56:57 bcm01.corp.internal bmc-cm: 2026-11-19T16:56:57Z Severity=INFO Module=Authentication Admin=e.vance Device=bcm01.corp.internal IP=10.28.4.19 Action=CONSOLE_LOGIN Package=\"BCM_Console\" Status=SUCCESS",
+    "<134>Nov 15 16:11:11 bcm01.corp.internal bmc-cm: 2026-11-15T16:11:11Z Severity=WARN Module=PatchManagement Admin=f.okonkwo Device=srv-app-04.corp.internal IP=10.30.1.22 Action=PATCH_FAILED Package=\"KB5044310\" Status=FAILURE",
+    "<134>Nov 16 16:25:24 bcm01.corp.internal bmc-cm: 2026-11-16T16:25:24Z Severity=INFO Module=Inventory Admin=g.chen Device=wkstn-exec-002.corp.internal IP=10.34.2.55 Action=INVENTORY_UPDATED Package=\"HardwareScan\" Status=SUCCESS"
+  ]
+}

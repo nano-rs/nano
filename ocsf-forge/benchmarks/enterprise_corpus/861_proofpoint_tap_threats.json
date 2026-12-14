@@ -1,0 +1,23 @@
+{
+  "id": "proofpoint_tap_threats",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Proofpoint Tap Threats",
+  "description": "Google SecOps [PROOFPOINT_TAP_THREATS] (JSON) — Proofpoint TAP Threat Summary API JSON active campaign and indicator telemetry",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4011
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"id\":\"thr-55001\",\"type\":\"url\",\"category\":\"phish\",\"status\":\"active\",\"severity\":\"high\",\"firstSeen\":\"2026-11-15T11:05:00Z\",\"lastSeen\":\"2026-11-15T11:10:00Z\",\"threat\":\"https://secure-doc-share.example/view\",\"targetedUsers\":[\"alice@corp.example\"],\"campaign\":\"Phishing Campaign Wave 1\",\"attackIndex\":88}",
+    "{\"id\":\"thr-55002\",\"type\":\"attachment\",\"category\":\"malware\",\"status\":\"active\",\"severity\":\"critical\",\"firstSeen\":\"2026-11-15T11:08:00Z\",\"lastSeen\":\"2026-11-15T11:13:00Z\",\"threat\":\"payment_schedule.zip\",\"targetedUsers\":[\"bob@corp.example\"],\"campaign\":\"Phishing Campaign Wave 2\",\"attackIndex\":96}",
+    "{\"id\":\"thr-55003\",\"type\":\"url\",\"category\":\"phish\",\"status\":\"cleared\",\"severity\":\"medium\",\"firstSeen\":\"2026-11-15T11:11:00Z\",\"lastSeen\":\"2026-11-15T11:16:00Z\",\"threat\":\"https://invoice-review.example/pay\",\"targetedUsers\":[\"carol@corp.example\"],\"campaign\":\"Phishing Campaign Wave 3\",\"attackIndex\":72}",
+    "{\"id\":\"thr-55004\",\"type\":\"messageText\",\"category\":\"impostor\",\"status\":\"active\",\"severity\":\"high\",\"firstSeen\":\"2026-11-15T11:14:00Z\",\"lastSeen\":\"2026-11-15T11:19:00Z\",\"threat\":\"Executive wire impersonation\",\"targetedUsers\":[\"dave@corp.example\"],\"campaign\":\"Phishing Campaign Wave 4\",\"attackIndex\":84}",
+    "{\"id\":\"thr-55005\",\"type\":\"url\",\"category\":\"phish\",\"status\":\"active\",\"severity\":\"high\",\"firstSeen\":\"2026-11-15T11:17:00Z\",\"lastSeen\":\"2026-11-15T11:22:00Z\",\"threat\":\"https://sso-verify.example/login\",\"targetedUsers\":[\"eve@corp.example\"],\"campaign\":\"Phishing Campaign Wave 5\",\"attackIndex\":91}",
+    "{\"id\":\"thr-55006\",\"type\":\"attachment\",\"category\":\"malware\",\"status\":\"active\",\"severity\":\"high\",\"firstSeen\":\"2026-11-15T11:20:00Z\",\"lastSeen\":\"2026-11-15T11:25:00Z\",\"threat\":\"shipping_label.iso\",\"targetedUsers\":[\"frank@corp.example\"],\"campaign\":\"Phishing Campaign Wave 6\",\"attackIndex\":93}",
+    "{\"id\":\"thr-55007\",\"type\":\"url\",\"category\":\"spam\",\"status\":\"cleared\",\"severity\":\"low\",\"firstSeen\":\"2026-11-15T11:23:00Z\",\"lastSeen\":\"2026-11-15T11:28:00Z\",\"threat\":\"https://promo-offer.example/deal\",\"targetedUsers\":[\"grace@corp.example\"],\"campaign\":\"Phishing Campaign Wave 7\",\"attackIndex\":35}"
+  ]
+}

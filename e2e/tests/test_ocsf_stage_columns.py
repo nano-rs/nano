@@ -32,6 +32,8 @@ from nano_e2e.client import Nano, time_range
 from nano_e2e.stack import Stack
 from nano_e2e.waits import eventually
 
+pytestmark = pytest.mark.clickhouse_only("seeds ClickHouse ocsf_logs_raw and tests ClickHouse stage SQL")
+
 SRC_IPS = ["10.56.34.1", "10.56.34.2", "10.56.34.3"]
 DST_PORTS = [22, 80, 443, 3389]
 

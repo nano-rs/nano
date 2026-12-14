@@ -1,0 +1,23 @@
+{
+  "id": "cisco_umbrella_firewall_csv",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Cisco Umbrella Firewall",
+  "description": "Enterprise network firewall sase routing telemetry (TSV/CSV/Pipe/ELFF) for Cisco Umbrella Firewall [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "\"Timestamp\",\"Origin ID\",\"Identities\",\"Identity Types\",\"Direction\",\"IP Protocol\",\"Packet Size\",\"Source IP\",\"Source Port\",\"Destination IP\",\"Destination Port\",\"Data Center\",\"Rule ID\",\"Verdict\",\"Action\"",
+    "\"2026-11-28 14:22:01\",\"orig-1001\",\"HQ-Tunnel-01\",\"Network Tunnel\",\"outbound\",\"TCP\",\"1420\",\"10.20.1.15\",\"51422\",\"198.51.100.44\",\"443\",\"us-east-iad\",\"101\",\"ALLOWED\",\"ALLOW\"",
+    "\"2026-11-28 14:22:05\",\"orig-1001\",\"HQ-Tunnel-01\",\"Network Tunnel\",\"outbound\",\"TCP\",\"60\",\"10.20.5.33\",\"50100\",\"203.0.113.199\",\"8080\",\"us-east-iad\",\"205\",\"BLOCKED\",\"BLOCK\"",
+    "\"2026-11-28 14:22:10\",\"orig-1002\",\"Branch-SFO-01\",\"Network Tunnel\",\"outbound\",\"UDP\",\"96\",\"10.20.1.18\",\"53011\",\"192.0.2.53\",\"53\",\"us-west-sjc\",\"102\",\"ALLOWED\",\"ALLOW\"",
+    "\"2026-11-28 14:22:15\",\"orig-1002\",\"Branch-SFO-01\",\"Network Tunnel\",\"outbound\",\"TCP\",\"60\",\"10.20.5.33\",\"49880\",\"203.0.113.91\",\"4444\",\"us-west-sjc\",\"210\",\"BLOCKED\",\"BLOCK\"",
+    "\"2026-11-28 14:22:20\",\"orig-1003\",\"Branch-LON-01\",\"Network Tunnel\",\"outbound\",\"TCP\",\"4096\",\"10.20.3.12\",\"47210\",\"198.51.100.55\",\"443\",\"eu-west-lhr\",\"101\",\"ALLOWED\",\"ALLOW\"",
+    "\"2026-11-28 14:22:25\",\"orig-1001\",\"HQ-Tunnel-01\",\"Network Tunnel\",\"outbound\",\"ICMP\",\"84\",\"10.20.1.25\",\"0\",\"198.51.100.1\",\"0\",\"us-east-iad\",\"104\",\"ALLOWED\",\"ALLOW\""
+  ]
+}

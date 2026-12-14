@@ -1,0 +1,22 @@
+{
+  "id": "databricks_audit_json",
+  "category": "databases_storage_mainframe_ot",
+  "vendor": "Databricks Audit JSON",
+  "description": "Enterprise databases storage mainframe ot telemetry (JSON) for Databricks Audit JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"version\":\"2.0\",\"timestamp\":1795875721120,\"workspaceId\":8844123456789,\"sourceIPAddress\":\"203.0.113.10\",\"userAgent\":\"Mozilla/5.0\",\"sessionId\":\"dbx-s-001\",\"userIdentity\":{\"email\":\"alice@corp.example.com\"},\"serviceName\":\"unityCatalog\",\"actionName\":\"getTable\",\"requestId\":\"req-0001\",\"requestParams\":{\"full_name_arg\":\"prod_catalog.finance.ledger\"},\"response\":{\"statusCode\":200}}",
+    "{\"version\":\"2.0\",\"timestamp\":1795875725230,\"workspaceId\":8844123456789,\"sourceIPAddress\":\"203.0.113.77\",\"userAgent\":\"databricks-cli/0.228.0\",\"sessionId\":\"dbx-s-002\",\"userIdentity\":{\"email\":\"eve@corp.example.com\"},\"serviceName\":\"secrets\",\"actionName\":\"getSecret\",\"requestId\":\"req-0002\",\"requestParams\":{\"scope\":\"prod-db\",\"key\":\"master-password\"},\"response\":{\"statusCode\":403,\"errorMessage\":\"PERMISSION_DENIED\"}}",
+    "{\"version\":\"2.0\",\"timestamp\":1795875730340,\"workspaceId\":8844123456789,\"sourceIPAddress\":\"10.20.1.18\",\"userAgent\":\"Terraform/1.9.8\",\"sessionId\":\"dbx-s-003\",\"userIdentity\":{\"email\":\"charlie@corp.example.com\"},\"serviceName\":\"clusters\",\"actionName\":\"create\",\"requestId\":\"req-0003\",\"requestParams\":{\"cluster_name\":\"ml-gpu-prod-01\",\"node_type_id\":\"g5.xlarge\"},\"response\":{\"statusCode\":200}}",
+    "{\"version\":\"2.0\",\"timestamp\":1795875735450,\"workspaceId\":8844123456789,\"sourceIPAddress\":\"10.20.0.5\",\"userAgent\":\"Mozilla/5.0\",\"sessionId\":\"dbx-s-004\",\"userIdentity\":{\"email\":\"secadmin@corp.example.com\"},\"serviceName\":\"unityCatalog\",\"actionName\":\"updatePermissions\",\"requestId\":\"req-0004\",\"requestParams\":{\"securable_type\":\"CATALOG\",\"securable_full_name\":\"prod_catalog\",\"changes\":\"GRANT SELECT TO analysts\"},\"response\":{\"statusCode\":200}}",
+    "{\"version\":\"2.0\",\"timestamp\":1795875740560,\"workspaceId\":8844123456789,\"sourceIPAddress\":\"203.0.113.120\",\"userAgent\":\"databricks-sdk-py/0.34.0\",\"sessionId\":\"dbx-s-005\",\"userIdentity\":{\"email\":\"frank@corp.example.com\"},\"serviceName\":\"tokens\",\"actionName\":\"generateDbToken\",\"requestId\":\"req-0005\",\"requestParams\":{\"comment\":\"ci-pipeline\",\"lifetimeSeconds\":86400},\"response\":{\"statusCode\":200}}",
+    "{\"version\":\"2.0\",\"timestamp\":1795875745670,\"workspaceId\":8844123456789,\"sourceIPAddress\":\"10.20.3.15\",\"userAgent\":\"Spark-SQL/3.5\",\"sessionId\":\"dbx-s-006\",\"userIdentity\":{\"email\":\"svc_etl@corp.example.com\"},\"serviceName\":\"jobs\",\"actionName\":\"runTriggered\",\"requestId\":\"req-0006\",\"requestParams\":{\"jobId\":\"44120\",\"runName\":\"nightly-siem-rollup\"},\"response\":{\"statusCode\":200}}"
+  ]
+}

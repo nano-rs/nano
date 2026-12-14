@@ -98,6 +98,10 @@ const SHIPPED: &[(SecretKind, &str)] = &[
         SecretKind::Jwt,
         "dev-e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8",
     ),
+    (
+        SecretKind::Jwt,
+        "dev_jwt_secret_change_me_at_least_32_bytes",
+    ),
     // Encryption: the built-in dev key, old placeholders and the concrete
     // example key `.env.example` shipped until v2.0.1.
     (SecretKind::EncryptionKey, "nanosiem-default-key-32bytes!!"),
@@ -107,14 +111,20 @@ const SHIPPED: &[(SecretKind, &str)] = &[
         SecretKind::EncryptionKey,
         "29131984fc00b782da58a3dfed607c3394506e9d11d01264719d91ec2fa8f7fd",
     ),
+    (
+        SecretKind::EncryptionKey,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ),
     // Vector install token: dev compose, the retired deploy CLI, docs.
     (SecretKind::VectorInstallToken, "nanosiem-default-token"),
     (SecretKind::VectorInstallToken, "your-secret-token"),
-    // Database passwords: dev compose defaults, .env.example, docs.
+    // Database / object-store passwords: dev compose defaults, .env.example, docs.
     (SecretKind::DbPassword, "nanosiem"),
     (SecretKind::DbPassword, "nanosiem_admin_secret"),
+    (SecretKind::DbPassword, "nanosiem_dev_change_me"),
     (SecretKind::DbPassword, "nanosiem_vector_secret"),
     (SecretKind::DbPassword, "nanosiem_ingest"),
+    (SecretKind::DbPassword, "rustfsadmin_change_me"),
     (SecretKind::DbPassword, "your_password"),
     (SecretKind::DbPassword, "postgres"),
 ];
@@ -219,6 +229,38 @@ mod tests {
         ] {
             assert!(is_known_public(kind, "CHANGE_ME_GENERATED"), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn nanostore_shipped_placeholders_are_rejected() {
+        // NAN-6034 (P0-6): regression guard for the four placeholder literals
+        // previously shipped in nanostore Compose/Helm files.
+        assert!(is_known_public(
+            SecretKind::Jwt,
+            "dev_jwt_secret_change_me_at_least_32_bytes"
+        ));
+        assert!(is_known_public(
+            SecretKind::EncryptionKey,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        assert!(is_known_public(
+            SecretKind::DbPassword,
+            "nanosiem_dev_change_me"
+        ));
+        assert!(is_known_public(
+            SecretKind::DbPassword,
+            "rustfsadmin_change_me"
+        ));
+        // End-to-end verification that runtime validators refuse the JWT and
+        // encryption-key literals at boot.
+        assert!(crate::auth::token::validate_jwt_secret(
+            "dev_jwt_secret_change_me_at_least_32_bytes"
+        )
+        .is_err());
+        assert!(crate::crypto::EncryptionService::from_config(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+        .is_err());
     }
 
     #[test]

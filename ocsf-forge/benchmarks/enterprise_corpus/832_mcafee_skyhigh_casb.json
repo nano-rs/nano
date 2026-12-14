@@ -1,0 +1,25 @@
+{
+  "id": "mcafee_skyhigh_casb",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "McAfee Skyhigh CASB",
+  "description": "Google SecOps [MCAFEE_SKYHIGH_CASB] (SYSLOG + KV, SYSLOG + CSV) — McAfee Skyhigh CASB syslog KV cloud app DLP and governance events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6006,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:32:00 skyhigh-gw.corp.internal SkyhighCASB: eventTime=\"2026-11-15T09:32:00Z\" serviceName=\"Microsoft OneDrive\" user=\"alice@corp.example\" srcIp=\"198.51.100.11\" activity=\"FileShareExternal\" objectName=\"audit_report_2026.pdf\" dlpPolicy=\"Confidential_Finance\" action=\"Block\" severity=\"High\"",
+    "<134>Nov 15 09:36:00 skyhigh-gw.corp.internal SkyhighCASB: eventTime=\"2026-11-15T09:36:00Z\" serviceName=\"Box\" user=\"bob@corp.example\" srcIp=\"198.51.100.12\" activity=\"FileDownload\" objectName=\"q4_forecast.xlsx\" dlpPolicy=\"Bulk_Download_Anomaly\" action=\"Alert\" severity=\"Medium\"",
+    "<134>Nov 15 09:40:00 skyhigh-gw.corp.internal SkyhighCASB: eventTime=\"2026-11-15T09:40:00Z\" serviceName=\"Salesforce\" user=\"carol@corp.example\" srcIp=\"198.51.100.13\" activity=\"ReportExport\" objectName=\"roadmap_2027.pptx\" dlpPolicy=\"CRM_Customer_Data\" action=\"Block\" severity=\"High\"",
+    "<134>Nov 15 09:44:00 skyhigh-gw.corp.internal SkyhighCASB: eventTime=\"2026-11-15T09:44:00Z\" serviceName=\"Google Drive\" user=\"dave@corp.example\" srcIp=\"198.51.100.14\" activity=\"PublicLinkCreated\" objectName=\"customer_export.csv\" dlpPolicy=\"No_Public_Links\" action=\"Quarantine\" severity=\"High\"",
+    "<134>Nov 15 09:48:00 skyhigh-gw.corp.internal SkyhighCASB: eventTime=\"2026-11-15T09:48:00Z\" serviceName=\"Slack\" user=\"eve@corp.example\" srcIp=\"198.51.100.15\" activity=\"FileUpload\" objectName=\"merger_terms.docx\" dlpPolicy=\"PII_Detection\" action=\"Delete\" severity=\"High\"",
+    "<134>Nov 15 09:52:00 skyhigh-gw.corp.internal SkyhighCASB: eventTime=\"2026-11-15T09:52:00Z\" serviceName=\"Microsoft SharePoint\" user=\"frank@corp.example\" srcIp=\"198.51.100.16\" activity=\"PermissionChanged\" objectName=\"hr_compensation.xlsx\" dlpPolicy=\"Admin_Audit\" action=\"Allow\" severity=\"Low\"",
+    "<134>Nov 15 09:56:00 skyhigh-gw.corp.internal SkyhighCASB: eventTime=\"2026-11-15T09:56:00Z\" serviceName=\"Dropbox\" user=\"grace@corp.example\" srcIp=\"198.51.100.17\" activity=\"ShadowITUpload\" objectName=\"source_archive.zip\" dlpPolicy=\"Unsanctioned_Storage\" action=\"Block\" severity=\"Critical\""
+  ]
+}

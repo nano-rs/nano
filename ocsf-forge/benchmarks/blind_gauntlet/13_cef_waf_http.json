@@ -1,0 +1,25 @@
+{
+  "id": "13_cef_waf_http",
+  "vendor": "EdgeShield",
+  "source_hint": "edgeshield_cef_blind",
+  "description": "ArcSight CEF:0 WAF HTTP inspection events with query strings containing '=' characters, custom cs1/cs1Label pairs, and mixed HTTP methods (GET/POST/DELETE/PUT).",
+  "semantic_assertions": {
+    "expected_classes": [4002],
+    "forbidden_values": {
+      "class_uid": [4003],
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.55,
+    "min_coverage_live": 0.65,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "CEF:0|EdgeShield|CloudWAF|4.2|SQLI_BLOCK|SQL Injection Blocked|8|rt=2026-11-30T21:20:01Z src=203.0.113.18 spt=54120 dst=198.51.100.10 dpt=443 requestMethod=GET request=https://shop.acme.example/items?id=1&sort=asc requestClientApplication=curl/8.7.1 act=blocked out=403 dhost=shop.acme.example cs1Label=RuleID cs1=WAF-942100",
+    "CEF:0|EdgeShield|CloudWAF|4.2|ALLOW_REQ|Request Allowed|2|rt=2026-11-30T21:20:02Z src=203.0.113.19 spt=54121 dst=198.51.100.10 dpt=443 requestMethod=POST request=https://shop.acme.example/api/v1/checkout?mode=fast requestClientApplication=Mozilla/5.0 act=allowed out=200 dhost=shop.acme.example cs1Label=RuleID cs1=WAF-ALLOW",
+    "CEF:0|EdgeShield|CloudWAF|4.2|XSS_BLOCK|XSS Payload Blocked|7|rt=2026-11-30T21:20:03Z src=192.0.2.55 spt=48810 dst=198.51.100.10 dpt=443 requestMethod=PUT request=https://shop.acme.example/profile?tab=bio&v=2 requestClientApplication=python-requests/2.32 act=blocked out=403 dhost=shop.acme.example cs1Label=RuleID cs1=WAF-941110",
+    "CEF:0|EdgeShield|CloudWAF|4.2|AUTHZ_DENY|Unauthorized Delete Blocked|6|rt=2026-11-30T21:20:04Z src=192.0.2.56 spt=49012 dst=198.51.100.10 dpt=443 requestMethod=DELETE request=https://shop.acme.example/api/v1/orders/991?force=true requestClientApplication=curl/8.7.1 act=blocked out=401 dhost=shop.acme.example cs1Label=RuleID cs1=WAF-AUTH-01",
+    "CEF:0|EdgeShield|CloudWAF|4.2|ALLOW_REQ|Request Allowed|2|rt=2026-11-30T21:20:05Z src=203.0.113.20 spt=55100 dst=198.51.100.10 dpt=443 requestMethod=GET request=https://shop.acme.example/health?check=deep requestClientApplication=Go-http-client/2.0 act=allowed out=200 dhost=shop.acme.example cs1Label=RuleID cs1=WAF-ALLOW",
+    "CEF:0|EdgeShield|CloudWAF|4.2|RATE_LIMIT|Rate Limit Triggered|5|rt=2026-11-30T21:20:06Z src=198.51.100.91 spt=61200 dst=198.51.100.10 dpt=443 requestMethod=POST request=https://shop.acme.example/login?next=/admin requestClientApplication=Mozilla/5.0 act=blocked out=429 dhost=shop.acme.example cs1Label=RuleID cs1=WAF-RL-10"
+  ]
+}

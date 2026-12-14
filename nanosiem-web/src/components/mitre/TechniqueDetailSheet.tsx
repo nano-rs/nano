@@ -68,7 +68,11 @@ function SectionHead({ title, count, gate }: { title: string; count?: ReactNode;
 function RuleRow({ rule }: { rule: CoveringRule }) {
   return (
     <Link
-      to={`/rules/editor/${encodeURIComponent(rule.id)}`}
+      to={
+        rule.kind === 'retro_hunt'
+          ? `/rules/retro-hunt/${encodeURIComponent(rule.id)}`
+          : `/rules/editor/${encodeURIComponent(rule.id)}`
+      }
       className="flex h-6 items-center gap-2 rounded-sm px-1 -mx-1 text-[11.5px] hover:bg-secondary"
     >
       <SeverityDot severity={rule.severity} />

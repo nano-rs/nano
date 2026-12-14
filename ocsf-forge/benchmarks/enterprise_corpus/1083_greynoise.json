@@ -1,0 +1,24 @@
+{
+  "id": "greynoise",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "GreyNoise",
+  "description": "Google SecOps [GREYNOISE] (JSON) — GreyNoise Enterprise IP context and internet scanner intelligence JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"ip\":\"192.0.2.14\",\"seen\":true,\"classification\":\"malicious\",\"first_seen\":\"2026-11-15T14:00:05Z\",\"last_seen\":\"2026-11-15T21:00:05Z\",\"actor\":\"unknown\",\"tags\":[\"SSH Bruteforcer\",\"Mirai\"],\"cve\":[\"CVE-2024-21762\"],\"vpn\":false,\"bot\":true,\"spoofable\":false,\"metadata\":{\"asn\":\"AS64512\",\"country\":\"US\",\"organization\":\"Example Hosting\",\"os\":\"Linux 5.x\"},\"raw_data\":{\"scan\":[{\"port\":443,\"protocol\":\"TCP\"}]}}",
+    "{\"ip\":\"192.0.2.27\",\"seen\":true,\"classification\":\"malicious\",\"first_seen\":\"2026-11-16T14:04:18Z\",\"last_seen\":\"2026-11-16T21:04:18Z\",\"actor\":\"unknown\",\"tags\":[\"Web Scanner\",\"SQLi\"],\"cve\":[\"CVE-2025-10412\"],\"vpn\":true,\"bot\":true,\"spoofable\":false,\"metadata\":{\"asn\":\"AS64513\",\"country\":\"US\",\"organization\":\"Synthetic Cloud\",\"os\":\"Linux 5.x\"},\"raw_data\":{\"scan\":[{\"port\":443,\"protocol\":\"TCP\"}]}}",
+    "{\"ip\":\"192.0.2.48\",\"seen\":true,\"classification\":\"benign\",\"first_seen\":\"2026-11-17T14:08:31Z\",\"last_seen\":\"2026-11-17T21:08:31Z\",\"actor\":\"Shodan.io\",\"tags\":[\"Shodan\"],\"cve\":[],\"vpn\":false,\"bot\":true,\"spoofable\":false,\"metadata\":{\"asn\":\"AS64514\",\"country\":\"US\",\"organization\":\"Research Net\",\"os\":\"Linux 5.x\"},\"raw_data\":{\"scan\":[{\"port\":443,\"protocol\":\"TCP\"}]}}",
+    "{\"ip\":\"192.0.2.63\",\"seen\":true,\"classification\":\"malicious\",\"first_seen\":\"2026-11-18T14:12:44Z\",\"last_seen\":\"2026-11-18T21:12:44Z\",\"actor\":\"unknown\",\"tags\":[\"RDP Scanner\",\"Bruteforcer\"],\"cve\":[],\"vpn\":false,\"bot\":true,\"spoofable\":false,\"metadata\":{\"asn\":\"AS64515\",\"country\":\"US\",\"organization\":\"Transit ISP\",\"os\":\"Linux 5.x\"},\"raw_data\":{\"scan\":[{\"port\":443,\"protocol\":\"TCP\"}]}}",
+    "{\"ip\":\"192.0.2.77\",\"seen\":true,\"classification\":\"unknown\",\"first_seen\":\"2026-11-19T14:16:57Z\",\"last_seen\":\"2026-11-19T21:16:57Z\",\"actor\":\"unknown\",\"tags\":[\"TLS Crawler\"],\"cve\":[],\"vpn\":false,\"bot\":false,\"spoofable\":false,\"metadata\":{\"asn\":\"AS64516\",\"country\":\"US\",\"organization\":\"Edge VPS\",\"os\":\"Linux 5.x\"},\"raw_data\":{\"scan\":[{\"port\":443,\"protocol\":\"TCP\"}]}}",
+    "{\"ip\":\"192.0.2.91\",\"seen\":true,\"classification\":\"malicious\",\"first_seen\":\"2026-11-15T14:20:11Z\",\"last_seen\":\"2026-11-15T21:20:11Z\",\"actor\":\"unknown\",\"tags\":[\"Fortinet Scanner\",\"VPN Exploit\"],\"cve\":[\"CVE-2026-20198\"],\"vpn\":true,\"bot\":true,\"spoofable\":false,\"metadata\":{\"asn\":\"AS64517\",\"country\":\"US\",\"organization\":\"Bulletproof Example\",\"os\":\"Linux 5.x\"},\"raw_data\":{\"scan\":[{\"port\":443,\"protocol\":\"TCP\"}]}}",
+    "{\"ip\":\"192.0.2.104\",\"seen\":true,\"classification\":\"benign\",\"first_seen\":\"2026-11-16T14:24:24Z\",\"last_seen\":\"2026-11-16T21:24:24Z\",\"actor\":\"Censys\",\"tags\":[\"Censys\"],\"cve\":[],\"vpn\":false,\"bot\":true,\"spoofable\":false,\"metadata\":{\"asn\":\"AS64518\",\"country\":\"US\",\"organization\":\"Internet Survey\",\"os\":\"Linux 5.x\"},\"raw_data\":{\"scan\":[{\"port\":443,\"protocol\":\"TCP\"}]}}"
+  ]
+}

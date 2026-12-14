@@ -1,0 +1,24 @@
+{
+  "id": "mcafee_uce",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "McAfee Unified Cloud Edge",
+  "description": "Google SecOps [MCAFEE_UCE] (JSON) — McAfee / Skyhigh Unified Cloud Edge SWG and DLP JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002,
+    6001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-15T18:05:01Z\", \"user\": \"alvarez@corp.example\", \"client_ip\": \"10.14.2.19\", \"destination_ip\": \"198.51.100.54\", \"destination_port\": 443, \"http_method\": \"POST\", \"url\": \"https://upload.fileshare.example/v1/put\", \"action\": \"BLOCK\", \"category\": \"File Sharing\", \"dlp_policy\": \"Block-Confidential-Upload\", \"risk_score\": 85, \"bytes_sent\": 524288, \"bytes_received\": 512}",
+    "{\"timestamp\": \"2026-11-15T18:05:29Z\", \"user\": \"mchen@corp.example\", \"client_ip\": \"10.14.4.18\", \"destination_ip\": \"198.51.100.40\", \"destination_port\": 443, \"http_method\": \"GET\", \"url\": \"https://docs.vendor.example/sdk\", \"action\": \"ALLOW\", \"category\": \"Business\", \"dlp_policy\": \"None\", \"risk_score\": 10, \"bytes_sent\": 840, \"bytes_received\": 28410}",
+    "{\"timestamp\": \"2026-11-15T18:06:14Z\", \"user\": \"rjohnson@corp.example\", \"client_ip\": \"10.14.3.19\", \"destination_ip\": \"198.51.100.91\", \"destination_port\": 443, \"http_method\": \"GET\", \"url\": \"https://phish-portal.bad.example/auth\", \"action\": \"BLOCK\", \"category\": \"Phishing\", \"dlp_policy\": \"Threat-Web-Block\", \"risk_score\": 95, \"bytes_sent\": 512, \"bytes_received\": 0}",
+    "{\"timestamp\": \"2026-11-15T18:06:48Z\", \"user\": \"kpatel@corp.example\", \"client_ip\": \"10.14.6.31\", \"destination_ip\": \"198.51.100.65\", \"destination_port\": 443, \"http_method\": \"POST\", \"url\": \"https://drive.cloud.example/share\", \"action\": \"COACH\", \"category\": \"Cloud Storage\", \"dlp_policy\": \"Warn-External-Share\", \"risk_score\": 55, \"bytes_sent\": 14280, \"bytes_received\": 1024}",
+    "{\"timestamp\": \"2026-11-15T18:07:22Z\", \"user\": \"ekim@corp.example\", \"client_ip\": \"10.14.7.12\", \"destination_ip\": \"192.0.2.144\", \"destination_port\": 80, \"http_method\": \"GET\", \"url\": \"http://drop.malware.example/loader.dll\", \"action\": \"BLOCK\", \"category\": \"Malware\", \"dlp_policy\": \"AV-Gateway-Block\", \"risk_score\": 98, \"bytes_sent\": 420, \"bytes_received\": 0}",
+    "{\"timestamp\": \"2026-11-15T18:08:08Z\", \"user\": \"lpatel@corp.example\", \"client_ip\": \"10.14.8.22\", \"destination_ip\": \"198.51.100.70\", \"destination_port\": 443, \"http_method\": \"GET\", \"url\": \"https://calendar.saas.example/events\", \"action\": \"ALLOW\", \"category\": \"Collaboration\", \"dlp_policy\": \"None\", \"risk_score\": 5, \"bytes_sent\": 1024, \"bytes_received\": 18940}",
+    "{\"timestamp\": \"2026-11-15T18:08:45Z\", \"user\": \"jdoe@corp.example\", \"client_ip\": \"10.14.5.14\", \"destination_ip\": \"203.0.113.88\", \"destination_port\": 443, \"http_method\": \"POST\", \"url\": \"https://ai.public.example/chat\", \"action\": \"BLOCK\", \"category\": \"Generative AI\", \"dlp_policy\": \"DLP-GenAI-Policy\", \"risk_score\": 80, \"bytes_sent\": 8420, \"bytes_received\": 512}"
+  ]
+}

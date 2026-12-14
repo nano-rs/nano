@@ -1,0 +1,24 @@
+{
+  "id": "pan_iot",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Palo Alto Networks IoT Security",
+  "description": "Google SecOps [PAN_IOT] (SYSLOG) — Palo Alto Networks IoT Security anomaly and risk syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 23:30:01 pan-iot01.corp.internal PAN-IoT: timestamp=\"2026-11-15T23:30:01Z\" alert_id=\"iot-49100\" alert_name=\"Unauthorized External SMB Traffic\" severity=\"High\" device_category=\"IP Camera\" mac=\"00:50:56:70:11:01\" src_ip=\"10.75.1.24\" dst_ip=\"198.51.100.188\" dst_port=\"445\" proto=\"TCP\" profile=\"Axis-Camera\" risk_score=\"85\"",
+    "<134>Nov 15 23:30:29 pan-iot01.corp.internal PAN-IoT: timestamp=\"2026-11-15T23:30:29Z\" alert_id=\"iot-49101\" alert_name=\"Default Credentials Detected\" severity=\"Critical\" device_category=\"Medical Infusion Pump\" mac=\"00:50:56:70:11:02\" src_ip=\"10.75.2.15\" dst_ip=\"10.75.2.1\" dst_port=\"23\" proto=\"TCP\" profile=\"Baxter-Pump\" risk_score=\"92\"",
+    "<134>Nov 15 23:31:14 pan-iot01.corp.internal PAN-IoT: timestamp=\"2026-11-15T23:31:14Z\" alert_id=\"iot-49102\" alert_name=\"Anomalous Outbound SSH Session\" severity=\"High\" device_category=\"Badge Reader\" mac=\"00:50:56:70:11:03\" src_ip=\"10.75.3.18\" dst_ip=\"192.0.2.144\" dst_port=\"22\" proto=\"TCP\" profile=\"HID-AccessCtrl\" risk_score=\"88\"",
+    "<134>Nov 15 23:31:48 pan-iot01.corp.internal PAN-IoT: timestamp=\"2026-11-15T23:31:48Z\" alert_id=\"iot-49103\" alert_name=\"DNS Query to Malicious Domain\" severity=\"Critical\" device_category=\"Smart Printer\" mac=\"00:50:56:70:11:04\" src_ip=\"10.75.4.50\" dst_ip=\"10.10.0.53\" dst_port=\"53\" proto=\"UDP\" profile=\"HP-LaserJet\" risk_score=\"90\"",
+    "<134>Nov 15 23:32:22 pan-iot01.corp.internal PAN-IoT: timestamp=\"2026-11-15T23:32:22Z\" alert_id=\"iot-49104\" alert_name=\"Unencrypted Telnet Management\" severity=\"Medium\" device_category=\"HVAC Controller\" mac=\"00:50:56:70:11:05\" src_ip=\"10.75.5.12\" dst_ip=\"10.75.5.1\" dst_port=\"23\" proto=\"TCP\" profile=\"Honeywell-BMS\" risk_score=\"65\"",
+    "<134>Nov 15 23:33:08 pan-iot01.corp.internal PAN-IoT: timestamp=\"2026-11-15T23:33:08Z\" alert_id=\"iot-49105\" alert_name=\"New IoT Device Discovered\" severity=\"Low\" device_category=\"VoIP Phone\" mac=\"00:50:56:70:11:06\" src_ip=\"10.75.6.30\" dst_ip=\"10.10.9.10\" dst_port=\"5061\" proto=\"TCP\" profile=\"Cisco-IP-Phone\" risk_score=\"20\"",
+    "<134>Nov 15 23:33:45 pan-iot01.corp.internal PAN-IoT: timestamp=\"2026-11-15T23:33:45Z\" alert_id=\"iot-49106\" alert_name=\"Port Scan From IoT Subnet\" severity=\"High\" device_category=\"IP Camera\" mac=\"00:50:56:70:11:01\" src_ip=\"10.75.1.24\" dst_ip=\"10.20.1.10\" dst_port=\"80\" proto=\"TCP\" profile=\"Axis-Camera\" risk_score=\"87\""
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "a10_thunder_adc_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "A10 Load Balancer",
+  "description": "Google SecOps [A10_LOAD_BALANCER] (SYSLOG) — A10 Thunder ADC ACOS session and firewall syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 a10-adc-01 a10logd: [ACOS]<6> FW-SESSION-CREATE: TCP 198.51.100.44:51422 -> 10.20.2.10:443 NAT 10.20.2.1:51422 -> 10.20.2.10:443 rule Permit-VIP-HTTPS action permit",
+    "<132>Nov 28 14:22:07 a10-adc-01 a10logd: [ACOS]<4> FW-SESSION-DENY: TCP 203.0.113.77:49102 -> 198.51.100.10:22 rule Default-VIP-Deny action deny",
+    "<134>Nov 28 14:22:13 a10-adc-01 a10logd: [ACOS]<6> FW-SESSION-DELETE: TCP 198.51.100.44:51422 -> 10.20.2.10:443 duration 12s fwd_bytes 1420 rev_bytes 18420 action permit",
+    "<134>Nov 28 14:22:19 a10-adc-02 a10logd: [ACOS]<6> FW-SESSION-CREATE: UDP 198.51.100.18:53011 -> 10.20.2.12:53 NAT 10.20.2.2:53011 -> 10.20.2.12:53 rule Permit-VIP-DNS action permit",
+    "<132>Nov 28 14:22:25 a10-adc-02 a10logd: [ACOS]<4> FW-SESSION-DENY: TCP 192.0.2.88:55812 -> 198.51.100.10:3389 rule Block-External-RDP action drop",
+    "<134>Nov 28 14:22:31 a10-adc-01 a10logd: [ACOS]<6> SLB-VIP-CONN: TCP 198.51.100.61:52110 -> 10.20.2.11:8443 pool web-pool-prod member 10.20.2.11:8443 action permit",
+    "<132>Nov 28 14:22:38 a10-adc-02 a10logd: [ACOS]<4> FW-SYN-COOKIE: TCP 203.0.113.199:48120 -> 198.51.100.10:443 threshold exceeded action drop"
+  ]
+}

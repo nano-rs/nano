@@ -1,0 +1,22 @@
+{
+  "id": "mimecast_ttp_url_protect_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Mimecast Ttp Url",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Mimecast Ttp Url [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "{\"eventType\":\"ttp_url_click\",\"date\":\"2026-11-28T14:22:01+0000\",\"userEmailAddress\":\"alice@corp.example.com\",\"fromUserEmailAddress\":\"billing@phish.example.org\",\"url\":\"https://login-check.example.org/invoice/verify\",\"ttpDefinition\":\"Default URL Protect\",\"action\":\"block\",\"scanResult\":\"malicious\",\"category\":\"Phishing & Fraud\",\"route\":\"inbound\",\"sendingIp\":\"192.0.2.66\",\"userAwarenessAction\":\"none\",\"adminOverride\":\"none\"}",
+    "{\"eventType\":\"ttp_attachment_protect\",\"date\":\"2026-11-28T14:22:05+0000\",\"userEmailAddress\":\"bob@corp.example.com\",\"fromUserEmailAddress\":\"vendor@drop.example.net\",\"fileName\":\"Remittance_Q4.docm\",\"fileHash\":\"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa0001\",\"action\":\"held\",\"scanResult\":\"malicious\",\"definition\":\"Sandbox-DeepInspect\",\"route\":\"inbound\",\"sendingIp\":\"203.0.113.199\"}",
+    "{\"eventType\":\"ttp_impersonation_protect\",\"date\":\"2026-11-28T14:22:10+0000\",\"userEmailAddress\":\"cfo@corp.example.com\",\"fromUserEmailAddress\":\"ceo.exec@lookalike.example.net\",\"subject\":\"Urgent Wire Transfer Approval\",\"action\":\"hold\",\"hits\":4,\"identifiers\":[\"display_name\",\"newly_observed_domain\",\"targeted_threat_dictionary\"],\"route\":\"inbound\",\"sendingIp\":\"203.0.113.77\"}",
+    "{\"eventType\":\"ttp_url_click\",\"date\":\"2026-11-28T14:22:15+0000\",\"userEmailAddress\":\"charlie@corp.example.com\",\"fromUserEmailAddress\":\"alerts@partner.example.com\",\"url\":\"https://portal.example.com/reports/q4\",\"ttpDefinition\":\"Default URL Protect\",\"action\":\"allow\",\"scanResult\":\"clean\",\"category\":\"Business\",\"route\":\"inbound\",\"sendingIp\":\"198.51.100.44\"}",
+    "{\"eventType\":\"ttp_url_click\",\"date\":\"2026-11-28T14:22:20+0000\",\"userEmailAddress\":\"eve@corp.example.com\",\"fromUserEmailAddress\":\"hr-docs@phish.example.org\",\"url\":\"https://sso-verify.example.org/reset\",\"ttpDefinition\":\"Default URL Protect\",\"action\":\"block\",\"scanResult\":\"malicious\",\"category\":\"Credential Harvesting\",\"route\":\"inbound\",\"sendingIp\":\"192.0.2.88\"}",
+    "{\"eventType\":\"ttp_attachment_protect\",\"date\":\"2026-11-28T14:22:25+0000\",\"userEmailAddress\":\"dave@corp.example.com\",\"fromUserEmailAddress\":\"ops@partner.example.com\",\"fileName\":\"Architecture_2026.pdf\",\"fileHash\":\"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb0002\",\"action\":\"preemptive_sandbox_clean\",\"scanResult\":\"safe\",\"route\":\"inbound\",\"sendingIp\":\"198.51.100.55\"}"
+  ]
+}

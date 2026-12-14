@@ -1,0 +1,24 @@
+{
+  "id": "mailmarshal",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Trustwave SEC MailMarshal",
+  "description": "Google SecOps [MAILMARSHAL] (SYSLOG) — Trustwave SEC MailMarshal syslog email gateway inspection logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 09:15:00 mmseg01.corp.internal MailMarshal: Timestamp=\"2026-11-15T09:15:00Z\" Event=\"MessageProcessed\" MsgID=\"B6721000.0000\" Sender=\"partner@vendor-co.example\" Recipient=\"alice@corp.example\" ClientIP=\"203.0.113.10\" Subject=\"Q4 Financial Review\" Rule=\"Inbound Malware Check\" Action=\"Delivered\" Size=34210",
+    "<134>Nov 15 09:18:00 mmseg01.corp.internal MailMarshal: Timestamp=\"2026-11-15T09:18:00Z\" Event=\"MessageProcessed\" MsgID=\"B6721001.0000\" Sender=\"ceo-urgent@spoof-mail.example\" Recipient=\"bob@corp.example\" ClientIP=\"203.0.113.24\" Subject=\"Urgent Wire Transfer Request\" Rule=\"Attachment Blocker\" Action=\"Quarantined\" Size=98420",
+    "<134>Nov 15 09:21:00 mmseg01.corp.internal MailMarshal: Timestamp=\"2026-11-15T09:21:00Z\" Event=\"MessageProcessed\" MsgID=\"B6721002.0000\" Sender=\"billing@invoice-portal.example\" Recipient=\"carol@corp.example\" ClientIP=\"203.0.113.38\" Subject=\"Invoice #44210 Overdue\" Rule=\"SPF Policy Check\" Action=\"Rejected\" Size=12040",
+    "<134>Nov 15 09:24:00 mmseg01.corp.internal MailMarshal: Timestamp=\"2026-11-15T09:24:00Z\" Event=\"MessageProcessed\" MsgID=\"B6721003.0000\" Sender=\"hr-alerts@benefits-hub.example\" Recipient=\"dave@corp.example\" ClientIP=\"203.0.113.52\" Subject=\"Updated Benefits Enrollment\" Rule=\"Outbound DLP Scan\" Action=\"Delivered\" Size=22100",
+    "<134>Nov 15 09:27:00 mmseg01.corp.internal MailMarshal: Timestamp=\"2026-11-15T09:27:00Z\" Event=\"MessageProcessed\" MsgID=\"B6721004.0000\" Sender=\"pm@client-org.example\" Recipient=\"eve@corp.example\" ClientIP=\"192.0.2.15\" Subject=\"Project Roadmap Sync\" Rule=\"Anti-Phishing Filter\" Action=\"Quarantined\" Size=18450",
+    "<134>Nov 15 09:30:00 mmseg01.corp.internal MailMarshal: Timestamp=\"2026-11-15T09:30:00Z\" Event=\"MessageProcessed\" MsgID=\"B6721005.0000\" Sender=\"updates@saas-notify.example\" Recipient=\"frank@corp.example\" ClientIP=\"192.0.2.44\" Subject=\"Security Patch Notice\" Rule=\"Spam Filter\" Action=\"Tagged\" Size=9400",
+    "<134>Nov 15 09:33:00 mmseg01.corp.internal MailMarshal: Timestamp=\"2026-11-15T09:33:00Z\" Event=\"MessageProcessed\" MsgID=\"B6721006.0000\" Sender=\"counsel@law-firm.example\" Recipient=\"grace@corp.example\" ClientIP=\"198.51.100.88\" Subject=\"Signed Vendor NDA\" Rule=\"TLS Enforcement\" Action=\"Delivered\" Size=41200"
+  ]
+}

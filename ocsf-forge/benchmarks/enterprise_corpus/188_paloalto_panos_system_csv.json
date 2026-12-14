@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_panos_system_csv",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Palo Alto PAN-OS System",
+  "description": "Enterprise firewalls ngfw network telemetry (TSV/CSV/Pipe/ELFF) for Palo Alto PAN-OS System [wave2]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "1,2026/11/28 14:22:01,013101000123,SYSTEM,auth,2561,2026/11/28 14:22:01,vsys1,auth-success,alice,0,0,general,informational,\"User alice authenticated via SSH from 10.20.0.5 using SAML-Admin-Profile\",780001,0x8000000000000000,0,0,0,0,,pa-5220-01",
+    "1,2026/11/28 14:22:05,013101000123,SYSTEM,auth,2561,2026/11/28 14:22:05,vsys1,auth-fail,admin,0,0,general,high,\"Failed authentication for user admin from 203.0.113.77 via WebUI: Invalid credentials\",780002,0x8000000000000000,0,0,0,0,,pa-5220-01",
+    "1,2026/11/28 14:22:10,013101000123,SYSTEM,auth,2561,2026/11/28 14:22:10,vsys1,auth-success,netops,0,0,general,informational,\"User netops authenticated via WebUI from 10.20.0.8 using TACACS-Profile\",780003,0x8000000000000000,0,0,0,0,,pa-5220-01",
+    "1,2026/11/28 14:22:15,013101000123,SYSTEM,auth,2561,2026/11/28 14:22:15,vsys1,auth-fail,root,0,0,general,high,\"Failed authentication for user root from 192.0.2.88 via XML-API: Unknown user\",780004,0x8000000000000000,0,0,0,0,,pa-5220-01",
+    "1,2026/11/28 14:22:20,013101000123,SYSTEM,auth,2561,2026/11/28 14:22:20,vsys1,auth-success,svc_automation,0,0,general,informational,\"User svc_automation authenticated via XML-API from 10.20.0.12 using Local-API-Profile\",780005,0x8000000000000000,0,0,0,0,,pa-5220-01",
+    "1,2026/11/28 14:22:25,013101000123,SYSTEM,general,2561,2026/11/28 14:22:25,vsys1,config-commit,alice,0,0,general,informational,\"Configuration committed successfully by admin alice from 10.20.0.5\",780006,0x8000000000000000,0,0,0,0,,pa-5220-01",
+    "1,2026/11/28 14:22:30,013101000123,SYSTEM,auth,2561,2026/11/28 14:22:30,vsys1,logout,alice,0,0,general,informational,\"Administrator alice logged out from 10.20.0.5 via SSH\",780007,0x8000000000000000,0,0,0,0,,pa-5220-01"
+  ]
+}

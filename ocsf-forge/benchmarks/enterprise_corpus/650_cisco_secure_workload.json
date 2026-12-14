@@ -1,0 +1,25 @@
+{
+  "id": "cisco_secure_workload",
+  "category": "gsec_w6_firewall_ngfw",
+  "vendor": "Cisco Secure Workload",
+  "description": "Google SecOps [CISCO_SECURE_WORKLOAD] (JSON, KV, SYSLOG, SYSLOG+KV+JSON) — Cisco Secure Workload (Tetration) microsegmentation enforcement JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\": 1794736801, \"tenant_name\": \"CorpProd\", \"scope_name\": \"WebTier\", \"src_ip\": \"10.20.1.14\", \"src_port\": 49122, \"dst_ip\": \"10.20.5.10\", \"dst_port\": 5432, \"protocol\": \"TCP\", \"action\": \"PERMIT\", \"policy_type\": \"ALLOW\", \"bytes_tx\": 1420, \"bytes_rx\": 8912, \"packets_tx\": 12, \"packets_rx\": 15, \"enforcement_state\": \"ENFORCED\", \"alert_type\": \"FLOW_POLICY\"}",
+    "{\"timestamp\": 1794736829, \"tenant_name\": \"CorpProd\", \"scope_name\": \"WebTier\", \"src_ip\": \"10.20.1.15\", \"src_port\": 51400, \"dst_ip\": \"10.20.9.20\", \"dst_port\": 22, \"protocol\": \"TCP\", \"action\": \"REJECT\", \"policy_type\": \"DENY\", \"bytes_tx\": 60, \"bytes_rx\": 0, \"packets_tx\": 12, \"packets_rx\": 0, \"enforcement_state\": \"ENFORCED\", \"alert_type\": \"POLICY_VIOLATION\"}",
+    "{\"timestamp\": 1794736874, \"tenant_name\": \"CorpProd\", \"scope_name\": \"AppTier\", \"src_ip\": \"10.20.2.18\", \"src_port\": 52811, \"dst_ip\": \"10.20.5.11\", \"dst_port\": 6379, \"protocol\": \"TCP\", \"action\": \"PERMIT\", \"policy_type\": \"ALLOW\", \"bytes_tx\": 2810, \"bytes_rx\": 14200, \"packets_tx\": 12, \"packets_rx\": 15, \"enforcement_state\": \"ENFORCED\", \"alert_type\": \"FLOW_POLICY\"}",
+    "{\"timestamp\": 1794736911, \"tenant_name\": \"CorpProd\", \"scope_name\": \"DMZ\", \"src_ip\": \"10.20.10.5\", \"src_port\": 54920, \"dst_ip\": \"10.20.5.10\", \"dst_port\": 3306, \"protocol\": \"TCP\", \"action\": \"DROP\", \"policy_type\": \"DENY\", \"bytes_tx\": 120, \"bytes_rx\": 0, \"packets_tx\": 12, \"packets_rx\": 0, \"enforcement_state\": \"ENFORCED\", \"alert_type\": \"POLICY_VIOLATION\"}",
+    "{\"timestamp\": 1794736940, \"tenant_name\": \"CorpProd\", \"scope_name\": \"AppTier\", \"src_ip\": \"10.20.2.22\", \"src_port\": 60120, \"dst_ip\": \"198.51.100.30\", \"dst_port\": 443, \"protocol\": \"TCP\", \"action\": \"PERMIT\", \"policy_type\": \"ALLOW\", \"bytes_tx\": 1920, \"bytes_rx\": 24800, \"packets_tx\": 12, \"packets_rx\": 15, \"enforcement_state\": \"ENFORCED\", \"alert_type\": \"EGRESS_ALLOW\"}",
+    "{\"timestamp\": 1794736988, \"tenant_name\": \"CorpProd\", \"scope_name\": \"DBTier\", \"src_ip\": \"10.20.5.10\", \"src_port\": 49811, \"dst_ip\": \"192.0.2.144\", \"dst_port\": 4444, \"protocol\": \"TCP\", \"action\": \"DROP\", \"policy_type\": \"DENY\", \"bytes_tx\": 180, \"bytes_rx\": 0, \"packets_tx\": 12, \"packets_rx\": 0, \"enforcement_state\": \"ENFORCED\", \"alert_type\": \"ANOMALY_EGRESS\"}",
+    "{\"timestamp\": 1794737024, \"tenant_name\": \"CorpProd\", \"scope_name\": \"WebTier\", \"src_ip\": \"10.20.1.19\", \"src_port\": 55312, \"dst_ip\": \"10.20.2.18\", \"dst_port\": 8443, \"protocol\": \"TCP\", \"action\": \"PERMIT\", \"policy_type\": \"ALLOW\", \"bytes_tx\": 4120, \"bytes_rx\": 18900, \"packets_tx\": 12, \"packets_rx\": 15, \"enforcement_state\": \"ENFORCED\", \"alert_type\": \"FLOW_POLICY\"}"
+  ]
+}

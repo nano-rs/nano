@@ -17,7 +17,7 @@ use super::{
     generate_token, normalize_name, otlp_identity_assertion, parse_credential_request_counts,
     render_tokens_file, secret_from_env, TokenDelivery, OTLP_ASSERTION_TTL_SECS,
     OTLP_EDGE_KEY_ENV, PLATFORM_TOKEN_ENV, TOKENS_DELIVERY_ENV, sha256_hex, write_tokens_file, BindableSource, BindableSourceCredential,
-    IngestToken, IngestTokenRepository, IngestTokenRepositoryError, IngestTokenSettings,
+    IngestToken, IngestTokenPolicy, IngestTokenRepository, IngestTokenRepositoryError, IngestTokenSettings,
     InstallTokenMode, TokenFileEntry, DEFAULT_TOKENS_FILE, INSTALL_CREDENTIAL_ID,
     MULTIPLEX_ROUTE, PLATFORM_PULL_CREDENTIAL_ID,
     wait_for_ingest, IngestReadiness,
@@ -94,6 +94,16 @@ impl IngestTokenService {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_VECTOR_METRICS_URL.to_string());
+        let delivery = match std::env::var(TOKENS_DELIVERY_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            Some(raw) => TokenDelivery::parse(Some(&raw)),
+            // NAN-6080: in nanostore mode, tokens are pushed over HTTP to
+            // `POST {NANO_OCSF_URL}/internal/ingest/tokens` (zero Vector volume).
+            None if crate::enrichment::nano_feeds::is_nano_ocsf_mode() => TokenDelivery::Http,
+            None => TokenDelivery::None,
+        };
         Self::with_paths(
             pool,
             PathBuf::from(tokens_file),
@@ -102,9 +112,7 @@ impl IngestTokenService {
         )
         .with_platform_token(secret_from_env(PLATFORM_TOKEN_ENV))
         .with_edge_key(secret_from_env(OTLP_EDGE_KEY_ENV))
-        .with_delivery(TokenDelivery::parse(
-            std::env::var(TOKENS_DELIVERY_ENV).ok().as_deref(),
-        ))
+        .with_delivery(delivery)
     }
 
     /// A service writing `tokens_file` directly (delivery `shared_volume`),
@@ -280,13 +288,24 @@ impl IngestTokenService {
         source_id: Uuid,
         actor: Option<Uuid>,
     ) -> Result<(IngestToken, String), IngestTokenServiceError> {
+        self.create_with_policy(name, source_id, IngestTokenPolicy::default(), actor).await
+    }
+
+    /// [`Self::create`] with an ingest policy other than the `standard` one.
+    pub async fn create_with_policy(
+        &self,
+        name: &str,
+        source_id: Uuid,
+        policy: IngestTokenPolicy,
+        actor: Option<Uuid>,
+    ) -> Result<(IngestToken, String), IngestTokenServiceError> {
         let name = normalize_name(name).map_err(IngestTokenServiceError::InvalidName)?;
         self.require_delivery()?;
         self.require_source(source_id).await?;
         let generated = generate_token();
         let token = self
             .repo
-            .create(&name, &generated.prefix, &generated.sha256_hex, source_id, actor)
+            .create(&name, &generated.prefix, &generated.sha256_hex, source_id, policy, actor)
             .await?;
         if let Err(error) = self.publish().await {
             let _ = self.repo.revoke(token.credential_id, actor).await;
@@ -494,6 +513,37 @@ impl IngestTokenService {
         wait_for_ingest(self.delivery, budget, SHARED_VOLUME_REMOVAL_SETTLE).await
     }
 
+    /// Active token SHA-256 entries (named active bound tokens plus enabled
+    /// install/platform entries) for pushing to `nanostore`
+    /// (`POST {NANO_OCSF_URL}/internal/ingest/tokens`, NAN-6080).
+    pub async fn active_entries_for_sync(
+        &self,
+    ) -> Result<Vec<TokenFileEntry>, IngestTokenServiceError> {
+        Ok(self.render_state().await?.1)
+    }
+
+    /// Same as [`Self::active_entries_for_sync`], but reads on an existing PostgreSQL connection
+    /// or transaction (so callers holding a `pg_advisory_xact_lock` never check out a second pool
+    /// connection).
+    pub async fn active_entries_for_sync_on_conn(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Vec<TokenFileEntry>, IngestTokenServiceError> {
+        let mut entries = self.repo.active_entries_on_conn(&mut *conn).await?;
+        let settings = self.repo.settings_on_conn(&mut *conn).await?;
+        let install_source = match settings.install_token_source_id {
+            Some(id) => self.repo.bindable_source_on_conn(&mut *conn, id).await?,
+            None => None,
+        };
+        entries.extend(file_extra_entries(
+            self.install_token.as_deref(),
+            self.platform_token.as_deref(),
+            &settings,
+            install_source.as_ref(),
+        ));
+        Ok(entries)
+    }
+
     /// Renders the file content plus what `publish` logs about it.
     async fn render_state(
         &self,
@@ -549,6 +599,33 @@ impl IngestTokenService {
             .map_err(|error| error.to_string())
     }
 
+    /// Samples `nano/spool`'s per-credential counters across all configured
+    /// `NANO_OCSF_URL(S)` endpoints and records each named token's request count
+    /// and "last used". Requires all endpoints to respond so a partial scrape
+    /// never looks like a counter reset.
+    ///
+    /// In Multi-VM HPA deployments where `nanostore-ingest` pods register in
+    /// `nanostore_ingest_nodes` and flush exact atomic usage deltas directly into
+    /// PostgreSQL `ingest_tokens`, this static `/metrics` scrape is skipped so
+    /// HPA scale-down never triggers false counter-reset double counting.
+    pub async fn sample_nanostore_usage(&self) -> Result<u64, String> {
+        if crate::nanostore_control_plane::has_active_pg_ingest_nodes(self.repo.pool()).await {
+            return Ok(0);
+        }
+        let endpoints = crate::enrichment::nano_feeds::resolve_nano_ocsf_base_urls();
+        if endpoints.is_empty() {
+            return Ok(0);
+        }
+        let internal_token = crate::enrichment::nano_feeds::resolve_nano_internal_control_token();
+        let counts =
+            scrape_nanostore_credential_counts(&self.http, &endpoints, internal_token.as_deref())
+                .await?;
+        self.repo
+            .record_usage(&counts, Utc::now())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Background loop: publish (so the file converges on the database even
     /// after a failed write or a wiped volume) and sample usage.
     pub fn spawn_reconcile(self: std::sync::Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -561,11 +638,17 @@ impl IngestTokenService {
                 if let Err(error) = self.publish().await {
                     tracing::warn!(%error, "ingest tokens file reconcile failed");
                 }
-                match self.sample_usage().await {
+                let (sample_result, backend_label) =
+                    if crate::enrichment::nano_feeds::is_nano_ocsf_mode() {
+                        (self.sample_nanostore_usage().await, "nano/spool metrics")
+                    } else {
+                        (self.sample_usage().await, "Vector metrics")
+                    };
+                match sample_result {
                     Ok(_) => warned_metrics = false,
                     Err(error) if !warned_metrics => {
                         warned_metrics = true;
-                        tracing::warn!(%error, "ingest token usage sampling failed (Vector metrics)");
+                        tracing::warn!(%error, backend = backend_label, "ingest token usage sampling failed");
                     }
                     Err(_) => {}
                 }
@@ -573,6 +656,42 @@ impl IngestTokenService {
             }
         })
     }
+}
+
+/// Scrape `{base}/metrics` from every configured `nano/spool` node and sum
+/// per-credential request counts, excluding internal install/platform credentials.
+/// Fails if any endpoint cannot be scraped so partial totals are never recorded.
+pub async fn scrape_nanostore_credential_counts(
+    http: &reqwest::Client,
+    endpoints: &[String],
+    internal_token: Option<&str>,
+) -> Result<Vec<(Uuid, f64)>, String> {
+    let mut totals: std::collections::HashMap<Uuid, f64> = std::collections::HashMap::new();
+    for base in endpoints {
+        let url = format!("{}/metrics", base.trim_end_matches('/'));
+        let mut req = http.get(&url);
+        if let Some(tok) = internal_token.map(str::trim).filter(|t| !t.is_empty()) {
+            req = req.header(
+                crate::enrichment::nano_feeds::INTERNAL_CONTROL_TOKEN_HEADER,
+                tok,
+            );
+        }
+        let text = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| format!("{url}: {error}"))?
+            .text()
+            .await
+            .map_err(|error| format!("{url}: {error}"))?;
+        for (id, value) in parse_credential_request_counts(&text) {
+            if id == INSTALL_CREDENTIAL_ID || id == PLATFORM_PULL_CREDENTIAL_ID {
+                continue;
+            }
+            *totals.entry(id).or_insert(0.0) += value;
+        }
+    }
+    Ok(totals.into_iter().collect())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -609,6 +728,7 @@ pub fn file_extra_entries(
                 sha256: sha256_hex(install_token),
                 id: INSTALL_CREDENTIAL_ID,
                 route,
+                policy: IngestTokenPolicy::default(),
             });
         }
     }
@@ -620,6 +740,7 @@ pub fn file_extra_entries(
                 sha256: sha256_hex(platform),
                 id: PLATFORM_PULL_CREDENTIAL_ID,
                 route: MULTIPLEX_ROUTE.to_string(),
+                policy: IngestTokenPolicy::default(),
             });
         }
     }
@@ -660,5 +781,77 @@ mod tests {
         let started = tokio::time::Instant::now();
         http.settle_shared_volume_removal().await;
         assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn scrape_nanostore_credential_counts_sums_nodes_filters_internal_and_aborts_on_error() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tok_a = Uuid::from_u128(0xAA01);
+        let tok_b = Uuid::from_u128(0xBB02);
+        let s1 = MockServer::start().await;
+        let s2 = MockServer::start().await;
+        let s_err = MockServer::start().await;
+
+        let body1 = format!(
+            "nanosiem_vector_hashed_token_requests_total{{credential_id=\"{tok_a}\"}} 5\n\
+             nanosiem_vector_hashed_token_requests_total{{credential_id=\"{INSTALL_CREDENTIAL_ID}\"}} 99\n"
+        );
+        let body2 = format!(
+            "nanosiem_vector_hashed_token_requests_total{{credential_id=\"{tok_a}\"}} 7\n\
+             nanosiem_vector_hashed_token_requests_total{{credential_id=\"{tok_b}\"}} 3\n\
+             nanosiem_vector_hashed_token_requests_total{{credential_id=\"{PLATFORM_PULL_CREDENTIAL_ID}\"}} 42\n"
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/metrics"))
+            .and(header(
+                crate::enrichment::nano_feeds::INTERNAL_CONTROL_TOKEN_HEADER,
+                "ctrl-secret",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body1))
+            .mount(&s1)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/metrics"))
+            .and(header(
+                crate::enrichment::nano_feeds::INTERNAL_CONTROL_TOKEN_HEADER,
+                "ctrl-secret",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body2))
+            .mount(&s2)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/metrics"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&s_err)
+            .await;
+
+        let client = reqwest::Client::new();
+        let counts: std::collections::HashMap<Uuid, f64> = scrape_nanostore_credential_counts(
+            &client,
+            &[s1.uri(), s2.uri()],
+            Some("ctrl-secret"),
+        )
+        .await
+        .expect("all nodes healthy")
+        .into_iter()
+        .collect();
+        assert_eq!(counts.get(&tok_a), Some(&12.0));
+        assert_eq!(counts.get(&tok_b), Some(&3.0));
+        assert!(!counts.contains_key(&INSTALL_CREDENTIAL_ID));
+        assert!(!counts.contains_key(&PLATFORM_PULL_CREDENTIAL_ID));
+
+        let err = scrape_nanostore_credential_counts(
+            &client,
+            &[s1.uri(), s_err.uri()],
+            Some("ctrl-secret"),
+        )
+        .await;
+        assert!(
+            err.is_err(),
+            "partial failure across nodes must return Err so counter totals are not misrecorded"
+        );
     }
 }

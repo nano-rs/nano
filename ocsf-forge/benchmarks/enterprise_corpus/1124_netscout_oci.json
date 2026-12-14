@@ -1,0 +1,25 @@
+{
+  "id": "netscout_oci",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Netscout OCI",
+  "description": "Google SecOps [NETSCOUT_OCI] (SYSLOG + KV) — Netscout Omnis Cyber Intelligence (OCI) NDR alert key-value syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 15 17:00:05 oci01.corp.internal netscout-oci: timestamp=2026-11-15T17:00:05Z alert_id=OCI-48101 severity=High category=\"Lateral Movement\" signature=\"SMB_Admin_Share_Scan\" src_ip=10.12.4.28 dst_ip=10.30.1.22 dst_port=445 proto=TCP action=ALERT",
+    "<132>Nov 16 17:10:18 oci01.corp.internal netscout-oci: timestamp=2026-11-16T17:10:18Z alert_id=OCI-48102 severity=Critical category=\"Command and Control\" signature=\"HTTPS_Beacon_JA3_Match\" src_ip=10.15.8.21 dst_ip=192.0.2.77 dst_port=443 proto=TCP action=ALERT",
+    "<132>Nov 17 17:20:31 oci01.corp.internal netscout-oci: timestamp=2026-11-17T17:20:31Z alert_id=OCI-48103 severity=High category=\"Exfiltration\" signature=\"Anomalous_DNS_TXT_Volume\" src_ip=10.18.2.44 dst_ip=192.0.2.91 dst_port=53 proto=UDP action=ALERT",
+    "<132>Nov 18 17:30:44 oci01.corp.internal netscout-oci: timestamp=2026-11-18T17:30:44Z alert_id=OCI-48104 severity=Medium category=\"Discovery\" signature=\"Internal_LDAP_Enumeration\" src_ip=10.22.5.14 dst_ip=10.44.2.18 dst_port=389 proto=TCP action=ALERT",
+    "<132>Nov 19 17:40:57 oci01.corp.internal netscout-oci: timestamp=2026-11-19T17:40:57Z alert_id=OCI-48105 severity=High category=\"Credential Access\" signature=\"Kerberos_ASREP_Roast\" src_ip=10.28.4.19 dst_ip=10.50.2.14 dst_port=88 proto=TCP action=ALERT",
+    "<132>Nov 15 17:50:11 oci01.corp.internal netscout-oci: timestamp=2026-11-15T17:50:11Z alert_id=OCI-48106 severity=Critical category=\"Execution\" signature=\"Remote_WMI_Process_Create\" src_ip=10.30.1.22 dst_ip=10.60.4.12 dst_port=135 proto=TCP action=ALERT",
+    "<132>Nov 16 17:01:24 oci01.corp.internal netscout-oci: timestamp=2026-11-16T17:01:24Z alert_id=OCI-48107 severity=Medium category=\"Initial Access\" signature=\"External_RDP_Brute_Force\" src_ip=10.34.2.55 dst_ip=10.64.9.31 dst_port=3389 proto=TCP action=ALERT"
+  ]
+}

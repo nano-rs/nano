@@ -1,0 +1,24 @@
+{
+  "id": "team_cymru_scout_threatintel",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "Team Cymru Scout Threat Intelligence",
+  "description": "Google SecOps [TEAM_CYMRU_SCOUT_THREATINTEL] (JSON) — Team Cymru Pure Signal Scout IP intelligence JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"ip\":\"198.51.100.52\",\"timestamp\":\"2026-11-15T20:00:05Z\",\"asn\":64512,\"as_name\":\"EXAMPLE-NET-1\",\"country\":\"US\",\"overall_rating\":\"malicious\",\"tags\":[\"c2\",\"cobaltstrike\"],\"open_ports\":[443,8443],\"pdns_domains\":[\"cdn-sync-update.bad.example\"],\"first_seen\":\"2026-11-15T14:00:05Z\",\"last_seen\":\"2026-11-15T20:00:05Z\",\"comms_summary\":{\"total_flows\":1400,\"unique_peers\":18},\"insights\":\"Observed malicious network infrastructure on AS64512\"}",
+    "{\"ip\":\"198.51.100.74\",\"timestamp\":\"2026-11-16T20:11:18Z\",\"asn\":64513,\"as_name\":\"EXAMPLE-VPS-2\",\"country\":\"NL\",\"overall_rating\":\"suspicious\",\"tags\":[\"scanner\",\"ssh\"],\"open_ports\":[22,2222],\"pdns_domains\":[\"login-verify-sso.bad.example\"],\"first_seen\":\"2026-11-16T14:11:18Z\",\"last_seen\":\"2026-11-16T20:11:18Z\",\"comms_summary\":{\"total_flows\":1630,\"unique_peers\":23},\"insights\":\"Observed suspicious network infrastructure on AS64513\"}",
+    "{\"ip\":\"198.51.100.99\",\"timestamp\":\"2026-11-17T20:22:31Z\",\"asn\":64514,\"as_name\":\"EXAMPLE-HOST-3\",\"country\":\"DE\",\"overall_rating\":\"malicious\",\"tags\":[\"proxy\",\"botnet\"],\"open_ports\":[80,8080,9050],\"pdns_domains\":[\"telemetry-beacon.bad.example\"],\"first_seen\":\"2026-11-17T14:22:31Z\",\"last_seen\":\"2026-11-17T20:22:31Z\",\"comms_summary\":{\"total_flows\":1860,\"unique_peers\":28},\"insights\":\"Observed malicious network infrastructure on AS64514\"}",
+    "{\"ip\":\"198.51.100.118\",\"timestamp\":\"2026-11-18T20:33:44Z\",\"asn\":64515,\"as_name\":\"EXAMPLE-CLOUD-4\",\"country\":\"GB\",\"overall_rating\":\"suspicious\",\"tags\":[\"phishing\"],\"open_ports\":[443],\"pdns_domains\":[\"invoice-download.bad.example\"],\"first_seen\":\"2026-11-18T14:33:44Z\",\"last_seen\":\"2026-11-18T20:33:44Z\",\"comms_summary\":{\"total_flows\":2090,\"unique_peers\":33},\"insights\":\"Observed suspicious network infrastructure on AS64515\"}",
+    "{\"ip\":\"198.51.100.140\",\"timestamp\":\"2026-11-19T20:44:57Z\",\"asn\":64516,\"as_name\":\"EXAMPLE-ISP-5\",\"country\":\"FR\",\"overall_rating\":\"malicious\",\"tags\":[\"ransomware\",\"exfil\"],\"open_ports\":[443,53],\"pdns_domains\":[\"api-dropper.bad.example\"],\"first_seen\":\"2026-11-19T14:44:57Z\",\"last_seen\":\"2026-11-19T20:44:57Z\",\"comms_summary\":{\"total_flows\":2320,\"unique_peers\":38},\"insights\":\"Observed malicious network infrastructure on AS64516\"}",
+    "{\"ip\":\"192.0.2.14\",\"timestamp\":\"2026-11-15T20:55:11Z\",\"asn\":64517,\"as_name\":\"EXAMPLE-DC-6\",\"country\":\"SG\",\"overall_rating\":\"benign\",\"tags\":[\"cdn\",\"crawler\"],\"open_ports\":[80,443],\"pdns_domains\":[\"mail-relay-node.bad.example\"],\"first_seen\":\"2026-11-15T14:55:11Z\",\"last_seen\":\"2026-11-15T20:55:11Z\",\"comms_summary\":{\"total_flows\":2550,\"unique_peers\":43},\"insights\":\"Observed benign network infrastructure on AS64517\"}",
+    "{\"ip\":\"192.0.2.27\",\"timestamp\":\"2026-11-16T20:07:24Z\",\"asn\":64518,\"as_name\":\"EXAMPLE-EDGE-7\",\"country\":\"JP\",\"overall_rating\":\"malicious\",\"tags\":[\"infostealer\",\"c2\"],\"open_ports\":[443,8000],\"pdns_domains\":[\"patch-mirror-01.bad.example\"],\"first_seen\":\"2026-11-16T14:07:24Z\",\"last_seen\":\"2026-11-16T20:07:24Z\",\"comms_summary\":{\"total_flows\":2780,\"unique_peers\":48},\"insights\":\"Observed malicious network infrastructure on AS64518\"}"
+  ]
+}

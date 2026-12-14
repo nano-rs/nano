@@ -1,0 +1,31 @@
+{
+  "id": "02_supabase_logflare",
+  "vendor": "Supabase",
+  "source_hint": "supabase_blind",
+  "description": "Supabase Log Drains — triple-nested single-element arrays, top-level source discriminator, lowercase protocol=https, ip:port remote_addr.",
+  "semantic_assertions": {
+    "expected_classes": [3002, 4002],
+    "forbidden_values": {
+      "class_uid": [4003],
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.58,
+    "min_coverage_live": 0.68,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"id\":\"sb_e1\",\"timestamp\":\"2026-11-30T20:01:01.100Z\",\"source\":\"edge_logs\",\"event_message\":\"GET | 200 | https://abc.supabase.co/rest/v1/orders\",\"metadata\":[{\"request\":[{\"method\":\"GET\",\"path\":\"/rest/v1/orders\",\"protocol\":\"https\",\"host\":\"abc.supabase.co\",\"headers\":[{\"cf_connecting_ip\":\"203.0.113.41\",\"user_agent\":\"supabase-js/2.46.1\"}]}],\"response\":[{\"status_code\":200,\"origin_time\":18}]}]}",
+    "{\"id\":\"sb_e2\",\"timestamp\":\"2026-11-30T20:01:02.200Z\",\"source\":\"edge_logs\",\"event_message\":\"POST | 201 | https://abc.supabase.co/rest/v1/orders\",\"metadata\":[{\"request\":[{\"method\":\"POST\",\"path\":\"/rest/v1/orders\",\"protocol\":\"https\",\"host\":\"abc.supabase.co\",\"headers\":[{\"cf_connecting_ip\":\"203.0.113.42\",\"user_agent\":\"supabase-js/2.46.1\"}]}],\"response\":[{\"status_code\":201,\"origin_time\":29}]}]}",
+    "{\"id\":\"sb_e3\",\"timestamp\":\"2026-11-30T20:01:03.300Z\",\"source\":\"edge_logs\",\"event_message\":\"DELETE | 403 | https://abc.supabase.co/rest/v1/secrets\",\"metadata\":[{\"request\":[{\"method\":\"DELETE\",\"path\":\"/rest/v1/secrets\",\"protocol\":\"https\",\"host\":\"abc.supabase.co\",\"headers\":[{\"cf_connecting_ip\":\"198.51.100.77\",\"user_agent\":\"curl/8.7.1\"}]}],\"response\":[{\"status_code\":403,\"origin_time\":4}]}]}",
+    "{\"id\":\"sb_e4\",\"timestamp\":\"2026-11-30T20:01:04.400Z\",\"source\":\"edge_logs\",\"event_message\":\"PUT | 200 | https://abc.supabase.co/storage/v1/object/avatars\",\"metadata\":[{\"request\":[{\"method\":\"PUT\",\"path\":\"/storage/v1/object/avatars\",\"protocol\":\"https\",\"host\":\"abc.supabase.co\",\"headers\":[{\"cf_connecting_ip\":\"203.0.113.44\",\"user_agent\":\"Mozilla/5.0\"}]}],\"response\":[{\"status_code\":200,\"origin_time\":41}]}]}",
+    "{\"id\":\"sb_a1\",\"timestamp\":\"2026-11-30T20:01:05.500Z\",\"source\":\"auth_logs\",\"event_message\":\"login succeeded\",\"metadata\":[{\"auth_event\":[{\"action\":\"login\",\"actor_id\":\"usr_sb_1\",\"actor_username\":\"alice@acme.example\",\"traits\":{\"provider\":\"email\"}}],\"level\":\"info\",\"remote_addr\":\"10.128.4.19:49812\",\"status\":200}]}",
+    "{\"id\":\"sb_a2\",\"timestamp\":\"2026-11-30T20:01:06.600Z\",\"source\":\"auth_logs\",\"event_message\":\"login failed\",\"metadata\":[{\"auth_event\":[{\"action\":\"login\",\"actor_id\":\"usr_sb_2\",\"actor_username\":\"bob@acme.example\",\"traits\":{\"provider\":\"password\"}}],\"level\":\"warning\",\"remote_addr\":\"192.0.2.88:52100\",\"status\":400}]}",
+    "{\"id\":\"sb_a3\",\"timestamp\":\"2026-11-30T20:01:07.700Z\",\"source\":\"auth_logs\",\"event_message\":\"logout succeeded\",\"metadata\":[{\"auth_event\":[{\"action\":\"logout\",\"actor_id\":\"usr_sb_1\",\"actor_username\":\"alice@acme.example\",\"traits\":{\"provider\":\"email\"}}],\"level\":\"info\",\"remote_addr\":\"10.128.4.19:49815\",\"status\":204}]}",
+    "{\"id\":\"sb_a4\",\"timestamp\":\"2026-11-30T20:01:08.800Z\",\"source\":\"auth_logs\",\"event_message\":\"token refreshed\",\"metadata\":[{\"auth_event\":[{\"action\":\"token_refreshed\",\"actor_id\":\"usr_sb_3\",\"actor_username\":\"carol@acme.example\",\"traits\":{\"provider\":\"saml\"}}],\"level\":\"info\",\"remote_addr\":\"198.51.100.14:60211\",\"status\":200}]}",
+    "{\"id\":\"sb_p1\",\"timestamp\":\"2026-11-30T20:01:09.100Z\",\"source\":\"postgres_logs\",\"event_message\":\"connection authorized\",\"metadata\":[{\"parsed\":[{\"user_name\":\"authenticator\",\"database_name\":\"postgres\",\"command_tag\":\"SELECT\",\"error_severity\":\"LOG\",\"session_id\":\"674b1a01.1c2\",\"application_name\":\"postgrest\"}]}]}",
+    "{\"id\":\"sb_p2\",\"timestamp\":\"2026-11-30T20:01:10.200Z\",\"source\":\"postgres_logs\",\"event_message\":\"role modified\",\"metadata\":[{\"parsed\":[{\"user_name\":\"postgres\",\"database_name\":\"postgres\",\"command_tag\":\"ALTER ROLE\",\"error_severity\":\"LOG\",\"session_id\":\"674b1a02.1c3\",\"application_name\":\"psql\"}]}]}",
+    "{\"id\":\"sb_p3\",\"timestamp\":\"2026-11-30T20:01:11.300Z\",\"source\":\"postgres_logs\",\"event_message\":\"permission denied for table secrets\",\"metadata\":[{\"parsed\":[{\"user_name\":\"anon\",\"database_name\":\"postgres\",\"command_tag\":\"SELECT\",\"error_severity\":\"ERROR\",\"session_id\":\"674b1a03.1c4\",\"application_name\":\"postgrest\"}]}]}",
+    "{\"id\":\"sb_p4\",\"timestamp\":\"2026-11-30T20:01:12.400Z\",\"source\":\"postgres_logs\",\"event_message\":\"table dropped\",\"metadata\":[{\"parsed\":[{\"user_name\":\"postgres\",\"database_name\":\"postgres\",\"command_tag\":\"DROP TABLE\",\"error_severity\":\"WARNING\",\"session_id\":\"674b1a04.1c5\",\"application_name\":\"migrations\"}]}]}"
+  ]
+}

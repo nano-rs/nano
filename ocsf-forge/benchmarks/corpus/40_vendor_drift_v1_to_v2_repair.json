@@ -1,0 +1,32 @@
+{
+  "id": "vendor_drift_v1_to_v2_repair",
+  "category": "cat5_hostile_dirty_drift",
+  "vendor": "Acme Edge Gateway (v1 -> v2 Schema Drift)",
+  "description": "Paired schema-drift benchmark: v1 flat HTTP gateway baseline (`samples`) paired with v2 drifted samples (`drift_v2_samples`) that add new fields (`tls_ja4`, `waf_score`, `geo_asn`) and rename/nest core fields (`client_ip` -> `network.client.ip`, `http_method` -> `http.request.method`, `status_code` -> `http.response.status`), benchmarking `repair_on_drift_with_prior_ir` and the <=10% v1 field-drop gate.",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.http_method",
+    "http_response.code"
+  ],
+  "samples": [
+    "{\"timestamp\": \"2026-11-27T14:00:01Z\", \"client_ip\": \"198.51.100.14\", \"host\": \"api.example.com\", \"http_method\": \"GET\", \"url_path\": \"/v1/orders\", \"full_url\": \"https://api.example.com/v1/orders\", \"status_code\": 200, \"user_agent\": \"Mozilla/5.0\", \"bytes_sent\": 256, \"bytes_recv\": 4096, \"action\": \"allow\"}",
+    "{\"timestamp\": \"2026-11-27T14:00:05Z\", \"client_ip\": \"203.0.113.55\", \"host\": \"api.example.com\", \"http_method\": \"POST\", \"url_path\": \"/v1/login\", \"full_url\": \"https://api.example.com/v1/login\", \"status_code\": 401, \"user_agent\": \"curl/8.5.0\", \"bytes_sent\": 180, \"bytes_recv\": 120, \"action\": \"deny\"}",
+    "{\"timestamp\": \"2026-11-27T14:00:10Z\", \"client_ip\": \"192.0.2.44\", \"host\": \"shop.example.com\", \"http_method\": \"PUT\", \"url_path\": \"/v1/cart/9\", \"full_url\": \"https://shop.example.com/v1/cart/9\", \"status_code\": 200, \"user_agent\": \"okhttp/4.12\", \"bytes_sent\": 512, \"bytes_recv\": 1024, \"action\": \"allow\"}",
+    "{\"timestamp\": \"2026-11-27T14:00:15Z\", \"client_ip\": \"198.51.100.33\", \"host\": \"api.example.com\", \"http_method\": \"DELETE\", \"url_path\": \"/v1/tokens/4\", \"full_url\": \"https://api.example.com/v1/tokens/4\", \"status_code\": 204, \"user_agent\": \"axios/1.7.0\", \"bytes_sent\": 96, \"bytes_recv\": 0, \"action\": \"allow\"}",
+    "{\"timestamp\": \"2026-11-27T14:00:20Z\", \"client_ip\": \"203.0.113.88\", \"host\": \"api.example.com\", \"http_method\": \"GET\", \"url_path\": \"/v1/admin\", \"full_url\": \"https://api.example.com/v1/admin\", \"status_code\": 403, \"user_agent\": \"python-requests/2.32\", \"bytes_sent\": 144, \"bytes_recv\": 220, \"action\": \"block\"}",
+    "{\"timestamp\": \"2026-11-27T14:00:25Z\", \"client_ip\": \"198.51.100.19\", \"host\": \"cdn.example.com\", \"http_method\": \"HEAD\", \"url_path\": \"/assets/app.js\", \"full_url\": \"https://cdn.example.com/assets/app.js\", \"status_code\": 304, \"user_agent\": \"Mozilla/5.0\", \"bytes_sent\": 88, \"bytes_recv\": 0, \"action\": \"allow\"}"
+  ],
+  "drift_v2_samples": [
+    "{\"timestamp\": \"2026-11-27T15:00:01Z\", \"schema_version\": \"2.0\", \"network\": {\"client\": {\"ip\": \"198.51.100.41\", \"geo_asn\": \"AS64512\"}}, \"http\": {\"request\": {\"method\": \"GET\", \"host\": \"api.example.com\", \"path\": \"/v2/orders\", \"url\": \"https://api.example.com/v2/orders\", \"user_agent\": \"Mozilla/5.0\", \"bytes\": 300}, \"response\": {\"status\": 200, \"bytes\": 8192}}, \"security\": {\"action\": \"allow\", \"tls_ja4\": \"t13d1516h2_8daaf6152771_e5627efa2ab1\", \"waf_score\": 98}}",
+    "{\"timestamp\": \"2026-11-27T15:00:05Z\", \"schema_version\": \"2.0\", \"network\": {\"client\": {\"ip\": \"203.0.113.66\", \"geo_asn\": \"AS64513\"}}, \"http\": {\"request\": {\"method\": \"POST\", \"host\": \"api.example.com\", \"path\": \"/v2/login\", \"url\": \"https://api.example.com/v2/login\", \"user_agent\": \"curl/8.5.0\", \"bytes\": 210}, \"response\": {\"status\": 403, \"bytes\": 190}}, \"security\": {\"action\": \"block\", \"tls_ja4\": \"t13d1516h2_000000000001_000000000002\", \"waf_score\": 12}}",
+    "{\"timestamp\": \"2026-11-27T15:00:10Z\", \"schema_version\": \"2.0\", \"network\": {\"client\": {\"ip\": \"192.0.2.51\", \"geo_asn\": \"AS64514\"}}, \"http\": {\"request\": {\"method\": \"PUT\", \"host\": \"shop.example.com\", \"path\": \"/v2/cart/12\", \"url\": \"https://shop.example.com/v2/cart/12\", \"user_agent\": \"okhttp/4.12\", \"bytes\": 640}, \"response\": {\"status\": 200, \"bytes\": 2048}}, \"security\": {\"action\": \"allow\", \"tls_ja4\": \"t13d1516h2_8daaf6152771_e5627efa2ab1\", \"waf_score\": 96}}",
+    "{\"timestamp\": \"2026-11-27T15:00:15Z\", \"schema_version\": \"2.0\", \"network\": {\"client\": {\"ip\": \"198.51.100.52\", \"geo_asn\": \"AS64512\"}}, \"http\": {\"request\": {\"method\": \"DELETE\", \"host\": \"api.example.com\", \"path\": \"/v2/tokens/9\", \"url\": \"https://api.example.com/v2/tokens/9\", \"user_agent\": \"axios/1.7.0\", \"bytes\": 110}, \"response\": {\"status\": 204, \"bytes\": 0}}, \"security\": {\"action\": \"allow\", \"tls_ja4\": \"t13d1516h2_8daaf6152771_e5627efa2ab1\", \"waf_score\": 99}}",
+    "{\"timestamp\": \"2026-11-27T15:00:20Z\", \"schema_version\": \"2.0\", \"network\": {\"client\": {\"ip\": \"203.0.113.91\", \"geo_asn\": \"AS64515\"}}, \"http\": {\"request\": {\"method\": \"POST\", \"host\": \"api.example.com\", \"path\": \"/v2/graphql\", \"url\": \"https://api.example.com/v2/graphql\", \"user_agent\": \"python-requests/2.32\", \"bytes\": 920}, \"response\": {\"status\": 429, \"bytes\": 310}}, \"security\": {\"action\": \"deny\", \"tls_ja4\": \"t13d1516h2_000000000003_000000000004\", \"waf_score\": 25}}",
+    "{\"timestamp\": \"2026-11-27T15:00:25Z\", \"schema_version\": \"2.0\", \"network\": {\"client\": {\"ip\": \"198.51.100.73\", \"geo_asn\": \"AS64512\"}}, \"http\": {\"request\": {\"method\": \"GET\", \"host\": \"cdn.example.com\", \"path\": \"/assets/v2.js\", \"url\": \"https://cdn.example.com/assets/v2.js\", \"user_agent\": \"Mozilla/5.0\", \"bytes\": 120}, \"response\": {\"status\": 200, \"bytes\": 16384}}, \"security\": {\"action\": \"allow\", \"tls_ja4\": \"t13d1516h2_8daaf6152771_e5627efa2ab1\", \"waf_score\": 99}}"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "okta_scaleft",
+  "category": "gsec_w7_iam_sso_pam",
+  "vendor": "Okta Scaleft",
+  "description": "Google SecOps [OKTA_SCALEFT] (JSON) — Okta Advanced Server Access (ScaleFT) JSON SSH/RDP grant and audit logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3003,
+    4007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":\"ev_asa_9001\",\"timestamp\":\"2026-11-15T11:20:00Z\",\"details\":{\"type\":\"server.ssh.grant\",\"actor\":\"alice@corp.example\",\"project_name\":\"prod-linux\",\"server_hostname\":\"app-prod-01.corp.internal\",\"target_user\":\"ubuntu\",\"client_ip\":\"198.51.100.11\",\"bastion\":\"bastion-us-east.corp.internal\",\"outcome\":\"success\"}}",
+    "{\"id\":\"ev_asa_9002\",\"timestamp\":\"2026-11-15T11:23:00Z\",\"details\":{\"type\":\"server.ssh.deny\",\"actor\":\"bob@corp.example\",\"project_name\":\"prod-linux\",\"server_hostname\":\"db-prod-01.corp.internal\",\"target_user\":\"root\",\"client_ip\":\"198.51.100.12\",\"bastion\":\"bastion-us-east.corp.internal\",\"outcome\":\"denied\"}}",
+    "{\"id\":\"ev_asa_9003\",\"timestamp\":\"2026-11-15T11:26:00Z\",\"details\":{\"type\":\"server.rdp.grant\",\"actor\":\"carol@corp.example\",\"project_name\":\"prod-windows\",\"server_hostname\":\"win-app-02.corp.internal\",\"target_user\":\"corp_admin\",\"client_ip\":\"198.51.100.13\",\"bastion\":\"bastion-us-east.corp.internal\",\"outcome\":\"success\"}}",
+    "{\"id\":\"ev_asa_9004\",\"timestamp\":\"2026-11-15T11:29:00Z\",\"details\":{\"type\":\"server.sudo.execute\",\"actor\":\"dave@corp.example\",\"project_name\":\"prod-linux\",\"server_hostname\":\"app-prod-01.corp.internal\",\"target_user\":\"root\",\"client_ip\":\"198.51.100.14\",\"bastion\":\"bastion-us-east.corp.internal\",\"outcome\":\"success\"}}",
+    "{\"id\":\"ev_asa_9005\",\"timestamp\":\"2026-11-15T11:32:00Z\",\"details\":{\"type\":\"client.enroll\",\"actor\":\"eve@corp.example\",\"project_name\":\"prod-linux\",\"server_hostname\":\"wkst-eng-05.corp.internal\",\"target_user\":\"alice\",\"client_ip\":\"198.51.100.15\",\"bastion\":\"bastion-us-east.corp.internal\",\"outcome\":\"success\"}}",
+    "{\"id\":\"ev_asa_9006\",\"timestamp\":\"2026-11-15T11:35:00Z\",\"details\":{\"type\":\"server.ssh.session_end\",\"actor\":\"frank@corp.example\",\"project_name\":\"staging-linux\",\"server_hostname\":\"stg-api-01.corp.internal\",\"target_user\":\"deploy\",\"client_ip\":\"198.51.100.16\",\"bastion\":\"bastion-us-east.corp.internal\",\"outcome\":\"success\"}}",
+    "{\"id\":\"ev_asa_9007\",\"timestamp\":\"2026-11-15T11:38:00Z\",\"details\":{\"type\":\"policy.update\",\"actor\":\"grace@corp.example\",\"project_name\":\"prod-linux\",\"server_hostname\":\"asa-control.corp.internal\",\"target_user\":\"secadmin\",\"client_ip\":\"198.51.100.17\",\"bastion\":\"bastion-us-east.corp.internal\",\"outcome\":\"success\"}}"
+  ]
+}

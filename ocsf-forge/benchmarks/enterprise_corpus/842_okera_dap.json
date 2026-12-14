@@ -1,0 +1,25 @@
+{
+  "id": "okera_dap",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Okera Dynamic Access Platform",
+  "description": "Google SecOps [OKERA_DAP] (JSON) — Okera Dynamic Access Platform JSON data lake access and policy audit logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-15T10:12:00Z\",\"event_type\":\"DATA_ACCESS\",\"user\":\"alice@corp.example\",\"roles\":[\"engineering\"],\"client_ip\":\"10.14.2.11\",\"dataset\":\"finance.customer_transactions\",\"operation\":\"SELECT\",\"allowed\":true,\"rows_scanned\":12040,\"policy_applied\":\"mask_ssn_pii\",\"engine\":\"Spark\",\"duration_ms\":180}",
+    "{\"timestamp\":\"2026-11-15T10:16:00Z\",\"event_type\":\"DATA_ACCESS\",\"user\":\"bob@corp.example\",\"roles\":[\"finance\"],\"client_ip\":\"10.14.2.12\",\"dataset\":\"hr.employee_salaries\",\"operation\":\"SELECT\",\"allowed\":false,\"rows_scanned\":0,\"policy_applied\":\"deny_non_hr_role\",\"engine\":\"Presto\",\"duration_ms\":225}",
+    "{\"timestamp\":\"2026-11-15T10:20:00Z\",\"event_type\":\"DATA_ACCESS\",\"user\":\"carol@corp.example\",\"roles\":[\"security\"],\"client_ip\":\"10.14.2.13\",\"dataset\":\"analytics.clickstream\",\"operation\":\"SELECT\",\"allowed\":true,\"rows_scanned\":85000,\"policy_applied\":\"allow_analyst\",\"engine\":\"Databricks\",\"duration_ms\":270}",
+    "{\"timestamp\":\"2026-11-15T10:24:00Z\",\"event_type\":\"DATA_ACCESS\",\"user\":\"dave@corp.example\",\"roles\":[\"it\"],\"client_ip\":\"10.14.2.14\",\"dataset\":\"finance.vendor_invoices\",\"operation\":\"SELECT\",\"allowed\":true,\"rows_scanned\":3420,\"policy_applied\":\"tokenize_account_num\",\"engine\":\"Snowflake\",\"duration_ms\":315}",
+    "{\"timestamp\":\"2026-11-15T10:28:00Z\",\"event_type\":\"DATA_ACCESS\",\"user\":\"eve@corp.example\",\"roles\":[\"sales\"],\"client_ip\":\"10.14.2.15\",\"dataset\":\"legal.contracts_meta\",\"operation\":\"INSERT\",\"allowed\":true,\"rows_scanned\":12,\"policy_applied\":\"allow_legal_write\",\"engine\":\"Spark\",\"duration_ms\":360}",
+    "{\"timestamp\":\"2026-11-15T10:32:00Z\",\"event_type\":\"DATA_ACCESS\",\"user\":\"frank@corp.example\",\"roles\":[\"legal\"],\"client_ip\":\"10.14.2.16\",\"dataset\":\"hr.employee_pii\",\"operation\":\"SELECT\",\"allowed\":false,\"rows_scanned\":0,\"policy_applied\":\"deny_unmasked_export\",\"engine\":\"Trino\",\"duration_ms\":405}",
+    "{\"timestamp\":\"2026-11-15T10:36:00Z\",\"event_type\":\"DATA_ACCESS\",\"user\":\"grace@corp.example\",\"roles\":[\"hr\"],\"client_ip\":\"10.14.2.17\",\"dataset\":\"analytics.product_metrics\",\"operation\":\"SELECT\",\"allowed\":true,\"rows_scanned\":44100,\"policy_applied\":\"allow_all_eng\",\"engine\":\"Spark\",\"duration_ms\":450}"
+  ]
+}

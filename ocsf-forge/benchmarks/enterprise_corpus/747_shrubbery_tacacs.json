@@ -1,0 +1,23 @@
+{
+  "id": "shrubbery_tacacs",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Shrubbery TACACS+",
+  "description": "Google SecOps [SHRUBBERY_TACACS] (SYSLOG + KV) — Shrubbery Networks tac_plus TACACS+ command accounting syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 15:50:01 tacacs01.corp.internal tac_plus[2910]: 2026-11-15 15:50:01 +0000 10.1.0.2 netops tty2 10.10.2.28 stop task_id=412 timezone=UTC service=shell start_time=1794757801 priv-lvl=15 cmd=show running-config",
+    "<134>Nov 15 15:50:29 tacacs01.corp.internal tac_plus[2910]: 2026-11-15 15:50:29 +0000 10.1.0.2 netops tty2 10.10.2.28 stop task_id=413 timezone=UTC service=shell start_time=1794757829 priv-lvl=15 cmd=configure terminal",
+    "<134>Nov 15 15:51:14 tacacs01.corp.internal tac_plus[2910]: 2026-11-15 15:51:14 +0000 10.1.0.5 netadmin vty0 10.10.2.30 start task_id=414 timezone=UTC service=shell start_time=1794757874 priv-lvl=15 cmd=show bgp summary",
+    "<134>Nov 15 15:51:48 tacacs01.corp.internal tac_plus[2910]: 2026-11-15 15:51:48 +0000 10.1.0.5 netadmin vty0 10.10.2.30 stop task_id=415 timezone=UTC service=shell start_time=1794757908 priv-lvl=15 cmd=write memory",
+    "<134>Nov 15 15:52:22 tacacs01.corp.internal tac_plus[2910]: 2026-11-15 15:52:22 +0000 10.1.2.10 secops vty1 10.10.2.42 stop task_id=416 timezone=UTC service=shell start_time=1794757942 priv-lvl=7 cmd=show access-lists",
+    "<134>Nov 15 15:53:08 tacacs01.corp.internal tac_plus[2910]: 2026-11-15 15:53:08 +0000 10.1.0.3 helpdesk01 vty0 10.10.2.58 stop task_id=417 timezone=UTC service=shell start_time=1794757988 priv-lvl=1 cmd=show interfaces status",
+    "<134>Nov 15 15:53:45 tacacs01.corp.internal tac_plus[2910]: 2026-11-15 15:53:45 +0000 10.1.0.2 netops tty2 10.10.2.28 stop task_id=418 timezone=UTC service=shell start_time=1794758025 priv-lvl=15 cmd=exit"
+  ]
+}

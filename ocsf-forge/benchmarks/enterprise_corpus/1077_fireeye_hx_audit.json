@@ -1,0 +1,26 @@
+{
+  "id": "fireeye_hx_audit",
+  "category": "gsec_w9_security_infra",
+  "vendor": "FireEye HX Audit",
+  "description": "Google SecOps [FIREEYE_HX_AUDIT] (XML) — FireEye HX Endpoint Security compact single-line XML audit logs",
+  "expected_format": "xml",
+  "expected_class_uids": [
+    6003,
+    2004,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<AuditEvent xmlns=\"http://fireeye.com/hx/audit\"><Timestamp>2026-11-15T22:00:05Z</Timestamp><EventId>HX-77410</EventId><Category>Containment</Category><Action>RequestHostContainment</Action><Actor>a.morgan</Actor><SourceIP>10.12.4.28</SourceIP><TargetHost>wkstn-fin-014.corp.internal</TargetHost><Result>Success</Result></AuditEvent>",
+    "<AuditEvent xmlns=\"http://fireeye.com/hx/audit\"><Timestamp>2026-11-16T22:07:18Z</Timestamp><EventId>HX-77411</EventId><Category>Acquisition</Category><Action>CreateTriageAcquisition</Action><Actor>b.patel</Actor><SourceIP>10.15.8.21</SourceIP><TargetHost>srv-app-02.corp.internal</TargetHost><Result>Success</Result></AuditEvent>",
+    "<AuditEvent xmlns=\"http://fireeye.com/hx/audit\"><Timestamp>2026-11-17T22:14:31Z</Timestamp><EventId>HX-77412</EventId><Category>IOC</Category><Action>UploadIndicatorSet</Action><Actor>c.rivera</Actor><SourceIP>10.18.2.44</SourceIP><TargetHost>HX_Controller</TargetHost><Result>Success</Result></AuditEvent>",
+    "<AuditEvent xmlns=\"http://fireeye.com/hx/audit\"><Timestamp>2026-11-18T22:21:44Z</Timestamp><EventId>HX-77413</EventId><Category>Authentication</Category><Action>UserLogin</Action><Actor>d.kim</Actor><SourceIP>10.22.5.14</SourceIP><TargetHost>HX_WebUI</TargetHost><Result>Success</Result></AuditEvent>",
+    "<AuditEvent xmlns=\"http://fireeye.com/hx/audit\"><Timestamp>2026-11-19T22:28:57Z</Timestamp><EventId>HX-77414</EventId><Category>Policy</Category><Action>UpdateRealTimeProtection</Action><Actor>e.vance</Actor><SourceIP>10.28.4.19</SourceIP><TargetHost>Prod_Servers_Policy</TargetHost><Result>Success</Result></AuditEvent>",
+    "<AuditEvent xmlns=\"http://fireeye.com/hx/audit\"><Timestamp>2026-11-15T22:35:11Z</Timestamp><EventId>HX-77415</EventId><Category>Containment</Category><Action>CancelHostContainment</Action><Actor>f.okonkwo</Actor><SourceIP>10.30.1.22</SourceIP><TargetHost>wkstn-fin-014.corp.internal</TargetHost><Result>Success</Result></AuditEvent>",
+    "<AuditEvent xmlns=\"http://fireeye.com/hx/audit\"><Timestamp>2026-11-16T22:42:24Z</Timestamp><EventId>HX-77416</EventId><Category>Search</Category><Action>StartEnterpriseSearch</Action><Actor>g.chen</Actor><SourceIP>10.34.2.55</SourceIP><TargetHost>All_Endpoints</TargetHost><Result>Success</Result></AuditEvent>"
+  ]
+}

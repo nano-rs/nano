@@ -1,0 +1,23 @@
+{
+  "id": "lastpass_enterprise_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "LastPass Password Management",
+  "description": "Google SecOps [LASTPASS] (JSON) — LastPass Enterprise reporting API login and vault activity JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"Time\":\"2026-11-28 14:22:01\",\"Username\":\"alice@example.com\",\"IP_Address\":\"198.51.100.44\",\"Action\":\"Login\",\"Data\":\"Web Vault MFA Verified\",\"Status\":\"Success\",\"Device\":\"Chrome on macOS\"}",
+    "{\"Time\":\"2026-11-28 14:22:07\",\"Username\":\"bob@example.com\",\"IP_Address\":\"203.0.113.77\",\"Action\":\"Failed Login\",\"Data\":\"Invalid Master Password\",\"Status\":\"Failure\",\"Device\":\"Firefox on Windows\"}",
+    "{\"Time\":\"2026-11-28 14:22:13\",\"Username\":\"carol@example.com\",\"IP_Address\":\"10.20.1.18\",\"Action\":\"View Password\",\"Data\":\"aws-prod-console.example.com\",\"Status\":\"Success\",\"Device\":\"Chrome Extension\"}",
+    "{\"Time\":\"2026-11-28 14:22:19\",\"Username\":\"eve@example.com\",\"IP_Address\":\"192.0.2.88\",\"Action\":\"Failed MFA\",\"Data\":\"Authenticator Push Denied\",\"Status\":\"Failure\",\"Device\":\"Edge on Windows\"}",
+    "{\"Time\":\"2026-11-28 14:22:25\",\"Username\":\"adm_dave@example.com\",\"IP_Address\":\"10.20.0.42\",\"Action\":\"Policy Change\",\"Data\":\"Updated Super Admin MFA Policy\",\"Status\":\"Success\",\"Device\":\"Admin Console\"}",
+    "{\"Time\":\"2026-11-28 14:22:31\",\"Username\":\"frank@example.com\",\"IP_Address\":\"10.20.4.12\",\"Action\":\"Share Folder\",\"Data\":\"Shared-DevOps-Vault\",\"Status\":\"Success\",\"Device\":\"Chrome on Linux\"}",
+    "{\"Time\":\"2026-11-28 14:22:38\",\"Username\":\"grace@example.com\",\"IP_Address\":\"198.51.100.62\",\"Action\":\"Logout\",\"Data\":\"Session Ended\",\"Status\":\"Success\",\"Device\":\"Safari on macOS\"}"
+  ]
+}

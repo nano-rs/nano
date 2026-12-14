@@ -1,0 +1,25 @@
+{
+  "id": "sap_hana",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "SAP HANA",
+  "description": "Google SecOps [SAP_HANA] (CSV) — SAP HANA AUDIT_LOG database export CSV (header + 6 data rows)",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "TIMESTAMP,HOST,PORT,SERVICE_NAME,CONNECTION_ID,CLIENT_HOST,CLIENT_IP,USER_NAME,APPLICATION_NAME,AUDIT_POLICY_NAME,EVENT_STATUS,EVENT_LEVEL,EVENT_ACTION,SCHEMA_NAME,OBJECT_NAME,STATEMENT_STRING",
+    "2026-11-19T15:05:11.214Z,hana-prod-01.corp.internal,30003,indexserver,482101,sap-s4p-app01,10.35.1.11,SAPHANADB,ABAP:S4P,Sensitive_Table_Read,SUCCESSFUL,INFO,SELECT,SAPHANADB,USR02,\"SELECT BNAME, BCODE FROM SAPHANADB.USR02\"",
+    "2026-11-19T15:13:29.408Z,hana-prod-01.corp.internal,30003,indexserver,482144,mgmt-jump-01,10.10.2.15,HANA_DBA,HDBStudio,Privilege_Changes,SUCCESSFUL,CRITICAL,GRANT PRIVILEGE,SYS,DATA ADMIN,GRANT DATA ADMIN TO TEMP_DBA01",
+    "2026-11-19T15:22:05.814Z,hana-prod-01.corp.internal,30003,indexserver,482190,wks-dev-44,10.20.4.44,UNKNOWN_USR,hdbsql,Failed_Logins,UNSUCCESSFUL,WARNING,CONNECT,SYS,,CONNECT UNKNOWN_USR PASSWORD '***'",
+    "2026-11-19T15:30:41.119Z,hana-prod-01.corp.internal,30003,indexserver,482215,bi-server-02,10.35.4.18,SVC_BI_RO,SAPAnalyticsCloud,Sensitive_Table_Read,SUCCESSFUL,INFO,SELECT,FIN_MART,GL_BALANCES_2026,SELECT * FROM FIN_MART.GL_BALANCES_2026 WHERE PERIOD = 'Q4'",
+    "2026-11-19T15:39:18.602Z,hana-prod-01.corp.internal,30003,indexserver,482260,mgmt-jump-01,10.10.2.15,HANA_DBA,HDBStudio,User_Management,SUCCESSFUL,ALERT,CREATE USER,SYS,SVC_AUDIT_EXT,CREATE USER SVC_AUDIT_EXT PASSWORD '***'",
+    "2026-11-19T15:47:55.908Z,hana-prod-01.corp.internal,30003,indexserver,482312,wks-fin-22,10.24.2.22,FIN_ANALYST,Excel,DDL_Protection,UNSUCCESSFUL,CRITICAL,DROP TABLE,FIN_MART,PAYROLL_FACT,DROP TABLE FIN_MART.PAYROLL_FACT"
+  ]
+}

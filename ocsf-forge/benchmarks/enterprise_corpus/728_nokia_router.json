@@ -1,0 +1,23 @@
+{
+  "id": "nokia_router",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Nokia Router",
+  "description": "Google SecOps [NOKIA_ROUTER] (SYSLOG + KV) — Nokia 7750 SR OS router security, BGP, and filter syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 13:40:01 sr7750-pe01.corp.internal 2026-11-15T13:40:01Z SECURITY-2009-user_login_success: user=\"netops\" src_ip=\"10.10.2.32\" access=\"ssh\" status=\"success\" vprn=\"0\" msg=\"User netops logged in via SSH\"",
+    "<134>Nov 15 13:40:29 sr7750-pe01.corp.internal 2026-11-15T13:40:29Z SECURITY-2010-user_login_failed: user=\"admin\" src_ip=\"198.51.100.88\" access=\"ssh\" status=\"failed\" vprn=\"0\" msg=\"SSH authentication rejected\"",
+    "<134>Nov 15 13:41:14 sr7750-pe01.corp.internal 2026-11-15T13:41:14Z BGP-2038-tmnxBgpPeerEstablished: user=\"system\" src_ip=\"198.51.100.1\" access=\"bgp\" status=\"up\" vprn=\"100\" msg=\"BGP peer 198.51.100.1 entered Established state\"",
+    "<134>Nov 15 13:41:48 sr7750-pe01.corp.internal 2026-11-15T13:41:48Z FILTER-2001-ip_filter_drop: user=\"system\" src_ip=\"192.0.2.74\" access=\"ip-filter\" status=\"drop\" vprn=\"100\" msg=\"Filter 101 dropped TCP packet to 203.0.113.5:23\"",
+    "<134>Nov 15 13:42:22 sr7750-pe01.corp.internal 2026-11-15T13:42:22Z SYSTEM-2006-cli_config_io: user=\"netops\" src_ip=\"10.10.2.32\" access=\"cli\" status=\"success\" vprn=\"0\" msg=\"Configuration saved to cf3:/config.cfg\"",
+    "<134>Nov 15 13:43:08 sr7750-pe01.corp.internal 2026-11-15T13:43:08Z PORT-2001-tmnxPortUp: user=\"system\" src_ip=\"10.1.0.3\" access=\"port\" status=\"up\" vprn=\"0\" msg=\"Port 1/1/c1/1 operational state up\"",
+    "<134>Nov 15 13:43:45 sr7750-pe01.corp.internal 2026-11-15T13:43:45Z SECURITY-2012-user_logout: user=\"netops\" src_ip=\"10.10.2.32\" access=\"ssh\" status=\"success\" vprn=\"0\" msg=\"User netops logged out\""
+  ]
+}

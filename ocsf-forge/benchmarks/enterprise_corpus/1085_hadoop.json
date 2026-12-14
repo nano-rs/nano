@@ -1,0 +1,25 @@
+{
+  "id": "hadoop",
+  "category": "gsec_w9_devops_cicd",
+  "vendor": "Apache Hadoop",
+  "description": "Google SecOps [HADOOP] (SYSLOG + KV) — Apache Hadoop HDFS NameNode audit key-value events over syslog",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    1001,
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "file.path"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:05 nn01.corp.internal hadoop-audit: timestamp=2026-11-15T17:00:05Z allowed=true ugi=svc_backup@CORP.INTERNAL ip=10.12.4.15 cmd=open src=/data/warehouse/ledger_2026.parquet dst=null perm=null proto=rpc",
+    "<134>Nov 16 17:11:18 nn01.corp.internal hadoop-audit: timestamp=2026-11-16T17:11:18Z allowed=true ugi=svc_etl@CORP.INTERNAL ip=10.12.4.28 cmd=create src=/data/staging/clickstream_20261115.orc dst=null perm=rw-r----- proto=rpc",
+    "<134>Nov 17 17:22:31 nn01.corp.internal hadoop-audit: timestamp=2026-11-17T17:22:31Z allowed=false ugi=svc_deploy@CORP.INTERNAL ip=10.15.8.21 cmd=delete src=/data/pii/customers_master.parquet dst=null perm=null proto=rpc",
+    "<134>Nov 18 17:33:44 nn01.corp.internal hadoop-audit: timestamp=2026-11-18T17:33:44Z allowed=true ugi=svc_scanner@CORP.INTERNAL ip=10.18.2.44 cmd=rename src=/data/raw/batch_19.csv dst=/data/processed/batch_19.csv perm=null proto=rpc",
+    "<134>Nov 19 17:44:57 nn01.corp.internal hadoop-audit: timestamp=2026-11-19T17:44:57Z allowed=true ugi=svc_sync@CORP.INTERNAL ip=10.22.5.14 cmd=setPermission src=/data/finance/q4_close dst=null perm=rwxr-x--- proto=rpc",
+    "<134>Nov 15 17:55:11 nn01.corp.internal hadoop-audit: timestamp=2026-11-15T17:55:11Z allowed=true ugi=svc_billing@CORP.INTERNAL ip=10.28.4.19 cmd=listStatus src=/user/svc_etl/checkpoints dst=null perm=null proto=rpc",
+    "<134>Nov 16 17:07:24 nn01.corp.internal hadoop-audit: timestamp=2026-11-16T17:07:24Z allowed=false ugi=svc_monitor@CORP.INTERNAL ip=10.30.1.22 cmd=setOwner src=/data/compliance/audit_archive dst=null perm=null proto=rpc"
+  ]
+}

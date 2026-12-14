@@ -148,6 +148,81 @@ pub fn secret_from_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// Which ingest door a token opens (NAN-6137).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestMode {
+    /// Events are parsed, run through pipelines and enriched. Refused (403) on
+    /// `POST /v1/direct-ocsf`.
+    #[default]
+    Standard,
+    /// Also accepted on `POST /v1/direct-ocsf`, for a sender that already
+    /// emits OCSF events (Tenzir, Cribl Stream).
+    DirectOcsf,
+}
+
+impl IngestMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::DirectOcsf => "direct_ocsf",
+        }
+    }
+}
+
+/// What a token may do beyond standard ingest. The default is the least
+/// privileged policy, which every token without an explicit one has. The fields
+/// are private so a `standard` policy that skips processing cannot be built.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestTokenPolicy {
+    ingest_mode: IngestMode,
+    skip_enrichment: bool,
+    skip_pipelines: bool,
+}
+
+impl IngestTokenPolicy {
+    /// A `direct_ocsf` token skips both steps unless told otherwise. A
+    /// `standard` token can never skip either.
+    pub fn new(
+        ingest_mode: IngestMode,
+        skip_enrichment: Option<bool>,
+        skip_pipelines: Option<bool>,
+    ) -> Result<Self, String> {
+        let direct = ingest_mode == IngestMode::DirectOcsf;
+        if !direct && (skip_enrichment == Some(true) || skip_pipelines == Some(true)) {
+            return Err(
+                "skip_enrichment and skip_pipelines need ingest_mode \"direct_ocsf\"; a standard token always runs both"
+                    .into(),
+            );
+        }
+        Ok(Self {
+            ingest_mode,
+            skip_enrichment: skip_enrichment.unwrap_or(direct),
+            skip_pipelines: skip_pipelines.unwrap_or(direct),
+        })
+    }
+
+    /// The stored policy. Anything unknown or inconsistent is `standard`.
+    pub fn from_stored(ingest_mode: &str, skip_enrichment: bool, skip_pipelines: bool) -> Self {
+        if ingest_mode != IngestMode::DirectOcsf.as_str() {
+            return Self::default();
+        }
+        Self { ingest_mode: IngestMode::DirectOcsf, skip_enrichment, skip_pipelines }
+    }
+
+    pub fn ingest_mode(&self) -> IngestMode {
+        self.ingest_mode
+    }
+
+    pub fn skip_enrichment(&self) -> bool {
+        self.skip_enrichment
+    }
+
+    pub fn skip_pipelines(&self) -> bool {
+        self.skip_pipelines
+    }
+}
+
 /// How the install token (`VECTOR_AUTH_TOKEN`) is treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -286,6 +361,15 @@ pub struct IngestToken {
     pub revoked_by: Option<Uuid>,
     /// Whether revoke / rotate apply.
     pub revocable: bool,
+    /// Whether the token also opens `POST /v1/direct-ocsf`.
+    #[serde(default)]
+    pub ingest_mode: IngestMode,
+    /// On `/v1/direct-ocsf`: nano adds no enrichment of its own.
+    #[serde(default)]
+    pub skip_enrichment: bool,
+    /// On `/v1/direct-ocsf`: the source's pipelines do not run.
+    #[serde(default)]
+    pub skip_pipelines: bool,
 }
 
 /// Install-token settings (singleton row).

@@ -1,0 +1,26 @@
+{
+  "id": "algosec",
+  "category": "gsec_w9_security_infra",
+  "vendor": "AlgoSec Security Management",
+  "description": "Google SecOps [ALGOSEC] (SYSLOG + KV (CEF)) — AlgoSec Firewall Analyzer and FireFlow CEF policy events over syslog",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    3004,
+    6003,
+    2003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 15 17:00:05 algosec01.corp.internal CEF:0|AlgoSec|FireFlow|A32.50|POLICY_CHANGE|Firewall Rule Change Approved|4|rt=Nov 15 2026 17:00:05 UTC src=10.15.8.21 dhost=fw-edge01.corp.internal suser=a.morgan cs1=CR-2026-4412 cs1Label=ChangeTicket act=APPROVE msg=Approved rule change on perimeter firewall",
+    "<134>Nov 16 17:08:18 algosec01.corp.internal CEF:0|AlgoSec|FireFlow|A32.50|RISK_DETECTED|Risky Any-Any Rule Detected|8|rt=Nov 16 2026 17:08:18 UTC src=10.18.2.44 dhost=fw-dmz02.corp.internal suser=b.patel cs1=RISK-8810 cs1Label=ChangeTicket act=ALERT msg=Permissive inbound rule violates PCI-DSS",
+    "<134>Nov 17 17:16:31 algosec01.corp.internal CEF:0|AlgoSec|FireFlow|A32.50|CHANGE_IMPLEMENTED|Firewall Policy Pushed|3|rt=Nov 17 2026 17:16:31 UTC src=10.22.5.14 dhost=fw-edge01.corp.internal suser=c.rivera cs1=CR-2026-4412 cs1Label=ChangeTicket act=APPLY msg=Implemented rule CR-2026-4412 on PAN-OS",
+    "<134>Nov 18 17:24:44 algosec01.corp.internal CEF:0|AlgoSec|FireFlow|A32.50|AUDIT_LOGIN|AlgoSec Web Console Login|2|rt=Nov 18 2026 17:24:44 UTC src=10.28.4.19 dhost=algosec01.corp.internal suser=d.kim cs1=SESS-102 cs1Label=ChangeTicket act=LOGIN msg=User authenticated to FireFlow via SAML",
+    "<134>Nov 19 17:32:57 algosec01.corp.internal CEF:0|AlgoSec|FireFlow|A32.50|RULE_DECOMMISSION|Unused Rule Scheduled Removal|3|rt=Nov 19 2026 17:32:57 UTC src=10.30.1.22 dhost=fw-core01.corp.internal suser=e.vance cs1=CR-2026-4419 cs1Label=ChangeTicket act=DELETE msg=Flagged 180-day unused rule for cleanup",
+    "<134>Nov 15 17:40:11 algosec01.corp.internal CEF:0|AlgoSec|FireFlow|A32.50|COMPLIANCE_FAIL|SOX Firewall Audit Failure|7|rt=Nov 15 2026 17:40:11 UTC src=10.34.2.55 dhost=fw-fin01.corp.internal suser=f.okonkwo cs1=AUDIT-2026-Q4 cs1Label=ChangeTicket act=ALERT msg=Direct DB port exposure detected from app tier",
+    "<134>Nov 16 17:48:24 algosec01.corp.internal CEF:0|AlgoSec|FireFlow|A32.50|POLICY_REJECTED|High-Risk Rule Request Rejected|6|rt=Nov 16 2026 17:48:24 UTC src=10.40.8.23 dhost=fw-edge02.corp.internal suser=g.chen cs1=CR-2026-4425 cs1Label=ChangeTicket act=REJECT msg=Rejected unrestricted outbound SSH request"
+  ]
+}

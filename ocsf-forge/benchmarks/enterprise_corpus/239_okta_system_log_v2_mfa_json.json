@@ -1,0 +1,22 @@
+{
+  "id": "okta_system_log_v2_mfa_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Okta System Log",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Okta System Log [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "{\"uuid\":\"okta-v2-0001\",\"published\":\"2026-11-28T14:22:01.112Z\",\"eventType\":\"user.authentication.auth_via_mfa\",\"version\":\"0\",\"severity\":\"INFO\",\"displayMessage\":\"Authentication of user via MFA\",\"actor\":{\"id\":\"00u001\",\"type\":\"User\",\"alternateId\":\"alice@corp.example.com\",\"displayName\":\"Alice\"},\"client\":{\"ipAddress\":\"203.0.113.15\",\"userAgent\":{\"browser\":\"CHROME\",\"os\":\"Mac OS X\"}},\"outcome\":{\"result\":\"SUCCESS\",\"reason\":\"FastPass\"},\"authenticationContext\":{\"authenticationProvider\":\"OKTA_AUTHENTICATION_PROVIDER\",\"credentialType\":\"OTP\"}}",
+    "{\"uuid\":\"okta-v2-0002\",\"published\":\"2026-11-28T14:22:05.224Z\",\"eventType\":\"user.mfa.factor.activate\",\"version\":\"0\",\"severity\":\"WARN\",\"displayMessage\":\"Activate factor for user\",\"actor\":{\"id\":\"00u002\",\"type\":\"User\",\"alternateId\":\"bob@corp.example.com\",\"displayName\":\"Bob\"},\"client\":{\"ipAddress\":\"203.0.113.77\",\"userAgent\":{\"browser\":\"CHROME\",\"os\":\"Windows 10\"}},\"outcome\":{\"result\":\"SUCCESS\",\"reason\":\"SIGNED_NONCE\"},\"target\":[{\"id\":\"fct001\",\"type\":\"Factor\",\"displayName\":\"OKTA_VERIFY_PUSH\"}]}",
+    "{\"uuid\":\"okta-v2-0003\",\"published\":\"2026-11-28T14:22:10.336Z\",\"eventType\":\"user.authentication.auth_via_mfa\",\"version\":\"0\",\"severity\":\"WARN\",\"displayMessage\":\"Authentication of user via MFA\",\"actor\":{\"id\":\"00u003\",\"type\":\"User\",\"alternateId\":\"charlie@corp.example.com\",\"displayName\":\"Charlie\"},\"client\":{\"ipAddress\":\"192.0.2.88\",\"userAgent\":{\"browser\":\"FIREFOX\",\"os\":\"Linux\"}},\"outcome\":{\"result\":\"FAILURE\",\"reason\":\"USER_REJECTED_PUSH\"}}",
+    "{\"uuid\":\"okta-v2-0004\",\"published\":\"2026-11-28T14:22:15.448Z\",\"eventType\":\"user.lifecycle.suspend\",\"version\":\"0\",\"severity\":\"INFO\",\"displayMessage\":\"Suspend Okta user\",\"actor\":{\"id\":\"00u001\",\"type\":\"User\",\"alternateId\":\"alice@corp.example.com\",\"displayName\":\"Alice\"},\"client\":{\"ipAddress\":\"203.0.113.10\"},\"outcome\":{\"result\":\"SUCCESS\"},\"target\":[{\"id\":\"00u005\",\"type\":\"User\",\"alternateId\":\"eve@corp.example.com\"}]}",
+    "{\"uuid\":\"okta-v2-0005\",\"published\":\"2026-11-28T14:22:20.560Z\",\"eventType\":\"group.user_membership.add\",\"version\":\"0\",\"severity\":\"INFO\",\"displayMessage\":\"Add user to group membership\",\"actor\":{\"id\":\"00u001\",\"type\":\"User\",\"alternateId\":\"alice@corp.example.com\"},\"client\":{\"ipAddress\":\"203.0.113.10\"},\"outcome\":{\"result\":\"SUCCESS\"},\"target\":[{\"id\":\"00g001\",\"type\":\"UserGroup\",\"displayName\":\"AWS-Prod-Admins\"},{\"id\":\"00u004\",\"type\":\"User\",\"alternateId\":\"dave@corp.example.com\"}]}",
+    "{\"uuid\":\"okta-v2-0006\",\"published\":\"2026-11-28T14:22:25.672Z\",\"eventType\":\"policy.evaluate_sign_on\",\"version\":\"0\",\"severity\":\"WARN\",\"displayMessage\":\"Evaluation of sign-on policy\",\"actor\":{\"id\":\"00u005\",\"type\":\"User\",\"alternateId\":\"eve@corp.example.com\"},\"client\":{\"ipAddress\":\"203.0.113.199\"},\"outcome\":{\"result\":\"DENY\",\"reason\":\"Blocked by ThreatInsight\"},\"securityContext\":{\"isProxy\":true}}"
+  ]
+}

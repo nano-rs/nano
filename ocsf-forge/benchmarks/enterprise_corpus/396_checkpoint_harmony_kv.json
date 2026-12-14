@@ -1,0 +1,23 @@
+{
+  "id": "checkpoint_harmony_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Check Point Harmony",
+  "description": "Google SecOps [CHECKPOINT_HARMONY] (SYSLOG + KV) — Check Point Harmony Connect SASE RFC 5424 structured-data KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01Z harmony-gw-01 CheckPoint 4201 - [action=\"Accept\" ifdir=\"inbound\" loguid=\"{a1b2c3d4-0001}\" origin=\"198.51.100.2\" product=\"Harmony Connect\" src=\"198.51.100.44\" dst=\"10.20.5.10\" user=\"alice@example.com\" auth_method=\"SAML\" event_type=\"VPN_Login\" status=\"Success\"]",
+    "<132>1 2026-11-28T14:22:07Z harmony-gw-01 CheckPoint 4201 - [action=\"Reject\" ifdir=\"inbound\" loguid=\"{a1b2c3d4-0002}\" origin=\"198.51.100.2\" product=\"Harmony Connect\" src=\"203.0.113.77\" dst=\"10.20.5.10\" user=\"bob@example.com\" auth_method=\"SAML\" event_type=\"VPN_Login\" status=\"Failure\"]",
+    "<134>1 2026-11-28T14:22:13Z harmony-gw-01 CheckPoint 4201 - [action=\"Accept\" ifdir=\"inbound\" loguid=\"{a1b2c3d4-0003}\" origin=\"198.51.100.2\" product=\"Harmony Connect\" src=\"198.51.100.18\" dst=\"10.20.3.12\" user=\"carol@example.com\" auth_method=\"OIDC\" event_type=\"ZTNA_Access\" status=\"Success\"]",
+    "<132>1 2026-11-28T14:22:19Z harmony-gw-02 CheckPoint 4201 - [action=\"Drop\" ifdir=\"inbound\" loguid=\"{a1b2c3d4-0004}\" origin=\"198.51.100.3\" product=\"Harmony Connect\" src=\"192.0.2.88\" dst=\"10.20.9.10\" user=\"eve@example.com\" auth_method=\"Certificate\" event_type=\"ZTNA_Access\" status=\"PostureFailed\"]",
+    "<134>1 2026-11-28T14:22:25Z harmony-gw-02 CheckPoint 4201 - [action=\"Accept\" ifdir=\"inbound\" loguid=\"{a1b2c3d4-0005}\" origin=\"198.51.100.3\" product=\"Harmony Connect\" src=\"198.51.100.25\" dst=\"10.20.2.10\" user=\"dave@example.com\" auth_method=\"SAML\" event_type=\"VPN_Login\" status=\"Success\"]",
+    "<134>1 2026-11-28T14:22:31Z harmony-gw-01 CheckPoint 4201 - [action=\"Logout\" ifdir=\"inbound\" loguid=\"{a1b2c3d4-0006}\" origin=\"198.51.100.2\" product=\"Harmony Connect\" src=\"198.51.100.44\" dst=\"10.20.5.10\" user=\"alice@example.com\" auth_method=\"SAML\" event_type=\"VPN_Logout\" status=\"Success\"]",
+    "<132>1 2026-11-28T14:22:38Z harmony-gw-02 CheckPoint 4201 - [action=\"Reject\" ifdir=\"inbound\" loguid=\"{a1b2c3d4-0007}\" origin=\"198.51.100.3\" product=\"Harmony Connect\" src=\"203.0.113.199\" dst=\"10.20.0.10\" user=\"frank@example.com\" auth_method=\"MFA\" event_type=\"VPN_Login\" status=\"MFADenied\"]"
+  ]
+}

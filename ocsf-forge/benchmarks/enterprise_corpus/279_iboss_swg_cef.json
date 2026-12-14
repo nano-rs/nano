@@ -1,0 +1,22 @@
+{
+  "id": "iboss_swg_cef",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Iboss SWG CEF",
+  "description": "Enterprise network firewall sase routing telemetry (CEF) for Iboss SWG CEF [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 iboss-gw-01 CEF:0|iboss|Cloud SWG|10.2|WEB-BLOCK|Malware Site Blocked|8|rt=2026-11-28T14:22:01Z src=10.20.5.33 spt=50100 dst=203.0.113.199 dpt=443 request=https://drop.example.net/payload.exe requestMethod=GET suser=eve@corp.example.com act=Blocked cs1=Malware cs1Label=Category",
+    "<134>Nov 28 14:22:05 iboss-gw-01 CEF:0|iboss|Cloud SWG|10.2|WEB-ALLOW|Web Request Allowed|2|rt=2026-11-28T14:22:05Z src=10.20.1.15 spt=51422 dst=198.51.100.44 dpt=443 request=https://portal.example.com/dashboard requestMethod=GET suser=alice@corp.example.com act=Allowed cs1=Business cs1Label=Category",
+    "<132>Nov 28 14:22:10 iboss-gw-01 CEF:0|iboss|Cloud SWG|10.2|WEB-BLOCK|Phishing Site Blocked|9|rt=2026-11-28T14:22:10Z src=10.20.1.16 spt=52104 dst=192.0.2.66 dpt=443 request=https://phish.example.org/login requestMethod=POST suser=bob@corp.example.com act=Blocked cs1=Phishing cs1Label=Category",
+    "<134>Nov 28 14:22:15 iboss-gw-01 CEF:0|iboss|Cloud SWG|10.2|WEB-ALLOW|Web Request Allowed|2|rt=2026-11-28T14:22:15Z src=10.20.1.18 spt=53011 dst=198.51.100.55 dpt=443 request=https://crm.example.com/api/v2/leads requestMethod=GET suser=charlie@corp.example.com act=Allowed cs1=CRM cs1Label=Category",
+    "<132>Nov 28 14:22:20 iboss-gw-01 CEF:0|iboss|Cloud SWG|10.2|DLP-BLOCK|Data Exfiltration Blocked|8|rt=2026-11-28T14:22:20Z src=10.20.1.25 spt=55210 dst=198.51.100.88 dpt=443 request=https://share.example.org/upload requestMethod=POST suser=dave@corp.example.com act=Blocked cs1=DLP-Confidential cs1Label=Category",
+    "<132>Nov 28 14:22:25 iboss-gw-01 CEF:0|iboss|Cloud SWG|10.2|WEB-BLOCK|Command and Control Blocked|9|rt=2026-11-28T14:22:25Z src=10.20.5.33 spt=50120 dst=203.0.113.199 dpt=8443 request=https://c2.example.net/check requestMethod=GET suser=eve@corp.example.com act=Blocked cs1=C2 cs1Label=Category"
+  ]
+}

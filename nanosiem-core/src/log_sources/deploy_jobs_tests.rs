@@ -484,3 +484,62 @@ fn wire_names_round_trip() {
         assert_eq!(serde_json::to_value(phase).unwrap(), phase.as_str());
     }
 }
+
+#[derive(Debug)]
+struct FakeDbError {
+    code: Option<&'static str>,
+    constraint: Option<&'static str>,
+}
+
+impl std::fmt::Display for FakeDbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fake db error {:?} {:?}", self.code, self.constraint)
+    }
+}
+
+impl std::error::Error for FakeDbError {}
+
+impl sqlx::error::DatabaseError for FakeDbError {
+    fn message(&self) -> &str {
+        "fake db error"
+    }
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.code.map(std::borrow::Cow::Borrowed)
+    }
+    fn constraint(&self) -> Option<&str> {
+        self.constraint
+    }
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::ForeignKeyViolation
+    }
+}
+
+#[test]
+fn missing_log_source_fk_maps_to_not_found() {
+    let fk_err = sqlx::Error::Database(Box::new(FakeDbError {
+        code: Some("23503"),
+        constraint: Some(LOG_SOURCE_FK_CONSTRAINT),
+    }));
+    assert!(matches!(DeployJobError::from(fk_err), DeployJobError::LogSourceNotFound));
+
+    let other_fk = sqlx::Error::Database(Box::new(FakeDbError {
+        code: Some("23503"),
+        constraint: Some("some_other_fkey"),
+    }));
+    assert!(matches!(DeployJobError::from(other_fk), DeployJobError::Store(_)));
+
+    let other_code = sqlx::Error::Database(Box::new(FakeDbError {
+        code: Some("23505"),
+        constraint: Some(LOG_SOURCE_FK_CONSTRAINT),
+    }));
+    assert!(matches!(DeployJobError::from(other_code), DeployJobError::Store(_)));
+}

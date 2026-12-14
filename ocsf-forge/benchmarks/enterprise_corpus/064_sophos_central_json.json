@@ -1,0 +1,23 @@
+{
+  "id": "sophos_central_json",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Sophos Central JSON",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (JSON) for Sophos Central JSON [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"sc-evt-0001\",\"created_at\":\"2026-11-28T14:22:01.120Z\",\"when\":\"2026-11-28T14:22:01.120Z\",\"type\":\"Event::Endpoint::Threat::Detected\",\"severity\":\"high\",\"name\":\"Malware detected: 'Troj/Agent-XYZ' at 'C:\\\\Users\\\\alice\\\\Downloads\\\\invoice.exe'\",\"endpoint_type\":\"computer\",\"endpoint_id\":\"ep-0001\",\"location\":\"wkstn-alice.corp.example.com\",\"suser\":\"CORP\\\\alice\",\"dhost\":\"wkstn-alice.corp.example.com\",\"source\":\"CORP\\\\alice\",\"group\":\"MALWARE\",\"threat\":\"Troj/Agent-XYZ\",\"datastream\":\"event\",\"source_info\":{\"ip\":\"10.20.1.15\"}}",
+    "{\"id\":\"sc-evt-0002\",\"created_at\":\"2026-11-28T14:22:06.230Z\",\"when\":\"2026-11-28T14:22:06.230Z\",\"type\":\"Event::Endpoint::Threat::CleanedUp\",\"severity\":\"medium\",\"name\":\"Malware cleaned up: 'Troj/Agent-XYZ' at 'C:\\\\Users\\\\alice\\\\Downloads\\\\invoice.exe'\",\"endpoint_type\":\"computer\",\"endpoint_id\":\"ep-0001\",\"location\":\"wkstn-alice.corp.example.com\",\"suser\":\"CORP\\\\alice\",\"dhost\":\"wkstn-alice.corp.example.com\",\"source\":\"CORP\\\\alice\",\"group\":\"MALWARE\",\"threat\":\"Troj/Agent-XYZ\",\"datastream\":\"event\",\"source_info\":{\"ip\":\"10.20.1.15\"}}",
+    "{\"id\":\"sc-evt-0003\",\"created_at\":\"2026-11-28T14:22:11.340Z\",\"when\":\"2026-11-28T14:22:11.340Z\",\"type\":\"Event::Endpoint::CoreHmpaDetected\",\"severity\":\"high\",\"name\":\"CryptoGuard detected ransomware in C:\\\\Users\\\\dave\\\\AppData\\\\Local\\\\Temp\\\\enc.exe\",\"endpoint_type\":\"computer\",\"endpoint_id\":\"ep-0004\",\"location\":\"wkstn-dave.corp.example.com\",\"suser\":\"CORP\\\\dave\",\"dhost\":\"wkstn-dave.corp.example.com\",\"source\":\"CORP\\\\dave\",\"group\":\"RUNTIME_DETECTIONS\",\"threat\":\"CryptoGuard\",\"datastream\":\"alert\",\"source_info\":{\"ip\":\"10.20.2.25\"}}",
+    "{\"id\":\"sc-evt-0004\",\"created_at\":\"2026-11-28T14:22:16.450Z\",\"when\":\"2026-11-28T14:22:16.450Z\",\"type\":\"Event::Endpoint::CoreHmpaDetected\",\"severity\":\"high\",\"name\":\"CredGuard prevented LSASS memory read by rundll32.exe\",\"endpoint_type\":\"computer\",\"endpoint_id\":\"ep-0003\",\"location\":\"wkstn-charlie.corp.example.com\",\"suser\":\"CORP\\\\charlie\",\"dhost\":\"wkstn-charlie.corp.example.com\",\"source\":\"CORP\\\\charlie\",\"group\":\"RUNTIME_DETECTIONS\",\"threat\":\"CredGuard\",\"datastream\":\"alert\",\"source_info\":{\"ip\":\"10.20.1.18\"}}",
+    "{\"id\":\"sc-evt-0005\",\"created_at\":\"2026-11-28T14:22:21.560Z\",\"when\":\"2026-11-28T14:22:21.560Z\",\"type\":\"Event::Endpoint::WebFilteringBlocked\",\"severity\":\"medium\",\"name\":\"Access blocked to malicious URL https://c2.example.net/beacon\",\"endpoint_type\":\"computer\",\"endpoint_id\":\"ep-0005\",\"location\":\"wkstn-eve.corp.example.com\",\"suser\":\"CORP\\\\eve\",\"dhost\":\"wkstn-eve.corp.example.com\",\"source\":\"CORP\\\\eve\",\"group\":\"WEB\",\"threat\":\"C2/Generic-A\",\"datastream\":\"event\",\"source_info\":{\"ip\":\"10.20.8.41\"}}",
+    "{\"id\":\"sc-evt-0006\",\"created_at\":\"2026-11-28T14:22:26.670Z\",\"when\":\"2026-11-28T14:22:26.670Z\",\"type\":\"Event::Endpoint::Threat::Detected\",\"severity\":\"high\",\"name\":\"Malware detected: 'Linux/Miner-XMR' at '/tmp/.cache/xmrig'\",\"endpoint_type\":\"server\",\"endpoint_id\":\"ep-0010\",\"location\":\"srv-app-02.corp.example.com\",\"suser\":\"root\",\"dhost\":\"srv-app-02.corp.example.com\",\"source\":\"root\",\"group\":\"MALWARE\",\"threat\":\"Linux/Miner-XMR\",\"datastream\":\"alert\",\"source_info\":{\"ip\":\"10.20.3.12\"}}",
+    "{\"id\":\"sc-evt-0007\",\"created_at\":\"2026-11-28T14:22:31.780Z\",\"when\":\"2026-11-28T14:22:31.780Z\",\"type\":\"Event::Endpoint::DataLossPreventionUserAllowed\",\"severity\":\"low\",\"name\":\"DLP rule matched on upload of Q4_Summary.pdf\",\"endpoint_type\":\"computer\",\"endpoint_id\":\"ep-0006\",\"location\":\"wkstn-frank.corp.example.com\",\"suser\":\"CORP\\\\frank\",\"dhost\":\"wkstn-frank.corp.example.com\",\"source\":\"CORP\\\\frank\",\"group\":\"DLP\",\"threat\":\"\",\"datastream\":\"event\",\"source_info\":{\"ip\":\"10.20.1.40\"}}"
+  ]
+}

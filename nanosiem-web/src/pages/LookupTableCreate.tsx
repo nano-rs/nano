@@ -27,10 +27,12 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
+import { usePivtPage } from '@/contexts/pivt-page';
 import {
   useAddLookupRows,
   useCreateLookupTable,
   useCreateLookupTableFromSchema,
+  useDeleteLookupTable,
   useLookupTables,
   usePreviewUpload,
   useTriggerLookupIngestion,
@@ -1279,6 +1281,7 @@ function UrlMode({ onBack, onCancel, onSaved }: { onBack: () => void; onCancel: 
   const navigate = useNavigate();
   const { toast } = useToast();
   const { mutate: createFromSchema } = useCreateLookupTableFromSchema();
+  const { mutate: deleteTable } = useDeleteLookupTable();
   const { mutate: upsertIngestion } = useUpsertLookupIngestion();
   const { mutate: triggerIngestion } = useTriggerLookupIngestion();
 
@@ -1297,13 +1300,16 @@ function UrlMode({ onBack, onCancel, onSaved }: { onBack: () => void; onCancel: 
 
   const handleSave = async () => {
     setSaving(true);
+    const trimmedName = name.trim();
+    let createdPlaceholder = false;
     try {
       // Create placeholder schema, then attach ingestion + trigger first fetch.
       await createFromSchema({
-        name: name.trim(),
+        name: trimmedName,
         description: desc.trim() || undefined,
         columns: [{ name: '_placeholder', data_type: 'text', nullable: true }],
       });
+      createdPlaceholder = true;
       const ingestionReq: UpsertLookupIngestionRequest = {
         url,
         cron_expression: cron,
@@ -1311,9 +1317,10 @@ function UrlMode({ onBack, onCancel, onSaved }: { onBack: () => void; onCancel: 
         mode,
         enabled,
       };
-      await upsertIngestion({ name: name.trim(), request: ingestionReq });
+      await upsertIngestion({ name: trimmedName, request: ingestionReq });
+      createdPlaceholder = false;
       try {
-        const trig = await triggerIngestion(name.trim());
+        const trig = await triggerIngestion(trimmedName);
         if (trig.status === 'success') {
           toast({ title: 'Lookup table created', description: `${trig.records_ingested ?? 0} rows imported` });
         } else {
@@ -1326,8 +1333,11 @@ function UrlMode({ onBack, onCancel, onSaved }: { onBack: () => void; onCancel: 
       } catch {
         toast({ title: 'Created · first fetch failed', description: 'Will run on schedule' });
       }
-      if (onSaved) onSaved(name.trim()); else navigate(`/rules/lookup-tables/${encodeURIComponent(name.trim())}`);
+      if (onSaved) onSaved(trimmedName); else navigate(`/rules/lookup-tables/${encodeURIComponent(trimmedName)}`);
     } catch (err) {
+      if (createdPlaceholder) {
+        await deleteTable(trimmedName).catch(() => {});
+      }
       toast({
         title: 'Failed to create table',
         description: err instanceof Error ? err.message : 'Unknown error',
@@ -1470,6 +1480,20 @@ export function LookupTableCreate({ tableName, onClose, onSaved }: {
   }, [isUpdate, mode]);
 
   useDocumentTitle(isUpdate ? `Replace data · ${updateName}` : 'New lookup table');
+
+  usePivtPage({
+    icon: 'Grid',
+    getContext: () => ({
+      pageKey: 'lookup-tables',
+      title: isUpdate ? `Replace Lookup Data · ${updateName}` : 'New Lookup Table',
+      facts: [
+        { label: 'mode', value: mode ?? 'choose source' },
+        ...(updateName ? [{ label: 'table', value: updateName }] : []),
+      ],
+      data: { is_update: isUpdate, table_name: updateName ?? null, mode },
+    }),
+    suggestions: ['How should I structure columns and primary keys for a lookup table?'],
+  });
 
   const onCancel = () => { if (onClose) onClose(); else navigate('/rules/lookup-tables'); };
   const onBack = () => setMode(null);

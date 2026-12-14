@@ -1,0 +1,22 @@
+{
+  "id": "huawei_usg_fw_syslog",
+  "category": "firewalls_ngfw",
+  "vendor": "Huawei Usg Fw",
+  "description": "Enterprise firewalls ngfw telemetry (Syslog prose) for Huawei Usg Fw [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 USG6650E-01 %%01POLICY/4/POLICYDENY(l):CID=0x806a2713;The packet was matched by security policy. (SyslogId=1001, Protocol=TCP, SourceIP=203.0.113.77, SourcePort=44100, DestinationIP=198.51.100.10, DestinationPort=22, Action=Deny, PolicyName=Deny-Inbound-SSH, SrcZone=untrust, DstZone=dmz, User=unknown)",
+    "<134>Nov 28 14:22:05 USG6650E-01 %%01SESSION/6/SESSION_TEARDOWN(l):CID=0x806a2713;Session closed. (SyslogId=1002, Protocol=TCP, SourceIP=10.20.1.15, SourcePort=51422, DestinationIP=198.51.100.44, DestinationPort=443, Action=Permit, PolicyName=Trust-to-Untrust-HTTPS, SrcZone=trust, DstZone=untrust, User=alice, SendBytes=1220, RcvBytes=4800, Duration=12)",
+    "<134>Nov 28 14:22:10 USG6650E-01 %%01SESSION/6/SESSION_TEARDOWN(l):CID=0x806a2713;Session closed. (SyslogId=1003, Protocol=UDP, SourceIP=10.20.1.18, SourcePort=53011, DestinationIP=192.0.2.53, DestinationPort=53, Action=Permit, PolicyName=Allow-DNS, SrcZone=trust, DstZone=untrust, User=charlie, SendBytes=96, RcvBytes=192, Duration=1)",
+    "<132>Nov 28 14:22:15 USG6650E-02 %%01POLICY/4/POLICYDENY(l):CID=0x806a2714;The packet was matched by security policy. (SyslogId=1004, Protocol=TCP, SourceIP=10.20.5.33, SourcePort=49880, DestinationIP=10.20.9.5, DestinationPort=445, Action=Deny, PolicyName=Deny-Lateral-SMB, SrcZone=corp, DstZone=db, User=diana)",
+    "<134>Nov 28 14:22:20 USG6650E-02 %%01SESSION/6/SESSION_TEARDOWN(l):CID=0x806a2714;Session closed. (SyslogId=1005, Protocol=TCP, SourceIP=10.20.1.25, SourcePort=55210, DestinationIP=198.51.100.88, DestinationPort=8443, Action=Permit, PolicyName=Allow-CI, SrcZone=trust, DstZone=untrust, User=bob, SendBytes=2048, RcvBytes=8192, Duration=42)",
+    "<132>Nov 28 14:22:25 USG6650E-01 %%01POLICY/4/POLICYDENY(l):CID=0x806a2713;The packet was matched by security policy. (SyslogId=1006, Protocol=TCP, SourceIP=10.20.8.41, SourcePort=50100, DestinationIP=203.0.113.199, DestinationPort=8080, Action=Deny, PolicyName=Block-C2, SrcZone=trust, DstZone=untrust, User=eve)"
+  ]
+}

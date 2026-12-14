@@ -1,0 +1,25 @@
+{
+  "id": "sentry",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Sentry",
+  "description": "Google SecOps [SENTRY] (JSON) — Sentry Organization Audit Log JSON access, token, and configuration events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"snt-9001\",\"timestamp\":\"2026-11-15T11:40:00Z\",\"organization\":\"corp-eng\",\"actor\":{\"email\":\"alice@corp.example\",\"ip_address\":\"198.51.100.11\"},\"event\":\"member.invite\",\"target_object\":\"bob@corp.example\",\"project\":\"billing-api\",\"data\":{\"role\":\"admin\",\"team\":\"engineering\"},\"status\":\"success\"}",
+    "{\"event_id\":\"snt-9002\",\"timestamp\":\"2026-11-15T11:44:00Z\",\"organization\":\"corp-eng\",\"actor\":{\"email\":\"bob@corp.example\",\"ip_address\":\"198.51.100.12\"},\"event\":\"org.edit\",\"target_object\":\"carol@corp.example\",\"project\":\"corp-eng\",\"data\":{\"role\":\"owner\",\"team\":\"finance\"},\"status\":\"success\"}",
+    "{\"event_id\":\"snt-9003\",\"timestamp\":\"2026-11-15T11:48:00Z\",\"organization\":\"corp-eng\",\"actor\":{\"email\":\"carol@corp.example\",\"ip_address\":\"198.51.100.13\"},\"event\":\"token.create\",\"target_object\":\"dave@corp.example\",\"project\":\"payments-svc\",\"data\":{\"role\":\"member\",\"team\":\"security\"},\"status\":\"success\"}",
+    "{\"event_id\":\"snt-9004\",\"timestamp\":\"2026-11-15T11:52:00Z\",\"organization\":\"corp-eng\",\"actor\":{\"email\":\"dave@corp.example\",\"ip_address\":\"198.51.100.14\"},\"event\":\"project.create\",\"target_object\":\"eve@corp.example\",\"project\":\"identity-gw\",\"data\":{\"role\":\"admin\",\"team\":\"it\"},\"status\":\"success\"}",
+    "{\"event_id\":\"snt-9005\",\"timestamp\":\"2026-11-15T11:56:00Z\",\"organization\":\"corp-eng\",\"actor\":{\"email\":\"eve@corp.example\",\"ip_address\":\"198.51.100.15\"},\"event\":\"sso.edit\",\"target_object\":\"frank@corp.example\",\"project\":\"corp-eng\",\"data\":{\"role\":\"owner\",\"team\":\"sales\"},\"status\":\"success\"}",
+    "{\"event_id\":\"snt-9006\",\"timestamp\":\"2026-11-15T12:00:00Z\",\"organization\":\"corp-eng\",\"actor\":{\"email\":\"frank@corp.example\",\"ip_address\":\"198.51.100.16\"},\"event\":\"member.remove\",\"target_object\":\"grace@corp.example\",\"project\":\"legacy-web\",\"data\":{\"role\":\"member\",\"team\":\"legal\"},\"status\":\"success\"}",
+    "{\"event_id\":\"snt-9007\",\"timestamp\":\"2026-11-15T12:04:00Z\",\"organization\":\"corp-eng\",\"actor\":{\"email\":\"grace@corp.example\",\"ip_address\":\"198.51.100.17\"},\"event\":\"key.rotate\",\"target_object\":\"alice@corp.example\",\"project\":\"billing-api\",\"data\":{\"role\":\"admin\",\"team\":\"hr\"},\"status\":\"success\"}"
+  ]
+}

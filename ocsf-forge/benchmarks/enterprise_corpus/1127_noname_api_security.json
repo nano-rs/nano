@@ -1,0 +1,26 @@
+{
+  "id": "noname_api_security",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "Noname API Security",
+  "description": "Google SecOps [NONAME_API_SECURITY] (JSON) — Noname API Security posture and runtime threat issue JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"issueId\":\"NN-51000\",\"createdAt\":\"2026-11-15T17:00:05Z\",\"updatedAt\":\"2026-11-15T18:00:05Z\",\"severity\":\"CRITICAL\",\"status\":\"OPEN\",\"category\":\"Runtime\",\"issueType\":\"BOLA_EXPLOIT\",\"apiName\":\"payments-api\",\"host\":\"api.corp.example\",\"uri\":\"/v2/wallets/transfer\",\"method\":\"POST\",\"sourceIp\":\"192.0.2.162\",\"httpStatus\":200,\"environment\":\"production\",\"description\":\"Cross-account wallet transfer detected without ownership check\"}",
+    "{\"issueId\":\"NN-51001\",\"createdAt\":\"2026-11-16T17:13:18Z\",\"updatedAt\":\"2026-11-16T18:13:18Z\",\"severity\":\"HIGH\",\"status\":\"OPEN\",\"category\":\"Posture\",\"issueType\":\"UNAUTHENTICATED_PII\",\"apiName\":\"customer-api\",\"host\":\"api.corp.example\",\"uri\":\"/v1/leads/export\",\"method\":\"GET\",\"sourceIp\":\"192.0.2.188\",\"httpStatus\":200,\"environment\":\"production\",\"description\":\"Endpoint returned PII payload without Bearer auth header\"}",
+    "{\"issueId\":\"NN-51002\",\"createdAt\":\"2026-11-17T17:26:31Z\",\"updatedAt\":\"2026-11-17T18:26:31Z\",\"severity\":\"HIGH\",\"status\":\"MITIGATED\",\"category\":\"Runtime\",\"issueType\":\"MASS_ASSIGNMENT\",\"apiName\":\"profile-api\",\"host\":\"api.corp.example\",\"uri\":\"/v1/users/me\",\"method\":\"PATCH\",\"sourceIp\":\"192.0.2.201\",\"httpStatus\":403,\"environment\":\"production\",\"description\":\"Attempted privilege escalation via isAdmin body parameter\"}",
+    "{\"issueId\":\"NN-51003\",\"createdAt\":\"2026-11-18T17:39:44Z\",\"updatedAt\":\"2026-11-18T18:39:44Z\",\"severity\":\"MEDIUM\",\"status\":\"OPEN\",\"category\":\"Posture\",\"issueType\":\"SENSITIVE_DATA_IN_URL\",\"apiName\":\"billing-api\",\"host\":\"api.corp.example\",\"uri\":\"/v1/invoices\",\"method\":\"GET\",\"sourceIp\":\"192.0.2.219\",\"httpStatus\":200,\"environment\":\"production\",\"description\":\"Session identifier passed in URL query string\"}",
+    "{\"issueId\":\"NN-51004\",\"createdAt\":\"2026-11-19T17:52:57Z\",\"updatedAt\":\"2026-11-19T18:52:57Z\",\"severity\":\"CRITICAL\",\"status\":\"OPEN\",\"category\":\"Runtime\",\"issueType\":\"SSRF_ATTEMPT\",\"apiName\":\"webhooks-api\",\"host\":\"api.corp.example\",\"uri\":\"/v1/hooks/test\",\"method\":\"POST\",\"sourceIp\":\"198.51.100.19\",\"httpStatus\":400,\"environment\":\"production\",\"description\":\"Webhook target pointed to cloud metadata IP range\"}",
+    "{\"issueId\":\"NN-51005\",\"createdAt\":\"2026-11-15T17:06:11Z\",\"updatedAt\":\"2026-11-15T18:06:11Z\",\"severity\":\"MEDIUM\",\"status\":\"RESOLVED\",\"category\":\"Posture\",\"issueType\":\"CORS_MISCONFIG\",\"apiName\":\"portal-api\",\"host\":\"api.corp.example\",\"uri\":\"/v1/config\",\"method\":\"OPTIONS\",\"sourceIp\":\"198.51.100.34\",\"httpStatus\":200,\"environment\":\"production\",\"description\":\"Wildcard Access-Control-Allow-Origin with credentials\"}",
+    "{\"issueId\":\"NN-51006\",\"createdAt\":\"2026-11-16T17:19:24Z\",\"updatedAt\":\"2026-11-16T18:19:24Z\",\"severity\":\"HIGH\",\"status\":\"OPEN\",\"category\":\"Runtime\",\"issueType\":\"API_ENUMERATION\",\"apiName\":\"orders-api\",\"host\":\"api.corp.example\",\"uri\":\"/v2/orders/lookup\",\"method\":\"GET\",\"sourceIp\":\"198.51.100.52\",\"httpStatus\":404,\"environment\":\"production\",\"description\":\"Sequential order ID enumeration exceeded 500 req/min\"}"
+  ]
+}

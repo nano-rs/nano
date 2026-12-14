@@ -37,6 +37,247 @@ use tokio::sync::RwLock;
 
 use crate::config::ApiConfig;
 
+#[cfg(feature = "enterprise")]
+const NANO_LICENSE_WITNESS_DIR_ENV: &str = "NANO_LICENSE_WITNESS_DIR";
+
+/// Resolve the writable directory for the nanostore sovereign license `.license_witness` anchor.
+/// Prefers `NANO_LICENSE_WITNESS_DIR` (dedicated writable volume/PVC on `nanosiem-api` &
+/// `nanosiem-jobs`) and falls back to `NANO_OCSF_DATA_DIR` only when `NANO_LICENSE_WITNESS_DIR`
+/// is unset or blank.
+#[cfg(feature = "enterprise")]
+fn resolve_nanostore_license_witness_dir(
+    explicit_env: Option<&str>,
+    fallback_data_dir: &std::path::Path,
+) -> (std::path::PathBuf, bool) {
+    if let Some(dir) = explicit_env.map(str::trim).filter(|v| !v.is_empty()) {
+        return (std::path::PathBuf::from(dir), true);
+    }
+    (fallback_data_dir.to_path_buf(), false)
+}
+
+/// Build an optional read-only ClickHouse client for the one-time C05 license
+/// witness handoff when cutting over in place from ClickHouse to NanoStore.
+///
+/// In-place cutover (`docker-compose.inplace-nanostore.yml` layered on top of
+/// `docker-compose.opensource.yml`) inherits `CLICKHOUSE_URL` (plus
+/// `CLICKHOUSE_DATABASE`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`), whereas pure
+/// NanoStore deployments leave `CLICKHOUSE_URL` unset or blank. Because
+/// `DualPool::new_without_clickhouse` binds its internal client to inert
+/// `http://127.0.0.1:1`, this helper constructs the handoff client directly from
+/// the inherited ClickHouse env vars via `clickhouse_transport::client()` (TLS
+/// trust roots + LZ4 network compression pin).
+#[cfg(feature = "enterprise")]
+fn build_clickhouse_handoff_client_from_env<F>(lookup: F) -> Option<clickhouse::Client>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = lookup("CLICKHOUSE_URL")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    let database = lookup("CLICKHOUSE_DATABASE")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "nanosiem".to_string());
+    let user = lookup("CLICKHOUSE_USER")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "nanosiem".to_string());
+    let password = lookup("CLICKHOUSE_PASSWORD").unwrap_or_default();
+
+    nanosiem_core::db::tls_provider::install_default_crypto_provider();
+    let mut client = nanosiem_core::db::clickhouse_transport::client()
+        .with_url(&url)
+        .with_database(&database)
+        .with_user(&user)
+        .with_setting("readonly", "1");
+    if !password.is_empty() {
+        client = client.with_password(&password);
+    }
+    Some(client)
+}
+
+/// Open the stateless `NanoOcsfBackend` when `NANO_OCSF_DATA_DIR` is configured.
+///
+/// Fail-closed: if `NANO_OCSF_DATA_DIR` is non-empty and the backend cannot be
+/// opened (bad permissions, file instead of directory, corrupted manifest), boot
+/// MUST return `Err` instead of silently falling back to a zombie state with
+/// `nano_ocsf = None` and ClickHouse pointed at dead `http://127.0.0.1:1`.
+fn open_nano_ocsf_from_env_value(
+    ocsf_dir_env: Option<&str>,
+) -> Result<
+    (
+        Option<Arc<nanosiem_search::NanoOcsfBackend>>,
+        Option<std::path::PathBuf>,
+    ),
+    DualPoolError,
+> {
+    let Some(trimmed) = ocsf_dir_env.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok((None, None));
+    };
+
+    let data_dir_path = std::path::PathBuf::from(trimmed);
+    match nanosiem_search::NanoOcsfBackend::open(&data_dir_path) {
+        Ok(backend) => {
+            let summary = backend.health_summary();
+            tracing::info!(
+                data_dir = %trimmed,
+                segments = summary.segments,
+                total_rows = summary.total_rows,
+                "nanosiem-api mounted stateless nano-ocsf backend (zero ClickHouse prevalence & risk)"
+            );
+            Ok((Some(Arc::new(backend)), Some(data_dir_path)))
+        }
+        Err(e) => {
+            tracing::error!(
+                data_dir = %trimmed,
+                error = %e,
+                "Failed to open NANO_OCSF_DATA_DIR in nanosiem-api (fail-closed)"
+            );
+            Err(DualPoolError::ConfigError(format!(
+                "Failed to open NANO_OCSF_DATA_DIR '{}' (fail-closed; refusing fallback to ClickHouse): {}",
+                trimmed, e
+            )))
+        }
+    }
+}
+
+/// Core [`DetectionService`] builder using a pre-configured [`SearchService`]
+/// (with `NanoOcsfCoreSearchExecutor` already attached in `nanostore` mode) so
+/// meloD `/api/melod/detection` validation and `/api/melod/detection/tune`
+/// historical analysis never hit dead ClickHouse.
+fn build_detection_service_core(
+    dual_pool: &DualPool,
+    lookup_service: LookupService,
+    prevalence_service: PrevalenceService,
+    profile: Arc<dyn nanosiem_core::schema::SchemaProfile>,
+    search_service: SearchService,
+) -> DetectionService {
+    DetectionService::with_dual_pool_prevalence_and_profile(
+        dual_pool,
+        lookup_service,
+        prevalence_service,
+        profile,
+    )
+    .with_search_service(search_service)
+}
+
+/// Build the application [`DetectionService`] with webhooks attached on top of
+/// [`build_detection_service_core`].
+fn build_detection_service_with_search(
+    dual_pool: &DualPool,
+    lookup_service: LookupService,
+    prevalence_service: PrevalenceService,
+    profile: Arc<dyn nanosiem_core::schema::SchemaProfile>,
+    search_service: SearchService,
+) -> DetectionService {
+    let pg_pool = dual_pool.postgres().clone();
+    let health_pool = pg_pool.clone();
+    build_detection_service_core(
+        dual_pool,
+        lookup_service,
+        prevalence_service,
+        profile,
+        search_service,
+    )
+    .with_webhook_service(nanosiem_core::webhooks::WebhookService::new(
+        nanosiem_core::webhooks::WebhookRepository::new(pg_pool),
+    ))
+    .with_system_health(nanosiem_core::system_health::SystemHealthRepository::new(
+        health_pool,
+    ))
+}
+
+/// Ensure a user/AI-facing [`SearchService`] (used by `ShadowInvestigationService`,
+/// notebook chat, and in-process hunts) has [`NanoOcsfCoreSearchExecutor`] installed
+/// whenever `nanostore` mode is active (`A8.4`), guaranteeing zero ClickHouse queries
+/// against the dead `127.0.0.1:1` placeholder client.
+fn build_user_search_service_for_nanostore_with_sql_executor(
+    base_search_service: &SearchService,
+    nano_ocsf: Option<&Arc<nanosiem_search::NanoOcsfBackend>>,
+    shared_sql_executor: Option<&Arc<nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor>>,
+) -> SearchService {
+    let mut service = base_search_service.clone();
+    if let Some(nano_backend) = nano_ocsf {
+        // Always replace the internal spine executor on `user_search_service` with the
+        // fail-closed `for_user_traffic` executor so user-facing paths can never self-elevate
+        // to the reserved Priority 0 detection/scorer lane.
+        let exec = match shared_sql_executor {
+            Some(shared) => {
+                super::nano_search_executor::NanoOcsfCoreSearchExecutor::with_shared_sql_executor(
+                    Arc::clone(nano_backend),
+                    Arc::clone(shared),
+                    nanosiem_search::QueryLane::Interactive,
+                    false,
+                )
+            }
+            None => super::nano_search_executor::NanoOcsfCoreSearchExecutor::for_user_traffic(
+                Arc::clone(nano_backend),
+            ),
+        };
+        service.set_external_executor(Arc::new(exec));
+    }
+    service
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_user_search_service_for_nanostore(
+    base_search_service: &SearchService,
+    nano_ocsf: Option<&Arc<nanosiem_search::NanoOcsfBackend>>,
+) -> SearchService {
+    build_user_search_service_for_nanostore_with_sql_executor(base_search_service, nano_ocsf, None)
+}
+
+/// Construct [`ShadowInvestigationService`] with explicit nanostore `external_executor`
+/// verification so automated SOC triage hunts execute against `NanoOcsfBackend` rather
+/// than a dead ClickHouse client (`A8.4`).
+#[cfg(feature = "enterprise")]
+fn build_shadow_investigation_service_with_sql_executor(
+    pg_pool: sqlx::PgPool,
+    dual_pool: &DualPool,
+    user_search_service: &SearchService,
+    nano_ocsf: Option<&Arc<nanosiem_search::NanoOcsfBackend>>,
+    shared_sql_executor: Option<&Arc<nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor>>,
+    ai_client: Arc<dyn nanosiem_core::extensions::AiClient>,
+    max_concurrent: usize,
+) -> Arc<ShadowInvestigationService> {
+    let shadow_search = build_user_search_service_for_nanostore_with_sql_executor(
+        user_search_service,
+        nano_ocsf,
+        shared_sql_executor,
+    );
+    if nano_ocsf.is_some() {
+        tracing::info!(
+            external_executor = shadow_search.has_external_executor(),
+            max_concurrent,
+            "ShadowInvestigationService wired with NanoOcsfCoreSearchExecutor (zero ClickHouse)"
+        );
+    }
+    Arc::new(
+        ShadowInvestigationService::new(pg_pool, shadow_search, ai_client, max_concurrent)
+            .with_audit_emitter(AuditEmitter::new(dual_pool.clone())),
+    )
+}
+
+#[cfg(all(feature = "enterprise", test))]
+fn build_shadow_investigation_service(
+    pg_pool: sqlx::PgPool,
+    dual_pool: &DualPool,
+    user_search_service: &SearchService,
+    nano_ocsf: Option<&Arc<nanosiem_search::NanoOcsfBackend>>,
+    ai_client: Arc<dyn nanosiem_core::extensions::AiClient>,
+    max_concurrent: usize,
+) -> Arc<ShadowInvestigationService> {
+    build_shadow_investigation_service_with_sql_executor(
+        pg_pool,
+        dual_pool,
+        user_search_service,
+        nano_ocsf,
+        None,
+        ai_client,
+        max_concurrent,
+    )
+}
+
 impl AppState {
     /// Create a new application state with DualPool (ClickHouse + PostgreSQL)
     ///
@@ -46,14 +287,59 @@ impl AppState {
     ///
     /// Requirements: 1.1, 1.2
     pub async fn new_with_dual_pool(dual_pool: DualPool, config: ApiConfig) -> Self {
+        Self::new_with_dual_pool_and_nano(dual_pool, config, None, None).await
+    }
+
+    /// Create application state with an optional pre-mounted `NanoOcsfBackend` (and its
+    /// `data_dir`) so every service built inside construction (`search_service`,
+    /// `user_search_service`, `shadow_investigation`, `sovereign_license`, `lookup_service`)
+    /// routes cleanly to nanostore with zero ClickHouse dependencies from boot.
+    async fn new_with_dual_pool_and_nano(
+        dual_pool: DualPool,
+        config: ApiConfig,
+        nano_ocsf: Option<Arc<nanosiem_search::NanoOcsfBackend>>,
+        nano_data_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         let pg_pool = dual_pool.postgres().clone();
+        nanosiem_core::system_health::install_global_health_pool(pg_pool.clone());
         #[cfg(feature = "enterprise")]
-        let sovereign_license = Arc::new(
+        let sovereign_license = Arc::new(if let Some(ref data_dir) = nano_data_dir {
+            let explicit_witness_env = std::env::var(NANO_LICENSE_WITNESS_DIR_ENV).ok();
+            let (witness_dir, from_explicit_env) = resolve_nanostore_license_witness_dir(
+                explicit_witness_env.as_deref(),
+                data_dir.as_path(),
+            );
+            if !from_explicit_env {
+                tracing::warn!(
+                    data_dir = %data_dir.display(),
+                    "NANO_LICENSE_WITNESS_DIR is unset; falling back to NANO_OCSF_DATA_DIR for .license_witness (mount a dedicated writable NANO_LICENSE_WITNESS_DIR volume if NANO_OCSF_DATA_DIR is read-only)"
+                );
+            }
+            let clickhouse_handoff =
+                build_clickhouse_handoff_client_from_env(|key| std::env::var(key).ok());
+            tracing::info!(
+                witness_dir = %witness_dir.display(),
+                witness_dir_source = if from_explicit_env {
+                    NANO_LICENSE_WITNESS_DIR_ENV
+                } else {
+                    "NANO_OCSF_DATA_DIR"
+                },
+                clickhouse_handoff_configured = clickhouse_handoff.is_some(),
+                "StatefulLicenseAuthority using nanostore dual-anchor monotonic clock witness (zero ClickHouse)"
+            );
+            nanosiem_enterprise::sovereign_license::StatefulLicenseAuthority::production_nanostore_with_clickhouse_handoff(
+                pg_pool.clone(),
+                witness_dir,
+                clickhouse_handoff,
+            )
+        } else {
             nanosiem_enterprise::sovereign_license::StatefulLicenseAuthority::production(
                 pg_pool.clone(),
                 dual_pool.clickhouse().clone(),
-            ),
-        );
+            )
+        });
+        #[cfg(not(feature = "enterprise"))]
+        let _ = &nano_data_dir;
         #[cfg(feature = "enterprise")]
         let license_status =
             Arc::new(RwLock::new(nanosiem_core::license::LicenseStatus::default()));
@@ -61,6 +347,14 @@ impl AppState {
         // sync) are served from installed nano content channels in this
         // process, never from GitHub.
         nanosiem_core::content_bundle::source::install(pg_pool.clone());
+        // Register the Multi-VM enrichment feed object store (when configured via
+        // NANO_COLD_TIER_* / NANO_OBJECT_STORE_*) so enterprise custom-enrichment
+        // publishers in both `api` and `jobs` publish blobs + `pointer.json`.
+        if let Some(store) =
+            crate::handlers::enrichment::build_enrichment_object_store_from_env()
+        {
+            nanosiem_core::enrichment::nano_feeds::register_feed_object_store(store);
+        }
 
         let enrichment_repo = EnrichmentRepository::new(pg_pool.clone());
         // NAN-1117: IP lookups, the source tombstone and the record-count stat
@@ -86,11 +380,13 @@ impl AppState {
         ));
 
         // Create lookup service for search enrichment. NAN-1581: lookup row data
-        // lives in ClickHouse by default (LOOKUP_STORAGE_BACKEND, default
-        // clickhouse); the registry always stays in Postgres. The backfill
-        // migrates existing PG rows on cutover; `postgres` is rollback-only.
+        // lives in ClickHouse by default in dual-mode, and defaults to PostgreSQL
+        // in nanostore mode when LOOKUP_STORAGE_BACKEND is unset (zero ClickHouse).
+        let lookup_backend = crate::config::effective_lookup_storage_backend(
+            nano_ocsf.is_some() || nano_data_dir.is_some(),
+        );
         let lookup_service = LookupService::with_backend(
-            nanosiem_core::lookup::LookupStorageBackend::from_env(),
+            lookup_backend,
             pg_pool.clone(),
             dual_pool.clickhouse().clone(),
         );
@@ -154,30 +450,6 @@ impl AppState {
         #[cfg(feature = "enterprise")]
         let tuning_repository = Arc::new(TuningRepository::new(pg_pool.clone()));
 
-        // Create detection service with prevalence support (needed for materialized views).
-        // The active schema profile (UDM default | OCSF, from NANO_SCHEMA_PROFILE)
-        // is threaded through BOTH halves of the scheduled detection path: the
-        // internal SearchService (rule query targets the profile's logs table and
-        // resolves fields under the active schema) and entity extraction
-        // (auto-detect grouping/scoring uses the profile's entity-extraction
-        // order). NAN-1241 Phase 5.
-        // NAN-1546: wire the webhook service so scheduled detection alerts
-        // actually fire webhooks. Before this, `with_webhook_service` had zero
-        // callers and `webhook_service` was always `None`, so real alerts fired
-        // nothing — only the manual "Send Test" path worked. The scheduler
-        // reuses this exact instance (schedulers.rs), so this is the single
-        // wiring point for the scheduled path. Uses the same env-derived
-        // encryption as the settings handler (decrypts headers/HMAC secrets).
-        let detection_service = DetectionService::with_dual_pool_prevalence_and_profile(
-            &dual_pool,
-            lookup_service.clone(),
-            prevalence_service.clone(),
-            config.schema_profile(),
-        )
-        .with_webhook_service(nanosiem_core::webhooks::WebhookService::new(
-            nanosiem_core::webhooks::WebhookRepository::new(pg_pool.clone()),
-        ));
-
         // Create materialized view generator for real-time detection rules.
         // Uses admin client for DDL operations (CREATE/DROP MATERIALIZED VIEW).
         // The profile parameterizes DDL field-name validation + risk-entity
@@ -225,6 +497,57 @@ impl AppState {
         let inputlookup_service = InputLookupService::new(InputLookupConfig::from_env())
             .with_managed_allowlist(nanosiem_core::inputlookup::allowlist::DeploymentAllowlist::from_env())
             .with_lookup_service(Arc::new(lookup_service.clone()));
+        if let Some(ref nano_backend) = nano_ocsf {
+            // Propagate persisted PG prevalence rarity_threshold + query safety limits to
+            // `state.nano_ocsf` on boot so detections, retro-hunts, and API `| prevalence`
+            // never stay stuck at default 3, and poll every 60s so multi-pod API replicas stay
+            // in sync when another replica updates settings.
+            let initial_prev_cfg = prevalence_service_for_state.get_config().await;
+            nano_backend.set_rarity_threshold(initial_prev_cfg.rarity_threshold);
+            if let Ok(initial_limits) =
+                nanosiem_core::settings::SearchQueryLimitsSettings::new(pg_pool.clone())
+                    .get_config()
+                    .await
+            {
+                nano_backend.set_query_limits(&initial_limits);
+            }
+            {
+                let sync_pool = pg_pool.clone();
+                let sync_nano = Arc::clone(nano_backend);
+                let sync_prev = prevalence_service_for_state.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if let Ok(cfg) =
+                            nanosiem_core::prevalence::PrevalenceSettings::new(sync_pool.clone())
+                                .get_config()
+                                .await
+                        {
+                            if cfg != sync_prev.get_config().await {
+                                sync_nano.set_rarity_threshold(cfg.rarity_threshold);
+                                sync_prev.update_config(cfg).await;
+                            }
+                        }
+                        if let Ok(limits) = nanosiem_core::settings::SearchQueryLimitsSettings::new(
+                            sync_pool.clone(),
+                        )
+                        .get_config()
+                        .await
+                        {
+                            sync_nano.set_query_limits(&limits);
+                        }
+                    }
+                });
+            }
+            nano_backend.set_lookup_provider(Arc::new(
+                nanosiem_search::nano_ocsf::CoreLookupServiceProvider::new(
+                    Some(Arc::new(lookup_service_for_state.clone())),
+                    Some(Arc::new(inputlookup_service.clone())),
+                ),
+            ));
+        }
 
         // Create search service and add inputlookup. The active schema profile
         // (UDM default | OCSF, from NANO_SCHEMA_PROFILE) selects the FROM logs
@@ -258,12 +581,24 @@ impl AppState {
         #[cfg(feature = "enterprise")]
         let risk_service = RiskAnalyticsService::with_dual_pool(&dual_pool);
         #[cfg(feature = "enterprise")]
-        search_service.set_cloud_risk(Arc::new(
-            crate::license_admission::LicensedCloudRiskProvider::new(
-                Arc::new(risk_service.clone()),
-                license_status.clone(),
-            ),
-        ));
+        {
+            let cloud_risk_inner: Arc<dyn nanosiem_core::extensions::CloudRiskProvider> =
+                if let Some(ref nano_backend) = nano_ocsf {
+                    Arc::new(super::NanoCloudRiskProvider::new(
+                        Arc::clone(nano_backend),
+                        pg_pool.clone(),
+                        risk_service.clone(),
+                    ))
+                } else {
+                    Arc::new(risk_service.clone())
+                };
+            search_service.set_cloud_risk(Arc::new(
+                crate::license_admission::LicensedCloudRiskProvider::new(
+                    cloud_risk_inner,
+                    license_status.clone(),
+                ),
+            ));
+        }
         // NAN-4926: `dataset=risk` binds the watchlist weights (enterprise).
         #[cfg(feature = "enterprise")]
         search_service.set_risk_score_weights_source(
@@ -275,12 +610,114 @@ impl AppState {
             ),
         );
 
+        // Share ONE cgroup-sized `Arc<AgentLaneExecutor>` across all 4 nanostore SearchService
+        // spines (`search_service`, `tuning_search_service`, `user_search_service`, and
+        // `shadow_investigation`) so SQL sandboxes never multiply concurrency or memory budgets
+        // (Carbon #480 #1).
+        let shared_nano_sql_executor: Option<
+            Arc<nanosiem_search::nano_ocsf::agentlane::AgentLaneExecutor>,
+        > = nano_ocsf
+            .as_ref()
+            .map(|_| super::nano_search_executor::NanoOcsfCoreSearchExecutor::new_sized_sql_executor());
+
+        // Attach the stateless nanostore executor BEFORE deriving `user_search_service`
+        // and BEFORE cloning either service into ReportService, ShadowInvestigationService,
+        // MelodService, SoarExecutor, TuningOrchestrator, EvidencePackService, or NotebookChat.
+        if let Some(ref nano_backend) = nano_ocsf {
+            let shared_sql = shared_nano_sql_executor
+                .as_ref()
+                .expect("shared_nano_sql_executor initialized when nano_ocsf is Some");
+            nanosiem_core::search::external_executor::install_gdpr_redaction_pool(
+                dual_pool.postgres().clone(),
+            );
+            search_service.set_external_executor(Arc::new(
+                super::nano_search_executor::NanoOcsfCoreSearchExecutor::with_shared_sql_executor(
+                    Arc::clone(nano_backend),
+                    Arc::clone(shared_sql),
+                    nanosiem_search::QueryLane::Interactive,
+                    true,
+                ),
+            ));
+            nanosiem_core::gdpr::AnonymizationService::install_default_search_service(
+                search_service.clone(),
+            );
+            #[cfg(feature = "enterprise")]
+            {
+                nanosiem_enterprise::evidence_pack::EvidencePackService::install_default_search_service(
+                    search_service.clone(),
+                );
+                let nano_for_evidence = Arc::clone(nano_backend);
+                nanosiem_enterprise::evidence_pack::EvidencePackService::install_default_nanostore_storage_stats_provider(
+                    move || {
+                        let stats = nano_for_evidence.storage_stats();
+                        let cold = nano_for_evidence.cold_tier_stats();
+                        let total_bytes = stats.total_size_bytes.saturating_add(cold.cold_bytes);
+                        let effective_retention_days = cold
+                            .effective_retention_days
+                            .or(stats.configured_retention_days)
+                            .filter(|d| *d > 0)
+                            .map(i64::from);
+                        nanosiem_enterprise::evidence_pack::NanostoreStorageSnapshot {
+                            effective_retention_days,
+                            total_bytes: i64::try_from(total_bytes).ok(),
+                            hot_bytes: i64::try_from(stats.total_size_bytes).ok(),
+                            cold_bytes: i64::try_from(cold.cold_bytes).ok(),
+                            hot_segments: stats.segment_count,
+                            cold_segments: cold.cold_segments,
+                            cold_provider: (!cold.provider.trim().is_empty())
+                                .then_some(cold.provider),
+                        }
+                    },
+                );
+            }
+            #[cfg(feature = "enterprise")]
+            {
+                let mut tuning_search_service = search_service.clone();
+                tuning_search_service.set_external_executor(Arc::new(
+                    super::nano_search_executor::NanoOcsfCoreSearchExecutor::with_shared_sql_executor(
+                        Arc::clone(nano_backend),
+                        Arc::clone(shared_sql),
+                        nanosiem_search::QueryLane::Priority0,
+                        true,
+                    ),
+                ));
+                nanosiem_enterprise::tuning::install_default_search_service(tuning_search_service);
+            }
+            #[cfg(feature = "enterprise")]
+            nanosiem_enterprise::cases::audit::install_default_search_service(
+                search_service.clone(),
+            );
+            tracing::info!(
+                "Attached NanoOcsfCoreSearchExecutor to SearchService internal spine + GDPR/EvidencePack/Tuning/CaseAudit defaults (zero ClickHouse)"
+            );
+        }
+
+        // NAN-6081: Construct `detection_service` AFTER `NanoOcsfCoreSearchExecutor`
+        // is attached onto `search_service` so meloD `/api/melod/detection` and
+        // `/api/melod/detection/tune` (plus historical analysis / stepped backtests)
+        // execute directly against `nanostore` instead of dead ClickHouse (`127.0.0.1:1`).
+        // The active schema profile (OCSF in nanostore mode) is threaded through both
+        // query execution and entity extraction, and webhooks remain wired (NAN-1546).
+        let detection_service = build_detection_service_with_search(
+            &dual_pool,
+            lookup_service_for_state.clone(),
+            prevalence_service_for_state.clone(),
+            config.schema_profile(),
+            search_service.clone(),
+        );
+
         // NAN-5470: AI-written searches the API runs in process (pivt notebook
         // chat, the shadow investigation's hunts) run as the interactive search
         // identity (`nanosiem_search`: own profile limits and hourly quota), not
         // as the app's uncapped internal identity. Without a search credential
-        // (older .env, dev stacks) this is the same service.
-        let user_search_service = if dual_pool.has_clickhouse_search() {
+        // (older .env, dev stacks) or in nanostore mode this is the same service.
+        let user_search_service = if nano_ocsf.is_some() {
+            build_user_search_service_for_nanostore_with_sql_executor(
+                &search_service,
+                nano_ocsf.as_ref(),
+                shared_nano_sql_executor.as_ref(),
+            )
+        } else if dual_pool.has_clickhouse_search() {
             // Boot check: a search identity that cannot log in (password not
             // rendered on ClickHouse yet, a restore that changed it) fails
             // every user-facing search. Say so at boot, loudly; SIEM Health
@@ -331,17 +768,15 @@ impl AppState {
                     melod_service.clone(),
                     agent_config_registry.clone(),
                 ));
-            let svc = Arc::new(
-                ShadowInvestigationService::new(
-                    pg_pool.clone(),
-                    user_search_service.clone(),
-                    shadow_ai_client,
-                    3, // max 3 concurrent investigations
-                )
-                .with_audit_emitter(AuditEmitter::new(dual_pool.clone())),
-            );
-
-            svc
+            build_shadow_investigation_service_with_sql_executor(
+                pg_pool.clone(),
+                &dual_pool,
+                &user_search_service,
+                nano_ocsf.as_ref(),
+                shared_nano_sql_executor.as_ref(),
+                shadow_ai_client,
+                3, // max 3 concurrent investigations
+            )
         };
 
         // Build the case-grouping hook for enterprise builds. NAN-744 Phase 2.3
@@ -351,15 +786,28 @@ impl AppState {
         // (case_id stayed NULL). NAN-872 restores the wiring. Open-core
         // builds keep `NoopCaseGroupingHook` on all three services.
         #[cfg(feature = "enterprise")]
-        let case_grouping_hook: Arc<dyn nanosiem_core::extensions::CaseGroupingHook> =
-            Arc::new(crate::license_admission::LicensedCaseGroupingHook::new(
-                nanosiem_enterprise::cases::case_grouping_hook(
+        let case_grouping_hook: Arc<dyn nanosiem_core::extensions::CaseGroupingHook> = {
+            let inner: Arc<dyn nanosiem_core::extensions::CaseGroupingHook> =
+                Arc::new(super::schedulers::PlaybookThreadingCaseGroupingHook::new(
+                    Arc::new(crate::license_admission::LicensedCaseGroupingHook::new(
+                        nanosiem_enterprise::cases::case_grouping_hook(
+                            pg_pool.clone(),
+                            dual_pool.clone(),
+                            shadow_investigation.clone(),
+                        ),
+                        license_status.clone(),
+                    )),
                     pg_pool.clone(),
-                    dual_pool.clone(),
-                    shadow_investigation.clone(),
-                ),
-                license_status.clone(),
-            ));
+                ));
+            Arc::new(
+                nanosiem_core::detection::StormBreakerCaseGroupingHook::with_pg_pool(
+                    inner,
+                    detection_service.case_storm_breaker().clone(),
+                    pg_pool.clone(),
+                )
+                .with_source("case_grouping_hook"),
+            )
+        };
 
         #[cfg(feature = "enterprise")]
         let licensed_shadow_investigation: Arc<
@@ -600,6 +1048,12 @@ impl AppState {
             // P1 audit: shared prevalence handle for in-process config hot-reload
             // (settings PUT handler → live search/detection consumers).
             prevalence_service: prevalence_service_for_state,
+            nano_ocsf,
+            backparse_jobs: Arc::new(crate::handlers::backparse_jobs::BackparseJobRegistry::new()),
+            nano_signal_processor: Arc::new(std::sync::OnceLock::new()),
+            tier0_rules_sync: Arc::new(super::schedulers::Tier0RulesSyncCoordinator::default()),
+            #[cfg(feature = "enterprise")]
+            tuning_cache: nanosiem_core::tuning::TuningCache::new(),
         }
     }
 
@@ -610,11 +1064,30 @@ impl AppState {
     ///
     /// Requirements: 1.1, 1.2, 1.3, 1.5
     pub async fn try_with_dual_pool(config: ApiConfig) -> Result<Self, DualPoolError> {
-        // Try to load DualPool configuration from environment
-        let dual_config = DualPoolConfig::from_env()?;
+        // NAN-6081: Open `NanoOcsfBackend` fail-closed at the top of boot when
+        // `NANO_OCSF_DATA_DIR` is configured so misconfiguration aborts startup
+        // cleanly instead of booting into a zombie `(nano_ocsf = None, clickhouse = 127.0.0.1:1)` state.
+        let ocsf_dir_env = std::env::var("NANO_OCSF_DATA_DIR").ok();
+        let (nano_ocsf, nano_data_dir) =
+            open_nano_ocsf_from_env_value(ocsf_dir_env.as_deref())?;
+        let nano_ocsf_mode = nano_ocsf.is_some();
 
-        // Initialize DualPool
-        let mut dual_pool = DualPool::new(&dual_config).await?;
+        // Try to load DualPool configuration from environment
+        let dual_config = if nano_ocsf_mode {
+            DualPoolConfig::from_env_with_clickhouse_url("http://127.0.0.1:1".to_string())?
+        } else {
+            DualPoolConfig::from_env()?
+        };
+
+        // Initialize DualPool (PostgreSQL-only when NANO_OCSF_DATA_DIR replaces ClickHouse)
+        let mut dual_pool = if nano_ocsf_mode {
+            tracing::info!(
+                "NANO_OCSF_DATA_DIR set — booting nanosiem-api with PostgreSQL only (ZERO ClickHouse)"
+            );
+            DualPool::new_without_clickhouse(&dual_config).await?
+        } else {
+            DualPool::new(&dual_config).await?
+        };
 
         // Serving processes never apply PostgreSQL DDL. The one-shot
         // clickhouse_migrator owns both PG and CH migrations; API/jobs refuse
@@ -719,161 +1192,131 @@ impl AppState {
             "Reconciled v2 entitlement"
         );
 
-        // ClickHouse schema is managed out-of-process by the clickhouse_migrator
-        // binary (NAN-607): K8s pre-deploy Job, or the docker-compose
-        // `clickhouse-migrate` service. We only verify the schema is up-to-date
-        // here — DDL never executes from the api hot path. A stale schema is a
-        // hard startup failure; serving traffic against a behind schema masks
-        // upstream deploy bugs and risks corruption.
-        tracing::info!("Verifying ClickHouse schema version...");
-        let (admin_client, _is_admin) = dual_config.create_admin_clickhouse_client();
-        let ch_migrator =
-            ClickHouseMigrator::new(admin_client, dual_config.clickhouse_database.clone());
-        let ch_migrations_path = std::path::Path::new("./clickhouse");
-        // NAN-5271: an unset profile now means OCSF; refuse it on a UDM install
-        // with the fix, rather than an opaque "ocsf/ migrations behind" error.
-        ch_migrator
-            .refuse_unset_profile_on_udm_install(
-                &std::env::var(nanosiem_core::schema::SCHEMA_PROFILE_ENV).unwrap_or_default(),
-            )
-            .await
-            .map_err(DualPoolError::SchemaBehind)?;
-        ch_migrator
-            .check_schema_up_to_date(ch_migrations_path)
-            .await
-            .map_err(|e| DualPoolError::SchemaBehind(e.to_string()))?;
-        if config.schema_profile().id() == nanosiem_core::schema::SchemaId::Ocsf {
+        if nano_ocsf_mode {
+            tracing::info!(
+                "Skipping ClickHouse schema & table validation (NANO_OCSF_DATA_DIR stateless OCSF mode)"
+            );
+        } else {
+            // ClickHouse schema is managed out-of-process by the clickhouse_migrator
+            // binary (NAN-607): K8s pre-deploy Job, or the docker-compose
+            // `clickhouse-migrate` service. We only verify the schema is up-to-date
+            // here — DDL never executes from the api hot path. A stale schema is a
+            // hard startup failure; serving traffic against a behind schema masks
+            // upstream deploy bugs and risks corruption.
+            tracing::info!("Verifying ClickHouse schema version...");
+            let (admin_client, _is_admin) = dual_config.create_admin_clickhouse_client();
+            let ch_migrator =
+                ClickHouseMigrator::new(admin_client, dual_config.clickhouse_database.clone());
+            let ch_migrations_path = std::path::Path::new("./clickhouse");
+            // NAN-5271: an unset profile now means OCSF; refuse it on a UDM install
+            // with the fix, rather than an opaque "ocsf/ migrations behind" error.
             ch_migrator
-                .check_schema_up_to_date_with_prefix(
-                    std::path::Path::new("./clickhouse/ocsf/migrations"),
-                    "ocsf/",
+                .refuse_unset_profile_on_udm_install(
+                    &std::env::var(nanosiem_core::schema::SCHEMA_PROFILE_ENV).unwrap_or_default(),
                 )
                 .await
-                .map_err(|e| DualPoolError::SchemaBehind(e.to_string()))?;
-        }
-        // Enterprise startup must prove the packaged overlay is present and
-        // current. Skipping an absent directory would serve without the C05
-        // witness schema.
-        #[cfg(feature = "enterprise")]
-        {
-            let ch_enterprise_path = std::path::Path::new("./clickhouse-enterprise");
-            if !ch_enterprise_path.is_dir() {
-                return Err(DualPoolError::SchemaBehind(format!(
-                    "enterprise ClickHouse overlay directory is missing: {}",
-                    ch_enterprise_path.display()
-                )));
-            }
+                .map_err(DualPoolError::SchemaBehind)?;
             ch_migrator
-                .check_schema_up_to_date(ch_enterprise_path)
+                .check_schema_up_to_date(ch_migrations_path)
                 .await
                 .map_err(|e| DualPoolError::SchemaBehind(e.to_string()))?;
-        }
-        tracing::info!("ClickHouse schema version OK");
-
-        // OCSF Phase 3b (NAN-1241): fail-fast validation that the ACTIVE schema
-        // profile's logs table actually carries the columns the profile must
-        // query (its PREWHERE set + `timestamp`). This is the schema analog of
-        // the DualPool/schema-version fail-fast (NAN-800): an OCSF profile
-        // pointed at a UDM table (or vice versa) must error here rather than
-        // silently return empty results at query time.
-        //
-        // For UDM this is a no-op in practice — `nanosiem.logs` (already verified
-        // current above) carries every required column, so a healthy UDM deploy
-        // passes unconditionally and its boot behavior is unchanged.
-        //
-        // The probe is a plain `SELECT … FROM system.columns`; if it can't run
-        // (transient CH read error mid-boot) we log and continue rather than fail
-        // boot on transport flakiness — matching how other boot CH checks degrade.
-        // A genuine table/column mismatch IS a hard boot failure.
-        //
-        // Phase 3b TODO (persistence DEFERRED): the scoping (§2.4) also calls for
-        // persisting the active `SchemaId` in `system_settings` so a later boot
-        // with a *different* `NANO_SCHEMA_PROFILE` against the same data can fail
-        // fast on the mismatch. `system_settings` is a wide single-row
-        // (`id='default'`) table with sqlx COMPILE-TIME-checked queries, not a
-        // generic key/value store — recording the schema there needs a new
-        // migration adding (e.g.) an `active_schema_profile text` column plus a
-        // `query!`-checked read/write, which is out of scope to invent under this
-        // phase's time budget (repo scar: never edit applied migrations; pick the
-        // next number from the highest; verify columns exist). The boot DESCRIBE
-        // probe above already catches the dangerous case (an OCSF profile against
-        // a UDM table fails fast on missing columns), and `/api/schema/fields`
-        // reports the active schema for the frontend — so the persistence row is
-        // an introspection/audit nicety, deferred to a follow-up.
-        {
-            let profile = config.schema_profile();
-            // Resolve the LOCAL table (where columns physically live in cluster
-            // mode), through the same tenant-aware registry SearchService uses.
-            let key = match profile.id() {
-                nanosiem_core::schema::SchemaId::Ocsf => "ocsf_logs",
-                // Spans are a per-query dataset, never the tenant log schema
-                // (NAN-1555); UDM default keeps this unreachable arm total.
-                nanosiem_core::schema::SchemaId::Udm
-                | nanosiem_core::schema::SchemaId::Spans
-                | nanosiem_core::schema::SchemaId::Metrics
-                | nanosiem_core::schema::SchemaId::Risk
-                | nanosiem_core::schema::SchemaId::Signals => "logs",
-            };
-            let local_table = dual_pool.table_names().local(key);
-            match nanosiem_core::schema::validate_active_schema_table(
-                dual_pool.clickhouse(),
-                profile.as_ref(),
-                &local_table,
-            )
-            .await
-            {
-                Ok(()) => {
-                    tracing::info!(
-                        schema = ?profile.id(),
-                        table = %local_table,
-                        "Active schema profile table validated"
-                    );
-                }
-                Err(nanosiem_core::schema::SchemaValidationError::ProbeFailed {
-                    table,
-                    message,
-                }) => {
-                    tracing::warn!(
-                        table = %table,
-                        error = %message,
-                        "Schema profile table validation probe could not run; skipping (CH read error mid-boot)"
-                    );
-                }
-                Err(e) => {
-                    // TableMissing / MissingColumns — a real misconfiguration.
-                    return Err(DualPoolError::SchemaBehind(e.to_string()));
-                }
+            if config.schema_profile().id() == nanosiem_core::schema::SchemaId::Ocsf {
+                ch_migrator
+                    .check_schema_up_to_date_with_prefix(
+                        std::path::Path::new("./clickhouse/ocsf/migrations"),
+                        "ocsf/",
+                    )
+                    .await
+                    .map_err(|e| DualPoolError::SchemaBehind(e.to_string()))?;
             }
-            // CH-2610 (NAN-4923): which `event` JSON type hints this table really
-            // carries. The generator reads a hinted path's typed subcolumn only
-            // when it is live; an unhinted (pre-hint) table keeps the parity form.
-            if profile.id() == nanosiem_core::schema::SchemaId::Ocsf {
-                match nanosiem_core::schema::refresh_live_event_json_hints(
+            // Enterprise startup must prove the packaged overlay is present and
+            // current. Skipping an absent directory would serve without the C05
+            // witness schema.
+            #[cfg(feature = "enterprise")]
+            {
+                let ch_enterprise_path = std::path::Path::new("./clickhouse-enterprise");
+                if !ch_enterprise_path.is_dir() {
+                    return Err(DualPoolError::SchemaBehind(format!(
+                        "enterprise ClickHouse overlay directory is missing: {}",
+                        ch_enterprise_path.display()
+                    )));
+                }
+                ch_migrator
+                    .check_schema_up_to_date(ch_enterprise_path)
+                    .await
+                    .map_err(|e| DualPoolError::SchemaBehind(e.to_string()))?;
+            }
+            tracing::info!("ClickHouse schema version OK");
+
+            {
+                let profile = config.schema_profile();
+                let key = match profile.id() {
+                    nanosiem_core::schema::SchemaId::Ocsf => "ocsf_logs",
+                    nanosiem_core::schema::SchemaId::Udm
+                    | nanosiem_core::schema::SchemaId::Spans
+                    | nanosiem_core::schema::SchemaId::Metrics
+                    | nanosiem_core::schema::SchemaId::Risk
+                    | nanosiem_core::schema::SchemaId::Signals => "logs",
+                };
+                let local_table = dual_pool.table_names().local(key);
+                match nanosiem_core::schema::validate_active_schema_table(
                     dual_pool.clickhouse(),
+                    profile.as_ref(),
                     &local_table,
                 )
                 .await
                 {
-                    Ok(n) => {
-                        tracing::info!(table = %local_table, live_hints = n, "OCSF event JSON type hints detected")
+                    Ok(()) => {
+                        tracing::info!(
+                            schema = ?profile.id(),
+                            table = %local_table,
+                            "Active schema profile table validated"
+                        );
+                    }
+                    Err(nanosiem_core::schema::SchemaValidationError::ProbeFailed {
+                        table,
+                        message,
+                    }) => {
+                        tracing::warn!(
+                            table = %table,
+                            error = %message,
+                            "Schema profile table validation probe could not run; skipping (CH read error mid-boot)"
+                        );
                     }
                     Err(e) => {
-                        tracing::warn!(table = %local_table, error = %e, "OCSF event JSON hint probe failed; using the parity form")
+                        return Err(DualPoolError::SchemaBehind(e.to_string()));
+                    }
+                }
+                if profile.id() == nanosiem_core::schema::SchemaId::Ocsf {
+                    match nanosiem_core::schema::refresh_live_event_json_hints(
+                        dual_pool.clickhouse(),
+                        &local_table,
+                    )
+                    .await
+                    {
+                        Ok(n) => {
+                            tracing::info!(table = %local_table, live_hints = n, "OCSF event JSON type hints detected")
+                        }
+                        Err(e) => {
+                            tracing::warn!(table = %local_table, error = %e, "OCSF event JSON hint probe failed; using the parity form")
+                        }
                     }
                 }
             }
+
+            // Re-detect cluster state. DualPool::new() runs before this check, so
+            // is_clustered may reflect the pre-distributed-tables view; the
+            // pre-deploy migrator creates distributed tables and we need a
+            // post-create read for the runtime pool.
+            dual_pool
+                .refresh_cluster_state(&dual_config.clickhouse_database)
+                .await;
+
+            tracing::info!("DualPool initialized - using ClickHouse for log storage");
         }
 
-        // Re-detect cluster state. DualPool::new() runs before this check, so
-        // is_clustered may reflect the pre-distributed-tables view; the
-        // pre-deploy migrator creates distributed tables and we need a
-        // post-create read for the runtime pool.
-        dual_pool
-            .refresh_cluster_state(&dual_config.clickhouse_database)
-            .await;
-
-        tracing::info!("DualPool initialized - using ClickHouse for log storage");
-        let mut state = Self::new_with_dual_pool(dual_pool, config).await;
+        let mut state =
+            Self::new_with_dual_pool_and_nano(dual_pool, config, nano_ocsf, nano_data_dir).await;
 
         // Swap the in-process presence tracker + marketplace coverage cache
         // for Redis-backed versions so cross-replica state is consistent.
@@ -954,5 +1397,399 @@ impl AppState {
         );
 
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod constructors_nano_ocsf_tests {
+    use super::{build_detection_service_core, open_nano_ocsf_from_env_value};
+    use crate::state::nano_search_executor::NanoOcsfCoreSearchExecutor;
+    use chrono::{Duration, Utc};
+    use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::storage::{
+        write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
+    };
+    use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+    use nanosiem_core::auth::ScopeSet;
+    use nanosiem_core::db::{DualPool, DualPoolError};
+    use nanosiem_core::lookup::{LookupService, LookupStorageBackend};
+    use nanosiem_core::prevalence::PrevalenceService;
+    use nanosiem_core::schema::{OcsfProfile, SchemaProfile};
+    use nanosiem_core::search::{SearchService, TimeRangeInput};
+    use nanosiem_search::NanoOcsfBackend;
+    use std::sync::Arc;
+
+    #[test]
+    fn nano_ocsf_boot_fails_closed_on_invalid_data_dir_and_allows_unset() {
+        // Unset or blank -> ClickHouse dual-pool mode, no error.
+        for unset in [None, Some(""), Some("   \t\n ")] {
+            let (backend, dir) =
+                open_nano_ocsf_from_env_value(unset).expect("unset/blank should not fail");
+            assert!(backend.is_none());
+            assert!(dir.is_none());
+        }
+
+        // Valid empty directory -> mounts NanoOcsfBackend cleanly.
+        let valid_dir = tempfile::tempdir().expect("tempdir");
+        let (backend, dir) = open_nano_ocsf_from_env_value(valid_dir.path().to_str())
+            .expect("valid tempdir should mount nanostore");
+        assert!(backend.is_some());
+        assert_eq!(dir.as_deref(), Some(valid_dir.path()));
+
+        // Regular file passed where a data directory is required -> MUST fail closed
+        // instead of returning `(None, Some(path))` and falling through to 127.0.0.1:1.
+        let file_path = valid_dir.path().join("not_a_directory");
+        std::fs::write(&file_path, b"corrupt").expect("write file");
+        let err = match open_nano_ocsf_from_env_value(file_path.to_str()) {
+            Err(e) => e,
+            Ok(_) => panic!("file path must fail closed instead of zombie fallback"),
+        };
+        assert!(
+            matches!(err, DualPoolError::ConfigError(_)),
+            "expected ConfigError, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detection_service_inherits_nano_ocsf_executor_for_melod_tuning_and_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_ms = Utc::now().timestamp_millis();
+        let ev = serde_json::json!({
+            "class_uid": 3002,
+            "category_uid": 3,
+            "activity_id": 1,
+            "type_uid": 300201,
+            "severity_id": 2,
+            "status_id": 2,
+            "time": now_ms - 5_000,
+            "metadata": { "version": "1.10.0", "product": { "name": "Okta" } },
+            "user": { "name": "alice@corp.local" },
+            "src_endpoint": { "ip": "203.0.113.42" },
+            "message": "Failed MFA challenge"
+        });
+        let stid = deterministic_source_type_id("okta");
+        let rec = OcsfRecord {
+            id: mint_uuidv8(now_ms - 5_000, 3002, stid, 1),
+            event_time_ms: now_ms - 5_000,
+            ingest_time_ms: now_ms - 4_995,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: "okta".to_string(),
+            wire_bytes: serde_json::to_vec(&ev).unwrap().len(),
+            payload: ev,
+            matched_rule_ids: Vec::new(),
+        };
+        let coord = ManifestCoordinator::open(dir.path()).expect("manifest");
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("melod_tune_3002.seg"),
+            vec![rec],
+            WriterConfig {
+                segment_id: "melod_tune_3002".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("write segment");
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "melod_tune_3002.seg".to_string(), "l0"),
+                None,
+            )
+            .expect("commit segment");
+
+        let backend = Arc::new(NanoOcsfBackend::open(dir.path()).expect("open nano-ocsf"));
+        // DualPool with dead ClickHouse 127.0.0.1:1 — any ClickHouse hit fails immediately.
+        let dual_pool =
+            DualPool::new_lazy_standalone("postgres://unused@127.0.0.1:1/unused").expect("lazy pool");
+        let lookup = LookupService::with_backend(
+            LookupStorageBackend::Postgres,
+            dual_pool.postgres().clone(),
+            dual_pool.clickhouse().clone(),
+        );
+        let prevalence = PrevalenceService::new(
+            dual_pool.clickhouse().clone(),
+            dual_pool.table_names(),
+        );
+        let profile: Arc<dyn SchemaProfile> = Arc::new(OcsfProfile::new());
+
+        let mut search_service = SearchService::with_dual_pool_lookup_and_prevalence_and_profile(
+            &dual_pool,
+            lookup.clone(),
+            prevalence.clone(),
+            profile.clone(),
+        );
+        search_service.set_external_executor(Arc::new(NanoOcsfCoreSearchExecutor::new(
+            Arc::clone(&backend),
+        )));
+
+        let detection_service = build_detection_service_core(
+            &dual_pool,
+            lookup,
+            prevalence,
+            profile,
+            search_service,
+        );
+        assert!(
+            detection_service.has_external_search_executor(),
+            "DetectionService must inherit NanoOcsfCoreSearchExecutor so meloD tune/create never hit 127.0.0.1:1"
+        );
+
+        let range = TimeRangeInput::new(
+            Utc::now() - Duration::minutes(10),
+            Utc::now() + Duration::minutes(1),
+        );
+        let analysis = detection_service
+            .analyze_query_with_time_range(
+                "class_uid=3002 status_id=2",
+                range,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .expect("meloD detection historical analysis must run on nanostore without ClickHouse");
+        assert_eq!(analysis.total_matches, 1);
+        assert_eq!(analysis.sample_events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shadow_investigation_search_service_wires_nanostore_executor_without_clickhouse() {
+        use super::build_user_search_service_for_nanostore;
+        use nanosiem_core::search::SearchRequest;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_ms = Utc::now().timestamp_millis();
+        let ev = serde_json::json!({
+            "class_uid": 1007,
+            "category_uid": 1,
+            "activity_id": 1,
+            "type_uid": 100701,
+            "severity_id": 3,
+            "time": now_ms - 5_000,
+            "metadata": { "version": "1.10.0", "product": { "name": "Sysmon" } },
+            "device": { "hostname": "ws-shadow-01" },
+            "process": { "name": "powershell.exe", "cmd_line": "powershell -enc AAA" },
+            "message": "Suspicious PowerShell launch on ws-shadow-01"
+        });
+        let stid = deterministic_source_type_id("windows_sysmon");
+        let rec = OcsfRecord {
+            id: mint_uuidv8(now_ms - 5_000, 1007, stid, 7),
+            event_time_ms: now_ms - 5_000,
+            ingest_time_ms: now_ms - 4_995,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: "windows_sysmon".to_string(),
+            wire_bytes: serde_json::to_vec(&ev).unwrap().len(),
+            payload: ev,
+            matched_rule_ids: Vec::new(),
+        };
+        let coord = ManifestCoordinator::open(dir.path()).expect("manifest");
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.path().join("shadow_inv_1007.seg"),
+            vec![rec],
+            WriterConfig {
+                segment_id: "shadow_inv_1007".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("write segment");
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "shadow_inv_1007.seg".to_string(), "l0"),
+                None,
+            )
+            .expect("commit segment");
+
+        let backend = Arc::new(NanoOcsfBackend::open(dir.path()).expect("open nano-ocsf"));
+        let dual_pool =
+            DualPool::new_lazy_standalone("postgres://unused@127.0.0.1:1/unused").expect("lazy pool");
+        let lookup = LookupService::with_backend(
+            LookupStorageBackend::Postgres,
+            dual_pool.postgres().clone(),
+            dual_pool.clickhouse().clone(),
+        );
+        let prevalence = PrevalenceService::new(
+            dual_pool.clickhouse().clone(),
+            dual_pool.table_names(),
+        );
+        let profile: Arc<dyn SchemaProfile> = Arc::new(OcsfProfile::new());
+
+        // Start from a bare SearchService without external_executor installed.
+        let bare_search = SearchService::with_dual_pool_lookup_and_prevalence_and_profile(
+            &dual_pool,
+            lookup,
+            prevalence,
+            profile,
+        );
+        assert!(!bare_search.has_external_executor());
+
+        // ClickHouse mode (None) keeps external_executor unset.
+        let ch_search = build_user_search_service_for_nanostore(&bare_search, None);
+        assert!(!ch_search.has_external_executor());
+
+        // Nanostore mode installs NanoOcsfCoreSearchExecutor cleanly.
+        let shadow_search = build_user_search_service_for_nanostore(&bare_search, Some(&backend));
+        assert!(
+            shadow_search.has_external_executor(),
+            "ShadowInvestigationService search handle must carry NanoOcsfCoreSearchExecutor in nanostore mode"
+        );
+
+        let request = SearchRequest {
+            query: "class_uid=1007 process.name=\"powershell.exe\"".to_string(),
+            time_range: TimeRangeInput::new(
+                Utc::now() - Duration::minutes(10),
+                Utc::now() + Duration::minutes(1),
+            ),
+            limit: Some(100),
+            offset: None,
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let response = nanosiem_core::search::ai_command_policy::with_ai_origin(
+            None,
+            shadow_search.search(request, &ScopeSet::unrestricted()),
+        )
+        .await
+        .expect("Shadow Investigation search must execute on nanostore without touching dead ClickHouse");
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(
+            backend.lane_headroom_snapshot().elevation_denied_total,
+            0,
+            "normal shadow investigation queries must not falsely trip elevation_denied_total"
+        );
+
+        #[cfg(feature = "enterprise")]
+        {
+            let _svc = super::build_shadow_investigation_service(
+                dual_pool.postgres().clone(),
+                &dual_pool,
+                &bare_search,
+                Some(&backend),
+                Arc::new(nanosiem_core::extensions::NoopAiClient),
+                3,
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "enterprise"))]
+mod license_witness_dir_tests {
+    use super::{build_clickhouse_handoff_client_from_env, resolve_nanostore_license_witness_dir};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn prefers_explicit_license_witness_dir_over_data_dir() {
+        let fallback = Path::new("/var/lib/nanostore-data");
+        let (resolved, explicit) =
+            resolve_nanostore_license_witness_dir(Some("  /var/lib/nano-license-witness  "), fallback);
+        assert!(explicit);
+        assert_eq!(resolved, PathBuf::from("/var/lib/nano-license-witness"));
+    }
+
+    #[test]
+    fn falls_back_to_data_dir_when_license_witness_dir_unset_or_blank() {
+        let fallback = Path::new("/var/lib/nanostore-data");
+        for unset in [None, Some(""), Some("   \t\n ")] {
+            let (resolved, explicit) = resolve_nanostore_license_witness_dir(unset, fallback);
+            assert!(!explicit);
+            assert_eq!(resolved, fallback);
+        }
+    }
+
+    #[test]
+    fn clickhouse_handoff_client_is_none_in_pure_nanostore_and_some_on_cutover() {
+        // Pure NanoStore: CLICKHOUSE_URL unset or blank -> None.
+        assert!(build_clickhouse_handoff_client_from_env(|_| None).is_none());
+        assert!(build_clickhouse_handoff_client_from_env(|k| match k {
+            "CLICKHOUSE_URL" => Some("   \t\n ".to_string()),
+            _ => None,
+        })
+        .is_none());
+
+        // In-place cutover: CLICKHOUSE_URL set -> Some(client).
+        assert!(build_clickhouse_handoff_client_from_env(|k| match k {
+            "CLICKHOUSE_URL" => Some("http://clickhouse:8123".to_string()),
+            "CLICKHOUSE_DATABASE" => Some("nanosiem".to_string()),
+            "CLICKHOUSE_USER" => Some("nanosiem".to_string()),
+            "CLICKHOUSE_PASSWORD" => Some("secret-pass".to_string()),
+            _ => None,
+        })
+        .is_some());
+    }
+
+    #[tokio::test]
+    async fn clickhouse_handoff_client_targets_configured_url_database_and_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_bytes = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while req_bytes.len() < 8192 {
+                let n = sock.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&chunk[..n]);
+                if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&req_bytes).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            req
+        });
+
+        let url = format!("http://{addr}");
+        let client = build_clickhouse_handoff_client_from_env(|k| match k {
+            "CLICKHOUSE_URL" => Some(url.clone()),
+            "CLICKHOUSE_DATABASE" => Some("custom_db".to_string()),
+            "CLICKHOUSE_USER" => Some("handoff_user".to_string()),
+            "CLICKHOUSE_PASSWORD" => Some("handoff_secret".to_string()),
+            _ => None,
+        })
+        .expect("handoff client");
+
+        // Trigger a query against our probe socket; we only inspect the HTTP request wire.
+        let _ = client
+            .with_compression(clickhouse::Compression::None)
+            .query("SELECT 1")
+            .execute()
+            .await;
+
+        let captured = server.await.expect("server join");
+        assert!(
+            captured.contains("database=custom_db"),
+            "expected database=custom_db in request: {captured}"
+        );
+        assert!(
+            captured.contains("network_compression_method=LZ4"),
+            "expected LZ4 compression pin in request: {captured}"
+        );
+        assert!(
+            captured.contains("readonly=1"),
+            "expected readonly=1 in request: {captured}"
+        );
+        let lower = captured.to_ascii_lowercase();
+        assert!(
+            lower.contains("x-clickhouse-user: handoff_user"),
+            "expected x-clickhouse-user header in request: {captured}"
+        );
+        assert!(
+            lower.contains("x-clickhouse-key: handoff_secret"),
+            "expected x-clickhouse-key header in request: {captured}"
+        );
     }
 }

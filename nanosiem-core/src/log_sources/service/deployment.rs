@@ -68,14 +68,19 @@ impl LogSourceService {
         // source renders it again and fails the same way, until someone
         // deletes it. That is the second half of the draft-deploy wedge.
         let was_enabled = log_source.enabled;
+        let nano_ocsf_direct = crate::enrichment::nano_feeds::is_nano_ocsf_mode();
         // NAN-5132 (PR 5): adding a router-fed source goes out in two
         // generations, staged (parked) then activated. See `activation`.
+        // In zero-Vector `nano/spool` mode there is no Vector router to hold.
         let mut two_phase = TwoPhase::new(
-            !was_enabled
+            !nano_ocsf_direct
+                && !was_enabled
                 && activation::available()
                 && activation::eligible(&log_source.kind, &log_source.source_type),
         );
-        let result = self.deploy_locked(id, log_source, progress, &mut two_phase).await;
+        let result = self
+            .deploy_locked(id, log_source, progress, &mut two_phase, nano_ocsf_direct)
+            .await;
         let live = matches!(&result, Ok(r) if r.success);
         if !live && !was_enabled {
             match self.repository().disable(id).await {
@@ -118,6 +123,7 @@ impl LogSourceService {
         log_source: crate::log_sources::types::LogSource,
         progress: &dyn DeployProgress,
         two_phase: &mut TwoPhase,
+        nano_ocsf_direct: bool,
     ) -> Result<DeploymentResult, LogSourceServiceError> {
         tracing::info!(
             "Starting deployment for log source '{}' ({})",
@@ -201,6 +207,18 @@ impl LogSourceService {
             .await?;
 
         tracing::info!("VRL validation passed for log source '{}'", log_source.name);
+
+        // Zero-Vector `nano/spool` mode: bypass Vector config staging, validation,
+        // promotion, and reload — commit the deployed state directly in PostgreSQL
+        // so collector StreamProvisioner (and any internal LogSourceService::deploy
+        // caller) marks streams live without invoking a nonexistent Vector daemon.
+        if nano_ocsf_direct {
+            progress.phase(DeployPhase::Promoting);
+            let pipeline_lock = self.acquire_nanostore_pipeline_lock(id).await?;
+            let commit_res = self.commit_nanostore_deploy(id, None, None).await;
+            pipeline_lock.release().await;
+            return commit_res;
+        }
 
         // Step 2: Get all enabled log sources and deploy them all
         // Enable this log source for deployment

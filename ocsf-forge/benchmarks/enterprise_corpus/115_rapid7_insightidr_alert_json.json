@@ -1,0 +1,22 @@
+{
+  "id": "rapid7_insightidr_alert_json",
+  "category": "endpoint_edr_cwpp_ebpf_vuln",
+  "vendor": "Rapid7 Insightidr Alert",
+  "description": "Enterprise endpoint edr cwpp ebpf vuln telemetry (JSON) for Rapid7 Insightidr Alert [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"idr-inv-0001\",\"title\":\"Attacker Technique - PowerShell Encoded Command\",\"type\":\"ALERT\",\"status\":\"OPEN\",\"priority\":\"HIGH\",\"created_time\":\"2026-11-28T14:22:01Z\",\"source\":\"UBA\",\"actor\":{\"user\":\"alice@corp.example.com\",\"src_ip\":\"10.20.1.15\"},\"asset\":{\"hostname\":\"wkstn-alice.corp.example.com\",\"ip\":\"10.20.1.15\"},\"alert_source\":\"Endpoint Agent\",\"mitre_tactics\":[\"Execution\"],\"indicators\":[\"powershell.exe -NoP -W Hidden -Enc SQBFAFgA\"]}",
+    "{\"id\":\"idr-inv-0002\",\"title\":\"Ingress from Unusual Country\",\"type\":\"ALERT\",\"status\":\"OPEN\",\"priority\":\"MEDIUM\",\"created_time\":\"2026-11-28T14:22:05Z\",\"source\":\"UBA\",\"actor\":{\"user\":\"bob@corp.example.com\",\"src_ip\":\"203.0.113.77\"},\"asset\":{\"hostname\":\"vpn-gw-01.corp.example.com\",\"ip\":\"198.51.100.20\"},\"alert_source\":\"SSO Ingress\",\"mitre_tactics\":[\"Initial Access\"],\"indicators\":[\"203.0.113.77\"]}",
+    "{\"id\":\"idr-inv-0003\",\"title\":\"Lateral Movement - PsExec Service Installed\",\"type\":\"ALERT\",\"status\":\"INVESTIGATING\",\"priority\":\"CRITICAL\",\"created_time\":\"2026-11-28T14:22:10Z\",\"source\":\"ABA\",\"actor\":{\"user\":\"eve@corp.example.com\",\"src_ip\":\"10.20.5.33\"},\"asset\":{\"hostname\":\"srv-dc-01.corp.example.com\",\"ip\":\"10.20.0.10\"},\"alert_source\":\"Windows Event Log\",\"mitre_tactics\":[\"Lateral Movement\"],\"indicators\":[\"PSEXESVC.exe\",\"10.20.5.33\"]}",
+    "{\"id\":\"idr-inv-0004\",\"title\":\"Deception - Honey Credential Used\",\"type\":\"ALERT\",\"status\":\"OPEN\",\"priority\":\"CRITICAL\",\"created_time\":\"2026-11-28T14:22:15Z\",\"source\":\"DECEPTION\",\"actor\":{\"user\":\"svc_honey_backup\",\"src_ip\":\"10.20.5.33\"},\"asset\":{\"hostname\":\"srv-dc-01.corp.example.com\",\"ip\":\"10.20.0.10\"},\"alert_source\":\"Active Directory\",\"mitre_tactics\":[\"Credential Access\"],\"indicators\":[\"svc_honey_backup\"]}",
+    "{\"id\":\"idr-inv-0005\",\"title\":\"Account Added to Domain Admins\",\"type\":\"ALERT\",\"status\":\"OPEN\",\"priority\":\"CRITICAL\",\"created_time\":\"2026-11-28T14:22:20Z\",\"source\":\"UBA\",\"actor\":{\"user\":\"svc_ad_admin\",\"src_ip\":\"10.20.0.15\"},\"destination_account\":\"eve@corp.example.com\",\"asset\":{\"hostname\":\"srv-dc-01.corp.example.com\",\"ip\":\"10.20.0.10\"},\"alert_source\":\"Active Directory\",\"mitre_tactics\":[\"Privilege Escalation\"],\"indicators\":[\"Domain Admins\"]}",
+    "{\"id\":\"idr-inv-0006\",\"title\":\"Suspicious DNS Query to Newly Registered Domain\",\"type\":\"ALERT\",\"status\":\"OPEN\",\"priority\":\"MEDIUM\",\"created_time\":\"2026-11-28T14:22:25Z\",\"source\":\"THREAT_INTEL\",\"actor\":{\"user\":\"charlie@corp.example.com\",\"src_ip\":\"10.20.1.18\"},\"asset\":{\"hostname\":\"wkstn-charlie.corp.example.com\",\"ip\":\"10.20.1.18\"},\"alert_source\":\"DNS\",\"mitre_tactics\":[\"Command and Control\"],\"indicators\":[\"c2.example.net\"]}"
+  ]
+}

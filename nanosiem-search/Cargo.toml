@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 nanosiem-core = { path = "../nanosiem-core" }
 nanosiem-api-lib = { path = "../nanosiem-api-lib" }
+nano-spool = { path = "../nano-spool" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -48,6 +49,10 @@ redis = { version = "1.2", features = ["tokio-comp", "connection-manager"] }
 sha2 = "0.11"
 hex = "0.4"
 flate2 = "1"
+zstd = "0.14"
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.7", features = ["stats"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

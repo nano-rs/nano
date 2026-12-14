@@ -65,6 +65,10 @@ on:
       - scripts/tests/install-legacy-vector-native.test.sh
       - scripts/tests/install_legacy_vector_native.py
       - scripts/tests/nano-ocsf-legacy.test.sh
+      - scripts/tests/storage-cutover.test.sh
+      - scripts/lib/storage-cutover.sh
+      - deploy/compose/docker-compose.inplace-nanostore.yml
+      - deploy/compose/config/nanostore-edge/**
       - scripts/tests/test_ocsf_legacy_backfill.py
       - scripts/ocsf-legacy-backfill.py
       - scripts/lib/ocsf-legacy.sh
@@ -202,6 +206,10 @@ on:
       - scripts/tests/install-legacy-vector-native.test.sh
       - scripts/tests/install_legacy_vector_native.py
       - scripts/tests/nano-ocsf-legacy.test.sh
+      - scripts/tests/storage-cutover.test.sh
+      - scripts/lib/storage-cutover.sh
+      - deploy/compose/docker-compose.inplace-nanostore.yml
+      - deploy/compose/config/nanostore-edge/**
       - scripts/tests/test_ocsf_legacy_backfill.py
       - scripts/ocsf-legacy-backfill.py
       - scripts/lib/ocsf-legacy.sh
@@ -489,6 +497,14 @@ jobs:
             python3 -I scripts/tests/test_ocsf_legacy_backfill.py
           else
             echo "legacy upgrade tests not in this tree (public mirror); skipping"
+          fi
+
+      - name: in-place ClickHouse to nanostore cutover and rollback (round 3 #1)
+        run: |
+          if [ -f scripts/tests/storage-cutover.test.sh ]; then
+            bash scripts/tests/storage-cutover.test.sh
+          else
+            echo "storage-cutover test not in this tree (public mirror); skipping"
           fi
 
       - name: v2.0.30 audit regressions (overlays, TLS preflight, :6000, backup)

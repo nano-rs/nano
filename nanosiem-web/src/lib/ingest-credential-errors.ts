@@ -43,7 +43,7 @@ export function describeIngestCredentialError(err: unknown): IngestCredentialPro
     case 503:
       return {
         title: 'Token delivery is not configured',
-        detail: `${message} Vector reads tokens from the shared dynamic volume; this deployment has none.`,
+        detail: `${message} Configure token delivery to nanostore ingest before issuing named tokens.`,
         terminal: true,
       };
     default:

@@ -1,0 +1,25 @@
+{
+  "id": "illumio_core",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Illumio Core",
+  "description": "Google SecOps [ILLUMIO_CORE] (JSON, SYSLOG, SYSLOG+JSON, SYSLOG+CEF and SYSLOG+KV+JSON.) — Illumio Core PCE micro-segmentation flow and audit JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001,
+    6003,
+    2003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"href\":\"/orgs/1/events/acadd1f9-114b-4a02-a85a-bce309808aa3\",\"timestamp\":\"2026-11-15T16:00:05.042Z\",\"event_type\":\"flow.potentially_blocked\",\"severity\":\"warning\",\"status\":\"potentially_blocked\",\"pce_fqdn\":\"pce01.corp.internal\",\"created_by\":{\"user\":{\"username\":\"a.morgan@corp.example\"}},\"src_ip\":\"10.12.4.15\",\"dst_ip\":\"10.18.2.44\",\"dst_port\":3306,\"proto\":6,\"pd\":2,\"action\":{\"src_ip\":\"10.12.4.15\",\"http_method\":\"POST\",\"api_endpoint\":\"/api/v2/orgs/1/sec_policy\"}}",
+    "{\"href\":\"/orgs/1/events/13c11e59-5405-40aa-aaa6-60281bb4f475\",\"timestamp\":\"2026-11-16T16:14:18.179Z\",\"event_type\":\"flow.blocked\",\"severity\":\"high\",\"status\":\"blocked\",\"pce_fqdn\":\"pce01.corp.internal\",\"created_by\":{\"user\":{\"username\":\"b.patel@corp.example\"}},\"src_ip\":\"10.12.4.28\",\"dst_ip\":\"10.22.5.14\",\"dst_port\":445,\"proto\":6,\"pd\":2,\"action\":{\"src_ip\":\"10.12.4.28\",\"http_method\":\"GET\",\"api_endpoint\":\"/api/v2/orgs/1/workloads\"}}",
+    "{\"href\":\"/orgs/1/events/a142741e-f050-4a52-a126-4c1a4d6d189d\",\"timestamp\":\"2026-11-17T16:28:31.316Z\",\"event_type\":\"flow.allowed\",\"severity\":\"info\",\"status\":\"allowed\",\"pce_fqdn\":\"pce01.corp.internal\",\"created_by\":{\"user\":{\"username\":\"c.rivera@corp.example\"}},\"src_ip\":\"10.15.8.21\",\"dst_ip\":\"10.28.4.19\",\"dst_port\":443,\"proto\":6,\"pd\":0,\"action\":{\"src_ip\":\"10.15.8.21\",\"http_method\":\"GET\",\"api_endpoint\":\"/api/v2/orgs/1/health\"}}",
+    "{\"href\":\"/orgs/1/events/1885f94c-1303-4d32-a3f2-99c23ec1fa49\",\"timestamp\":\"2026-11-18T16:42:44.453Z\",\"event_type\":\"sec_policy.create\",\"severity\":\"info\",\"status\":\"success\",\"pce_fqdn\":\"pce01.corp.internal\",\"created_by\":{\"user\":{\"username\":\"d.kim@corp.example\"}},\"src_ip\":\"10.18.2.44\",\"dst_ip\":\"10.30.1.22\",\"dst_port\":8443,\"proto\":6,\"pd\":0,\"action\":{\"src_ip\":\"10.18.2.44\",\"http_method\":\"POST\",\"api_endpoint\":\"/api/v2/orgs/1/sec_policy/draft/rule_sets\"}}",
+    "{\"href\":\"/orgs/1/events/37fc24d9-a8bf-4c15-a2d3-6beed99aa859\",\"timestamp\":\"2026-11-19T16:56:57.590Z\",\"event_type\":\"user.authenticate\",\"severity\":\"info\",\"status\":\"success\",\"pce_fqdn\":\"pce01.corp.internal\",\"created_by\":{\"user\":{\"username\":\"e.vance@corp.example\"}},\"src_ip\":\"10.22.5.14\",\"dst_ip\":\"10.34.2.55\",\"dst_port\":8443,\"proto\":6,\"pd\":0,\"action\":{\"src_ip\":\"10.22.5.14\",\"http_method\":\"POST\",\"api_endpoint\":\"/api/v2/login_users/authenticate\"}}",
+    "{\"href\":\"/orgs/1/events/800a48ea-4113-4a13-af61-b48a2c861c0c\",\"timestamp\":\"2026-11-15T16:11:11.727Z\",\"event_type\":\"flow.blocked\",\"severity\":\"high\",\"status\":\"blocked\",\"pce_fqdn\":\"pce01.corp.internal\",\"created_by\":{\"user\":{\"username\":\"f.okonkwo@corp.example\"}},\"src_ip\":\"10.28.4.19\",\"dst_ip\":\"10.40.8.23\",\"dst_port\":22,\"proto\":6,\"pd\":2,\"action\":{\"src_ip\":\"10.28.4.19\",\"http_method\":\"GET\",\"api_endpoint\":\"/api/v2/orgs/1/events\"}}",
+    "{\"href\":\"/orgs/1/events/10b95a90-e320-4731-a58f-e08393b6ca0c\",\"timestamp\":\"2026-11-16T16:25:24.864Z\",\"event_type\":\"workload.enforcement_mode_update\",\"severity\":\"warning\",\"status\":\"success\",\"pce_fqdn\":\"pce01.corp.internal\",\"created_by\":{\"user\":{\"username\":\"g.chen@corp.example\"}},\"src_ip\":\"10.30.1.22\",\"dst_ip\":\"10.44.2.18\",\"dst_port\":8443,\"proto\":6,\"pd\":0,\"action\":{\"src_ip\":\"10.30.1.22\",\"http_method\":\"PUT\",\"api_endpoint\":\"/api/v2/orgs/1/workloads/wl-04\"}}"
+  ]
+}

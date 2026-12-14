@@ -1,0 +1,22 @@
+{
+  "id": "cisco_ise_tacacs_kv",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Cisco ISE Tacacs",
+  "description": "Enterprise network switches nac vpn telemetry (KV) for Cisco ISE Tacacs [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ise-psn-01 CISE_TACACS_Authentication 0000002001 1 0 2026-11-28 14:22:01.123 +00:00 0000600001 5201 NOTICE Tacacs-Authentication: TACACS+ Authentication succeeded, ConfigVersionId=102, Device IP Address=10.20.0.21, DestinationIPAddress=10.20.0.50, DestinationPort=49, UserName=netadmin, Protocol=Tacacs, NetworkDeviceName=core-sw-01, Remote-Address=10.20.1.5, Type=Authentication, Action=Login, Privilege-Level=15",
+    "<134>Nov 28 14:22:05 ise-psn-01 CISE_TACACS_Accounting 0000002002 1 0 2026-11-28 14:22:05.234 +00:00 0000600002 3302 NOTICE Tacacs-Accounting: TACACS+ Accounting with Command, ConfigVersionId=102, Device IP Address=10.20.0.21, DestinationIPAddress=10.20.0.50, DestinationPort=49, UserName=netadmin, Protocol=Tacacs, NetworkDeviceName=core-sw-01, Remote-Address=10.20.1.5, Type=Accounting, Privilege-Level=15, CmdSet=configure terminal",
+    "<132>Nov 28 14:22:10 ise-psn-01 CISE_TACACS_Authentication 0000002003 1 0 2026-11-28 14:22:10.345 +00:00 0000600003 5401 NOTICE Tacacs-Authentication: TACACS+ Authentication failed, ConfigVersionId=102, Device IP Address=10.20.0.22, DestinationIPAddress=10.20.0.50, DestinationPort=49, UserName=operator1, Protocol=Tacacs, NetworkDeviceName=edge-rtr-01, Remote-Address=10.20.1.99, Type=Authentication, Action=Login, FailureReason=22056 Subject not found in the applicable identity store",
+    "<134>Nov 28 14:22:15 ise-psn-02 CISE_TACACS_Accounting 0000002004 1 0 2026-11-28 14:22:15.456 +00:00 0000600004 3302 NOTICE Tacacs-Accounting: TACACS+ Accounting with Command, ConfigVersionId=102, Device IP Address=10.20.0.21, DestinationIPAddress=10.20.0.51, DestinationPort=49, UserName=netadmin, Protocol=Tacacs, NetworkDeviceName=core-sw-01, Remote-Address=10.20.1.5, Type=Accounting, Privilege-Level=15, CmdSet=show running-config",
+    "<132>Nov 28 14:22:20 ise-psn-02 CISE_TACACS_Authorization 0000002005 1 0 2026-11-28 14:22:20.567 +00:00 0000600005 5402 NOTICE Tacacs-Authorization: TACACS+ Command Authorization failed, ConfigVersionId=102, Device IP Address=10.20.0.22, DestinationIPAddress=10.20.0.51, DestinationPort=49, UserName=jr_netops, Protocol=Tacacs, NetworkDeviceName=edge-rtr-01, Remote-Address=10.20.1.44, Type=Authorization, Privilege-Level=5, CmdSet=reload",
+    "<134>Nov 28 14:22:25 ise-psn-01 CISE_TACACS_Accounting 0000002006 1 0 2026-11-28 14:22:25.678 +00:00 0000600006 3302 NOTICE Tacacs-Accounting: TACACS+ Accounting stop, ConfigVersionId=102, Device IP Address=10.20.0.21, DestinationIPAddress=10.20.0.50, DestinationPort=49, UserName=netadmin, Protocol=Tacacs, NetworkDeviceName=core-sw-01, Remote-Address=10.20.1.5, Type=Accounting, AcctStatusType=Stop"
+  ]
+}

@@ -283,11 +283,11 @@ export function RulesListPanel({
   };
 
   const getModeColor = (mode: string) => {
-    if (mode === 'unsaved') return 'bg-purple-500/10 text-purple-400';
+    if (mode === 'unsaved') return 'bg-purple-500/10 text-purple-700 dark:text-purple-400';
     if (mode === 'staging') return 'bg-gray-500/10 text-muted-foreground';
-    if (mode === 'paused') return 'bg-amber-500/10 text-amber-400';
+    if (mode === 'paused') return 'bg-amber-500/10 text-amber-700 dark:text-amber-400';
     return mode === 'live'
-      ? 'bg-yellow-500/10 text-yellow-400'
+      ? 'bg-yellow-500/10 text-amber-700 dark:text-yellow-400'
       : 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400';
   };
 
@@ -500,7 +500,7 @@ export function RulesListPanel({
         {onDeleteRule && (
           <ContextMenuItem
             onClick={() => onDeleteRule(rule.id)}
-            className="text-red-400 focus:text-red-400"
+            className="text-red-700 dark:text-red-400 focus:text-red-700 dark:focus:text-red-400"
           >
             <Trash2 className="w-4 h-4 mr-2" />
             Delete Rule

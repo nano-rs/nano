@@ -124,7 +124,7 @@ pub async fn submit_anonymization(
     check_permission(&auth, permissions::GDPR_ANONYMIZE)
         .map_err(|(s, j)| (s, Json(GdprApiError::new(&j.error, &j.message))))?;
 
-    let service = build_service(&state)?;
+    let service = build_service(&state, &auth)?;
 
     let preview = service
         .submit_request(
@@ -172,14 +172,26 @@ pub async fn list_anonymization_requests(
     check_permission(&auth, permissions::GDPR_ANONYMIZE)
         .map_err(|(s, j)| (s, Json(GdprApiError::new(&j.error, &j.message))))?;
 
-    let service = build_service(&state)?;
+    let service = build_service(&state, &auth)?;
     let (limit, offset) =
         nanosiem_api_lib::Pagination::new(params.limit, params.offset).resolved(50, 100);
 
-    let (requests, total) = service
-        .list_requests(limit, offset)
+    // Mythos f016: list ONLY the caller tenant's requests (the service's
+    // `list_requests` reads the whole table across tenants).
+    let scope = TenantScope::for_service(&service);
+    let (ids, total) = scope
+        .owned_request_page(&state.pool, limit, offset)
         .await
-        .map_err(map_err)?;
+        .map_err(internal_err)?;
+    let mut requests = Vec::with_capacity(ids.len());
+    for id in ids {
+        match service.get_request(id).await {
+            Ok(r) => requests.push(r),
+            // Deleted between the page read and the row read — skip it.
+            Err(AnonymizationError::NotFound(_)) => {}
+            Err(e) => return Err(map_err(e)),
+        }
+    }
 
     Ok(Json(AnonymizationListResponse { requests, total }))
 }
@@ -205,7 +217,11 @@ pub async fn get_anonymization_request(
     check_permission(&auth, permissions::GDPR_ANONYMIZE)
         .map_err(|(s, j)| (s, Json(GdprApiError::new(&j.error, &j.message))))?;
 
-    let service = build_service(&state)?;
+    let service = build_service(&state, &auth)?;
+    // Mythos f016: another tenant's request is indistinguishable from a missing one.
+    TenantScope::for_service(&service)
+        .ensure_owned(&state.pool, *id)
+        .await?;
     let request = service.get_request(*id).await.map_err(map_err)?;
 
     Ok(Json(request))
@@ -238,11 +254,19 @@ pub async fn execute_anonymization(
     check_permission(&auth, permissions::GDPR_ANONYMIZE)
         .map_err(|(s, j)| (s, Json(GdprApiError::new(&j.error, &j.message))))?;
 
-    let service = build_service(&state)?;
+    let service = build_service(&state, &auth)?;
 
-    // Verify the request exists before spawning (the service will atomically
-    // claim it via UPDATE ... WHERE status = 'pending', preventing races).
+    // Mythos f016: the pre-read and execution are refused (404) for a request
+    // owned by another tenant — before any audit event or background mutation.
+    TenantScope::for_service(&service)
+        .ensure_owned(&state.pool, *id)
+        .await?;
+
+    // Verify the request exists and is still pending BEFORE emitting
+    // GDPR_ANONYMIZATION_STARTED or returning 202 (the service also atomically
+    // claims it via UPDATE ... WHERE status = 'pending', preventing races).
     let request = service.get_request(*id).await.map_err(map_err)?;
+    ensure_request_pending(&request)?;
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::Gdpr, GDPR_ANONYMIZATION_STARTED)
@@ -275,13 +299,24 @@ pub async fn execute_anonymization(
                 );
             }
             Err(e) => {
+                tracing::error!(request_id = %id, error = %e, "GDPR anonymization execution failed");
+                // Carbon-17 P2-12: never copy raw error text (which may echo PII/subject values)
+                // into permanent audit logs.
+                let err_kind = match e {
+                    AnonymizationError::NotFound(_) => "not_found",
+                    AnonymizationError::NotPending => "not_pending",
+                    AnonymizationError::SaltNotConfigured => "salt_not_configured",
+                    AnonymizationError::InvalidIdentifier(_) => "invalid_identifier",
+                    AnonymizationError::Database(_) => "database_error",
+                    AnonymizationError::ClickHouse(_) => "storage_error",
+                };
                 bg_state.emit_audit(
                     AuditEvent::builder(AuditSource::Gdpr, GDPR_ANONYMIZATION_FAILED)
                         .actor(Some(user_id), None)
                         .api_key(api_key_id, api_key_name.clone())
                         .resource("gdpr_request", Some(id), None)
                         .success(false)
-                        .details(json!({ "error": e.to_string() }))
+                        .details(json!({ "error_kind": err_kind }))
                         .build(),
                 );
             }
@@ -297,11 +332,220 @@ pub async fn execute_anonymization(
 
 fn build_service(
     state: &AppState,
+    auth: &AuthContext,
 ) -> Result<AnonymizationService, (StatusCode, Json<GdprApiError>)> {
-    Ok(AnonymizationService::new(
-        state.pool.clone(),
-        state.dual_pool.clone(),
-    ))
+    // Carbon-17 P0-1: derive authoritative tenant scope from server-verified AuthContext
+    // so multi-tenant GDPR submissions, listings, and executions never cross tenant boundaries.
+    let tenant_id = crate::handlers::parsers_forge::derive_tenant_id(auth);
+    Ok(
+        AnonymizationService::new(state.pool.clone(), state.dual_pool.clone())
+            .with_tenant_id(tenant_id),
+    )
+}
+
+fn internal_err(e: sqlx::Error) -> (StatusCode, Json<GdprApiError>) {
+    tracing::error!(error = %e, "GDPR tenant-scope lookup failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(GdprApiError::new("internal_error", "Internal error")),
+    )
+}
+
+/// Mythos f016: tenant ownership of GDPR anonymization requests.
+///
+/// `gdpr_anonymization_requests` carries no tenant column; the owning tenant
+/// is recorded on the request's `gdpr_erasure_tombstones` row(s), staged at
+/// submit time under the submitter's tenant. A request with NO tombstone (the
+/// ClickHouse path, or rows that predate tombstones) belongs to the
+/// deployment's own tenant. Visibility fails closed: a request with ANY
+/// tombstone under another tenant is never visible.
+struct TenantScope {
+    caller: String,
+    caller_is_deployment: bool,
+}
+
+impl TenantScope {
+    fn for_service(service: &AnonymizationService) -> Self {
+        let caller = service.effective_tenant_id();
+        let deployment = nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(
+            &crate::handlers::parsers_forge::resolve_deployment_tenant_id(),
+        );
+        Self {
+            caller_is_deployment: caller == deployment,
+            caller,
+        }
+    }
+
+    async fn tombstones_present(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT to_regclass('public.gdpr_erasure_tombstones') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+    }
+
+    /// One page of request ids owned by the caller's tenant, newest first, and
+    /// the caller-visible total.
+    async fn owned_request_page(
+        &self,
+        pool: &sqlx::PgPool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<uuid::Uuid>, i64), sqlx::Error> {
+        if !Self::tombstones_present(pool).await? {
+            // No tombstones anywhere: every request is the deployment tenant's.
+            if !self.caller_is_deployment {
+                return Ok((Vec::new(), 0));
+            }
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gdpr_anonymization_requests")
+                .fetch_one(pool)
+                .await?;
+            let ids = sqlx::query_scalar(
+                "SELECT id FROM gdpr_anonymization_requests \
+                 ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?;
+            return Ok((ids, total));
+        }
+        const OWNED: &str = r#"
+            FROM gdpr_anonymization_requests r
+            WHERE CASE
+                WHEN EXISTS (SELECT 1 FROM gdpr_erasure_tombstones t WHERE t.request_id = r.id)
+                THEN NOT EXISTS (
+                    SELECT 1 FROM gdpr_erasure_tombstones t
+                     WHERE t.request_id = r.id AND btrim(t.tenant_id) <> $1)
+                ELSE $2
+            END
+        "#;
+        // Assembled only from the `OWNED` literal; every value is bound.
+        let count_sql = format!("SELECT COUNT(*) {OWNED}");
+        let page_sql = format!("SELECT r.id {OWNED} ORDER BY r.created_at DESC LIMIT $3 OFFSET $4");
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql.as_str()))
+            .bind(&self.caller)
+            .bind(self.caller_is_deployment)
+            .fetch_one(pool)
+            .await?;
+        let ids = sqlx::query_scalar(sqlx::AssertSqlSafe(page_sql.as_str()))
+        .bind(&self.caller)
+        .bind(self.caller_is_deployment)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+        Ok((ids, total))
+    }
+
+    /// 404 unless request `id` belongs to the caller's tenant.
+    async fn ensure_owned(&self, pool: &sqlx::PgPool, id: uuid::Uuid) -> GdprResult<()> {
+        let tombstone_tenants: Vec<String> = if Self::tombstones_present(pool)
+            .await
+            .map_err(internal_err)?
+        {
+            sqlx::query_scalar("SELECT tenant_id FROM gdpr_erasure_tombstones WHERE request_id = $1")
+                .bind(id)
+                .fetch_all(pool)
+                .await
+                .map_err(internal_err)?
+        } else {
+            Vec::new()
+        };
+        if request_visible_to(&self.caller, self.caller_is_deployment, &tombstone_tenants) {
+            Ok(())
+        } else {
+            Err(map_err(AnonymizationError::NotFound(id)))
+        }
+    }
+}
+
+fn ensure_request_pending(request: &AnonymizationRequest) -> GdprResult<()> {
+    if request.status != AnonymizationStatus::Pending {
+        return Err(map_err(AnonymizationError::NotPending));
+    }
+    Ok(())
+}
+
+/// Pure ownership rule behind [`TenantScope`].
+fn request_visible_to(
+    caller: &str,
+    caller_is_deployment: bool,
+    tombstone_tenants: &[String],
+) -> bool {
+    if tombstone_tenants.is_empty() {
+        return caller_is_deployment;
+    }
+    tombstone_tenants.iter().all(|t| {
+        nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(t) == caller
+    })
+}
+
+#[cfg(test)]
+mod tenant_scope_tests {
+    use super::*;
+
+    #[test]
+    fn f016_foreign_tenant_request_is_not_visible() {
+        assert!(!request_visible_to("acme", false, &["globex".into()]));
+        assert!(!request_visible_to("default", true, &["globex".into()]));
+    }
+
+    #[test]
+    fn f016_mixed_tombstones_fail_closed() {
+        assert!(!request_visible_to("acme", false, &["acme".into(), "globex".into()]));
+    }
+
+    #[test]
+    fn f016_own_tenant_request_is_visible() {
+        assert!(request_visible_to("acme", false, &[" acme ".into()]));
+    }
+
+    #[test]
+    fn f016_untombstoned_request_belongs_to_deployment_tenant_only() {
+        // Single-tenant / ClickHouse path: the deployment tenant keeps seeing its requests.
+        assert!(request_visible_to("default", true, &[]));
+        // A tenant-scoped caller from another tenant does not.
+        assert!(!request_visible_to("acme", false, &[]));
+    }
+
+    #[test]
+    fn f016_not_owned_maps_to_404_not_403() {
+        let (status, _) = map_err(AnonymizationError::NotFound(uuid::Uuid::nil()));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn rc16_execute_rejects_non_pending_requests_with_409_conflict() {
+        let make_req = |status| AnonymizationRequest {
+            id: uuid::Uuid::nil(),
+            identifier_type: IdentifierType::Email,
+            identifier_hash: "deadbeef".to_string(),
+            status,
+            logs_affected: 0,
+            identity_observations_affected: 0,
+            cloud_activity_affected: 0,
+            user_registry_affected: 0,
+            mutation_ids: serde_json::json!([]),
+            justification: None,
+            error_message: None,
+            requested_by: None,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            completed_at: None,
+        };
+
+        assert!(ensure_request_pending(&make_req(AnonymizationStatus::Pending)).is_ok());
+
+        for status in [
+            AnonymizationStatus::Running,
+            AnonymizationStatus::Completed,
+            AnonymizationStatus::Failed,
+        ] {
+            let (code, Json(err)) = ensure_request_pending(&make_req(status))
+                .expect_err("non-pending status must return 409 Conflict");
+            assert_eq!(code, StatusCode::CONFLICT);
+            assert_eq!(err.error, "not_pending");
+        }
+    }
 }
 
 // =========================================================================

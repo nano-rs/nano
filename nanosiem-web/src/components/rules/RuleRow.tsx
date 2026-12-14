@@ -40,7 +40,10 @@ import { useAuth } from '@/contexts/AuthContext';
 import {
   SEV_META,
   formatLastMatch,
+  formatUtcMinute,
   highlightLogic,
+  matchSummary,
+  ruleEditPath,
   type RuleView,
   type SeverityKey,
 } from './helpers';
@@ -106,20 +109,19 @@ export function Chk({ checked, indeterminate, onChange, onClick, ariaLabel }: Ch
   );
 }
 
-// 28-day heat strip — each cell = 1 day, rightmost = today.
+// 28-day heat strip — each cell = 1 UTC day, rightmost = today (UTC).
 const ACTIVITY_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   weekday: 'short',
   month: 'short',
   day: 'numeric',
+  timeZone: 'UTC',
 });
 
 function ActivityStrip({ data }: { data: number[] }) {
   const max = Math.max(...data, 1);
-  // Anchor "today" once per render so all bars share the same reference date.
-  // Use setDate() arithmetic (not millisecond subtraction) so DST transitions
-  // can't slip a bar onto the wrong calendar day.
+  // Anchor "today" in UTC once per render so all bars align with UTC daily buckets.
   const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  today.setUTCHours(0, 0, 0, 0);
   return (
     <TooltipProvider delayDuration={80}>
       <div className="flex items-center gap-[2px]">
@@ -128,8 +130,8 @@ function ActivityStrip({ data }: { data: number[] }) {
           const isToday = i === data.length - 1;
           const daysAgo = data.length - 1 - i;
           const dayDate = new Date(today);
-          dayDate.setDate(dayDate.getDate() - daysAgo);
-          const dateLabel = ACTIVITY_DATE_FORMATTER.format(dayDate);
+          dayDate.setUTCDate(dayDate.getUTCDate() - daysAgo);
+          const dateLabel = `${ACTIVITY_DATE_FORMATTER.format(dayDate)} UTC`;
           return (
             <Tooltip key={i}>
               <TooltipTrigger asChild>
@@ -226,7 +228,7 @@ function LogicLine({ n, t }: { n: number; t: string }) {
   );
 }
 
-function RuleRowExpanded({ rule }: { rule: RuleView }) {
+function RuleRowExpanded({ rule, canEdit }: { rule: RuleView; canEdit: boolean }) {
   const { data: matchesData } = useDetectionMatches(rule.id, { limit: 5 });
   const matches = matchesData?.matches || [];
 
@@ -256,19 +258,17 @@ function RuleRowExpanded({ rule }: { rule: RuleView }) {
           ))}
         </div>
         <div className="px-3 pb-2.5 pt-1 flex items-center gap-1.5 border-t border-border">
-          <Link
-            // NAN-1791: a retro-hunt rule has no nPL query — edit it on its own
-            // surface instead of the query editor.
-            to={
-              rule.kind === 'retro_hunt'
-                ? `/rules/retro-hunt/${rule.id}`
-                : `/rules/editor/${rule.id}`
-            }
-            className="h-6 px-2 rounded-md text-[11px] flex items-center gap-1.5 text-foreground hover:bg-foreground/5"
-          >
-            <Pencil className="w-3 h-3" strokeWidth={2} />
-            Edit
-          </Link>
+          {canEdit && (
+            <Link
+              // NAN-1791: a retro-hunt rule has no nPL query — edit it on its own
+              // surface instead of the query editor.
+              to={ruleEditPath(rule)}
+              className="h-6 px-2 rounded-md text-[11px] flex items-center gap-1.5 text-foreground hover:bg-foreground/5"
+            >
+              <Pencil className="w-3 h-3" strokeWidth={2} />
+              Edit
+            </Link>
+          )}
           <button
             type="button"
             className="h-6 px-2 rounded-md text-[11px] flex items-center gap-1.5 text-foreground hover:bg-foreground/5"
@@ -311,7 +311,9 @@ function RuleRowExpanded({ rule }: { rule: RuleView }) {
           </div>
         ) : (
           <div className="flex flex-col">
-            {matches.slice(0, 5).map((m, i) => (
+            {matches.slice(0, 5).map((m, i) => {
+              const summary = matchSummary(m.events);
+              return (
               <Link
                 key={i}
                 to={`/rules/${rule.id}/matches`}
@@ -323,17 +325,21 @@ function RuleRowExpanded({ rule }: { rule: RuleView }) {
                   style={{ background: SEV_META[(m.severity || 'low') as SeverityKey]?.color }}
                 />
                 <div className="font-mono text-[10.5px] text-foreground tabular-nums shrink-0">
-                  {(m.detected_at || '').replace('T', ' ').slice(11, 19) || '—'}
+                  {formatUtcMinute(m.detected_at)}
                 </div>
-                <div className="text-[11.5px] text-foreground truncate flex-1 font-mono">
-                  {m.severity || 'match'}
+                <div className="text-[11.5px] text-foreground truncate flex-1 font-mono min-w-0">
+                  {summary.label || m.severity || 'match'}
+                  {summary.entity && (
+                    <span className="text-muted-foreground"> · {summary.entity}</span>
+                  )}
                 </div>
                 <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0">
                   {m.event_count} evt
                 </div>
                 <ChevronRight className="w-3 h-3 text-muted-foreground/60 group-hover:text-foreground shrink-0" />
               </Link>
-            ))}
+              );
+            })}
             {rule.today > 0 && (
               <Link
                 to={`/rules/${rule.id}/matches`}
@@ -358,12 +364,24 @@ interface RuleRowProps {
   onSelect: () => void;
   onSetMode: (id: string, mode: 'staging' | 'live' | 'alerting' | 'paused') => void;
   onDelete: (id: string) => void;
+  /** Show the selection checkbox — only when a bulk action is permitted. */
+  selectable?: boolean;
 }
 
-export function RuleRow({ rule, expanded, onToggle, selected, onSelect, onSetMode, onDelete }: RuleRowProps) {
+export function RuleRow({
+  rule,
+  expanded,
+  onToggle,
+  selected,
+  onSelect,
+  onSetMode,
+  onDelete,
+  selectable = true,
+}: RuleRowProps) {
   const navigate = useNavigate();
   const { hasPermission } = useAuth();
   const canEdit = hasPermission('detections:edit');
+  const canCreate = hasPermission('detections:create');
   const canPromote = hasPermission('detections:promote');
   const canDelete = hasPermission('detections:delete');
   const sev = SEV_META[rule.severity];
@@ -386,12 +404,14 @@ export function RuleRow({ rule, expanded, onToggle, selected, onSelect, onSetMod
 
         {/* Checkbox */}
         <td className="w-[28px] py-1.5 pl-1 pr-0">
-          <Chk
-            checked={selected}
-            onChange={onSelect}
-            onClick={(e) => e.stopPropagation()}
-            ariaLabel={`Select ${rule.name}`}
-          />
+          {selectable && (
+            <Chk
+              checked={selected}
+              onChange={onSelect}
+              onClick={(e) => e.stopPropagation()}
+              ariaLabel={`Select ${rule.name}`}
+            />
+          )}
         </td>
 
         {/* Expand */}
@@ -502,12 +522,14 @@ export function RuleRow({ rule, expanded, onToggle, selected, onSelect, onSetMod
                 View matches
               </DropdownMenuItem>
               {canEdit && (
-                <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(`/rules/editor/${rule.id}`)}>
+                <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(ruleEditPath(rule))}>
                   <Pencil className="w-3.5 h-3.5" strokeWidth={2} />
                   Edit rule
                 </DropdownMenuItem>
               )}
-              {canEdit && (
+              {/* Duplicate creates a rule (detections:create). A retro-hunt
+                  rule has no nPL body for the query editor to copy. */}
+              {canCreate && rule.kind !== 'retro_hunt' && (
                 <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(`/rules/editor/new?duplicate=${rule.id}`)}>
                   <Copy className="w-3.5 h-3.5" strokeWidth={2} />
                   Duplicate
@@ -550,7 +572,7 @@ export function RuleRow({ rule, expanded, onToggle, selected, onSelect, onSetMod
       {expanded && (
         <tr className="border-b border-border bg-[var(--card-2)]">
           <td colSpan={11} className="p-0">
-            <RuleRowExpanded rule={rule} />
+            <RuleRowExpanded rule={rule} canEdit={canEdit} />
           </td>
         </tr>
       )}

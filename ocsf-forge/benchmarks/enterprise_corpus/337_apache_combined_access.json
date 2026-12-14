@@ -1,0 +1,22 @@
+{
+  "id": "apache_combined_access",
+  "category": "web_lb_api_cdn",
+  "vendor": "Apache Combined Access",
+  "description": "Enterprise web lb api cdn telemetry (Syslog prose) for Apache Combined Access [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "198.51.100.14 - alice [28/Nov/2026:14:22:01 +0000] \"GET /api/v1/users?id=1 HTTP/1.1\" 200 2326 \"https://portal.example.com/home\" \"Mozilla/5.0 (X11; Linux x86_64)\"",
+    "203.0.113.55 - - [28/Nov/2026:14:22:05 +0000] \"POST /wp-login.php HTTP/1.1\" 403 412 \"-\" \"python-requests/2.32.0\"",
+    "203.0.113.10 - bob [28/Nov/2026:14:22:10 +0000] \"GET /docs/architecture.pdf HTTP/1.1\" 200 88200 \"https://portal.example.com/docs\" \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\"",
+    "192.0.2.88 - - [28/Nov/2026:14:22:15 +0000] \"GET /cgi-bin/test.cgi HTTP/1.1\" 404 289 \"-\" \"curl/8.7.1\"",
+    "10.20.1.15 - charlie [28/Nov/2026:14:22:20 +0000] \"PUT /api/v1/settings HTTP/1.1\" 200 512 \"https://portal.example.com/admin\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\"",
+    "203.0.113.99 - - [28/Nov/2026:14:22:25 +0000] \"POST /api/v1/export HTTP/1.1\" 500 618 \"https://portal.example.com/reports\" \"Go-http-client/2.0\""
+  ]
+}

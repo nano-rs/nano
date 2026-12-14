@@ -1,0 +1,3721 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Microsecond structural fingerprinter & zero-drop unknown-source quarantine.
+//!
+//! Classifies raw log payloads across all 64 real OCSF 1.9 parsers in
+//! `../parsers/parsers-ocsf/` WITHOUT requiring a `source_type` header, using a
+//! zero-DOM single-pass JSON top-level key scanner and fast byte/prefix checks
+//! for XML and delimited/text formats (`< 1 µs` typical latency).
+//!
+//! Unrecognized shapes NEVER drop: [`UnknownQuarantine`] buffers their stable
+//! structural fingerprint (`keyset_hash` or normalized text signature) and up
+//! to 50 representative raw samples for async Auto-OCSF VRL synthesis.
+
+use crate::types::RbacScope;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use xxhash_rust::xxh3::xxh3_64;
+
+/// Maximum representative raw samples buffered per unknown fingerprint.
+pub const MAX_SAMPLES_PER_FINGERPRINT: usize = 50;
+/// Default per-tenant cap on distinct unknown fingerprints tracked in memory
+/// (`NANO_QUARANTINE_MAX_PER_TENANT`).
+pub const DEFAULT_QUARANTINE_MAX_PER_TENANT: usize = 512;
+/// Default global cap on distinct unknown fingerprints tracked in memory
+/// (`NANO_QUARANTINE_MAX_TOTAL`).
+pub const DEFAULT_QUARANTINE_MAX_TOTAL: usize = 4_096;
+/// Backwards-compatible alias for [`DEFAULT_QUARANTINE_MAX_TOTAL`].
+pub const MAX_QUARANTINE_FINGERPRINTS: usize = DEFAULT_QUARANTINE_MAX_TOTAL;
+/// Environment variable overriding the per-tenant quarantine cap.
+pub const ENV_QUARANTINE_MAX_PER_TENANT: &str = "NANO_QUARANTINE_MAX_PER_TENANT";
+/// Environment variable overriding the global quarantine cap.
+pub const ENV_QUARANTINE_MAX_TOTAL: &str = "NANO_QUARANTINE_MAX_TOTAL";
+/// Environment variable overriding the total retained sample byte budget across all quarantine
+/// buckets (`NANO_QUARANTINE_MAX_SAMPLE_BYTES`, default 32 MiB or cgroup-scaled).
+pub const ENV_QUARANTINE_MAX_SAMPLE_BYTES: &str = "NANO_QUARANTINE_MAX_SAMPLE_BYTES";
+/// Default global cap on total retained raw sample bytes across all quarantine buckets (`P2-05`).
+pub const DEFAULT_QUARANTINE_MAX_SAMPLE_BYTES: usize = 32 * 1024 * 1024;
+/// Default cap on total cloned sample bytes returned by a single status listing call (`P2-05`).
+pub const DEFAULT_QUARANTINE_LIST_MAX_CLONED_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum raw bytes kept per quarantined sample to bound memory.
+pub const MAX_QUARANTINE_SAMPLE_BYTES: usize = 16 * 1024;
+/// Default tenant used by legacy non-tenant-scoped quarantine helpers.
+pub const DEFAULT_TENANT_ID: &str = "default";
+/// Number of independent lock shards in [`UnknownQuarantine`] to eliminate global write contention.
+const QUARANTINE_SHARDS: usize = 16;
+
+/// Canonicalize a `source_hint` for quarantine slot keying, summary deduplication, and
+/// cross-node auto-heal aggregation (`P1-10`).
+pub fn normalize_quarantine_source_hint(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn cgroup_derived_quarantine_sample_budget() -> usize {
+    // Check cgroup v2 `memory.max` when running inside a Linux container and bound quarantine
+    // raw sample retention to container_limit / 64 clamped into [4 MiB, 64 MiB].
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+            let trimmed = raw.trim();
+            if let Ok(limit_bytes) = trimmed.parse::<u64>() {
+                let derived = (limit_bytes / 64) as usize;
+                return derived.clamp(4 * 1024 * 1024, 64 * 1024 * 1024);
+            }
+        }
+    }
+    DEFAULT_QUARANTINE_MAX_SAMPLE_BYTES
+}
+
+/// Structural auto-classification result for a raw log payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Classification {
+    /// Canonical OCSF parser name (matches `parser.yaml` `name:` field).
+    pub parser_name: &'static str,
+    /// Primary `match_values` source_type key.
+    pub source_type: &'static str,
+    /// Detected framing family (`"json"`, `"xml"`, or `"text"`).
+    pub format: &'static str,
+    /// Short diagnostic label describing which structural rule matched.
+    pub reason: &'static str,
+}
+
+impl Classification {
+    #[inline]
+    const fn json(parser_name: &'static str, source_type: &'static str, reason: &'static str) -> Self {
+        Self {
+            parser_name,
+            source_type,
+            format: "json",
+            reason,
+        }
+    }
+
+    #[inline]
+    const fn xml(parser_name: &'static str, source_type: &'static str, reason: &'static str) -> Self {
+        Self {
+            parser_name,
+            source_type,
+            format: "xml",
+            reason,
+        }
+    }
+
+    #[inline]
+    const fn text(parser_name: &'static str, source_type: &'static str, reason: &'static str) -> Self {
+        Self {
+            parser_name,
+            source_type,
+            format: "text",
+            reason,
+        }
+    }
+}
+
+/// Fast `<100 ns` pre-check for direct OCSF JSON payloads (`class_uid` + `metadata.version`).
+#[inline]
+pub fn is_direct_ocsf_json(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    trimmed.starts_with('{')
+        && trimmed.contains("\"class_uid\"")
+        && trimmed.contains("\"metadata\"")
+        && trimmed.contains("\"version\"")
+}
+
+/// If `raw` is a single-key JSON wrapper `{"message": "<string>"}` (the shape used
+/// by `parsers-ocsf/*/samples/*.json`), unwrap and return the inner message string.
+/// Multi-key JSON logs are returned untouched (`None`).
+pub fn unwrap_single_message_envelope(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let scan = scan_json_top_level(trimmed.as_bytes())?;
+    if scan.len() == 1 && scan.inline[0].0 == "message" {
+        if let JsonValKind::Str(raw_quoted) = scan.inline[0].1 {
+            // Decode JSON string escapes accurately via serde_json on just the value slice.
+            if let Ok(inner) = serde_json::from_str::<String>(raw_quoted) {
+                return Some(inner);
+            }
+        }
+    }
+    None
+}
+
+/// Unwrapped inner payload from a container or log-shipper transport wrapper (K8s CRI, Docker
+/// JSON, Filebeat, or Cribl) extracted prior to structural fingerprinting and VRL routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwrappedShipper {
+    /// Transport wrapper family (`"k8s_cri"`, `"docker_json"`, `"filebeat"`, `"cribl"`).
+    pub kind: &'static str,
+    /// Unwrapped inner raw event payload.
+    pub inner: String,
+    /// Optional outer wrapper timestamp in Unix epoch milliseconds.
+    pub envelope_time_ms: Option<i64>,
+}
+
+/// Split a JSON batch array envelope (`{"records": [...]}` for Azure EventHub/Monitor/Entra/O365/WAF
+/// OR `{"Records": [...]}` for AWS CloudTrail S3 / AWS S3 notifications) into `N` individual JSON
+/// items before fingerprinting & VRL so `records[1..N]` are never silently dropped.
+pub fn split_json_batch_envelope(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<serde_json::Value>> {
+    if obj.len() > 4
+        || obj.contains_key("class_uid")
+        || obj.contains_key("event_id")
+        || obj.contains_key("eventName")
+        || obj.contains_key("eventSource")
+    {
+        return None;
+    }
+    let arr = obj
+        .get("records")
+        .or_else(|| obj.get("Records"))
+        .and_then(serde_json::Value::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = arr
+        .iter()
+        .filter(|v| v.is_object() || v.is_string())
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
+}
+
+/// Coalesce multiline stack traces (Java/JS/Go/Python continuation lines starting with whitespace,
+/// `\tat `, `"at "`, `"Caused by:"`, `"Suppressed:"`, `"Traceback "`, `"File \""`, or `"... N more"`)
+/// into their parent log event before splitting raw text ingest into individual events.
+pub fn coalesce_multiline_text_events(text: &str) -> Vec<String> {
+    let mut events: Vec<String> = Vec::new();
+    let mut last_was_blank = false;
+    let mut lines = text.lines().peekable();
+
+    while let Some(raw_line) = lines.next() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            last_was_blank = true;
+            continue;
+        }
+
+        let next_is_stack_frame = lines.peek().is_some_and(|next_raw| {
+            let nl = next_raw.trim_end_matches('\r');
+            let nt = nl.trim();
+            !nt.is_empty()
+                && (nl.starts_with('\t')
+                    || nl.starts_with("  ")
+                    || nt.starts_with("at ")
+                    || nt.starts_with("File \""))
+        });
+
+        let can_attach = !last_was_blank
+            && events.last().is_some_and(|prev| {
+                let pt = prev.trim();
+                // Never merge lines onto a complete standalone JSON object.
+                !(pt.starts_with('{') && pt.ends_with('}'))
+            })
+            && !trimmed.starts_with('{')
+            && !starts_with_new_event_header(trimmed);
+
+        let is_cont = can_attach
+            && (is_stack_trace_continuation_line(line, trimmed)
+                || (is_exception_class_line(trimmed)
+                    && (next_is_stack_frame
+                        || events
+                            .last()
+                            .is_some_and(|prev| prev.contains("Traceback (most recent call last):")))));
+
+        if is_cont {
+            if let Some(prev) = events.last_mut() {
+                prev.push('\n');
+                prev.push_str(line);
+            }
+        } else {
+            events.push(trimmed.to_string());
+        }
+        last_was_blank = false;
+    }
+
+    events
+}
+
+fn starts_with_new_event_header(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    // Syslog `<PRI>` header
+    if b.len() >= 4 && b[0] == b'<' {
+        let mut i = 1;
+        while i < b.len() && i <= 4 && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 1 && i < b.len() && b[i] == b'>' {
+            return true;
+        }
+    }
+    // ISO-8601 / RFC3339 or YYYY-MM-DD / YYYY/MM/DD timestamp header
+    if b.len() >= 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && (b[4] == b'-' || b[4] == b'/')
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b[4]
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+    {
+        return true;
+    }
+    // RFC3164 `MMM DD HH:MM:SS `
+    if b.len() >= 16
+        // Compare bytes: `&trimmed[..3]` panics when byte 3 falls inside a multi-byte char
+        // (R2 #60: invalid UTF-8 decoded to U+FFFD crashed the ingest worker).
+        && matches!(
+            &b[..3],
+            b"Jan"
+                | b"Feb"
+                | b"Mar"
+                | b"Apr"
+                | b"May"
+                | b"Jun"
+                | b"Jul"
+                | b"Aug"
+                | b"Sep"
+                | b"Oct"
+                | b"Nov"
+                | b"Dec"
+        )
+        && b[3] == b' '
+    {
+        let mut toks = trimmed.split_ascii_whitespace();
+        if let (Some(_m), Some(d), Some(hms)) = (toks.next(), toks.next(), toks.next()) {
+            if (1..=2).contains(&d.len())
+                && d.bytes().all(|c| c.is_ascii_digit())
+                && hms.len() == 8
+                && hms.as_bytes()[2] == b':'
+                && hms.as_bytes()[5] == b':'
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_stack_trace_continuation_line(raw_line: &str, trimmed: &str) -> bool {
+    raw_line.starts_with('\t')
+        || raw_line.starts_with(' ')
+        || trimmed.starts_with("at ")
+        || trimmed.starts_with("Caused by:")
+        || trimmed.starts_with("Suppressed:")
+        || trimmed.starts_with("Traceback ")
+        || trimmed.starts_with("File \"")
+        || (trimmed.starts_with("... ") && (trimmed.ends_with(" more") || trimmed.ends_with(" omitted")))
+}
+
+fn is_exception_class_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("Exception in thread ") {
+        return true;
+    }
+    let exc_type = trimmed
+        .split_once(':')
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    !exc_type.is_empty()
+        && exc_type.len() <= 120
+        && exc_type
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$')
+        && (exc_type.ends_with("Error")
+            || exc_type.ends_with("Exception")
+            || exc_type.ends_with("Throwable")
+            || exc_type.ends_with("Warning")
+            || exc_type.ends_with("Exit")
+            || exc_type.ends_with("Interrupt"))
+}
+
+const FILEBEAT_CRIBL_ENVELOPE_KEYS: &[&str] = &[
+    "@timestamp",
+    "@metadata",
+    "message",
+    "host",
+    "agent",
+    "ecs",
+    "input",
+    "log",
+    "beat",
+    "fields",
+    "tags",
+    "cloud",
+    "kubernetes",
+    "container",
+    "source",
+    "sourcetype",
+    "index",
+    "service",
+    "stream",
+    "type",
+    "offset",
+    "prospector",
+    "fileset",
+    "event",
+    "cribl_pipe",
+    "cribl_breaker",
+    "cribl_wp",
+    "_raw",
+    "_time",
+    "time",
+    "timestamp",
+];
+
+const DOCKER_CRI_ENVELOPE_KEYS: &[&str] = &[
+    "log",
+    "stream",
+    "time",
+    "attrs",
+    "tag",
+    "kubernetes",
+    "docker",
+    "container_id",
+    "container_name",
+    "source",
+    "partial_message",
+    "partial_id",
+    "partial_ordinal",
+    "partial_last",
+];
+
+fn parse_shipper_time_ms(raw_ts: &str) -> Option<i64> {
+    let t = raw_ts.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        if i > 100_000_000_000 {
+            return Some(i);
+        } else if i > 1_000_000_000 {
+            return Some(i.saturating_mul(1_000));
+        }
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        if f.is_finite() && f > 1_000_000_000.0 && f < 4_102_444_800.0 {
+            return Some((f * 1_000.0).round() as i64);
+        }
+    }
+    None
+}
+
+fn unwrap_shipper_once(raw: &str) -> Option<UnwrappedShipper> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. K8s CRI text line: `<RFC3339> (stdout|stderr) (F|P) <payload>`
+    if !trimmed.starts_with('{') && !trimmed.starts_with('<') {
+        let mut parts = trimmed.splitn(4, ' ');
+        if let (Some(ts), Some(stream), Some(tag), Some(rest)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if matches!(stream, "stdout" | "stderr")
+                && matches!(tag, "F" | "P")
+                && ts.len() >= 20
+                && ts.as_bytes().get(4) == Some(&b'-')
+                && ts.as_bytes().get(10) == Some(&b'T')
+            {
+                if let Some(ts_ms) = parse_shipper_time_ms(ts) {
+                    let inner = rest.trim();
+                    if !inner.is_empty() {
+                        return Some(UnwrappedShipper {
+                            kind: "k8s_cri",
+                            inner: inner.to_string(),
+                            envelope_time_ms: Some(ts_ms),
+                        });
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // 2. JSON shipper envelopes: Docker/K8s CRI JSON (`{log, stream, time}`) and Filebeat/Cribl (`{@timestamp, host, message}`).
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let scan = scan_json_top_level(trimmed.as_bytes())?;
+    if scan.len() < 2 || scan.has("class_uid") {
+        return None;
+    }
+
+    // 2a. Docker / K8s CRI JSON: `{"log": "...", "stream": "stdout"|"stderr", "time": "..."}`
+    if let Some(JsonValKind::Str(quoted_log)) = scan.get("log") {
+        let has_stream = scan
+            .get_str_unquoted("stream")
+            .is_some_and(|s| matches!(s, "stdout" | "stderr"));
+        let all_docker_keys = scan
+            .iter_keys()
+            .all(|k| DOCKER_CRI_ENVELOPE_KEYS.contains(&k));
+        if has_stream || (all_docker_keys && scan.has("time")) {
+            if let Ok(decoded) = serde_json::from_str::<String>(quoted_log) {
+                let inner = decoded.trim();
+                if !inner.is_empty() {
+                    let env_ts = scan
+                        .get_str_unquoted("time")
+                        .and_then(parse_shipper_time_ms);
+                    return Some(UnwrappedShipper {
+                        kind: "docker_json",
+                        inner: inner.to_string(),
+                        envelope_time_ms: env_ts,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2b. Filebeat / Cribl JSON: `{"@timestamp": ..., "host": ..., "message": "..."}` or Cribl `{"_raw": ...}`
+    let all_shipper_keys = scan
+        .iter_keys()
+        .all(|k| FILEBEAT_CRIBL_ENVELOPE_KEYS.contains(&k));
+    if all_shipper_keys {
+        if let Some(JsonValKind::Str(quoted_msg)) = scan.get("message") {
+            let has_beat_or_cribl_sig = (scan.has("@timestamp")
+                && (scan.has("host")
+                    || scan.has("agent")
+                    || scan.has("ecs")
+                    || scan.has("input")
+                    || scan.has("log")
+                    || scan.has("beat")))
+                || scan.has("cribl_pipe")
+                || scan.has("cribl_breaker")
+                || (scan.has("host") && scan.has("source") && scan.has("sourcetype"));
+            if has_beat_or_cribl_sig {
+                if let Ok(decoded) = serde_json::from_str::<String>(quoted_msg) {
+                    let inner = decoded.trim();
+                    if !inner.is_empty() {
+                        let env_ts = scan
+                            .get_str_unquoted("@timestamp")
+                            .or_else(|| scan.get_str_unquoted("_time"))
+                            .or_else(|| scan.get_str_unquoted("time"))
+                            .and_then(parse_shipper_time_ms)
+                            .or_else(|| {
+                                scan.get_int("_time").or_else(|| scan.get_int("time")).and_then(|v| {
+                                    if v > 100_000_000_000 {
+                                        Some(v)
+                                    } else if v > 1_000_000_000 {
+                                        Some(v.saturating_mul(1_000))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                        let kind = if scan.has("cribl_pipe") || scan.has("cribl_breaker") {
+                            "cribl"
+                        } else {
+                            "filebeat"
+                        };
+                        return Some(UnwrappedShipper {
+                            kind,
+                            inner: inner.to_string(),
+                            envelope_time_ms: env_ts,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(JsonValKind::Str(quoted_raw)) = scan.get("_raw") {
+            let has_cribl_meta = scan.has("_time")
+                || scan.has("host")
+                || scan.has("source")
+                || scan.has("sourcetype")
+                || scan.has("cribl_pipe")
+                || scan.has("cribl_breaker");
+            if has_cribl_meta {
+                if let Ok(decoded) = serde_json::from_str::<String>(quoted_raw) {
+                    let inner = decoded.trim();
+                    if !inner.is_empty() {
+                        let env_ts = scan
+                            .get_str_unquoted("_time")
+                            .or_else(|| scan.get_str_unquoted("@timestamp"))
+                            .and_then(parse_shipper_time_ms)
+                            .or_else(|| {
+                                scan.get_int("_time").and_then(|v| {
+                                    if v > 100_000_000_000 {
+                                        Some(v)
+                                    } else if v > 1_000_000_000 {
+                                        Some(v.saturating_mul(1_000))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                        return Some(UnwrappedShipper {
+                            kind: "cribl",
+                            inner: inner.to_string(),
+                            envelope_time_ms: env_ts,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Recursively unwrap up to 3 layers of K8s CRI (`<ts> stdout F ...`), Docker JSON
+/// (`{log, stream, time}`), and Filebeat/Cribl (`{@timestamp, host, message}`) shipper wrappers
+/// before fingerprinting and VRL parsing.
+pub fn unwrap_shipper_envelope(raw: &str) -> Option<UnwrappedShipper> {
+    let mut cur = unwrap_shipper_once(raw)?;
+    for _ in 0..2 {
+        let Some(next) = unwrap_shipper_once(&cur.inner) else {
+            break;
+        };
+        if next.inner == cur.inner {
+            break;
+        }
+        cur.inner = next.inner;
+        if cur.envelope_time_ms.is_none() {
+            cur.envelope_time_ms = next.envelope_time_ms;
+        }
+    }
+    Some(cur)
+}
+
+/// Classify a raw log line/payload into one of the real OCSF parsers without
+/// requiring a `source_type` header. Returns `None` for unknown/unrecognized
+/// shapes so callers route them to `class_uid = 0` + [`UnknownQuarantine`].
+pub fn classify_raw(raw: &str) -> Option<Classification> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Unwrap K8s CRI / Docker JSON / Filebeat / Cribl shipper envelopes before classification.
+    if let Some(unwrapped) = unwrap_shipper_envelope(trimmed) {
+        return classify_raw_inner(&unwrapped.inner);
+    }
+    let first = trimmed.as_bytes()[0];
+    match first {
+        b'{' => {
+            // Unwrap single-key `{"message": "..."}` sample files transparently.
+            if let Some(inner) = unwrap_single_message_envelope(trimmed) {
+                return classify_raw_inner(&inner);
+            }
+            classify_json(trimmed)
+        }
+        b'<' => {
+            if is_xml_event(trimmed) {
+                classify_xml(trimmed)
+            } else {
+                classify_text(trimmed)
+            }
+        }
+        _ => classify_text(trimmed),
+    }
+}
+
+fn classify_raw_inner(raw: &str) -> Option<Classification> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.as_bytes()[0] {
+        b'{' => classify_json(trimmed),
+        b'<' if is_xml_event(trimmed) => classify_xml(trimmed),
+        _ => classify_text(trimmed),
+    }
+}
+
+#[inline]
+fn is_xml_event(trimmed: &str) -> bool {
+    trimmed.starts_with("<Event")
+        || trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<event")
+}
+
+fn classify_xml(trimmed: &str) -> Option<Classification> {
+    if !trimmed.contains("<Event") && !trimmed.contains("<event") {
+        return None;
+    }
+    if trimmed.contains("Linux-Sysmon") || trimmed.contains("ff032593-a8d3-4f13-b0d6-01fc615a0f97") {
+        return Some(Classification::xml(
+            "sysmon_linux_xml_ocsf",
+            "linux_sysmon",
+            "xml_linux_sysmon_provider",
+        ));
+    }
+    if trimmed.contains("Microsoft-Windows-Sysmon")
+        || trimmed.contains("5770385f-c22a-43e0-bf4c-060bfcb039b9")
+    {
+        return Some(Classification::xml(
+            "sysmon_xml_ocsf",
+            "windows_sysmon",
+            "xml_windows_sysmon_provider",
+        ));
+    }
+    if trimmed.contains("<System>")
+        || trimmed.contains("schemas.microsoft.com/win/2004/08/events/event")
+        || trimmed.contains("<EventID")
+    {
+        return Some(Classification::xml(
+            "windows_event_xml_ocsf",
+            "windows_event",
+            "xml_windows_event",
+        ));
+    }
+    None
+}
+
+// -----------------------------------------------------------------------------
+// Zero-DOM single-pass top-level JSON structural scanner (< 500 ns)
+// -----------------------------------------------------------------------------
+
+/// Fast-path stack-allocated key slots (zero heap allocation for <= 64-key JSON).
+const INLINE_SCAN_KEYS: usize = 64;
+/// Anti-DoS upper bound on scanned top-level keys (supports 200+ key EDR/M365 logs losslessly).
+const MAX_TOTAL_SCAN_KEYS: usize = 4_096;
+
+#[derive(Clone, Copy)]
+enum JsonValKind<'a> {
+    /// Raw quoted JSON string literal including outer quotes (e.g. `"foo"`).
+    Str(&'a str),
+    /// Parsed signed integer when top-level value is an integer token.
+    Int(i64),
+    /// Raw JSON object slice `{...}`.
+    Object(&'a str),
+    /// Other JSON value (float, bool, null, array).
+    Other,
+}
+
+struct JsonTopScan<'a> {
+    inline: [(&'a str, JsonValKind<'a>); INLINE_SCAN_KEYS],
+    inline_len: usize,
+    overflow: Vec<(&'a str, JsonValKind<'a>)>,
+}
+
+impl<'a> JsonTopScan<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    #[inline]
+    fn has(&self, key: &str) -> bool {
+        self.inline[..self.inline_len].iter().any(|(k, _)| *k == key)
+            || self.overflow.iter().any(|(k, _)| *k == key)
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<JsonValKind<'a>> {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+    }
+
+    #[inline]
+    fn iter_keys(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+            .map(|(k, _)| *k)
+    }
+
+    #[inline]
+    fn get_str_unquoted(&self, key: &str) -> Option<&'a str> {
+        match self.get(key)? {
+            JsonValKind::Str(quoted) if quoted.len() >= 2 => {
+                Some(&quoted[1..quoted.len() - 1])
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn get_int(&self, key: &str) -> Option<i64> {
+        match self.get(key)? {
+            JsonValKind::Int(n) => Some(n),
+            JsonValKind::Str(quoted) if quoted.len() >= 2 => {
+                quoted[1..quoted.len() - 1].parse::<i64>().ok()
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn get_obj_raw(&self, key: &str) -> Option<&'a str> {
+        match self.get(key)? {
+            JsonValKind::Object(raw) => Some(raw),
+            _ => None,
+        }
+    }
+}
+
+/// Fast single-pass top-level JSON object scanner.
+/// Zero heap allocations for objects with <= 64 top-level keys, spilling seamlessly
+/// to an overflow `Vec` (up to 4,096 keys) so wide 100–200+ key CrowdStrike/Defender/M365
+/// JSON payloads never truncate keys during classification or fingerprinting.
+fn scan_json_top_level(bytes: &[u8]) -> Option<JsonTopScan<'_>> {
+    let len = bytes.len();
+    let mut i = skip_ws(bytes, 0);
+    if i >= len || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+
+    let mut inline: [(&str, JsonValKind<'_>); INLINE_SCAN_KEYS] =
+        [("", JsonValKind::Other); INLINE_SCAN_KEYS];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<(&str, JsonValKind<'_>)> = Vec::new();
+
+    loop {
+        i = skip_ws(bytes, i);
+        if i >= len {
+            return None;
+        }
+        if bytes[i] == b'}' {
+            let end = skip_ws(bytes, i + 1);
+            if end == len {
+                return Some(JsonTopScan {
+                    inline,
+                    inline_len,
+                    overflow,
+                });
+            }
+            return None;
+        }
+        if bytes[i] != b'"' {
+            return None;
+        }
+        let key_start = i + 1;
+        let key_end = skip_json_string_end(bytes, i)?;
+        let key = std::str::from_utf8(&bytes[key_start..key_end]).ok()?;
+        i = skip_ws(bytes, key_end + 1);
+        if i >= len || bytes[i] != b':' {
+            return None;
+        }
+        i = skip_ws(bytes, i + 1);
+        if i >= len {
+            return None;
+        }
+
+        let (val_kind, next_i) = scan_json_value(bytes, i)?;
+        i = next_i;
+
+        if inline_len < INLINE_SCAN_KEYS {
+            inline[inline_len] = (key, val_kind);
+            inline_len += 1;
+        } else if inline_len + overflow.len() < MAX_TOTAL_SCAN_KEYS {
+            overflow.push((key, val_kind));
+        }
+
+        i = skip_ws(bytes, i);
+        if i >= len {
+            return None;
+        }
+        match bytes[i] {
+            b',' => i += 1,
+            b'}' => {
+                let end = skip_ws(bytes, i + 1);
+                if end == len {
+                    return Some(JsonTopScan {
+                        inline,
+                        inline_len,
+                        overflow,
+                    });
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[inline]
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Given `bytes[open_quote] == b'"'`, returns the index of the closing `"`.
+#[inline]
+fn skip_json_string_end(bytes: &[u8], open_quote: usize) -> Option<usize> {
+    let mut i = open_quote + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some(i);
+        }
+        if b == b'\\' {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Option<(JsonValKind<'_>, usize)> {
+    let b = bytes[start];
+    match b {
+        b'"' => {
+            let end = skip_json_string_end(bytes, start)?;
+            let s = std::str::from_utf8(&bytes[start..=end]).ok()?;
+            Some((JsonValKind::Str(s), end + 1))
+        }
+        b'{' => {
+            let end = skip_balanced(bytes, start, b'{', b'}')?;
+            let s = std::str::from_utf8(&bytes[start..=end]).ok()?;
+            Some((JsonValKind::Object(s), end + 1))
+        }
+        b'[' => {
+            let end = skip_balanced(bytes, start, b'[', b']')?;
+            Some((JsonValKind::Other, end + 1))
+        }
+        b't' => {
+            if bytes.get(start..start + 4) == Some(b"true") {
+                Some((JsonValKind::Other, start + 4))
+            } else {
+                None
+            }
+        }
+        b'f' => {
+            if bytes.get(start..start + 5) == Some(b"false") {
+                Some((JsonValKind::Other, start + 5))
+            } else {
+                None
+            }
+        }
+        b'n' => {
+            if bytes.get(start..start + 4) == Some(b"null") {
+                Some((JsonValKind::Other, start + 4))
+            } else {
+                None
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            let mut i = start;
+            let mut is_int = true;
+            if bytes[i] == b'-' {
+                i += 1;
+            }
+            let digits_start = i;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'0'..=b'9' => i += 1,
+                    b'.' | b'e' | b'E' | b'+' | b'-' => {
+                        is_int = false;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if i == digits_start {
+                return None;
+            }
+            if is_int {
+                if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                    if let Ok(n) = s.parse::<i64>() {
+                        return Some((JsonValKind::Int(n), i));
+                    }
+                }
+            }
+            Some((JsonValKind::Other, i))
+        }
+        _ => None,
+    }
+}
+
+fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i = skip_json_string_end(bytes, i)? + 1;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+// -----------------------------------------------------------------------------
+// JSON Classifier across all real JSON OCSF parsers
+// -----------------------------------------------------------------------------
+
+fn classify_json(trimmed: &str) -> Option<Classification> {
+    let s = scan_json_top_level(trimmed.as_bytes())?;
+    if s.len() == 0 {
+        return None;
+    }
+
+    // 1. AWS CloudTrail
+    if s.has("eventSource")
+        && (s.has("eventVersion")
+            || s.has("eventName")
+            || s.has("userIdentity")
+            || s.has("awsRegion"))
+    {
+        return Some(Classification::json(
+            "aws_cloudtrail_ocsf",
+            "aws_cloudtrail",
+            "json_cloudtrail_keys",
+        ));
+    }
+
+    // 2. AWS GuardDuty
+    if s.has("schemaVersion")
+        && s.has("accountId")
+        && (s.has("arn") || (s.has("service") && s.has("resource")))
+    {
+        return Some(Classification::json(
+            "aws_guardduty_ocsf",
+            "aws_guardduty",
+            "json_guardduty_keys",
+        ));
+    }
+
+    // 3. AWS WAF
+    if s.has("webaclId")
+        || (s.has("httpRequest")
+            && (s.has("formatVersion")
+                || s.has("terminatingRuleId")
+                || s.has("ruleGroupList")))
+    {
+        return Some(Classification::json(
+            "aws_waf_ocsf",
+            "aws_waf",
+            "json_aws_waf_keys",
+        ));
+    }
+
+    // 4. AWS VPC Flow (JSON)
+    if (s.has("interface_id") && (s.has("srcaddr") || s.has("dstaddr") || s.has("log_status")))
+        || (s.has("srcaddr") && s.has("dstaddr") && s.has("account_id"))
+    {
+        return Some(Classification::json(
+            "aws_vpc_flow_ocsf",
+            "aws_vpc_flow",
+            "json_vpc_flow_keys",
+        ));
+    }
+
+    // 5. GCP Audit
+    if s.has("protoPayload") {
+        return Some(Classification::json(
+            "gcp_audit_ocsf",
+            "gcp_audit",
+            "json_gcp_proto_payload",
+        ));
+    }
+
+    // 6. Kubernetes Audit
+    if s.has("auditID")
+        || (s
+            .get_str_unquoted("apiVersion")
+            .is_some_and(|v| v.starts_with("audit.k8s.io"))
+            && s.get_str_unquoted("kind") == Some("Event"))
+    {
+        return Some(Classification::json(
+            "kubernetes_audit_ocsf",
+            "kubernetes_audit",
+            "json_k8s_audit",
+        ));
+    }
+
+    // 7. Azure Firewall / Sign-In / Activity
+    if let Some(cat) = s.get_str_unquoted("category") {
+        if cat.starts_with("AzureFirewall") {
+            return Some(Classification::json(
+                "azure_firewall_ocsf",
+                "azure_firewall",
+                "json_azure_firewall_category",
+            ));
+        }
+        if cat.contains("SignInLogs") {
+            return Some(Classification::json(
+                "azure_signin_ocsf",
+                "azure_signin",
+                "json_azure_signin_category",
+            ));
+        }
+    }
+    if s.has("userPrincipalName")
+        && (s.has("resultType") || s.has("appDisplayName") || s.has("isInteractive"))
+    {
+        return Some(Classification::json(
+            "azure_signin_ocsf",
+            "azure_signin",
+            "json_azure_signin_flat",
+        ));
+    }
+    if s.has("eventTimestamp")
+        && (s.has("subscriptionId")
+            || s.has("caller")
+            || s.has("eventName")
+            || s.has("operationName")
+            || s.has("resourceId"))
+    {
+        return Some(Classification::json(
+            "azure_activity_ocsf",
+            "azure_activity",
+            "json_azure_activity_keys",
+        ));
+    }
+
+    // 8. Windows Sysmon vs Windows Event (JSON)
+    if s.has("event_id")
+        && (s.has("event_data") || s.has("computer") || s.has("record_id") || s.has("channel"))
+    {
+        let is_sysmon_channel = s
+            .get_str_unquoted("channel")
+            .is_some_and(|c| c.contains("Sysmon") || c.contains("sysmon"))
+            || s.get_str_unquoted("provider_name")
+                .is_some_and(|p| p.contains("Sysmon") || p.contains("sysmon"));
+        let eid = s.get_int("event_id").unwrap_or(0);
+        let is_sysmon_eid = (1..=29).contains(&eid) || eid == 255;
+        let is_sysmon_data = s.get_obj_raw("event_data").is_some_and(|ed| {
+            ed.contains("\"ProcessGuid\"")
+                || ed.contains("\"ParentImage\"")
+                || ed.contains("\"ImageLoaded\"")
+                || ed.contains("\"SourceImage\"")
+                || ed.contains("\"TargetFilename\"")
+                || ed.contains("\"TargetObject\"")
+                || ed.contains("\"QueryName\"")
+                || ed.contains("\"UtcTime\"")
+                || ed.contains("\"Image\"")
+        });
+        if is_sysmon_channel || is_sysmon_eid || is_sysmon_data {
+            return Some(Classification::json(
+                "windows_sysmon_ocsf",
+                "windows_sysmon",
+                "json_windows_sysmon",
+            ));
+        }
+        return Some(Classification::json(
+            "windows_event_ocsf",
+            "windows_event",
+            "json_windows_event",
+        ));
+    }
+
+    // 9. Google Workspace
+    if s.get_str_unquoted("kind")
+        .is_some_and(|k| k.starts_with("admin#reports"))
+    {
+        return Some(Classification::json(
+            "google_workspace_ocsf",
+            "google_workspace",
+            "json_google_workspace_kind",
+        ));
+    }
+
+    // 10. Okta
+    if s.has("published")
+        && s.has("eventType")
+        && (s.has("outcome")
+            || s.has("displayMessage")
+            || s.has("authenticationContext")
+            || s.has("actor"))
+    {
+        return Some(Classification::json(
+            "okta_ocsf",
+            "okta",
+            "json_okta_keys",
+        ));
+    }
+
+    // 11. Auth0
+    if s.has("log_id")
+        && s.has("date")
+        && s.has("type")
+        && (s.has("client_id") || s.has("user_id") || s.has("connection") || s.has("strategy"))
+    {
+        return Some(Classification::json(
+            "auth0_ocsf",
+            "auth0",
+            "json_auth0_keys",
+        ));
+    }
+
+    // 12. Duo
+    if s.has("eventtype")
+        && (s.has("isotimestamp")
+            || s.has("txid")
+            || s.has("access_device")
+            || s.has("auth_device")
+            || s.has("factor")
+            || s.has("username"))
+    {
+        return Some(Classification::json("duo_ocsf", "duo", "json_duo_keys"));
+    }
+
+    // 13. 1Password
+    if s.has("actor_uuid")
+        || s.has("vault_uuid")
+        || s.has("item_uuid")
+        || (s.has("session_uuid") && s.has("uuid"))
+    {
+        return Some(Classification::json(
+            "onepassword_ocsf",
+            "onepassword",
+            "json_onepassword_keys",
+        ));
+    }
+
+    // 14. GitHub Audit
+    if (s.has("_document_id")
+        && (s.has("actor") || s.has("action") || s.has("org") || s.has("operation_type")))
+        || (s.has("org_id") && s.has("actor_id") && s.has("action"))
+    {
+        return Some(Classification::json(
+            "github_audit_ocsf",
+            "github_audit",
+            "json_github_audit_keys",
+        ));
+    }
+
+    // 15. Slack Access & Slack Audit
+    if s.has("date_first") && s.has("date_last") && s.has("user_id") {
+        return Some(Classification::json(
+            "slack_access_ocsf",
+            "slack_access",
+            "json_slack_access_keys",
+        ));
+    }
+    if s.has("date_create") && s.has("actor") && s.has("entity") && s.has("action") {
+        return Some(Classification::json(
+            "slack_audit_ocsf",
+            "slack_audit",
+            "json_slack_audit_keys",
+        ));
+    }
+
+    // 16. Suricata EVE JSON
+    if s.has("event_type")
+        && (s.has("flow_id")
+            || s.has("in_iface")
+            || (s.get_str_unquoted("event_type") == Some("stats") && s.has("stats"))
+            || (s.has("src_ip") && s.has("dest_ip") && s.has("proto")))
+    {
+        return Some(Classification::json(
+            "suricata_ocsf",
+            "suricata",
+            "json_suricata_eve",
+        ));
+    }
+
+    // 17. Zeek JSON
+    if s.has("_path")
+        || (s.has("id.orig_h") && s.has("id.resp_h"))
+        || (s.has("uid") && s.has("ts") && (s.has("conn_state") || s.has("qtype_name")))
+    {
+        return Some(Classification::json("zeek_ocsf", "zeek", "json_zeek_keys"));
+    }
+
+    // 18. Conduit Proxy
+    if s.has("threat_blocked")
+        || s.has("threat_tier")
+        || s.has("threat_signals")
+        || (s.has("client_ip")
+            && s.has("full_url")
+            && s.has("request_bytes")
+            && s.has("response_bytes"))
+    {
+        return Some(Classification::json(
+            "conduit_proxy_ocsf",
+            "conduit_proxy",
+            "json_conduit_proxy_keys",
+        ));
+    }
+
+    // 19. Cloudflare Logpush
+    if s.has("RayID")
+        || s.has("EdgeStartTimestamp")
+        || s.has("EdgeColoCode")
+        || s.has("ClientRequestHost")
+        || (s.has("ColoCode") && s.has("QueryName"))
+    {
+        return Some(Classification::json(
+            "cloudflare_ocsf",
+            "cloudflare",
+            "json_cloudflare_keys",
+        ));
+    }
+
+    // 20. CrowdStrike Falcon (FDR + Event Streams)
+    if s.has("event_simpleName")
+        || (s.has("aid") && s.has("cid") && s.has("event_platform"))
+        || (s.has("event")
+            && s.get_obj_raw("metadata").is_some_and(|m| {
+                m.contains("\"customerIDHash\"") || m.contains("\"eventCreationTime\"")
+            }))
+    {
+        return Some(Classification::json(
+            "crowdstrike_falcon_ocsf",
+            "crowdstrike_falcon",
+            "json_crowdstrike_falcon",
+        ));
+    }
+
+    // 21. Microsoft Defender EDR
+    if s.has("DeviceId")
+        && s.has("DeviceName")
+        && (s.has("ActionType")
+            || s.has("InitiatingProcessFileName")
+            || s.has("AlertId")
+            || s.has("ReportId"))
+    {
+        return Some(Classification::json(
+            "defender_edr_ocsf",
+            "defender_edr",
+            "json_defender_edr_keys",
+        ));
+    }
+
+    // 22. SentinelOne
+    if (s.has("activityType") && s.has("createdAt"))
+        || (s.has("agentName") && s.has("EventType") && s.has("createdAt"))
+        || s.has("threatId")
+        || (s.has("threatName") && s.has("fileContentHash"))
+        || (s.has("createdAt") && s.has("siteName") && s.has("accountId"))
+    {
+        return Some(Classification::json(
+            "sentinelone_ocsf",
+            "sentinelone",
+            "json_sentinelone_keys",
+        ));
+    }
+
+    // 23. VMware Carbon Black
+    if s.get_str_unquoted("type")
+        .is_some_and(|t| t == "CB_ANALYTICS" || t.starts_with("watchlist.hit"))
+        || (s.has("org_key") && s.has("backend_timestamp"))
+        || (s.has("process_guid") && s.has("device_internal_ip") && s.has("process_sha256"))
+    {
+        return Some(Classification::json(
+            "carbon_black_ocsf",
+            "carbon_black",
+            "json_carbon_black_keys",
+        ));
+    }
+
+    // 24. LimaCharlie
+    if s.has("routing") && s.has("event") {
+        return Some(Classification::json(
+            "limacharlie_ocsf",
+            "limacharlie",
+            "json_limacharlie_routing_event",
+        ));
+    }
+
+    // 25. Linux journald JSON
+    if s.has("__REALTIME_TIMESTAMP")
+        || (s.has("SYSLOG_IDENTIFIER") && s.has("PRIORITY") && s.has("MESSAGE"))
+    {
+        return Some(Classification::json(
+            "linux_journald_ocsf",
+            "linux_journald",
+            "json_linux_journald",
+        ));
+    }
+
+    // 26. Microsoft 365 Unified Audit
+    if s.has("Workload")
+        && (s.has("CreationTime")
+            || s.has("RecordType")
+            || s.has("OrganizationId")
+            || s.has("Operation"))
+    {
+        return Some(Classification::json(
+            "microsoft_365_ocsf",
+            "microsoft_365",
+            "json_microsoft_365",
+        ));
+    }
+
+    // 27. Mimecast
+    if s.has("acc")
+        && s.has("datetime")
+        && (s.get_str_unquoted("type").is_some_and(|t| {
+            matches!(
+                t,
+                "attachment_protect" | "receipt" | "impersonation_protect" | "url_protect"
+            )
+        }) || s.has("Rcpt")
+            || s.has("recipientAddress"))
+    {
+        return Some(Classification::json(
+            "mimecast_ocsf",
+            "mimecast",
+            "json_mimecast_keys",
+        ));
+    }
+
+    // 28. Proofpoint
+    if s.get_str_unquoted("type")
+        .is_some_and(|t| matches!(t, "tap_click" | "tap_message" | "dlp_incident"))
+        || (s.get_str_unquoted("type") == Some("message")
+            && s.has("envelope")
+            && s.has("filter")
+            && s.has("guid"))
+        || s.has("threatsInfoMap")
+        || s.has("clickIP")
+        || s.has("threatURL")
+    {
+        return Some(Classification::json(
+            "proofpoint_ocsf",
+            "proofpoint",
+            "json_proofpoint_keys",
+        ));
+    }
+
+    // 29. Netskope
+    if s.has("_id") && s.has("record_type") {
+        return Some(Classification::json(
+            "netskope_ocsf",
+            "netskope",
+            "json_netskope_keys",
+        ));
+    }
+
+    // 30. Qualys (require Qualys-specific vuln/scan context alongside `qid`/`QID` so
+    // generic DNS JSON with `"qid"` never hijacks into Qualys!)
+    if s.has("DETECTION_LIST")
+        || s.has("TRACKING_METHOD")
+        || (s.has("controlId") && s.has("policyName"))
+        || (s.has("QID")
+            && (s.has("VULN_TYPE")
+                || s.has("CVSS_BASE")
+                || s.has("CVSS_V3_BASE")
+                || s.has("CVE_LIST")
+                || s.has("PATCHABLE")
+                || s.has("LAST_SCAN_DATETIME")))
+        || (s.has("qid")
+            && (s.has("vulnType")
+                || s.has("webApp")
+                || s.has("cvss_v3")
+                || s.has("owasp")
+                || s.has("firstDetectedDate")
+                || s.has("timesDetected")))
+    {
+        return Some(Classification::json(
+            "qualys_ocsf",
+            "qualys",
+            "json_qualys_keys",
+        ));
+    }
+
+    // 31. Rapid7 InsightVM
+    if s.has("vulnerability_id")
+        || s.has("last_assessed_for_vulnerabilities")
+        || (s
+            .get_str_unquoted("type")
+            .is_some_and(|t| matches!(t, "asset" | "remediation" | "vulnerability"))
+            && (s.has("risk_score")
+                || s.has("solution_id")
+                || s.has("cvss_v3_score")
+                || s.has("site_name")))
+    {
+        return Some(Classification::json(
+            "rapid7_insightvm_ocsf",
+            "rapid7_insightvm",
+            "json_rapid7_keys",
+        ));
+    }
+
+    // 32. Zscaler ZIA NSS JSON
+    if s.get_str_unquoted("sourcetype")
+        .is_some_and(|st| st.starts_with("zscalernss"))
+    {
+        return Some(Classification::json(
+            "zscaler_zia_ocsf",
+            "zscaler_zia",
+            "json_zscaler_zia_sourcetype",
+        ));
+    }
+
+    // 33. Nginx JSON access log
+    if s.has("time_local")
+        && s.has("remote_addr")
+        && (s.has("body_bytes_sent") || s.has("upstream_response_time"))
+    {
+        return Some(Classification::json(
+            "nginx_ocsf",
+            "nginx",
+            "json_nginx_access",
+        ));
+    }
+
+    // 34. Cisco Umbrella JSON
+    if s.has("internalIp")
+        && s.has("externalIp")
+        && (s.has("queryType") || s.has("domain") || s.has("categories"))
+    {
+        return Some(Classification::json(
+            "cisco_umbrella_ocsf",
+            "cisco_umbrella",
+            "json_cisco_umbrella",
+        ));
+    }
+
+    // 35. CyberArk JSON
+    if s.has("safe") && s.has("target_user") && s.has("action") && s.has("src") && s.has("dst") {
+        return Some(Classification::json(
+            "cyberark_ocsf",
+            "cyberark",
+            "json_cyberark_keys",
+        ));
+    }
+
+    // 36. nano-platform-api (Pino JSON: numeric level + numeric time + msg)
+    if let (Some(JsonValKind::Int(lvl)), Some(JsonValKind::Int(_)), Some(JsonValKind::Str(_))) =
+        (s.get("level"), s.get("time"), s.get("msg"))
+    {
+        if matches!(lvl, 10 | 20 | 30 | 40 | 50 | 60) {
+            return Some(Classification::json(
+                "nano-platform-api_ocsf",
+                "nano-platform-api",
+                "json_nano_platform_api_pino",
+            ));
+        }
+    }
+
+    // 37. nano_operational (Rust tracing JSON: timestamp + level + message + service.name/service_name)
+    if (s.has("service.name") || s.has("service_name"))
+        && s.has("timestamp")
+        && s.has("level")
+        && s.has("message")
+    {
+        return Some(Classification::json(
+            "nano_operational_ocsf",
+            "nano_operational",
+            "json_nano_operational_tracing",
+        ));
+    }
+
+    // Deliberately do NOT swallow arbitrary unrecognized JSON into json_generic_ocsf;
+    // return None so unknown custom shapes land cleanly in UnknownQuarantine (class_uid = 0)!
+    None
+}
+
+// -----------------------------------------------------------------------------
+// Text / Delimited / Syslog-framed Classifier
+// -----------------------------------------------------------------------------
+
+fn classify_text(trimmed: &str) -> Option<Classification> {
+    let b = trimmed.as_bytes();
+
+    // 1. CEF (CyberArk vendor ONLY — do NOT hijack third-party CEF vendors into CyberArk!)
+    if is_cyberark_cef(trimmed) {
+        return Some(Classification::text(
+            "cyberark_ocsf",
+            "cyberark",
+            "text_cef_cyberark",
+        ));
+    }
+
+    // 2. Cisco ASA / FTD / PIX
+    if trimmed.contains("%ASA-") || trimmed.contains("%FTD-") || trimmed.contains("%PIX-") {
+        return Some(Classification::text(
+            "cisco_asa_ocsf",
+            "cisco_asa",
+            "text_cisco_asa_tag",
+        ));
+    }
+
+    // 3. Linux auditd
+    if trimmed.contains("msg=audit(") {
+        return Some(Classification::text(
+            "linux_auditd_ocsf",
+            "linux_auditd",
+            "text_linux_auditd",
+        ));
+    }
+
+    // 4. Windows Event Text (Splunk WinEventLog multi-key text & Snare MSWinEventLog TSV)
+    if trimmed.contains("MSWinEventLog\t")
+        || (trimmed.contains("LogName=")
+            && (trimmed.contains("EventCode=") || trimmed.contains("SourceName=")))
+    {
+        return Some(Classification::text(
+            "windows_event_text_ocsf",
+            "windows_event",
+            "text_windows_event",
+        ));
+    }
+
+    // 5. AWS ALB access log: `(http|https|h2|ws|wss) YYYY-MM-DDTHH:MM:SS... app/...`
+    if is_aws_alb_line(trimmed) {
+        return Some(Classification::text(
+            "aws_alb_ocsf",
+            "aws_alb",
+            "text_aws_alb",
+        ));
+    }
+
+    // 6. AWS S3 Server Access Log: `<64-hex-owner> <bucket> [DD/Mon/YYYY:...`
+    if is_aws_s3_access_line(trimmed) {
+        return Some(Classification::text(
+            "aws_s3_access_ocsf",
+            "aws_s3_access",
+            "text_aws_s3_access",
+        ));
+    }
+
+    // 7. AWS VPC Flow text (v2-v5): `<ver> <12-digit-acct> eni-...`
+    if is_aws_vpc_flow_text(trimmed) {
+        return Some(Classification::text(
+            "aws_vpc_flow_ocsf",
+            "aws_vpc_flow",
+            "text_aws_vpc_flow",
+        ));
+    }
+
+    // 8. Palo Alto PAN-OS CSV
+    if is_palo_alto_csv(trimmed) {
+        return Some(Classification::text(
+            "palo_alto_ocsf",
+            "palo_alto",
+            "text_palo_alto_csv",
+        ));
+    }
+
+    // 9. Cisco Umbrella CSV (`"YYYY-MM-DD HH:MM:SS","...","..."`)
+    if is_cisco_umbrella_csv(trimmed) {
+        return Some(Classification::text(
+            "cisco_umbrella_ocsf",
+            "cisco_umbrella",
+            "text_cisco_umbrella_csv",
+        ));
+    }
+
+    // 10. Sophos XG/XGS Firewall KV
+    if trimmed.contains("device=\"SFW\"")
+        || (trimmed.contains("device_name=")
+            && trimmed.contains("log_id=")
+            && trimmed.contains("log_component="))
+    {
+        return Some(Classification::text(
+            "sophos_ocsf",
+            "sophos",
+            "text_sophos_kv",
+        ));
+    }
+
+    // 11. Fortinet FortiGate KV
+    if trimmed.contains("devname=")
+        && (trimmed.contains("logid=")
+            || trimmed.contains("devid=")
+            || (trimmed.contains("date=") && trimmed.contains("time=")))
+    {
+        return Some(Classification::text(
+            "fortinet_ocsf",
+            "fortinet",
+            "text_fortinet_kv",
+        ));
+    }
+
+    // 12. SonicWall KV
+    if trimmed.contains("id=firewall ") && (trimmed.contains("sn=") || trimmed.contains("fw=")) {
+        return Some(Classification::text(
+            "sonicwall_ocsf",
+            "sonicwall",
+            "text_sonicwall_kv",
+        ));
+    }
+
+    // 13. Check Point (RFC5424 structured or pipe-delimited LEA)
+    if trimmed.contains(" CheckPoint ")
+        || (trimmed.contains("loc=")
+            && trimmed.contains("|filename=")
+            && trimmed.contains("|orig="))
+        || (trimmed.contains("[action:") && trimmed.contains("origin:"))
+    {
+        return Some(Classification::text(
+            "checkpoint_ocsf",
+            "checkpoint",
+            "text_checkpoint",
+        ));
+    }
+
+    // 14. Juniper SRX
+    if trimmed.contains("[junos@")
+        || trimmed.contains(" RT_FLOW ")
+        || trimmed.contains(" RT_IDP ")
+        || trimmed.contains(" RT_UTM ")
+    {
+        return Some(Classification::text(
+            "juniper_srx_ocsf",
+            "juniper_srx",
+            "text_juniper_srx",
+        ));
+    }
+
+    // 15. F5 BIG-IP ASM/WAF
+    if trimmed.contains(" ASM:")
+        || (trimmed.contains("attack_type=\"")
+            && trimmed.contains("src_ip=\"")
+            && trimmed.contains("dest_ip=\""))
+    {
+        return Some(Classification::text(
+            "f5_waf_ocsf",
+            "f5_waf",
+            "text_f5_waf",
+        ));
+    }
+
+    // 16. Cisco Meraki syslog (`<PRI>1 <epoch.ns> <host> (flows|urls|events|ids-alerts) ...`)
+    if is_meraki_line(trimmed) {
+        return Some(Classification::text(
+            "meraki_ocsf",
+            "meraki",
+            "text_meraki",
+        ));
+    }
+
+    // 17. Infoblox DHCP (`dhcpd[...]: DHCP...`)
+    if trimmed.contains("dhcpd[")
+        && (trimmed.contains("DHCP") || trimmed.contains("leases file"))
+    {
+        return Some(Classification::text(
+            "infoblox_dhcp_ocsf",
+            "infoblox_dhcp",
+            "text_infoblox_dhcp",
+        ));
+    }
+
+    // 18. MikroTik RouterOS
+    if is_routeros_line(trimmed) {
+        return Some(Classification::text(
+            "routeros_ocsf",
+            "routeros",
+            "text_routeros",
+        ));
+    }
+
+    // 19. Broadcom / BlueCoat ProxySG
+    if is_broadcom_proxy_line(trimmed) {
+        return Some(Classification::text(
+            "broadcom_proxy_ocsf",
+            "broadcom_proxy",
+            "text_broadcom_proxy",
+        ));
+    }
+
+    // 20. Squid Proxy (`<epoch.ms> <elapsed> <ip> <CODE>/<STATUS> ...`)
+    if is_squid_proxy_line(trimmed) {
+        return Some(Classification::text(
+            "squid_proxy_ocsf",
+            "squid_proxy",
+            "text_squid_proxy",
+        ));
+    }
+
+    // 21. Nginx error log (`YYYY/MM/DD HH:MM:SS [level] pid#tid: ...`)
+    if is_nginx_error_line(trimmed) {
+        return Some(Classification::text(
+            "nginx_ocsf",
+            "nginx",
+            "text_nginx_error",
+        ));
+    }
+
+    // 22. Apache / Nginx Combined or Common HTTP Access Log
+    if is_http_combined_access_line(trimmed) {
+        return Some(Classification::text(
+            "apache_ocsf",
+            "apache_access",
+            "text_apache_combined",
+        ));
+    }
+
+    // 23. Generic RFC5424 / RFC3164 Syslog (only when genuine `<PRI>` header is present!)
+    if b[0] == b'<' && is_syslog_pri_line(trimmed) {
+        return Some(Classification::text(
+            "syslog_ocsf",
+            "syslog",
+            "text_syslog_pri",
+        ));
+    }
+
+    None
+}
+
+fn is_cyberark_cef(s: &str) -> bool {
+    let Some(cef_pos) = s.find("CEF:") else {
+        return false;
+    };
+    let rest = &s[cef_pos + 4..];
+    // CEF format: `CEF:<ver>|<Device Vendor>|<Device Product>|...`
+    let mut fields = rest.split('|');
+    let Some(_ver) = fields.next() else {
+        return false;
+    };
+    let Some(vendor) = fields.next() else {
+        return false;
+    };
+    vendor.eq_ignore_ascii_case("CyberArk")
+}
+
+fn is_aws_alb_line(s: &str) -> bool {
+    let rest = if let Some(r) = s.strip_prefix("https ") {
+        r
+    } else if let Some(r) = s.strip_prefix("http ") {
+        r
+    } else if let Some(r) = s.strip_prefix("h2 ") {
+        r
+    } else if let Some(r) = s.strip_prefix("wss ") {
+        r
+    } else if let Some(r) = s.strip_prefix("ws ") {
+        r
+    } else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    b.len() > 25
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && (rest.contains(" app/") || rest.contains(" net/"))
+}
+
+fn is_aws_s3_access_line(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 75 || b[64] != b' ' {
+        return false;
+    }
+    b[..64].iter().all(|c| c.is_ascii_hexdigit()) && s.contains(" [") && s.contains(" +")
+}
+
+fn is_aws_vpc_flow_text(s: &str) -> bool {
+    let mut parts = s.split_ascii_whitespace();
+    let Some(ver) = parts.next() else { return false };
+    let Some(acct) = parts.next() else { return false };
+    let Some(eni) = parts.next() else { return false };
+    ver.len() == 1
+        && matches!(ver.as_bytes()[0], b'2'..=b'9')
+        && acct.len() == 12
+        && acct.bytes().all(|c| c.is_ascii_digit())
+        && eni.starts_with("eni-")
+}
+
+fn is_palo_alto_csv(s: &str) -> bool {
+    // `1,2024/10/30 09:54:00,013101000123,TRAFFIC|THREAT|AUTHENTICATION|CONFIG|SYSTEM|GLOBALPROTECT|HIPMATCH,...`
+    let b = s.as_bytes();
+    if b.len() < 30 {
+        return false;
+    }
+    let has_ts_prefix = (b[0].is_ascii_digit() && b[1] == b',' && b.get(6) == Some(&b'/') && b.get(9) == Some(&b'/'))
+        || s.contains(",TRAFFIC,")
+        || s.contains(",THREAT,")
+        || s.contains(",GLOBALPROTECT,")
+        || s.contains(",HIPMATCH,");
+    has_ts_prefix
+        && (s.contains(",TRAFFIC,")
+            || s.contains(",THREAT,")
+            || s.contains(",SYSTEM,")
+            || s.contains(",CONFIG,")
+            || s.contains(",AUTHENTICATION,")
+            || s.contains(",GLOBALPROTECT,")
+            || s.contains(",HIPMATCH,")
+            || s.contains(",USERID,")
+            || s.contains(",CORRELATION,"))
+}
+
+fn is_cisco_umbrella_csv(s: &str) -> bool {
+    // `"2026-08-12 09:15:25","...","..."`
+    let b = s.as_bytes();
+    if b.len() < 30 || b[0] != b'"' {
+        return false;
+    }
+    b.get(5) == Some(&b'-')
+        && b.get(8) == Some(&b'-')
+        && b.get(11) == Some(&b' ')
+        && b.get(14) == Some(&b':')
+        && b.get(20) == Some(&b'"')
+        && b.get(21) == Some(&b',')
+        && b.get(22) == Some(&b'"')
+        && s.bytes().filter(|&c| c == b',').count() >= 5
+}
+
+fn is_meraki_line(s: &str) -> bool {
+    if !s.starts_with('<') {
+        return false;
+    }
+    let Some(gt) = s.find('>') else { return false };
+    let rest = &s[gt + 1..];
+    // `<PRI>1 1730281900.000000000 <device> (flows|urls|events|ids-alerts|security_event) ...`
+    if let Some(after_v1) = rest.strip_prefix("1 ") {
+        let mut parts = after_v1.split_ascii_whitespace();
+        let Some(ts) = parts.next() else { return false };
+        let Some(_host) = parts.next() else { return false };
+        let Some(kind) = parts.next() else { return false };
+        let is_epoch_float = ts.len() >= 12
+            && ts.as_bytes()[0].is_ascii_digit()
+            && ts.contains('.')
+            && ts.bytes().all(|c| c.is_ascii_digit() || c == b'.');
+        return is_epoch_float
+            && matches!(
+                kind,
+                "flows" | "urls" | "events" | "ids-alerts" | "security_event" | "airmarshal_events"
+            );
+    }
+    false
+}
+
+fn is_routeros_line(s: &str) -> bool {
+    s.contains(" dhcp,info ")
+        || s.contains(" firewall,info ")
+        || s.contains(" system,info,account ")
+        || s.contains(" system,error,critical ")
+        || s.contains(" dns,packet ")
+        || s.contains(" ssh,debug ")
+        || s.contains(" done query: #")
+        || (s.contains(" query from ") && s.contains(": #"))
+}
+
+fn is_broadcom_proxy_line(s: &str) -> bool {
+    if s.contains("bcreportermain:") || s.starts_with("#Fields: date time time-taken c-ip") {
+        return true;
+    }
+    // `2026-08-12 09:15:22 231 10.30.2.44 200 TCP_NC_MISS ...`
+    let b = s.as_bytes();
+    b.len() > 40
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && (s.contains(" TCP_") || s.contains(" UDP_") || s.contains(" ERR_"))
+        && !s.contains("TCP_MISS/")
+        && !s.contains("TCP_TUNNEL/")
+        && !s.contains("TCP_DENIED/")
+}
+
+fn is_squid_proxy_line(s: &str) -> bool {
+    // `1786000530.881 5012 10.20.1.56 TCP_TUNNEL/200 ...`
+    let mut parts = s.split_ascii_whitespace();
+    let Some(ts) = parts.next() else { return false };
+    let Some(dur) = parts.next() else { return false };
+    let Some(_ip) = parts.next() else { return false };
+    let Some(code) = parts.next() else { return false };
+    ts.len() >= 10
+        && ts.contains('.')
+        && ts.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        && dur.bytes().all(|c| c.is_ascii_digit())
+        && (code.starts_with("TCP_")
+            || code.starts_with("UDP_")
+            || code.starts_with("NONE_")
+            || code.starts_with("TAG_"))
+        && code.contains('/')
+}
+
+fn is_nginx_error_line(s: &str) -> bool {
+    // `2026/08/12 09:16:05 [emerg] 2840#2840: ...`
+    let b = s.as_bytes();
+    b.len() > 28
+        && b[4] == b'/'
+        && b[7] == b'/'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b[19] == b' '
+        && b[20] == b'['
+        && s.contains("#")
+        && s.contains(": ")
+}
+
+fn is_http_combined_access_line(s: &str) -> bool {
+    // `<host> <ident> <user> [DD/Mon/YYYY:HH:MM:SS +ZZZZ] "METHOD /path HTTP/..." <status> <size>`
+    let Some(open_b) = s.find(" [") else { return false };
+    let Some(close_b) = s[open_b..].find("] \"") else {
+        return false;
+    };
+    let ts = &s[open_b + 2..open_b + close_b];
+    // Must contain `/` and `:` like `10/Oct/2000:13:55:36 -0700`
+    if ts.len() < 20 || !ts.contains('/') || !ts.contains(':') {
+        return false;
+    }
+    let after_req = &s[open_b + close_b + 3..];
+    after_req.starts_with("GET ")
+        || after_req.starts_with("POST ")
+        || after_req.starts_with("PUT ")
+        || after_req.starts_with("DELETE ")
+        || after_req.starts_with("HEAD ")
+        || after_req.starts_with("OPTIONS ")
+        || after_req.starts_with("PATCH ")
+        || after_req.starts_with("CONNECT ")
+        || after_req.starts_with("TRACE ")
+}
+
+/// Strip a leading `<PRI>` (1..=3 digits) and optional RFC5424/RFC3164 header, returning
+/// `(app_name, body)`. Returns `None` if `s` does not begin with a valid `<PRI>` prefix.
+fn strip_syslog_pri_and_header(s: &str) -> Option<(Option<&str>, &str)> {
+    let b = s.as_bytes();
+    if b.len() < 6 || b[0] != b'<' {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() && i <= 4 && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if !(i > 1 && i < b.len() && b[i] == b'>') {
+        return None;
+    }
+    let after_pri = s[i + 1..].trim_start();
+    if after_pri.is_empty() {
+        return Some((None, ""));
+    }
+
+    // RFC5424: `1 <ts> <host> <app> <procid> <msgid> (-|[...]+) <body>`
+    if let Some(rest) = after_pri.strip_prefix("1 ") {
+        let mut cursor = rest.trim_start();
+        let mut app_name: Option<&str> = None;
+        for field_idx in 0..5 {
+            let Some(ws) = cursor.find(char::is_whitespace) else {
+                return Some((app_name, after_pri));
+            };
+            let tok = &cursor[..ws];
+            if field_idx == 2 && tok != "-" {
+                app_name = Some(tok);
+            }
+            cursor = cursor[ws..].trim_start();
+        }
+        // Skip structured data: either `-` or one or more `[...]` blocks.
+        if let Some(after_dash) = cursor.strip_prefix("- ") {
+            return Some((app_name, after_dash.trim_start()));
+        }
+        if cursor.starts_with('[') {
+            let mut sd = cursor;
+            while sd.starts_with('[') {
+                let Some(close) = sd.find(']') else {
+                    break;
+                };
+                sd = &sd[close + 1..];
+            }
+            return Some((app_name, sd.trim_start()));
+        }
+        return Some((app_name, cursor));
+    }
+
+    // RFC3164: `MMM DD HH:MM:SS <host> [<app>[pid]:] <body>`
+    // Carbon-06 P0-1: inspect raw bytes (`get(..4)`) instead of `&after_pri[..3]` so multibyte
+    // UTF-8 inputs (e.g. `{"é":"hello world"}`) never panic on a non-char-boundary slice.
+    if after_pri.len() >= 16
+        && after_pri.as_bytes().get(..4).is_some_and(|head| {
+            head[3] == b' '
+                && matches!(
+                    &head[..3],
+                    b"Jan"
+                        | b"Feb"
+                        | b"Mar"
+                        | b"Apr"
+                        | b"May"
+                        | b"Jun"
+                        | b"Jul"
+                        | b"Aug"
+                        | b"Sep"
+                        | b"Oct"
+                        | b"Nov"
+                        | b"Dec"
+                )
+        })
+    {
+        let mut cursor = after_pri;
+        // Skip MMM, DD, HH:MM:SS, hostname (4 whitespace-separated tokens).
+        for _ in 0..4 {
+            let Some(ws) = cursor.find(char::is_whitespace) else {
+                return Some((None, after_pri));
+            };
+            cursor = cursor[ws..].trim_start();
+        }
+        // Optional `app[pid]:` tag (must NOT be `CEF:` / `LEEF:` / `%TAG-...:` / `key=val`).
+        if let Some(ws_or_end) = cursor.find(char::is_whitespace) {
+            let tag = &cursor[..ws_or_end];
+            if let Some(tag_no_colon) = tag.strip_suffix(':') {
+                if !tag_no_colon.is_empty()
+                    && !tag_no_colon.starts_with('%')
+                    && !tag_no_colon.contains('=')
+                    && !tag_no_colon.eq_ignore_ascii_case("CEF")
+                    && !tag_no_colon.eq_ignore_ascii_case("LEEF")
+                {
+                    let app = tag_no_colon.split('[').next().unwrap_or(tag_no_colon);
+                    return Some((Some(app), cursor[ws_or_end..].trim_start()));
+                }
+            }
+        }
+        return Some((None, cursor));
+    }
+
+    // Bare `<PRI><body>` (e.g. FortiGate `<189>date=... devid=...`).
+    Some((None, after_pri))
+}
+
+fn has_vendor_appliance_tag(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut idx = 0usize;
+    while let Some(rel) = body[idx..].find('%') {
+        let pos = idx + rel;
+        let prev_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace() || bytes[pos - 1] == b':';
+        if prev_ok {
+            let tok = body[pos + 1..]
+                .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                .next()
+                .unwrap_or("");
+            let mut segs = tok.split('-');
+            if let (Some(vendor), Some(sev), Some(code)) = (segs.next(), segs.next(), segs.next()) {
+                if vendor.len() >= 2
+                    && vendor
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && !sev.is_empty()
+                    && sev.bytes().all(|b| b.is_ascii_digit())
+                    && !code.is_empty()
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return true;
+                }
+            }
+        }
+        idx = pos + 1;
+    }
+    false
+}
+
+fn is_structured_csv_body(body: &str) -> bool {
+    if body.bytes().filter(|&b| b == b',').count() < 5 {
+        return false;
+    }
+    // Reject prose sentences with ", " spaces after most commas.
+    let comma_count = body.bytes().filter(|&b| b == b',').count();
+    let comma_space_count = body.matches(", ").count();
+    if comma_space_count * 2 > comma_count {
+        return false;
+    }
+    let mut cols = 0usize;
+    let mut data_like = 0usize;
+    for cell in body.split(',').take(32) {
+        cols += 1;
+        let c = cell.trim().trim_matches('"');
+        if c.is_empty() {
+            continue;
+        }
+        if c.parse::<std::net::IpAddr>().is_ok()
+            || c.parse::<i64>().is_ok()
+            || (c.len() >= 19
+                && (c.as_bytes()[4] == b'/' || c.as_bytes()[4] == b'-')
+                && c.as_bytes()[10] == b' ')
+        {
+            data_like += 1;
+        }
+    }
+    cols >= 6 && data_like >= 2
+}
+
+fn count_structured_kv_pairs(body: &str) -> usize {
+    let mut count = 0usize;
+    for tok in body.split_ascii_whitespace().take(48) {
+        let tok = tok.trim_end_matches(';');
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        if !k.is_empty()
+            && !v.is_empty()
+            && k.len() <= 40
+            && (k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn is_syslog_pri_line(s: &str) -> bool {
+    let Some((app_opt, body)) = strip_syslog_pri_and_header(s) else {
+        return false;
+    };
+    let after_pri = s.split_once('>').map(|(_, r)| r).unwrap_or("");
+    // Reject vendor structured payloads so unknown appliance syslogs route to quarantine/forge
+    // instead of being blindly swallowed by generic `syslog_ocsf`!
+    if after_pri.contains("devid=")
+        || after_pri.contains("CEF:")
+        || after_pri.contains("LEEF:")
+    {
+        return false;
+    }
+    let body_trimmed = body.trim();
+    if body_trimmed.starts_with('{') && body_trimmed.ends_with('}') {
+        return false;
+    }
+    if has_vendor_appliance_tag(body_trimmed) || is_structured_csv_body(body_trimmed) {
+        return false;
+    }
+    // Generic `syslog_ocsf` natively parses Linux `kernel:` iptables (`SRC=`/`DST=`/`PROTO=`)
+    // and `sudo` (`TTY=`/`PWD=`/`USER=`/`COMMAND=`); other structured KV appliances (>= 3 k=v
+    // pairs) must route to quarantine/forge.
+    let kv_pairs = count_structured_kv_pairs(body_trimmed);
+    if kv_pairs >= 3 {
+        let is_kernel_iptables = app_opt.is_some_and(|a| a.eq_ignore_ascii_case("kernel"))
+            && body_trimmed.contains("SRC=")
+            && body_trimmed.contains("DST=")
+            && body_trimmed.contains("PROTO=");
+        let is_sudo_kv = app_opt.is_some_and(|a| a.eq_ignore_ascii_case("sudo"))
+            && body_trimmed.contains("TTY=")
+            && body_trimmed.contains("USER=");
+        if !is_kernel_iptables && !is_sudo_kv {
+            return false;
+        }
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// Structural Fingerprinting & Zero-Drop Unknown Quarantine
+// -----------------------------------------------------------------------------
+
+/// Compute a stable structural fingerprint for an unknown/unrecognized payload
+/// so events sharing the same schema cluster into one quarantine bucket.
+///
+/// Automatically unwraps K8s CRI / Docker JSON / Filebeat / Cribl shipper envelopes (and
+/// single-key `{"message":"..."}` wrappers) BEFORE fingerprinting so distinct apps sharing
+/// a shipper wrapper produce distinct fingerprints instead of colliding into 1!
+pub fn structural_fingerprint(raw: &str) -> String {
+    let mut owned_inner: Option<String> = None;
+    if let Some(unwrapped) = unwrap_shipper_envelope(raw) {
+        owned_inner = Some(unwrapped.inner);
+    } else if let Some(inner) = unwrap_single_message_envelope(raw) {
+        owned_inner = Some(inner);
+    }
+    let mut trimmed = owned_inner.as_deref().unwrap_or(raw).trim();
+    if trimmed.is_empty() {
+        return "empty:0000000000000000".to_string();
+    }
+
+    // Strip syslog `<PRI>` (+ optional RFC5424/RFC3164 header) so vendor syslogs like
+    // `<189>devid=...` or `<134>Nov 26 ... CEF:0|...` fingerprint their inner structure
+    // instead of treating `<189>` as an XML tag!
+    if trimmed.starts_with('<') && !is_xml_event(trimmed) {
+        if let Some((_, body)) = strip_syslog_pri_and_header(trimmed) {
+            let b = body.trim();
+            if !b.is_empty() {
+                trimmed = b;
+            }
+        }
+    }
+
+    // JSON object: hash the full sorted top-level keyset (including >64 overflow keys).
+    // For AWS EventBridge envelopes, include `detail-type` so distinct wrapped sources
+    // (e.g. CloudTrail vs GuardDuty) never collide into the same quarantine bucket.
+    if trimmed.starts_with('{') {
+        if let Some(scan) = scan_json_top_level(trimmed.as_bytes()) {
+            let mut key_list: Vec<&str> = scan.iter_keys().collect();
+            key_list.sort_unstable();
+            let mut joined = key_list.join(",");
+            if scan.has("detail") {
+                if let Some(dt) = scan.get_str_unquoted("detail-type") {
+                    joined.push('|');
+                    joined.push_str(dt);
+                }
+            }
+            let hash = xxh3_64(joined.as_bytes());
+            let preview: String = key_list
+                .iter()
+                .take(5)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(",");
+            return format!("json:{hash:016x}:{preview}");
+        }
+    }
+
+    // CEF (`CEF:ver|vendor|product|...`): cluster by `vendor|product` so varying extension
+    // attributes from the same appliance route into one stable synthesized parser!
+    if let Some(cef_pos) = trimmed.find("CEF:") {
+        let rest = &trimmed[cef_pos + 4..];
+        let mut parts = rest.splitn(5, '|');
+        let _ver = parts.next();
+        if let (Some(vendor), Some(product)) = (parts.next(), parts.next()) {
+            let sig = format!("cef|{vendor}|{product}");
+            let hash = xxh3_64(sig.as_bytes());
+            return format!("cef:{hash:016x}:{vendor}_{product}");
+        }
+    }
+
+    // LEEF (`LEEF:ver|vendor|product|...`): cluster by `vendor|product`.
+    if let Some(leef_pos) = trimmed.find("LEEF:") {
+        let rest = &trimmed[leef_pos + 5..];
+        let mut parts = rest.splitn(5, '|');
+        let _ver = parts.next();
+        if let (Some(vendor), Some(product)) = (parts.next(), parts.next()) {
+            let sig = format!("leef|{vendor}|{product}");
+            let hash = xxh3_64(sig.as_bytes());
+            return format!("leef:{hash:016x}:{vendor}_{product}");
+        }
+    }
+
+    // XML: hash opening tag name.
+    if trimmed.starts_with('<') {
+        let tag: String = trimmed[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+            .collect();
+        let hash = xxh3_64(tag.as_bytes());
+        return format!("xml:{hash:016x}:{tag}");
+    }
+
+    // Key=value text: hash sorted key names when >= 2 `k=v` pairs exist.
+    let mut kv_keys: Vec<&str> = Vec::new();
+    for tok in trimmed.split_ascii_whitespace().take(32) {
+        if let Some((k, _)) = tok.split_once('=') {
+            if !k.is_empty()
+                && k.len() <= 32
+                && k.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
+            {
+                kv_keys.push(k);
+            }
+        }
+    }
+    if kv_keys.len() >= 2 {
+        kv_keys.sort_unstable();
+        kv_keys.dedup();
+        let joined = kv_keys.join(",");
+        let hash = xxh3_64(joined.as_bytes());
+        let preview: String = kv_keys
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(",");
+        return format!("kv:{hash:016x}:{preview}");
+    }
+
+    // Generic delimited/plain text (P0-09): normalize EVERY token into a structural type-class
+    // for the persisted preview (so raw free-text words/identifiers NEVER appear in cleartext in
+    // persisted fingerprints), while incorporating purely alphabetic structural keywords into the
+    // one-way 64-bit hash (normalizing volatile values + underscore/digit identifiers like
+    // `alice_login_success` to `<id>`) so distinct plain-text formats like `"alpha bravo charlie"`
+    // and `"delta echo foxtrot"` never collide on unhinted routing!
+    let mut sig_tokens: Vec<&'static str> = Vec::with_capacity(12);
+    let mut hash_tokens: Vec<String> = Vec::with_capacity(12);
+    for tok in trimmed.split_ascii_whitespace().take(12) {
+        let stripped = tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']'));
+        let (class, hash_tok) = if stripped.is_empty() {
+            ("<punct>", "<punct>".to_string())
+        } else if stripped.contains('@')
+            && stripped
+                .split_once('@')
+                .is_some_and(|(u, d)| !u.is_empty() && d.contains('.'))
+        {
+            ("<email>", "<email>".to_string())
+        } else if stripped.parse::<std::net::IpAddr>().is_ok() {
+            ("<ip>", "<ip>".to_string())
+        } else if stripped
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b':' | b'-' | b'/'))
+        {
+            ("<num>", "<num>".to_string())
+        } else if stripped.len() >= 16
+            && stripped
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() || c == b'-')
+        {
+            ("<hex>", "<hex>".to_string())
+        } else if stripped.contains('=') {
+            ("<kv>", "<kv>".to_string())
+        } else if stripped.starts_with('/') || stripped.contains("://") {
+            ("<path>", "<path>".to_string())
+        } else if stripped.len() <= 24 && stripped.bytes().all(|b| b.is_ascii_alphabetic()) {
+            ("<word>", stripped.to_ascii_lowercase())
+        } else {
+            ("<word>", "<id>".to_string())
+        };
+        sig_tokens.push(class);
+        hash_tokens.push(hash_tok);
+    }
+    let sig_for_hash = hash_tokens.join(" ");
+    let hash = xxh3_64(sig_for_hash.as_bytes());
+    let preview: String = sig_tokens
+        .iter()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("_");
+    format!("text:{hash:016x}:{preview}")
+}
+
+/// Composite RBAC/tenant-isolated key for [`UnknownQuarantine`] buckets.
+///
+/// Includes BOTH numeric `source_type_id` AND normalized `source_hint` (`P1-10`) so two distinct
+/// unknown feeds with `source_type_id == 0` and identical top-level JSON keys NEVER share a slot
+/// or pool counts to cross auto-heal thresholds together.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QuarantineKey {
+    pub tenant_id: String,
+    pub source_type_id: u16,
+    pub normalized_source_hint: String,
+    pub fingerprint: String,
+}
+
+/// One clustered unknown-source shape buffered for async Auto-OCSF VRL synthesis,
+/// strictly scoped by `(tenant_id, source_type_id, normalized_source_hint)` so restricted raw
+/// logs never leak and distinct feeds never contaminate one another.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantineEntry {
+    pub tenant_id: String,
+    pub source_type_id: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hint: Option<String>,
+    pub fingerprint: String,
+    pub total_count: u64,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    /// Up to [`MAX_SAMPLES_PER_FINGERPRINT`] representative raw samples.
+    pub samples: Vec<String>,
+}
+
+/// API/status summary of a single quarantined unknown-source fingerprint bucket,
+/// suitable for `ForgeStatusResponse` and operator triage UIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedEntrySummary {
+    pub fingerprint: String,
+    pub tenant_id: String,
+    /// Preserved numeric source identity (`0` for unresolved unknown feeds) so cross-node
+    /// aggregation never collapses distinct source IDs (`P1-10`).
+    #[serde(default)]
+    pub source_type_id: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hint: Option<String>,
+    pub event_count: u64,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub sample_lines: Vec<String>,
+}
+
+#[derive(Debug)]
+struct QuarantineSlot {
+    tenant_id: String,
+    source_type_id: u16,
+    normalized_source_hint: String,
+    source_hint: Option<String>,
+    fingerprint: String,
+    total_count: AtomicU64,
+    first_seen_ms: i64,
+    last_seen_ms: AtomicI64,
+    access_seq: AtomicU64,
+    sample_count: AtomicUsize,
+    sample_bytes: AtomicUsize,
+    samples: Mutex<Vec<String>>,
+}
+
+impl QuarantineSlot {
+    fn snapshot(&self) -> QuarantineEntry {
+        let samples = self
+            .samples
+            .lock()
+            .expect("quarantine sample lock poisoned")
+            .clone();
+        QuarantineEntry {
+            tenant_id: self.tenant_id.clone(),
+            source_type_id: self.source_type_id,
+            source_hint: self.source_hint.clone(),
+            fingerprint: self.fingerprint.clone(),
+            total_count: self.total_count.load(Ordering::Relaxed),
+            first_seen_ms: self.first_seen_ms,
+            last_seen_ms: self.last_seen_ms.load(Ordering::Relaxed),
+            samples,
+        }
+    }
+
+    fn summary_with_byte_budget(
+        &self,
+        remaining_bytes: &mut usize,
+        cloned_bytes: &mut usize,
+    ) -> QuarantinedEntrySummary {
+        let sample_lines = if *remaining_bytes == 0 {
+            Vec::new()
+        } else {
+            let guard = self.samples.lock().expect("quarantine sample lock poisoned");
+            let mut out = Vec::with_capacity(guard.len());
+            for s in guard.iter() {
+                let len = s.len();
+                if len > *remaining_bytes {
+                    continue;
+                }
+                *remaining_bytes -= len;
+                *cloned_bytes = cloned_bytes.saturating_add(len);
+                out.push(s.clone());
+            }
+            out
+        };
+        QuarantinedEntrySummary {
+            fingerprint: self.fingerprint.clone(),
+            tenant_id: self.tenant_id.clone(),
+            source_type_id: self.source_type_id,
+            source_hint: self.source_hint.clone(),
+            event_count: self.total_count.load(Ordering::Relaxed),
+            first_seen_ms: self.first_seen_ms,
+            last_seen_ms: self.last_seen_ms.load(Ordering::Relaxed),
+            sample_lines,
+        }
+    }
+}
+
+/// Thread-safe, sharded, per-tenant-quota-bounded quarantine map for unrecognized/drifted shapes.
+///
+/// Uses 16 lock shards + lock-free atomic counters on the fast path so floods of known
+/// unknown-shape fingerprints NEVER contend on a global write lock!
+///
+/// Eviction guarantees:
+/// - **Per-tenant quota** (`NANO_QUARANTINE_MAX_PER_TENANT`, default `512`): a noisy or hostile
+///   tenant flooding distinct shapes evicts ONLY its own LRU entries and can NEVER evict another
+///   tenant's quarantined feeds.
+/// - **Global fair-share quota** (`NANO_QUARANTINE_MAX_TOTAL`, default `4,096`): when the global
+///   cap is reached, evicts the LRU entry from the tenant holding the largest bucket count first
+///   (preferring the inserting tenant itself on ties).
+/// - **Retained sample byte budget** (`NANO_QUARANTINE_MAX_SAMPLE_BYTES`, default 32 MiB or
+///   cgroup-derived): bounds total raw sample bytes retained in memory across all tenants (`P2-05`).
+/// - Strictly scoped by `(tenant_id, source_type_id, normalized_source_hint)` for fail-closed
+///   RBAC and unknown-feed isolation (`P1-10`).
+pub struct UnknownQuarantine {
+    shards: [RwLock<HashMap<QuarantineKey, Arc<QuarantineSlot>>>; QUARANTINE_SHARDS],
+    /// Exact per-tenant active bucket counts; also serializes slow-path inserts/evictions/removals.
+    /// Strict lock hierarchy: Level 1 (`tenant_counts`) -> Level 2 (at most one `shards[i]`).
+    tenant_counts: Mutex<HashMap<String, usize>>,
+    fingerprint_count: AtomicUsize,
+    total_events: AtomicU64,
+    evicted_entries: AtomicU64,
+    access_clock: AtomicU64,
+    retained_sample_bytes: AtomicUsize,
+    last_list_cloned_bytes: AtomicUsize,
+    max_total: usize,
+    max_per_tenant: usize,
+    max_samples_per_fp: usize,
+    max_retained_sample_bytes: usize,
+    /// Optional post-scrub hook registered by `ParserRegistry` so every GDPR scrub path (both
+    /// HTTP `/internal/gdpr/erase` and background `control_plane_sync` jobs) also scrubs resident
+    /// per-tenant parser drift sample rings (`P0-09`).
+    #[allow(clippy::type_complexity)]
+    extra_scrub_hook:
+        RwLock<Option<Arc<dyn Fn(&dyn Fn(&str, &mut String) -> bool) -> usize + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for UnknownQuarantine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnknownQuarantine")
+            .field("fingerprint_count", &self.fingerprint_count.load(Ordering::Relaxed))
+            .field("total_events", &self.total_events.load(Ordering::Relaxed))
+            .field("retained_sample_bytes", &self.retained_sample_bytes.load(Ordering::Relaxed))
+            .field("max_total", &self.max_total)
+            .field("max_per_tenant", &self.max_per_tenant)
+            .field("max_retained_sample_bytes", &self.max_retained_sample_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for UnknownQuarantine {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl UnknownQuarantine {
+    /// Register an extra GDPR scrub callback invoked whenever [`Self::scrub_samples`] runs (`P0-09`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn set_extra_scrub_hook(
+        &self,
+        hook: Arc<dyn Fn(&dyn Fn(&str, &mut String) -> bool) -> usize + Send + Sync>,
+    ) {
+        if let Ok(mut guard) = self.extra_scrub_hook.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Rewrite buffered raw samples with `scrub(tenant_id, sample)` (true when changed). Wave 6B
+    /// (R3-a3-14) + Astra P0-09: a GDPR erasure must not leave the subject in quarantine samples
+    /// or resident per-tenant drift sample rings waiting for Forge.
+    pub fn scrub_samples(&self, scrub: &dyn Fn(&str, &mut String) -> bool) -> usize {
+        let mut n = 0usize;
+        for shard in &self.shards {
+            let Ok(map) = shard.read() else { continue };
+            for slot in map.values() {
+                let Ok(mut samples) = slot.samples.lock() else { continue };
+                let old_bytes: usize = samples.iter().map(String::len).sum();
+                let mut slot_changed = false;
+                for sample in samples.iter_mut() {
+                    if scrub(&slot.tenant_id, sample) {
+                        n += 1;
+                        slot_changed = true;
+                    }
+                }
+                if slot_changed {
+                    let new_bytes: usize = samples.iter().map(String::len).sum();
+                    slot.sample_bytes.store(new_bytes, Ordering::Release);
+                    if new_bytes >= old_bytes {
+                        self.retained_sample_bytes
+                            .fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
+                    } else {
+                        self.release_retained_bytes(old_bytes - new_bytes);
+                    }
+                }
+            }
+        }
+        if let Some(hook) = self.extra_scrub_hook.read().ok().and_then(|g| g.clone()) {
+            n += hook(scrub);
+        }
+        n
+    }
+
+    /// Construct an [`UnknownQuarantine`] reading `NANO_QUARANTINE_MAX_PER_TENANT` (default `512`),
+    /// `NANO_QUARANTINE_MAX_TOTAL` (default `4,096`), and `NANO_QUARANTINE_MAX_SAMPLE_BYTES`
+    /// (default 32 MiB or cgroup-scaled) from the process environment.
+    pub fn from_env() -> Self {
+        Self::from_env_with_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Testable env-driven constructor accepting a custom env lookup closure.
+    pub fn from_env_with_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let parse_usize = |key: &str, default: usize| -> usize {
+            lookup(key)
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(default)
+        };
+        let max_total = parse_usize(ENV_QUARANTINE_MAX_TOTAL, DEFAULT_QUARANTINE_MAX_TOTAL);
+        let max_per_tenant = parse_usize(
+            ENV_QUARANTINE_MAX_PER_TENANT,
+            DEFAULT_QUARANTINE_MAX_PER_TENANT,
+        );
+        let max_sample_bytes = parse_usize(
+            ENV_QUARANTINE_MAX_SAMPLE_BYTES,
+            cgroup_derived_quarantine_sample_budget(),
+        );
+        Self::with_quotas_and_byte_budget(
+            max_total,
+            max_per_tenant,
+            MAX_SAMPLES_PER_FINGERPRINT,
+            max_sample_bytes,
+        )
+    }
+
+    /// Backwards-compatible constructor specifying global total cap and max samples per fingerprint.
+    pub fn new(max_fingerprints: usize, max_samples_per_fp: usize) -> Self {
+        let max_total = max_fingerprints.max(1);
+        let max_per_tenant = DEFAULT_QUARANTINE_MAX_PER_TENANT.min(max_total).max(1);
+        Self::with_quotas(max_total, max_per_tenant, max_samples_per_fp)
+    }
+
+    /// Construct with explicit global total cap, per-tenant cap, and max buffered samples per bucket.
+    pub fn with_quotas(
+        max_total: usize,
+        max_per_tenant: usize,
+        max_samples_per_fp: usize,
+    ) -> Self {
+        Self::with_quotas_and_byte_budget(
+            max_total,
+            max_per_tenant,
+            max_samples_per_fp,
+            DEFAULT_QUARANTINE_MAX_SAMPLE_BYTES,
+        )
+    }
+
+    /// Construct with explicit bucket quotas AND total retained raw-sample byte budget (`P2-05`).
+    pub fn with_quotas_and_byte_budget(
+        max_total: usize,
+        max_per_tenant: usize,
+        max_samples_per_fp: usize,
+        max_retained_sample_bytes: usize,
+    ) -> Self {
+        let clamped_total = max_total.max(1);
+        let clamped_per_tenant = max_per_tenant.max(1).min(clamped_total);
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            tenant_counts: Mutex::new(HashMap::new()),
+            fingerprint_count: AtomicUsize::new(0),
+            total_events: AtomicU64::new(0),
+            evicted_entries: AtomicU64::new(0),
+            access_clock: AtomicU64::new(0),
+            retained_sample_bytes: AtomicUsize::new(0),
+            last_list_cloned_bytes: AtomicUsize::new(0),
+            max_total: clamped_total,
+            max_per_tenant: clamped_per_tenant,
+            max_samples_per_fp: max_samples_per_fp.max(1),
+            max_retained_sample_bytes,
+            extra_scrub_hook: RwLock::new(None),
+        }
+    }
+
+    pub fn max_total(&self) -> usize {
+        self.max_total
+    }
+
+    pub fn max_per_tenant(&self) -> usize {
+        self.max_per_tenant
+    }
+
+    pub fn max_retained_sample_bytes(&self) -> usize {
+        self.max_retained_sample_bytes
+    }
+
+    pub fn retained_sample_bytes(&self) -> usize {
+        self.retained_sample_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn last_list_cloned_bytes(&self) -> usize {
+        self.last_list_cloned_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn evicted_count(&self) -> u64 {
+        self.evicted_entries.load(Ordering::Relaxed)
+    }
+
+    pub fn tenant_fingerprint_count(&self, tenant_id: &str) -> usize {
+        self.tenant_counts
+            .lock()
+            .expect("quarantine tenant_counts lock poisoned")
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn try_reserve_sample_bytes(&self, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let max = self.max_retained_sample_bytes;
+        let mut cur = self.retained_sample_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(len).filter(|&n| n <= max) else {
+                return false;
+            };
+            match self.retained_sample_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_retained_bytes(&self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let mut cur = self.retained_sample_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(len);
+            match self.retained_sample_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_slot_bytes(&self, slot: &QuarantineSlot) {
+        let released = slot.sample_bytes.swap(0, Ordering::AcqRel);
+        self.release_retained_bytes(released);
+    }
+
+    #[inline]
+    fn shard_idx(
+        tenant_id: &str,
+        source_type_id: u16,
+        normalized_source_hint: &str,
+        fingerprint: &str,
+    ) -> usize {
+        let mut h = xxh3_64(fingerprint.as_bytes());
+        h ^= xxh3_64(tenant_id.as_bytes()).rotate_left(13);
+        if !normalized_source_hint.is_empty() {
+            h ^= xxh3_64(normalized_source_hint.as_bytes()).rotate_left(29);
+        }
+        h ^= (source_type_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h as usize) & (QUARANTINE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn next_access_seq(&self) -> u64 {
+        self.access_clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Record an unrecognized raw payload under the default tenant & `source_type_id = 0`.
+    pub fn record(&self, raw: &str, ingest_time_ms: i64) -> String {
+        self.record_scoped(DEFAULT_TENANT_ID, 0, raw, ingest_time_ms)
+    }
+
+    /// Record an unrecognized or VRL-error raw payload scoped by `(tenant_id, source_type_id)`.
+    pub fn record_scoped(
+        &self,
+        tenant_id: &str,
+        source_type_id: u16,
+        raw: &str,
+        ingest_time_ms: i64,
+    ) -> String {
+        self.record_scoped_with_hint(tenant_id, source_type_id, None, raw, ingest_time_ms)
+    }
+
+    /// Record an unrecognized or VRL-error raw payload scoped by `(tenant_id, source_type_id)`
+    /// while preserving an optional caller-supplied `source_hint`.
+    pub fn record_scoped_with_hint(
+        &self,
+        tenant_id: &str,
+        source_type_id: u16,
+        source_hint: Option<&str>,
+        raw: &str,
+        ingest_time_ms: i64,
+    ) -> String {
+        let fp = structural_fingerprint(raw);
+        self.record_scoped_with_fingerprint_and_hint(
+            tenant_id,
+            source_type_id,
+            source_hint,
+            &fp,
+            raw,
+            ingest_time_ms,
+        );
+        fp
+    }
+
+    /// Record under default tenant & `source_type_id = 0` with an already-computed fingerprint.
+    pub fn record_with_fingerprint(&self, fingerprint: &str, raw: &str, ingest_time_ms: i64) {
+        self.record_scoped_with_fingerprint(
+            DEFAULT_TENANT_ID,
+            0,
+            fingerprint,
+            raw,
+            ingest_time_ms,
+        );
+    }
+
+    /// Lock-free-counting fast path: acquires only a shared shard read lock when the
+    /// `(tenant_id, source_type_id, fingerprint)` bucket already exists, avoiding global
+    /// write-lock contention under unknown-source traffic bursts.
+    pub fn record_scoped_with_fingerprint(
+        &self,
+        tenant_id: &str,
+        source_type_id: u16,
+        fingerprint: &str,
+        raw: &str,
+        ingest_time_ms: i64,
+    ) {
+        self.record_scoped_with_fingerprint_and_hint(
+            tenant_id,
+            source_type_id,
+            None,
+            fingerprint,
+            raw,
+            ingest_time_ms,
+        );
+    }
+
+    /// Same as [`Self::record_scoped_with_fingerprint`] preserving an optional `source_hint`.
+    pub fn record_scoped_with_fingerprint_and_hint(
+        &self,
+        tenant_id: &str,
+        source_type_id: u16,
+        source_hint: Option<&str>,
+        fingerprint: &str,
+        raw: &str,
+        ingest_time_ms: i64,
+    ) {
+        self.total_events.fetch_add(1, Ordering::Relaxed);
+        let clean_hint = source_hint
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned);
+        let normalized_hint = clean_hint
+            .as_deref()
+            .map(|h| h.to_ascii_lowercase())
+            .unwrap_or_default();
+        let shard_idx = Self::shard_idx(tenant_id, source_type_id, &normalized_hint, fingerprint);
+        let shard = &self.shards[shard_idx];
+        let key = QuarantineKey {
+            tenant_id: tenant_id.to_string(),
+            source_type_id,
+            normalized_source_hint: normalized_hint.clone(),
+            fingerprint: fingerprint.to_string(),
+        };
+
+        // Fast path: shared read lock only!
+        {
+            let map = shard.read().expect("quarantine shard lock poisoned");
+            if let Some(slot) = map.get(&key) {
+                self.touch_existing_slot(slot, raw, ingest_time_ms);
+                return;
+            }
+        }
+
+        // Slow path: first occurrence of a new `(tenant_id, source_type_id, normalized_hint, fingerprint)`.
+        // Acquire Level 1 (`tenant_counts`) BEFORE touching any Level 2 shard lock.
+        let mut tenant_counts = self
+            .tenant_counts
+            .lock()
+            .expect("quarantine tenant_counts lock poisoned");
+
+        // Re-check under Level 1 lock in case another thread inserted concurrently.
+        {
+            let map = shard.read().expect("quarantine shard lock poisoned");
+            if let Some(slot) = map.get(&key) {
+                self.touch_existing_slot(slot, raw, ingest_time_ms);
+                return;
+            }
+        }
+
+        // 1. Enforce per-tenant cap FIRST: a flooding tenant evicts ONLY its own LRU entries!
+        while tenant_counts.get(tenant_id).copied().unwrap_or(0) >= self.max_per_tenant {
+            if !self.evict_lru_matching(&mut tenant_counts, |t| t == tenant_id) {
+                break;
+            }
+        }
+
+        // 2. Enforce global cap with fair-share eviction: evict LRU from tenant(s) holding
+        //    the largest bucket count first (preferring `tenant_id` itself on ties).
+        while self.fingerprint_count.load(Ordering::Relaxed) >= self.max_total {
+            let Some(max_bucket_count) = tenant_counts.values().copied().max() else {
+                break;
+            };
+            if max_bucket_count == 0 {
+                break;
+            }
+            let incoming_at_max =
+                tenant_counts.get(tenant_id).copied().unwrap_or(0) == max_bucket_count;
+            let evicted = if incoming_at_max {
+                self.evict_lru_matching(&mut tenant_counts, |t| t == tenant_id)
+            } else {
+                let largest_tenants: std::collections::HashSet<String> = tenant_counts
+                    .iter()
+                    .filter(|(_, &cnt)| cnt == max_bucket_count)
+                    .map(|(t, _)| t.clone())
+                    .collect();
+                self.evict_lru_matching(&mut tenant_counts, |t| largest_tenants.contains(t))
+            };
+            if !evicted {
+                break;
+            }
+        }
+
+        let truncated = truncate_sample(raw);
+        let sample_len = truncated.len();
+        let mut samples = Vec::with_capacity(self.max_samples_per_fp.min(8));
+        let mut init_sample_count = 0usize;
+        let mut init_sample_bytes = 0usize;
+        if self.try_reserve_sample_bytes(sample_len) {
+            samples.push(truncated);
+            init_sample_count = 1;
+            init_sample_bytes = sample_len;
+        }
+        let slot = Arc::new(QuarantineSlot {
+            tenant_id: key.tenant_id.clone(),
+            source_type_id,
+            normalized_source_hint: normalized_hint,
+            source_hint: clean_hint,
+            fingerprint: key.fingerprint.clone(),
+            total_count: AtomicU64::new(1),
+            first_seen_ms: ingest_time_ms,
+            last_seen_ms: AtomicI64::new(ingest_time_ms),
+            access_seq: AtomicU64::new(self.next_access_seq()),
+            sample_count: AtomicUsize::new(init_sample_count),
+            sample_bytes: AtomicUsize::new(init_sample_bytes),
+            samples: Mutex::new(samples),
+        });
+        let mut map = shard.write().expect("quarantine shard lock poisoned");
+        if let Some(existing) = map.get(&key) {
+            self.release_slot_bytes(&slot);
+            self.touch_existing_slot(existing, raw, ingest_time_ms);
+            return;
+        }
+        map.insert(key, slot);
+        drop(map);
+        self.fingerprint_count.fetch_add(1, Ordering::Relaxed);
+        *tenant_counts.entry(tenant_id.to_string()).or_insert(0) += 1;
+    }
+
+    fn touch_existing_slot(&self, slot: &QuarantineSlot, raw: &str, ingest_time_ms: i64) {
+        slot.total_count.fetch_add(1, Ordering::Relaxed);
+        slot.last_seen_ms.fetch_max(ingest_time_ms, Ordering::Relaxed);
+        slot.access_seq
+            .store(self.next_access_seq(), Ordering::Relaxed);
+        if slot.sample_count.load(Ordering::Relaxed) < self.max_samples_per_fp {
+            let mut samples = slot.samples.lock().expect("quarantine sample lock poisoned");
+            if samples.len() < self.max_samples_per_fp {
+                let truncated = truncate_sample(raw);
+                let len = truncated.len();
+                if self.try_reserve_sample_bytes(len) {
+                    samples.push(truncated);
+                    slot.sample_bytes.fetch_add(len, Ordering::AcqRel);
+                    slot.sample_count.store(samples.len(), Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Scan all shards one-by-one (holding at most one Level-2 read lock at a time) to locate
+    /// the LRU entry whose `tenant_id` satisfies `tenant_pred`, then remove it atomically.
+    /// Caller MUST hold Level 1 (`tenant_counts`).
+    fn evict_lru_matching<F>(
+        &self,
+        tenant_counts: &mut HashMap<String, usize>,
+        tenant_pred: F,
+    ) -> bool
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut best: Option<((i64, u64), usize, QuarantineKey)> = None;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            let map = shard.read().expect("quarantine shard lock poisoned");
+            for (k, slot) in map.iter() {
+                if !tenant_pred(&k.tenant_id) {
+                    continue;
+                }
+                let rank = (
+                    slot.last_seen_ms.load(Ordering::Relaxed),
+                    slot.access_seq.load(Ordering::Relaxed),
+                );
+                let is_older = match &best {
+                    None => true,
+                    Some((best_rank, _, _)) => rank < *best_rank,
+                };
+                if is_older {
+                    best = Some((rank, idx, k.clone()));
+                }
+            }
+        }
+        let Some((_, victim_shard, victim_key)) = best else {
+            return false;
+        };
+        let mut map = self.shards[victim_shard]
+            .write()
+            .expect("quarantine shard lock poisoned");
+        if let Some(slot) = map.remove(&victim_key) {
+            drop(map);
+            self.release_slot_bytes(&slot);
+            self.fingerprint_count.fetch_sub(1, Ordering::Relaxed);
+            self.evicted_entries.fetch_add(1, Ordering::Relaxed);
+            decrement_tenant_count(tenant_counts, &victim_key.tenant_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Look up a quarantine entry for `(DEFAULT_TENANT_ID, 0, fingerprint)`.
+    pub fn get(&self, fingerprint: &str) -> Option<QuarantineEntry> {
+        self.get_scoped(DEFAULT_TENANT_ID, 0, fingerprint)
+    }
+
+    /// Look up an exact `(tenant_id, source_type_id, source_hint, fingerprint)` quarantine entry.
+    pub fn get_scoped_with_hint(
+        &self,
+        tenant_id: &str,
+        source_type_id: u16,
+        source_hint: Option<&str>,
+        fingerprint: &str,
+    ) -> Option<QuarantineEntry> {
+        let norm_hint = normalize_quarantine_source_hint(source_hint).unwrap_or_default();
+        let shard = &self.shards[Self::shard_idx(tenant_id, source_type_id, &norm_hint, fingerprint)];
+        let key = QuarantineKey {
+            tenant_id: tenant_id.to_string(),
+            source_type_id,
+            normalized_source_hint: norm_hint,
+            fingerprint: fingerprint.to_string(),
+        };
+        shard
+            .read()
+            .expect("quarantine shard lock poisoned")
+            .get(&key)
+            .map(|s| s.snapshot())
+    }
+
+    /// Look up a specific `(tenant_id, source_type_id, fingerprint)` quarantine entry (checks
+    /// the unhinted slot in O(1) first, then falls back to any hinted slot for the same scope).
+    pub fn get_scoped(
+        &self,
+        tenant_id: &str,
+        source_type_id: u16,
+        fingerprint: &str,
+    ) -> Option<QuarantineEntry> {
+        if let Some(found) = self.get_scoped_with_hint(tenant_id, source_type_id, None, fingerprint) {
+            return Some(found);
+        }
+        for shard in &self.shards {
+            let map = shard.read().expect("quarantine shard lock poisoned");
+            for (k, slot) in map.iter() {
+                if k.tenant_id == tenant_id
+                    && k.source_type_id == source_type_id
+                    && k.fingerprint == fingerprint
+                {
+                    return Some(slot.snapshot());
+                }
+            }
+        }
+        None
+    }
+
+    /// List all quarantined entries (admin/unrestricted view).
+    pub fn list(&self) -> Vec<QuarantineEntry> {
+        self.list_for_rbac(&RbacScope::unrestricted())
+    }
+
+    /// List quarantined entry summaries filtered strictly by optional `tenant_id` (sorted by
+    /// descending `event_count`, then descending `last_seen_ms`), truncated to `limit`.
+    ///
+    /// P2-05: Ranks lightweight metadata/counters FIRST, slices to `limit`, and ONLY clones
+    /// samples for the winning entries under [`DEFAULT_QUARANTINE_LIST_MAX_CLONED_BYTES`].
+    /// Fail-closed: `Some("")` or whitespace-only returns an empty list rather than widening to
+    /// all tenants. Ready for direct exposure inside `ForgeStatusResponse` in `server.rs`.
+    pub fn list_entries_for_tenant(
+        &self,
+        tenant_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<QuarantinedEntrySummary> {
+        self.list_entries_for_tenant_with_byte_cap(
+            tenant_id,
+            limit,
+            DEFAULT_QUARANTINE_LIST_MAX_CLONED_BYTES,
+        )
+    }
+
+    /// Bounded variant of [`Self::list_entries_for_tenant`] enforcing an explicit cap on total
+    /// cloned sample bytes across the returned winners (`P2-05`).
+    pub fn list_entries_for_tenant_with_byte_cap(
+        &self,
+        tenant_id: Option<&str>,
+        limit: usize,
+        max_cloned_bytes: usize,
+    ) -> Vec<QuarantinedEntrySummary> {
+        let filter_tid = match tenant_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    self.last_list_cloned_bytes.store(0, Ordering::Relaxed);
+                    return Vec::new();
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if limit == 0 {
+            self.last_list_cloned_bytes.store(0, Ordering::Relaxed);
+            return Vec::new();
+        }
+
+        // Phase 1: Collect ONLY lightweight metadata & Arc<QuarantineSlot> — zero sample clones!
+        let mut candidates: Vec<(u64, i64, Arc<QuarantineSlot>)> = Vec::new();
+        for shard in &self.shards {
+            let map = shard.read().expect("quarantine shard lock poisoned");
+            for slot in map.values() {
+                if let Some(tid) = filter_tid {
+                    if slot.tenant_id != tid {
+                        continue;
+                    }
+                }
+                candidates.push((
+                    slot.total_count.load(Ordering::Relaxed),
+                    slot.last_seen_ms.load(Ordering::Relaxed),
+                    Arc::clone(slot),
+                ));
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.tenant_id.cmp(&b.2.tenant_id))
+                .then_with(|| a.2.source_type_id.cmp(&b.2.source_type_id))
+                .then_with(|| a.2.normalized_source_hint.cmp(&b.2.normalized_source_hint))
+                .then_with(|| a.2.fingerprint.cmp(&b.2.fingerprint))
+        });
+        candidates.truncate(limit);
+
+        // Phase 2: Clone samples ONLY for the `<= limit` winning entries under `max_cloned_bytes`.
+        let mut remaining_bytes = max_cloned_bytes;
+        let mut cloned_bytes = 0usize;
+        let out = candidates
+            .into_iter()
+            .map(|(_, _, slot)| {
+                slot.summary_with_byte_budget(&mut remaining_bytes, &mut cloned_bytes)
+            })
+            .collect();
+        self.last_list_cloned_bytes
+            .store(cloned_bytes, Ordering::Relaxed);
+        out
+    }
+
+    /// Fail-closed RBAC-filtered quarantine listing: ONLY returns entries permitted
+    /// by `rbac.allows_tenant(&entry.tenant_id) && rbac.allows(entry.source_type_id)`.
+    pub fn list_for_rbac(&self, rbac: &RbacScope) -> Vec<QuarantineEntry> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let map = shard.read().expect("quarantine shard lock poisoned");
+            for slot in map.values() {
+                if rbac.allows_tenant(&slot.tenant_id) && rbac.allows(slot.source_type_id) {
+                    out.push(slot.snapshot());
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.total_count
+                .cmp(&a.total_count)
+                .then_with(|| a.tenant_id.cmp(&b.tenant_id))
+                .then_with(|| a.source_type_id.cmp(&b.source_type_id))
+                .then_with(|| a.source_hint.cmp(&b.source_hint))
+                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+        });
+        out
+    }
+
+    pub fn fingerprint_count(&self) -> usize {
+        self.fingerprint_count.load(Ordering::Relaxed)
+    }
+
+    pub fn total_quarantined_events(&self) -> u64 {
+        self.total_events.load(Ordering::Relaxed)
+    }
+
+    /// Remove all buckets matching `fingerprint` across scopes (used when a synthesized
+    /// parser is promoted globally via `hot_swap_parser_with_options`).
+    pub fn remove(&self, fingerprint: &str) -> Option<QuarantineEntry> {
+        let mut tenant_counts = self
+            .tenant_counts
+            .lock()
+            .expect("quarantine tenant_counts lock poisoned");
+        let mut removed = None;
+        for shard in &self.shards {
+            let mut map = shard.write().expect("quarantine shard lock poisoned");
+            let keys: Vec<QuarantineKey> = map
+                .keys()
+                .filter(|k| k.fingerprint == fingerprint)
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(slot) = map.remove(&k) {
+                    self.release_slot_bytes(&slot);
+                    self.fingerprint_count.fetch_sub(1, Ordering::Relaxed);
+                    decrement_tenant_count(&mut tenant_counts, &k.tenant_id);
+                    if removed.is_none() {
+                        removed = Some(slot.snapshot());
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// Remove buckets matching `fingerprint` strictly for `tenant_id` ONLY (preserving all
+    /// other tenants' quarantine buckets!).
+    pub fn remove_for_tenant(
+        &self,
+        tenant_id: &str,
+        fingerprint: &str,
+    ) -> Option<QuarantineEntry> {
+        let mut tenant_counts = self
+            .tenant_counts
+            .lock()
+            .expect("quarantine tenant_counts lock poisoned");
+        let mut removed = None;
+        for shard in &self.shards {
+            let mut map = shard.write().expect("quarantine shard lock poisoned");
+            let keys: Vec<QuarantineKey> = map
+                .keys()
+                .filter(|k| k.tenant_id == tenant_id && k.fingerprint == fingerprint)
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(slot) = map.remove(&k) {
+                    self.release_slot_bytes(&slot);
+                    self.fingerprint_count.fetch_sub(1, Ordering::Relaxed);
+                    decrement_tenant_count(&mut tenant_counts, &k.tenant_id);
+                    if removed.is_none() {
+                        removed = Some(slot.snapshot());
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// Remove buckets matching `(tenant_id, fingerprint)` ONLY when their normalized source hint
+    /// is empty OR matches `match_values` (case-insensitively, ignoring optional `_ocsf` suffix),
+    /// preserving distinct hinted feeds that happen to share identical JSON top-level keys (`P1-10`).
+    pub fn remove_for_tenant_matching_hints(
+        &self,
+        tenant_id: &str,
+        fingerprint: &str,
+        match_values: &[String],
+    ) -> Option<QuarantineEntry> {
+        self.remove_for_tenant_matching_feed(tenant_id, fingerprint, 0, match_values, true)
+    }
+
+    /// Remove buckets matching `(tenant_id, fingerprint)` strictly for the specified feed identity
+    /// `(source_type_id, match_values)` (`P1-10`).
+    ///
+    /// - Buckets carrying a non-empty `normalized_source_hint` are removed ONLY when their hint
+    ///   matches `match_values` (case-insensitively, ignoring optional `_ocsf` suffix).
+    /// - Buckets with an empty `normalized_source_hint` (hint-free) are removed ONLY when
+    ///   `evict_unhinted == true` AND `(k.source_type_id == 0 || source_type_id == 0 || k.source_type_id == source_type_id)`.
+    ///   When two or more active parsers share `(tenant_id, fingerprint)`, callers pass
+    ///   `evict_unhinted = false` so ambiguous hint-free buckets are preserved!
+    pub fn remove_for_tenant_matching_feed(
+        &self,
+        tenant_id: &str,
+        fingerprint: &str,
+        source_type_id: u16,
+        match_values: &[String],
+        evict_unhinted: bool,
+    ) -> Option<QuarantineEntry> {
+        let allowed_hints: std::collections::HashSet<String> = match_values
+            .iter()
+            .flat_map(|mv| {
+                let lc = mv.trim().to_ascii_lowercase();
+                let stripped = lc.strip_suffix("_ocsf").unwrap_or(&lc).to_string();
+                [lc, stripped]
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if allowed_hints.is_empty() && source_type_id == 0 && evict_unhinted {
+            return self.remove_for_tenant(tenant_id, fingerprint);
+        }
+        let mut tenant_counts = self
+            .tenant_counts
+            .lock()
+            .expect("quarantine tenant_counts lock poisoned");
+        let mut removed = None;
+        for shard in &self.shards {
+            let mut map = shard.write().expect("quarantine shard lock poisoned");
+            let keys: Vec<QuarantineKey> = map
+                .keys()
+                .filter(|k| {
+                    if k.tenant_id != tenant_id || k.fingerprint != fingerprint {
+                        return false;
+                    }
+                    if k.normalized_source_hint.is_empty() {
+                        evict_unhinted
+                            && (k.source_type_id == 0
+                                || source_type_id == 0
+                                || k.source_type_id == source_type_id)
+                    } else {
+                        allowed_hints.contains(&k.normalized_source_hint)
+                    }
+                })
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(slot) = map.remove(&k) {
+                    self.release_slot_bytes(&slot);
+                    self.fingerprint_count.fetch_sub(1, Ordering::Relaxed);
+                    decrement_tenant_count(&mut tenant_counts, &k.tenant_id);
+                    if removed.is_none() {
+                        removed = Some(slot.snapshot());
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// Remove one exact `(tenant_id, source_type_id, fingerprint)` bucket (removes unhinted
+    /// bucket if present, else any matching `(tenant_id, source_type_id, fingerprint)` bucket).
+    pub fn remove_scoped(
+        &self,
+        tenant_id: &str,
+        source_type_id: u16,
+        fingerprint: &str,
+    ) -> Option<QuarantineEntry> {
+        let mut tenant_counts = self
+            .tenant_counts
+            .lock()
+            .expect("quarantine tenant_counts lock poisoned");
+        let mut removed = None;
+        for shard in &self.shards {
+            let mut map = shard.write().expect("quarantine shard lock poisoned");
+            let keys: Vec<QuarantineKey> = map
+                .keys()
+                .filter(|k| {
+                    k.tenant_id == tenant_id
+                        && k.source_type_id == source_type_id
+                        && k.fingerprint == fingerprint
+                })
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(slot) = map.remove(&k) {
+                    self.release_slot_bytes(&slot);
+                    self.fingerprint_count.fetch_sub(1, Ordering::Relaxed);
+                    decrement_tenant_count(&mut tenant_counts, &k.tenant_id);
+                    if removed.is_none() {
+                        removed = Some(slot.snapshot());
+                    }
+                }
+            }
+        }
+        removed
+    }
+}
+
+fn decrement_tenant_count(tenant_counts: &mut HashMap<String, usize>, tenant_id: &str) {
+    if let Some(cnt) = tenant_counts.get_mut(tenant_id) {
+        if *cnt <= 1 {
+            tenant_counts.remove(tenant_id);
+        } else {
+            *cnt -= 1;
+        }
+    }
+}
+
+fn truncate_sample(raw: &str) -> String {
+    if raw.len() <= MAX_QUARANTINE_SAMPLE_BYTES {
+        return raw.to_string();
+    }
+    let mut end = MAX_QUARANTINE_SAMPLE_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2 #60 follow-up: the RFC3164 header check sliced `&trimmed[..3]` and panicked when byte
+    /// 3 fell inside a multi-byte char (invalid UTF-8 lines decode to U+FFFD).
+    #[test]
+    fn r2_60_event_header_check_multibyte_never_panics() {
+        assert!(!starts_with_new_event_header("a\u{FFFD}bc 29 16:32:25 host x"));
+        assert!(!starts_with_new_event_header("J\u{e9}n 29 16:32:25 host x"));
+        assert!(starts_with_new_event_header("Nov 29 16:32:25 host x"));
+    }
+
+    #[test]
+    fn tenant_flood_evicts_only_noisy_tenant_lru_and_never_evicts_other_tenants() {
+        let q = UnknownQuarantine::with_quotas(64, 4, 8);
+
+        // Tenant B inserts 3 distinct unknown feeds at early timestamps.
+        for i in 0..3 {
+            q.record_scoped_with_fingerprint_and_hint(
+                "tenant-b",
+                0,
+                Some("tenant_b_source"),
+                &format!("fp-b-{i}"),
+                &format!(r#"{{"tenant_b_k{i}":1}}"#),
+                1_000 + i as i64,
+            );
+        }
+        assert_eq!(q.tenant_fingerprint_count("tenant-b"), 3);
+
+        // Tenant A floods 25 distinct fingerprints (> max_per_tenant = 4)!
+        for i in 0..25 {
+            q.record_scoped_with_fingerprint(
+                "tenant-a",
+                0,
+                &format!("fp-a-{i:02}"),
+                &format!(r#"{{"flood_k{i}":1}}"#),
+                2_000 + i as i64,
+            );
+        }
+
+        // Tenant A is capped strictly at 4 (retaining its 4 MRU entries: 21, 22, 23, 24).
+        assert_eq!(q.tenant_fingerprint_count("tenant-a"), 4);
+        assert!(q.get_scoped("tenant-a", 0, "fp-a-00").is_none());
+        assert!(q.get_scoped("tenant-a", 0, "fp-a-20").is_none());
+        for i in 21..25 {
+            assert!(
+                q.get_scoped("tenant-a", 0, &format!("fp-a-{i:02}")).is_some(),
+                "MRU entry fp-a-{i:02} should survive"
+            );
+        }
+
+        // Tenant B's 3 entries are 100% untouched despite older timestamps!
+        assert_eq!(q.tenant_fingerprint_count("tenant-b"), 3);
+        for i in 0..3 {
+            let entry = q
+                .get_scoped("tenant-b", 0, &format!("fp-b-{i}"))
+                .expect("Tenant B entry must NEVER be evicted by Tenant A flood");
+            assert_eq!(entry.source_hint.as_deref(), Some("tenant_b_source"));
+        }
+        assert_eq!(q.fingerprint_count(), 7);
+    }
+
+    #[test]
+    fn global_cap_fair_share_evicts_largest_tenant_lru_first() {
+        // Global cap = 6, per-tenant cap = 6.
+        let q = UnknownQuarantine::with_quotas(6, 6, 4);
+
+        // Tenant A takes 4 slots (t=100..103), Tenant B takes 2 slots (t=50..51, OLDER than A!).
+        for i in 0..2 {
+            q.record_scoped_with_fingerprint(
+                "tenant-b",
+                0,
+                &format!("fp-b-{i}"),
+                &format!(r#"{{"b":{i}}}"#),
+                50 + i as i64,
+            );
+        }
+        for i in 0..4 {
+            q.record_scoped_with_fingerprint(
+                "tenant-a",
+                0,
+                &format!("fp-a-{i}"),
+                &format!(r#"{{"a":{i}}}"#),
+                100 + i as i64,
+            );
+        }
+        assert_eq!(q.fingerprint_count(), 6);
+
+        // Tenant A inserts 2 more: global cap hit, A is largest (4 > 2) -> evicts A's own LRU, NEVER B!
+        for i in 4..6 {
+            q.record_scoped_with_fingerprint(
+                "tenant-a",
+                0,
+                &format!("fp-a-{i}"),
+                &format!(r#"{{"a":{i}}}"#),
+                200 + i as i64,
+            );
+        }
+        assert_eq!(q.tenant_fingerprint_count("tenant-b"), 2);
+        assert_eq!(q.tenant_fingerprint_count("tenant-a"), 4);
+        assert!(q.get_scoped("tenant-b", 0, "fp-b-0").is_some());
+        assert!(q.get_scoped("tenant-b", 0, "fp-b-1").is_some());
+        assert!(q.get_scoped("tenant-a", 0, "fp-a-0").is_none());
+        assert!(q.get_scoped("tenant-a", 0, "fp-a-1").is_none());
+
+        // Tenant C arrives: largest tenant is A (4 > 2) -> fair-share evicts A's LRU!
+        q.record_scoped_with_fingerprint("tenant-c", 0, "fp-c-0", r#"{"c":0}"#, 300);
+        assert_eq!(q.fingerprint_count(), 6);
+        assert_eq!(q.tenant_fingerprint_count("tenant-a"), 3);
+        assert_eq!(q.tenant_fingerprint_count("tenant-b"), 2);
+        assert_eq!(q.tenant_fingerprint_count("tenant-c"), 1);
+    }
+
+    #[test]
+    fn list_entries_for_tenant_strictly_filters_and_sorts() {
+        let q = UnknownQuarantine::with_quotas(64, 16, 4);
+        q.record_scoped_with_fingerprint_and_hint("t1", 0, Some("src_low"), "fp-1", "a", 100);
+        for ts in 200..205 {
+            q.record_scoped_with_fingerprint_and_hint("t1", 0, Some("src_high"), "fp-2", "b", ts);
+        }
+        q.record_scoped_with_fingerprint_and_hint("t2", 0, Some("other"), "fp-3", "c", 300);
+
+        let t1_all = q.list_entries_for_tenant(Some("t1"), 10);
+        assert_eq!(t1_all.len(), 2);
+        assert!(t1_all.iter().all(|e| e.tenant_id == "t1"));
+        assert_eq!(t1_all[0].fingerprint, "fp-2");
+        assert_eq!(t1_all[0].event_count, 5);
+        assert_eq!(t1_all[0].source_hint.as_deref(), Some("src_high"));
+        assert_eq!(t1_all[0].first_seen_ms, 200);
+        assert_eq!(t1_all[0].last_seen_ms, 204);
+        assert_eq!(t1_all[0].sample_lines.len(), 4); // capped at max_samples_per_fp = 4
+        assert_eq!(t1_all[1].fingerprint, "fp-1");
+
+        let t1_lim = q.list_entries_for_tenant(Some("t1"), 1);
+        assert_eq!(t1_lim.len(), 1);
+        assert_eq!(t1_lim[0].fingerprint, "fp-2");
+
+        let t2_only = q.list_entries_for_tenant(Some("t2"), 10);
+        assert_eq!(t2_only.len(), 1);
+        assert_eq!(t2_only[0].fingerprint, "fp-3");
+
+        // Fail-closed: empty/whitespace explicit tenant filter must NEVER widen to all tenants!
+        assert!(q.list_entries_for_tenant(Some(""), 10).is_empty());
+        assert!(q.list_entries_for_tenant(Some("   "), 10).is_empty());
+
+        let all = q.list_entries_for_tenant(None, 10);
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn from_env_with_lookup_parses_caps_and_defaults() {
+        let def = UnknownQuarantine::from_env_with_lookup(|_| None);
+        assert_eq!(def.max_per_tenant(), DEFAULT_QUARANTINE_MAX_PER_TENANT);
+        assert_eq!(def.max_total(), DEFAULT_QUARANTINE_MAX_TOTAL);
+
+        let custom = UnknownQuarantine::from_env_with_lookup(|k| match k {
+            ENV_QUARANTINE_MAX_PER_TENANT => Some("128".to_string()),
+            ENV_QUARANTINE_MAX_TOTAL => Some("1024".to_string()),
+            _ => None,
+        });
+        assert_eq!(custom.max_per_tenant(), 128);
+        assert_eq!(custom.max_total(), 1024);
+    }
+
+    #[test]
+    fn astra_p1_10_identical_json_keys_distinct_hints_stay_separate_quarantine_slots() {
+        let q = UnknownQuarantine::with_quotas(64, 32, 8);
+        let sample_a = r#"{"ts":"2026-12-01T00:00:00Z","msg":"alpha event","lvl":"info"}"#;
+        let sample_b = r#"{"ts":"2026-12-01T00:00:01Z","msg":"beta event","lvl":"warn"}"#;
+        let fp_a = structural_fingerprint(sample_a);
+        let fp_b = structural_fingerprint(sample_b);
+        assert_eq!(fp_a, fp_b, "both feeds intentionally share identical top-level JSON keys");
+
+        // 5 events for `feed_a` and 5 events for `feed_b` -> neither crosses a 10-event threshold!
+        for i in 0..5 {
+            q.record_scoped_with_fingerprint_and_hint(
+                "tenant-1",
+                0,
+                Some("feed_a"),
+                &fp_a,
+                &format!(r#"{{"ts":"2026-12-01T00:00:0{i}Z","msg":"alpha-{i}","lvl":"info"}}"#),
+                1_000 + i as i64,
+            );
+            q.record_scoped_with_fingerprint_and_hint(
+                "tenant-1",
+                0,
+                Some("feed_b"),
+                &fp_b,
+                &format!(r#"{{"ts":"2026-12-01T00:00:1{i}Z","msg":"beta-{i}","lvl":"warn"}}"#),
+                2_000 + i as i64,
+            );
+        }
+
+        let entries = q.list_entries_for_tenant(Some("tenant-1"), 10);
+        assert_eq!(
+            entries.len(),
+            2,
+            "distinct source hints with identical JSON keyset must stay 2 separate quarantine slots"
+        );
+        for e in &entries {
+            assert_eq!(e.event_count, 5, "feeds must NEVER pool counts: {e:?}");
+        }
+        assert!(entries.iter().any(|e| e.source_hint.as_deref() == Some("feed_a")));
+        assert!(entries.iter().any(|e| e.source_hint.as_deref() == Some("feed_b")));
+
+        // Promoting `feed_a` clears ONLY `feed_a`'s quarantine slot, leaving `feed_b` untouched!
+        let removed = q.remove_for_tenant_matching_hints("tenant-1", &fp_a, &["feed_a".to_string()]);
+        assert!(removed.is_some());
+        let remaining = q.list_entries_for_tenant(Some("tenant-1"), 10);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].source_hint.as_deref(), Some("feed_b"));
+        assert_eq!(remaining[0].event_count, 5);
+    }
+
+    #[test]
+    fn astra_p2_05_list_ranks_before_cloning_and_enforces_retained_sample_byte_budget() {
+        // 128 KiB total retained sample budget across up to 256 shapes.
+        let budget = 128 * 1024;
+        let q = UnknownQuarantine::with_quotas_and_byte_budget(256, 256, 8, budget);
+
+        // Insert 120 distinct shapes with ~8 KiB samples each (>960 KiB attempted >> 128 KiB cap).
+        // Make shapes 115..120 the highest event_count winners.
+        let payload_pad = "x".repeat(8 * 1024);
+        for shape in 0..120usize {
+            let events = if shape >= 115 { 50 + shape } else { 1 + (shape % 5) };
+            for ev in 0..events {
+                q.record_scoped_with_fingerprint_and_hint(
+                    "tenant-big",
+                    0,
+                    Some(&format!("src_{shape}")),
+                    &format!("fp-{shape:03}"),
+                    &format!(r#"{{"shape":{shape},"ev":{ev},"pad":"{payload_pad}"}}"#),
+                    10_000 + (shape as i64) * 100 + ev as i64,
+                );
+            }
+        }
+
+        // Global retained sample bytes must NEVER exceed configured budget!
+        assert!(
+            q.retained_sample_bytes() <= budget,
+            "retained_sample_bytes {} exceeded budget {}",
+            q.retained_sample_bytes(),
+            budget
+        );
+        assert!(q.retained_sample_bytes() > 0);
+
+        // Listing top 5 with a strict 24 KiB clone cap ranks metadata first and clones ONLY winners!
+        let list_cap = 24 * 1024;
+        let winners = q.list_entries_for_tenant_with_byte_cap(Some("tenant-big"), 5, list_cap);
+        assert_eq!(winners.len(), 5);
+        assert_eq!(winners[0].fingerprint, "fp-119");
+        assert_eq!(winners[1].fingerprint, "fp-118");
+        assert_eq!(winners[2].fingerprint, "fp-117");
+        assert_eq!(winners[3].fingerprint, "fp-116");
+        assert_eq!(winners[4].fingerprint, "fp-115");
+        assert!(
+            q.last_list_cloned_bytes() <= list_cap,
+            "list cloned {} bytes, exceeding byte cap {}",
+            q.last_list_cloned_bytes(),
+            list_cap
+        );
+    }
+
+    #[test]
+    fn astra_r3_p0_09_text_structural_fingerprint_never_embeds_raw_free_text_words() {
+        let fp_alice = structural_fingerprint("alice@example.com login success from 10.1.2.3");
+        let fp_bob = structural_fingerprint("bob@example.com login success from 10.9.8.7");
+        assert!(
+            fp_alice.starts_with("text:"),
+            "plain text should use text: prefix, got {fp_alice}"
+        );
+        for forbidden in ["alice", "bob", "example.com", "login", "success", "10.1.2.3"] {
+            assert!(
+                !fp_alice.to_ascii_lowercase().contains(forbidden),
+                "P0-09: structural fingerprint `{fp_alice}` leaked raw word `{forbidden}`"
+            );
+            assert!(
+                !fp_bob.to_ascii_lowercase().contains(forbidden),
+                "P0-09: structural fingerprint `{fp_bob}` leaked raw word `{forbidden}`"
+            );
+        }
+        assert_eq!(
+            fp_alice, fp_bob,
+            "same plain-text structure with volatile email/IP tokens must cluster identically without leaking subject PII"
+        );
+
+        let fp_alpha = structural_fingerprint("alpha bravo charlie");
+        let fp_delta = structural_fingerprint("delta echo foxtrot");
+        assert_ne!(
+            fp_alpha, fp_delta,
+            "distinct plain-text keyword formats must retain distinct opaque hashes to prevent unhinted parser collisions"
+        );
+        for forbidden in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
+            assert!(!fp_alpha.to_ascii_lowercase().contains(forbidden));
+            assert!(!fp_delta.to_ascii_lowercase().contains(forbidden));
+        }
+
+        let fp_pii =
+            structural_fingerprint("2026-12-12 10.1.2.3 alice@example.com /var/secret/token failed");
+        for forbidden in ["alice", "example.com", "10.1.2.3", "secret", "token", "failed"] {
+            assert!(
+                !fp_pii.to_ascii_lowercase().contains(forbidden),
+                "P0-09: structural fingerprint `{fp_pii}` leaked raw PII token `{forbidden}`"
+            );
+        }
+        assert!(
+            fp_pii.contains("<num>_<ip>_<email>_<path>"),
+            "expected structural type-class preview, got `{fp_pii}`"
+        );
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "id": "iboss_webproxy",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "iBoss Proxy",
+  "description": "Google SecOps [IBOSS_WEBPROXY] (SYSLOG + JSON) — iBoss Cloud Secure Web Gateway syslog+JSON proxy events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:50:01 iboss-gw01.corp.internal iboss_swg: {\"eventTime\": \"2026-11-15T17:50:01Z\", \"username\": \"ekim@corp.example\", \"sourceIp\": \"10.14.7.12\", \"destinationIp\": \"198.51.100.43\", \"destinationPort\": 443, \"method\": \"GET\", \"url\": \"https://cloud.storage.example/files\", \"category\": \"Cloud Storage\", \"action\": \"ALLOW\", \"httpStatus\": 200, \"bytesSent\": 1240, \"bytesReceived\": 48120, \"policyGroup\": \"Corp-Standard\"}",
+    "<134>Nov 15 17:50:29 iboss-gw01.corp.internal iboss_swg: {\"eventTime\": \"2026-11-15T17:50:29Z\", \"username\": \"rjohnson@corp.example\", \"sourceIp\": \"10.14.3.19\", \"destinationIp\": \"198.51.100.91\", \"destinationPort\": 443, \"method\": \"GET\", \"url\": \"https://phish-sso.bad.example/login\", \"category\": \"Phishing\", \"action\": \"BLOCK\", \"httpStatus\": 403, \"bytesSent\": 512, \"bytesReceived\": 0, \"policyGroup\": \"Corp-Standard\"}",
+    "<134>Nov 15 17:51:14 iboss-gw01.corp.internal iboss_swg: {\"eventTime\": \"2026-11-15T17:51:14Z\", \"username\": \"alvarez@corp.example\", \"sourceIp\": \"10.14.2.50\", \"destinationIp\": \"198.51.100.61\", \"destinationPort\": 443, \"method\": \"POST\", \"url\": \"https://erp.vendor.example/api/sync\", \"category\": \"Business\", \"action\": \"ALLOW\", \"httpStatus\": 200, \"bytesSent\": 4120, \"bytesReceived\": 18940, \"policyGroup\": \"Corp-Standard\"}",
+    "<134>Nov 15 17:51:48 iboss-gw01.corp.internal iboss_swg: {\"eventTime\": \"2026-11-15T17:51:48Z\", \"username\": \"mchen@corp.example\", \"sourceIp\": \"10.14.4.18\", \"destinationIp\": \"192.0.2.144\", \"destinationPort\": 80, \"method\": \"GET\", \"url\": \"http://c2.malware.example/stage2.bin\", \"category\": \"Malware\", \"action\": \"BLOCK\", \"httpStatus\": 403, \"bytesSent\": 420, \"bytesReceived\": 0, \"policyGroup\": \"Corp-Standard\"}",
+    "<134>Nov 15 17:52:22 iboss-gw01.corp.internal iboss_swg: {\"eventTime\": \"2026-11-15T17:52:22Z\", \"username\": \"kpatel@corp.example\", \"sourceIp\": \"10.14.6.31\", \"destinationIp\": \"198.51.100.70\", \"destinationPort\": 443, \"method\": \"GET\", \"url\": \"https://docs.security.example/cve\", \"category\": \"Technology\", \"action\": \"ALLOW\", \"httpStatus\": 200, \"bytesSent\": 980, \"bytesReceived\": 24100, \"policyGroup\": \"Corp-Standard\"}",
+    "<134>Nov 15 17:53:08 iboss-gw01.corp.internal iboss_swg: {\"eventTime\": \"2026-11-15T17:53:08Z\", \"username\": \"lpatel@corp.example\", \"sourceIp\": \"10.14.8.22\", \"destinationIp\": \"203.0.113.88\", \"destinationPort\": 443, \"method\": \"POST\", \"url\": \"https://anon.vpn.example/connect\", \"category\": \"Anonymizer\", \"action\": \"BLOCK\", \"httpStatus\": 403, \"bytesSent\": 600, \"bytesReceived\": 0, \"policyGroup\": \"Corp-Standard\"}",
+    "<134>Nov 15 17:53:45 iboss-gw01.corp.internal iboss_swg: {\"eventTime\": \"2026-11-15T17:53:45Z\", \"username\": \"jdoe@corp.example\", \"sourceIp\": \"10.14.5.14\", \"destinationIp\": \"198.51.100.32\", \"destinationPort\": 443, \"method\": \"GET\", \"url\": \"https://news.partner.example/brief\", \"category\": \"News\", \"action\": \"ALLOW\", \"httpStatus\": 200, \"bytesSent\": 840, \"bytesReceived\": 14280, \"policyGroup\": \"Corp-Standard\"}"
+  ]
+}

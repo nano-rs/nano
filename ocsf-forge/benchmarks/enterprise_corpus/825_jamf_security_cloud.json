@@ -1,0 +1,24 @@
+{
+  "id": "jamf_security_cloud",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "JAMF Security Cloud",
+  "description": "Google SecOps [JAMF_SECURITY_CLOUD] (JSON) — Jamf Security Cloud JSON mobile network threat and ZTNA access events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"jsc-7701\",\"eventTime\":\"2026-11-15T09:00:00Z\",\"eventType\":\"THREAT_NETWORK\",\"severity\":\"HIGH\",\"device\":{\"id\":\"dev-jsc-01\",\"name\":\"iPhone-alice-Corp\",\"os\":\"iOS\",\"osVersion\":\"18.1\",\"userEmail\":\"alice@corp.example\"},\"network\":{\"sourceIp\":\"198.51.100.11\",\"destinationDomain\":\"phish-login.example\",\"destinationIp\":\"203.0.113.10\"},\"threat\":{\"name\":\"Phishing Site\",\"category\":\"PHISHING\",\"action\":\"BLOCKED\"}}",
+    "{\"eventId\":\"jsc-7702\",\"eventTime\":\"2026-11-15T09:04:00Z\",\"eventType\":\"THREAT_NETWORK\",\"severity\":\"CRITICAL\",\"device\":{\"id\":\"dev-jsc-02\",\"name\":\"iPhone-bob-Corp\",\"os\":\"iOS\",\"osVersion\":\"18.1\",\"userEmail\":\"bob@corp.example\"},\"network\":{\"sourceIp\":\"198.51.100.12\",\"destinationDomain\":\"mal-payload.example\",\"destinationIp\":\"203.0.113.24\"},\"threat\":{\"name\":\"Malware Distribution\",\"category\":\"MALWARE\",\"action\":\"BLOCKED\"}}",
+    "{\"eventId\":\"jsc-7703\",\"eventTime\":\"2026-11-15T09:08:00Z\",\"eventType\":\"CONTENT_FILTER\",\"severity\":\"LOW\",\"device\":{\"id\":\"dev-jsc-03\",\"name\":\"iPhone-carol-Corp\",\"os\":\"iOS\",\"osVersion\":\"18.1\",\"userEmail\":\"carol@corp.example\"},\"network\":{\"sourceIp\":\"198.51.100.13\",\"destinationDomain\":\"file-share.example\",\"destinationIp\":\"203.0.113.38\"},\"threat\":{\"name\":\"Cloud Storage Access\",\"category\":\"POLICY\",\"action\":\"ALLOWED\"}}",
+    "{\"eventId\":\"jsc-7704\",\"eventTime\":\"2026-11-15T09:12:00Z\",\"eventType\":\"THREAT_DEVICE\",\"severity\":\"HIGH\",\"device\":{\"id\":\"dev-jsc-04\",\"name\":\"iPhone-dave-Corp\",\"os\":\"iOS\",\"osVersion\":\"18.1\",\"userEmail\":\"dave@corp.example\"},\"network\":{\"sourceIp\":\"198.51.100.14\",\"destinationDomain\":\"corp.example\",\"destinationIp\":\"203.0.113.52\"},\"threat\":{\"name\":\"Outdated iOS Vulnerability\",\"category\":\"OS_RISK\",\"action\":\"ALERTED\"}}",
+    "{\"eventId\":\"jsc-7705\",\"eventTime\":\"2026-11-15T09:16:00Z\",\"eventType\":\"THREAT_NETWORK\",\"severity\":\"MEDIUM\",\"device\":{\"id\":\"dev-jsc-05\",\"name\":\"iPhone-eve-Corp\",\"os\":\"iOS\",\"osVersion\":\"18.1\",\"userEmail\":\"eve@corp.example\"},\"network\":{\"sourceIp\":\"198.51.100.15\",\"destinationDomain\":\"tracker-cdn.example\",\"destinationIp\":\"192.0.2.15\"},\"threat\":{\"name\":\"Cryptomining Script\",\"category\":\"CRYPTOMINING\",\"action\":\"BLOCKED\"}}",
+    "{\"eventId\":\"jsc-7706\",\"eventTime\":\"2026-11-15T09:20:00Z\",\"eventType\":\"ZERO_TRUST_ACCESS\",\"severity\":\"INFO\",\"device\":{\"id\":\"dev-jsc-06\",\"name\":\"iPhone-frank-Corp\",\"os\":\"iOS\",\"osVersion\":\"18.1\",\"userEmail\":\"frank@corp.example\"},\"network\":{\"sourceIp\":\"198.51.100.16\",\"destinationDomain\":\"erp.corp.example\",\"destinationIp\":\"192.0.2.44\"},\"threat\":{\"name\":\"Private Access Granted\",\"category\":\"ZTNA\",\"action\":\"ALLOWED\"}}",
+    "{\"eventId\":\"jsc-7707\",\"eventTime\":\"2026-11-15T09:24:00Z\",\"eventType\":\"THREAT_NETWORK\",\"severity\":\"HIGH\",\"device\":{\"id\":\"dev-jsc-07\",\"name\":\"iPhone-grace-Corp\",\"os\":\"iOS\",\"osVersion\":\"18.1\",\"userEmail\":\"grace@corp.example\"},\"network\":{\"sourceIp\":\"198.51.100.17\",\"destinationDomain\":\"spoof-sso.example\",\"destinationIp\":\"198.51.100.88\"},\"threat\":{\"name\":\"Credential Phishing\",\"category\":\"PHISHING\",\"action\":\"BLOCKED\"}}"
+  ]
+}

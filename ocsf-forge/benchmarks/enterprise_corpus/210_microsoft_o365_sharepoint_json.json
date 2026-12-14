@@ -1,0 +1,22 @@
+{
+  "id": "microsoft_o365_sharepoint_json",
+  "category": "identity_pam_email_devops",
+  "vendor": "Microsoft O365 Sharepoint",
+  "description": "Enterprise identity pam email devops telemetry (JSON) for Microsoft O365 Sharepoint [wave2]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "{\"CreationTime\":\"2026-11-28T14:22:01Z\",\"Id\":\"sp-0001\",\"Operation\":\"FileDownloaded\",\"OrganizationId\":\"org-1111\",\"RecordType\":6,\"Workload\":\"SharePoint\",\"UserId\":\"alice@corp.example.com\",\"ClientIP\":\"203.0.113.10\",\"SiteUrl\":\"https://corp.example.com/sites/Finance/\",\"SourceFileName\":\"Q4_Budget.xlsx\",\"SourceRelativeUrl\":\"Shared Documents/FY2026\",\"ObjectId\":\"https://corp.example.com/sites/Finance/Shared Documents/FY2026/Q4_Budget.xlsx\",\"ItemType\":\"File\",\"UserAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\"}",
+    "{\"CreationTime\":\"2026-11-28T14:22:06Z\",\"Id\":\"sp-0002\",\"Operation\":\"AnonymousLinkCreated\",\"OrganizationId\":\"org-1111\",\"RecordType\":6,\"Workload\":\"OneDrive\",\"UserId\":\"eve@corp.example.com\",\"ClientIP\":\"203.0.113.77\",\"SiteUrl\":\"https://corp.example.com/personal/eve/\",\"SourceFileName\":\"Customer_List_2026.csv\",\"SourceRelativeUrl\":\"Documents\",\"ObjectId\":\"https://corp.example.com/personal/eve/Documents/Customer_List_2026.csv\",\"ItemType\":\"File\",\"EventData\":\"AnonymousLink;Edit\",\"UserAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\"}",
+    "{\"CreationTime\":\"2026-11-28T14:22:11Z\",\"Id\":\"sp-0003\",\"Operation\":\"FileUploaded\",\"OrganizationId\":\"org-1111\",\"RecordType\":6,\"Workload\":\"SharePoint\",\"UserId\":\"charlie@corp.example.com\",\"ClientIP\":\"203.0.113.44\",\"SiteUrl\":\"https://corp.example.com/sites/Engineering/\",\"SourceFileName\":\"Architecture_v3.pdf\",\"SourceRelativeUrl\":\"Shared Documents/Specs\",\"ObjectId\":\"https://corp.example.com/sites/Engineering/Shared Documents/Specs/Architecture_v3.pdf\",\"ItemType\":\"File\",\"UserAgent\":\"OneDriveSync/24.201\"}",
+    "{\"CreationTime\":\"2026-11-28T14:22:16Z\",\"Id\":\"sp-0004\",\"Operation\":\"FileAccessed\",\"OrganizationId\":\"org-1111\",\"RecordType\":6,\"Workload\":\"SharePoint\",\"UserId\":\"dave@corp.example.com\",\"ClientIP\":\"203.0.113.55\",\"SiteUrl\":\"https://corp.example.com/sites/Legal/\",\"SourceFileName\":\"MSA_2026.pdf\",\"SourceRelativeUrl\":\"Shared Documents/Contracts\",\"ObjectId\":\"https://corp.example.com/sites/Legal/Shared Documents/Contracts/MSA_2026.pdf\",\"ItemType\":\"File\",\"UserAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\"}",
+    "{\"CreationTime\":\"2026-11-28T14:22:21Z\",\"Id\":\"sp-0005\",\"Operation\":\"SharingSet\",\"OrganizationId\":\"org-1111\",\"RecordType\":14,\"Workload\":\"SharePoint\",\"UserId\":\"frank@corp.example.com\",\"ClientIP\":\"203.0.113.120\",\"SiteUrl\":\"https://corp.example.com/sites/Partners/\",\"SourceFileName\":\"Vendor_Portal_Guide.docx\",\"SourceRelativeUrl\":\"Shared Documents\",\"ObjectId\":\"https://corp.example.com/sites/Partners/Shared Documents/Vendor_Portal_Guide.docx\",\"TargetUserOrGroupName\":\"partner@vendor.example.org\",\"ItemType\":\"File\",\"UserAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\"}",
+    "{\"CreationTime\":\"2026-11-28T14:22:26Z\",\"Id\":\"sp-0006\",\"Operation\":\"FileDeleted\",\"OrganizationId\":\"org-1111\",\"RecordType\":6,\"Workload\":\"OneDrive\",\"UserId\":\"bob@corp.example.com\",\"ClientIP\":\"10.20.1.16\",\"SiteUrl\":\"https://corp.example.com/personal/bob/\",\"SourceFileName\":\"old_draft.docx\",\"SourceRelativeUrl\":\"Documents\",\"ObjectId\":\"https://corp.example.com/personal/bob/Documents/old_draft.docx\",\"ItemType\":\"File\",\"UserAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\"}"
+  ]
+}

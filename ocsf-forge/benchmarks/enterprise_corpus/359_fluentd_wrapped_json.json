@@ -1,0 +1,23 @@
+{
+  "id": "fluentd_wrapped_json",
+  "category": "wire_format_edge_cases",
+  "vendor": "Fluentd Wrapped JSON",
+  "description": "Enterprise wire format edge cases telemetry (JSON) for Fluentd Wrapped JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"@timestamp\":\"2026-11-28T14:22:01.110Z\",\"tag\":\"ingress.nginx.access\",\"host\":\"fluentd-agg-01.corp.example.com\",\"fluentd_worker\":0,\"record\":{\"time\":\"2026-11-28T14:22:01Z\",\"remote_addr\":\"203.0.113.15\",\"remote_port\":51204,\"method\":\"GET\",\"uri\":\"/api/v1/customers\",\"status\":200,\"bytes_sent\":8412,\"user_agent\":\"Mozilla/5.0\",\"host\":\"api.example.com\",\"request_time\":0.021}}",
+    "{\"@timestamp\":\"2026-11-28T14:22:05.220Z\",\"tag\":\"ingress.nginx.access\",\"host\":\"fluentd-agg-01.corp.example.com\",\"fluentd_worker\":1,\"record\":{\"time\":\"2026-11-28T14:22:05Z\",\"remote_addr\":\"203.0.113.77\",\"remote_port\":49811,\"method\":\"POST\",\"uri\":\"/oauth/token\",\"status\":401,\"bytes_sent\":248,\"user_agent\":\"python-httpx/0.27\",\"host\":\"auth.example.com\",\"request_time\":0.055}}",
+    "{\"@timestamp\":\"2026-11-28T14:22:10.330Z\",\"tag\":\"ingress.nginx.access\",\"host\":\"fluentd-agg-01.corp.example.com\",\"fluentd_worker\":0,\"record\":{\"time\":\"2026-11-28T14:22:10Z\",\"remote_addr\":\"198.51.100.31\",\"remote_port\":53110,\"method\":\"DELETE\",\"uri\":\"/api/v1/keys/k-901\",\"status\":204,\"bytes_sent\":0,\"user_agent\":\"terraform/1.9\",\"host\":\"api.example.com\",\"request_time\":0.032}}",
+    "{\"@timestamp\":\"2026-11-28T14:22:15.440Z\",\"tag\":\"ingress.nginx.access\",\"host\":\"fluentd-agg-02.corp.example.com\",\"fluentd_worker\":2,\"record\":{\"time\":\"2026-11-28T14:22:15Z\",\"remote_addr\":\"192.0.2.88\",\"remote_port\":60122,\"method\":\"GET\",\"uri\":\"/.env\",\"status\":403,\"bytes_sent\":190,\"user_agent\":\"curl/8.7.1\",\"host\":\"www.example.com\",\"request_time\":0.002}}",
+    "{\"@timestamp\":\"2026-11-28T14:22:20.550Z\",\"tag\":\"ingress.nginx.access\",\"host\":\"fluentd-agg-02.corp.example.com\",\"fluentd_worker\":1,\"record\":{\"time\":\"2026-11-28T14:22:20Z\",\"remote_addr\":\"10.20.4.18\",\"remote_port\":44210,\"method\":\"POST\",\"uri\":\"/internal/v2/reindex\",\"status\":202,\"bytes_sent\":94,\"user_agent\":\"svc-scheduler/2.4\",\"host\":\"search.corp.example.com\",\"request_time\":0.014}}",
+    "{\"@timestamp\":\"2026-11-28T14:22:25.660Z\",\"tag\":\"ingress.nginx.access\",\"host\":\"fluentd-agg-01.corp.example.com\",\"fluentd_worker\":0,\"record\":{\"time\":\"2026-11-28T14:22:25Z\",\"remote_addr\":\"2001:db8:10::44\",\"remote_port\":55890,\"method\":\"GET\",\"uri\":\"/v1/invoices/2026-11.pdf\",\"status\":200,\"bytes_sent\":214090,\"user_agent\":\"Mozilla/5.0\",\"host\":\"billing.example.com\",\"request_time\":0.112}}",
+    "{\"@timestamp\":\"2026-11-28T14:22:30.770Z\",\"tag\":\"ingress.nginx.access\",\"host\":\"fluentd-agg-02.corp.example.com\",\"fluentd_worker\":3,\"record\":{\"time\":\"2026-11-28T14:22:30Z\",\"remote_addr\":\"203.0.113.199\",\"remote_port\":47002,\"method\":\"POST\",\"uri\":\"/api/v1/export\",\"status\":429,\"bytes_sent\":144,\"user_agent\":\"scrapy/2.11\",\"host\":\"api.example.com\",\"request_time\":0.004}}"
+  ]
+}

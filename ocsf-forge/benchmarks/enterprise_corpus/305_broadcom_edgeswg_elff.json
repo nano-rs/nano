@@ -1,0 +1,26 @@
+{
+  "id": "broadcom_edgeswg_elff",
+  "category": "proxies_swg_waf",
+  "vendor": "Broadcom Edgeswg Elff",
+  "description": "Enterprise proxies swg waf telemetry (TSV/CSV/Pipe/ELFF) for Broadcom Edgeswg Elff [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "#Software: SGOS 7.3.14.1",
+    "#Version: 1.0",
+    "#Date: 2026-11-28 14:22:00",
+    "#Fields: date time time-taken c-ip cs-username cs-auth-group x-exception-id sc-filter-result cs-categories cs(Referer) sc-status s-action cs-method rs(Content-Type) cs-uri-scheme cs-host cs-uri-port cs-uri-path cs-uri-query cs-uri-extension cs(User-Agent) s-ip sc-bytes cs-bytes x-virus-id",
+    "2026-11-28 14:22:01 142 10.20.1.15 alice Engineering - OBSERVED \"Business/Economy\" https://portal.example.com/ 200 TCP_NC_MISS GET application/json https api.example.com 443 /v1/users ?active=true - \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\" 198.51.100.44 4821 512 -",
+    "2026-11-28 14:22:05 12 10.20.1.16 bob Finance policy_denied DENIED \"Malicious Sources/Malnets\" - 403 TCP_DENIED GET text/html https malware.example.net 443 /dropper.exe - exe \"curl/8.7.1\" 203.0.113.88 320 310 -",
+    "2026-11-28 14:22:10 88 10.20.1.18 charlie Operations - OBSERVED \"Technology/Internet\" https://portal.example.com/ 201 TCP_NC_MISS POST application/json https portal.example.com 443 /api/upload - - \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)\" 198.51.100.12 1024 18420 -",
+    "2026-11-28 14:22:15 9 10.20.2.25 dave Sales policy_denied DENIED \"Phishing\" - 403 TCP_DENIED GET text/html http phish.example.org 80 /signin - - \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\" 192.0.2.66 290 280 -",
+    "2026-11-28 14:22:20 65 10.20.1.40 frank Legal - OBSERVED \"Business/Economy\" - 200 TCP_HIT GET application/pdf https docs.example.com 443 /handbook.pdf - pdf \"Mozilla/5.0 (X11; Linux x86_64)\" 198.51.100.90 88200 420 -",
+    "2026-11-28 14:22:25 4 10.20.8.41 eve Marketing virus_detected DENIED \"Suspicious\" - 403 TCP_DENIED POST text/html http c2.example.net 8080 /beacon ?id=42 - \"Python-urllib/3.11\" 203.0.113.199 240 210 Trojan.Gen.2"
+  ]
+}

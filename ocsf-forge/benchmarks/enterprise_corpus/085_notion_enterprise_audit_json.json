@@ -1,0 +1,22 @@
+{
+  "id": "notion_enterprise_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Notion Enterprise Audit",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Notion Enterprise Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"event\":{\"id\":\"not-evt-0001\",\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"workspace_id\":\"ws-corp-01\",\"actor\":{\"id\":\"u-01\",\"type\":\"person\",\"person\":{\"email\":\"alice@corp.example.com\"}},\"ip_address\":\"203.0.113.15\",\"type\":\"page.exported\",\"details\":{\"target\":{\"page_id\":\"pg-9901\",\"title\":\"Board Strategy 2027\"},\"export_format\":\"markdown_csv\"}}}",
+    "{\"event\":{\"id\":\"not-evt-0002\",\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"workspace_id\":\"ws-corp-01\",\"actor\":{\"id\":\"u-05\",\"type\":\"person\",\"person\":{\"email\":\"eve@corp.example.com\"}},\"ip_address\":\"203.0.113.77\",\"type\":\"page.permissions.public_page_added\",\"details\":{\"target\":{\"page_id\":\"pg-9902\",\"title\":\"Internal API Keys & Endpoints\"}}}}",
+    "{\"event\":{\"id\":\"not-evt-0003\",\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"workspace_id\":\"ws-corp-01\",\"actor\":{\"id\":\"u-01\",\"type\":\"person\",\"person\":{\"email\":\"alice@corp.example.com\"}},\"ip_address\":\"203.0.113.10\",\"type\":\"workspace.member_role_updated\",\"details\":{\"target_email\":\"bob@corp.example.com\",\"old_role\":\"member\",\"new_role\":\"workspace_owner\"}}}",
+    "{\"event\":{\"id\":\"not-evt-0004\",\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"workspace_id\":\"ws-corp-01\",\"actor\":{\"id\":\"u-03\",\"type\":\"person\",\"person\":{\"email\":\"charlie@corp.example.com\"}},\"ip_address\":\"10.20.1.18\",\"type\":\"integration.created\",\"details\":{\"integration_name\":\"SecOps-Sync-Bot\",\"capabilities\":[\"read_content\"]}}}",
+    "{\"event\":{\"id\":\"not-evt-0005\",\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"workspace_id\":\"ws-corp-01\",\"actor\":{\"id\":\"u-04\",\"type\":\"person\",\"person\":{\"email\":\"dave@corp.example.com\"}},\"ip_address\":\"10.20.1.25\",\"type\":\"user.login\",\"details\":{\"auth_type\":\"saml_sso\",\"outcome\":\"success\"}}}",
+    "{\"event\":{\"id\":\"not-evt-0006\",\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"workspace_id\":\"ws-corp-01\",\"actor\":{\"id\":\"u-05\",\"type\":\"person\",\"person\":{\"email\":\"eve@corp.example.com\"}},\"ip_address\":\"192.0.2.88\",\"type\":\"workspace.content_exported\",\"details\":{\"scope\":\"entire_workspace\",\"status\":\"blocked_by_policy\"}}}"
+  ]
+}

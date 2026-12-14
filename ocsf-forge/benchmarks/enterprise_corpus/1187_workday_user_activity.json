@@ -1,0 +1,25 @@
+{
+  "id": "workday_user_activity",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Workday User Activity",
+  "description": "Google SecOps [WORKDAY_USER_ACTIVITY] (SYSLOG + JSON , JSON) — Workday User Activity Logging REST API JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"activityAction\":\"READ\",\"requestTime\":\"2026-11-15T22:00:05.042Z\",\"systemAccount\":\"a.morgan@corp.example\",\"taskDisplayName\":\"View Worker Profile\",\"taskId\":\"task-1041\",\"targetObject\":\"Worker:Elena Vance\",\"ipAddress\":\"192.0.2.104\",\"userAgent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"sessionId\":\"wd-sess-9100\",\"deviceType\":\"Desktop\",\"workdayRealm\":\"corp_prod1\",\"httpStatus\":200}",
+    "{\"activityAction\":\"WRITE\",\"requestTime\":\"2026-11-16T22:11:18.179Z\",\"systemAccount\":\"b.patel@corp.example\",\"taskDisplayName\":\"Edit Payment Elections\",\"taskId\":\"task-2092\",\"targetObject\":\"EmployeeBankAccount\",\"ipAddress\":\"192.0.2.118\",\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"sessionId\":\"wd-sess-9101\",\"deviceType\":\"Desktop\",\"workdayRealm\":\"corp_prod1\",\"httpStatus\":200}",
+    "{\"activityAction\":\"READ\",\"requestTime\":\"2026-11-17T22:22:31.316Z\",\"systemAccount\":\"c.rivera@corp.example\",\"taskDisplayName\":\"Run Custom Report - Executive Comp\",\"taskId\":\"task-3304\",\"targetObject\":\"RPT_Exec_Comp_2026\",\"ipAddress\":\"192.0.2.131\",\"userAgent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"sessionId\":\"wd-sess-9102\",\"deviceType\":\"Desktop\",\"workdayRealm\":\"corp_prod1\",\"httpStatus\":200}",
+    "{\"activityAction\":\"WRITE\",\"requestTime\":\"2026-11-18T22:33:44.453Z\",\"systemAccount\":\"d.kim@corp.example\",\"taskDisplayName\":\"Assign Security Group\",\"taskId\":\"task-4410\",\"targetObject\":\"SecurityGroup:HR_Partner\",\"ipAddress\":\"192.0.2.149\",\"userAgent\":\"curl/8.9.1\",\"sessionId\":\"wd-sess-9103\",\"deviceType\":\"Desktop\",\"workdayRealm\":\"corp_prod1\",\"httpStatus\":200}",
+    "{\"activityAction\":\"LOGIN\",\"requestTime\":\"2026-11-19T22:44:57.590Z\",\"systemAccount\":\"e.vance@corp.example\",\"taskDisplayName\":\"Signon via SAML SSO\",\"taskId\":\"task-0001\",\"targetObject\":\"WorkdaySession\",\"ipAddress\":\"192.0.2.162\",\"userAgent\":\"Python-urllib/3.12\",\"sessionId\":\"wd-sess-9104\",\"deviceType\":\"Desktop\",\"workdayRealm\":\"corp_prod1\",\"httpStatus\":200}",
+    "{\"activityAction\":\"WRITE\",\"requestTime\":\"2026-11-15T22:55:11.727Z\",\"systemAccount\":\"f.okonkwo@corp.example\",\"taskDisplayName\":\"Create Integration System User\",\"taskId\":\"task-5120\",\"targetObject\":\"ISU_SIEM_Collector\",\"ipAddress\":\"192.0.2.188\",\"userAgent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"sessionId\":\"wd-sess-9105\",\"deviceType\":\"Desktop\",\"workdayRealm\":\"corp_prod1\",\"httpStatus\":201}",
+    "{\"activityAction\":\"READ\",\"requestTime\":\"2026-11-16T22:07:24.864Z\",\"systemAccount\":\"g.chen@corp.example\",\"taskDisplayName\":\"Export Employee Directory\",\"taskId\":\"task-6102\",\"targetObject\":\"DirectoryExportCSV\",\"ipAddress\":\"192.0.2.201\",\"userAgent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"sessionId\":\"wd-sess-9106\",\"deviceType\":\"Desktop\",\"workdayRealm\":\"corp_prod1\",\"httpStatus\":403}"
+  ]
+}

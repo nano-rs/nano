@@ -1,0 +1,25 @@
+{
+  "id": "perimeterx_bot_protection",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "PerimeterX Bot Protection",
+  "description": "Google SecOps [PERIMETERX_BOT_PROTECTION] (JSON) — HUMAN / PerimeterX Bot Defender SIEM JSON automated bot block and challenge events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "http_request.url.url_string"
+  ],
+  "samples": [
+    "{\"type\":\"block\",\"timestamp\":\"2026-11-16T11:15:19.221Z\",\"app_id\":\"PXCorpProd01\",\"request_id\":\"px-req-881201\",\"socket_ip\":\"203.0.113.112\",\"true_ip\":\"203.0.113.112\",\"http_method\":\"POST\",\"host\":\"shop.corp.example\",\"url\":\"https://shop.corp.example/api/cart/checkout\",\"http_version\":\"2.0\",\"status_code\":403,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0\",\"block_reason\":\"bot_score_exceeded\",\"block_score\":100,\"bot_type\":\"scalper_bot\",\"action\":\"block\",\"country_code\":\"DE\",\"asn\":64520,\"uuid\":\"7f42330d-d052-4997-a9bb-4ecebb7a43cf\",\"enforced\":true}",
+    "{\"type\":\"block\",\"timestamp\":\"2026-11-16T11:22:44.502Z\",\"app_id\":\"PXCorpProd01\",\"request_id\":\"px-req-881202\",\"socket_ip\":\"198.51.100.145\",\"true_ip\":\"198.51.100.145\",\"http_method\":\"POST\",\"host\":\"auth.corp.example\",\"url\":\"https://auth.corp.example/login\",\"http_version\":\"2.0\",\"status_code\":403,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0\",\"block_reason\":\"credential_stuffing\",\"block_score\":99,\"bot_type\":\"ato_bot\",\"action\":\"block\",\"country_code\":\"NL\",\"asn\":64521,\"uuid\":\"b334b6fa-1557-4b14-a473-12aae215855d\",\"enforced\":true}",
+    "{\"type\":\"captcha\",\"timestamp\":\"2026-11-16T11:30:11.814Z\",\"app_id\":\"PXCorpProd01\",\"request_id\":\"px-req-881203\",\"socket_ip\":\"203.0.113.178\",\"true_ip\":\"203.0.113.178\",\"http_method\":\"GET\",\"host\":\"shop.corp.example\",\"url\":\"https://shop.corp.example/products/pricing\",\"http_version\":\"2.0\",\"status_code\":403,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0\",\"block_reason\":\"scraping_velocity\",\"block_score\":88,\"bot_type\":\"price_scraper\",\"action\":\"captcha\",\"country_code\":\"US\",\"asn\":64522,\"uuid\":\"8bcb50e5-ebec-4a9c-af9c-ce1e8aaab736\",\"enforced\":true}",
+    "{\"type\":\"block\",\"timestamp\":\"2026-11-16T11:37:50.109Z\",\"app_id\":\"PXCorpProd01\",\"request_id\":\"px-req-881204\",\"socket_ip\":\"198.51.100.193\",\"true_ip\":\"198.51.100.193\",\"http_method\":\"POST\",\"host\":\"shop.corp.example\",\"url\":\"https://shop.corp.example/api/giftcard/balance\",\"http_version\":\"2.0\",\"status_code\":403,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0\",\"block_reason\":\"bruteforce_detected\",\"block_score\":100,\"bot_type\":\"giftcard_cracker\",\"action\":\"block\",\"country_code\":\"FR\",\"asn\":64523,\"uuid\":\"cd683edf-23c6-43ad-a34f-bc472dd71d49\",\"enforced\":true}",
+    "{\"type\":\"block\",\"timestamp\":\"2026-11-16T11:45:29.418Z\",\"app_id\":\"PXCorpProd01\",\"request_id\":\"px-req-881205\",\"socket_ip\":\"203.0.113.214\",\"true_ip\":\"203.0.113.214\",\"http_method\":\"POST\",\"host\":\"auth.corp.example\",\"url\":\"https://auth.corp.example/api/v2/register\",\"http_version\":\"2.0\",\"status_code\":403,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0\",\"block_reason\":\"headless_browser_signature\",\"block_score\":97,\"bot_type\":\"fake_account_bot\",\"action\":\"block\",\"country_code\":\"GB\",\"asn\":64524,\"uuid\":\"1c13597c-2c40-468b-aab2-a2bd5085851b\",\"enforced\":true}",
+    "{\"type\":\"monitor\",\"timestamp\":\"2026-11-16T11:53:04.770Z\",\"app_id\":\"PXCorpProd01\",\"request_id\":\"px-req-881206\",\"socket_ip\":\"198.51.100.229\",\"true_ip\":\"198.51.100.229\",\"http_method\":\"GET\",\"host\":\"api.corp.example\",\"url\":\"https://api.corp.example/v1/catalog\",\"http_version\":\"2.0\",\"status_code\":200,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0\",\"block_reason\":\"suspicious_tls_fingerprint\",\"block_score\":74,\"bot_type\":\"http_library_bot\",\"action\":\"monitor\",\"country_code\":\"CA\",\"asn\":64525,\"uuid\":\"f039a4a2-a865-404e-ac17-3264376eaf02\",\"enforced\":false}",
+    "{\"type\":\"block\",\"timestamp\":\"2026-11-16T12:00:42.905Z\",\"app_id\":\"PXCorpProd01\",\"request_id\":\"px-req-881207\",\"socket_ip\":\"203.0.113.235\",\"true_ip\":\"203.0.113.235\",\"http_method\":\"POST\",\"host\":\"shop.corp.example\",\"url\":\"https://shop.corp.example/api/payment/tokenize\",\"http_version\":\"2.0\",\"status_code\":403,\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0\",\"block_reason\":\"carding_velocity\",\"block_score\":100,\"bot_type\":\"carding_bot\",\"action\":\"block\",\"country_code\":\"SG\",\"asn\":64526,\"uuid\":\"c56fe5cb-13de-44d3-a858-ae89cedfab34\",\"enforced\":true}"
+  ]
+}

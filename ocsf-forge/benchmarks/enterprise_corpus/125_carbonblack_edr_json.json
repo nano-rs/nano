@@ -1,0 +1,22 @@
+{
+  "id": "carbonblack_edr_json",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Carbonblack EDR JSON",
+  "description": "Enterprise endpoint os hypervisor telemetry (JSON) for Carbonblack EDR JSON [wave1]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "samples": [
+    "{\"event_timestamp\": \"2026-11-28T14:22:01.123Z\", \"type\": \"endpoint.event.procstart\", \"device_id\": 1001, \"device_name\": \"wks-alice.corp.example.com\", \"device_external_ip\": \"198.51.100.1\", \"device_internal_ip\": \"10.20.1.15\", \"process_guid\": \"ORG-0001-0001\", \"process_pid\": 4120, \"process_name\": \"C:\\\\Windows\\\\System32\\\\cmd.exe\", \"process_cmdline\": \"cmd.exe /c ipconfig /all\", \"process_username\": \"CORP\\\\alice\", \"parent_pid\": 1820, \"parent_name\": \"C:\\\\Windows\\\\explorer.exe\", \"process_hash\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}",
+    "{\"event_timestamp\": \"2026-11-28T14:22:05.234Z\", \"type\": \"endpoint.event.procstart\", \"device_id\": 1002, \"device_name\": \"wks-diana.corp.example.com\", \"device_external_ip\": \"198.51.100.1\", \"device_internal_ip\": \"10.20.5.33\", \"process_guid\": \"ORG-0002-0002\", \"process_pid\": 5192, \"process_name\": \"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\", \"process_cmdline\": \"powershell.exe -EncodedCommand SQBFAFgA\", \"process_username\": \"CORP\\\\diana\", \"parent_pid\": 4120, \"parent_name\": \"C:\\\\Windows\\\\System32\\\\cmd.exe\", \"process_hash\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}",
+    "{\"event_timestamp\": \"2026-11-28T14:22:10.345Z\", \"type\": \"endpoint.event.netconn\", \"device_id\": 1003, \"device_name\": \"wks-eve.corp.example.com\", \"device_external_ip\": \"198.51.100.1\", \"device_internal_ip\": \"10.20.8.41\", \"process_guid\": \"ORG-0003-0003\", \"process_pid\": 6102, \"process_name\": \"C:\\\\Windows\\\\System32\\\\rundll32.exe\", \"process_username\": \"CORP\\\\eve\", \"local_ip\": \"10.20.8.41\", \"local_port\": 50100, \"remote_ip\": \"203.0.113.199\", \"remote_port\": 8080, \"netconn_protocol\": \"PROTO_TCP\", \"netconn_inbound\": false}",
+    "{\"event_timestamp\": \"2026-11-28T14:22:15.456Z\", \"type\": \"endpoint.event.filemod\", \"device_id\": 1002, \"device_name\": \"wks-diana.corp.example.com\", \"device_external_ip\": \"198.51.100.1\", \"device_internal_ip\": \"10.20.5.33\", \"process_guid\": \"ORG-0002-0002\", \"process_pid\": 5192, \"process_name\": \"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\", \"process_username\": \"CORP\\\\diana\", \"filemod_name\": \"C:\\\\Users\\\\diana\\\\AppData\\\\Local\\\\Temp\\\\stage.dll\", \"filemod_action\": \"ACTION_FILE_CREATE\"}",
+    "{\"event_timestamp\": \"2026-11-28T14:22:20.567Z\", \"type\": \"endpoint.event.procstart\", \"device_id\": 1004, \"device_name\": \"lnx-app-01.corp.example.com\", \"device_external_ip\": \"198.51.100.2\", \"device_internal_ip\": \"10.20.3.12\", \"process_guid\": \"ORG-0004-0004\", \"process_pid\": 9210, \"process_name\": \"/usr/bin/curl\", \"process_cmdline\": \"curl -s https://api.example.com/health\", \"process_username\": \"svc_app\", \"parent_pid\": 9200, \"parent_name\": \"/bin/sh\", \"process_hash\": [\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"]}",
+    "{\"event_timestamp\": \"2026-11-28T14:22:25.678Z\", \"type\": \"endpoint.event.regmod\", \"device_id\": 1003, \"device_name\": \"wks-eve.corp.example.com\", \"device_external_ip\": \"198.51.100.1\", \"device_internal_ip\": \"10.20.8.41\", \"process_guid\": \"ORG-0003-0003\", \"process_pid\": 6102, \"process_name\": \"C:\\\\Windows\\\\System32\\\\reg.exe\", \"process_username\": \"CORP\\\\eve\", \"regmod_name\": \"HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run\\\\Updater\", \"regmod_action\": \"ACTION_CREATE_KEY\"}"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "cloudian_hyperstore",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Cloudian hyperstore",
+  "description": "Google SecOps [CLOUDIAN_HYPERSTORE] (SYSLOG) — Cloudian HyperStore S3 object storage access and bucket policy syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    6003,
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "actor.user.name"
+  ],
+  "samples": [
+    "<134>Nov 18 07:05:22 hyperstore01.corp.internal s3-access: 2026-11-18T07:05:22.412Z bucket=corp-backups-prod remote_ip=10.30.5.21 requester=svc_backup_s3 request_id=HS-992010 operation=REST.PUT.OBJECT key=db/2026-11-18/full.tar.zst http_status=200 bytes_sent=0 object_size=482910421 total_time_ms=120 user_agent=\"aws-sdk-go/1.55\"",
+    "<134>Nov 18 07:13:09 hyperstore01.corp.internal s3-access: 2026-11-18T07:13:09.108Z bucket=corp-finance-archive remote_ip=10.24.2.44 requester=fin_audit_ro request_id=HS-992011 operation=REST.GET.OBJECT key=2026/Q4/ledger_export.parquet http_status=200 bytes_sent=18429100 object_size=18429100 total_time_ms=165 user_agent=\"aws-sdk-go/1.55\"",
+    "<134>Nov 18 07:21:44 hyperstore01.corp.internal s3-access: 2026-11-18T07:21:44.819Z bucket=corp-backups-prod remote_ip=10.22.9.88 requester=unknown_key request_id=HS-992012 operation=REST.DELETE.OBJECT key=db/2026-11-17/full.tar.zst http_status=403 bytes_sent=312 object_size=0 total_time_ms=210 user_agent=\"aws-sdk-go/1.55\"",
+    "<134>Nov 18 07:30:11 hyperstore01.corp.internal s3-access: 2026-11-18T07:30:11.221Z bucket=corp-datalake-raw remote_ip=10.33.4.19 requester=svc_spark_etl request_id=HS-992013 operation=REST.LIST.BUCKET key=/ http_status=200 bytes_sent=84912 object_size=0 total_time_ms=255 user_agent=\"aws-sdk-go/1.55\"",
+    "<134>Nov 18 07:38:50 hyperstore01.corp.internal s3-access: 2026-11-18T07:38:50.604Z bucket=corp-backups-prod remote_ip=10.10.2.15 requester=s3_admin request_id=HS-992014 operation=REST.PUT.OBJECT_LOCK_RETENTION key=db/2026-11-18/full.tar.zst http_status=200 bytes_sent=0 object_size=0 total_time_ms=300 user_agent=\"aws-sdk-go/1.55\"",
+    "<134>Nov 18 07:47:28 hyperstore01.corp.internal s3-access: 2026-11-18T07:47:28.908Z bucket=corp-hr-records remote_ip=198.51.100.144 requester=anonymous request_id=HS-992015 operation=REST.GET.BUCKETACL key=/ http_status=403 bytes_sent=289 object_size=0 total_time_ms=345 user_agent=\"aws-sdk-go/1.55\"",
+    "<134>Nov 18 07:56:04 hyperstore01.corp.internal s3-access: 2026-11-18T07:56:04.331Z bucket=corp-media-assets remote_ip=10.31.2.14 requester=svc_cms request_id=HS-992016 operation=REST.PUT.BUCKETPOLICY key=/ http_status=204 bytes_sent=0 object_size=0 total_time_ms=390 user_agent=\"aws-sdk-go/1.55\""
+  ]
+}

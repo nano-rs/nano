@@ -1,0 +1,24 @@
+{
+  "id": "jamf_threat_events",
+  "category": "gsec_w7_mdm_pki",
+  "vendor": "Jamf Protect Threat Events",
+  "description": "Google SecOps [JAMF_THREAT_EVENTS] (JSON) — Jamf Threat Events Stream JSON endpoint and mobile threat detections",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"eventId\":\"jte-6001\",\"timestamp\":\"2026-11-15T09:30:00Z\",\"threatType\":\"MALICIOUS_APP\",\"severity\":\"HIGH\",\"status\":\"ACTIVE\",\"action\":\"BLOCKED\",\"device\":{\"name\":\"MAC-ENG-041\",\"serial\":\"C02ZN100MD6T\",\"os\":\"macOS\",\"ip\":\"10.14.2.11\"},\"user\":\"alice@corp.example\",\"details\":{\"indicator\":\"SuspiciousLaunchAgent\",\"path\":\"/Library/LaunchAgents/com.unknown.plist\"}}",
+    "{\"eventId\":\"jte-6002\",\"timestamp\":\"2026-11-15T09:34:00Z\",\"threatType\":\"PHISHING\",\"severity\":\"HIGH\",\"status\":\"RESOLVED\",\"action\":\"BLOCKED\",\"device\":{\"name\":\"MAC-ENG-042\",\"serial\":\"C02ZN101MD6T\",\"os\":\"macOS\",\"ip\":\"10.14.2.12\"},\"user\":\"bob@corp.example\",\"details\":{\"indicator\":\"CredentialPhishURL\",\"path\":\"https://login-check.example/sso\"}}",
+    "{\"eventId\":\"jte-6003\",\"timestamp\":\"2026-11-15T09:38:00Z\",\"threatType\":\"NETWORK_ATTACK\",\"severity\":\"CRITICAL\",\"status\":\"ACTIVE\",\"action\":\"BLOCKED\",\"device\":{\"name\":\"MAC-ENG-043\",\"serial\":\"C02ZN102MD6T\",\"os\":\"macOS\",\"ip\":\"10.14.2.13\"},\"user\":\"carol@corp.example\",\"details\":{\"indicator\":\"RogueWiFiMITM\",\"path\":\"CorpGuest-EvilTwin\"}}",
+    "{\"eventId\":\"jte-6004\",\"timestamp\":\"2026-11-15T09:42:00Z\",\"threatType\":\"DEVICE_TAMPERING\",\"severity\":\"HIGH\",\"status\":\"ACTIVE\",\"action\":\"QUARANTINED\",\"device\":{\"name\":\"MAC-ENG-044\",\"serial\":\"C02ZN103MD6T\",\"os\":\"macOS\",\"ip\":\"10.14.2.14\"},\"user\":\"dave@corp.example\",\"details\":{\"indicator\":\"SIPDisabled\",\"path\":\"/System/Library\"}}",
+    "{\"eventId\":\"jte-6005\",\"timestamp\":\"2026-11-15T09:46:00Z\",\"threatType\":\"MALICIOUS_PROFILE\",\"severity\":\"MEDIUM\",\"status\":\"RESOLVED\",\"action\":\"REMOVED\",\"device\":{\"name\":\"MAC-ENG-045\",\"serial\":\"C02ZN104MD6T\",\"os\":\"macOS\",\"ip\":\"10.14.2.15\"},\"user\":\"eve@corp.example\",\"details\":{\"indicator\":\"UntrustedConfigProfile\",\"path\":\"untrusted.mobileconfig\"}}",
+    "{\"eventId\":\"jte-6006\",\"timestamp\":\"2026-11-15T09:50:00Z\",\"threatType\":\"VULNERABILITY\",\"severity\":\"MEDIUM\",\"status\":\"OPEN\",\"action\":\"ALERTED\",\"device\":{\"name\":\"MAC-ENG-046\",\"serial\":\"C02ZN105MD6T\",\"os\":\"macOS\",\"ip\":\"10.14.2.16\"},\"user\":\"frank@corp.example\",\"details\":{\"indicator\":\"OutdatedBrowserEngine\",\"path\":\"/Applications/Browser.app\"}}",
+    "{\"eventId\":\"jte-6007\",\"timestamp\":\"2026-11-15T09:54:00Z\",\"threatType\":\"MALICIOUS_APP\",\"severity\":\"HIGH\",\"status\":\"RESOLVED\",\"action\":\"QUARANTINED\",\"device\":{\"name\":\"MAC-ENG-047\",\"serial\":\"C02ZN106MD6T\",\"os\":\"macOS\",\"ip\":\"10.14.2.17\"},\"user\":\"grace@corp.example\",\"details\":{\"indicator\":\"AdwareBundle\",\"path\":\"/Users/grace/Downloads/toolbar.dmg\"}}"
+  ]
+}

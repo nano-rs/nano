@@ -1,0 +1,24 @@
+{
+  "id": "forcepoint_casb",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Forcepoint CASB",
+  "description": "Google SecOps [FORCEPOINT_CASB] (SYSLOG + CEF) — Forcepoint CASB DLP and cloud access CEF over syslog events",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    6001,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:25:01 fp-casb01 CEF:0|Forcepoint|CASB|3.8|CASB_DLP_BLOCK|Sensitive File Upload Blocked|7|rt=Nov 15 2026 17:25:01 src=10.14.6.20 suser=mgarcia@corp.example dhost=box.example fname=Customer_PII_List.csv act=Block cs1Label=CloudApp cs1=Box cs2Label=PolicyName cs2=Block-PII-External",
+    "<134>Nov 15 17:25:29 fp-casb01 CEF:0|Forcepoint|CASB|3.8|CASB_SHARE_ALERT|Public Link Created|6|rt=Nov 15 2026 17:25:29 src=10.14.2.50 suser=alvarez@corp.example dhost=drive.cloud.example fname=Q4_Forecast.xlsx act=Alert cs1Label=CloudApp cs1=Google Drive cs2Label=PolicyName cs2=Monitor-Public-Share",
+    "<134>Nov 15 17:26:14 fp-casb01 CEF:0|Forcepoint|CASB|3.8|CASB_LOGIN_ANOMALY|Impossible Travel Login|8|rt=Nov 15 2026 17:26:14 src=198.51.100.91 suser=rjohnson@corp.example dhost=portal.o365.example fname=SessionLogin act=Block cs1Label=CloudApp cs1=Microsoft 365 cs2Label=PolicyName cs2=Geo-Risk-Policy",
+    "<134>Nov 15 17:26:48 fp-casb01 CEF:0|Forcepoint|CASB|3.8|CASB_SHADOW_IT|Unsanctioned Cloud App Access|5|rt=Nov 15 2026 17:26:48 src=10.14.7.22 suser=ekim@corp.example dhost=upload.tempdrop.example fname=archive.zip act=Block cs1Label=CloudApp cs1=TempDrop cs2Label=PolicyName cs2=Block-HighRisk-SaaS",
+    "<134>Nov 15 17:27:22 fp-casb01 CEF:0|Forcepoint|CASB|3.8|CASB_DLP_QUARANTINE|Confidential File Quarantined|7|rt=Nov 15 2026 17:27:22 src=10.14.4.18 suser=mchen@corp.example dhost=sharepoint.corp.example fname=Arch_Secrets.docx act=Quarantine cs1Label=CloudApp cs1=SharePoint cs2Label=PolicyName cs2=DLP-Internal-Secret",
+    "<134>Nov 15 17:28:08 fp-casb01 CEF:0|Forcepoint|CASB|3.8|CASB_ACCESS_ALLOW|Managed Device Access Allowed|3|rt=Nov 15 2026 17:28:08 src=10.14.8.15 suser=kpatel@corp.example dhost=salesforce.example fname=DashboardView act=Allow cs1Label=CloudApp cs1=Salesforce cs2Label=PolicyName cs2=Allow-Managed-CRM",
+    "<134>Nov 15 17:28:45 fp-casb01 CEF:0|Forcepoint|CASB|3.8|CASB_API_REVOKE|Third Party OAuth Token Revoked|6|rt=Nov 15 2026 17:28:45 src=10.10.2.42 suser=secops@corp.example dhost=slack.example fname=UnverifiedApp act=Revoke cs1Label=CloudApp cs1=Slack cs2Label=PolicyName cs2=OAuth-Governance"
+  ]
+}

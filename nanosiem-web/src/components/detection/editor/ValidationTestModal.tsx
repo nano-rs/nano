@@ -137,7 +137,7 @@ export function ValidationTestModal({
               <p>Select a date range</p>
             )}
             {isRangeTooLarge && (
-              <p className="text-yellow-400 text-xs">Range exceeds 7 days - please narrow your selection</p>
+              <p className="text-amber-700 dark:text-yellow-400 text-xs">Range exceeds 7 days - please narrow your selection</p>
             )}
           </div>
 
@@ -176,7 +176,7 @@ export function ValidationTestModal({
                   </div>
 
                   {/* Detection Mode */}
-                  <Badge className={`${validateResult.effective_mode === 'real-time' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-purple-500/10 text-purple-400 border-purple-500/20'} rounded-lg inline-flex items-center gap-1`}>
+                  <Badge className={`${validateResult.effective_mode === 'real-time' ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20' : 'bg-purple-500/10 text-purple-700 dark:text-purple-400 border-purple-500/20'} rounded-lg inline-flex items-center gap-1`}>
                     {validateResult.effective_mode === 'real-time' ? <Zap className="w-3 h-3" /> : <Clock className="w-3 h-3" />}
                     {validateResult.effective_mode === 'real-time' ? 'Real-Time' : 'Scheduled'}
                   </Badge>
@@ -184,11 +184,11 @@ export function ValidationTestModal({
                   {/* MV Badge */}
                   {validateResult.creates_materialized_view && (
                     <Badge
-                      className="bg-blue-500/10 text-blue-400 border-blue-500/20 rounded-lg inline-flex items-center gap-1 cursor-help"
-                      title="Materialized View: A ClickHouse database object that continuously processes incoming data and stores matching results for instant alerting. MVs provide sub-second detection latency."
+                      className="bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-500/20 rounded-lg inline-flex items-center gap-1 cursor-help"
+                      title="Real-time Tier-0 rule: continuously evaluates incoming OCSF events in memory for sub-second detection latency."
                     >
                       <Database className="w-3 h-3" />
-                      Creates MV
+                      Tier-0 Real-Time
                     </Badge>
                   )}
                 </div>
@@ -199,7 +199,7 @@ export function ValidationTestModal({
                 {/* Warning */}
                 {validateResult.warning && (
                   <div className="bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1.5 mt-2">
-                    <p className="text-xs text-amber-400 flex items-start gap-1.5">
+                    <p className="text-xs text-amber-700 dark:text-amber-400 flex items-start gap-1.5">
                       <AlertTriangle className="w-3 h-3 mt-0.5 flex-shrink-0" />
                       {validateResult.warning}
                     </p>
@@ -210,7 +210,7 @@ export function ValidationTestModal({
                 {validateResult.errors && validateResult.errors.length > 0 && (
                   <div className="bg-red-500/10 border border-red-500/20 rounded px-2 py-1.5 mt-2">
                     {validateResult.errors.map((err, i) => (
-                      <p key={i} className="text-xs text-red-400">{err}</p>
+                      <p key={i} className="text-xs text-red-700 dark:text-red-400">{err}</p>
                     ))}
                   </div>
                 )}
@@ -232,7 +232,7 @@ export function ValidationTestModal({
 
           {testError && (
             <div className="bg-red-500/10 border border-red-500/20 rounded-lg p-4 mb-4">
-              <p className="text-red-400 text-sm flex items-center gap-2">
+              <p className="text-red-700 dark:text-red-400 text-sm flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4" />
                 {testError}
               </p>

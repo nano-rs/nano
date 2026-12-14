@@ -2,13 +2,14 @@
 
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 
 /**
  * Displays the current NanoSIEM version in a compact format.
  * Fetches from /health/detailed (authenticated). Designed to sit
  * in the user dropdown at the bottom of the sidebar.
  */
-export function VersionBadge() {
+export function VersionBadge({ withSeparator = false }: { withSeparator?: boolean } = {}) {
   const { data } = useQuery({
     queryKey: ['version'],
     queryFn: () => api.getVersion(),
@@ -19,8 +20,11 @@ export function VersionBadge() {
   if (!data?.version) return null;
 
   return (
-    <div className="px-2 py-1 text-[10.5px] font-mono text-muted-foreground/80 flex items-center justify-between">
-      <span>nano v{data.version}</span>
-    </div>
+    <>
+      {withSeparator && <DropdownMenuSeparator />}
+      <div className="px-2 py-1 text-[10.5px] font-mono text-muted-foreground/80 flex items-center justify-between">
+        <span>nano v{data.version}</span>
+      </div>
+    </>
   );
 }

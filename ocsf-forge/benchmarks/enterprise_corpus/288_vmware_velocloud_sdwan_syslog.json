@@ -1,0 +1,23 @@
+{
+  "id": "vmware_velocloud_sdwan_syslog",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Vmware Velocloud Sdwan",
+  "description": "Enterprise network firewall sase routing telemetry (Syslog prose) for Vmware Velocloud Sdwan [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 vce-branch-nyc edged[2104]: FIREWALL_LOG: segment=Corporate rule=Allow-SaaS action=ALLOW proto=TCP src=10.20.1.15:51422 dst=198.51.100.44:443 bytes=14280 app=HTTPS link=GE3-INET",
+    "<132>Nov 28 14:22:05 vce-branch-nyc edged[2104]: FIREWALL_LOG: segment=Corporate rule=Deny-Inbound-SSH action=DENY proto=TCP src=203.0.113.77:48210 dst=198.51.100.12:22 bytes=60 app=SSH link=GE3-INET",
+    "<134>Nov 28 14:22:10 vce-branch-sfo edged[2108]: FIREWALL_LOG: segment=Corporate rule=Allow-DC-SQL action=ALLOW proto=TCP src=10.20.3.12:47210 dst=10.20.9.20:5432 bytes=65536 app=PostgreSQL link=GE4-MPLS",
+    "<132>Nov 28 14:22:15 vce-branch-nyc edged[2104]: FIREWALL_LOG: segment=Guest rule=Block-Guest-To-Corp action=DENY proto=TCP src=172.16.40.18:54112 dst=10.20.0.10:445 bytes=60 app=SMB link=GE2-LAN",
+    "<134>Nov 28 14:22:20 vce-branch-lon edged[2110]: FIREWALL_LOG: segment=Corporate rule=Allow-DNS action=ALLOW proto=UDP src=10.20.1.18:53011 dst=192.0.2.53:53 bytes=198 app=DNS link=GE3-INET",
+    "<132>Nov 28 14:22:25 vce-branch-nyc edged[2104]: FIREWALL_LOG: segment=Corporate rule=Deny-C2-Egress action=DENY proto=TCP src=10.20.5.33:50100 dst=203.0.113.199:8080 bytes=128 app=HTTP link=GE3-INET",
+    "<134>Nov 28 14:22:30 vce-branch-sfo edged[2108]: LINK_EVENT: link=GE4-MPLS state=STABLE peer=198.51.100.254 latency_ms=14 jitter_ms=2 loss_pct=0.0"
+  ]
+}

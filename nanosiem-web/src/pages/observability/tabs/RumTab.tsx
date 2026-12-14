@@ -168,10 +168,25 @@ function TopPages({ rum, onPickPage }: { rum: RumResponse; onPickPage: (page: st
 // Recent JS errors
 // ---------------------------------------------------------------------------
 
-function RecentErrors({ rum, onPickPage }: { rum: RumResponse; onPickPage: (page: string) => void }) {
+function RecentErrors({
+  rum,
+  timeRange,
+  onPickPage,
+}: {
+  rum: RumResponse;
+  timeRange: ObservabilityTabProps['timeRange'];
+  onPickPage: (page: string) => void;
+}) {
   const navigate = useNavigate();
   const { capabilities } = useCapabilities();
-  const pivot = (query: string) => navigate(`/search#q=${encodeURIComponent(query)}`);
+  const pivot = (query: string) => {
+    const window = toApiTimeRange(timeRange);
+    const params = new URLSearchParams();
+    params.set('q', query);
+    if (window.start) params.set('start', window.start);
+    if (window.end) params.set('end', window.end);
+    navigate(`/search#${params.toString()}`);
+  };
   return (
     <div className="rounded-lg border border-border bg-card overflow-hidden">
       <div className="px-3.5 py-2.5 border-b border-border font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-2 font-semibold flex items-center gap-2">
@@ -423,7 +438,7 @@ export function RumTab({ timeRange }: ObservabilityTabProps) {
       {/* top pages + recent errors */}
       <div className="grid grid-cols-1 lg:grid-cols-[1.3fr_1fr] gap-2.5">
         <TopPages rum={rum} onPickPage={setPage} />
-        <RecentErrors rum={rum} onPickPage={setPage} />
+        <RecentErrors rum={rum} timeRange={timeRange} onPickPage={setPage} />
       </div>
     </div>
   );

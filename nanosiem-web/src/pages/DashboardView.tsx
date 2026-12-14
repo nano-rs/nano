@@ -709,14 +709,16 @@ export function DashboardView() {
   }, [setSearchParams, refetch]);
 
   // DSH24: the edit-mode wrapper Back button routes through here so unsaved
-  // edits prompt a confirm instead of being discarded by navigate(-1).
+  // edits prompt a confirm instead of being discarded. Back from the editor
+  // is this dashboard's view mode: never history (-1), which leaves the app
+  // when the editor was opened from a deep link.
   const handleEditBack = useCallback(() => {
     if (editorDirty) {
       setShowEditDiscard(true);
     } else {
-      navigate(-1);
+      handleExitEditMode();
     }
-  }, [editorDirty, navigate]);
+  }, [editorDirty, handleExitEditMode]);
 
   // Handle drilldown navigation → Search. DSH26/DSH27 (CONTRACT 3): carry the
   // panel's pre-aggregation scope as baseQuery, ALL clicked group-by filters, an
@@ -766,6 +768,8 @@ export function DashboardView() {
     hasPermission('dashboards:edit') &&
     (!!dashboard.is_owner || hasPermission('settings:system'));
   const canEditDashboard = canSaveDashboard && !isEditMode;
+  // A scheduled report runs the dashboard's queries as the analyst.
+  const canScheduleReport = hasPermission('search:execute');
   // A non-owner reaching ?edit=true (a shared link, the back button) sees the
   // dashboard, not an editor whose Save would be refused.
   useEffect(() => {
@@ -894,8 +898,7 @@ export function DashboardView() {
           cancelLabel="Keep editing"
           onConfirm={() => {
             setShowEditDiscard(false);
-            setEditorDirty(false);
-            navigate(-1);
+            handleExitEditMode();
           }}
         />
       </div>
@@ -909,7 +912,7 @@ export function DashboardView() {
       <div className="h-[46px] shrink-0 border-b border-border px-4 flex items-center gap-3 bg-card/40">
         <button
           type="button"
-          onClick={() => navigate(-1)}
+          onClick={() => navigate('/dashboards')}
           className="w-[22px] h-[22px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/[0.05]"
           aria-label="Back to dashboards"
         >
@@ -1008,7 +1011,7 @@ export function DashboardView() {
                 Settings
               </DropdownMenuItem>
             )}
-            {dashboard.is_owner && (
+            {(dashboard.is_owner || hasPermission('settings:system')) && (
               <DropdownMenuItem
                 onClick={() => setShareDialogOpen(true)}
                 className="text-[12px] cursor-pointer"
@@ -1024,6 +1027,7 @@ export function DashboardView() {
               <Download className="w-[12px] h-[12px] mr-2" />
               Export as JSON
             </DropdownMenuItem>
+            {canScheduleReport && (
             <DropdownMenuItem
               onClick={() => setScheduleOpen(true)}
               className="text-[12px] cursor-pointer"
@@ -1031,6 +1035,7 @@ export function DashboardView() {
               <Clock className="w-[12px] h-[12px] mr-2" />
               Schedule report
             </DropdownMenuItem>
+            )}
             {canSaveDashboard && (
               <>
                 <DropdownMenuSeparator />
@@ -1198,6 +1203,7 @@ export function DashboardView() {
         currentVisibility={dashboard.visibility || 'public'}
         currentSharedGroups={dashboard.shared_groups || []}
         isOwner={dashboard.is_owner ?? false}
+        isAdmin={hasPermission('settings:system')}
         onShare={(result: DashboardShareResult) => {
           refetch();
           toast({
@@ -1208,6 +1214,7 @@ export function DashboardView() {
       />
 
       {/* Schedule report (NAN-1793) — cron this dashboard into an HTML artifact */}
+      {canScheduleReport && (
       <ScheduleReportDialog
         open={scheduleOpen}
         onOpenChange={setScheduleOpen}
@@ -1218,6 +1225,7 @@ export function DashboardView() {
           defaultName: `${dashboard.name} report`,
         }}
       />
+      )}
     </div>
   );
 }

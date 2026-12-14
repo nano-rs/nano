@@ -5,11 +5,29 @@
  * Handles health check reports, listing, and manual trigger
  */
 
+export type SourceCadence = 'steady' | 'low_volume' | 'intermittent' | 'learning';
+
+export interface SourceVolumeBaseline {
+  baseline_days: number;
+  active_days: number;
+  median_daily: number;
+  mad_daily: number;
+  min_active_daily: number;
+  max_daily: number;
+  max_normal_quiet_days: number;
+  current_quiet_days: number;
+  cadence: SourceCadence;
+  anomalous_drop: boolean;
+  unexpectedly_silent: boolean;
+  assessment: string;
+}
+
 export interface SourceVolumeMetric {
   source_type: string;
   count_24h: number;
   count_prior_24h: number;
   change_pct: number;
+  baseline?: SourceVolumeBaseline;
 }
 
 export interface FailedDictionary {
@@ -149,6 +167,7 @@ export interface NoisyRule {
   rule_name: string;
   matches_24h: number;
   severity: string;
+  mode?: string;
 }
 
 export interface AlertsBySeverity {
@@ -230,7 +249,7 @@ export interface DiskForecast {
 }
 
 export interface DiskVolumeHealth {
-  component: 'clickhouse' | 'postgres' | 'vector_buffer';
+  component: 'clickhouse' | 'nanostore' | 'postgres' | 'vector_buffer';
   host?: string;
   name: string;
   path?: string;

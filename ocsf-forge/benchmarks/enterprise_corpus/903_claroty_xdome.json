@@ -1,0 +1,26 @@
+{
+  "id": "claroty_xdome",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Claroty Xdome",
+  "description": "Google SecOps [CLAROTY_XDOME] (SYSLOG , JSON , KV, CEF) — Claroty xDome IoT/IoMT/OT syslog CEF clinical and industrial security alerts",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 20 10:05:14 claroty-xdome01.corp.internal CEF:0|Claroty|xDome|2.14|ALERT-1042|Suspicious DICOM Outbound Traffic|8|rt=2026-11-20T10:05:14Z src=10.62.1.18 shost=mri-scanner-03 dst=198.51.100.155 dpt=104 proto=TCP cat=Exfiltration cs1=Medical Imaging cs1Label=DeviceCategory cs2=Hospital-North cs2Label=SiteName act=Alert msg=MRI scanner initiated unexpected external DICOM session",
+    "<134>Nov 20 10:13:29 claroty-xdome01.corp.internal CEF:0|Claroty|xDome|2.14|ALERT-1048|Infusion Pump SMBv1 Exploit Probe|9|rt=2026-11-20T10:13:29Z src=10.62.4.31 shost=pump-icu-04 dst=10.62.4.12 dpt=445 proto=TCP cat=Lateral Movement cs1=Infusion Pump cs1Label=DeviceCategory cs2=Hospital-North cs2Label=SiteName act=Alert msg=Legacy SMBv1 negotiation detected from clinical VLAN device",
+    "<134>Nov 20 10:22:05 claroty-xdome01.corp.internal CEF:0|Claroty|xDome|2.14|ALERT-1051|Default Credentials Used on IP Camera|7|rt=2026-11-20T10:22:05Z src=10.63.1.15 shost=admin-scan-01 dst=10.63.1.44 dpt=80 proto=TCP cat=Authentication cs1=IP Camera cs1Label=DeviceCategory cs2=HQ-Campus cs2Label=SiteName act=Alert msg=Successful HTTP authentication using factory default camera password",
+    "<134>Nov 20 10:30:41 claroty-xdome01.corp.internal CEF:0|Claroty|xDome|2.14|ALERT-1055|Unauthorized Modbus Write Command|9|rt=2026-11-20T10:30:41Z src=10.60.2.44 shost=eng-ws-01 dst=10.61.2.12 dpt=502 proto=TCP cat=OT Integrity cs1=PLC cs1Label=DeviceCategory cs2=Plant-Chicago cs2Label=SiteName act=Alert msg=Write Multiple Registers issued to critical cooling PLC",
+    "<134>Nov 20 10:39:18 claroty-xdome01.corp.internal CEF:0|Claroty|xDome|2.14|ALERT-1060|Patient Monitor Cleartext HL7 Traffic|6|rt=2026-11-20T10:39:18Z src=10.62.2.21 shost=philips-mon-21 dst=10.62.2.10 dpt=2575 proto=TCP cat=Compliance cs1=Patient Monitor cs1Label=DeviceCategory cs2=Hospital-South cs2Label=SiteName act=Alert msg=Unencrypted HL7 v2 PHI telemetry observed outside clinical segment",
+    "<134>Nov 20 10:47:55 claroty-xdome01.corp.internal CEF:0|Claroty|xDome|2.14|ALERT-1064|Smart HVAC Controller DNS Tunneling|8|rt=2026-11-20T10:47:55Z src=10.64.2.19 shost=hvac-bms-19 dst=10.10.1.53 dpt=53 proto=UDP cat=C2 Communication cs1=BMS Controller cs1Label=DeviceCategory cs2=HQ-Campus cs2Label=SiteName act=Alert msg=High-entropy DNS queries from building automation controller",
+    "<134>Nov 20 10:56:32 claroty-xdome01.corp.internal CEF:0|Claroty|xDome|2.14|ALERT-1071|CT Scanner Unauthorized RDP Access|8|rt=2026-11-20T10:56:32Z src=10.22.5.88 shost=wks-ext-88 dst=10.62.1.24 dpt=3389 proto=TCP cat=Remote Access cs1=Medical Imaging cs1Label=DeviceCategory cs2=Hospital-North cs2Label=SiteName act=Alert msg=Unapproved vendor RDP session to radiology CT workstation"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "symantec_dlp_xml",
+  "category": "gsec_xml_syslog_xml",
+  "vendor": "Symantec DLP",
+  "description": "Google SecOps [SYMANTEC_DLP] (XML) — Symantec DLP Enforce Server Incident XML notifications",
+  "expected_format": "xml",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<Incident xmlns=\"http://www.vontu.com/enforce/incident\"><IncidentId>440191</IncidentId><CreationDate>2026-11-28T14:22:01Z</CreationDate><Severity>High</Severity><Status>New</Status><PolicyName>SSN and Financial Records</PolicyName><MatchCount>27</MatchCount><Channel>Network Monitor - SMTP</Channel><Protocol>SMTP</Protocol><Action>Blocked</Action><Sender>bob@example.com</Sender><SourceIP>10.20.2.21</SourceIP><Recipient>external.partner@example.net</Recipient><DestinationIP>198.51.100.90</DestinationIP><Subject>Q4 Payroll Export</Subject><AttachmentName>payroll_q4_2026.xlsx</AttachmentName></Incident>",
+    "<Incident xmlns=\"http://www.vontu.com/enforce/incident\"><IncidentId>440192</IncidentId><CreationDate>2026-11-28T14:22:08Z</CreationDate><Severity>Critical</Severity><Status>New</Status><PolicyName>PCI-DSS PAN Exfiltration</PolicyName><MatchCount>142</MatchCount><Channel>Network Prevent - Web</Channel><Protocol>HTTPS</Protocol><Action>Blocked</Action><Sender>eve@example.com</Sender><SourceIP>10.20.8.41</SourceIP><Recipient>https://drop.example.net/upload</Recipient><DestinationIP>203.0.113.88</DestinationIP><Subject>HTTP POST Upload</Subject><AttachmentName>cards_dump.csv</AttachmentName></Incident>",
+    "<Incident xmlns=\"http://www.vontu.com/enforce/incident\"><IncidentId>440193</IncidentId><CreationDate>2026-11-28T14:22:15Z</CreationDate><Severity>Medium</Severity><Status>New</Status><PolicyName>Confidential Source Code</PolicyName><MatchCount>9</MatchCount><Channel>Endpoint Prevent - USB</Channel><Protocol>USB</Protocol><Action>Blocked</Action><Sender>CORP\\dave</Sender><SourceIP>10.20.2.25</SourceIP><Recipient>Removable Drive E:</Recipient><DestinationIP>10.20.2.25</DestinationIP><Subject>Copy to Removable Media</Subject><AttachmentName>auth_service.rs</AttachmentName></Incident>",
+    "<Incident xmlns=\"http://www.vontu.com/enforce/incident\"><IncidentId>440194</IncidentId><CreationDate>2026-11-28T14:22:22Z</CreationDate><Severity>High</Severity><Status>New</Status><PolicyName>HIPAA Clinical Records</PolicyName><MatchCount>51</MatchCount><Channel>Cloud Detector - O365</Channel><Protocol>HTTPS</Protocol><Action>Quarantined</Action><Sender>carol@example.com</Sender><SourceIP>10.20.1.18</SourceIP><Recipient>public-link@example.org</Recipient><DestinationIP>198.51.100.55</DestinationIP><Subject>SharePoint External Share</Subject><AttachmentName>clinical_study.pdf</AttachmentName></Incident>",
+    "<Incident xmlns=\"http://www.vontu.com/enforce/incident\"><IncidentId>440195</IncidentId><CreationDate>2026-11-28T14:22:29Z</CreationDate><Severity>Low</Severity><Status>New</Status><PolicyName>Internal Legal NDA</PolicyName><MatchCount>3</MatchCount><Channel>Network Monitor - SMTP</Channel><Protocol>SMTP</Protocol><Action>Logged</Action><Sender>alice@example.com</Sender><SourceIP>10.20.1.15</SourceIP><Recipient>counsel@example.net</Recipient><DestinationIP>198.51.100.70</DestinationIP><Subject>Vendor Contract Redline</Subject><AttachmentName>msa_2026.docx</AttachmentName></Incident>",
+    "<Incident xmlns=\"http://www.vontu.com/enforce/incident\"><IncidentId>440196</IncidentId><CreationDate>2026-11-28T14:22:35Z</CreationDate><Severity>High</Severity><Status>Escalated</Status><PolicyName>Credentials and Private Keys</PolicyName><MatchCount>4</MatchCount><Channel>Endpoint Discover</Channel><Protocol>SMB</Protocol><Action>Alert</Action><Sender>CORP\\frank</Sender><SourceIP>10.20.4.12</SourceIP><Recipient>\\\\FS01\\Public\\Temp</Recipient><DestinationIP>10.20.9.20</DestinationIP><Subject>Unencrypted Key Store Detected</Subject><AttachmentName>deploy_config.yaml</AttachmentName></Incident>",
+    "<Incident xmlns=\"http://www.vontu.com/enforce/incident\"><IncidentId>440197</IncidentId><CreationDate>2026-11-28T14:22:42Z</CreationDate><Severity>Medium</Severity><Status>New</Status><PolicyName>M&amp;A Board Materials</PolicyName><MatchCount>12</MatchCount><Channel>Endpoint Prevent - Print</Channel><Protocol>PRINT</Protocol><Action>Blocked</Action><Sender>CORP\\grace</Sender><SourceIP>10.20.1.32</SourceIP><Recipient>HQ-Floor4-MFP</Recipient><DestinationIP>10.20.1.250</DestinationIP><Subject>Print Job Blocked</Subject><AttachmentName>project_apollo_deck.pptx</AttachmentName></Incident>"
+  ]
+}

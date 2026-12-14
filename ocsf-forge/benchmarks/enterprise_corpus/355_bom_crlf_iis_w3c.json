@@ -1,0 +1,26 @@
+{
+  "id": "bom_crlf_iis_w3c",
+  "category": "wire_format_edge_cases",
+  "vendor": "BOM Crlf IIS",
+  "description": "Enterprise wire format edge cases telemetry (TSV/CSV/Pipe/ELFF) for BOM Crlf IIS [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "﻿#Software: Microsoft Internet Information Services 10.0",
+    "#Version: 1.0",
+    "#Date: 2026-11-28 14:22:00",
+    "#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip cs(User-Agent) cs(Referer) sc-status sc-substatus sc-win32-status time-taken",
+    "2026-11-28 14:22:01 198.51.100.15 GET /portal/api/orders id=4421&format=json 443 CORP\\alice 203.0.113.15 Mozilla/5.0+(Windows+NT+10.0) https://portal.example.com/ 200 0 0 24",
+    "2026-11-28 14:22:05 198.51.100.15 POST /owa/auth.owa - 443 - 203.0.113.77 python-requests/2.32.3 - 401 2 5 51",
+    "2026-11-28 14:22:10 2001:db8:20::15 GET /api/v2/profile - 443 CORP\\bob 2001:db8:10::22 Mozilla/5.0+(Macintosh) https://portal.example.com/home 200 0 0 11",
+    "2026-11-28 14:22:15 198.51.100.15 POST /autodiscover/autodiscover.json @evil.example.net/powershell 443 - 192.0.2.88 curl/8.7.1 - 403 0 0 4",
+    "2026-11-28 14:22:20 198.51.100.15 PUT /uploads/report.aspx - 443 CORP\\eve 10.20.5.33 Mozilla/5.0 - 500 0 64 132",
+    "2026-11-28 14:22:25 2001:db8:20::15 DELETE /api/v2/sessions/884 - 443 CORP\\charlie 2001:db8:10::30 Edge/130.0 https://portal.example.com/logout 204 0 0 17"
+  ]
+}

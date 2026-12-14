@@ -47,16 +47,16 @@ pub(crate) enum Role {
 /// What a finished leader publishes to its followers: its result, or a
 /// failure the query itself determines (see [`InFlight::run`]).
 type Published<V, E> = Option<Result<V, E>>;
-type Runs<V, E> = Mutex<HashMap<String, watch::Receiver<Published<V, E>>>>;
+type Runs<V, E, M> = Mutex<HashMap<String, (watch::Receiver<Published<V, E>>, M)>>;
 
 /// Registry of runs in flight, keyed by search identity. Entries live only
 /// while their leader runs, so its size is bounded by concurrent requests;
 /// a follower holds one channel receiver, never a slot in a list.
-pub(crate) struct InFlight<V, E> {
-    runs: Runs<V, E>,
+pub(crate) struct InFlight<V, E, M = ()> {
+    runs: Runs<V, E, M>,
 }
 
-impl<V, E> Default for InFlight<V, E> {
+impl<V, E, M> Default for InFlight<V, E, M> {
     fn default() -> Self {
         Self { runs: Mutex::new(HashMap::new()) }
     }
@@ -65,26 +65,103 @@ impl<V, E> Default for InFlight<V, E> {
 /// Removes the leader's entry when its run ends or its future is dropped
 /// (cancel, escalation, panic). Declared after the sender, so it drops
 /// first: woken followers never find the dead entry.
-struct LeaderGuard<'a, V, E> {
-    runs: &'a Runs<V, E>,
+struct LeaderGuard<'a, V, E, M> {
+    runs: &'a Runs<V, E, M>,
     key: &'a str,
     mine: watch::Receiver<Published<V, E>>,
 }
 
-impl<V, E> Drop for LeaderGuard<'_, V, E> {
+impl<V, E, M> Drop for LeaderGuard<'_, V, E, M> {
     fn drop(&mut self) {
         let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if runs.get(self.key).is_some_and(|current| current.same_channel(&self.mine)) {
+        if runs.get(self.key).is_some_and(|(current, _)| current.same_channel(&self.mine)) {
             runs.remove(self.key);
         }
     }
 }
 
-impl<V: Clone, E> InFlight<V, E> {
+impl<V: Clone, E, M: Clone> InFlight<V, E, M> {
     /// Number of runs in flight (tests).
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
+    }
+
+    /// Run `lead(meta)` as this key's leader, or follow the identical run in flight while
+    /// attaching to the active leader's metadata `M` (e.g. live progress tracker + single-submit
+    /// escalation slot — `Opus M4`).
+    pub(crate) async fn run_with_meta<MInit, OnFollow, F, Fut>(
+        &self,
+        key: &str,
+        mut init_meta: MInit,
+        mut on_follow: OnFollow,
+        mut lead: F,
+        shared_failure: fn(&E) -> Option<E>,
+    ) -> (Result<V, E>, Role, M)
+    where
+        MInit: FnMut() -> M,
+        OnFollow: FnMut(&M),
+        F: FnMut(M) -> Fut,
+        Fut: Future<Output = Result<V, E>>,
+    {
+        loop {
+            let follow = {
+                let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                match runs.get(key) {
+                    Some((running, meta)) => Ok((running.clone(), meta.clone())),
+                    None => {
+                        let (tx, rx) = watch::channel(None);
+                        let meta = init_meta();
+                        runs.insert(key.to_owned(), (rx.clone(), meta.clone()));
+                        Err((tx, rx, meta))
+                    }
+                }
+            };
+            match follow {
+                Ok((mut running, meta)) => {
+                    on_follow(&meta);
+                    loop {
+                        let published = match &*running.borrow_and_update() {
+                            Some(Ok(value)) => Some(Ok(value.clone())),
+                            Some(Err(error)) => shared_failure(error).map(Err),
+                            None => None,
+                        };
+                        if let Some(result) = published {
+                            counter!("nanosiem_search_inflight_total", "role" => "follower").increment(1);
+                            return (result, Role::Follower, meta);
+                        }
+                        if running.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    // The leader ended without a shareable outcome (cancelled
+                    // or a caller-specific failure): take over.
+                    counter!("nanosiem_search_inflight_takeovers_total").increment(1);
+                }
+                Err((tx, mine, meta)) => {
+                    let guard = LeaderGuard { runs: &self.runs, key, mine };
+                    counter!("nanosiem_search_inflight_total", "role" => "leader").increment(1);
+                    let result = lead(meta.clone()).await;
+                    // Remove our key from `self.runs` and drop our internal `mine` receiver FIRST
+                    // so no new followers can attach and `tx.receiver_count()` equals the exact
+                    // number of active followers waiting on `tx` (0 in the common single-caller
+                    // case, eliminating an entire full-response clone!).
+                    // `tx` stays alive until this function returns, so any already-attached
+                    // follower stays parked until `tx.send(...)` (or `tx` drop on unshareable err).
+                    drop(guard);
+                    if tx.receiver_count() > 0 {
+                        let published = match &result {
+                            Ok(value) => Some(Ok(value.clone())),
+                            Err(error) => shared_failure(error).map(Err),
+                        };
+                        if published.is_some() {
+                            let _ = tx.send(published);
+                        }
+                    }
+                    return (result, Role::Leader, meta);
+                }
+            }
+        }
     }
 
     /// Run `lead()` as this key's leader, or follow the identical run in
@@ -96,57 +173,14 @@ impl<V: Clone, E> InFlight<V, E> {
     /// leader hand the run to ONE follower, which calls `lead` again.
     pub(crate) async fn run<F, Fut>(&self, key: &str, mut lead: F, shared_failure: fn(&E) -> Option<E>) -> (Result<V, E>, Role)
     where
+        M: Default,
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<V, E>>,
     {
-        loop {
-            let follow = {
-                let mut runs = self.runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                match runs.get(key) {
-                    Some(running) => Ok(running.clone()),
-                    None => {
-                        let (tx, rx) = watch::channel(None);
-                        runs.insert(key.to_owned(), rx.clone());
-                        Err((tx, rx))
-                    }
-                }
-            };
-            match follow {
-                Ok(mut running) => {
-                    loop {
-                        let published = match &*running.borrow_and_update() {
-                            Some(Ok(value)) => Some(Ok(value.clone())),
-                            Some(Err(error)) => shared_failure(error).map(Err),
-                            None => None,
-                        };
-                        if let Some(result) = published {
-                            counter!("nanosiem_search_inflight_total", "role" => "follower").increment(1);
-                            return (result, Role::Follower);
-                        }
-                        if running.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                    // The leader ended without a shareable outcome (cancelled
-                    // or a caller-specific failure): take over.
-                    counter!("nanosiem_search_inflight_takeovers_total").increment(1);
-                }
-                Err((tx, mine)) => {
-                    let guard = LeaderGuard { runs: &self.runs, key, mine };
-                    counter!("nanosiem_search_inflight_total", "role" => "leader").increment(1);
-                    let result = lead().await;
-                    let published = match &result {
-                        Ok(value) => Some(Ok(value.clone())),
-                        Err(error) => shared_failure(error).map(Err),
-                    };
-                    if published.is_some() {
-                        let _ = tx.send(published);
-                    }
-                    drop(guard);
-                    return (result, Role::Leader);
-                }
-            }
-        }
+        let (res, role, _) = self
+            .run_with_meta(key, M::default, |_| {}, |_| lead(), shared_failure)
+            .await;
+        (res, role)
     }
 }
 
@@ -179,17 +213,32 @@ pub(crate) fn query_determined_failure(error: &nanosiem_core::SearchError) -> Op
 ///   member: lookups, IOC feeds, `| ai`;
 /// - not a query naming a source the caller cannot see: that attempt is
 ///   audited from the caller's own run (NAN-3222), so it always leads.
+#[cfg(test)]
 pub(crate) fn share_eligible(query: &str, deny_set: &std::collections::BTreeSet<String>) -> bool {
-    if crate::cache::reads_state_outside_the_events(query) {
+    let has_time_mods = nanosiem_core::query::has_outer_time_modifiers(query);
+    if has_time_mods {
+        return false;
+    }
+    let parsed = nanosiem_core::query::parse_query(query).ok();
+    share_eligible_parsed(parsed.as_ref(), has_time_mods, deny_set)
+}
+
+/// Like [`share_eligible`] using a pre-parsed nPL AST and pre-scanned time-modifier flag (`CP-12`).
+pub(crate) fn share_eligible_parsed(
+    parsed: Option<&nanosiem_core::query::Query>,
+    has_outer_time_modifiers: bool,
+    deny_set: &std::collections::BTreeSet<String>,
+) -> bool {
+    if crate::cache::reads_state_outside_the_events_parsed(parsed) {
         return false;
     }
     // NAN-4928 review P2: relative `earliest=`/`latest=` resolve against each
     // request's own clock at execution, so the request bounds in the key do
     // not describe the window; such a query never shares a run.
-    if nanosiem_core::query::has_outer_time_modifiers(query) {
+    if has_outer_time_modifiers {
         return false;
     }
-    !names_denied_source(query, deny_set)
+    !names_denied_source_parsed(parsed, deny_set)
 }
 
 /// Whether `query` explicitly names a source the caller cannot see (or does
@@ -200,15 +249,29 @@ pub(crate) fn names_denied_source(query: &str, deny_set: &std::collections::BTre
     if deny_set.is_empty() {
         return false;
     }
-    match nanosiem_core::query::parse_query(query) {
-        Ok(parsed) => !nanosiem_core::search::denied_source_audit::denied_sources_named(&parsed, deny_set).is_empty(),
-        Err(_) => true,
+    names_denied_source_parsed(nanosiem_core::query::parse_query(query).ok().as_ref(), deny_set)
+}
+
+/// Like [`names_denied_source`] using a pre-parsed nPL AST (`CP-12`).
+pub(crate) fn names_denied_source_parsed(
+    parsed: Option<&nanosiem_core::query::Query>,
+    deny_set: &std::collections::BTreeSet<String>,
+) -> bool {
+    if deny_set.is_empty() {
+        return false;
+    }
+    match parsed {
+        Some(ast) => !nanosiem_core::search::denied_source_audit::denied_sources_named(ast, deny_set).is_empty(),
+        None => true,
     }
 }
 
-/// The process-wide registry the search handler shares runs through.
-pub(crate) fn searches() -> &'static InFlight<nanosiem_core::SearchResponse, nanosiem_core::SearchError> {
-    static SEARCHES: std::sync::OnceLock<InFlight<nanosiem_core::SearchResponse, nanosiem_core::SearchError>> = std::sync::OnceLock::new();
+/// The process-wide registry the search handler shares runs through (wrapped in `Arc` so
+/// followers share zero-copy references instead of deep-cloning full `SearchResponse`s).
+pub(crate) fn searches() -> &'static InFlight<std::sync::Arc<nanosiem_core::SearchResponse>, nanosiem_core::SearchError> {
+    static SEARCHES: std::sync::OnceLock<
+        InFlight<std::sync::Arc<nanosiem_core::SearchResponse>, nanosiem_core::SearchError>,
+    > = std::sync::OnceLock::new();
     SEARCHES.get_or_init(InFlight::default)
 }
 

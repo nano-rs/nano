@@ -109,3 +109,14 @@ fn no_columns_means_no_query() {
     assert!(distinct_hash_candidates_sql(&empty, "t", "1=1", 1).is_none());
     assert!(distinct_domain_candidates_sql(&empty, "t", "1=1", &InternalDomains::builtin(), 1).is_none());
 }
+
+#[test]
+fn ocsf_ip_columns_exclude_the_reporting_device_ip() {
+    // NAN-6140: device.ip is the reporting host's own address (one host), so it
+    // must never become an IP prevalence key or every process row is "rare".
+    let cols = ArtifactColumns::resolve(&OcsfProfile::new());
+    let ips = sqls(&cols.ips);
+    assert_eq!(ips, vec!["\"dst_endpoint.ip\"", "\"src_endpoint.ip\""], "{ips:?}");
+    let key = cols.lookup_key_sql(ArtifactKind::Ip).expect("ip key");
+    assert!(!key.contains("device.ip"), "{key}");
+}

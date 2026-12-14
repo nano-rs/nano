@@ -1,0 +1,23 @@
+{
+  "id": "citrix_netscaler_appfw_cef",
+  "category": "proxies_waf_sase",
+  "vendor": "Citrix Netscaler Appfw",
+  "description": "Enterprise proxies waf sase telemetry (CEF) for Citrix Netscaler Appfw [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ns-adc-01 CEF:0|Citrix|NetScaler|NS14.1|APPFW|APPFW_SQL|8|src=203.0.113.77 spt=51422 dst=198.51.100.10 dpt=443 method=POST request=https://app.example.com/api/v1/login msg=SQL special character found in form field username act=blocked cn1=10041 cn1Label=SessionID cs1=prod_appfw_prof cs1Label=ProfileName rt=Nov 28 2026 14:22:01",
+    "<134>Nov 28 14:22:05 ns-adc-01 CEF:0|Citrix|NetScaler|NS14.1|APPFW|APPFW_XSS|7|src=192.0.2.88 spt=48811 dst=198.51.100.10 dpt=443 method=GET request=https://portal.example.com/search?q=script msg=Cross-site scripting check violated act=blocked cn1=10042 cn1Label=SessionID cs1=prod_appfw_prof cs1Label=ProfileName rt=Nov 28 2026 14:22:05",
+    "<134>Nov 28 14:22:10 ns-adc-01 CEF:0|Citrix|NetScaler|NS14.1|APPFW|APPFW_STARTURL|6|src=203.0.113.91 spt=49210 dst=198.51.100.12 dpt=443 method=GET request=https://docs.example.com/admin/backup.sql msg=Disallowed Start URL requested act=blocked cn1=10043 cn1Label=SessionID cs1=docs_appfw_prof cs1Label=ProfileName rt=Nov 28 2026 14:22:10",
+    "<134>Nov 28 14:22:15 ns-adc-01 CEF:0|Citrix|NetScaler|NS14.1|APPFW|APPFW_CMD_INJ|10|src=203.0.113.120 spt=53901 dst=198.51.100.10 dpt=443 method=POST request=https://app.example.com/api/v1/ping msg=Command injection keyword detected in body act=blocked cn1=10044 cn1Label=SessionID cs1=prod_appfw_prof cs1Label=ProfileName rt=Nov 28 2026 14:22:15",
+    "<134>Nov 28 14:22:20 ns-adc-02 CEF:0|Citrix|NetScaler|NS14.1|APPFW|APPFW_COOKIE|5|src=192.0.2.99 spt=60112 dst=198.51.100.10 dpt=443 method=GET request=https://app.example.com/account msg=Cookie consistency check failed act=not blocked cn1=10045 cn1Label=SessionID cs1=prod_appfw_prof cs1Label=ProfileName rt=Nov 28 2026 14:22:20",
+    "<134>Nov 28 14:22:25 ns-adc-02 CEF:0|Citrix|NetScaler|NS14.1|APPFW|APPFW_SIGNATURE_MATCH|9|src=203.0.113.140 spt=52110 dst=198.51.100.12 dpt=443 method=GET request=https://portal.example.com/api/v1/health msg=Apache Log4j JNDI Lookup signature matched act=blocked cn1=10046 cn1Label=SessionID cs1=portal_appfw_prof cs1Label=ProfileName rt=Nov 28 2026 14:22:25",
+    "<134>Nov 28 14:22:30 ns-adc-01 CEF:0|Citrix|NetScaler|NS14.1|APPFW|APPFW_CSRF_TAG|6|src=10.20.1.15 spt=55120 dst=198.51.100.10 dpt=443 method=POST request=https://app.example.com/settings/email msg=Missing CSRF form tag act=not blocked cn1=10047 cn1Label=SessionID cs1=prod_appfw_prof cs1Label=ProfileName rt=Nov 28 2026 14:22:30"
+  ]
+}

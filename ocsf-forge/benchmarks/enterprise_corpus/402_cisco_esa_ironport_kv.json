@@ -1,0 +1,23 @@
+{
+  "id": "cisco_esa_ironport_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Cisco Email Security",
+  "description": "Google SecOps [CISCO_EMAIL_SECURITY] (SYSLOG + KV) — Cisco Email Security Appliance IronPort mail gateway syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 esa-01.corp.example.com IronPort_Mail: timestamp=\"2026-11-28T14:22:01Z\" mid=\"882101\" icid=\"44101\" src_ip=\"198.51.100.25\" mail_from=\"billing@example.net\" rcpt_to=\"alice@example.com\" subject=\"Q4 Invoice Attached\" attachment=\"invoice_2026.pdf\" verdict=\"CLEAN\" action=\"DELIVERED\" policy=\"Inbound-Default\"",
+    "<132>Nov 28 14:22:07 esa-01.corp.example.com IronPort_Mail: timestamp=\"2026-11-28T14:22:07Z\" mid=\"882102\" icid=\"44102\" src_ip=\"203.0.113.77\" mail_from=\"ceo-urgent@example.org\" rcpt_to=\"bob@example.com\" subject=\"Wire Transfer Needed Today\" attachment=\"none\" verdict=\"PHISHING\" action=\"QUARANTINED\" policy=\"Anti-Phish-Strict\"",
+    "<130>Nov 28 14:22:13 esa-01.corp.example.com IronPort_Mail: timestamp=\"2026-11-28T14:22:13Z\" mid=\"882103\" icid=\"44103\" src_ip=\"192.0.2.88\" mail_from=\"shipping@example.net\" rcpt_to=\"carol@example.com\" subject=\"Parcel Delivery Notice\" attachment=\"tracking_doc.docm\" verdict=\"MALWARE\" action=\"DROPPED\" policy=\"AMP-Malware-Block\"",
+    "<134>Nov 28 14:22:19 esa-02.corp.example.com IronPort_Mail: timestamp=\"2026-11-28T14:22:19Z\" mid=\"882104\" icid=\"44104\" src_ip=\"10.20.3.20\" mail_from=\"alice@example.com\" rcpt_to=\"partner@example.net\" subject=\"Signed Contract\" attachment=\"msa_signed.pdf\" verdict=\"CLEAN\" action=\"DELIVERED\" policy=\"Outbound-TLS\"",
+    "<132>Nov 28 14:22:25 esa-02.corp.example.com IronPort_Mail: timestamp=\"2026-11-28T14:22:25Z\" mid=\"882105\" icid=\"44105\" src_ip=\"203.0.113.199\" mail_from=\"promo@example.net\" rcpt_to=\"dave@example.com\" subject=\"Exclusive Crypto Offer\" attachment=\"none\" verdict=\"SPAM\" action=\"REJECTED\" policy=\"Anti-Spam-Default\"",
+    "<132>Nov 28 14:22:31 esa-01.corp.example.com IronPort_Mail: timestamp=\"2026-11-28T14:22:31Z\" mid=\"882106\" icid=\"44106\" src_ip=\"10.20.8.41\" mail_from=\"eve@example.com\" rcpt_to=\"personal@example.org\" subject=\"Backup Export\" attachment=\"customers_full.csv\" verdict=\"DLP_VIOLATION\" action=\"QUARANTINED\" policy=\"Outbound-DLP-PII\"",
+    "<134>Nov 28 14:22:38 esa-02.corp.example.com IronPort_Mail: timestamp=\"2026-11-28T14:22:38Z\" mid=\"882107\" icid=\"44107\" src_ip=\"198.51.100.40\" mail_from=\"alerts@example.com\" rcpt_to=\"soc@example.com\" subject=\"Daily Digest\" attachment=\"none\" verdict=\"CLEAN\" action=\"DELIVERED\" policy=\"Internal-Relay\""
+  ]
+}

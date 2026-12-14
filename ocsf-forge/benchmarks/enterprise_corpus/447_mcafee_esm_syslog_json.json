@@ -1,0 +1,23 @@
+{
+  "id": "mcafee_esm_syslog_json",
+  "category": "gsec_syslog_json",
+  "vendor": "McAfee Enterprise Security Manager",
+  "description": "Google SecOps [MCAFEE_ESM] (SYSLOG + JSON) — McAfee / Trellix Enterprise Security Manager SIEM correlation alarm syslog+JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 esm-01.corp.example.com McAfeeESM: {\"alarmId\":\"ESM-90011\",\"alarmName\":\"Brute Force Login Followed by Success\",\"severity\":85,\"triggeredDate\":\"2026-11-28T14:22:01Z\",\"srcIp\":\"203.0.113.77\",\"dstIp\":\"10.20.0.10\",\"dstPort\":3389,\"user\":\"alice\",\"ruleMessage\":\"15 failed logons followed by successful RDP logon\",\"action\":\"Alert\",\"dataSource\":\"DC01-WinEvent\"}",
+    "<130>Nov 28 14:22:07 esm-01.corp.example.com McAfeeESM: {\"alarmId\":\"ESM-90012\",\"alarmName\":\"Malware Beacon Correlated With DLP\",\"severity\":95,\"triggeredDate\":\"2026-11-28T14:22:07Z\",\"srcIp\":\"10.20.8.41\",\"dstIp\":\"203.0.113.199\",\"dstPort\":443,\"user\":\"eve\",\"ruleMessage\":\"Host triggered both EDR alert and external upload\",\"action\":\"Escalate\",\"dataSource\":\"CorrelationEngine\"}",
+    "<132>Nov 28 14:22:13 esm-01.corp.example.com McAfeeESM: {\"alarmId\":\"ESM-90013\",\"alarmName\":\"Privilege Escalation to Domain Admin\",\"severity\":90,\"triggeredDate\":\"2026-11-28T14:22:13Z\",\"srcIp\":\"10.20.0.40\",\"dstIp\":\"10.20.0.10\",\"dstPort\":389,\"user\":\"adm_dave\",\"ruleMessage\":\"User added to Domain Admins outside change window\",\"action\":\"Alert\",\"dataSource\":\"DC01-WinEvent\"}",
+    "<132>Nov 28 14:22:19 esm-01.corp.example.com McAfeeESM: {\"alarmId\":\"ESM-90014\",\"alarmName\":\"SQL Injection Attack Detected\",\"severity\":80,\"triggeredDate\":\"2026-11-28T14:22:19Z\",\"srcIp\":\"192.0.2.88\",\"dstIp\":\"10.20.2.10\",\"dstPort\":443,\"user\":\"anonymous\",\"ruleMessage\":\"WAF blocked 25 SQLi probes from single IP\",\"action\":\"Block\",\"dataSource\":\"EdgeWAF-01\"}",
+    "<130>Nov 28 14:22:25 esm-01.corp.example.com McAfeeESM: {\"alarmId\":\"ESM-90015\",\"alarmName\":\"Audit Log Cleared on Domain Controller\",\"severity\":98,\"triggeredDate\":\"2026-11-28T14:22:25Z\",\"srcIp\":\"10.20.8.41\",\"dstIp\":\"10.20.0.10\",\"dstPort\":445,\"user\":\"eve\",\"ruleMessage\":\"Windows Event ID 1102 Security log cleared\",\"action\":\"Escalate\",\"dataSource\":\"DC01-WinEvent\"}",
+    "<132>Nov 28 14:22:31 esm-01.corp.example.com McAfeeESM: {\"alarmId\":\"ESM-90016\",\"alarmName\":\"Impossible Travel VPN Login\",\"severity\":75,\"triggeredDate\":\"2026-11-28T14:22:31Z\",\"srcIp\":\"198.51.100.99\",\"dstIp\":\"10.10.0.6\",\"dstPort\":443,\"user\":\"bob\",\"ruleMessage\":\"VPN authentications from two continents within 10 minutes\",\"action\":\"Alert\",\"dataSource\":\"VPN-Gateway\"}",
+    "<132>Nov 28 14:22:38 esm-01.corp.example.com McAfeeESM: {\"alarmId\":\"ESM-90017\",\"alarmName\":\"Internal Port Sweep Detected\",\"severity\":70,\"triggeredDate\":\"2026-11-28T14:22:38Z\",\"srcIp\":\"10.20.4.88\",\"dstIp\":\"10.20.9.10\",\"dstPort\":1433,\"user\":\"unknown\",\"ruleMessage\":\"Host probed 50 unique ports in 60 seconds\",\"action\":\"Alert\",\"dataSource\":\"CoreFirewall\"}"
+  ]
+}

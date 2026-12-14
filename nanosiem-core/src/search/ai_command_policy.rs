@@ -142,6 +142,17 @@ fn effect(command: &Command) -> Effect {
         }
         Command::Ai { .. } => restricted("ai", "it sends rows to the AI provider"),
         Command::Output { .. } => restricted("output", "it writes results to a destination"),
+        Command::Lookup { table_name, .. } => {
+            // Carbon-29 P0-1: reject external URLs in `| lookup` so AI agents cannot smuggle
+            // outbound HTTP exfiltration through NanoStore's lookup provider.
+            if table_name.contains("://")
+                && crate::inputlookup::internal_lookup_table(table_name).is_none()
+            {
+                restricted("inputlookup", "it fetches an external URL via lookup")
+            } else {
+                Effect::ReadOnly
+            }
+        }
         Command::Stats { .. }
         | Command::Chart { .. }
         | Command::StreamStats { .. }
@@ -152,7 +163,6 @@ fn effect(command: &Command) -> Effect {
         | Command::Timechart { .. }
         | Command::Table { .. }
         | Command::Rename { .. }
-        | Command::Lookup { .. }
         | Command::Eval { .. }
         | Command::Dedup { .. }
         | Command::Bin { .. }
@@ -257,6 +267,20 @@ fn walk_expr(expr: &SearchExpr, extra_allowed: &[String]) -> Result<(), AiComman
         }
         SearchExpr::Not(inner) | SearchExpr::Group(inner) => walk_expr(inner, extra_allowed),
         SearchExpr::InSubsearch { subsearch, .. } => walk_query(subsearch, extra_allowed),
+        SearchExpr::IocMatch { lookup: Some(lkp), .. } => {
+            // Carbon-29 P0-1: reject external URLs in `ioc in lookup("https://...")` /
+            // `ioc in [inputlookup "https://..."]` for AI-origin queries.
+            if lkp.table.contains("://")
+                && crate::inputlookup::internal_lookup_table(&lkp.table).is_none()
+                && !extra_allowed.iter().any(|s| s == "inputlookup")
+            {
+                return Err(AiCommandRefusal {
+                    command: "inputlookup",
+                    reason: "it fetches an external URL via ioc lookup",
+                });
+            }
+            Ok(())
+        }
         SearchExpr::Keyword(_)
         | SearchExpr::FieldFilter { .. }
         | SearchExpr::FunctionFilter { .. }
@@ -265,7 +289,7 @@ fn walk_expr(expr: &SearchExpr, extra_allowed: &[String]) -> Result<(), AiComman
         | SearchExpr::BooleanFunction(_)
         | SearchExpr::EvalPredicate(_)
         | SearchExpr::LiteralComparison { .. }
-        | SearchExpr::IocMatch { .. } => Ok(()),
+        | SearchExpr::IocMatch { lookup: None, .. } => Ok(()),
     }
 }
 

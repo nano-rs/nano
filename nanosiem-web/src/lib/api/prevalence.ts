@@ -12,6 +12,7 @@ import type {
   ArtifactDetailResponse,
   ScatterPlotRequest,
   PrevalenceScatterDataResponse,
+  QueryArtifactsResponse,
   PrevalenceSettingsResponse,
   UpdatePrevalenceSettingsRequest,
 } from './types';
@@ -68,10 +69,11 @@ export class PrevalenceApi {
     return this.request(`/api/prevalence/explorer${query ? `?${query}` : ''}`);
   }
 
-  async getArtifactDetail(artifact: string, window?: string): Promise<ArtifactDetailResponse> {
+  async getArtifactDetail(artifact: string, window?: string, artifactType?: string): Promise<ArtifactDetailResponse> {
     const searchParams = new URLSearchParams();
     searchParams.set('artifact', artifact);
     if (window) searchParams.set('window', window);
+    if (artifactType) searchParams.set('type', artifactType);
     return this.request(`/api/prevalence/explorer/detail?${searchParams.toString()}`);
   }
 
@@ -93,27 +95,7 @@ export class PrevalenceApi {
     });
   }
 
-  async getPrevalenceArtifactsForQuery(request: { query: string; time_range: string | { start: string; end: string } }): Promise<{
-    hash_points: Array<{
-      artifact: string;
-      host_count: number | null;
-      first_seen: string;
-      last_seen: string;
-      total_occurrences: number;
-      is_rare: boolean;
-      prevalence_score: number;
-    }>;
-    domain_points: Array<{
-      artifact: string;
-      host_count: number | null;
-      first_seen: string;
-      last_seen: string;
-      total_occurrences: number;
-      is_rare: boolean;
-      prevalence_score: number;
-    }>;
-    rarity_threshold: number;
-  }> {
+  async getPrevalenceArtifactsForQuery(request: { query: string; time_range: string | { start: string; end: string } }): Promise<QueryArtifactsResponse> {
     return this.request('/api/prevalence/query-artifacts', {
       method: 'POST',
       body: JSON.stringify(request),

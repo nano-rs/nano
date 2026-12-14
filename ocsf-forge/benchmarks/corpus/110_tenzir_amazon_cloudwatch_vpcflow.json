@@ -1,0 +1,29 @@
+{
+  "id": "tenzir_amazon_cloudwatch_vpcflow",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Amazon Cloudwatch Vpcflow (Tenzir Library)",
+  "description": "Sanitized real vendor test fixtures imported from tenzir/library (amazon/cloudwatch_vpcflow, Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "source_repo": "tenzir/library",
+  "source_license": "Apache-2.0",
+  "source_commit": "1833cd32bc6d530eded3e7ef25f3f85db9cf1f5d",
+  "source_path": "amazon/tests/inputs",
+  "samples": [
+    "{\"account_id\":\"123456789012\",\"answers\":[],\"firewall_domain_list_id\":\"rslvr-fdl-0123456789abcdef0\",\"firewall_rule_action\":\"BLOCK\",\"firewall_rule_group_id\":\"rslvr-frg-0123456789abcdef0\",\"query_class\":\"IN\",\"query_name\":\"blocked.malware.test.\",\"query_timestamp\":\"2024-01-15T10:32:00Z\",\"query_type\":\"A\",\"rcode\":\"NXDOMAIN\",\"region\":\"us-east-1\",\"srcaddr\":\"10.0.1.102\",\"srcids\":{\"instance\":\"i-0123456789abcdef2\"},\"srcport\":\"54000\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-0a1b2c3d4e5f6g7h8\"}",
+    "{\"account_id\":\"123456789012\",\"answers\":[{\"Class\":\"IN\",\"Rdata\":\"192.0.2.72\",\"Type\":\"A\"}],\"query_class\":\"IN\",\"query_name\":\"example.com.\",\"query_timestamp\":\"2024-01-15T10:30:00Z\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-east-1\",\"srcaddr\":\"10.0.1.100\",\"srcids\":{\"instance\":\"i-0123456789abcdef0\"},\"srcport\":\"52000\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-0a1b2c3d4e5f6g7h8\"}",
+    "{\"eventId\":\"1\",\"ingestionTime\":1772615790000,\"logStreamName\":\"eni-0f3a9c27d41b86e05-all\",\"message\":\"2 210987654321 eni-0f3a9c27d41b86e05 10.40.3.17 10.40.8.52 51834 22 6 14 3812 1772615700 1772615755 ACCEPT OK\",\"timestamp\":1772615700000}",
+    "{\"account_id\":\"123456789012\",\"answers\":[{\"Class\":\"IN\",\"Rdata\":\"203.0.113.50\",\"Type\":\"A\"}],\"firewall_domain_list_id\":\"rslvr-fdl-0123456789abcdef1\",\"firewall_rule_action\":\"ALERT\",\"firewall_rule_group_id\":\"rslvr-frg-0123456789abcdef1\",\"query_class\":\"IN\",\"query_name\":\"suspicious.tracker.test.\",\"query_timestamp\":\"2024-01-15T10:32:30Z\",\"query_type\":\"A\",\"rcode\":\"NOERROR\",\"region\":\"us-east-1\",\"srcaddr\":\"10.0.1.104\",\"srcids\":{\"instance\":\"i-0123456789abcdef3\"},\"srcport\":\"54500\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-0a1b2c3d4e5f6g7h8\"}",
+    "{\"account_id\":\"123456789012\",\"answers\":[],\"query_class\":\"IN\",\"query_name\":\"nonexistent.example.com.\",\"query_timestamp\":\"2024-01-15T10:31:00Z\",\"query_type\":\"A\",\"rcode\":\"NXDOMAIN\",\"region\":\"us-east-1\",\"srcaddr\":\"10.0.1.101\",\"srcids\":{\"instance\":\"i-0123456789abcdef1\"},\"srcport\":\"53001\",\"transport\":\"UDP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-0a1b2c3d4e5f6g7h8\"}",
+    "{\"eventId\":\"2\",\"ingestionTime\":1772615790000,\"logStreamName\":\"eni-0f3a9c27d41b86e05-all\",\"message\":\"2 210987654321 eni-0f3a9c27d41b86e05 10.40.3.17 10.40.12.9 50211 3389 6 3 180 1772615700 1772615755 REJECT OK\",\"timestamp\":1772615700000}",
+    "{\"account_id\":\"123456789012\",\"answers\":[{\"Class\":\"IN\",\"Rdata\":\"2001:db8::1\",\"Type\":\"AAAA\"}],\"query_class\":\"IN\",\"query_name\":\"ipv6.example.com.\",\"query_timestamp\":\"2024-01-15T10:33:00Z\",\"query_type\":\"AAAA\",\"rcode\":\"NOERROR\",\"region\":\"eu-west-1\",\"srcaddr\":\"2001:db8:1::100\",\"srcids\":{\"instance\":\"i-fedcba9876543210\"},\"srcport\":\"55000\",\"transport\":\"TCP\",\"version\":\"1.100000\",\"vpc_id\":\"vpc-1a2b3c4d5e6f7g8h9\"}",
+    "{\"eventId\":\"3\",\"ingestionTime\":1772616390000,\"logStreamName\":\"eni-0f3a9c27d41b86e05-all\",\"message\":\"2 210987654321 eni-0f3a9c27d41b86e05 - - - - - - - 1772616300 1772616359 - NODATA\",\"timestamp\":1772616300000}"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "cyberark_pta_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "CyberArk PTA Privileged Threat Analytics",
+  "description": "Google SecOps [CYBERARK_PTA] (LEEF) — CyberArk Privileged Threat Analytics identity attack LEEF 2.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<130>Nov 28 14:22:01 pta-prod-01.corp.example.com LEEF:2.0|CyberArk|PTA|14.2|GOLDEN_TICKET|0x09|devTime=Nov 28 2026 14:22:01\tsev=10\tcat=Kerberos\tsrc=10.20.8.41\tdst=10.20.0.10\tusrName=CORP\\svc_backup\tsuser=eve\triskScore=98\tact=ALERT\tmsg=Suspected Golden Ticket Forgery Detected",
+    "<130>Nov 28 14:22:07 pta-prod-01.corp.example.com LEEF:2.0|CyberArk|PTA|14.2|OVERPASS_THE_HASH|0x09|devTime=Nov 28 2026 14:22:07\tsev=9\tcat=CredentialTheft\tsrc=10.20.2.21\tdst=10.20.0.10\tusrName=CORP\\adm_bob\tsuser=bob\triskScore=91\tact=SUSPEND\tmsg=Suspected Overpass-the-Hash Attack Detected",
+    "<132>Nov 28 14:22:13 pta-prod-01.corp.example.com LEEF:2.0|CyberArk|PTA|14.2|UNMANAGED_PRIVILEGED_ACCESS|0x09|devTime=Nov 28 2026 14:22:13\tsev=8\tcat=VaultBypass\tsrc=10.20.1.18\tdst=10.20.9.10\tusrName=root\tsuser=carol\triskScore=84\tact=ALERT\tmsg=Direct SSH login bypassing CyberArk Vault",
+    "<130>Nov 28 14:22:19 pta-prod-01.corp.example.com LEEF:2.0|CyberArk|PTA|14.2|DCSHADOW|0x09|devTime=Nov 28 2026 14:22:19\tsev=10\tcat=ActiveDirectory\tsrc=10.20.8.41\tdst=10.20.0.10\tusrName=CORP\\eve\tsuser=eve\triskScore=99\tact=ALERT\tmsg=Rogue Domain Controller Registration Attempt",
+    "<132>Nov 28 14:22:25 pta-prod-01.corp.example.com LEEF:2.0|CyberArk|PTA|14.2|SUSPICIOUS_RDP_ACTIVITY|0x09|devTime=Nov 28 2026 14:22:25\tsev=7\tcat=LateralMovement\tsrc=10.20.2.25\tdst=10.20.3.12\tusrName=CORP\\adm_dave\tsuser=dave\triskScore=76\tact=ALERT\tmsg=Anomalous off-hours RDP session from new workstation",
+    "<132>Nov 28 14:22:31 pta-prod-01.corp.example.com LEEF:2.0|CyberArk|PTA|14.2|SUSPECTED_CREDENTIALS_THEFT|0x09|devTime=Nov 28 2026 14:22:31\tsev=9\tcat=VaultAnomaly\tsrc=198.51.100.77\tdst=10.20.0.20\tusrName=CORP\\adm_frank\tsuser=frank\triskScore=93\tact=REVOKE\tmsg=High velocity bulk password retrieval from Vault",
+    "<132>Nov 28 14:22:38 pta-prod-01.corp.example.com LEEF:2.0|CyberArk|PTA|14.2|PRIVILEGED_GROUP_MOD|0x09|devTime=Nov 28 2026 14:22:38\tsev=8\tcat=PrivilegeEscalation\tsrc=10.20.0.40\tdst=10.20.0.10\tusrName=CORP\\adm_alice\tsuser=alice\triskScore=82\tact=ALERT\tmsg=Account added to Enterprise Admins group"
+  ]
+}

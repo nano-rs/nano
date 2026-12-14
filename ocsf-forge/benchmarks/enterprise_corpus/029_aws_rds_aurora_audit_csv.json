@@ -1,0 +1,23 @@
+{
+  "id": "aws_rds_aurora_audit_csv",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "AWS Rds Aurora",
+  "description": "Enterprise db storage backup dataplane ot telemetry (TSV/CSV/Pipe/ELFF) for AWS Rds Aurora [wave3]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "timestamp,serverhost,username,host,connectionid,queryid,operation,database,object,retcode",
+    "20261128 14:22:01,aurora-prod-01.corp.example.com,svc_app,10.20.4.18,41201,9001,QUERY,orders,\"SELECT id, status, total FROM orders WHERE customer_id = 4421\",0",
+    "20261128 14:22:05,aurora-prod-01.corp.example.com,eve,10.20.5.33,41202,0,FAILED_CONNECT,orders,\"\",1045",
+    "20261128 14:22:10,aurora-prod-01.corp.example.com,rdsadmin,10.20.0.15,41203,9002,QUERY,mysql,\"GRANT SELECT, INSERT ON orders.* TO \"\"analyst\"\"@\"\"10.20.%\"\"\",0",
+    "20261128 14:22:15,aurora-prod-01.corp.example.com,charlie,10.20.1.18,41204,9003,QUERY,hr,\"SELECT email, ssn_last4 FROM employees LIMIT 10000\",0",
+    "20261128 14:22:20,aurora-prod-01.corp.example.com,eve,10.20.5.33,41205,9004,QUERY,orders,\"DROP TABLE payment_audit_log\",1142",
+    "20261128 14:22:25,aurora-prod-01.corp.example.com,svc_app,10.20.4.18,41201,9005,DISCONNECT,orders,\"\",0"
+  ]
+}

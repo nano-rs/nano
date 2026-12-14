@@ -1,0 +1,22 @@
+{
+  "id": "pfsense_opnsense_filterlog_csv",
+  "category": "firewalls_ngfw",
+  "vendor": "Pfsense Opnsense Filterlog",
+  "description": "Enterprise firewalls ngfw telemetry (TSV/CSV/Pipe/ELFF) for Pfsense Opnsense Filterlog [wave1]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 fw-pfsense filterlog[12345]: 4,,,1000000103,igb0,match,block,in,4,0x0,,64,12345,0,DF,6,tcp,60,203.0.113.77,198.51.100.10,44100,22,0,S,1234567890,,64240,,mss;sackOK;TS;nop;wscale",
+    "<134>Nov 28 14:22:05 fw-pfsense filterlog[12345]: 12,,,1000000201,igb1,match,pass,out,4,0x0,,64,22110,0,DF,6,tcp,60,10.20.1.15,198.51.100.44,51422,443,0,S,987654321,,64240,,mss;sackOK;TS;nop;wscale",
+    "<134>Nov 28 14:22:10 fw-pfsense filterlog[12345]: 15,,,1000000205,igb1,match,pass,in,4,0x0,,64,33412,0,none,17,udp,76,10.20.1.18,192.0.2.53,53011,53,56",
+    "<134>Nov 28 14:22:15 fw-opnsense filterlog[22101]: 4,,,1000000103,vtnet0,match,block,in,4,0x0,,52,55101,0,DF,6,tcp,52,192.0.2.88,198.51.100.10,60112,3389,0,S,1122334455,,1024,,mss",
+    "<134>Nov 28 14:22:20 fw-opnsense filterlog[22101]: 18,,,1000000301,vtnet2,match,block,in,4,0x0,,64,44120,0,DF,6,tcp,60,10.20.5.33,10.20.9.5,49880,445,0,S,5566778899,,64240,,mss;sackOK",
+    "<134>Nov 28 14:22:25 fw-pfsense filterlog[12345]: 9,,,1000000109,igb0,match,pass,in,4,0x0,,57,19002,0,none,1,icmp,84,203.0.113.10,198.51.100.10,echoreply,1234,1"
+  ]
+}

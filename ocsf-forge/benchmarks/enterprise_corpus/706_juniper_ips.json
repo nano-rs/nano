@@ -1,0 +1,23 @@
+{
+  "id": "juniper_ips",
+  "category": "gsec_w6_ndr_ids_ips",
+  "vendor": "Juniper IPS",
+  "description": "Google SecOps [JUNIPER_IPS] (SYSLOG + KV) — Juniper SRX IDP (RT_IDP) intrusion prevention syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 22:45:01 srx-fw01.corp.internal RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1794782701, SIG Attack log <198.51.100.171/51204->203.0.113.15/443> for TCP protocol and service HTTPS application NONE by rule 3 of rulebase IPS in policy Corp-IDP-Policy. attack: repeat=0, action=DROP_PACKET, threat-severity=CRITICAL, name=HTTP:STC:OPENSSH-OVERFLOW, NAT <198.51.100.171:51204->10.20.1.15:443>, time-elapsed=0, inbytes=540, outbytes=0, inpackets=1, outpackets=0, intf:untrust:ge-0/0/0.0->trust:ge-0/0/1.0",
+    "<134>Nov 15 22:45:29 srx-fw01.corp.internal RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1794782729, SIG Attack log <198.51.100.172/54120->203.0.113.15/80> for TCP protocol and service HTTP application NONE by rule 3 of rulebase IPS in policy Corp-IDP-Policy. attack: repeat=0, action=DROP_CONNECTION, threat-severity=HIGH, name=HTTP:SQL:INJ-UNION-SELECT, NAT <198.51.100.172:54120->10.20.1.15:80>, time-elapsed=0, inbytes=820, outbytes=0, inpackets=1, outpackets=0, intf:untrust:ge-0/0/0.0->trust:ge-0/0/1.0",
+    "<134>Nov 15 22:46:14 srx-fw01.corp.internal RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1794782774, SIG Attack log <192.0.2.150/49102->203.0.113.16/22> for TCP protocol and service SSH application NONE by rule 3 of rulebase IPS in policy Corp-IDP-Policy. attack: repeat=0, action=DROP_PACKET, threat-severity=MEDIUM, name=SSH:BRUTE-FORCE-LOGIN, NAT <192.0.2.150:49102->10.20.1.10:22>, time-elapsed=0, inbytes=120, outbytes=0, inpackets=1, outpackets=0, intf:untrust:ge-0/0/0.0->trust:ge-0/0/1.0",
+    "<134>Nov 15 22:46:48 srx-fw01.corp.internal RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1794782808, SIG Attack log <10.14.8.44/59011->198.51.100.180/443> for TCP protocol and service HTTPS application NONE by rule 3 of rulebase IPS in policy Corp-IDP-Policy. attack: repeat=0, action=DROP_PACKET, threat-severity=CRITICAL, name=TROJAN:COBALTSTRIKE:BEACON, NAT <10.14.8.44:59011->198.51.100.180:443>, time-elapsed=0, inbytes=640, outbytes=0, inpackets=1, outpackets=0, intf:untrust:ge-0/0/0.0->trust:ge-0/0/1.0",
+    "<134>Nov 15 22:47:22 srx-fw01.corp.internal RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1794782842, SIG Attack log <198.51.100.174/52811->203.0.113.15/443> for TCP protocol and service HTTPS application NONE by rule 3 of rulebase IPS in policy Corp-IDP-Policy. attack: repeat=0, action=NONE, threat-severity=LOW, name=HTTP:AUDIT:SCANNER-USERAGENT, NAT <198.51.100.174:52811->10.20.1.15:443>, time-elapsed=0, inbytes=320, outbytes=0, inpackets=1, outpackets=0, intf:untrust:ge-0/0/0.0->trust:ge-0/0/1.0",
+    "<134>Nov 15 22:48:08 srx-fw01.corp.internal RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1794782888, SIG Attack log <10.14.6.32/60211->10.10.0.10/445> for TCP protocol and service SMB application NONE by rule 3 of rulebase IPS in policy Corp-IDP-Policy. attack: repeat=0, action=DROP_PACKET, threat-severity=CRITICAL, name=SMB:ETERNALBLUE:MS17-010, NAT <10.14.6.32:60211->10.10.0.10:445>, time-elapsed=0, inbytes=980, outbytes=0, inpackets=1, outpackets=0, intf:untrust:ge-0/0/0.0->trust:ge-0/0/1.0",
+    "<134>Nov 15 22:48:45 srx-fw01.corp.internal RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1794782925, SIG Attack log <203.0.113.99/55410->203.0.113.18/53> for UDP protocol and service DNS application NONE by rule 3 of rulebase IPS in policy Corp-IDP-Policy. attack: repeat=0, action=DROP_PACKET, threat-severity=HIGH, name=DNS:EXPLOIT:NXDOMAIN-FLOOD, NAT <203.0.113.99:55410->10.10.0.53:53>, time-elapsed=0, inbytes=412, outbytes=0, inpackets=1, outpackets=0, intf:untrust:ge-0/0/0.0->trust:ge-0/0/1.0"
+  ]
+}

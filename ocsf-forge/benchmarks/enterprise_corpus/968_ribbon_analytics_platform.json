@@ -1,0 +1,26 @@
+{
+  "id": "ribbon_analytics_platform",
+  "category": "gsec_w8_ot_iot_deception",
+  "vendor": "Ribbon Analytics Platform",
+  "description": "Google SecOps [RIBBON_ANALYTICS_PLATFORM] (SYSLOG) — Ribbon Protect / Analytics Platform syslog VoIP/SBC toll fraud, TDoS, and SIP security alerts",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 20 16:05:11 ribbon-an01.corp.internal RibbonAnalytics: timestamp=2026-11-20T16:05:11Z incident_id=RIB-2026-8810 severity=CRITICAL category=\"Toll Fraud\" rule_name=\"High Velocity International SIP Calls\" src_ip=198.51.100.144 dst_ip=10.55.1.10 dst_port=5060 protocol=SIP calling_number=\"+15550100199\" called_number=\"+882135550199\" sbc_host=\"sbc-east-01.corp.internal\" call_count=84 action=\"BLOCKED\" msg=\"Blocked anomalous SIP toll fraud burst from compromised PBX trunk\"",
+    "<134>Nov 20 16:13:29 ribbon-an01.corp.internal RibbonAnalytics: timestamp=2026-11-20T16:13:29Z incident_id=RIB-2026-8811 severity=HIGH category=\"TDoS\" rule_name=\"SIP INVITE Flood Attack\" src_ip=203.0.113.188 dst_ip=10.55.1.10 dst_port=5060 protocol=SIP calling_number=\"+15550100204\" called_number=\"+15550199900\" sbc_host=\"sbc-east-01.corp.internal\" call_count=1420 action=\"RATE_LIMITED\" msg=\"Mitigated telephony denial-of-service SIP INVITE flood targeting call center\"",
+    "<134>Nov 20 16:22:04 ribbon-an01.corp.internal RibbonAnalytics: timestamp=2026-11-20T16:22:04Z incident_id=RIB-2026-8812 severity=HIGH category=\"Credential Abuse\" rule_name=\"SIP REGISTER Brute Force\" src_ip=198.51.100.175 dst_ip=10.55.1.11 dst_port=5061 protocol=TLS-SIP calling_number=\"ext4412\" called_number=\"sbc-east-01\" sbc_host=\"sbc-east-01.corp.internal\" call_count=312 action=\"BLOCKED\" msg=\"Blocked automated SIP extension registration credential stuffing\"",
+    "<134>Nov 20 16:30:41 ribbon-an01.corp.internal RibbonAnalytics: timestamp=2026-11-20T16:30:41Z incident_id=RIB-2026-8813 severity=CRITICAL category=\"Robocalling\" rule_name=\"Suspected Spoofed Caller ID Campaign\" src_ip=203.0.113.112 dst_ip=10.55.1.10 dst_port=5060 protocol=SIP calling_number=\"+15550100001\" called_number=\"+15550199120\" sbc_host=\"sbc-east-01.corp.internal\" call_count=240 action=\"BLOCKED\" msg=\"STIR/SHAKEN attestation failure with high short-duration call ratio\"",
+    "<134>Nov 20 16:39:18 ribbon-an01.corp.internal RibbonAnalytics: timestamp=2026-11-20T16:39:18Z incident_id=RIB-2026-8814 severity=MEDIUM category=\"Reconnaissance\" rule_name=\"SIP OPTIONS Extension Enumeration\" src_ip=198.51.100.204 dst_ip=10.55.1.11 dst_port=5060 protocol=UDP-SIP calling_number=\"sipvicious\" called_number=\"sbc-east-01\" sbc_host=\"sbc-east-01.corp.internal\" call_count=510 action=\"BLOCKED\" msg=\"Detected SIPVicious friendly-scanner probing active VoIP extensions\"",
+    "<134>Nov 20 16:47:55 ribbon-an01.corp.internal RibbonAnalytics: timestamp=2026-11-20T16:47:55Z incident_id=RIB-2026-8815 severity=HIGH category=\"Toll Fraud\" rule_name=\"After-Hours Premium Rate Destination Calls\" src_ip=10.55.4.28 dst_ip=10.55.1.10 dst_port=5060 protocol=SIP calling_number=\"+15550104412\" called_number=\"+25255501888\" sbc_host=\"sbc-east-01.corp.internal\" call_count=19 action=\"QUARANTINED\" msg=\"Internal IP phone initiated high-cost premium international calls at 03:00 local\"",
+    "<134>Nov 20 16:56:32 ribbon-an01.corp.internal RibbonAnalytics: timestamp=2026-11-20T16:56:32Z incident_id=RIB-2026-8816 severity=HIGH category=\"Protocol Attack\" rule_name=\"Malformed SDP Buffer Overflow Payload\" src_ip=203.0.113.221 dst_ip=10.55.1.10 dst_port=5060 protocol=SIP calling_number=\"+15550100999\" called_number=\"+15550199001\" sbc_host=\"sbc-east-01.corp.internal\" call_count=6 action=\"DROPPED\" msg=\"SBC dropped malformed SIP/SDP header exceeding protocol bounds\""
+  ]
+}

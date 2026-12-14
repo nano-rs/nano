@@ -1,0 +1,24 @@
+{
+  "id": "eset_ioc",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "ESET Threat Intelligence",
+  "description": "Google SecOps [ESET_IOC] (JSON) — ESET Threat Intelligence STIX 2.1 JSON indicator feeds",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"id\":\"indicator--889a4c11-5b1f-4bbf-ae34-f8e90adab351\",\"type\":\"indicator\",\"spec_version\":\"2.1\",\"created\":\"2026-11-14T06:00:00Z\",\"modified\":\"2026-11-14T06:00:00Z\",\"name\":\"Win32/Emotet Loader C2 IP\",\"description\":\"ESET Threat Intelligence indicator for Emotet: Win32/Emotet Loader C2 IP\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[ipv4-addr:value = '198.51.100.77']\",\"pattern_type\":\"stix\",\"valid_from\":\"2026-11-14T06:00:00Z\",\"confidence\":90,\"labels\":[\"trojan\",\"c2\"],\"x_eset_threat_family\":\"Emotet\",\"x_eset_severity\":\"high\"}",
+    "{\"id\":\"indicator--7f69818d-a319-42fc-a87d-72da9f876dae\",\"type\":\"indicator\",\"spec_version\":\"2.1\",\"created\":\"2026-11-14T07:15:00Z\",\"modified\":\"2026-11-14T07:15:00Z\",\"name\":\"Win32/Qakbot Payload SHA-256\",\"description\":\"ESET Threat Intelligence indicator for Qakbot: Win32/Qakbot Payload SHA-256\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[file:hashes.'SHA-256' = 'ed5458a08f48a3c5da906cacd5c8ba9541c30c845262cb1b51fa5555436e76a6']\",\"pattern_type\":\"stix\",\"valid_from\":\"2026-11-14T07:15:00Z\",\"confidence\":95,\"labels\":[\"banking-trojan\",\"loader\"],\"x_eset_threat_family\":\"Qakbot\",\"x_eset_severity\":\"critical\"}",
+    "{\"id\":\"indicator--a6794aed-7903-402d-a464-0ba3114449ff\",\"type\":\"indicator\",\"spec_version\":\"2.1\",\"created\":\"2026-11-14T08:30:00Z\",\"modified\":\"2026-11-14T08:30:00Z\",\"name\":\"APT28 Credential Phishing Domain\",\"description\":\"ESET Threat Intelligence indicator for Sednit: APT28 Credential Phishing Domain\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[domain-name:value = 'mail-auth-check.phish-test.example']\",\"pattern_type\":\"stix\",\"valid_from\":\"2026-11-14T08:30:00Z\",\"confidence\":85,\"labels\":[\"apt\",\"phishing\"],\"x_eset_threat_family\":\"Sednit\",\"x_eset_severity\":\"high\"}",
+    "{\"id\":\"indicator--20711d19-8e98-4d20-aaa7-0341a88c1ce7\",\"type\":\"indicator\",\"spec_version\":\"2.1\",\"created\":\"2026-11-14T09:45:00Z\",\"modified\":\"2026-11-14T09:45:00Z\",\"name\":\"Linux/Ebury SSH Backdoor Hash\",\"description\":\"ESET Threat Intelligence indicator for Ebury: Linux/Ebury SSH Backdoor Hash\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[file:hashes.'SHA-256' = '4486159e04a2195736c2900006cd0ad4ed70a91f96ca7171ac012b52f3124e9e']\",\"pattern_type\":\"stix\",\"valid_from\":\"2026-11-14T09:45:00Z\",\"confidence\":92,\"labels\":[\"linux\",\"backdoor\"],\"x_eset_threat_family\":\"Ebury\",\"x_eset_severity\":\"critical\"}",
+    "{\"id\":\"indicator--e8b45a81-7c10-4416-af68-2020ac4b87f3\",\"type\":\"indicator\",\"spec_version\":\"2.1\",\"created\":\"2026-11-14T11:00:00Z\",\"modified\":\"2026-11-14T11:00:00Z\",\"name\":\"LummaStealer Dropper URL\",\"description\":\"ESET Threat Intelligence indicator for LummaStealer: LummaStealer Dropper URL\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[url:value = 'https://203.0.113.104/dist/setup_x64.exe']\",\"pattern_type\":\"stix\",\"valid_from\":\"2026-11-14T11:00:00Z\",\"confidence\":88,\"labels\":[\"infostealer\",\"dropper\"],\"x_eset_threat_family\":\"LummaStealer\",\"x_eset_severity\":\"high\"}",
+    "{\"id\":\"indicator--e22b64c7-6f0d-4db5-a7c2-c37b6ab8ac9e\",\"type\":\"indicator\",\"spec_version\":\"2.1\",\"created\":\"2026-11-14T12:15:00Z\",\"modified\":\"2026-11-14T12:15:00Z\",\"name\":\"AsyncRAT Command Server IP\",\"description\":\"ESET Threat Intelligence indicator for AsyncRAT: AsyncRAT Command Server IP\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[ipv4-addr:value = '203.0.113.148']\",\"pattern_type\":\"stix\",\"valid_from\":\"2026-11-14T12:15:00Z\",\"confidence\":80,\"labels\":[\"rat\",\"c2\"],\"x_eset_threat_family\":\"AsyncRAT\",\"x_eset_severity\":\"medium\"}",
+    "{\"id\":\"indicator--c5b65003-6412-4537-a7bf-021809a54fbb\",\"type\":\"indicator\",\"spec_version\":\"2.1\",\"created\":\"2026-11-14T13:30:00Z\",\"modified\":\"2026-11-14T13:30:00Z\",\"name\":\"LockBit Affiliate Exfil Domain\",\"description\":\"ESET Threat Intelligence indicator for LockBit: LockBit Affiliate Exfil Domain\",\"indicator_types\":[\"malicious-activity\"],\"pattern\":\"[domain-name:value = 'sync-storage-04.maltest.example']\",\"pattern_type\":\"stix\",\"valid_from\":\"2026-11-14T13:30:00Z\",\"confidence\":94,\"labels\":[\"ransomware\",\"exfiltration\"],\"x_eset_threat_family\":\"LockBit\",\"x_eset_severity\":\"critical\"}"
+  ]
+}

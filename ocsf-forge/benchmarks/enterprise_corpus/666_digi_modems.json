@@ -1,0 +1,22 @@
+{
+  "id": "digi_modems",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Digi modems",
+  "description": "Google SecOps [DIGI_MODEMS] (SYSLOG) — Digi cellular router/modem firewall, WAN, and admin syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 12:40:01 digi-ix20-01.corp.internal firewall: 2026-11-15 12:40:01 DROP IN=wwan0 OUT=eth0 SRC=198.51.100.66 DST=10.80.1.10 PROTO=TCP SPT=49102 DPT=22",
+    "<134>Nov 15 12:40:29 digi-ix20-01.corp.internal firewall: 2026-11-15 12:40:29 ACCEPT IN=eth0 OUT=wwan0 SRC=10.80.1.12 DST=198.51.100.40 PROTO=TCP SPT=52410 DPT=443",
+    "<134>Nov 15 12:41:14 digi-ix20-01.corp.internal modem[1402]: LTE interface wwan0 connected ip=203.0.113.88 rssi=-64dBm",
+    "<134>Nov 15 12:41:48 digi-ix20-01.corp.internal firewall: 2026-11-15 12:41:48 DROP IN=wwan0 OUT=eth0 SRC=192.0.2.91 DST=10.80.1.10 PROTO=UDP SPT=51204 DPT=161",
+    "<134>Nov 15 12:42:22 digi-ix20-01.corp.internal ipsec[1820]: IPsec tunnel to HQ-VPN (198.51.100.1) established",
+    "<134>Nov 15 12:43:08 digi-ix20-01.corp.internal sshd[2104]: Accepted password for netadmin from 10.10.2.30 port 53104 ssh2",
+    "<134>Nov 15 12:43:45 digi-ix20-01.corp.internal firewall: 2026-11-15 12:43:45 ACCEPT IN=eth0 OUT=wwan0 SRC=10.80.1.15 DST=198.51.100.53 PROTO=UDP SPT=59011 DPT=53"
+  ]
+}

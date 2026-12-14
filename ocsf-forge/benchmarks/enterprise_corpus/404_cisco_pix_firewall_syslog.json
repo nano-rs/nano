@@ -1,0 +1,23 @@
+{
+  "id": "cisco_pix_firewall_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Cisco PIX Firewall",
+  "description": "Google SecOps [CISCO_PIX_FIREWALL] (SYSLOG) — Cisco PIX Firewall %PIX-6-302013 / %PIX-4-106023 connection syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<166>Nov 28 14:22:01 pix-edge-01 %PIX-6-302013: Built outbound TCP connection 441021 for outside:198.51.100.44/443 (198.51.100.44/443) to inside:10.20.1.15/51422 (203.0.113.10/51422)",
+    "<164>Nov 28 14:22:07 pix-edge-01 %PIX-4-106023: Deny tcp src outside:203.0.113.77/49102 dst inside:10.20.2.10/3389 by access-group \"outside_in\"",
+    "<166>Nov 28 14:22:13 pix-edge-01 %PIX-6-302014: Teardown TCP connection 441021 for outside:198.51.100.44/443 to inside:10.20.1.15/51422 duration 0:00:12 bytes 18420 TCP FINs",
+    "<166>Nov 28 14:22:19 pix-edge-01 %PIX-6-302015: Built outbound UDP connection 441022 for outside:192.0.2.53/53 (192.0.2.53/53) to inside:10.20.1.18/53011 (203.0.113.10/53011)",
+    "<166>Nov 28 14:22:25 pix-edge-01 %PIX-6-302016: Teardown UDP connection 441022 for outside:192.0.2.53/53 to inside:10.20.1.18/53011 duration 0:00:01 bytes 248",
+    "<162>Nov 28 14:22:31 pix-edge-01 %PIX-2-106001: Inbound TCP connection denied from 192.0.2.88/55812 to 10.20.2.10/445 flags SYN on interface outside",
+    "<166>Nov 28 14:22:38 pix-edge-01 %PIX-6-106100: access-list inside_out permitted tcp inside/10.20.3.12(47210) -> dmz/10.20.9.10(1433) hit-cnt 1 first hit [0x1a2b3c4d, 0x0]"
+  ]
+}

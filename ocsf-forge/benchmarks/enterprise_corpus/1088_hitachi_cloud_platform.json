@@ -1,0 +1,26 @@
+{
+  "id": "hitachi_cloud_platform",
+  "category": "gsec_w9_security_infra",
+  "vendor": "Hitachi Cloud Platform",
+  "description": "Google SecOps [HITACHI_CLOUD_PLATFORM] (SYSLOG) — Hitachi Content Platform (HCP) object storage WORM audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    4002,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:00:05 hcp01.corp.internal hcp-audit: 2026-11-15T19:00:05Z namespace=compliance-worm user=svc_backup src_ip=10.22.5.14 method=PUT path=/rest/2026/11/audit_bundle.tar.gz status=201 bytes=1048576",
+    "<134>Nov 16 19:07:18 hcp01.corp.internal hcp-audit: 2026-11-16T19:07:18Z namespace=compliance-worm user=svc_etl src_ip=10.28.4.19 method=GET path=/rest/2026/11/financial_archive.zip status=200 bytes=5242880",
+    "<134>Nov 17 19:14:31 hcp01.corp.internal hcp-audit: 2026-11-17T19:14:31Z namespace=compliance-worm user=svc_deploy src_ip=10.30.1.22 method=DELETE path=/rest/2026/10/temp_staging.dat status=403 bytes=214",
+    "<134>Nov 18 19:21:44 hcp01.corp.internal hcp-audit: 2026-11-18T19:21:44Z namespace=compliance-worm user=svc_scanner src_ip=10.34.2.55 method=HEAD path=/rest/2026/11/compliance_manifest.xml status=200 bytes=0",
+    "<134>Nov 19 19:28:57 hcp01.corp.internal hcp-audit: 2026-11-19T19:28:57Z namespace=compliance-worm user=svc_sync src_ip=10.40.8.23 method=PUT path=/rest/2026/11/retention_hold_04.pdf status=201 bytes=248120",
+    "<134>Nov 15 19:35:11 hcp01.corp.internal hcp-audit: 2026-11-15T19:35:11Z namespace=compliance-worm user=svc_billing src_ip=10.44.2.18 method=GET path=/rest/2026/11/keys_backup.enc status=401 bytes=198",
+    "<134>Nov 16 19:42:24 hcp01.corp.internal hcp-audit: 2026-11-16T19:42:24Z namespace=compliance-worm user=svc_monitor src_ip=10.50.2.14 method=POST path=/rest/2026/11/metadata_update status=200 bytes=812"
+  ]
+}

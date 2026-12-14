@@ -1,0 +1,24 @@
+{
+  "id": "zscaler_tunnel",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Zscaler Tunnel",
+  "description": "Google SecOps [ZSCALER_TUNNEL] (JSON) — Zscaler ZIA NSS IPSec/GRE tunnel lifecycle JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4014
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "{\"datetime\": \"2026-11-15 16:15:01\", \"Recordtype\": \"Tunnel Event\", \"tunneltype\": \"IPSec IKEv2\", \"action\": \"Tunnel Up\", \"locationname\": \"HQ-NewYork\", \"sourceip\": \"203.0.113.40\", \"destinationip\": \"198.51.100.200\", \"sourceport\": 4500, \"destinationport\": 4500, \"vpncredential\": \"hq-ny@corp.example\", \"ikeversion\": 2, \"dpdrec\": \"Up\", \"txbytes\": 1482040, \"rxbytes\": 9241800}",
+    "{\"datetime\": \"2026-11-15 16:15:29\", \"Recordtype\": \"Tunnel Event\", \"tunneltype\": \"GRE\", \"action\": \"Tunnel Up\", \"locationname\": \"Branch-London\", \"sourceip\": \"203.0.113.41\", \"destinationip\": \"198.51.100.201\", \"sourceport\": 0, \"destinationport\": 0, \"vpncredential\": \"br-ldn@corp.example\", \"ikeversion\": 2, \"dpdrec\": \"Up\", \"txbytes\": 984120, \"rxbytes\": 4120900}",
+    "{\"datetime\": \"2026-11-15 16:16:14\", \"Recordtype\": \"Tunnel Event\", \"tunneltype\": \"IPSec IKEv2\", \"action\": \"IKE Phase 2 Rekey\", \"locationname\": \"HQ-NewYork\", \"sourceip\": \"203.0.113.40\", \"destinationip\": \"198.51.100.200\", \"sourceport\": 4500, \"destinationport\": 4500, \"vpncredential\": \"hq-ny@corp.example\", \"ikeversion\": 2, \"dpdrec\": \"Up\", \"txbytes\": 2841020, \"rxbytes\": 14920100}",
+    "{\"datetime\": \"2026-11-15 16:16:48\", \"Recordtype\": \"Tunnel Event\", \"tunneltype\": \"IPSec IKEv2\", \"action\": \"Tunnel Down\", \"locationname\": \"Branch-Austin\", \"sourceip\": \"203.0.113.42\", \"destinationip\": \"198.51.100.202\", \"sourceport\": 4500, \"destinationport\": 4500, \"vpncredential\": \"br-aus@corp.example\", \"ikeversion\": 2, \"dpdrec\": \"Down\", \"txbytes\": 412000, \"rxbytes\": 1890000}",
+    "{\"datetime\": \"2026-11-15 16:17:22\", \"Recordtype\": \"Tunnel Event\", \"tunneltype\": \"IPSec IKEv2\", \"action\": \"Tunnel Up\", \"locationname\": \"Branch-Austin\", \"sourceip\": \"203.0.113.42\", \"destinationip\": \"198.51.100.202\", \"sourceport\": 4500, \"destinationport\": 4500, \"vpncredential\": \"br-aus@corp.example\", \"ikeversion\": 2, \"dpdrec\": \"Up\", \"txbytes\": 18400, \"rxbytes\": 94200}",
+    "{\"datetime\": \"2026-11-15 16:18:08\", \"Recordtype\": \"Tunnel Event\", \"tunneltype\": \"IPSec IKEv2\", \"action\": \"Auth Failed\", \"locationname\": \"Branch-Chicago\", \"sourceip\": \"203.0.113.43\", \"destinationip\": \"198.51.100.203\", \"sourceport\": 500, \"destinationport\": 500, \"vpncredential\": \"br-chi@corp.example\", \"ikeversion\": 2, \"dpdrec\": \"Down\", \"txbytes\": 0, \"rxbytes\": 0}",
+    "{\"datetime\": \"2026-11-15 16:18:45\", \"Recordtype\": \"Tunnel Event\", \"tunneltype\": \"GRE\", \"action\": \"Keepalive OK\", \"locationname\": \"Branch-Tokyo\", \"sourceip\": \"203.0.113.44\", \"destinationip\": \"198.51.100.204\", \"sourceport\": 0, \"destinationport\": 0, \"vpncredential\": \"br-tyo@corp.example\", \"ikeversion\": 2, \"dpdrec\": \"Up\", \"txbytes\": 642000, \"rxbytes\": 3810200}"
+  ]
+}

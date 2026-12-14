@@ -23,9 +23,9 @@ export function LogSourcesTabs({ active }: { active: LogSourcesTab }) {
   const { hasPermission } = useAuth();
   const tabs: { id: LogSourcesTab; label: string; href: string; any: string[] }[] = [
     { id: 'sources', label: 'Log sources', href: '/ingestion/log-sources', any: ['log_sources:view'] },
-    { id: 'credentials', label: 'Credentials', href: INGEST_CREDENTIALS_PATH, any: ['log_sources:view', 'source_configs:view'] },
-    { id: 'cloud-pull', label: 'Cloud pull', href: CLOUD_PULL_PATH, any: ['source_configs:view', 'credentials:view'] },
-    { id: 'pull-feeds', label: 'Pull feeds', href: PULL_FEEDS_PATH, any: ['log_sources:view', 'credentials:view'] },
+    { id: 'credentials', label: 'Credentials', href: INGEST_CREDENTIALS_PATH, any: ['log_sources:view', 'credentials:view'] },
+    { id: 'cloud-pull', label: 'Cloud pull', href: CLOUD_PULL_PATH, any: ['source_configs:view'] },
+    { id: 'pull-feeds', label: '3rd-Party Feeds', href: PULL_FEEDS_PATH, any: ['log_sources:view'] },
   ];
   return (
     <nav className="shrink-0 flex items-end gap-1 px-4 border-b border-border bg-background" aria-label="Log sources">

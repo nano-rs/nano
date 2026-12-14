@@ -50,6 +50,7 @@ const LIVE_SAMPLE_MAX_EXECUTION_TIME_SECS: u32 = 10;
 /// - `source_type` is not lowercased at ingest (direct writers can send mixed
 ///   case, NAN-1384), so it compares `lower(source_type)` against the lowered
 ///   key, exactly as search does.
+#[cfg(test)]
 fn build_live_sample_sql(
     schema: crate::schema::SchemaId,
     logs_table: &str,
@@ -57,25 +58,58 @@ fn build_live_sample_sql(
     limit: usize,
     scope: &crate::auth::ScopeSet,
 ) -> String {
+    build_live_sample_sql_for_keys(schema, logs_table, &[source_type], limit, scope)
+}
+
+fn build_live_sample_sql_for_keys(
+    schema: crate::schema::SchemaId,
+    logs_table: &str,
+    source_types: &[&str],
+    limit: usize,
+    scope: &crate::auth::ScopeSet,
+) -> String {
     let ocsf = schema == crate::schema::SchemaId::Ocsf;
+    let keys: Vec<&str> = source_types
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     let (projection, source_filter, present) = if ocsf {
-        (
-            OCSF_SAMPLE_PROJECTION,
+        let filter = if keys.len() <= 1 {
+            let key = keys.first().copied().unwrap_or("");
             format!(
                 "lower(source_type) = '{}'",
-                crate::sql_hygiene::escape_sql_string(&source_type.to_lowercase())
-            ),
+                crate::sql_hygiene::escape_sql_string(&key.to_lowercase())
+            )
+        } else {
+            let list = keys
+                .iter()
+                .map(|k| format!("'{}'", crate::sql_hygiene::escape_sql_string(&k.to_lowercase())))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("lower(source_type) IN ({list})")
+        };
+        (
+            OCSF_SAMPLE_PROJECTION,
+            filter,
             "(raw_data != '' OR message != '')",
         )
     } else {
-        (
-            "message",
+        let filter = if keys.len() <= 1 {
+            let key = keys.first().copied().unwrap_or("");
             format!(
                 "source_type = '{}'",
-                crate::sql_hygiene::escape_sql_string(source_type)
-            ),
-            "message != ''",
-        )
+                crate::sql_hygiene::escape_sql_string(key)
+            )
+        } else {
+            let list = keys
+                .iter()
+                .map(|k| format!("'{}'", crate::sql_hygiene::escape_sql_string(k)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("source_type IN ({list})")
+        };
+        ("message", filter, "message != ''")
     };
     let scope_and =
         // NAN-5793: bound; the live-sample read binds `scope.deny_set()`.
@@ -509,15 +543,36 @@ impl LogSourceService {
         limit: usize,
         scope: &crate::auth::ScopeSet,
     ) -> Result<Vec<String>, LogSourceServiceError> {
+        self.fetch_recent_messages_for_keys(&[source_type], limit, scope)
+            .await
+    }
+
+    pub(crate) async fn fetch_recent_messages_for_keys(
+        &self,
+        source_types: &[&str],
+        limit: usize,
+        scope: &crate::auth::ScopeSet,
+    ) -> Result<Vec<String>, LogSourceServiceError> {
         let ch_client = self.ch_client.as_ref().ok_or_else(|| {
             LogSourceServiceError::InvalidVrl(
                 "ClickHouse not available — live testing requires ClickHouse".into(),
             )
         })?;
 
+        let keys: Vec<&str> = source_types
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if keys.is_empty() {
+            return Err(LogSourceServiceError::InvalidSourceType(
+                "source_type is required to fetch recent samples".into(),
+            ));
+        }
+
         let limit = limit.min(100);
         let table = live_sample_table(self.schema, &self.table_names);
-        let sql = build_live_sample_sql(self.schema, &table, source_type, limit, scope);
+        let sql = build_live_sample_sql_for_keys(self.schema, &table, &keys, limit, scope);
 
         #[derive(clickhouse::Row, serde::Deserialize)]
         struct MessageRow {
@@ -553,7 +608,8 @@ impl LogSourceService {
         if rows.is_empty() {
             return Err(LogSourceServiceError::InvalidSourceType(format!(
                 "No events found for source_type '{}' in the last {} hours",
-                source_type, LIVE_SAMPLE_LOOKBACK_HOURS
+                keys.join(", "),
+                LIVE_SAMPLE_LOOKBACK_HOURS
             )));
         }
 

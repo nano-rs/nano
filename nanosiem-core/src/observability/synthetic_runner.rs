@@ -46,7 +46,7 @@ use super::synthetic_check_repository::{
     SyntheticCheck, SyntheticCheckRepository, SyntheticCheckRepositoryError,
 };
 use crate::db::repository::{AlertInsert, AlertRepository};
-use crate::inputlookup::SsrfValidator;
+use crate::inputlookup::{SsrfError, SsrfValidator};
 use crate::models::Severity;
 use crate::webhooks::WebhookService;
 
@@ -307,7 +307,10 @@ impl SyntheticRunner {
         let (url, addrs) = SsrfValidator::http_allowed_validator()
             .validate_and_resolve(target_url)
             .await
-            .map_err(|e| format!("blocked by SSRF guard: {e}"))?;
+            .map_err(|e| match e {
+                SsrfError::DnsResolutionFailed(_, _) => e.to_string(),
+                other => format!("blocked by SSRF guard: {other}"),
+            })?;
 
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -460,216 +463,210 @@ impl SyntheticRunner {
         status_code: u16,
         error: &str,
     ) {
-        let source_id = check.id.to_string();
-        let rearm_secs = rearm_window_secs();
-
-        match self
-            .alert_repo
-            .latest_alert_at_for_source("synthetic", &source_id)
-            .await
-        {
-            Ok(Some(last)) => {
-                let elapsed = (Utc::now() - last).num_seconds();
-                // Within the window (or a future timestamp from clock skew) →
-                // still armed; suppress. Time-based, so a momentary recovery
-                // between ticks does not reset the window (mirrors the SLO
-                // evaluator's re-arm philosophy).
-                if elapsed < 0 || (elapsed as u64) < rearm_secs {
-                    debug!(check = %check.id, "Synthetic failure within re-arm window; alert suppressed");
-                    return;
-                }
-            }
-            // No prior failure alert for this check — raise.
-            Ok(None) => {}
-            Err(e) => {
-                warn!(check = %check.id, error = %e, "Synthetic runner: re-arm lookup failed; skipping alert");
-                return;
-            }
-        }
-
-        self.raise_failure_alert(check, status_code, error).await;
+        maybe_raise_synthetic_failure_alert(
+            &self.alert_repo,
+            self.webhook_service.as_ref(),
+            check,
+            status_code,
+            error,
+        )
+        .await;
     }
 
-    /// Recovery-notification gate (O19). On a *successful* probe, fire exactly
-    /// one recovery notification per failing→healthy edge. Fully durable
-    /// (restart / failover-safe): compare the most recent failure alert (keyed on
-    /// the bare check id) against the most recent recovery alert (keyed on the
-    /// `:recovered` source) — a recovery is due only when the last failure is
-    /// newer than the last recovery. Keying recovery on a distinct source id
-    /// keeps recovery rows out of the failure re-arm lookup above, so a
-    /// recover→re-fail flap can't suppress the next real failure. A lookup error
-    /// skips (no notification) rather than risk a duplicate.
     async fn maybe_raise_recovery(&self, check: &SyntheticCheck) {
-        let failure_source = check.id.to_string();
-        let recovery_source = recovery_source_id(check);
+        maybe_raise_synthetic_recovery_alert(
+            &self.alert_repo,
+            self.webhook_service.as_ref(),
+            check,
+        )
+        .await;
+    }
+}
 
-        let last_failure = match self
-            .alert_repo
-            .latest_alert_at_for_source("synthetic", &failure_source)
-            .await
-        {
-            Ok(Some(t)) => t,
-            // Never failed (no failure alert) → nothing to recover from.
-            Ok(None) => return,
-            Err(e) => {
-                warn!(check = %check.id, error = %e, "Synthetic runner: recovery lookup failed; skipping");
-                return;
-            }
-        };
+/// Shared synthetic failure-alert gate (O19) + observability webhook forwarding (NAN-1546).
+///
+/// Used by both [`SyntheticRunner`] (ClickHouse) and `start_nano_synthetics_runner`
+/// (`nano/spool`) so both storage engines share identical durable re-arm, alert payload
+/// schema, and webhook dispatch behavior.
+pub async fn maybe_raise_synthetic_failure_alert(
+    alert_repo: &AlertRepository,
+    webhook_service: Option<&WebhookService>,
+    check: &SyntheticCheck,
+    status_code: u16,
+    error: &str,
+) {
+    let source_id = check.id.to_string();
+    let rearm_secs = rearm_window_secs();
 
-        let last_recovery = match self
-            .alert_repo
-            .latest_alert_at_for_source("synthetic", &recovery_source)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(check = %check.id, error = %e, "Synthetic runner: recovery lookup failed; skipping");
-                return;
-            }
-        };
-
-        // Already recovered since the last failure alert → don't re-fire.
-        if let Some(recovered_at) = last_recovery {
-            if recovered_at >= last_failure {
+    match alert_repo
+        .latest_alert_at_for_source("synthetic", &source_id)
+        .await
+    {
+        Ok(Some(last)) => {
+            let elapsed = (Utc::now() - last).num_seconds();
+            if elapsed < 0 || (elapsed as u64) < rearm_secs {
+                debug!(check = %check.id, "Synthetic failure within re-arm window; alert suppressed");
                 return;
             }
         }
-
-        self.raise_recovery_alert(check).await;
-    }
-
-    /// Build and insert a `kind = synthetic` alert for a failing probe. Errors
-    /// are logged, never returned — keeping the probe path panic/error-safe.
-    async fn raise_failure_alert(&self, check: &SyntheticCheck, status_code: u16, error: &str) {
-        // High severity when the target is hard-down (no HTTP response at all),
-        // medium for a wrong-but-present status code.
-        let severity = if status_code == 0 {
-            Severity::High
-        } else {
-            Severity::Medium
-        };
-
-        let payload = serde_json::json!([{
-            "check_id": check.id.to_string(),
-            "check_name": check.name,
-            "target_url": check.target_url,
-            "expected_status": check.expected_status,
-            "observed_status": status_code,
-            "error": error,
-            "evaluated_at": Utc::now().to_rfc3339(),
-        }]);
-
-        match self
-            .alert_repo
-            .create_alert(AlertInsert {
-                kind: "synthetic",
-                rule_id: None,
-                source_id: Some(check.id.to_string()),
-                severity: &severity,
-                matched_events: &payload,
-                event_hash: None,
-                // A13 (NAN-1752): synthetic checks have no detection match count.
-                match_count: None,
-            })
-            .await
-        {
-            Ok(alert) => {
-                info!(
-                    check = %check.id,
-                    expected = check.expected_status,
-                    observed = status_code,
-                    "Synthetic check failed — alert raised"
-                );
-
-                // NAN-1546: forward to webhooks on the observability stream.
-                // The probe target is the entity; the check name is the human
-                // label. Fire-and-forget (spawns internally) — never blocks the
-                // runner tick.
-                if let Some(ref webhooks) = self.webhook_service {
-                    webhooks
-                        .fire_alert(
-                            alert.id,
-                            "synthetic",
-                            None,
-                            &check.name,
-                            &format!("{:?}", severity).to_lowercase(),
-                            Some(check.target_url.clone()),
-                            &payload,
-                            alert.created_at,
-                        )
-                        .await;
-                }
-            }
-            Err(e) => {
-                warn!(
-                    check = %check.id,
-                    error = %e,
-                    "Synthetic runner: failed to raise failure alert"
-                );
-            }
+        Ok(None) => {}
+        Err(e) => {
+            warn!(check = %check.id, error = %e, "Synthetic runner: re-arm lookup failed; skipping alert");
+            return;
         }
     }
 
-    /// Build and insert a `kind = synthetic` *recovery* alert (a probe now
-    /// succeeds after a failing streak) and forward it to observability webhooks
-    /// (O19). Low severity — an informational edge event. Keyed on the
-    /// `:recovered` source id so it never pollutes the failure re-arm lookup; the
-    /// payload's `check_id` still carries the real id for the FE. Errors are
-    /// logged, never returned — keeping the probe path panic/error-safe.
-    async fn raise_recovery_alert(&self, check: &SyntheticCheck) {
-        let severity = Severity::Low;
+    let severity = if status_code == 0 {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
 
-        let payload = serde_json::json!([{
-            "check_id": check.id.to_string(),
-            "check_name": check.name,
-            "target_url": check.target_url,
-            "expected_status": check.expected_status,
-            "status": "recovered",
-            "evaluated_at": Utc::now().to_rfc3339(),
-        }]);
+    let payload = serde_json::json!([{
+        "check_id": check.id.to_string(),
+        "check_name": check.name,
+        "target_url": check.target_url,
+        "expected_status": check.expected_status,
+        "observed_status": status_code,
+        "error": error,
+        "evaluated_at": Utc::now().to_rfc3339(),
+    }]);
 
-        match self
-            .alert_repo
-            .create_alert(AlertInsert {
-                kind: "synthetic",
-                rule_id: None,
-                source_id: Some(recovery_source_id(check)),
-                severity: &severity,
-                matched_events: &payload,
-                event_hash: None,
-                // A13 (NAN-1752): synthetic checks have no detection match count.
-                match_count: None,
-            })
-            .await
-        {
-            Ok(alert) => {
-                info!(check = %check.id, "Synthetic check recovered — recovery alert raised");
+    match alert_repo
+        .create_alert(AlertInsert {
+            kind: "synthetic",
+            rule_id: None,
+            source_id: Some(check.id.to_string()),
+            severity: &severity,
+            matched_events: &payload,
+            event_hash: None,
+            // A13 (NAN-1752): synthetic checks have no detection match count.
+            match_count: None,
+        })
+        .await
+    {
+        Ok(alert) => {
+            info!(
+                check = %check.id,
+                expected = check.expected_status,
+                observed = status_code,
+                "Synthetic check failed — alert raised"
+            );
 
-                // NAN-1546: forward to webhooks on the observability stream, same
-                // as the failure path. Fire-and-forget — never blocks the tick.
-                if let Some(ref webhooks) = self.webhook_service {
-                    webhooks
-                        .fire_alert(
-                            alert.id,
-                            "synthetic",
-                            None,
-                            &check.name,
-                            &format!("{:?}", severity).to_lowercase(),
-                            Some(check.target_url.clone()),
-                            &payload,
-                            alert.created_at,
-                        )
-                        .await;
-                }
+            if let Some(webhooks) = webhook_service {
+                webhooks
+                    .fire_alert(
+                        alert.id,
+                        "synthetic",
+                        None,
+                        &check.name,
+                        &format!("{:?}", severity).to_lowercase(),
+                        Some(check.target_url.clone()),
+                        &payload,
+                        alert.created_at,
+                    )
+                    .await;
             }
-            Err(e) => {
-                warn!(
-                    check = %check.id,
-                    error = %e,
-                    "Synthetic runner: failed to raise recovery alert"
-                );
+        }
+        Err(e) => {
+            warn!(
+                check = %check.id,
+                error = %e,
+                "Synthetic runner: failed to raise failure alert"
+            );
+        }
+    }
+}
+
+/// Shared synthetic recovery-alert gate (O19) + observability webhook forwarding (NAN-1546).
+///
+/// Fires exactly one `"status": "recovered"` alert (keyed on `{check.id}:recovered`) +
+/// webhook when a check succeeds after a prior failure alert newer than its last recovery.
+pub async fn maybe_raise_synthetic_recovery_alert(
+    alert_repo: &AlertRepository,
+    webhook_service: Option<&WebhookService>,
+    check: &SyntheticCheck,
+) {
+    let failure_source = check.id.to_string();
+    let recovery_source = recovery_source_id(check);
+
+    let last_failure = match alert_repo
+        .latest_alert_at_for_source("synthetic", &failure_source)
+        .await
+    {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(check = %check.id, error = %e, "Synthetic runner: recovery lookup failed; skipping");
+            return;
+        }
+    };
+
+    let last_recovery = match alert_repo
+        .latest_alert_at_for_source("synthetic", &recovery_source)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(check = %check.id, error = %e, "Synthetic runner: recovery lookup failed; skipping");
+            return;
+        }
+    };
+
+    if let Some(recovered_at) = last_recovery {
+        if recovered_at >= last_failure {
+            return;
+        }
+    }
+
+    let severity = Severity::Low;
+
+    let payload = serde_json::json!([{
+        "check_id": check.id.to_string(),
+        "check_name": check.name,
+        "target_url": check.target_url,
+        "expected_status": check.expected_status,
+        "status": "recovered",
+        "evaluated_at": Utc::now().to_rfc3339(),
+    }]);
+
+    match alert_repo
+        .create_alert(AlertInsert {
+            kind: "synthetic",
+            rule_id: None,
+            source_id: Some(recovery_source),
+            severity: &severity,
+            matched_events: &payload,
+            event_hash: None,
+            // A13 (NAN-1752): synthetic checks have no detection match count.
+            match_count: None,
+        })
+        .await
+    {
+        Ok(alert) => {
+            info!(check = %check.id, "Synthetic check recovered — recovery alert raised");
+
+            if let Some(webhooks) = webhook_service {
+                webhooks
+                    .fire_alert(
+                        alert.id,
+                        "synthetic",
+                        None,
+                        &check.name,
+                        &format!("{:?}", severity).to_lowercase(),
+                        Some(check.target_url.clone()),
+                        &payload,
+                        alert.created_at,
+                    )
+                    .await;
             }
+        }
+        Err(e) => {
+            warn!(
+                check = %check.id,
+                error = %e,
+                "Synthetic runner: failed to raise recovery alert"
+            );
         }
     }
 }
@@ -721,7 +718,7 @@ pub async fn record_result(
 /// Re-arm window (seconds) for synthetic failure/recovery alerts (O19).
 /// Overridable via `SYNTHETIC_REARM_SECS`; falls back to [`DEFAULT_REARM_SECS`]
 /// (1h) for an unset / unparsable / non-positive value.
-fn rearm_window_secs() -> u64 {
+pub fn rearm_window_secs() -> u64 {
     std::env::var("SYNTHETIC_REARM_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -734,6 +731,6 @@ fn rearm_window_secs() -> u64 {
 /// never pollute the failure re-arm lookup; both carry `kind = "synthetic"` and
 /// surface in the Observability alerts view, and the payload's `check_id` carries
 /// the real id for the FE either way (O19).
-fn recovery_source_id(check: &SyntheticCheck) -> String {
+pub fn recovery_source_id(check: &SyntheticCheck) -> String {
     format!("{}:recovered", check.id)
 }

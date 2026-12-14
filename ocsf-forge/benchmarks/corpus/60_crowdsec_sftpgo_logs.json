@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_sftpgo_logs",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Sftpgo (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (Azlaroc/sftpgo-logs): Parse SFTPGo logs from JSON.",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/Azlaroc/sftpgo-logs.yaml",
+  "samples": [
+    "{\"level\":\"debug\",\"time\":\"2025-09-14T16:57:09.591\",\"sender\":\"ftpserverlib\",\"server_id\":\"FTP_0\",\"clientId\":\"13\",\"clientIp\":\"192.0.2.149:62099\",\"message\":\"Client connected\"}",
+    "{\"level\":\"debug\",\"time\":\"2025-09-14T17:00:12.574\",\"sender\":\"ftpserverlib\",\"server_id\":\"FTP_0\",\"clientId\":\"16\",\"err\":\"close tcp 172.21.0.30:2121->198.51.100.42:7843: use of closed network connection\",\"message\":\"Problem closing control connection\"}",
+    "{\"level\":\"debug\",\"time\":\"2025-09-14T16:59:44.443\",\"sender\":\"connection_failed\",\"client_ip\":\"192.168.1.101\",\"username\":\"bob\",\"login_type\":\"password\",\"protocol\":\"SSH\",\"error\":\"invalid credentials\"}",
+    "{\"level\":\"debug\",\"time\":\"2025-09-14T16:56:57.729\",\"sender\":\"common\",\"connection_id\":\"34e4ab426f1522416ac2d92815e2041f2e5d4f0af631d6edcd712afbac2ccf61\",\"message\":\"ssh connection added, num open connections: 1\"}",
+    "{\"level\":\"debug\",\"time\":\"2025-09-14T16:56:57.729\",\"sender\":\"dataprovider_sqlite\",\"message\":\"last login updated for user \\\"bob\\\"\"}",
+    "{\"level\":\"error\",\"time\":\"2025-09-14T17:00:12.574\",\"sender\":\"ftpserverlib\",\"server_id\":\"FTP_0\",\"clientId\":\"16\",\"err\":\"read tcp 172.21.0.30:2121->198.51.100.42:7843: use of closed network connection\",\"message\":\"Network error\"}",
+    "{\"level\":\"info\",\"time\":\"2025-09-14T16:56:57.706\",\"sender\":\"SSH\",\"connection_id\":\"34e4ab426f1522416ac2d92815e2041f2e5d4f0af631d6edcd712afbac2ccf61\",\"message\":\"User \\\"bob\\\" logged in with \\\"keyboard-interactive\\\", from ip \\\"192.0.2.149\\\", client version \\\"SSH-2.0-FileZilla_3.69.3\\\", negotiated algorithms: {KeyExchange:curve25519-sha256 HostKey:ssh-ed25519 Read:{Cipher:aes256-ctr MAC:hmac-sha2-256 compression:none} Write:{Cipher:aes256-ctr MAC:hmac-sha2-256 compression:none}}\"}",
+    "{\"level\":\"debug\",\"time\":\"2025-09-14T16:57:35.709\",\"sender\":\"ftpserverlib\",\"server_id\":\"FTP_0\",\"clientId\":\"13\",\"clientIp\":\"192.0.2.149:62099\",\"message\":\"Client disconnected\"}"
+  ]
+}

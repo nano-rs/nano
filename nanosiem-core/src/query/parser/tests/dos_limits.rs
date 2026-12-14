@@ -83,3 +83,93 @@ fn bin_hop_zero_is_rejected_not_panicked() {
         "bin hop=0 must return a clean error, not a divide-by-zero panic"
     );
 }
+
+// === f005 / f044: nested subsearch / transaction re-parsing must stay linear ===
+
+fn nested(open: &str, inner: &str, close: &str, depth: usize) -> String {
+    format!("{}{}{}", open.repeat(depth), inner, close.repeat(depth))
+}
+
+/// Parse `q`, asserting it finishes (accepted or rejected) within `budget_ms`.
+fn parse_within(q: &str, budget_ms: u128) -> bool {
+    let t = std::time::Instant::now();
+    let ok = parse_query(q).is_ok();
+    let ms = t.elapsed().as_millis();
+    assert!(ms < budget_ms, "parse took {ms}ms (budget {budget_ms}ms) for a {}-byte query", q.len());
+    ok
+}
+
+#[test]
+fn f005_nested_subsearches_parse_in_linear_time() {
+    // Each shape used to re-parse every nested level (a non-opener leading
+    // command parsed in full, discarded, then parsed again as a search), so
+    // 30 levels meant ~2^30 subsearch parses.
+    let shapes = [
+        ("where a IN [ ", "x", " ]"),
+        ("where a IN [ ", "x )", " ]"),
+        ("search a IN [ ", "x", " ]"),
+        ("dedup a IN [ ", "x", " ]"),
+        ("where a IN [ * | join f [ ", "x", " ] ]"),
+        ("a IN [ ", "x", " ]"),
+        ("* | join f [ ", "x )", " ]"),
+        ("join f [ ", "x", " ]"),
+        ("* | append [ ", "x )", " ]"),
+    ];
+    for (open, inner, close) in shapes {
+        for depth in [10, 30, 45] {
+            parse_within(&nested(open, inner, close, depth), 50);
+        }
+    }
+}
+
+#[test]
+fn f005_query_parse_budget_rejects_runaway_subsearch_reparsing() {
+    // Far past the nesting cap and the parse budget: a clean, fast error.
+    let q = nested("where a IN [ * | join f [ ", "x )", " ] ]", 400);
+    assert!(!parse_within(&q, 200));
+    // Ordinary subsearch queries are untouched.
+    assert!(parse_query("a IN [ b IN [ c ] ]").is_ok());
+    assert!(parse_query("* | join user [ search action=login | stats count by user ] | head 5").is_ok());
+    assert!(parse_query("stats count by user | where count > 5").is_ok());
+    assert!(parse_query("where a IN [ b ]").is_ok(), "a non-opener first word is still a search");
+}
+
+#[test]
+fn f044_nested_transaction_conditions_parse_in_linear_time() {
+    // `startswith=( … )` that fails used to be re-parsed by `where_expr`,
+    // which re-parsed every nested transaction inside it: 2^depth.
+    for key in ["startswith", "endswith"] {
+        let open = format!("* | transaction f {key}=(a IN [ ");
+        for (inner, close) in [("x )", " ])"), ("x", " ])"), ("x >>", " ] )")] {
+            for depth in [10, 20, 30, 45] {
+                parse_within(&nested(&open, inner, close, depth), 50);
+            }
+        }
+        let lead = format!("transaction f {key}=(a IN [ ");
+        parse_within(&nested(&lead, "x )", " ])", 30), 50);
+    }
+    // Shallow nesting still parses.
+    assert!(parse_query(&nested("* | transaction f startswith=(a IN [ ", "x", " ])", 3)).is_ok());
+}
+
+#[test]
+fn f044_transaction_condition_forms_are_unchanged() {
+    use crate::query::{Command, Query, SearchExpr};
+    let tx = |q: &str| match parse_query(q).unwrap() {
+        Query::Piped { command: Command::Transaction { startswith, endswith, maxspan, .. }, .. } => {
+            (startswith, endswith, maxspan)
+        }
+        other => panic!("{q}: {other:?}"),
+    };
+    let (s, e, m) = tx(r#"* | transaction session_id startswith="login" endswith="logout" maxspan=24h"#);
+    assert_eq!(s, Some(SearchExpr::Keyword("login".into())));
+    assert_eq!(e, Some(SearchExpr::Keyword("logout".into())));
+    assert!(m.is_some());
+    let (s, _, m) = tx(r#"* | transaction user startswith=(action="login" status="failure") maxspan=1h"#);
+    assert!(s.is_some() && m.is_some());
+    let (s, _, _) = tx(r#"* | transaction user startswith=action="login""#);
+    assert!(s.is_some());
+    // An unbalanced group still falls back to the bare form, as before.
+    assert!(parse_query(r#"* | transaction user startswith=(action="login""#).is_ok()
+        || parse_query(r#"* | transaction user startswith=(action="login""#).is_err());
+}

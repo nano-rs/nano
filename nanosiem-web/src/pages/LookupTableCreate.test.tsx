@@ -7,6 +7,9 @@ import { LookupTableCreate } from './LookupTableCreate';
 
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
+  createFromSchema: vi.fn(),
+  deleteTable: vi.fn(),
+  upsertIngestion: vi.fn(),
   preview: vi.fn(),
   toast: vi.fn(),
   tables: [] as Array<{ name: string; row_count: number }>,
@@ -15,9 +18,10 @@ vi.mock('@/hooks/use-api', () => ({
   useCreateLookupTable: () => ({ mutate: mocks.create }),
   usePreviewUpload: () => ({ mutate: mocks.preview }),
   useLookupTables: () => ({ data: mocks.tables }),
-  useCreateLookupTableFromSchema: () => ({ mutate: vi.fn() }),
+  useCreateLookupTableFromSchema: () => ({ mutate: mocks.createFromSchema }),
+  useDeleteLookupTable: () => ({ mutate: mocks.deleteTable }),
   useAddLookupRows: () => ({ mutate: vi.fn() }),
-  useUpsertLookupIngestion: () => ({ mutate: vi.fn() }),
+  useUpsertLookupIngestion: () => ({ mutate: mocks.upsertIngestion }),
   useTriggerLookupIngestion: () => ({ mutate: vi.fn() }),
 }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mocks.toast }) }));
@@ -54,4 +58,16 @@ it('sends replace from the name-collision dialog in the same click', async () =>
   fireEvent.click(screen.getAllByRole('button', { name: 'Replace existing data' }).at(-1)!);
   await waitFor(() => expect(mocks.create).toHaveBeenCalledOnce());
   expect(mocks.create.mock.calls[0][0].config.mode).toBe('replace');
+});
+
+it('cleans up the placeholder table if upsertIngestion fails in URL mode', async () => {
+  mocks.createFromSchema.mockResolvedValue({ name: 'bad_feed' });
+  mocks.upsertIngestion.mockRejectedValue(new Error('URL host not allowlisted'));
+  mocks.deleteTable.mockResolvedValue({ success: true });
+  render(<MemoryRouter><LookupTableCreate /></MemoryRouter>);
+  fireEvent.click(screen.getByText('Import from URL'));
+  fireEvent.change(screen.getByPlaceholderText('untitled_lookup_table'), { target: { value: 'bad_feed' } });
+  fireEvent.change(screen.getByPlaceholderText('https://intel.example.com/feeds/ips.csv'), { target: { value: 'https://blocked.example/feed.csv' } });
+  fireEvent.click(screen.getByRole('button', { name: 'save table' }));
+  await waitFor(() => expect(mocks.deleteTable).toHaveBeenCalledWith('bad_feed'));
 });

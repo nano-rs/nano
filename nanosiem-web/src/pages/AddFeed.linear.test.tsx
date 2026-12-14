@@ -20,7 +20,7 @@ vi.mock('@/lib/clipboard', () => ({ copyText: vi.fn().mockResolvedValue(true) })
 const mocks = vi.hoisted(() => ({
   createLogSource: vi.fn(), updateLogSource: vi.fn(), deployLogSource: vi.fn(), importParser: vi.fn(),
   getLogSource: vi.fn(), createToken: vi.fn(), getStatus: vi.fn(), listLogSources: vi.fn(), listStatus: vi.fn(),
-  validateLogSourceVrl: vi.fn(),
+  validateLogSourceVrl: vi.fn(), forgeSynth: vi.fn(),
 }));
 const access = vi.hoisted(() => ({ melod: false, permissions: new Set<string>() }));
 vi.mock('@/contexts/AuthContext', () => ({
@@ -58,6 +58,7 @@ vi.mock('@/lib/api', () => ({
     search: async () => ({ results: [] }),
     getSourceTypes: async () => [],
     ingestTokens: { create: mocks.createToken },
+    parsersForge: { synth: mocks.forgeSynth },
     parserRepositories: {
       importParser: mocks.importParser,
       listRepositories: async () => ({ repositories: [{ id: 'repo', name: 'nano-rs/parsers', enabled: true }] }),
@@ -67,6 +68,7 @@ vi.mock('@/lib/api', () => ({
   },
 }));
 
+import { clearRecentIssuedTokens } from '@/lib/recent-issued-tokens';
 import { AddFeed } from './AddFeed';
 
 function LocationProbe() {
@@ -87,7 +89,7 @@ function renderAddFeed(entry = '/ingestion/log-sources/new') {
 
 beforeEach(() => {
   access.melod = false;
-  access.permissions = new Set(['settings:system', 'melod:parser']);
+  access.permissions = new Set(['settings:system', 'melod:parser', 'search:execute']);
   Element.prototype.scrollIntoView ??= () => {};
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   mocks.listLogSources.mockReset().mockResolvedValue([
@@ -106,12 +108,18 @@ beforeEach(() => {
     token_prefix: 'nit_TOKENVA', state: 'active', route_key: 'vercel', created_at: '', revocable: true } });
   mocks.getLogSource.mockReset();
   mocks.validateLogSourceVrl.mockReset().mockResolvedValue({ valid: true, errors: [], diagnostics: [] });
+  mocks.forgeSynth.mockReset();
+  clearRecentIssuedTokens();
   localStorage.removeItem('add-feed-side-pane-collapsed');
 });
-afterEach(cleanup);
+afterEach(() => {
+  clearRecentIssuedTokens();
+  cleanup();
+});
 
 async function reachCustomParser() {
   renderAddFeed();
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
   fireEvent.change(screen.getByLabelText('Source name'), { target: { value: 'Vercel' } });
   fireEvent.click(screen.getByTestId('source-continue'));
   await screen.findByTestId('feed-identifier');
@@ -129,12 +137,19 @@ async function reachCustomParser() {
 it('walks a custom source Source → Details → Transport → Connect and binds the token to the new draft', async () => {
   renderAddFeed();
   expect(screen.getByTestId('add-feed-linear')).toBeTruthy();
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
+  expect(screen.queryByTestId('source-catalog')).toBeNull();
+  expect(screen.getByTestId('custom-source-panel')).toBeTruthy();
+  // Small back button returns to the catalog if the user changes their mind
+  fireEvent.click(screen.getByTestId('custom-source-back'));
+  expect(screen.getByTestId('source-catalog')).toBeTruthy();
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
   fireEvent.change(screen.getByLabelText('Source name'), { target: { value: 'Vercel' } });
   fireEvent.click(screen.getByTestId('source-continue'));
   const identifier = await screen.findByTestId('feed-identifier');
   expect((identifier as HTMLInputElement).value).toBe('vercel');
   // OCSF: the identifier is shown as the field Search scopes by.
-  expect(screen.getByTestId('source-details').textContent).toContain('metadata.log_source =');
+  await waitFor(() => expect(screen.getByTestId('source-details').textContent).toContain('metadata.log_source ='));
   fireEvent.click(screen.getByTestId('details-continue'));
   fireEvent.click(within(await screen.findByTestId('transport-hec')).getByRole('radio'));
   // No draft from a half-typed name: it is created at Transport → Continue.
@@ -229,4 +244,120 @@ it('a failed Validate opens the Diagnostics pane, even from a collapsed pane on 
   const diag = screen.getByRole('button', { name: /Diagnostics/ });
   expect(diag.className).toContain('bg-muted');
   expect(screen.getByRole('button', { name: /Tests/ }).className).not.toContain('bg-muted');
+});
+
+it('surfaces OCSF Forge (OCSF 1.10.0) directly in Parse step and applies forged parser', async () => {
+  mocks.forgeSynth.mockResolvedValue({
+    promoted: false,
+    parser_name: 'vercel_ocsf',
+    source_type: 'vercel',
+    ocsf_version: '1.10.0',
+    tenant_id: 'default',
+    fingerprint: 'fp:json:vercel',
+    backend_used: 'deterministic_offline',
+    rounds_used: 1,
+    generation: null,
+    hotswap_us: 0,
+    diagnostics: [],
+    verification: {
+      passed: true,
+      gate1_compile_ok: true,
+      gate2_runtime_ok: true,
+      gate3_contract_ok: true,
+      gate4_linter_ok: true,
+      gate5_coverage_ok: true,
+      samples_tested: 1,
+      samples_parsed_ok: 1,
+      garbage_routed_to_base: true,
+      compile_us: 150,
+      entity_coverage_score: 0.9,
+      unmapped_ratio: 0.05,
+      class_uid_distribution: { '4002': 1 },
+      errors: [],
+      warnings: [],
+      counterexample_diff: '',
+    },
+    parser_vrl: '.class_uid = 4002',
+    parser_yaml: 'name: vercel_ocsf\n',
+  });
+  await reachCustomParser();
+  const sampleBox = screen.getByPlaceholderText(/event_type/);
+  fireEvent.change(sampleBox, { target: { value: '{"ts":"2026-11-27T01:00:00Z","src_ip":"10.0.0.1"}' } });
+  fireEvent.click(screen.getByTestId('forge-ocsf-btn'));
+  await waitFor(() =>
+    expect(mocks.forgeSynth).toHaveBeenCalledWith({
+      samples: ['{"ts":"2026-11-27T01:00:00Z","src_ip":"10.0.0.1"}'],
+      source_hint: 'vercel',
+      promote: false,
+    }),
+  );
+  const banner = await screen.findByTestId('add-feed-forge-result');
+  expect(banner.textContent).toContain('vercel_ocsf');
+  expect(banner.textContent).toContain('OCSF 1.10.0');
+  expect(banner.textContent).toContain('5-Gate Pass');
+  expect((screen.getByLabelText('VRL') as HTMLTextAreaElement).value).toBe('.class_uid = 4002');
+});
+
+it('offers Syslog and Vector native on Step 3 Transport and connects without an HTTP push token', async () => {
+  renderAddFeed();
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
+  fireEvent.change(screen.getByLabelText('Source name'), { target: { value: 'SentinelFang AV' } });
+  fireEvent.click(screen.getByTestId('source-continue'));
+  await screen.findByTestId('feed-identifier');
+  fireEvent.click(screen.getByTestId('details-continue'));
+  expect(await screen.findByTestId('transport-syslog')).toBeTruthy();
+  expect(screen.getByTestId('transport-vector_native')).toBeTruthy();
+  fireEvent.click(within(screen.getByTestId('transport-syslog')).getByRole('radio'));
+  fireEvent.click(screen.getByTestId('transport-continue'));
+  await waitFor(() => expect(mocks.createLogSource).toHaveBeenCalled());
+  expect(await screen.findByTestId('native-transport-snippets')).toBeTruthy();
+  expect(screen.getByTestId('first-event-panel')).toBeTruthy();
+  expect(mocks.createToken).not.toHaveBeenCalled();
+});
+
+it('hides duplicate Step 4 Connect footer actions once FirstEventPanel shows live actions', async () => {
+  const nowIso = new Date().toISOString();
+  mocks.getStatus.mockResolvedValue({
+    source_id: 'lsrc_new',
+    route_key: 'vercel',
+    state: 'receiving_unparsed',
+    deployed: false,
+    lifecycle_status: 'draft',
+    push_capable: true,
+    events_24h: 12,
+    active_tokens: 1,
+    last_seen: nowIso,
+    tokens: [
+      {
+        credential_id: 'cred-1',
+        name: 'vercel-hec',
+        token_prefix: 'nit_TOKENVA',
+        state: 'active',
+        created_at: nowIso,
+        last_used_at: nowIso,
+        revocable: true,
+      },
+    ],
+  });
+
+  renderAddFeed();
+  fireEvent.click(screen.getByTestId('choose-custom-source'));
+  fireEvent.change(screen.getByLabelText('Source name'), { target: { value: 'Vercel' } });
+  fireEvent.click(screen.getByTestId('source-continue'));
+  await screen.findByTestId('feed-identifier');
+  fireEvent.click(screen.getByTestId('details-continue'));
+  fireEvent.click(within(await screen.findByTestId('transport-hec')).getByRole('radio'));
+  fireEvent.click(screen.getByTestId('transport-continue'));
+  await waitFor(() => expect(mocks.createLogSource).toHaveBeenCalled());
+  fireEvent.click(await screen.findByRole('button', { name: /Issue token/ }));
+  await waitFor(() => expect(mocks.createToken).toHaveBeenCalled());
+  fireEvent.click(screen.getByRole('button', { name: 'Copy token' }));
+
+  // FirstEventPanel now owns Review / edit parser + Search / Finish actions
+  expect(await screen.findByTestId('first-event-review-parser-btn')).toBeTruthy();
+  expect(screen.getByTestId('first-event-search-link')).toBeTruthy();
+
+  // Duplicate Step 4 footer buttons underneath FirstEventPanel are suppressed
+  expect(screen.queryByTestId('connect-continue')).toBeNull();
+  expect(screen.queryByTestId('connect-finish')).toBeNull();
 });

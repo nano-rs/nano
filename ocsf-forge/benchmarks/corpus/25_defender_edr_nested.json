@@ -1,0 +1,26 @@
+{
+  "id": "defender_edr_nested",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Microsoft Defender for Endpoint",
+  "description": "Polymorphic Microsoft Defender EDR telemetry combining ProcessCreated, ConnectionSuccess, FileCreated, and AntivirusDetection with nested InitiatingProcess lineage, FileHashes[], and AttackTechniques[].",
+  "expected_format": "json",
+  "expected_class_uids": [
+    1007,
+    4001,
+    1001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"Timestamp\": \"2026-11-27T13:00:01.100Z\", \"DeviceId\": \"dev-01\", \"DeviceName\": \"wks-11.corp.example\", \"ActionType\": \"ProcessCreated\", \"FileName\": \"powershell.exe\", \"FolderPath\": \"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\", \"ProcessId\": 6410, \"ProcessCommandLine\": \"powershell.exe -NoP -Command Get-Host\", \"AccountName\": \"alice\", \"AccountDomain\": \"CORP\", \"FileHashes\": [{\"Algorithm\": \"SHA256\", \"Value\": \"1cd644b750884906b707419c8f40598c04f1402e4e93cbf4a33f3254846dc870\"}], \"InitiatingProcessId\": 4200, \"InitiatingProcessFileName\": \"cmd.exe\", \"InitiatingProcessCommandLine\": \"cmd.exe /c run.bat\", \"InitiatingProcessAccountName\": \"alice\"}",
+    "{\"Timestamp\": \"2026-11-27T13:00:05.200Z\", \"DeviceId\": \"dev-02\", \"DeviceName\": \"wks-12.corp.example\", \"ActionType\": \"ProcessCreated\", \"FileName\": \"whoami.exe\", \"FolderPath\": \"C:\\\\Windows\\\\System32\\\\whoami.exe\", \"ProcessId\": 7210, \"ProcessCommandLine\": \"whoami.exe /priv\", \"AccountName\": \"bob\", \"AccountDomain\": \"CORP\", \"FileHashes\": [{\"Algorithm\": \"SHA256\", \"Value\": \"bda9854320005138f08f8968d2c07fddbb3546e8622c9d349ac847b36cce9ab6\"}], \"InitiatingProcessId\": 5100, \"InitiatingProcessFileName\": \"powershell.exe\", \"InitiatingProcessCommandLine\": \"powershell.exe\", \"InitiatingProcessAccountName\": \"bob\"}",
+    "{\"Timestamp\": \"2026-11-27T13:00:10.300Z\", \"DeviceId\": \"dev-01\", \"DeviceName\": \"wks-11.corp.example\", \"ActionType\": \"ConnectionSuccess\", \"LocalIP\": \"10.10.1.11\", \"LocalPort\": 54120, \"RemoteIP\": \"198.51.100.42\", \"RemotePort\": 443, \"RemoteUrl\": \"https://cdn.example.com/update\", \"Protocol\": \"Tcp\", \"InitiatingProcessId\": 6410, \"InitiatingProcessFileName\": \"powershell.exe\", \"InitiatingProcessAccountName\": \"alice\"}",
+    "{\"Timestamp\": \"2026-11-27T13:00:15.400Z\", \"DeviceId\": \"dev-02\", \"DeviceName\": \"wks-12.corp.example\", \"ActionType\": \"ConnectionSuccess\", \"LocalIP\": \"10.10.1.12\", \"LocalPort\": 55110, \"RemoteIP\": \"203.0.113.88\", \"RemotePort\": 8443, \"Protocol\": \"Tcp\", \"InitiatingProcessId\": 7210, \"InitiatingProcessFileName\": \"curl.exe\", \"InitiatingProcessAccountName\": \"bob\"}",
+    "{\"Timestamp\": \"2026-11-27T13:00:20.500Z\", \"DeviceId\": \"dev-01\", \"DeviceName\": \"wks-11.corp.example\", \"ActionType\": \"FileCreated\", \"FileName\": \"invoice.exe\", \"FolderPath\": \"C:\\\\Users\\\\alice\\\\Downloads\\\\invoice.exe\", \"FileSize\": 65536, \"FileHashes\": [{\"Algorithm\": \"SHA256\", \"Value\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}], \"InitiatingProcessId\": 3100, \"InitiatingProcessFileName\": \"msedge.exe\", \"InitiatingProcessAccountName\": \"alice\"}",
+    "{\"Timestamp\": \"2026-11-27T13:00:25.600Z\", \"DeviceId\": \"dev-02\", \"DeviceName\": \"wks-12.corp.example\", \"ActionType\": \"FileCreated\", \"FileName\": \"loader.dll\", \"FolderPath\": \"C:\\\\ProgramData\\\\Cache\\\\loader.dll\", \"FileSize\": 32768, \"FileHashes\": [{\"Algorithm\": \"SHA256\", \"Value\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}], \"InitiatingProcessId\": 5100, \"InitiatingProcessFileName\": \"powershell.exe\", \"InitiatingProcessAccountName\": \"bob\"}",
+    "{\"Timestamp\": \"2026-11-27T13:00:30.700Z\", \"DeviceId\": \"dev-01\", \"DeviceName\": \"wks-11.corp.example\", \"ActionType\": \"AntivirusDetection\", \"AlertId\": \"da-88001\", \"Title\": \"Suspicious PowerShell download cradle\", \"Severity\": \"High\", \"Category\": \"Execution\", \"ThreatName\": \"Trojan:PowerShell/SyntheticTest.A\", \"RemediationAction\": \"Quarantine\", \"AttackTechniques\": [\"T1059.001 (PowerShell)\", \"T1204 (User Execution)\"], \"FileName\": \"payload.ps1\", \"FolderPath\": \"C:\\\\Users\\\\alice\\\\Downloads\\\\payload.ps1\", \"InitiatingProcessId\": 6410, \"InitiatingProcessFileName\": \"powershell.exe\", \"InitiatingProcessAccountName\": \"alice\"}"
+  ]
+}

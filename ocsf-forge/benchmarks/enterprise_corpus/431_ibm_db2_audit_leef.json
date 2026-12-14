@@ -1,0 +1,23 @@
+{
+  "id": "ibm_db2_audit_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "IBM DB2",
+  "description": "Google SecOps [DB2_DB] (LEEF) — IBM Db2 database audit LEEF 2.0 with custom pipe (0x7c) delimiter",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "LEEF:2.0|IBM|DB2|11.5|CHECKING|0x7c|devTime=2026-11-28T14:22:01Z|usrName=DB2ADMIN|src=10.20.5.33|srcPort=51204|dst=10.20.9.10|dstPort=50000|database=CORPDB|schema=FINANCE|objectName=ACCOUNTS|action=SELECT|status=0|stmtText=SELECT acct_id, balance FROM FINANCE.ACCOUNTS",
+    "LEEF:2.0|IBM|DB2|11.5|VALIDATE|0x7c|devTime=2026-11-28T14:22:07Z|usrName=EVE05|src=203.0.113.77|srcPort=49102|dst=10.20.9.10|dstPort=50000|database=CORPDB|schema=SYSIBM|objectName=SYSAUTH|action=AUTHENTICATE|status=-30082|stmtText=AUTHENTICATION FAILED",
+    "LEEF:2.0|IBM|DB2|11.5|SECMAINT|0x7c|devTime=2026-11-28T14:22:13Z|usrName=SECADM1|src=10.20.0.40|srcPort=52410|dst=10.20.9.10|dstPort=50000|database=CORPDB|schema=FINANCE|objectName=LEDGER|action=GRANT|status=0|stmtText=GRANT SELECT ON FINANCE.LEDGER TO USER ALICE",
+    "LEEF:2.0|IBM|DB2|11.5|OBJMAINT|0x7c|devTime=2026-11-28T14:22:19Z|usrName=ADM_CAROL|src=10.20.0.45|srcPort=53102|dst=10.20.9.11|dstPort=50000|database=HRDB|schema=HR|objectName=TEMP_LOAD|action=DROP|status=0|stmtText=DROP TABLE HR.TEMP_LOAD",
+    "LEEF:2.0|IBM|DB2|11.5|EXECUTE|0x7c|devTime=2026-11-28T14:22:25Z|usrName=SVC_ETL|src=10.20.3.12|srcPort=48210|dst=10.20.9.10|dstPort=50000|database=CORPDB|schema=FINANCE|objectName=INVOICES|action=UPDATE|status=0|stmtText=UPDATE FINANCE.INVOICES SET STATUS=2",
+    "LEEF:2.0|IBM|DB2|11.5|CHECKING|0x7c|devTime=2026-11-28T14:22:31Z|usrName=BOB02|src=10.20.2.21|srcPort=51990|dst=10.20.9.11|dstPort=50000|database=HRDB|schema=HR|objectName=SALARIES|action=SELECT|status=-551|stmtText=UNAUTHORIZED ACCESS TO HR.SALARIES",
+    "LEEF:2.0|IBM|DB2|11.5|AUDIT|0x7c|devTime=2026-11-28T14:22:38Z|usrName=DB2ADMIN|src=10.20.0.40|srcPort=54812|dst=10.20.9.10|dstPort=50000|database=CORPDB|schema=SYSIBM|objectName=AUDIT_POLICY|action=ALTER|status=0|stmtText=ALTER AUDIT POLICY CORP_POLICY CATEGORIES ALL"
+  ]
+}

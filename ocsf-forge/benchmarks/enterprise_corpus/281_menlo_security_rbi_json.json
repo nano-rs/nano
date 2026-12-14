@@ -1,0 +1,22 @@
+{
+  "id": "menlo_security_rbi_json",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Menlo Security Rbi",
+  "description": "Enterprise network firewall sase routing telemetry (JSON) for Menlo Security Rbi [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"event_type\":\"web_isolation\",\"action\":\"isolate\",\"user\":\"alice@corp.example.com\",\"src_ip\":\"10.20.1.15\",\"dst_ip\":\"198.51.100.44\",\"url\":\"https://news.example.org/article/104\",\"domain\":\"news.example.org\",\"http_method\":\"GET\",\"http_status\":200,\"category\":\"News and Media\",\"disposition\":\"safe\",\"isolation_mode\":\"active_render\",\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"event_type\":\"web_threat\",\"action\":\"block\",\"user\":\"bob@corp.example.com\",\"src_ip\":\"10.20.1.16\",\"dst_ip\":\"192.0.2.66\",\"url\":\"https://login-check.example.org/auth\",\"domain\":\"login-check.example.org\",\"http_method\":\"POST\",\"http_status\":403,\"category\":\"Phishing\",\"threat_type\":\"Credential Harvesting\",\"disposition\":\"malicious\",\"isolation_mode\":\"read_only_block\",\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"event_type\":\"file_download\",\"action\":\"sanitize\",\"user\":\"charlie@corp.example.com\",\"src_ip\":\"10.20.1.18\",\"dst_ip\":\"198.51.100.55\",\"url\":\"https://partner.example.com/docs/contract.pdf\",\"domain\":\"partner.example.com\",\"http_method\":\"GET\",\"http_status\":200,\"category\":\"Business\",\"disposition\":\"sanitized_pdf\",\"file_sha256\":\"cccc1111cccc1111cccc1111cccc1111cccc1111cccc1111cccc1111cccc0001\",\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"event_type\":\"file_download\",\"action\":\"block\",\"user\":\"eve@corp.example.com\",\"src_ip\":\"10.20.5.33\",\"dst_ip\":\"203.0.113.199\",\"url\":\"https://drop.example.net/update.iso\",\"domain\":\"drop.example.net\",\"http_method\":\"GET\",\"http_status\":403,\"category\":\"Malware\",\"threat_type\":\"HEAT Malware Delivery\",\"disposition\":\"malicious\",\"file_sha256\":\"dddd2222dddd2222dddd2222dddd2222dddd2222dddd2222dddd2222dddd0002\",\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"event_type\":\"web_isolation\",\"action\":\"allow\",\"user\":\"dave@corp.example.com\",\"src_ip\":\"10.20.1.25\",\"dst_ip\":\"198.51.100.60\",\"url\":\"https://docs.example.com/api\",\"domain\":\"docs.example.com\",\"http_method\":\"GET\",\"http_status\":200,\"category\":\"Information Technology\",\"disposition\":\"safe\",\"isolation_mode\":\"bypass\",\"user_agent\":\"Mozilla/5.0\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"event_type\":\"dlp_violation\",\"action\":\"block\",\"user\":\"frank@corp.example.com\",\"src_ip\":\"10.20.1.40\",\"dst_ip\":\"198.51.100.88\",\"url\":\"https://paste.example.org/new\",\"domain\":\"paste.example.org\",\"http_method\":\"POST\",\"http_status\":403,\"category\":\"File Sharing\",\"threat_type\":\"DLP Paste Block\",\"disposition\":\"policy_blocked\",\"user_agent\":\"Mozilla/5.0\"}"
+  ]
+}

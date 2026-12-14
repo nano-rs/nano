@@ -1,0 +1,22 @@
+{
+  "id": "apache_kafka_authorizer_syslog",
+  "category": "db_storage_backup_dataplane_ot",
+  "vendor": "Apache Kafka Authorizer",
+  "description": "Enterprise db storage backup dataplane ot telemetry (Syslog prose) for Apache Kafka Authorizer [wave3]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 kafka-broker-01 kafka-authorizer: [2026-11-28 14:22:01,112] INFO Principal = User:svc-payments is Allowed Operation = Write from host = 10.20.4.18 on resource = Topic:LITERAL:orders-prod for request = Produce with resourceRefCount = 1 (kafka.authorizer.logger)",
+    "<132>Nov 28 14:22:05 kafka-broker-01 kafka-authorizer: [2026-11-28 14:22:05,224] INFO Principal = User:eve is Denied Operation = Read from host = 10.20.5.33 on resource = Topic:LITERAL:payroll-events for request = Fetch with resourceRefCount = 1 (kafka.authorizer.logger)",
+    "<132>Nov 28 14:22:10 kafka-broker-02 kafka-authorizer: [2026-11-28 14:22:10,336] INFO Principal = User:eve is Denied Operation = AlterConfigs from host = 10.20.5.33 on resource = Cluster:LITERAL:kafka-cluster for request = AlterConfigs with resourceRefCount = 1 (kafka.authorizer.logger)",
+    "<134>Nov 28 14:22:15 kafka-broker-02 kafka-authorizer: [2026-11-28 14:22:15,448] INFO Principal = User:svc-siem is Allowed Operation = Read from host = 10.20.4.20 on resource = Topic:LITERAL:security-audit for request = Fetch with resourceRefCount = 1 (kafka.authorizer.logger)",
+    "<134>Nov 28 14:22:20 kafka-broker-01 kafka-authorizer: [2026-11-28 14:22:20,560] INFO Principal = User:alice is Allowed Operation = Create from host = 10.20.0.15 on resource = Topic:LITERAL:payments-dlq for request = CreateTopics with resourceRefCount = 1 (kafka.authorizer.logger)",
+    "<132>Nov 28 14:22:25 kafka-broker-03 kafka-authorizer: [2026-11-28 14:22:25,672] INFO Principal = User:ANONYMOUS is Denied Operation = Describe from host = 203.0.113.77 on resource = Topic:LITERAL:orders-prod for request = Metadata with resourceRefCount = 1 (kafka.authorizer.logger)"
+  ]
+}

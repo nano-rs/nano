@@ -1,0 +1,24 @@
+{
+  "id": "15_kv_firewall_quoted",
+  "vendor": "NetGuard",
+  "source_hint": "netguard_kv_blind",
+  "description": "Syslog-prefixed key=value firewall logs with quoted strings containing spaces and punctuation across allow/block/drop verdicts.",
+  "semantic_assertions": {
+    "expected_classes": [4001],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"]
+    },
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.55,
+    "min_coverage_live": 0.65,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "2026-11-30T21:30:01Z fw-edge-01 devname=\"fw-edge-01\" type=\"traffic\" action=\"accept\" srcip=10.20.1.15 srcport=52110 dstip=93.184.216.34 dstport=443 proto=TCP sentbyte=1240 rcvdbyte=9820 policyname=\"Allow Outbound HTTPS\" msg=\"Session completed normally\"",
+    "2026-11-30T21:30:02Z fw-edge-01 devname=\"fw-edge-01\" type=\"traffic\" action=\"deny\" srcip=198.51.100.44 srcport=41022 dstip=10.20.1.10 dstport=22 proto=TCP sentbyte=60 rcvdbyte=0 policyname=\"Drop External SSH\" msg=\"Blocked by ingress policy\"",
+    "2026-11-30T21:30:03Z fw-edge-02 devname=\"fw-edge-02\" type=\"traffic\" action=\"accept\" srcip=10.20.2.8 srcport=55301 dstip=8.8.8.8 dstport=53 proto=UDP sentbyte=84 rcvdbyte=196 policyname=\"Allow Corp DNS\" msg=\"UDP flow closed\"",
+    "2026-11-30T21:30:04Z fw-edge-02 devname=\"fw-edge-02\" type=\"traffic\" action=\"deny\" srcip=10.20.9.33 srcport=48011 dstip=203.0.113.99 dstport=445 proto=TCP sentbyte=120 rcvdbyte=0 policyname=\"Block Egress SMB\" msg=\"Blocked lateral SMB attempt\"",
+    "2026-11-30T21:30:05Z fw-edge-01 devname=\"fw-edge-01\" type=\"traffic\" action=\"accept\" srcip=10.20.1.19 srcport=60114 dstip=192.0.2.25 dstport=8443 proto=TCP sentbyte=2048 rcvdbyte=6144 policyname=\"Allow Partner API\" msg=\"Session completed normally\"",
+    "2026-11-30T21:30:06Z fw-edge-02 devname=\"fw-edge-02\" type=\"traffic\" action=\"drop\" srcip=198.51.100.91 srcport=39200 dstip=10.20.1.12 dstport=3306 proto=TCP sentbyte=64 rcvdbyte=0 policyname=\"Drop External DB\" msg=\"Blocked direct MySQL probe\""
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "netscout_arbor_aed_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Netscout",
+  "description": "Google SecOps [ARBOR_EDGE_DEFENSE] (SYSLOG + KV) — NETSCOUT Arbor Edge Defense DDoS and AIF threat block syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 aed-edge-01.corp.example.com ArborAED: time=\"2026-11-28T14:22:01Z\" event=\"BLOCKED_HOST\" action=\"drop\" proto=\"TCP\" src_ip=\"203.0.113.88\" src_port=\"48120\" dst_ip=\"198.51.100.10\" dst_port=\"443\" protection_group=\"Edge-Web-VIP\" reason=\"AIF_Threat_Intel\" packets=\"128\" bytes=\"7680\"",
+    "<130>Nov 28 14:22:07 aed-edge-01.corp.example.com ArborAED: time=\"2026-11-28T14:22:07Z\" event=\"SYN_FLOOD\" action=\"drop\" proto=\"TCP\" src_ip=\"192.0.2.88\" src_port=\"55100\" dst_ip=\"198.51.100.10\" dst_port=\"443\" protection_group=\"Edge-Web-VIP\" reason=\"TCP_SYN_Auth_Fail\" packets=\"4820\" bytes=\"289200\"",
+    "<132>Nov 28 14:22:13 aed-edge-01.corp.example.com ArborAED: time=\"2026-11-28T14:22:13Z\" event=\"DNS_AMP\" action=\"drop\" proto=\"UDP\" src_ip=\"203.0.113.77\" src_port=\"53\" dst_ip=\"198.51.100.12\" dst_port=\"53112\" protection_group=\"Edge-DNS-VIP\" reason=\"DNS_Malformed_Response\" packets=\"940\" bytes=\"481200\"",
+    "<132>Nov 28 14:22:19 aed-edge-02.corp.example.com ArborAED: time=\"2026-11-28T14:22:19Z\" event=\"OUTBOUND_C2\" action=\"block\" proto=\"TCP\" src_ip=\"10.20.8.41\" src_port=\"54812\" dst_ip=\"203.0.113.199\" dst_port=\"4444\" protection_group=\"Corp-Egress\" reason=\"AIF_Botnet_C2\" packets=\"12\" bytes=\"720\"",
+    "<134>Nov 28 14:22:25 aed-edge-02.corp.example.com ArborAED: time=\"2026-11-28T14:22:25Z\" event=\"FLOW_PASS\" action=\"allow\" proto=\"TCP\" src_ip=\"198.51.100.44\" src_port=\"51422\" dst_ip=\"198.51.100.10\" dst_port=\"443\" protection_group=\"Edge-Web-VIP\" reason=\"Clean_Traffic\" packets=\"42\" bytes=\"38400\"",
+    "<132>Nov 28 14:22:31 aed-edge-01.corp.example.com ArborAED: time=\"2026-11-28T14:22:31Z\" event=\"HTTP_FLOOD\" action=\"drop\" proto=\"TCP\" src_ip=\"192.0.2.66\" src_port=\"49200\" dst_ip=\"198.51.100.10\" dst_port=\"80\" protection_group=\"Edge-Web-VIP\" reason=\"HTTP_Rate_Limit\" packets=\"2100\" bytes=\"168000\"",
+    "<132>Nov 28 14:22:38 aed-edge-02.corp.example.com ArborAED: time=\"2026-11-28T14:22:38Z\" event=\"UDP_FLOOD\" action=\"drop\" proto=\"UDP\" src_ip=\"203.0.113.99\" src_port=\"123\" dst_ip=\"198.51.100.15\" dst_port=\"123\" protection_group=\"Edge-Core\" reason=\"NTP_Monlist_Block\" packets=\"1500\" bytes=\"702000\""
+  ]
+}

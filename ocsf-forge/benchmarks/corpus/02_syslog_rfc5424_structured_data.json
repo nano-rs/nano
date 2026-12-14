@@ -1,0 +1,27 @@
+{
+  "id": "syslog_rfc5424_structured_data",
+  "category": "cat1_syslog_network",
+  "vendor": "RFC 5424 Structured-Data Appliance",
+  "description": "RFC 5424 syslog with multiple SD-ELEMENTS, quoted/escaped SD-PARAM values, nil PROCID/MSGID dashes, microsecond fractional timestamps, and auth outcomes.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "user.name",
+    "src_endpoint.ip",
+    "status_id"
+  ],
+  "samples": [
+    "<165>1 2026-11-27T12:00:01.123456Z gw-01.corp.example authd 4421 ID47 [meta@12345 user=\"alice\" ip=\"198.51.100.7\" action=\"login\" status=\"success\" method=\"sso\"] User alice authenticated via SSO",
+    "<164>1 2026-11-27T12:00:05.004120Z gw-01.corp.example authd 4421 ID48 [meta@12345 user=\"bob\" ip=\"203.0.113.19\" action=\"login\" status=\"failure\" reason=\"bad_password\"][geo@12345 country=\"US\" asn=\"64512\"] Authentication failed for bob",
+    "<165>1 2026-11-27T12:01:10.500000Z gw-02.corp.example authd - - [meta@12345 user=\"charlie\" ip=\"192.0.2.41\" action=\"logout\" status=\"success\"] Session closed cleanly",
+    "<164>1 2026-11-27T12:02:22.999001Z gw-01.corp.example authd 4422 ID50 [meta@12345 user=\"eve\" ip=\"203.0.113.77\" action=\"login\" status=\"failure\" reason=\"mfa_timeout\"] MFA challenge expired for eve",
+    "<165>1 2026-11-27T12:03:00.111222Z gw-02.corp.example authd 4430 ID51 [meta@12345 user=\"diana\" ip=\"198.51.100.33\" action=\"login\" status=\"success\" note=\"device \\\"laptop-09\\\"\"] Trusted device login",
+    "<164>1 2026-11-27T12:04:15.250000Z gw-01.corp.example authd 4431 ID52 [meta@12345 user=\"svc-ci\" ip=\"10.20.4.12\" action=\"login\" status=\"success\" method=\"mtls\"] Service token issued",
+    "<163>1 2026-11-27T12:05:30.000000Z gw-02.corp.example authd 4435 ID53 [meta@12345 user=\"admin\" ip=\"203.0.113.200\" action=\"login\" status=\"failure\" reason=\"account_locked\"] Locked account rejected",
+    "<165>1 2026-11-27T12:06:45.777777Z gw-01.corp.example authd 4440 ID54 [meta@12345 user=\"alice\" ip=\"2001:db8:2::11\" action=\"login\" status=\"success\" method=\"webauthn\"] IPv6 hardware key login"
+  ]
+}

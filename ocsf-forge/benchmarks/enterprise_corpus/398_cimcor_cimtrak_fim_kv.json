@@ -1,0 +1,23 @@
+{
+  "id": "cimcor_cimtrak_fim_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Cimcor | File Integrity Monitoring",
+  "description": "Google SecOps [CIMCOR] (SYSLOG + KV) — Cimcor CimTrak file integrity monitoring and auto-remediation syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 cimtrak-01.corp.example.com CimTrak: timestamp=\"2026-11-28T14:22:01Z\" event_id=\"CT-8801\" action=\"Modified\" severity=\"High\" host=\"srv-web-01.corp.example.com\" src_ip=\"10.20.2.10\" user=\"root\" file_name=\"sshd_config\" file_path=\"/etc/ssh/sshd_config\" remediation=\"Reverted\"",
+    "<130>Nov 28 14:22:07 cimtrak-01.corp.example.com CimTrak: timestamp=\"2026-11-28T14:22:07Z\" event_id=\"CT-8802\" action=\"Added\" severity=\"Critical\" host=\"srv-web-01.corp.example.com\" src_ip=\"10.20.2.10\" user=\"www-data\" file_name=\"shell.php\" file_path=\"/var/www/html/shell.php\" remediation=\"Quarantined\"",
+    "<132>Nov 28 14:22:13 cimtrak-01.corp.example.com CimTrak: timestamp=\"2026-11-28T14:22:13Z\" event_id=\"CT-8803\" action=\"Deleted\" severity=\"High\" host=\"dc01.corp.example.com\" src_ip=\"10.20.0.10\" user=\"CORP\\adm_dave\" file_name=\"audit.pol\" file_path=\"C:\\Windows\\System32\\GroupPolicy\\audit.pol\" remediation=\"Restored\"",
+    "<134>Nov 28 14:22:19 cimtrak-01.corp.example.com CimTrak: timestamp=\"2026-11-28T14:22:19Z\" event_id=\"CT-8804\" action=\"Modified\" severity=\"Medium\" host=\"db-prod-01.corp.example.com\" src_ip=\"10.20.9.10\" user=\"postgres\" file_name=\"pg_hba.conf\" file_path=\"/etc/postgresql/16/main/pg_hba.conf\" remediation=\"Alerted\"",
+    "<132>Nov 28 14:22:25 cimtrak-01.corp.example.com CimTrak: timestamp=\"2026-11-28T14:22:25Z\" event_id=\"CT-8805\" action=\"PermissionsChanged\" severity=\"High\" host=\"app-prod-02.corp.example.com\" src_ip=\"10.20.3.12\" user=\"root\" file_name=\"sudoers\" file_path=\"/etc/sudoers\" remediation=\"Reverted\"",
+    "<130>Nov 28 14:22:31 cimtrak-01.corp.example.com CimTrak: timestamp=\"2026-11-28T14:22:31Z\" event_id=\"CT-8806\" action=\"Modified\" severity=\"Critical\" host=\"bastion-01.corp.example.com\" src_ip=\"10.20.2.12\" user=\"root\" file_name=\"authorized_keys\" file_path=\"/root/.ssh/authorized_keys\" remediation=\"Reverted\"",
+    "<134>Nov 28 14:22:38 cimtrak-01.corp.example.com CimTrak: timestamp=\"2026-11-28T14:22:38Z\" event_id=\"CT-8807\" action=\"Added\" severity=\"Low\" host=\"app-prod-01.corp.example.com\" src_ip=\"10.20.3.11\" user=\"deploy\" file_name=\"release.conf\" file_path=\"/opt/app/conf/release.conf\" remediation=\"Approved\""
+  ]
+}

@@ -1,528 +1,173 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * Login page — terminal aesthetic
+ * Login page: a two-column split card (`AuthSplitShell`, shared with every
+ * other sign-in surface).
  *
- * Port of `design-ref/login-terminal.html` + `design-ref/shadcn/login-terminal.jsx`
- * (zip 14 / design system 13). The visual is a fake terminal session running an
- * `auth login --interactive` wizard inside the redesigned app chrome (collapsed
- * rail, breadcrumb topbar, right inspector, bottom status bar). The authentication
- * is real — `login()` / `verifyMfa()` from `AuthContext`. Only the presentation
- * is theatrical.
+ * Left: the sign-in steps (choose method → password → MFA → done, plus the SSO
+ * hand-off). Right (lg and up only): a quiet hero pane with a decorative
+ * OCSF-style event stream, the release, and the transport. Everything is drawn
+ * with the theme tokens, so it follows all nine themes; the theme strip in the
+ * header lets someone switch themes before signing in.
  *
- * What's wired to real data:
- *   - Release version → `__APP_VERSION__` (vite.define from package.json)
- *   - Email + password submit → `login(email, password)` from AuthContext
- *   - 6-digit TOTP / backup code → `verifyMfa(code)` from AuthContext
- *   - MFA setup-required redirect to `/mfa-setup`
- *   - SSO providers fetched from `/api/auth/oidc/providers` and offered in the
- *     primary column directly under the prompt, plus an `sso` prompt command.
- *     They deliberately do NOT live in the inspector: that panel is
- *     `hidden lg:flex`, so SSO was unreachable below the lg breakpoint
- *     (NAN-2179). Presentation state lives in `login-auth-methods.ts`.
+ * Real auth, nothing theatrical:
+ *   - Email + password → `login(email, password)` from AuthContext
+ *   - TOTP / backup code → `verifyMfa(code)`; MFA setup-required → `/mfa-setup`
+ *   - SSO providers from `/api/auth/oidc/providers` → `loginWithOidc(slug, from)`
+ *   - Which methods the tenant accepts from `/api/auth/methods` (NAN-2181)
+ *   - Every SSO / login-mode presentation decision goes through
+ *     `login-auth-methods.ts`; SSO is never behind a viewport gate (NAN-2179).
  *
- * What's intentionally NOT exposed:
- *   - Last-login user / IP / "from" location lines from the mockup. Pre-auth
- *     we don't surface other accounts' identity or any session-history hint.
+ * Remembered method: with "Make my choice the default on this device" ticked,
+ * the chosen method (a provider slug, or `email`) is stored under
+ * `nano-login-default`. Next time, if that method is still offered, the page
+ * opens on a "Welcome back" card. A fresh browser always lands on the full
+ * method list with the email form visible (the e2e driver depends on it).
  *
- * Mostly visual flair (boot lines, status chips, trust marks, keyboard hints,
- * MTTR / events-per-second numbers) matches the mockup. They're cosmetic — no
- * backend probes feed them and that's OK; they live on a pre-auth page.
+ * Not exposed pre-auth: last-login user, IP, or anything tied to the email
+ * being typed.
  */
 
-import { useState, useEffect, useRef, FormEvent, KeyboardEvent } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
-import { Terminal, RefreshCw, Check, ArrowUpRight } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { ArrowLeft, Check, Eye, EyeOff, RefreshCw } from 'lucide-react';
+
+import { AuthSplitShell } from '@/components/auth/AuthSplitShell';
+import {
+  AUTH_FOCUS as FOCUS,
+  AUTH_INPUT as INPUT,
+  AUTH_LINK_BUTTON as LINK_BUTTON,
+  AUTH_MUTED_LINK_BUTTON as MUTED_LINK_BUTTON,
+  AUTH_PRIMARY_BUTTON as PRIMARY_BUTTON,
+  AUTH_SECONDARY_BUTTON as SECONDARY_BUTTON,
+  InlineError,
+  StepHeader,
+} from '@/components/auth/auth-ui';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { Checkbox } from '@/components/ui/checkbox';
+import { sanitizeReturnPath, useAuth, type OidcProvider } from '@/contexts/AuthContext';
 import { getSsoIcon } from '@/enterprise/components/icons/SsoIcons';
-import { Logo } from '@/components/ui/logo';
-import { useAuth, OidcProvider } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { OUTSIDE_ARRIVAL_STATE } from '@/lib/search-auto-run';
 import { cn } from '@/lib/utils';
 import {
   SSO_PANEL_CLASS,
-  authMethodsLine,
-  parseSsoCommand,
   resolveLoginMode,
   resolveSsoSurface,
-  resolveSsoTarget,
   showPasswordPrompt,
   showSsoPanel,
+  type OidcProviderRef,
   type SsoSurface,
 } from './login-auth-methods';
-import { OUTSIDE_ARRIVAL_STATE } from '@/lib/search-auto-run';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
 
-type Step = 'email' | 'password' | 'mfa' | 'done';
+/** localStorage key for the remembered sign-in method (a provider slug or `email`). */
+const LOGIN_DEFAULT_KEY = 'nano-login-default';
+const EMAIL_METHOD = 'email';
+const MAX_ATTEMPTS = 5;
 
-type LineKind = 'cmd' | 'sys' | 'err' | 'warn' | 'good' | 'hint' | 'help';
+type Step = 'email' | 'sso' | 'password' | 'mfa' | 'done';
 
-interface CmdPayload {
-  prompt: string;
-  cmd: string;
+function readDefault(): string | null {
+  try {
+    return window.localStorage.getItem(LOGIN_DEFAULT_KEY);
+  } catch {
+    return null;
+  }
 }
 
-interface Line {
-  id: string;
-  kind: LineKind;
-  text: string | CmdPayload | null;
+function writeDefault(value: string | null) {
+  try {
+    if (value === null) window.localStorage.removeItem(LOGIN_DEFAULT_KEY);
+    else window.localStorage.setItem(LOGIN_DEFAULT_KEY, value);
+  } catch {
+    // Storage blocked (private mode, policy): the default is a convenience only.
+  }
 }
 
-let lineCounter = 0;
-const makeLine = (kind: LineKind, text: Line['text']): Line => ({
-  id: `l-${++lineCounter}`,
-  kind,
-  text,
-});
+// ── Small pieces ───────────────────────────────────────────────────────
 
-// Inline terminal-line renderer. Tone follows the mockup:
-//   sys = muted, err = destructive, warn = warning, good = success,
-//   hint = italic muted, help = special card render
-function TermLine({ kind, children }: { kind: Exclude<LineKind, 'cmd' | 'help'>; children: React.ReactNode }) {
+function BackButton({ onClick }: { onClick: () => void }) {
   return (
-    <div
+    <button
+      type="button"
+      onClick={onClick}
       className={cn(
-        'font-mono text-[12.5px] leading-[1.6] min-w-0 break-words',
-        kind === 'sys' && 'text-foreground/85',
-        kind === 'err' && 'text-destructive',
-        kind === 'warn' && 'text-[var(--warning)]',
-        kind === 'good' && 'text-[var(--success)]',
-        kind === 'hint' && 'text-muted-foreground/60 italic',
+        'inline-flex w-fit items-center gap-1.5 rounded-sm text-[12px] text-muted-foreground hover:text-foreground',
+        FOCUS,
       )}
     >
-      {children}
-    </div>
+      <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+      Back
+    </button>
   );
 }
 
-function CmdEcho({ prompt, cmd }: CmdPayload) {
+function DefaultPill() {
   return (
-    <div className="flex items-start gap-2 font-mono text-[12.5px] leading-[1.6]">
-      <span className="text-muted-foreground/60 select-none shrink-0 whitespace-nowrap">{prompt}</span>
-      <span className="text-primary select-none shrink-0">$</span>
-      <span className="flex-1 min-w-0 break-words text-foreground">{cmd}</span>
-    </div>
+    <span className="shrink-0 rounded-sm border border-[var(--border-2)] px-1 py-px font-mono text-[9.5px] tracking-[0.08em] text-primary">
+      DEFAULT
+    </span>
   );
 }
 
-function HelpCard({ ssoAvailable }: { ssoAvailable: boolean }) {
-  const rows: [string, string][] = [
-    ['help · ?', 'show this table'],
-    ['back', 'step back one prompt'],
-    ['clear', 'clear scrollback'],
-    ['^C', 'abort current prompt'],
-  ];
-  // Only advertised when the tenant actually has providers — listing a command
-  // that always answers "none configured" is noise on a password-only tenant.
-  if (ssoAvailable) {
-    rows.splice(1, 0, ['sso', 'list single sign-on providers']);
-    rows.splice(2, 0, ['sso <name>', 'continue with that provider']);
+/** Grid columns for the provider buttons: wide enough that long names never clip. */
+function ssoGridClass(providers: readonly OidcProviderRef[]): string {
+  if (providers.length <= 1) return 'grid-cols-1';
+  if (providers.length === 2) {
+    // Long names get a row each on narrow screens rather than clipping.
+    return providers.some((p) => p.name.length > 10) ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-2';
   }
-  return (
-    <div
-      className="my-1.5 ml-[9ch] rounded-md border border-border px-3 py-2.5 max-w-[78ch]"
-      style={{ background: 'var(--card-2)' }}
-    >
-      <div className="font-mono text-[10.5px] text-muted-foreground uppercase tracking-[0.14em] mb-1.5">
-        commands
-      </div>
-      <div className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 font-mono text-[11.5px]">
-        {rows.map(([k, v]) => (
-          <div key={k} className="contents">
-            <span className="text-foreground">{k}</span>
-            <span className="text-muted-foreground">{v}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
+  const short = providers.every((p) => p.name.length <= 10);
+  return short ? 'grid-cols-2 sm:grid-cols-3' : 'grid-cols-1 sm:grid-cols-2';
 }
 
-function TermGroup({ children }: { children: React.ReactNode }) {
-  return <div style={{ paddingLeft: '9ch' }}>{children}</div>;
-}
-
-// ── Fake telemetry ──────────────────────────────────────────────────
-//
-// The mockup has a live-tenant feel — events/s + open-cases + MTTR + sensor
-// counts that drift every couple of seconds. Pre-auth we have no real
-// telemetry to wire, so this is theatre. Stable per-mount baselines + a
-// small jitter on the busy values, frozen on the labels.
-//
-// Things deliberately NOT surfaced (security):
-//   - Last-login user / timestamp / IP
-//   - Tenant identifier tied to the email being typed
-//   - Anything that would help an attacker fingerprint the install
-const STATIC_BUILD_HASH = '2a7c91f'; // matches the mockup; cosmetic only.
-const STATIC_SIG = 'sha256:2a7c…e91f';
-const STATIC_LATENCY_P50 = 34;
-
-interface FakeStats {
-  eps: number;
-  cases: number;
-  mttr: number;
-  sensorsUp: number;
-  sensorsTotal: number;
-}
-
-function useFakeStats(): FakeStats {
-  // Stable base on first render — mount-time random within a sensible
-  // SOC-ish range. eps drifts via a 1.8s ticker; everything else is fixed
-  // for this session. Don't reseed on re-render or the values will jiggle
-  // on every state change.
-  const baseRef = useRef<FakeStats | null>(null);
-  if (!baseRef.current) {
-    baseRef.current = {
-      eps: 12_700 + Math.floor(Math.random() * 800),
-      cases: 47,
-      mttr: 14,
-      sensorsUp: 312,
-      sensorsTotal: 314,
-    };
-  }
-  const [stats, setStats] = useState<FakeStats>(baseRef.current);
-  useEffect(() => {
-    const id = setInterval(() => {
-      setStats((prev) => ({ ...prev, eps: Math.max(8000, prev.eps + (Math.floor(Math.random() * 401) - 200)) }));
-    }, 1800);
-    return () => clearInterval(id);
-  }, []);
-  return stats;
-}
-
-function useClock(): Date {
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(id);
-  }, []);
-  return now;
-}
-
-function fmtClock(d: Date): string {
-  const hh = String(d.getUTCHours()).padStart(2, '0');
-  const mm = String(d.getUTCMinutes()).padStart(2, '0');
-  const ss = String(d.getUTCSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss} UTC`;
-}
-
-function WelcomeBanner({ version, stats }: { version: string; stats: FakeStats }) {
-  return (
-    <div className="mb-4">
-      <Logo className="h-6 select-none" size="normal" />
-      <div className="mt-3 font-mono text-[11.5px] text-muted-foreground leading-[1.65]">
-        <div>
-          <span className="text-muted-foreground/60">release</span>{' '}
-          <span className="text-foreground/85">v{version}</span>{'   '}
-          <span className="text-muted-foreground/60">· build</span>{' '}
-          <span className="text-foreground/85">{STATIC_BUILD_HASH}</span>
-        </div>
-        <div>
-          <span className="text-muted-foreground/60">status</span>{'    '}
-          <span className="text-[var(--success)]">● operational</span>{'   '}
-          <span className="text-muted-foreground/60">· latency p50</span>{' '}
-          <span className="text-foreground/85">{STATIC_LATENCY_P50}ms</span>{'   '}
-          <span className="text-muted-foreground/60">· events/s</span>{' '}
-          <span className="text-foreground/85 tabular-nums">{stats.eps.toLocaleString()}</span>
-        </div>
-      </div>
-      <div
-        className="mt-3 font-mono text-[11px] text-muted-foreground/60 leading-[1.55] max-w-[78ch]"
-        style={{ textWrap: 'pretty' as React.CSSProperties['textWrap'] }}
-      >
-        Welcome to nano. Authenticated sessions are logged and tied to your identity for audit.
-        Type <span className="text-foreground/85">help</span> for commands ·{' '}
-        <span className="text-foreground/85">^C</span> to abort at any prompt.
-      </div>
-    </div>
-  );
-}
-
-function Rail() {
-  // Collapsed/locked rail per mockup — visual only, matches the rest of the
-  // app's left-rail width so the chrome reads as continuous post-login.
-  // Uses the real nano Logo so brand identity stays consistent post-login;
-  // the mockup's `n + dot` letter-mark was a placeholder.
-  return (
-    <div
-      className="hidden md:flex flex-col border-r border-border shrink-0 w-[44px]"
-      style={{ background: 'var(--background)' }}
-    >
-      <div className="h-[42px] flex items-center justify-center">
-        <Logo className="w-5 h-5" size="small" />
-      </div>
-      <div className="flex-1" />
-      <div className="py-2 flex justify-center border-t border-border">
-        <button
-          className="w-8 h-8 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-          title="Switch tenant"
-          type="button"
-          disabled
-        >
-          <RefreshCw className="w-[14px] h-[14px]" />
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function Topbar({ step, version }: { step: Step; version: string }) {
-  const trail = [
-    { label: 'auth', mono: false },
-    {
-      label:
-        step === 'email'
-          ? 'identify'
-          : step === 'password'
-          ? 'verify'
-          : step === 'mfa'
-          ? 'mfa challenge'
-          : 'established',
-      mono: false,
-    },
-  ];
-  return (
-    <div
-      className="h-[42px] px-3 flex items-center gap-3 border-b border-border shrink-0"
-      style={{ background: 'var(--panel)' }}
-    >
-      <div className="flex items-center gap-1.5 text-[12px] min-w-0 shrink-0">
-        {trail.map((t, i) => (
-          <div key={i} className="flex items-center gap-1.5 shrink-0">
-            {i > 0 && <span className="text-muted-foreground/60 shrink-0">/</span>}
-            <span
-              className={cn(
-                'whitespace-nowrap shrink-0',
-                t.mono && 'font-mono',
-                i === trail.length - 1 ? 'text-foreground/85' : 'text-muted-foreground',
-              )}
-            >
-              {t.label}
-            </span>
-          </div>
-        ))}
-      </div>
-      <span className="flex-1" />
-      <div className="hidden sm:flex items-center gap-1.5 text-[11px] shrink-0">
-        <span className="h-[22px] inline-flex items-center gap-1.5 px-2 rounded-md border border-border text-muted-foreground font-mono whitespace-nowrap">
-          <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)] animate-pulse" />
-          operational
-        </span>
-        <span className="h-[22px] inline-flex items-center gap-1.5 px-2 rounded-md border border-border text-muted-foreground font-mono whitespace-nowrap">
-          v{version}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-function StatusBar({
-  step,
-  version,
-  authError,
-  stats,
-  clock,
+function SsoButtons({
+  providers,
+  savedDefault,
+  launching,
+  disabled,
+  onPick,
 }: {
-  step: Step;
-  version: string;
-  authError: string | null;
-  stats: FakeStats;
-  clock: Date;
+  providers: readonly OidcProviderRef[];
+  savedDefault: string | null;
+  launching: string | null;
+  disabled: boolean;
+  onPick: (provider: OidcProviderRef) => void;
 }) {
-  const stepLabel = {
-    email: 'awaiting identity',
-    password: 'awaiting password',
-    mfa: 'awaiting mfa · 6-digit code',
-    done: 'session established',
-  }[step];
+  const single = providers.length === 1;
   return (
-    <div
-      className="h-[26px] px-3 flex items-center gap-3 border-t border-border font-mono text-[10.5px] text-muted-foreground tracking-[0.02em] shrink-0 whitespace-nowrap overflow-hidden"
-      style={{ background: 'var(--panel)' }}
-    >
-      <span
-        className={cn(
-          'flex items-center gap-1.5 shrink-0 whitespace-nowrap',
-          step === 'done' ? 'text-[var(--success)]' : 'text-primary',
-          authError && 'text-destructive',
-        )}
-      >
-        <span
-          className={cn(
-            'w-1.5 h-1.5 rounded-full',
-            step === 'done' ? 'bg-[var(--success)]' : 'bg-primary animate-pulse',
-            authError && 'bg-destructive',
-          )}
-        />
-        {authError ? 'auth failed · retry' : stepLabel}
-      </span>
-      <span className="text-muted-foreground/60 shrink-0">·</span>
-      <span className="shrink-0 whitespace-nowrap">TLS 1.3 · cert pinned</span>
-      <span className="text-muted-foreground/60 shrink-0 hidden xl:inline">·</span>
-      <span className="shrink-0 whitespace-nowrap hidden xl:inline">
-        sig <span className="text-foreground/85">{STATIC_SIG}</span>
-      </span>
-      <span className="flex-1" />
-      <span className="shrink-0 whitespace-nowrap">
-        <span className="text-muted-foreground/60">events/s</span>{' '}
-        <span className="text-foreground/85 tabular-nums">{stats.eps.toLocaleString()}</span>
-      </span>
-      <span className="text-muted-foreground/60 shrink-0">·</span>
-      <span className="shrink-0 whitespace-nowrap tabular-nums">{fmtClock(clock)}</span>
-      <span className="text-muted-foreground/60 shrink-0">·</span>
-      <span className="shrink-0 whitespace-nowrap">
-        <span className="text-muted-foreground/60">build</span>{' '}
-        <span className="text-foreground/85">v{version}</span>
-      </span>
+    <div role="group" aria-label="Single sign-on providers" className={cn('grid gap-2', ssoGridClass(providers))}>
+      {providers.map((p) => {
+        const Icon = getSsoIcon(p);
+        const busy = launching === p.slug;
+        return (
+          <button
+            // The public providers endpoint returns only {slug, name}; the slug
+            // is unique per tenant.
+            key={p.slug}
+            type="button"
+            onClick={() => onPick(p)}
+            disabled={disabled}
+            aria-label={`Continue with ${p.name}`}
+            aria-busy={busy}
+            title={p.name}
+            className={cn(SECONDARY_BUTTON, 'h-10 min-w-0 justify-center px-3 text-[13px]')}
+          >
+            <Icon className="h-[18px] w-[18px] shrink-0 text-muted-foreground" />
+            <span className="min-w-0 truncate">{single ? `Continue with ${p.name}` : p.name}</span>
+            {savedDefault === p.slug && <DefaultPill />}
+            {busy && <LoadingIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+          </button>
+        );
+      })}
     </div>
   );
 }
 
-function StatCell({ k, v, sub }: { k: string; v: string | number; sub: string }) {
-  return (
-    <div className="px-2.5 py-2">
-      <div className="text-[9.5px] font-mono text-muted-foreground uppercase tracking-[0.1em]">{k}</div>
-      <div className="text-[15px] font-semibold text-foreground tracking-[-0.01em] tabular-nums mt-0.5">{v}</div>
-      <div className="text-[9.5px] font-mono text-muted-foreground/60 mt-0.5">{sub}</div>
-    </div>
-  );
-}
-
-// Hoisted out of Inspector so its identity is stable across re-renders.
-// Defining it inside Inspector caused React to treat each tick of the
-// useClock / useFakeStats updates (1s / 1.8s) as a new component type
-// and remount every Section's subtree — visible as the nano Logo
-// flickering under TENANT every second, because Logo's own
-// mounted-gate useEffect ran from scratch on each remount.
-function InspectorSection({
-  title,
-  rightSlot,
-  children,
-}: {
-  title: string;
-  rightSlot?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="border-b border-border">
-      <div className="px-3 py-2 flex items-center gap-2 whitespace-nowrap">
-        <span className="text-[10px] font-mono text-muted-foreground uppercase tracking-[0.14em] whitespace-nowrap">
-          {title}
-        </span>
-        <span className="flex-1" />
-        {rightSlot}
-      </div>
-      <div className="px-3 pb-3">{children}</div>
-    </div>
-  );
-}
-
-function Inspector({ stats, ssoEnabled }: { stats: FakeStats; ssoEnabled: boolean }) {
-  const Section = InspectorSection;
-
-  return (
-    <div
-      className="hidden lg:flex w-[300px] shrink-0 border-l border-border flex-col"
-      style={{ background: 'var(--panel)' }}
-    >
-      <Section title="tenant">
-        <div
-          className="rounded-md border border-border p-2.5 space-y-1.5"
-          style={{ background: 'var(--card)' }}
-        >
-          <div className="flex items-center gap-2">
-            <Logo className="w-7 h-7" size="small" />
-            <div className="min-w-0">
-              <div className="text-[12.5px] font-semibold text-foreground truncate">nano</div>
-              <div className="text-[10.5px] font-mono text-muted-foreground whitespace-nowrap">
-                control-plane
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center justify-between pt-1 border-t border-border">
-            <span className="text-[10.5px] font-mono text-muted-foreground">environment</span>
-            <span className="text-[11px] font-mono text-foreground">production</span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-[10.5px] font-mono text-muted-foreground">release channel</span>
-            <span className="text-[11px] font-mono text-foreground">stable</span>
-          </div>
-        </div>
-      </Section>
-
-      <Section
-        title="live · tenant metrics"
-        rightSlot={<span className="text-[9.5px] font-mono text-muted-foreground/60">tick 1.8s</span>}
-      >
-        <div
-          className="rounded-md border border-border overflow-hidden"
-          style={{ background: 'var(--card)' }}
-        >
-          <div className="grid grid-cols-2 divide-x divide-border">
-            <StatCell k="events/s" v={stats.eps.toLocaleString()} sub="rolling 5m" />
-            <StatCell k="open cases" v={stats.cases} sub="3 critical" />
-          </div>
-          <div className="grid grid-cols-2 divide-x divide-border border-t border-border">
-            <StatCell k="mttr p50" v={`${stats.mttr}m`} sub="24h" />
-            <StatCell
-              k="sensors"
-              v={`${stats.sensorsUp}/${stats.sensorsTotal}`}
-              sub={`${stats.sensorsTotal - stats.sensorsUp} degraded`}
-            />
-          </div>
-        </div>
-      </Section>
-
-      {/*
-        No SSO section here. Provider actions live in the primary column beside
-        the prompt (NAN-2179) — this panel is `hidden lg:flex`, so anything that
-        only appears here is unreachable below the lg breakpoint.
-      */}
-
-      <Section title="keyboard">
-        <div className="space-y-1 font-mono text-[10.5px]">
-          {[
-            ['enter', 'submit'],
-            ['^C', 'abort'],
-            ['^L', 'clear'],
-            ['?', 'help'],
-          ].map(([k, v]) => (
-            <div key={k} className="flex items-center justify-between gap-2 whitespace-nowrap">
-              <kbd className="px-1.5 py-px rounded bg-foreground/[0.06] text-foreground text-[10px] border border-border shrink-0">
-                {k}
-              </kbd>
-              <span className="text-muted-foreground shrink-0">{v}</span>
-            </div>
-          ))}
-        </div>
-      </Section>
-
-      <Section title="commands">
-        <div className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 font-mono text-[10.5px]">
-          {[
-            ['help', 'show help'],
-            ...(ssoEnabled ? [['sso', 'list providers']] : []),
-            ['back', 'prev prompt'],
-            ['clear', 'clear log'],
-          ].map(([k, v]) => (
-            <div key={k} className="contents">
-              <span className="text-foreground whitespace-nowrap">{k}</span>
-              <span className="text-muted-foreground whitespace-nowrap truncate">{v}</span>
-            </div>
-          ))}
-        </div>
-      </Section>
-
-      <div className="px-3 py-3 mt-auto">
-        <div className="text-[10px] font-mono text-muted-foreground/60">
-          nano.rs/docs · status.nano.rs
-        </div>
-      </div>
-    </div>
-  );
-}
+// ── Page ───────────────────────────────────────────────────────────────
 
 export function Login() {
   const navigate = useNavigate();
@@ -544,91 +189,110 @@ export function Login() {
   useDocumentTitle('Login');
 
   // SSO/OIDC is enterprise-only (NAN-745). Open builds skip the providers
-  // fetch, hide the inspector SSO panel, and drop the email-step "or use SSO"
-  // hint — local credentials remain the only auth path.
-  const { capabilities } = useCapabilities();
+  // fetch and never render an SSO surface.
+  const { capabilities, fallback: capabilitiesFallback } = useCapabilities();
+  // Before `/api/capabilities` answers, `sso` is a fail-closed guess (false).
+  // In an enterprise bundle treat SSO as still loading rather than resolving
+  // to "no providers" (which would flash "No sign-in method is available" on
+  // an SSO-only tenant, or the full list before a saved SSO default loads).
+  const capabilitiesPending = capabilitiesFallback === true && __EDITION__ !== 'open';
   const ssoEnabled = capabilities.sso;
-
-  const version = __APP_VERSION__;
-  const stats = useFakeStats();
-  const clock = useClock();
+  // Only ever a safe in-app path, never `/login` itself (loop) or an
+  // off-origin `//host` / `/\host` form: it feeds navigate(), /mfa-setup,
+  // the OIDC round trip and the session-expired state below.
+  const rawFrom = (location.state as { from?: string } | null)?.from;
+  const returnTo = rawFrom ? sanitizeReturnPath(rawFrom) : undefined;
 
   const [step, setStep] = useState<Step>('email');
+  // Direction of the last step change: 1 forward, -1 back (slide direction).
+  const [dir, setDir] = useState<1 | -1>(1);
   const [email, setEmail] = useState('');
-  const [, setPassword] = useState('');
-  const [draft, setDraft] = useState('');
-  const [history, setHistory] = useState<Line[]>([]);
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [code, setCode] = useState('');
+  const [backupMode, setBackupMode] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [oidcProviders, setOidcProviders] = useState<OidcProvider[]>([]);
-  const [loadingProviders, setLoadingProviders] = useState(true);
-  // Distinguishes "endpoint unreachable" from "no providers configured". These
-  // used to collapse into the same empty array, so a broken SSO backend was
-  // presented as a tenant that had simply never enabled SSO.
-  const [providersFailed, setProvidersFailed] = useState(false);
-  const [providersReload, setProvidersReload] = useState(0);
-  const [ssoLoading, setSsoLoading] = useState<string | null>(null);
-  // NAN-2181: null until `/api/auth/methods` answers. Deliberately not
-  // defaulted to true — an optimistic default renders a password prompt on
-  // every load of an SSO-only tenant, which is the exact thing the setting
-  // exists to remove.
-  const [localPasswordEnabled, setLocalPasswordEnabled] = useState<boolean | null>(null);
-  // Per-session counter for password attempts. Resets when the user goes
-  // back to the email step or successfully authenticates. Drives the
-  // attempts chip under the password prompt + the escalating hint copy
-  // ("check caps lock", then "consider a password reset").
+  const [formError, setFormError] = useState<string | null>(null);
+  // Per-identity count of failed password attempts. The server owns lockout;
+  // this only drives the `attempt n/5` badge (asserted by e2e test_auth.py).
   const [attempts, setAttempts] = useState(0);
 
-  const inputRef = useRef<HTMLInputElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  // True once the terminal has rendered for the first time. After that we
-  // never replace the page with the global auth spinner — the input's
-  // own busy indicator covers in-flight login() / verifyMfa() calls.
-  const terminalShownRef = useRef(false);
+  const [oidcProviders, setOidcProviders] = useState<OidcProvider[]>([]);
+  // Tracks which `providersReload` epoch has settled; staying behind
+  // `providersReload` keeps SSO in the loading state synchronously on the very
+  // render `ssoEnabled` flips false -> true (zero 1-frame flash before effects).
+  const [providersSettledEpoch, setProvidersSettledEpoch] = useState(-1);
+  // "Endpoint unreachable" vs "no providers configured" (NAN-2179).
+  const [providersFailed, setProvidersFailed] = useState(false);
+  const [providersReload, setProvidersReload] = useState(0);
+  const [ssoTarget, setSsoTarget] = useState<OidcProviderRef | null>(null);
+  const [ssoProgress, setSsoProgress] = useState(false);
+  // NAN-2181: null until `/api/auth/methods` answers. Not defaulted to true:
+  // that would flash a password form on every load of an SSO-only tenant.
+  const [localPasswordEnabled, setLocalPasswordEnabled] = useState<boolean | null>(null);
 
-  const sessionExpired = (location.state as { sessionExpired?: boolean })?.sessionExpired;
+  const [savedDefault, setSavedDefault] = useState<string | null>(readDefault);
+  const [remember, setRemember] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+
+  // Session-expired notice survives clearing the location state below.
+  const [sessionExpired] = useState(
+    () => !!(location.state as { sessionExpired?: boolean } | null)?.sessionExpired,
+  );
+
+  const emailRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
+  const codeRef = useRef<HTMLInputElement>(null);
+  // True once the page has rendered. After that `authLoading` cycles come from
+  // an in-flight login()/verifyMfa()/loginWithOidc(), which must stay inline:
+  // swapping in the full-page spinner would flash between password and MFA.
+  const shownRef = useRef(false);
 
   // Single source of truth for every SSO presentation decision on this page.
+  const loadingProviders = capabilitiesPending || (ssoEnabled && providersSettledEpoch !== providersReload);
   const ssoSurface: SsoSurface = resolveSsoSurface({
-    ssoEnabled,
+    ssoEnabled: ssoEnabled || capabilitiesPending,
     loading: loadingProviders,
     failed: providersFailed,
     providers: oidcProviders,
   });
   const ssoProviders = ssoSurface.kind === 'providers' ? ssoSurface.providers : [];
-
-  // NAN-2181: whether this tenant offers the password wizard at all.
-  const loginMode = resolveLoginMode({
-    localPassword: localPasswordEnabled,
-    sso: ssoSurface,
-  });
+  const loginMode = resolveLoginMode({ localPassword: localPasswordEnabled, sso: ssoSurface });
   const passwordPromptVisible = showPasswordPrompt(loginMode);
 
-  const prompt =
-    step === 'email'
-      ? 'nano@auth:~$'
-      : step === 'password'
-      ? 'nano@auth:~$'
-      : step === 'mfa'
-      ? 'nano@auth/mfa:~$'
-      : 'nano@auth:~$';
+  // A remembered method only counts while it is still on offer.
+  const defaultProvider =
+    savedDefault && savedDefault !== EMAIL_METHOD
+      ? ssoProviders.find((p) => p.slug === savedDefault) ?? null
+      : null;
+  // A default (and the "remember" checkbox) only means something when there is
+  // more than one method to choose between.
+  const methodCount = (passwordPromptVisible ? 1 : 0) + ssoProviders.length;
+  const hasChoice = methodCount > 1;
+  const defaultValid =
+    hasChoice && (savedDefault === EMAIL_METHOD ? passwordPromptVisible : defaultProvider !== null);
+  const activeDefault = defaultValid ? savedDefault : null;
+  // Remembered method while the provider list is still loading: wait rather
+  // than flash the full list and then swap to the quick card. Applies to an
+  // email default too, since whether there is a choice depends on the list.
+  const defaultPending = !!savedDefault && ssoSurface.kind === 'loading';
 
-  // ── Effects ────────────────────────────────────────────────────────
+  // ── Effects ──────────────────────────────────────────────────────────
+
   useEffect(() => {
     if (isAuthenticated && !authLoading) {
-      const returnTo = (location.state as { from?: string })?.from || '/';
       // NAN-5235: the original URL was an arrival from outside the app.
-      navigate(returnTo, { replace: true, state: OUTSIDE_ARRIVAL_STATE });
+      navigate(returnTo || '/', { replace: true, state: OUTSIDE_ARRIVAL_STATE });
     }
-  }, [isAuthenticated, authLoading, navigate, location.state]);
+  }, [isAuthenticated, authLoading, navigate, returnTo]);
 
-  // Fetch OIDC providers once. Skipped in open-core builds (no SSO surface).
+  // OIDC providers. Skipped in open-core builds (no SSO surface).
   useEffect(() => {
     if (!ssoEnabled) {
-      setLoadingProviders(false);
+      setProvidersSettledEpoch(-1);
       return;
     }
     let cancelled = false;
-    setLoadingProviders(true);
     setProvidersFailed(false);
     fetch(`${API_BASE_URL}/api/auth/oidc/providers`)
       .then(async (res) => {
@@ -636,28 +300,26 @@ export function Login() {
         return (await res.json()) as OidcProvider[];
       })
       .then((providers) => {
-        if (!cancelled) setOidcProviders(providers);
+        if (!cancelled) setOidcProviders(Array.isArray(providers) ? providers : []);
       })
       .catch(() => {
-        // Never blocks sign-in: local credentials remain available, and the
-        // panel says so rather than silently pretending SSO isn't configured.
+        // Never blocks sign-in: the page says SSO is unavailable rather than
+        // pretending it isn't configured.
         if (!cancelled) {
           setOidcProviders([]);
           setProvidersFailed(true);
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingProviders(false);
+        if (!cancelled) setProvidersSettledEpoch(providersReload);
       });
     return () => {
       cancelled = true;
     };
   }, [ssoEnabled, providersReload]);
 
-  // NAN-2181: which methods this deployment accepts. Public endpoint — the page
-  // has to know before anyone authenticates. A failure falls back to enabled,
-  // because the alternative is a login page offering nothing at all; the server
-  // still rejects the credentials if the tenant really is SSO-only.
+  // NAN-2181: which methods this deployment accepts. A failure falls back to
+  // password enabled; the server still refuses it on an SSO-only tenant.
   useEffect(() => {
     let cancelled = false;
     fetch(`${API_BASE_URL}/api/auth/methods`)
@@ -666,7 +328,7 @@ export function Login() {
         return (await res.json()) as { localPassword: boolean };
       })
       .then((methods) => {
-        if (!cancelled) setLocalPasswordEnabled(methods.localPassword);
+        if (!cancelled) setLocalPasswordEnabled(methods.localPassword !== false);
       })
       .catch(() => {
         if (!cancelled) setLocalPasswordEnabled(true);
@@ -676,769 +338,646 @@ export function Login() {
     };
   }, [providersReload]);
 
-  // When the AuthContext flips MFA-pending, jump our wizard to the mfa step.
   useEffect(() => {
-    if (mfaPending) setStep('mfa');
+    if (mfaPending) {
+      setDir(1);
+      setStep('mfa');
+    }
   }, [mfaPending]);
 
-  // MFA setup-required redirect (preserve legacy behavior).
   useEffect(() => {
     if (mfaSetupPending && challengeToken) {
-      navigate('/mfa-setup', {
-        state: { challengeToken, from: (location.state as { from?: string })?.from || '/' },
-      });
+      navigate('/mfa-setup', { state: { challengeToken, from: returnTo || '/' } });
     }
-  }, [mfaSetupPending, challengeToken, navigate, location.state]);
+  }, [mfaSetupPending, challengeToken, navigate, returnTo]);
 
-  // Echo a sessionExpired notice + auth errors into the terminal scroll.
-  // Lives in an effect so the scroll order matches user-perceived time.
+  // Drop `sessionExpired` from history state so a refresh doesn't repeat the
+  // notice, but keep `from` so sign-in still returns to the original page.
   useEffect(() => {
     if (sessionExpired) {
-      setHistory((h) => [
-        ...h,
-        makeLine('warn', 'session expired · please re-authenticate'),
-      ]);
-      // Clear the location state so a refresh doesn't repeat the line.
-      navigate(location.pathname, { replace: true, state: {} });
+      navigate(location.pathname, { replace: true, state: returnTo ? { from: returnTo } : {} });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionExpired]);
 
-  // Backstop auto-push for auth errors that didn't come through the
-  // password submit path (SSO, OIDC redirect failures, etc.). The
-  // password path pushes its own richer line + attempt count + hints,
-  // and clears `authError` after handling so this effect stays silent
-  // for that flow.
+  // SSO hand-off progress bar: start empty, then fill on the next frame.
   useEffect(() => {
-    if (!authError) return;
-    setHistory((h) => [...h, makeLine('err', `× ${authError}`)]);
-    setBusy(false);
-  }, [authError]);
-
-  // Focus input when step changes; scroll to bottom on new lines.
-  useEffect(() => {
-    inputRef.current?.focus();
+    if (step !== 'sso') {
+      setSsoProgress(false);
+      return;
+    }
+    const id = requestAnimationFrame(() => setSsoProgress(true));
+    return () => cancelAnimationFrame(id);
   }, [step]);
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [history, step]);
 
-  // ── Boot lines ─────────────────────────────────────────────────────
-  // Active config locks `skipBoot: true` per
-  // design_handoff_login_terminal/README.md — welcome banner sits directly
-  // above the prompt with no `auth login --interactive` preamble.
-  const bootLines = useRef<Line[]>([]);
+  // ── Handlers ─────────────────────────────────────────────────────────
 
-  // ── Submit handlers ────────────────────────────────────────────────
-  const pushLines = (...lines: Line[]) => setHistory((h) => [...h, ...lines]);
-
-  const submitEmail = (val: string) => {
-    pushLines(makeLine('cmd', { prompt, cmd: `email: ${val}` }));
-    if (!/.+@.+\..+/.test(val)) {
-      pushLines(makeLine('err', '× invalid email format'));
-      return;
-    }
-    setEmail(val);
-    setAttempts(0); // Fresh identity → fresh attempt budget.
-    // States the tenant's configured methods. The previous line claimed
-    // `provider resolved: local-password`, which read as per-account provider
-    // discovery even though no lookup happens here (NAN-2179).
-    pushLines(makeLine('sys', authMethodsLine(ssoSurface)));
-    setStep('password');
+  const go = (next: Step, direction: 1 | -1 = 1) => {
+    setDir(direction);
+    setStep(next);
   };
 
-  const submitPassword = async (val: string) => {
-    pushLines(
-      makeLine('cmd', { prompt, cmd: `password: ${'•'.repeat(Math.max(10, val.length))}` }),
-    );
-    if (val.length < 1) {
-      pushLines(makeLine('err', '× password required'));
-      return;
-    }
-    setPassword(val);
-    setBusy(true);
-    clearError();
-    try {
-      await login(email, val);
-      // login() resolves before MFA state flips on AuthContext when MFA is
-      // required; the mfaPending effect above transitions us to the mfa
-      // step. When no MFA is set up, we'll get redirected by the
-      // isAuthenticated effect.
-      setAttempts(0);
-      pushLines(makeLine('good', '✓ credentials accepted'));
-    } catch (err) {
-      // Push a richer feedback line in place of the auto-effect. Cap the
-      // displayed counter at 5 (server still owns lockout policy).
-      const message = err instanceof Error ? err.message : 'Invalid email or password';
-      const next = Math.min(attempts + 1, 5);
-      setAttempts(next);
-      // Suppress the auto-push effect so the row isn't doubled.
-      clearError();
-      const followups: Line[] = [];
-      if (next === 1) {
-        followups.push(
-          makeLine(
-            'hint',
-            ssoProviders.length > 0
-              ? 'check caps lock and confirm the email is correct · or continue with single sign-on below'
-              : 'check caps lock and confirm the email is correct',
-          ),
-        );
-      } else if (next >= 3) {
-        followups.push(
-          makeLine(
-            'warn',
-            '  consider resetting your password if this keeps happening',
-          ),
-        );
-      }
-      pushLines(
-        makeLine('err', `× ${message} · attempt ${next} of 5`),
-        ...followups,
-      );
-    } finally {
-      setBusy(false);
-    }
+  const rememberChoice = (method: string) => {
+    if (!remember) return;
+    writeDefault(method);
+    setSavedDefault(method);
   };
 
-  const submitMfa = async (val: string) => {
-    const code = val.replace(/\s/g, '');
-    pushLines(makeLine('cmd', { prompt, cmd: `code: ${code}` }));
-    if (!code) {
-      pushLines(makeLine('err', '× code required'));
-      return;
-    }
-    setBusy(true);
-    clearError();
-    try {
-      await verifyMfa(code);
-      pushLines(makeLine('good', '✓ mfa verified'));
-      pushLines(makeLine('sys', '→ redirecting…'));
-      setStep('done');
-    } catch {
-      // authError effect echoes the message.
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSsoClick = async (slug: string) => {
-    setSsoLoading(slug);
-    clearError();
-    pushLines(makeLine('sys', `→ launching SSO handoff · ${slug}`));
-    try {
-      // #7030: return to the page that sent the analyst here (a fired-rule
-      // Search pivot keeps its query and window), not the login page.
-      await loginWithOidc(slug, (location.state as { from?: string } | null)?.from);
-    } catch {
-      setSsoLoading(null);
-    }
-  };
-
-  // Global commands available at every prompt.
-  const handleGlobalCommand = (lower: string, raw: string): boolean => {
-    if (lower === 'help' || lower === '?') {
-      pushLines(makeLine('cmd', { prompt, cmd: raw }), makeLine('help', null));
-      return true;
-    }
-    if (lower === 'clear' || lower === 'cls') {
-      setHistory([]);
-      return true;
-    }
-    // `sso` / `sso <slug|index>` — keeps the SSO route reachable without
-    // leaving the prompt, for keyboard-only use.
-    const ssoCommand = parseSsoCommand(raw);
-    if (ssoCommand) {
-      pushLines(makeLine('cmd', { prompt, cmd: raw }));
-      // Gated on the same steps as the panel. Without this the command could
-      // hand off to an IdP mid-MFA and abandon a live challenge — exactly what
-      // withholding the panel at that step is meant to prevent.
-      if (!showSsoPanel(step)) {
-        pushLines(
-          makeLine('warn', 'single sign-on is unavailable at this prompt · press ^C to start over'),
-        );
-        return true;
-      }
-      if (ssoSurface.kind === 'loading') {
-        pushLines(makeLine('sys', '→ still checking configured providers · try again shortly'));
-        return true;
-      }
-      if (ssoProviders.length === 0) {
-        pushLines(
-          makeLine(
-            'warn',
-            ssoSurface.kind === 'error'
-              ? 'sso providers could not be loaded · continue with email + password'
-              : 'no sso providers configured · continue with email + password',
-          ),
-        );
-        return true;
-      }
-      if (ssoCommand.kind === 'list') {
-        pushLines(
-          makeLine('sys', '→ configured providers · run `sso <name>` to continue'),
-          ...ssoProviders.map((p, i) =>
-            makeLine('sys', `  [${i + 1}] ${p.slug} · ${p.name}`),
-          ),
-        );
-        return true;
-      }
-      const target = resolveSsoTarget(ssoCommand.target, ssoProviders);
-      if (!target) {
-        pushLines(
-          makeLine('err', `× unknown provider: ${ssoCommand.target}`),
-          makeLine('hint', 'run `sso` to list configured providers'),
-        );
-        return true;
-      }
-      void handleSsoClick(target.slug);
-      return true;
-    }
-    if (lower === 'back') {
-      pushLines(makeLine('cmd', { prompt, cmd: raw }));
-      if (step === 'password') {
-        setStep('email');
-        setPassword('');
-      } else if (step === 'mfa') {
-        cancelMfa();
-        setStep('email');
-        setEmail('');
-        setPassword('');
-        pushLines(makeLine('sys', '→ stepping back to identity'));
-      } else {
-        pushLines(makeLine('warn', 'nothing to go back to'));
-      }
-      return true;
-    }
-    return false;
-  };
-
-  const onSubmitDraft = (e: FormEvent) => {
+  const onEmailSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (busy) return;
-    const raw = draft.trim();
-    if (!raw) return;
-    setDraft('');
-    const lower = raw.toLowerCase();
-    if (handleGlobalCommand(lower, raw)) return;
-    if (step === 'email') return submitEmail(raw);
-    if (step === 'password') return submitPassword(raw);
-    if (step === 'mfa') return submitMfa(raw);
-  };
-
-  // ^C — restart the wizard from scratch. There's no inline edit on a
-  // submitted line in a real terminal, so this is the analyst's escape
-  // hatch when they realize they typed the wrong email two prompts ago.
-  // Drops every per-session field, clears any MFA challenge that may
-  // have been issued, wipes scrollback, and lands back on the email
-  // prompt. ^L preserved as the simpler "just clear the scroll" command.
-  const resetSession = () => {
-    setHistory([
-      makeLine('warn', '^C · session reset · starting over'),
-    ]);
-    setStep('email');
-    setEmail('');
-    setPassword('');
-    setDraft('');
-    setAttempts(0);
-    setBusy(false);
+    const value = email.trim();
+    if (!value) return;
+    setEmail(value);
+    rememberChoice(EMAIL_METHOD);
     clearError();
-    // If we got bounced into the MFA flow before the reset, clear the
-    // AuthContext challenge state too so a fresh email submit starts
-    // from the same baseline as a brand-new tab.
-    if (mfaPending || mfaSetupPending || challengeToken) {
-      cancelMfa();
+    setFormError(null);
+    setAttempts(0); // Fresh identity → fresh attempt budget.
+    setPassword('');
+    setShowPassword(false);
+    go('password');
+  };
+
+  const onPasswordSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (busy || !password) return;
+    setBusy(true);
+    setFormError(null);
+    clearError();
+    try {
+      const outcome = await login(email, password);
+      setAttempts(0);
+      // 'done' only for a completed sign-in, so an MFA login never flashes
+      // "Signed in". MFA setup stays here until the /mfa-setup effect
+      // navigates; a full sign-in is navigated away by the isAuthenticated effect.
+      if (outcome === 'authenticated') go('done');
+      else if (outcome === 'mfa') go('mfa');
+    } catch (err) {
+      const next = Math.min(attempts + 1, MAX_ATTEMPTS);
+      setAttempts(next);
+      setFormError(err instanceof Error && err.message ? err.message : 'Invalid email or password');
+      // The message is shown here; don't let it resurface on another step.
+      clearError();
+      requestAnimationFrame(() => passwordRef.current?.select());
+    } finally {
+      setBusy(false);
     }
   };
 
-  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) {
-      e.preventDefault();
-      resetSession();
-    } else if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) {
-      e.preventDefault();
-      setHistory([]);
+  const onMfaSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const value = code.replace(/\s/g, '');
+    if (busy || !value) return;
+    setBusy(true);
+    clearError();
+    try {
+      await verifyMfa(value);
+      go('done');
+    } catch {
+      // AuthContext sets `error`; it renders inline below the code field.
+      setCode('');
+      requestAnimationFrame(() => codeRef.current?.focus());
+    } finally {
+      setBusy(false);
     }
   };
 
-  const renderLine = (line: Line) => {
-    if (line.kind === 'cmd' && line.text && typeof line.text === 'object') {
-      return <CmdEcho key={line.id} {...(line.text as CmdPayload)} />;
+  const startSso = async (provider: OidcProviderRef) => {
+    rememberChoice(provider.slug);
+    clearError();
+    setSsoTarget(provider);
+    go('sso');
+    try {
+      // #7030: return to the page that sent the analyst here, not /login.
+      await loginWithOidc(provider.slug, returnTo);
+    } catch {
+      // AuthContext sets `error`; show it back on the method list.
+      setSsoTarget(null);
+      go('email', -1);
     }
-    if (line.kind === 'help') {
-      return <HelpCard key={line.id} ssoAvailable={ssoProviders.length > 0} />;
-    }
+  };
+
+  const backToMethods = () => {
+    clearError();
+    setFormError(null);
+    setSsoTarget(null);
+    setPassword('');
+    setShowPassword(false);
+    setShowAll(true);
+    go('email', -1);
+  };
+
+  const backFromMfa = () => {
+    cancelMfa();
+    setCode('');
+    setBackupMode(false);
+    setPassword('');
+    go('password', -1);
+  };
+
+  const clearDefault = () => {
+    writeDefault(null);
+    setSavedDefault(null);
+    setShowAll(true);
+    setDir(1);
+  };
+
+  const showAllMethods = () => {
+    setShowAll(true);
+    setDir(1);
+  };
+
+  // ── View selection ───────────────────────────────────────────────────
+
+  type View =
+    | 'loading'
+    | 'ssoOnlyLoading'
+    | 'unavailable'
+    | 'quick'
+    | 'choose'
+    | 'sso'
+    | 'password'
+    | 'mfa'
+    | 'done';
+
+  let view: View;
+  if (step !== 'email') view = step;
+  else if (loginMode.kind === 'loading' || (defaultPending && !showAll)) view = 'loading';
+  else if (loginMode.kind === 'ssoOnlyLoading') view = 'ssoOnlyLoading';
+  else if (loginMode.kind === 'ssoOnlyUnavailable') view = 'unavailable';
+  else if (savedDefault && defaultValid && !showAll) view = 'quick';
+  else view = 'choose';
+
+  // Focus the step's main field when the view changes.
+  useEffect(() => {
+    if (view === 'choose' || (view === 'quick' && savedDefault === EMAIL_METHOD)) emailRef.current?.focus();
+    else if (view === 'password') passwordRef.current?.focus();
+    else if (view === 'mfa') codeRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
+
+  // ── Initial auth probe ───────────────────────────────────────────────
+  if (authLoading && !shownRef.current) {
     return (
-      <TermGroup key={line.id}>
-        <TermLine kind={line.kind as Exclude<LineKind, 'cmd' | 'help'>}>
-          {String(line.text ?? '')}
-        </TermLine>
-      </TermGroup>
-    );
-  };
-
-  const activePromptLabel =
-    step === 'email' ? 'email: ' : step === 'password' ? 'password: ' : step === 'mfa' ? 'code: ' : '';
-  const placeholder =
-    step === 'email' ? 'you@company.co' : step === 'password' ? '' : step === 'mfa' ? '000000' : '';
-  const isPassword = step === 'password';
-
-  // Step indicator chip values match design_handoff_login_terminal/README.md
-  // (active config "anchored"). Email = [1/3] IDENTIFY, password = [2/3]
-  // VERIFY, mfa = [3/3] MFA CHALLENGE.
-  const stepIndicator =
-    step === 'email'
-      ? { num: '[1/3]', label: 'IDENTIFY' }
-      : step === 'password'
-      ? { num: '[2/3]', label: 'VERIFY' }
-      : step === 'mfa'
-      ? { num: '[3/3]', label: 'MFA CHALLENGE' }
-      : null;
-
-  // ── Authenticating-loader gate ────────────────────────────────────
-  // Only show the full-page spinner during the *initial* auth probe (when
-  // AuthContext is calling /api/auth/me on first mount and we don't yet
-  // know whether the user is logged in). Once the terminal has rendered
-  // once, subsequent `authLoading=true` cycles come from the in-flight
-  // `login()` call — those need to stay inline on the prompt's busy
-  // indicator. Otherwise the screen flashes spinner → terminal between
-  // submitting password and the MFA-code prompt appearing. The
-  // `terminalShownRef` flips on the first non-loading render and
-  // suppresses the spinner forever after.
-  if (authLoading && !terminalShownRef.current) {
-    return (
-      <div className="min-h-screen flex items-center justify-center" style={{ background: 'var(--background)' }}>
-        <LoadingIcon className="w-6 h-6 text-primary" />
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <LoadingIcon className="h-6 w-6 text-primary" />
       </div>
     );
   }
-  terminalShownRef.current = true;
+  shownRef.current = true;
 
-  return (
-    <div className="flex min-h-screen" style={{ background: 'var(--background)' }}>
-      <Rail />
-      <div className="flex-1 flex flex-col min-w-0">
-        <Topbar step={step} version={version} />
-        <div className="flex-1 flex min-h-0">
-          <div className="flex-1 flex flex-col min-w-0 p-3 md:p-5" style={{ background: 'var(--background)' }}>
-            <div
-              className="flex-1 flex flex-col min-h-0 rounded-[10px] border border-border overflow-hidden"
-              style={{ background: 'var(--card)' }}
-            >
-              {/* Tab strip */}
-              <div
-                className="h-[34px] px-1 flex items-end gap-0 border-b border-border shrink-0 whitespace-nowrap"
-                style={{ background: 'var(--card-2)' }}
-              >
-                <div
-                  className="h-full px-3 flex items-center gap-2 rounded-t-md border-t border-l border-r border-border text-[11.5px] -mb-px shrink-0 whitespace-nowrap"
-                  style={{ background: 'var(--card)' }}
-                >
-                  <Terminal className="w-[12px] h-[12px] text-primary shrink-0" />
-                  <span className="font-mono text-foreground whitespace-nowrap">auth login</span>
-                  <span className="text-muted-foreground/60">·</span>
-                  <span className="font-mono text-muted-foreground text-[10.5px] whitespace-nowrap">interactive</span>
-                </div>
-                <div className="flex-1" />
-                <div className="h-full px-2 flex items-center gap-2 font-mono text-[10px] text-muted-foreground/60 shrink-0 whitespace-nowrap">
-                  <span>ansi · 256</span>
-                  <span>·</span>
-                  <span>utf-8</span>
-                </div>
-              </div>
+  // ── Step bodies ──────────────────────────────────────────────────────
 
-              {/* Terminal scroll */}
-              <div
-                ref={scrollRef}
-                className="flex-1 min-h-0 overflow-y-auto scrollbar-thin px-5 py-4 font-mono"
-                onClick={() => inputRef.current?.focus()}
-              >
-                <WelcomeBanner version={version} stats={stats} />
+  const ssoErrorBanner = authError && view !== 'mfa' && view !== 'password' && (
+    <InlineError>
+      <span>{authError}</span>
+    </InlineError>
+  );
 
-                {bootLines.current.map((l) => renderLine(l))}
-                {history.map((l) => renderLine(l))}
+  const sessionExpiredNotice = sessionExpired && (
+    <div
+      role="status"
+      className="rounded-lg border border-border bg-[var(--card-2)] px-3 py-2 text-[12px] text-[var(--warning)]"
+    >
+      Your session expired. Sign in again to continue.
+    </div>
+  );
 
-                {step !== 'done' && passwordPromptVisible && (
-                  <div className="pt-1">
-                    {/*
-                      Anchored prompt — design_handoff_login_terminal/README.md
-                      "anchored" treatment. Bordered card + brand-tinted header
-                      strip (status + path + step indicator) over the input row.
-                    */}
-                    <div
-                      className="max-w-[78ch] rounded-md overflow-hidden border bg-card"
-                      style={{
-                        borderColor:
-                          'color-mix(in srgb, var(--primary) 45%, var(--border))',
-                        backgroundColor:
-                          'color-mix(in srgb, var(--primary) 4%, var(--card))',
-                      }}
-                    >
-                      <div
-                        className="h-[22px] px-2.5 flex items-center gap-2 border-b border-border"
-                        style={{
-                          backgroundColor:
-                            'color-mix(in srgb, var(--primary) 7%, var(--card))',
-                        }}
-                      >
-                        <span className="w-1 h-1 rounded-full bg-primary animate-pulse shrink-0" />
-                        <span className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted-foreground">
-                          awaiting input
-                        </span>
-                        <span className="text-muted-foreground/50 text-[10px]">·</span>
-                        <span className="font-mono text-[9.5px] text-muted-foreground truncate">
-                          {prompt}
-                        </span>
-                        <div className="flex-1" />
-                        {stepIndicator && (
-                          <div className="h-[18px] px-1.5 rounded-sm border border-border inline-flex items-center gap-1 font-mono text-[10px] text-muted-foreground shrink-0">
-                            <span className="text-primary tabular-nums">
-                              {stepIndicator.num}
-                            </span>
-                            <span className="uppercase tracking-[0.12em]">
-                              {stepIndicator.label}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                      <form
-                        onSubmit={onSubmitDraft}
-                        className="px-2.5 py-1.5 flex items-center gap-2 font-mono text-[12.5px] leading-none"
-                      >
-                        <span className="text-primary select-none shrink-0 leading-none">&gt;</span>
-                        {activePromptLabel && (
-                          <span className="text-muted-foreground select-none shrink-0 whitespace-nowrap">
-                            {activePromptLabel}
-                          </span>
-                        )}
-                        <div className="relative flex-1 min-w-0 flex items-center">
-                          {isPassword ? (
-                            <>
-                              <span className="text-foreground">{'•'.repeat(draft.length)}</span>
-                              <span className="text-primary animate-pulse">▍</span>
-                              <input
-                                ref={inputRef}
-                                value={draft}
-                                onChange={(e) => setDraft(e.target.value)}
-                                onKeyDown={onKeyDown}
-                                type="text"
-                                autoComplete="current-password"
-                                autoCapitalize="off"
-                                spellCheck={false}
-                                disabled={busy}
-                                className="absolute inset-0 w-full h-full bg-transparent text-transparent caret-transparent outline-none"
-                              />
-                            </>
-                          ) : (
-                            <input
-                              ref={inputRef}
-                              value={draft}
-                              onChange={(e) => setDraft(e.target.value)}
-                              onKeyDown={onKeyDown}
-                              inputMode={step === 'mfa' ? 'numeric' : 'text'}
-                              maxLength={step === 'mfa' ? 12 : undefined}
-                              placeholder={placeholder}
-                              autoComplete={step === 'email' ? 'email' : 'off'}
-                              autoCapitalize="off"
-                              spellCheck={false}
-                              disabled={busy}
-                              className="w-full bg-transparent outline-none border-0 text-foreground font-mono text-[12.5px] caret-[var(--primary)]"
-                            />
-                          )}
-                          {busy && (
-                            <LoadingIcon className="w-3.5 h-3.5 text-muted-foreground absolute right-1" />
-                          )}
-                        </div>
-                        <kbd className="hidden sm:inline-flex items-center h-[16px] px-1 rounded-sm border border-border bg-foreground/[0.06] font-mono text-[9.5px] text-muted-foreground shrink-0">
-                          ↵
-                        </kbd>
-                      </form>
-                    </div>
-
-                    {step === 'email' && (
-                      <TermGroup>
-                        <div className="text-muted-foreground/60 text-[10.5px] mt-0.5">
-                          your work email · type <span className="text-muted-foreground">help</span> for commands
-                        </div>
-                      </TermGroup>
-                    )}
-                    {step === 'password' && attempts > 0 && (
-                      <TermGroup>
-                        <div className="text-[10.5px] mt-0.5 flex items-center gap-1.5">
-                          <span
-                            className={cn(
-                              'inline-flex items-center gap-1 h-[16px] px-1.5 rounded-sm border font-mono tabular-nums',
-                              attempts >= 3
-                                ? 'border-destructive/40 text-destructive bg-destructive/[0.08]'
-                                : 'border-[var(--border-2)] text-[var(--warning)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)]',
-                            )}
-                          >
-                            attempt {attempts}/5
-                          </span>
-                          <span className="text-muted-foreground/60">
-                            re-enter your password to try again
-                          </span>
-                        </div>
-                      </TermGroup>
-                    )}
-                    {step === 'mfa' && (
-                      <TermGroup>
-                        <div className="text-muted-foreground/60 text-[10.5px] mt-0.5">
-                          open your authenticator · 6-digit TOTP or a backup code
-                        </div>
-                      </TermGroup>
-                    )}
-
-                    {/*
-                      Single sign-on, in the primary column directly under the
-                      prompt. Previously this lived only in the `hidden lg:flex`
-                      inspector, which made SSO both visually secondary and
-                      entirely unreachable below the lg breakpoint (NAN-2179).
-                    */}
-                    {showSsoPanel(step) && ssoSurface.kind !== 'hidden' && (
-                      <div className={SSO_PANEL_CLASS}>
-                        <div className="flex items-center gap-2 mb-1.5">
-                          <span className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted-foreground/70 shrink-0">
-                            or single sign-on
-                          </span>
-                          <span className="flex-1 h-px bg-border" />
-                        </div>
-
-                        {ssoSurface.kind === 'loading' && (
-                          <div className="flex items-center gap-2 h-9 px-2.5 rounded-md border border-border bg-card font-mono text-[11px] text-muted-foreground">
-                            <LoadingIcon className="w-3.5 h-3.5" />
-                            checking configured providers…
-                          </div>
-                        )}
-
-                        {ssoSurface.kind === 'error' && (
-                          <div
-                            className="flex items-center gap-2 h-9 px-2.5 rounded-md border font-mono text-[11px]"
-                            style={{
-                              borderColor: 'color-mix(in srgb, var(--warning) 40%, var(--border))',
-                              background: 'color-mix(in srgb, var(--warning) 8%, transparent)',
-                            }}
-                          >
-                            <span className="text-[var(--warning)] truncate">
-                              sso unavailable · email + password still works
-                            </span>
-                            <span className="flex-1" />
-                            <button
-                              type="button"
-                              onClick={() => setProvidersReload((n) => n + 1)}
-                              className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded-sm border border-border text-muted-foreground hover:text-foreground hover:border-[var(--border-2)] text-[10px] shrink-0 transition-colors"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              retry
-                            </button>
-                          </div>
-                        )}
-
-                        {ssoSurface.kind === 'providers' && (
-                          <>
-                            <div
-                              role="group"
-                              aria-label="Single sign-on providers"
-                              className="space-y-1.5"
-                            >
-                              {ssoSurface.providers.map((p, i) => {
-                                const Icon = getSsoIcon(p);
-                                const launching = ssoLoading === p.slug;
-                                return (
-                                  <button
-                                    // Keyed by slug, not id: the public
-                                    // providers endpoint returns only
-                                    // {slug, name}, so every `p.id` was
-                                    // undefined. Slug is unique per tenant.
-                                    key={p.slug}
-                                    type="button"
-                                    onClick={() => handleSsoClick(p.slug)}
-                                    disabled={ssoLoading !== null || busy}
-                                    aria-label={`Continue with ${p.name}`}
-                                    aria-busy={launching}
-                                    className="w-full h-9 rounded-md border border-border bg-card hover:border-[var(--border-2)] hover:bg-[var(--card-2)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] flex items-center gap-2 px-2.5 text-[11.5px] text-foreground/85 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                                  >
-                                    <span
-                                      aria-hidden="true"
-                                      className="font-mono text-[10px] text-muted-foreground/60 tabular-nums shrink-0"
-                                    >
-                                      [{i + 1}]
-                                    </span>
-                                    <Icon className="w-4 h-4 text-muted-foreground shrink-0" />
-                                    <span className="truncate">Continue with {p.name}</span>
-                                    <span className="flex-1" />
-                                    {launching ? (
-                                      <LoadingIcon className="w-3 h-3 text-muted-foreground shrink-0" />
-                                    ) : (
-                                      <ArrowUpRight className="w-3 h-3 text-muted-foreground/60 shrink-0" />
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                            <div className="text-muted-foreground/60 text-[10.5px] mt-1">
-                              or type{' '}
-                              <span className="text-muted-foreground">
-                                sso {ssoSurface.providers[0].slug}
-                              </span>{' '}
-                              at the prompt
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/*
-                  NAN-2181 — SSO-only tenants. The password wizard is not
-                  rendered at all: soliciting credentials the server will refuse
-                  is worse than not offering them. Providers become the primary
-                  action, in the same primary column at every viewport width.
-                */}
-                {step !== 'done' && loginMode.kind === 'loading' && (
-                  <div className="pt-1 flex items-center gap-2 text-[11.5px] font-mono text-muted-foreground">
-                    <LoadingIcon className="w-3.5 h-3.5" />
-                    resolving sign-in methods…
-                  </div>
-                )}
-
-                {step !== 'done' && loginMode.kind === 'ssoOnlyLoading' && (
-                  <div className="pt-1 flex items-center gap-2 text-[11.5px] font-mono text-muted-foreground">
-                    <LoadingIcon className="w-3.5 h-3.5" />
-                    password sign-in is disabled · loading providers…
-                  </div>
-                )}
-
-                {step !== 'done' && loginMode.kind === 'ssoOnly' && (
-                  <div className="pt-1">
-                    <TermGroup>
-                      <div className="text-[11.5px] text-muted-foreground mb-2">
-                        this organization requires single sign-on · password
-                        sign-in is disabled
-                      </div>
-                    </TermGroup>
-                    <div className={SSO_PANEL_CLASS}>
-                      <div
-                        role="group"
-                        aria-label="Single sign-on providers"
-                        className="space-y-1.5"
-                      >
-                        {loginMode.providers.map((p, i) => {
-                          const Icon = getSsoIcon(p);
-                          const launching = ssoLoading === p.slug;
-                          return (
-                            <button
-                              key={p.slug}
-                              type="button"
-                              onClick={() => handleSsoClick(p.slug)}
-                              disabled={ssoLoading !== null}
-                              aria-label={`Continue with ${p.name}`}
-                              aria-busy={launching}
-                              className="w-full h-10 rounded-md border bg-card hover:bg-[var(--card-2)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)] flex items-center gap-2 px-2.5 text-[12.5px] text-foreground disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                              style={{
-                                borderColor:
-                                  'color-mix(in srgb, var(--primary) 45%, var(--border))',
-                              }}
-                            >
-                              <span
-                                aria-hidden="true"
-                                className="font-mono text-[10px] text-muted-foreground/60 tabular-nums shrink-0"
-                              >
-                                [{i + 1}]
-                              </span>
-                              <Icon className="w-4 h-4 text-muted-foreground shrink-0" />
-                              <span className="truncate">Continue with {p.name}</span>
-                              <span className="flex-1" />
-                              {launching ? (
-                                <LoadingIcon className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                              ) : (
-                                <ArrowUpRight className="w-3.5 h-3.5 text-muted-foreground/60 shrink-0" />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {step !== 'done' && loginMode.kind === 'ssoOnlyUnavailable' && (
-                  <div className="pt-1">
-                    <TermGroup>
-                      <div
-                        className="rounded-md border px-3.5 py-3 max-w-[72ch]"
-                        style={{
-                          borderColor: 'color-mix(in srgb, var(--destructive) 40%, transparent)',
-                          background: 'color-mix(in srgb, var(--destructive) 8%, transparent)',
-                        }}
-                      >
-                        <div className="text-[12.5px] text-foreground font-medium mb-1">
-                          No sign-in method is available
-                        </div>
-                        <div className="text-[11.5px] text-muted-foreground">
-                          {loginMode.reason === 'error'
-                            ? 'Password sign-in is disabled and the SSO providers could not be loaded.'
-                            : 'Password sign-in is disabled and no SSO provider is enabled.'}{' '}
-                          Contact an administrator.
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setProvidersReload((n) => n + 1)}
-                          className="mt-2 inline-flex items-center gap-1 h-[22px] px-2 rounded-sm border border-border text-muted-foreground hover:text-foreground hover:border-[var(--border-2)] text-[11px] transition-colors"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          retry
-                        </button>
-                      </div>
-                    </TermGroup>
-                  </div>
-                )}
-
-                {step === 'done' && (
-                  <div className="mt-2">
-                    <TermGroup>
-                      <div
-                        className="rounded-md border px-3.5 py-3 max-w-[72ch]"
-                        style={{
-                          borderColor: 'color-mix(in srgb, var(--success) 40%, transparent)',
-                          background: 'color-mix(in srgb, var(--success) 9%, transparent)',
-                        }}
-                      >
-                        <div className="flex items-center gap-2 mb-1.5">
-                          <Check className="w-4 h-4 text-[var(--success)]" />
-                          <span className="font-sans text-[13px] font-semibold text-foreground">
-                            Session established
-                          </span>
-                        </div>
-                        <div className="font-mono text-[11px] text-foreground/85 space-y-0.5">
-                          <div>
-                            <span className="text-muted-foreground/60">identity</span>  {email}
-                          </div>
-                          <div>
-                            <span className="text-muted-foreground/60">issued</span>{'   '}
-                            {new Date().toISOString().replace('T', ' ').slice(0, 19) + 'Z'}
-                          </div>
-                        </div>
-                      </div>
-                    </TermGroup>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-          <Inspector stats={stats} ssoEnabled={ssoEnabled} />
+  const emailForm = (submitLabel: string, isDefault: boolean) => (
+    <form onSubmit={onEmailSubmit} className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor="login-email" className="text-[12px] font-medium text-foreground">
+            Work email
+          </label>
+          {isDefault && <DefaultPill />}
         </div>
-        <StatusBar
-          step={step}
-          version={version}
-          authError={authError ?? null}
-          stats={stats}
-          clock={clock}
+        <input
+          ref={emailRef}
+          id="login-email"
+          name="email"
+          type="email"
+          autoComplete="username"
+          spellCheck={false}
+          autoCapitalize="off"
+          enterKeyHint="next"
+          required
+          placeholder="you@company.co"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          className={INPUT}
         />
       </div>
+      <button type="submit" className={PRIMARY_BUTTON}>
+        {submitLabel}
+      </button>
+    </form>
+  );
+
+  const rememberBox = hasChoice && (
+    <div className="flex min-h-6 items-center gap-2.5">
+      <Checkbox
+        id="login-remember-method"
+        checked={remember}
+        onCheckedChange={(v) => setRemember(v === true)}
+        className="size-3.5"
+      />
+      <label
+        htmlFor="login-remember-method"
+        className="cursor-pointer select-none text-[12px] text-muted-foreground"
+      >
+        Make my choice the default on this device
+      </label>
     </div>
+  );
+
+  const ssoSection = (() => {
+    if (!showSsoPanel(step)) return null;
+    if (loginMode.kind === 'ssoOnly') {
+      return (
+        <div className={SSO_PANEL_CLASS}>
+          <SsoButtons
+            providers={loginMode.providers}
+            savedDefault={activeDefault}
+            launching={ssoTarget?.slug ?? null}
+            disabled={ssoTarget !== null}
+            onPick={startSso}
+          />
+        </div>
+      );
+    }
+    switch (ssoSurface.kind) {
+      case 'hidden':
+        return null;
+      case 'loading':
+        return (
+          <div className={SSO_PANEL_CLASS}>
+            <div className="flex h-10 items-center gap-2 rounded-lg border border-border bg-[var(--card-2)] px-3 text-[12px] text-muted-foreground">
+              <LoadingIcon className="h-3.5 w-3.5" />
+              Checking single sign-on providers…
+            </div>
+          </div>
+        );
+      case 'error':
+        return (
+          <div className={SSO_PANEL_CLASS}>
+            <div className="flex min-h-10 items-center gap-2 rounded-lg border border-border bg-[var(--card-2)] px-3 py-2 text-[12px]">
+              <span className="min-w-0 flex-1 text-[var(--warning)]">
+                Single sign-on is unavailable right now. Email and password still work.
+              </span>
+              <button
+                type="button"
+                onClick={() => setProvidersReload((n) => n + 1)}
+                className={cn(SECONDARY_BUTTON, 'h-7 shrink-0 px-2 text-[12px]')}
+              >
+                <RefreshCw className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+                Retry
+              </button>
+            </div>
+          </div>
+        );
+      case 'providers':
+        return (
+          <div className={SSO_PANEL_CLASS}>
+            <SsoButtons
+              providers={ssoSurface.providers}
+              savedDefault={activeDefault}
+              launching={ssoTarget?.slug ?? null}
+              disabled={ssoTarget !== null}
+              onPick={startSso}
+            />
+          </div>
+        );
+    }
+  })();
+
+  const renderView = () => {
+    switch (view) {
+      case 'loading':
+        return (
+          <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
+            <LoadingIcon className="h-3.5 w-3.5" />
+            Checking sign-in options…
+          </div>
+        );
+
+      case 'ssoOnlyLoading':
+        return (
+          <div className="flex flex-col gap-5">
+            <StepHeader title="Sign in to nano" subtitle="Your organization requires single sign-on." />
+            <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
+              <LoadingIcon className="h-3.5 w-3.5" />
+              Loading single sign-on providers…
+            </div>
+          </div>
+        );
+
+      case 'unavailable':
+        return (
+          <div className="flex flex-col gap-5">
+            <StepHeader title="Sign in to nano" />
+            <div className="rounded-lg border border-destructive/40 bg-destructive/[0.08] px-3.5 py-3" role="alert">
+              <div className="mb-1 text-[13px] font-medium text-foreground">No sign-in method is available</div>
+              <div className="text-[12px] text-muted-foreground">
+                {loginMode.kind === 'ssoOnlyUnavailable' && loginMode.reason === 'error'
+                  ? 'Password sign-in is turned off and the single sign-on providers could not be loaded.'
+                  : 'Password sign-in is turned off and no single sign-on provider is enabled.'}{' '}
+                Contact an administrator.
+              </div>
+              <button
+                type="button"
+                onClick={() => setProvidersReload((n) => n + 1)}
+                className={cn(SECONDARY_BUTTON, 'mt-2.5 h-7 px-2 text-[12px]')}
+              >
+                <RefreshCw className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+                Retry
+              </button>
+            </div>
+          </div>
+        );
+
+      case 'quick': {
+        const isEmail = savedDefault === EMAIL_METHOD;
+        const label = isEmail ? 'your work email' : defaultProvider?.name ?? '';
+        const Icon = defaultProvider ? getSsoIcon(defaultProvider) : null;
+        return (
+          <div className="flex flex-col gap-5">
+            <StepHeader title="Welcome back" subtitle={`You usually sign in with ${label}.`} />
+            {sessionExpiredNotice}
+            {ssoErrorBanner}
+            {isEmail ? (
+              emailForm('Continue', false)
+            ) : (
+              defaultProvider && (
+                <button
+                  type="button"
+                  onClick={() => startSso(defaultProvider)}
+                  disabled={ssoTarget !== null}
+                  aria-label={`Continue with ${defaultProvider.name}`}
+                  className={PRIMARY_BUTTON}
+                >
+                  {Icon && (
+                    <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-sm bg-background">
+                      <Icon className="h-[16px] w-[16px] text-muted-foreground" />
+                    </span>
+                  )}
+                  <span className="min-w-0 truncate">Continue with {defaultProvider.name}</span>
+                </button>
+              )
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <button type="button" onClick={showAllMethods} className={LINK_BUTTON}>
+                Use a different method
+              </button>
+              <button type="button" onClick={clearDefault} className={MUTED_LINK_BUTTON}>
+                Clear default
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      case 'choose': {
+        const ssoOnly = loginMode.kind === 'ssoOnly';
+        const subtitle = ssoOnly
+          ? 'Your organization requires single sign-on.'
+          : ssoSurface.kind === 'hidden'
+            ? 'Use your work email to continue.'
+            : 'Use your identity provider or your work email.';
+        return (
+          <div className="flex flex-col gap-5">
+            <StepHeader title="Sign in to nano" subtitle={subtitle} />
+            {sessionExpiredNotice}
+            {ssoErrorBanner}
+            {ssoSection}
+            {ssoSection && passwordPromptVisible && (
+              <div className="flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground" aria-hidden="true">
+                <span className="h-px flex-1 bg-border" />
+                OR
+                <span className="h-px flex-1 bg-border" />
+              </div>
+            )}
+            {passwordPromptVisible && emailForm('Continue', activeDefault === EMAIL_METHOD)}
+            {rememberBox}
+          </div>
+        );
+      }
+
+      case 'sso': {
+        const Icon = ssoTarget ? getSsoIcon(ssoTarget) : null;
+        return (
+          <div className="flex flex-col gap-5">
+            <BackButton onClick={backToMethods} />
+            <div className="flex min-w-0 items-start gap-3">
+              {Icon && (
+                <span className="mt-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-[var(--card-2)]">
+                  <Icon className="h-[18px] w-[18px] text-muted-foreground" />
+                </span>
+              )}
+              <div className="min-w-0 flex-1 break-words">
+                <StepHeader
+                  title={`Redirecting to ${ssoTarget?.name ?? 'your identity provider'}`}
+                  subtitle="Finish signing in with your identity provider. You'll come back here automatically."
+                />
+              </div>
+            </div>
+            <div
+              role="progressbar"
+              aria-label="Redirecting"
+              className="h-1 overflow-hidden rounded-full bg-[var(--border-2)]"
+            >
+              <div
+                className="h-full bg-primary transition-[width] duration-[1800ms] ease-in-out motion-reduce:transition-none"
+                style={{ width: ssoProgress ? '90%' : '0%' }}
+              />
+            </div>
+          </div>
+        );
+      }
+
+      case 'password':
+        return (
+          <form onSubmit={onPasswordSubmit} className="flex flex-col gap-5">
+            <BackButton onClick={backToMethods} />
+            <StepHeader title="Enter your password" />
+            <div className="flex h-10 items-center justify-between gap-3 rounded-lg border border-border bg-[var(--card-2)] px-3">
+              <span className="min-w-0 truncate font-mono text-[12.5px] text-foreground">{email}</span>
+              <button type="button" onClick={backToMethods} className={cn(LINK_BUTTON, 'shrink-0')}>
+                Change
+              </button>
+            </div>
+            {/* Lets password managers pair the password with the account. */}
+            <input type="email" name="username" autoComplete="username" value={email} readOnly hidden />
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="login-password" className="text-[12px] font-medium text-foreground">
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  ref={passwordRef}
+                  id="login-password"
+                  name="password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  enterKeyHint="done"
+                  required
+                  readOnly={busy}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  aria-invalid={formError ? true : undefined}
+                  aria-describedby={formError ? 'login-password-error' : undefined}
+                  className={cn(INPUT, 'pr-10')}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  className={cn(
+                    'absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-muted-foreground hover:text-foreground',
+                    FOCUS,
+                  )}
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            </div>
+            {formError && (
+              <div id="login-password-error">
+                <InlineError>
+                  <span className="min-w-0 flex-1">
+                    {formError}
+                    {attempts >= 3 && (
+                      <span className="mt-0.5 block text-muted-foreground">
+                        If this keeps happening, ask an administrator to reset your password.
+                      </span>
+                    )}
+                  </span>
+                  <span className="shrink-0 rounded-sm border border-destructive/40 px-1.5 py-px font-mono text-[10.5px] tabular-nums">
+                    {`attempt ${attempts}/${MAX_ATTEMPTS}`}
+                  </span>
+                </InlineError>
+              </div>
+            )}
+            <button type="submit" disabled={busy} className={PRIMARY_BUTTON}>
+              {busy && <LoadingIcon className="h-3.5 w-3.5" />}
+              Sign in
+            </button>
+            {showSsoPanel(step) && ssoProviders.length > 0 && (
+              <div className={cn(SSO_PANEL_CLASS, 'flex flex-col gap-2')}>
+                <span className="text-[12px] text-muted-foreground">Or use single sign-on</span>
+                <SsoButtons
+                  providers={ssoProviders}
+                  savedDefault={activeDefault}
+                  launching={ssoTarget?.slug ?? null}
+                  disabled={ssoTarget !== null || busy}
+                  onPick={startSso}
+                />
+              </div>
+            )}
+          </form>
+        );
+
+      case 'mfa':
+        return (
+          <form onSubmit={onMfaSubmit} className="flex flex-col gap-5">
+            <BackButton onClick={backFromMfa} />
+            <StepHeader
+              title="Two-step verification"
+              subtitle={
+                backupMode
+                  ? 'Enter one of the backup codes you saved when you set up two-step verification.'
+                  : 'Enter the 6-digit code from your authenticator app.'
+              }
+            />
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="login-mfa-code" className="text-[12px] font-medium text-foreground">
+                {backupMode ? 'Backup code' : 'Authentication code'}
+              </label>
+              <input
+                ref={codeRef}
+                id="login-mfa-code"
+                name="code"
+                type="text"
+                autoComplete="one-time-code"
+                inputMode={backupMode ? 'text' : 'numeric'}
+                pattern={backupMode ? undefined : '[0-9]{6}'}
+                maxLength={backupMode ? 32 : 6}
+                spellCheck={false}
+                autoCapitalize="off"
+                enterKeyHint="done"
+                required
+                readOnly={busy}
+                placeholder={backupMode ? 'xxxx-xxxx' : '000000'}
+                value={code}
+                onChange={(e) =>
+                  setCode(backupMode ? e.target.value : e.target.value.replace(/\D/g, '').slice(0, 6))
+                }
+                aria-invalid={authError ? true : undefined}
+                aria-describedby={authError ? 'login-mfa-error' : undefined}
+                className={cn(INPUT, 'h-12 text-center font-mono text-[20px] tracking-[0.4em]')}
+              />
+            </div>
+            {authError && (
+              <div id="login-mfa-error">
+                <InlineError>
+                  <span>{authError}</span>
+                </InlineError>
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={busy || (backupMode ? code.trim().length === 0 : code.length !== 6)}
+              className={PRIMARY_BUTTON}
+            >
+              {busy && <LoadingIcon className="h-3.5 w-3.5" />}
+              Verify
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBackupMode((b) => !b);
+                setCode('');
+                clearError();
+                codeRef.current?.focus();
+              }}
+              className={cn(LINK_BUTTON, 'w-fit')}
+            >
+              {backupMode ? 'Use authenticator code' : 'Use a backup code'}
+            </button>
+          </form>
+        );
+
+      case 'done':
+        return (
+          <div className="flex flex-col items-start gap-4" role="status">
+            <span className="flex h-10 w-10 items-center justify-center rounded-full border border-border bg-[var(--card-2)] text-[var(--success)]">
+              <Check className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
+            </span>
+            <StepHeader title="Signed in" subtitle="Redirecting to nano…" />
+          </div>
+        );
+    }
+  };
+
+  // Re-key on the view so each step slides/fades in (170ms). Entering only:
+  // the next step mounts at once, so its inputs are there immediately.
+  const viewKey = `${view}:${backupMode ? 'backup' : 'totp'}`;
+
+  return (
+    <AuthSplitShell themeTestId="login-theme" footer="Sessions are logged and tied to your identity for audit.">
+      <div
+        key={viewKey}
+        className={cn(
+          'animate-in fade-in-0 duration-[170ms] ease-out motion-reduce:animate-none motion-reduce:transition-none',
+          dir > 0 ? 'slide-in-from-right-4' : 'slide-in-from-left-4',
+        )}
+      >
+        {renderView()}
+      </div>
+    </AuthSplitShell>
   );
 }

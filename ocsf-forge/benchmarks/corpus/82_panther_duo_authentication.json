@@ -1,0 +1,29 @@
+{
+  "id": "panther_duo_authentication",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "Duo Authentication (Panther Analysis)",
+  "description": "Sanitized authentic Duo.Authentication JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name",
+    "src_endpoint.ip"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/duo_rules",
+  "samples": [
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{\"key\":\"D12345\",\"name\":\"Slack\"},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"user_marked_fraud\",\"result\":\"fraud\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}",
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{\"key\":\"D12345\",\"name\":\"Slack\"},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"anomalous_push\",\"result\":\"denied\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}",
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{\"key\":\"D12345\",\"name\":\"Slack\"},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"user_approved\",\"result\":\"success\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}",
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{\"key\":\"D12345\",\"name\":\"Slack\"},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"out_of_date\",\"result\":\"denied\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}",
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{\"key\":\"D12345\",\"name\":\"Slack\"},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"bypass_user\",\"result\":\"success\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}",
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"endpoint_is_not_in_management_system\",\"result\":\"denied\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}",
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"endpoint_failed_google_verification\",\"result\":\"denied\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}",
+    "{\"access_device\":{\"ip\":\"192.0.2.60\",\"os\":\"Mac OS X\"},\"application\":{},\"auth_device\":{\"ip\":\"203.0.113.159\"},\"event_type\":\"authentication\",\"factor\":\"duo_push\",\"reason\":\"endpoint_is_not_trusted\",\"result\":\"denied\",\"user\":{\"name\":\"user-49954e@corp-8031.example.com\"}}"
+  ]
+}

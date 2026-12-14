@@ -1,0 +1,22 @@
+{
+  "id": "sentinelone_edr_cef",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Sentinelone EDR CEF",
+  "description": "Enterprise endpoint os hypervisor telemetry (CEF) for Sentinelone EDR CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 s1-mgmt-01 CEF:0|SentinelOne|Mgmt|24.2|4003|Threat Detected - Ransomware Behavior|9|rt=1795875721000 shost=wks-diana.corp.example.com src=10.20.5.33 suser=diana fname=encryptor.exe filePath=C:\\Users\\diana\\Downloads\\encryptor.exe fileHash=7777777777777777777777777777777777777777777777777777777777777777 act=quarantined cat=Malware",
+    "<132>Nov 28 14:22:05 s1-mgmt-01 CEF:0|SentinelOne|Mgmt|24.2|4003|Threat Detected - Credential Dumping|10|rt=1795875725000 shost=wks-eve.corp.example.com src=10.20.8.41 suser=eve fname=procdump.exe filePath=C:\\Temp\\procdump.exe fileHash=8888888888888888888888888888888888888888888888888888888888888888 act=killed cat=Exploit",
+    "<132>Nov 28 14:22:10 s1-mgmt-01 CEF:0|SentinelOne|Mgmt|24.2|4004|Threat Mitigated - Trojan Blocked|8|rt=1795875730000 shost=wks-bob.corp.example.com src=10.20.1.16 suser=bob fname=invoice_dropper.exe filePath=C:\\Users\\bob\\Downloads\\invoice_dropper.exe fileHash=9999999999999999999999999999999999999999999999999999999999999999 act=quarantined cat=Trojan",
+    "<132>Nov 28 14:22:15 s1-mgmt-01 CEF:0|SentinelOne|Mgmt|24.2|4003|Suspicious PowerShell Script|7|rt=1795875735000 shost=wks-alice.corp.example.com src=10.20.1.15 suser=alice fname=powershell.exe filePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe act=detected cat=Suspicious",
+    "<132>Nov 28 14:22:20 s1-mgmt-01 CEF:0|SentinelOne|Mgmt|24.2|4003|Linux Cryptominer Process Detected|8|rt=1795875740000 shost=app-01.corp.example.com src=10.20.3.12 suser=www-data fname=xmrig filePath=/tmp/xmrig act=killed cat=PUA",
+    "<134>Nov 28 14:22:25 s1-mgmt-01 CEF:0|SentinelOne|Mgmt|24.2|5001|Agent Network Quarantine Applied|6|rt=1795875745000 shost=wks-eve.corp.example.com src=10.20.8.41 suser=secadmin act=isolated cat=Remediation"
+  ]
+}

@@ -515,16 +515,38 @@ impl TokenService {
             .map_err(|e| TokenError::CreationFailed(e.to_string()))
     }
 
-    /// Validate an MFA challenge token and return the user ID
+    /// Validate an MFA challenge token and return the claims (sync, local denylist only).
     ///
-    /// Ensures the token has purpose="mfa_challenge", is not expired,
-    /// and has not been revoked (single-use).
+    /// Production multi-replica login flows MUST use [`Self::validate_mfa_challenge_token_async`]
+    /// so single-use revocations in Redis/Valkey are respected across replicas.
     pub fn validate_mfa_challenge_token(&self, token: &str) -> Result<TokenClaims, TokenError> {
-        let claims = self.validate_access_token(token)?;
+        let claims = self.decode_and_validate_claims(token)?;
         if claims.purpose != "mfa_challenge" {
             return Err(TokenError::Invalid(
                 "Not an MFA challenge token".to_string(),
             ));
+        }
+        if self.is_revoked(&claims.jti) {
+            return Err(TokenError::Invalid("Token has been revoked".to_string()));
+        }
+        Ok(claims)
+    }
+
+    /// Async variant of [`Self::validate_mfa_challenge_token`] that also checks the shared
+    /// Redis/Valkey JTI denylist so MFA challenge tokens cannot be replayed across replicas
+    /// (Carbon-21 P1-3).
+    pub async fn validate_mfa_challenge_token_async(
+        &self,
+        token: &str,
+    ) -> Result<TokenClaims, TokenError> {
+        let claims = self.decode_and_validate_claims(token)?;
+        if claims.purpose != "mfa_challenge" {
+            return Err(TokenError::Invalid(
+                "Not an MFA challenge token".to_string(),
+            ));
+        }
+        if self.is_revoked_async(&claims.jti).await? {
+            return Err(TokenError::Invalid("Token has been revoked".to_string()));
         }
         Ok(claims)
     }
@@ -689,6 +711,10 @@ impl TokenService {
     /// * `Err(TokenError)` - If validation fails (expired, invalid signature, etc.)
     pub fn validate_access_token(&self, token: &str) -> Result<TokenClaims, TokenError> {
         let claims = self.decode_and_validate_claims(token)?;
+        // Carbon-21 P1-3: reject MFA challenge or other non-access tokens used as Bearer tokens.
+        if claims.purpose != "access" {
+            return Err(TokenError::Invalid("Not an access token".to_string()));
+        }
         if self.is_revoked(&claims.jti) {
             return Err(TokenError::Invalid("Token has been revoked".to_string()));
         }
@@ -954,6 +980,10 @@ impl TokenService {
         token: &str,
     ) -> Result<TokenClaims, TokenError> {
         let claims = self.decode_and_validate_claims(token)?;
+        // Carbon-21 P1-3: reject MFA challenge or other non-access tokens used as Bearer tokens.
+        if claims.purpose != "access" {
+            return Err(TokenError::Invalid("Not an access token".to_string()));
+        }
         if self.is_revoked_async(&claims.jti).await? {
             return Err(TokenError::Invalid("Token has been revoked".to_string()));
         }

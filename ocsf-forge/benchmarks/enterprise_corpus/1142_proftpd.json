@@ -1,0 +1,24 @@
+{
+  "id": "proftpd",
+  "category": "gsec_w9_web_app_servers",
+  "vendor": "ProFTPD",
+  "description": "Google SecOps [PROFTPD] (SYSLOG) — ProFTPD server authentication and file transfer syslog messages",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4008,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:00:05 ftp03.corp.internal proftpd[9410]: 10.12.4.15 (192.0.2.188[192.0.2.188]) - USER vendor_sync: Login successful.",
+    "<134>Nov 16 18:09:18 ftp03.corp.internal proftpd[9411]: 10.12.4.15 (192.0.2.201[192.0.2.201]) - FTP session opened.",
+    "<134>Nov 17 18:18:31 ftp03.corp.internal proftpd[9412]: 10.12.4.15 (192.0.2.219[192.0.2.219]) - RETR /outbound/price_list_nov2026.csv completed (142810 bytes)",
+    "<134>Nov 18 18:27:44 ftp03.corp.internal proftpd[9413]: 10.12.4.15 (198.51.100.19[198.51.100.19]) - STOR /inbound/shipment_manifest.xml completed (48210 bytes)",
+    "<134>Nov 19 18:36:57 ftp03.corp.internal proftpd[9414]: 10.12.4.15 (198.51.100.34[198.51.100.34]) - USER admin: no such user found from 198.51.100.52",
+    "<134>Nov 15 18:45:11 ftp03.corp.internal proftpd[9415]: 10.12.4.15 (198.51.100.52[198.51.100.52]) - Maximum login attempts (3) exceeded, connection refused",
+    "<134>Nov 16 18:54:24 ftp03.corp.internal proftpd[9416]: 10.12.4.15 (198.51.100.74[198.51.100.74]) - FTP session closed."
+  ]
+}

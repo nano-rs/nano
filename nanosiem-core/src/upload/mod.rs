@@ -13,7 +13,10 @@ pub mod service;
 pub mod types;
 
 pub use parser::{FileFormat, FileParser, ParseError, ParseResult, ParsedRecord, ParserConfig};
-pub use repository::{UploadRepository, UploadRepositoryError};
+pub use repository::{
+    normalize_upload_history_pagination, UploadRepository, UploadRepositoryError,
+    DEFAULT_UPLOAD_HISTORY_LIMIT, MAX_UPLOAD_HISTORY_LIMIT,
+};
 pub use service::{UploadError, UploadService, DEFAULT_PREVIEW_ROWS, MAX_FILE_SIZE};
 pub use types::{
     ColumnInfo, ColumnType, LookupMode, PreviewResult, UploadDestination, UploadFilter,

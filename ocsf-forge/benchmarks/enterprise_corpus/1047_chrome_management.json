@@ -1,0 +1,26 @@
+{
+  "id": "chrome_management",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Chrome Management",
+  "description": "Google SecOps [CHROME_MANAGEMENT] (JSON) — Google Chrome Enterprise Core / Browser Cloud Management security event JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    6001,
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "device.hostname"
+  ],
+  "samples": [
+    "{\"eventId\":\"1adcfa76-c93b-4181-a96a-957eca2b083d\",\"time\":\"2026-11-15T18:00:05.042Z\",\"eventName\":\"malwareTransferEvent\",\"deviceId\":\"87d71b2b-b965-4c93-a1e7-61bf2c75f27c\",\"deviceName\":\"wkstn-corp-101.corp.internal\",\"deviceUser\":\"a.morgan\",\"profileUser\":\"a.morgan@corp.example\",\"url\":\"https://cdn-drop.bad.example/setup.exe\",\"fileName\":\"setup.exe\",\"sha256\":\"bfc07c20628de9934e957a025fbfdcf339cc2fc922c9913e08854487724fb2fc\",\"browserVersion\":\"130.0.6723.116\",\"osPlatform\":\"Windows 11\",\"clientType\":\"CHROME_BROWSER\",\"trigger\":\"FILE_DOWNLOAD\",\"eventResult\":\"BLOCKED\",\"ipAddress\":\"10.12.4.15\"}",
+    "{\"eventId\":\"4ab19a44-d99a-40db-a0bd-c5cdc5b28966\",\"time\":\"2026-11-16T18:09:18.179Z\",\"eventName\":\"dangerousDownloadEvent\",\"deviceId\":\"2bf0748b-c1a8-4f87-a85c-b8803b9bed2b\",\"deviceName\":\"wkstn-corp-102.corp.internal\",\"deviceUser\":\"b.patel\",\"profileUser\":\"b.patel@corp.example\",\"url\":\"https://files.untrusted.example/invoice.iso\",\"fileName\":\"invoice.iso\",\"sha256\":\"9f0a0c21e526920ce037a4956743ce2ba264918bebd1c6ba7b05cc51f88cd95e\",\"browserVersion\":\"130.0.6723.116\",\"osPlatform\":\"macOS 15.1\",\"clientType\":\"CHROME_BROWSER\",\"trigger\":\"FILE_DOWNLOAD\",\"eventResult\":\"WARNED\",\"ipAddress\":\"10.12.4.28\"}",
+    "{\"eventId\":\"9feb6e55-0cb8-4256-afed-7ef4c995797b\",\"time\":\"2026-11-17T18:18:31.316Z\",\"eventName\":\"passwordReuseEvent\",\"deviceId\":\"3a186ced-5d43-4dcc-ac75-067332967f3c\",\"deviceName\":\"wkstn-corp-103.corp.internal\",\"deviceUser\":\"c.rivera\",\"profileUser\":\"c.rivera@corp.example\",\"url\":\"https://login.phish-portal.example/auth\",\"fileName\":\"\",\"sha256\":\"\",\"browserVersion\":\"130.0.6723.116\",\"osPlatform\":\"Windows 11\",\"clientType\":\"CHROME_BROWSER\",\"trigger\":\"PASSWORD_REUSE\",\"eventResult\":\"ALERTED\",\"ipAddress\":\"10.15.8.21\"}",
+    "{\"eventId\":\"e57e31c8-3c82-4099-ab70-f526205831f4\",\"time\":\"2026-11-18T18:27:44.453Z\",\"eventName\":\"browserExtensionInstallEvent\",\"deviceId\":\"2142cb24-1a9a-4e2d-a07c-6d48f67938e5\",\"deviceName\":\"wkstn-corp-104.corp.internal\",\"deviceUser\":\"d.kim\",\"profileUser\":\"d.kim@corp.example\",\"url\":\"https://chromewebstore.example/detail/ext-991\",\"fileName\":\"QuickTabHelper\",\"sha256\":\"4bb742ce33cf971e54c6c992b764759dbb594ec8101787b5c3543dfe795cd604\",\"browserVersion\":\"130.0.6723.116\",\"osPlatform\":\"ChromeOS 130\",\"clientType\":\"CHROME_BROWSER\",\"trigger\":\"EXTENSION_INSTALL\",\"eventResult\":\"ALLOWED\",\"ipAddress\":\"10.18.2.44\"}",
+    "{\"eventId\":\"88087d54-c4bc-4691-a8a9-bfe631ff6585\",\"time\":\"2026-11-19T18:36:57.590Z\",\"eventName\":\"sensitiveDataTransferEvent\",\"deviceId\":\"2f2a428f-ca0c-4c65-a2f2-9d89e27dfa60\",\"deviceName\":\"wkstn-corp-105.corp.internal\",\"deviceUser\":\"e.vance\",\"profileUser\":\"e.vance@corp.example\",\"url\":\"https://paste.external.example/upload\",\"fileName\":\"payroll_nov.csv\",\"sha256\":\"ba7772c335c902dec4c6be35bd741a869893a5ad9616da2ceac37e410a2b65b6\",\"browserVersion\":\"130.0.6723.116\",\"osPlatform\":\"Windows 11\",\"clientType\":\"CHROME_BROWSER\",\"trigger\":\"FILE_UPLOAD\",\"eventResult\":\"BLOCKED\",\"ipAddress\":\"10.22.5.14\"}",
+    "{\"eventId\":\"5c43bb15-311f-4bfb-a4ab-2a02df219709\",\"time\":\"2026-11-15T18:45:11.727Z\",\"eventName\":\"badNavigationEvent\",\"deviceId\":\"d89f9be8-d622-452f-a22d-044c83820468\",\"deviceName\":\"wkstn-corp-106.corp.internal\",\"deviceUser\":\"f.okonkwo\",\"profileUser\":\"f.okonkwo@corp.example\",\"url\":\"https://cred-harvest.bad.example/sso\",\"fileName\":\"\",\"sha256\":\"\",\"browserVersion\":\"130.0.6723.116\",\"osPlatform\":\"macOS 15.1\",\"clientType\":\"CHROME_BROWSER\",\"trigger\":\"URL_VISITED\",\"eventResult\":\"BLOCKED\",\"ipAddress\":\"10.28.4.19\"}",
+    "{\"eventId\":\"d1905667-3201-4792-a741-fd44ade11cbe\",\"time\":\"2026-11-16T18:54:24.864Z\",\"eventName\":\"loginEvent\",\"deviceId\":\"080bb929-80c7-4b03-aec5-0a29d3bf02a7\",\"deviceName\":\"wkstn-corp-107.corp.internal\",\"deviceUser\":\"g.chen\",\"profileUser\":\"g.chen@corp.example\",\"url\":\"https://idp.corp.example/oauth2/authorize\",\"fileName\":\"\",\"sha256\":\"\",\"browserVersion\":\"130.0.6723.116\",\"osPlatform\":\"Linux\",\"clientType\":\"CHROME_BROWSER\",\"trigger\":\"WEB_LOGIN\",\"eventResult\":\"ALLOWED\",\"ipAddress\":\"10.30.1.22\"}"
+  ]
+}

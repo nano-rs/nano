@@ -1,0 +1,23 @@
+{
+  "id": "asset_static_ip",
+  "category": "gsec_w6_dns_dhcp",
+  "vendor": "Static IP",
+  "description": "Google SecOps [ASSET_STATIC_IP] (CSV) — Static IP address inventory and IPAM allocation CSV export",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4004,
+    5001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "timestamp,ip_address,mac_address,hostname,vlan,subnet,owner,department,status",
+    "2026-11-15T08:01:00Z,10.20.1.10,00:50:56:aa:01:10,db-primary01.corp.internal,201,10.20.1.0/24,alvarez,Infrastructure,active",
+    "2026-11-15T08:02:14Z,10.20.1.11,00:50:56:aa:01:11,db-replica02.corp.internal,201,10.20.1.0/24,alvarez,Infrastructure,active",
+    "2026-11-15T08:05:30Z,10.20.4.25,00:50:56:aa:04:25,app-billing01.corp.internal,204,10.20.4.0/24,mchen,Engineering,active",
+    "2026-11-15T08:09:12Z,10.20.8.50,00:50:56:aa:08:50,printer-hq-fl3.corp.internal,208,10.20.8.0/24,it_ops,Facilities,reserved",
+    "2026-11-15T08:14:45Z,172.16.10.20,00:50:56:bb:10:20,dmz-web01.corp.internal,310,172.16.10.0/24,kpatel,SecOps,active",
+    "2026-11-15T08:21:05Z,10.20.9.99,00:50:56:aa:09:99,legacy-build03.corp.internal,209,10.20.9.0/24,ekim,Engineering,decommissioned"
+  ]
+}

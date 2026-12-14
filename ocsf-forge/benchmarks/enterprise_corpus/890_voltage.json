@@ -1,0 +1,24 @@
+{
+  "id": "voltage",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Voltage",
+  "description": "Google SecOps [VOLTAGE] (SYSLOG) — OpenText Voltage SecureMail syslog encryption and portal access logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4009
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 12:10:00 voltage01.corp.internal voltage-mail[5100]: timestamp=\"2026-11-15T12:10:00Z\" event=\"MESSAGE_ENCRYPTED\" sender=\"alice@corp.example\" recipient=\"partner@vendor-co.example\" src_ip=\"10.10.5.25\" policy=\"PHI_AutoEncrypt\" msg_id=\"volt-88101\" status=\"SUCCESS\"",
+    "<134>Nov 15 12:13:00 voltage01.corp.internal voltage-mail[5101]: timestamp=\"2026-11-15T12:13:00Z\" event=\"MESSAGE_DECRYPTED\" sender=\"bob@corp.example\" recipient=\"ceo-urgent@spoof-mail.example\" src_ip=\"10.10.5.26\" policy=\"Inbound_Partner\" msg_id=\"volt-88102\" status=\"SUCCESS\"",
+    "<134>Nov 15 12:16:00 voltage01.corp.internal voltage-mail[5102]: timestamp=\"2026-11-15T12:16:00Z\" event=\"KEY_REQUESTED\" sender=\"carol@corp.example\" recipient=\"billing@invoice-portal.example\" src_ip=\"10.10.5.27\" policy=\"IBE_KeyServer\" msg_id=\"volt-88103\" status=\"SUCCESS\"",
+    "<134>Nov 15 12:19:00 voltage01.corp.internal voltage-mail[5103]: timestamp=\"2026-11-15T12:19:00Z\" event=\"AUTH_FAILED\" sender=\"dave@corp.example\" recipient=\"hr-alerts@benefits-hub.example\" src_ip=\"10.10.5.28\" policy=\"SecureMail_Portal\" msg_id=\"volt-88104\" status=\"FAILURE\"",
+    "<134>Nov 15 12:22:00 voltage01.corp.internal voltage-mail[5104]: timestamp=\"2026-11-15T12:22:00Z\" event=\"MESSAGE_ENCRYPTED\" sender=\"eve@corp.example\" recipient=\"pm@client-org.example\" src_ip=\"10.10.5.29\" policy=\"PCI_Outbound\" msg_id=\"volt-88105\" status=\"SUCCESS\"",
+    "<134>Nov 15 12:25:00 voltage01.corp.internal voltage-mail[5105]: timestamp=\"2026-11-15T12:25:00Z\" event=\"POLICY_MATCH\" sender=\"frank@corp.example\" recipient=\"updates@saas-notify.example\" src_ip=\"10.10.5.30\" policy=\"Confidential_Legal\" msg_id=\"volt-88106\" status=\"SUCCESS\"",
+    "<134>Nov 15 12:28:00 voltage01.corp.internal voltage-mail[5106]: timestamp=\"2026-11-15T12:28:00Z\" event=\"MESSAGE_READ\" sender=\"grace@corp.example\" recipient=\"counsel@law-firm.example\" src_ip=\"10.10.5.31\" policy=\"SecureMail_Portal\" msg_id=\"volt-88107\" status=\"SUCCESS\""
+  ]
+}

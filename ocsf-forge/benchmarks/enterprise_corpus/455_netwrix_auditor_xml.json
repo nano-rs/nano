@@ -1,0 +1,23 @@
+{
+  "id": "netwrix_auditor_xml",
+  "category": "gsec_xml_syslog_xml",
+  "vendor": "Netwrix",
+  "description": "Google SecOps [NETWRIX] (XML) — Netwrix Auditor Active Directory and infrastructure change ActivityRecord XML",
+  "expected_format": "xml",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "<ActivityRecord><DataSource>Active Directory</DataSource><MonitoringPlan>Corp AD Audit</MonitoringPlan><Action>Modified</Action><ObjectType>Group</ObjectType><What>CN=Domain Admins,CN=Users,DC=corp,DC=example,DC=com</What><Who>CORP\\adm_dave</Who><When>2026-11-28T14:22:03Z</When><Where>DC01.corp.example.com</Where><Workstation>JUMP-01.corp.example.com</Workstation><SourceIP>10.20.0.40</SourceIP><RiskScore>95</RiskScore></ActivityRecord>",
+    "<ActivityRecord><DataSource>Active Directory</DataSource><MonitoringPlan>Corp AD Audit</MonitoringPlan><Action>Added</Action><ObjectType>User</ObjectType><What>CN=svc_backup_new,OU=ServiceAccounts,DC=corp,DC=example,DC=com</What><Who>CORP\\adm_alice</Who><When>2026-11-28T14:22:09Z</When><Where>DC01.corp.example.com</Where><Workstation>JUMP-01.corp.example.com</Workstation><SourceIP>10.20.0.40</SourceIP><RiskScore>45</RiskScore></ActivityRecord>",
+    "<ActivityRecord><DataSource>Group Policy</DataSource><MonitoringPlan>Corp GPO Audit</MonitoringPlan><Action>Modified</Action><ObjectType>Group Policy Object</ObjectType><What>Default Domain Controllers Policy</What><Who>CORP\\adm_carol</Who><When>2026-11-28T14:22:15Z</When><Where>DC02.corp.example.com</Where><Workstation>JUMP-02.corp.example.com</Workstation><SourceIP>10.20.0.42</SourceIP><RiskScore>85</RiskScore></ActivityRecord>",
+    "<ActivityRecord><DataSource>Windows File Servers</DataSource><MonitoringPlan>Finance Share Audit</MonitoringPlan><Action>Removed</Action><ObjectType>Folder Permission</ObjectType><What>\\\\FS01\\Finance\\AuditReports</What><Who>CORP\\bob</Who><When>2026-11-28T14:22:21Z</When><Where>FS01.corp.example.com</Where><Workstation>WKSTN-BOB02.corp.example.com</Workstation><SourceIP>10.20.2.21</SourceIP><RiskScore>70</RiskScore></ActivityRecord>",
+    "<ActivityRecord><DataSource>Exchange</DataSource><MonitoringPlan>Mail Admin Audit</MonitoringPlan><Action>Modified</Action><ObjectType>Mailbox Permission</ObjectType><What>cfo@example.com</What><Who>CORP\\adm_frank</Who><When>2026-11-28T14:22:27Z</When><Where>EXCH01.corp.example.com</Where><Workstation>JUMP-01.corp.example.com</Workstation><SourceIP>10.20.0.45</SourceIP><RiskScore>90</RiskScore></ActivityRecord>",
+    "<ActivityRecord><DataSource>SQL Server</DataSource><MonitoringPlan>Prod DB Audit</MonitoringPlan><Action>Added</Action><ObjectType>Server Role Member</ObjectType><What>sysadmin</What><Who>CORP\\adm_grace</Who><When>2026-11-28T14:22:34Z</When><Where>SQL-PROD-01.corp.example.com</Where><Workstation>JUMP-02.corp.example.com</Workstation><SourceIP>10.20.0.42</SourceIP><RiskScore>88</RiskScore></ActivityRecord>",
+    "<ActivityRecord><DataSource>Active Directory</DataSource><MonitoringPlan>Corp AD Audit</MonitoringPlan><Action>Failed Attempt</Action><ObjectType>User</ObjectType><What>CN=Administrator,CN=Users,DC=corp,DC=example,DC=com</What><Who>CORP\\eve</Who><When>2026-11-28T14:22:41Z</When><Where>DC01.corp.example.com</Where><Workstation>WKSTN-EVE05.corp.example.com</Workstation><SourceIP>10.20.8.41</SourceIP><RiskScore>80</RiskScore></ActivityRecord>"
+  ]
+}

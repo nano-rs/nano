@@ -1,0 +1,26 @@
+{
+  "id": "qualys_continuous_monitoring",
+  "category": "gsec_w8_vuln_appsec",
+  "vendor": "Qualys Continuous Monitoring",
+  "description": "Google SecOps [QUALYS_CONTINUOUS_MONITORING] (JSON) — Qualys Continuous Monitoring (CM) perimeter drift, port exposure, and certificate alert JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    2002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"alertId\":\"qcm-20261116-01\",\"timestamp\":\"2026-11-16T12:45:14Z\",\"ruleName\":\"Unexpected Public Port Opened\",\"alertType\":\"PORT_OPENED\",\"severity\":\"CRITICAL\",\"assetId\":84912080,\"hostname\":\"edge-gw-02.corp.example\",\"ipAddress\":\"198.51.100.18\",\"port\":2375,\"protocol\":\"TCP\",\"service\":\"docker\",\"cveIds\":[\"CVE-2026-22104\"],\"qid\":38912,\"status\":\"NEW\",\"description\":\"Unencrypted Docker daemon API exposed on external host\"}",
+    "{\"alertId\":\"qcm-20261116-02\",\"timestamp\":\"2026-11-16T12:52:30Z\",\"ruleName\":\"TLS Certificate Expiring in 7 Days\",\"alertType\":\"CERT_EXPIRING\",\"severity\":\"MEDIUM\",\"assetId\":84912081,\"hostname\":\"portal.corp.example\",\"ipAddress\":\"198.51.100.20\",\"port\":443,\"protocol\":\"TCP\",\"service\":\"https\",\"cveIds\":[],\"qid\":38601,\"status\":\"NEW\",\"description\":\"Leaf X.509 certificate expires 2026-11-23\"}",
+    "{\"alertId\":\"qcm-20261116-03\",\"timestamp\":\"2026-11-16T13:00:11Z\",\"ruleName\":\"New Critical Vulnerability Detected on Perimeter\",\"alertType\":\"VULN_FOUND\",\"severity\":\"CRITICAL\",\"assetId\":84912082,\"hostname\":\"vpn-gw01.corp.example\",\"ipAddress\":\"198.51.100.25\",\"port\":443,\"protocol\":\"TCP\",\"service\":\"ssl-vpn\",\"cveIds\":[\"CVE-2026-21902\"],\"qid\":379812,\"status\":\"NEW\",\"description\":\"Pre-authentication RCE vulnerability detected on VPN gateway\"}",
+    "{\"alertId\":\"qcm-20261116-04\",\"timestamp\":\"2026-11-16T13:08:44Z\",\"ruleName\":\"Deprecated TLSv1.0 Cipher Re-enabled\",\"alertType\":\"SSL_WEAK_PROTOCOL\",\"severity\":\"HIGH\",\"assetId\":84912083,\"hostname\":\"legacy-api.corp.example\",\"ipAddress\":\"198.51.100.31\",\"port\":443,\"protocol\":\"TCP\",\"service\":\"https\",\"cveIds\":[],\"qid\":38170,\"status\":\"NEW\",\"description\":\"External HTTPS listener negotiated TLSv1.0\"}",
+    "{\"alertId\":\"qcm-20261116-05\",\"timestamp\":\"2026-11-16T13:16:19Z\",\"ruleName\":\"Unauthorized RDP Port Exposed\",\"alertType\":\"PORT_OPENED\",\"severity\":\"CRITICAL\",\"assetId\":84912084,\"hostname\":\"jump-ext01.corp.example\",\"ipAddress\":\"198.51.100.36\",\"port\":3389,\"protocol\":\"TCP\",\"service\":\"ms-wbt-server\",\"cveIds\":[\"CVE-2026-21410\"],\"qid\":90122,\"status\":\"NEW\",\"description\":\"TCP/3389 RDP newly reachable from internet\"}",
+    "{\"alertId\":\"qcm-20261116-06\",\"timestamp\":\"2026-11-16T13:24:05Z\",\"ruleName\":\"New Software Banner Detected\",\"alertType\":\"SOFTWARE_CHANGE\",\"severity\":\"LOW\",\"assetId\":84912085,\"hostname\":\"mail-mx01.corp.example\",\"ipAddress\":\"198.51.100.42\",\"port\":25,\"protocol\":\"TCP\",\"service\":\"smtp\",\"cveIds\":[],\"qid\":45011,\"status\":\"NEW\",\"description\":\"Postfix banner upgraded from 3.8.4 to 3.9.1\"}",
+    "{\"alertId\":\"qcm-20261116-07\",\"timestamp\":\"2026-11-16T13:31:52Z\",\"ruleName\":\"Exposed Redis Instance Without Auth\",\"alertType\":\"PORT_OPENED\",\"severity\":\"CRITICAL\",\"assetId\":84912086,\"hostname\":\"cache-ext01.corp.example\",\"ipAddress\":\"198.51.100.49\",\"port\":6379,\"protocol\":\"TCP\",\"service\":\"redis\",\"cveIds\":[\"CVE-2026-20771\"],\"qid\":48210,\"status\":\"NEW\",\"description\":\"Unauthenticated Redis service detected on perimeter IP\"}"
+  ]
+}

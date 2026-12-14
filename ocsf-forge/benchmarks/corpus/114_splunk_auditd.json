@@ -1,0 +1,28 @@
+{
+  "id": "splunk_auditd",
+  "category": "cat1_syslog_network",
+  "vendor": "Auditd (Splunk Attack Data)",
+  "description": "Sanitized real enterprise attack telemetry imported from splunk/attack_data (sourcetype=auditd, Apache-2.0).",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "process.name"
+  ],
+  "source_repo": "splunk/attack_data",
+  "source_license": "Apache-2.0",
+  "source_commit": "dee658ae32f156770a85f1b50395158a961738de",
+  "source_path": "datasets/attack_techniques/T1033/linux_auditd_whoami/linux_auditd_whoami.log",
+  "samples": [
+    "ARCH=x86_64 SYSCALL=execve AUID=\"ubuntu\" UID=\"ubuntu\" GID=\"ubuntu\" EUID=\"ubuntu\" SUID=\"ubuntu\" FSUID=\"ubuntu\" EGID=\"ubuntu\" SGID=\"ubuntu\" FSGID=\"ubuntu\"",
+    "OUID=\"root\" OGID=\"root\"",
+    "type=PATH msg=audit(1723034043.944:39397): item=0 name=\"/etc/profile.d\" inode=75 dev=103:01 mode=040755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0",
+    "type=PATH msg=audit(1723105362.551:268): item=0 name=\"/etc/profile.d\" inode=75 dev=103:01 mode=040755 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0",
+    "type=PATH msg=audit(03/12/2026 12:50:53.064:362729) : item=1 name=/usr/local/lib/node_modules/@google/.gemini-cli-0qPrCG8o/node_modules/@google/gemini-cli-core/dist/src/policy/policies/yolo.toml inode=1035372 dev=103:01 mode=file,644 ouid=root ogid=root rdev=00:00 nametype=DELETE cap_fp=none cap_fi=none cap_fe=0 cap_fver=0 cap_frootid=0",
+    "type=PATH msg=audit(03/12/2026 13:28:37.875:33208) : item=1 name=/usr/local/lib/node_modules/@google/.gemini-cli-0qPrCG8o/node_modules/@google/gemini-cli-core/dist/src/policy/policies/yolo.toml inode=1080080 dev=103:01 mode=file,644 ouid=root ogid=root rdev=00:00 nametype=DELETE cap_fp=none cap_fi=none cap_fe=0 cap_fver=0 cap_frootid=0",
+    "type=PROCTITLE msg=audit(03/12/2026 13:47:00.893:69676) : proctitle=node --no-warnings=DEP0040 /home/ubuntu/.nvm/versions/node/v20.20.1/bin/gemini --yolo",
+    "type=SYSCALL msg=audit(1723214214.268:131846): arch=c000003e syscall=59 success=yes exit=0 a0=55acfa8e7308 a1=55acfa07c798 a2=55acfa8e7238 a3=55acfa8f68a0 items=2 ppid=75428 pid=75479 auid=1000 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=36 comm=\"whoami\" exe=\"/usr/bin/whoami\" subj=unconfined key=\"recon\""
+  ]
+}

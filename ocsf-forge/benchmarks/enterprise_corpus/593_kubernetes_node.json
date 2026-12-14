@@ -1,0 +1,24 @@
+{
+  "id": "kubernetes_node",
+  "category": "gsec_w5_k8s_container",
+  "vendor": "Kubernetes Node",
+  "description": "Google SecOps [KUBERNETES_NODE] (JSON) — Kubernetes node kubelet/containerd/node-problem-detector structured JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6002,
+    1007,
+    6008
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-12T08:14:22.142Z\",\"node_name\":\"k8s-prod-worker-01.corp.internal\",\"node_ip\":\"10.20.1.15\",\"cluster_name\":\"k8s-prod-us-east1\",\"component\":\"kubelet\",\"severity\":\"INFO\",\"pid\":1200,\"event_reason\":\"Started\",\"namespace\":\"prod-web\",\"pod_name\":\"checkout-api-6d9f\",\"container_name\":\"checkout\",\"message\":\"Started container checkout-api\"}",
+    "{\"timestamp\":\"2026-11-14T11:37:05.819Z\",\"node_name\":\"k8s-prod-worker-02.corp.internal\",\"node_ip\":\"10.20.2.28\",\"cluster_name\":\"k8s-prod-us-east1\",\"component\":\"kubelet\",\"severity\":\"WARNING\",\"pid\":1243,\"event_reason\":\"Unhealthy\",\"namespace\":\"prod-api\",\"pod_name\":\"payments-5f1c\",\"container_name\":\"payments\",\"message\":\"Liveness probe failed: HTTP probe failed with statuscode: 503\"}",
+    "{\"timestamp\":\"2026-11-15T14:22:41.304Z\",\"node_name\":\"k8s-prod-worker-03.corp.internal\",\"node_ip\":\"10.20.4.42\",\"cluster_name\":\"k8s-prod-us-east1\",\"component\":\"containerd\",\"severity\":\"INFO\",\"pid\":1286,\"event_reason\":\"Pulling\",\"namespace\":\"prod-api\",\"pod_name\":\"auth-gw-9b4e\",\"container_name\":\"auth\",\"message\":\"Pulling image gcr.io/acme-prod/auth-gw:v2.14.1\"}",
+    "{\"timestamp\":\"2026-11-17T16:48:19.651Z\",\"node_name\":\"k8s-prod-worker-04.corp.internal\",\"node_ip\":\"10.20.8.71\",\"cluster_name\":\"k8s-prod-us-east1\",\"component\":\"node-problem-detector\",\"severity\":\"ERROR\",\"pid\":1329,\"event_reason\":\"OOMKilling\",\"namespace\":\"prod-ml\",\"pod_name\":\"inference-8d1a\",\"container_name\":\"inference\",\"message\":\"KernelOOMKill: Out of memory: Killed process 18421 (java)\"}",
+    "{\"timestamp\":\"2026-11-19T09:05:33.092Z\",\"node_name\":\"k8s-prod-worker-05.corp.internal\",\"node_ip\":\"172.16.12.19\",\"cluster_name\":\"k8s-prod-us-east1\",\"component\":\"kubelet\",\"severity\":\"WARNING\",\"pid\":1372,\"event_reason\":\"BackOff\",\"namespace\":\"prod-jobs\",\"pod_name\":\"worker-sync-7a2b\",\"container_name\":\"worker\",\"message\":\"Back-off restarting failed container worker-sync\"}",
+    "{\"timestamp\":\"2026-11-21T19:51:12.488Z\",\"node_name\":\"k8s-prod-worker-06.corp.internal\",\"node_ip\":\"172.16.18.64\",\"cluster_name\":\"k8s-prod-us-east1\",\"component\":\"kube-proxy\",\"severity\":\"INFO\",\"pid\":1415,\"event_reason\":\"Synced\",\"namespace\":\"kube-system\",\"pod_name\":\"kube-proxy-x9k2\",\"container_name\":\"kube\",\"message\":\"Synced iptables rules for 142 services in 18ms\"}",
+    "{\"timestamp\":\"2026-11-24T22:18:47.915Z\",\"node_name\":\"k8s-prod-worker-07.corp.internal\",\"node_ip\":\"10.24.6.103\",\"cluster_name\":\"k8s-prod-us-east1\",\"component\":\"kubelet\",\"severity\":\"ERROR\",\"pid\":1458,\"event_reason\":\"ErrImagePull\",\"namespace\":\"stage-app\",\"pod_name\":\"preview-4a1c\",\"container_name\":\"preview\",\"message\":\"Failed to pull image registry.acme.example/bad-tag:latest: unauthorized\"}"
+  ]
+}

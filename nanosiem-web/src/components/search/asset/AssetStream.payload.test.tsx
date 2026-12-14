@@ -74,3 +74,37 @@ it('aborts all page work on a new investigation and preserves the new request', 
   mounted.unmount();
   expect(newSignal.aborted).toBe(true);
 });
+
+it('expands nested OCSF event and unmapped leaves into dotted fields on expand', async () => {
+  mocks.fetchLog.mockResolvedValue({
+    event: {
+      id: 'one',
+      class_uid: 1005,
+      source_type: 'windows_sysmon_ocsf',
+      timestamp: '2026-09-30T00:01:00Z',
+      raw_data: '{"event_id":7}',
+      event: {
+        activity_name: 'Load',
+        actor: { process: { name: 'svchost.exe', pid: 21920 } },
+        module: {
+          file: {
+            name: 'BGInfo.bmp',
+            hashes: [{ algorithm_id: 3, value: '377af9baa5d75688' }],
+          },
+        },
+      },
+      unmapped: { rule_name: 'ImageLoad' },
+    },
+  });
+  view();
+  const button = await screen.findByRole('button', { name: /sample/ });
+  fireEvent.click(button);
+  await screen.findByText('svchost.exe');
+  expect(screen.getByText('actor.process.name:')).toBeTruthy();
+  expect(screen.getByText('module.file.name:')).toBeTruthy();
+  expect(screen.getByText('BGInfo.bmp')).toBeTruthy();
+  expect(screen.getByText('module.file.hashes.value:')).toBeTruthy();
+  expect(screen.getByText('377af9baa5d75688')).toBeTruthy();
+  expect(screen.getByText('unmapped.rule_name:')).toBeTruthy();
+  expect(screen.getByText('ImageLoad')).toBeTruthy();
+});

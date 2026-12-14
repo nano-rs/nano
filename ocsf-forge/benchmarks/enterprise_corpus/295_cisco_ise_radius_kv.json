@@ -1,0 +1,22 @@
+{
+  "id": "cisco_ise_radius_kv",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Cisco ISE Radius",
+  "description": "Enterprise network switches nac vpn telemetry (KV) for Cisco ISE Radius [wave1]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ise-psn-01 CISE_Passed_Authentications 0000001234 1 0 2026-11-28 14:22:01.123 +00:00 0000567890 5200 NOTICE Passed-Authentication: Authentication succeeded, ConfigVersionId=102, Device IP Address=10.20.0.25, DestinationIPAddress=10.20.0.50, DestinationPort=1812, UserName=alice, Protocol=Radius, RequestLatency=12, NetworkDeviceName=sw-access-01, Calling-Station-ID=00-11-22-33-44-55, Framed-IP-Address=10.20.5.42, NAS-IP-Address=10.20.0.25, NAS-Port-Type=Ethernet, AuthenticationMethod=MSCHAPV2, SelectedAccessService=Default Network Access",
+    "<132>Nov 28 14:22:05 ise-psn-01 CISE_Failed_Attempts 0000001235 1 0 2026-11-28 14:22:05.234 +00:00 0000567891 5400 NOTICE Failed-Attempt: Authentication failed, ConfigVersionId=102, Device IP Address=10.20.0.26, DestinationIPAddress=10.20.0.50, DestinationPort=1812, UserName=bob, Protocol=Radius, RequestLatency=25, NetworkDeviceName=wlc-corp-01, Calling-Station-ID=aa-bb-cc-dd-ee-01, Framed-IP-Address=10.20.6.11, NAS-IP-Address=10.20.0.26, NAS-Port-Type=Wireless - IEEE 802.11, AuthenticationMethod=PEAP, FailureReason=24408 User authentication against Active Directory failed",
+    "<134>Nov 28 14:22:10 ise-psn-01 CISE_Passed_Authentications 0000001236 1 0 2026-11-28 14:22:10.345 +00:00 0000567892 5200 NOTICE Passed-Authentication: Authentication succeeded, ConfigVersionId=102, Device IP Address=10.20.0.27, DestinationIPAddress=10.20.0.50, DestinationPort=1812, UserName=charlie, Protocol=Radius, RequestLatency=9, NetworkDeviceName=vpn-gw-01, Calling-Station-ID=203.0.113.55, Framed-IP-Address=10.20.99.14, NAS-IP-Address=10.20.0.27, NAS-Port-Type=Virtual, AuthenticationMethod=EAP-TLS, SelectedAccessService=VPN_Access",
+    "<132>Nov 28 14:22:15 ise-psn-02 CISE_Failed_Attempts 0000001237 1 0 2026-11-28 14:22:15.456 +00:00 0000567893 5400 NOTICE Failed-Attempt: Authentication failed, ConfigVersionId=102, Device IP Address=10.20.0.25, DestinationIPAddress=10.20.0.51, DestinationPort=1812, UserName=dave, Protocol=Radius, RequestLatency=18, NetworkDeviceName=sw-access-01, Calling-Station-ID=00-11-22-33-44-99, Framed-IP-Address=10.20.5.88, NAS-IP-Address=10.20.0.25, NAS-Port-Type=Ethernet, AuthenticationMethod=MAB, FailureReason=15041 Endpoint rejected by policy",
+    "<134>Nov 28 14:22:20 ise-psn-02 CISE_Passed_Authentications 0000001238 1 0 2026-11-28 14:22:20.567 +00:00 0000567894 5200 NOTICE Passed-Authentication: Authentication succeeded, ConfigVersionId=102, Device IP Address=10.20.0.28, DestinationIPAddress=10.20.0.51, DestinationPort=1812, UserName=svc-printer, Protocol=Radius, RequestLatency=7, NetworkDeviceName=sw-access-02, Calling-Station-ID=00-11-22-33-44-aa, Framed-IP-Address=10.20.7.10, NAS-IP-Address=10.20.0.28, NAS-Port-Type=Ethernet, AuthenticationMethod=MAB, SelectedAccessService=IoT_Printers",
+    "<134>Nov 28 14:22:25 ise-psn-01 CISE_RADIUS_Accounting 0000001239 1 0 2026-11-28 14:22:25.678 +00:00 0000567895 3000 NOTICE Radius-Accounting: RADIUS Accounting stop request, ConfigVersionId=102, Device IP Address=10.20.0.27, DestinationIPAddress=10.20.0.50, DestinationPort=1813, UserName=charlie, Protocol=Radius, RequestLatency=5, NetworkDeviceName=vpn-gw-01, Calling-Station-ID=203.0.113.55, Framed-IP-Address=10.20.99.14, NAS-IP-Address=10.20.0.27, NAS-Port-Type=Virtual, AcctStatusType=Stop"
+  ]
+}

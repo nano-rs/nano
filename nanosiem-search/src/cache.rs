@@ -40,8 +40,238 @@ const CACHE_TTL_SECS: u64 = 300;
 /// Max result size to cache (1MB compressed)
 const MAX_CACHE_SIZE: usize = 1_024 * 1_024;
 
+/// Max uncompressed JSON payload size accepted on cache read or write (16 MiB, Carbon #480 #4).
+/// Bounds both gzip decompression bombs on read (`GzDecoder::take(MAX + 1)`) and raw JSON
+/// serialization spikes on write.
+pub const MAX_CACHE_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
 /// Max rows to cache (results larger than this are not cached)
 const MAX_CACHEABLE_ROWS: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheCodecError {
+    RawSizeExceeded,
+    CompressedSizeExceeded,
+    DecompressedTooLarge,
+    Io,
+    Serialize,
+}
+
+/// Sink writer that fails fast with `WriteZero` once `limit` bytes are exceeded.
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "compressed cache payload exceeded limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pass-through writer that counts raw uncompressed bytes and aborts once `limit` is exceeded.
+struct BoundedRawWriter<W: Write> {
+    inner: W,
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl<W: Write> BoundedRawWriter<W> {
+    fn new(inner: W, limit: usize) -> Self {
+        Self {
+            inner,
+            written: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<W: Write> Write for BoundedRawWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "uncompressed cache payload exceeded limit",
+            ));
+        }
+        let n = self.inner.write(data)?;
+        self.written = self.written.saturating_add(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Stream-serialize `value` as JSON directly into a byte-capped gzip encoder, aborting
+/// immediately once raw JSON bytes exceed `max_raw_bytes` OR compressed bytes exceed
+/// `max_compressed_bytes` (zero intermediate `serde_json::to_vec` allocation, Carbon #480 #4).
+pub(crate) fn serialize_and_compress_bounded<T: Serialize + ?Sized>(
+    value: &T,
+    max_raw_bytes: usize,
+    max_compressed_bytes: usize,
+) -> Result<(Vec<u8>, usize), CacheCodecError> {
+    let encoder = GzEncoder::new(BoundedVecWriter::new(max_compressed_bytes), Compression::fast());
+    let mut raw_writer = BoundedRawWriter::new(encoder, max_raw_bytes);
+    if let Err(err) = serde_json::to_writer(&mut raw_writer, value) {
+        if raw_writer.exceeded {
+            return Err(CacheCodecError::RawSizeExceeded);
+        }
+        if raw_writer.inner.get_ref().exceeded {
+            return Err(CacheCodecError::CompressedSizeExceeded);
+        }
+        if err.is_io() {
+            return Err(CacheCodecError::Io);
+        }
+        return Err(CacheCodecError::Serialize);
+    }
+    let raw_len = raw_writer.written;
+    let bounded_sink = match raw_writer.inner.finish() {
+        Ok(sink) => sink,
+        Err(_) => {
+            return Err(CacheCodecError::CompressedSizeExceeded);
+        }
+    };
+    if bounded_sink.exceeded || bounded_sink.buf.len() > max_compressed_bytes {
+        return Err(CacheCodecError::CompressedSizeExceeded);
+    }
+    Ok((bounded_sink.buf, raw_len))
+}
+
+/// Decompress a gzip cache payload while capping output at `max_uncompressed_bytes` using
+/// `.take(max + 1)` so decompression bombs are rejected cleanly before blowing heap RAM
+/// (Carbon #480 #4).
+pub(crate) fn decompress_bounded(
+    compressed: &[u8],
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, CacheCodecError> {
+    let decoder = GzDecoder::new(compressed);
+    let cap = max_uncompressed_bytes.saturating_add(1) as u64;
+    let mut limited = decoder.take(cap);
+    let mut out = Vec::new();
+    if limited.read_to_end(&mut out).is_err() {
+        return Err(CacheCodecError::Io);
+    }
+    if out.len() > max_uncompressed_bytes {
+        return Err(CacheCodecError::DecompressedTooLarge);
+    }
+    Ok(out)
+}
+
+/// Borrowing serialization wrapper for [`SearchResponse`] that omits per-request timing fields
+/// (`server_wall_ms`, `queue_wait_ms`) with ZERO `SearchResponse::clone()` (Carbon #480 #4).
+#[derive(Serialize)]
+struct CachedSearchResponseRef<'a> {
+    results: &'a [serde_json::Value],
+    total_count: u64,
+    execution_time_ms: u64,
+    fields: &'a [nanosiem_core::search::FieldInfo],
+    generated_sql: &'a Option<nanosiem_core::search::display_sql::DisplaySql>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    histogram: &'a Option<Vec<nanosiem_core::search::HistogramBucket>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: &'a Option<Vec<nanosiem_core::search::QueryWarningOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_score: &'a Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_type: &'a Option<nanosiem_core::search::DisplayType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_order: &'a Option<Vec<String>>,
+    truncated: bool,
+}
+
+impl<'a> From<&'a SearchResponse> for CachedSearchResponseRef<'a> {
+    fn from(resp: &'a SearchResponse) -> Self {
+        let SearchResponse {
+            results,
+            total_count,
+            execution_time_ms,
+            server_wall_ms: _,
+            queue_wait_ms: _,
+            fields,
+            generated_sql,
+            histogram,
+            warnings,
+            cost_score,
+            display_type,
+            column_order,
+            truncated,
+        } = resp;
+        Self {
+            results,
+            total_count: *total_count,
+            execution_time_ms: *execution_time_ms,
+            fields,
+            generated_sql,
+            histogram,
+            warnings,
+            cost_score,
+            display_type,
+            column_order,
+            truncated: *truncated,
+        }
+    }
+}
+
+/// Returns `true` when `warnings` indicates an incomplete, degraded, or transient-failure
+/// search result that must NOT be persisted in `SearchResultCache` (Fable rc17 P1 #7).
+///
+/// Benign informational notes (e.g., `AUTO_SORT_APPLIED`, `OCSF_ACTION_COLUMN`,
+/// `OCSF_EXT_REMAPPED`, `PREVALENCE_SKIPPED_SCOPE`) stay cacheable.
+pub fn response_has_uncacheable_warnings(
+    warnings: Option<&[nanosiem_core::search::QueryWarningOutput]>,
+) -> bool {
+    let Some(warnings) = warnings else {
+        return false;
+    };
+    warnings.iter().any(|w| {
+        let code = w.code.trim().to_ascii_uppercase();
+        matches!(
+            code.as_str(),
+            "PARTIAL_RESULTS_DEGRADED"
+                | "ENRICHMENT_DEGRADED"
+                | "JOIN_SUBSEARCH_TRUNCATED"
+                | "JOIN_OUTPUT_TRUNCATED"
+                | "APPEND_SUBSEARCH_TRUNCATED"
+                | "POST_PROCESSING_TRUNCATED"
+                | "PREVALENCE_UNAVAILABLE"
+                | "RESOLVE_IDENTITY_UNAVAILABLE"
+                | "LOOKUP_UNAVAILABLE"
+                | "INPUTLOOKUP_UNAVAILABLE"
+                | "AI_PIPE_SKIPPED"
+                | "AI_PIPE_ERROR"
+        ) || code.contains("PARTIAL")
+            || code.contains("DEGRADED")
+            || code.contains("UNAVAILABLE")
+    })
+}
 
 /// Decide whether a response is cacheable. Returns `Some(reason)` when the
 /// response should be skipped, or `None` when it's safe to cache.
@@ -56,6 +286,9 @@ fn skip_cache_reason(response: &SearchResponse) -> Option<&'static str> {
     }
     if response.results.len() > MAX_CACHEABLE_ROWS {
         return Some("result row count exceeds MAX_CACHEABLE_ROWS");
+    }
+    if response_has_uncacheable_warnings(response.warnings.as_deref()) {
+        return Some("response contains degraded or partial warnings (Fable rc17 P1 #7)");
     }
     None
 }
@@ -126,10 +359,12 @@ pub fn reads_result_cache(bypass: bool, explicit_use_cache: Option<bool>) -> boo
     !bypass && explicit_use_cache.unwrap_or(true)
 }
 
-/// Whether an nPL query reads state outside its window's events: lookup
+/// Whether a pre-parsed nPL AST reads state outside its window's events: lookup
 /// tables, IOC lookup/feed sources, or `| ai` (billed per member). An
-/// unparseable query counts as reading such state.
-pub(crate) fn reads_state_outside_the_events(query: &str) -> bool {
+/// unparseable query (`None`) counts as reading such state (`CP-12`).
+pub(crate) fn reads_state_outside_the_events_parsed(
+    parsed: Option<&nanosiem_core::query::Query>,
+) -> bool {
     use nanosiem_core::query::{Command, Query, SearchExpr};
     fn expr(e: &SearchExpr) -> bool {
         match e {
@@ -159,7 +394,25 @@ pub(crate) fn reads_state_outside_the_events(query: &str) -> bool {
             }
         }
     }
-    nanosiem_core::query::parse_query(query).map_or(true, |parsed| node(&parsed))
+    parsed.map_or(true, node)
+}
+
+/// Bound on one Redis round trip. While Valkey is down the
+/// `ConnectionManager` parks every command on its reconnect future (about
+/// 12 s with the default 6 retries); without this bound every search and
+/// dashboard panel stalled for the whole outage instead of treating it as a
+/// cache miss and running the query.
+const REDIS_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+
+async fn bounded<T>(
+    op: impl std::future::Future<Output = redis::RedisResult<T>>,
+) -> redis::RedisResult<T> {
+    tokio::time::timeout(REDIS_OP_TIMEOUT, op).await.unwrap_or_else(|_| {
+        Err(redis::RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "search result cache: Redis command timed out",
+        )))
+    })
 }
 
 /// Search result cache backed by Valkey/Redis
@@ -168,30 +421,70 @@ pub struct SearchResultCache {
     conn: ConnectionManager,
 }
 
+fn redact_redis_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    if let Some((_, host_and_path)) = rest.rsplit_once('@') {
+        format!("{scheme}://***@{host_and_path}")
+    } else {
+        raw.to_string()
+    }
+}
+
 impl SearchResultCache {
     /// Connect to Valkey/Redis. Returns None if connection fails (graceful degradation).
     pub async fn connect(redis_url: &str) -> Option<Self> {
+        let safe_url = redact_redis_url(redis_url);
         let client = match redis::Client::open(redis_url) {
             Ok(c) => c,
             Err(e) => {
-                warn!("Search result cache: failed to create Redis client: {}", e);
+                warn!("Search result cache: failed to create Redis client for {}: {}", safe_url, e);
                 return None;
             }
         };
 
-        match ConnectionManager::new(client).await {
-            Ok(conn) => {
-                info!("Search result cache connected to {}", redis_url);
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ConnectionManager::new(client),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => {
+                info!("Search result cache connected to {}", safe_url);
                 Some(Self { conn })
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!(
                     "Search result cache: failed to connect to {} (caching disabled): {}",
-                    redis_url, e
+                    safe_url, e
+                );
+                None
+            }
+            Err(_) => {
+                warn!(
+                    "Search result cache: timed out connecting to {} (caching disabled)",
+                    safe_url
                 );
                 None
             }
         }
+    }
+
+    /// Compute a deterministic cache key from the search request, effective scope, and
+    /// optional explicit tenant boundary (Carbon-14 P0-1).
+    pub fn cache_key_for_tenant(
+        request: &SearchRequest,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> String {
+        let include_sql: &[u8] = if request.include_sql.unwrap_or(false) {
+            b"sql1"
+        } else {
+            b"sql0"
+        };
+        let tenant = tenant_id.unwrap_or("").as_bytes();
+        Self::search_identity_key("search", request, scope, &[include_sql, tenant])
     }
 
     /// Compute a deterministic cache key from the search request AND the
@@ -207,7 +500,25 @@ impl SearchResultCache {
     /// be part of result identity or two users collide on one key and one is
     /// served the other's rows from cache (cross-user data leak).
     pub fn cache_key(request: &SearchRequest, scope: &ScopeSet) -> String {
-        Self::search_identity_key("search", request, scope, &[])
+        Self::cache_key_for_tenant(request, scope, None)
+    }
+
+    /// Tenant-scoped variant of [`Self::inflight_key_for`] (Carbon-14 P0-1).
+    pub fn inflight_key_for_tenant(
+        request: &SearchRequest,
+        scope: &ScopeSet,
+        authority: &[u8],
+        tenant_id: Option<&str>,
+    ) -> String {
+        let include_sql: &[u8] = if request.include_sql.unwrap_or(false) { b"sql1" } else { b"sql0" };
+        let use_cache: &[u8] = if request.use_cache { b"uc1" } else { b"uc0" };
+        let tenant = tenant_id.unwrap_or("").as_bytes();
+        Self::search_identity_key(
+            "inflight",
+            request,
+            scope,
+            &[include_sql, use_cache, authority, tenant],
+        )
     }
 
     /// NAN-4664: the identity of one in-flight search run, shared by every
@@ -219,12 +530,10 @@ impl SearchResultCache {
     /// never follows such a run) and `authority`, the caller's server-resolved
     /// authority fingerprint (admission priority, i.e. its ClickHouse budgets).
     pub fn inflight_key_for(request: &SearchRequest, scope: &ScopeSet, authority: &[u8]) -> String {
-        let include_sql: &[u8] = if request.include_sql.unwrap_or(false) { b"sql1" } else { b"sql0" };
-        let use_cache: &[u8] = if request.use_cache { b"uc1" } else { b"uc0" };
-        Self::search_identity_key("inflight", request, scope, &[include_sql, use_cache, authority])
+        Self::inflight_key_for_tenant(request, scope, authority, None)
     }
 
-    fn search_identity_key(
+    pub(crate) fn search_identity_key(
         prefix: &str,
         request: &SearchRequest,
         scope: &ScopeSet,
@@ -257,12 +566,17 @@ impl SearchResultCache {
     }
 
     /// Try to get a cached search response for this request under the
-    /// caller's effective scope (NAN-1799 — see [`Self::cache_key`]).
-    pub async fn get(&self, request: &SearchRequest, scope: &ScopeSet) -> Option<SearchResponse> {
-        let key = Self::cache_key(request, scope);
+    /// caller's effective scope and optional tenant boundary (Carbon-14 P0-1).
+    pub async fn get_for_tenant(
+        &self,
+        request: &SearchRequest,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+    ) -> Option<SearchResponse> {
+        let key = Self::cache_key_for_tenant(request, scope, tenant_id);
         let mut conn = self.conn.clone();
 
-        let data: Option<Vec<u8>> = match conn.get::<_, Option<Vec<u8>>>(&key).await {
+        let data: Option<Vec<u8>> = match bounded(conn.get::<_, Option<Vec<u8>>>(&key)).await {
             Ok(d) => {
                 if d.is_none() {
                     info!(cache_key = %key, "Search cache MISS");
@@ -276,14 +590,28 @@ impl SearchResultCache {
         };
 
         let compressed = data?;
+        let compressed_len = compressed.len();
 
-        // Decompress
-        let mut decoder = GzDecoder::new(&compressed[..]);
-        let mut json_bytes = Vec::new();
-        if let Err(e) = decoder.read_to_end(&mut json_bytes) {
-            warn!("Cache decompression error for {}: {}", key, e);
-            return None;
-        }
+        // Decompress off the Tokio async worker thread with a hard 16 MiB cap (Carbon #480 #4).
+        let json_bytes = match tokio::task::spawn_blocking(move || {
+            decompress_bounded(&compressed, MAX_CACHE_UNCOMPRESSED_BYTES)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(CacheCodecError::DecompressedTooLarge)) => {
+                warn!(
+                    cache_key = %key,
+                    max_bytes = MAX_CACHE_UNCOMPRESSED_BYTES,
+                    "Rejecting oversized compressed cache entry (>16 MiB uncompressed)"
+                );
+                return None;
+            }
+            Ok(Err(_)) | Err(_) => {
+                warn!("Cache decompression error for {}", key);
+                return None;
+            }
+        };
 
         // Deserialize
         match serde_json::from_slice::<SearchResponse>(&json_bytes) {
@@ -291,7 +619,7 @@ impl SearchResultCache {
                 info!(
                     cache_key = %key,
                     result_count = response.results.len(),
-                    compressed_kb = format_args!("{:.1}", compressed.len() as f64 / 1024.0),
+                    compressed_kb = format_args!("{:.1}", compressed_len as f64 / 1024.0),
                     "Search cache HIT"
                 );
                 Some(response)
@@ -301,6 +629,12 @@ impl SearchResultCache {
                 None
             }
         }
+    }
+
+    /// Try to get a cached search response for this request under the
+    /// caller's effective scope (NAN-1799 — see [`Self::cache_key`]).
+    pub async fn get(&self, request: &SearchRequest, scope: &ScopeSet) -> Option<SearchResponse> {
+        self.get_for_tenant(request, scope, None).await
     }
 
     /// Cache-aware search execution: returns a cached response on hit;
@@ -335,70 +669,66 @@ impl SearchResultCache {
         let scope = scope.clone();
         let resp = response.clone();
         tokio::spawn(async move {
-            cache.set(&req, &resp, &scope).await;
+            cache.set_for_tenant_owned(req, resp, scope, None).await;
         });
         Ok(response)
     }
 
-    /// Store a search response in the cache under the caller's effective
-    /// scope (NAN-1799 — see [`Self::cache_key`]).
-    pub async fn set(&self, request: &SearchRequest, response: &SearchResponse, scope: &ScopeSet) {
-        if let Some(reason) = skip_cache_reason(response) {
+    /// Store an owned search response in the cache, running streaming bounded JSON+gzip
+    /// compression inside `spawn_blocking` with ZERO second `SearchResponse::clone()`
+    /// (Carbon #480 #4).
+    pub async fn set_for_tenant_owned(
+        &self,
+        request: SearchRequest,
+        response: SearchResponse,
+        scope: ScopeSet,
+        tenant_id: Option<String>,
+    ) {
+        if let Some(reason) = skip_cache_reason(&response) {
             debug!("Skipping cache: {}", reason);
             return;
         }
-
-        let key = Self::cache_key(request, scope);
+        let key = Self::cache_key_for_tenant(&request, &scope, tenant_id.as_deref());
+        let result_count = response.results.len();
         let mut conn = self.conn.clone();
 
-        // Request timing belongs to the current caller. Never replay the
-        // original caller's queue wait or handler wall time from cache.
-        let mut cached_response = response.clone();
-        cached_response.server_wall_ms = None;
-        cached_response.queue_wait_ms = None;
+        let encoded = tokio::task::spawn_blocking(move || {
+            let borrowed = CachedSearchResponseRef::from(&response);
+            serialize_and_compress_bounded(&borrowed, MAX_CACHE_UNCOMPRESSED_BYTES, MAX_CACHE_SIZE)
+        })
+        .await;
 
-        // Serialize
-        let json_bytes = match serde_json::to_vec(&cached_response) {
-            Ok(b) => b,
-            Err(e) => {
-                debug!("Cache serialization error: {}", e);
+        let (compressed, raw_len) = match encoded {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(CacheCodecError::RawSizeExceeded)) => {
+                debug!(
+                    cache_key = %key,
+                    max_raw_kb = MAX_CACHE_UNCOMPRESSED_BYTES / 1024,
+                    "Skipping cache: uncompressed JSON size exceeds 16 MiB cap"
+                );
+                return;
+            }
+            Ok(Err(CacheCodecError::CompressedSizeExceeded)) => {
+                debug!(
+                    cache_key = %key,
+                    max_compressed_kb = MAX_CACHE_SIZE / 1024,
+                    "Skipping cache: compressed size exceeds limit"
+                );
+                return;
+            }
+            Ok(Err(_)) | Err(_) => {
+                debug!("Cache serialization/compression error for {}", key);
                 return;
             }
         };
-
-        // Compress
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        if let Err(e) = encoder.write_all(&json_bytes) {
-            debug!("Cache compression error: {}", e);
-            return;
-        }
-        let compressed = match encoder.finish() {
-            Ok(c) => c,
-            Err(e) => {
-                debug!("Cache compression finish error: {}", e);
-                return;
-            }
-        };
-
-        if compressed.len() > MAX_CACHE_SIZE {
-            debug!(
-                "Skipping cache: compressed size {}KB exceeds limit of {}KB",
-                compressed.len() / 1024,
-                MAX_CACHE_SIZE / 1024
-            );
-            return;
-        }
 
         let ttl = CACHE_TTL_SECS as i64;
-        match conn
-            .set_ex::<_, _, ()>(&key, &compressed[..], ttl as u64)
-            .await
-        {
+        match bounded(conn.set_ex::<_, _, ()>(&key, &compressed[..], ttl as u64)).await {
             Ok(()) => {
                 info!(
                     cache_key = %key,
-                    result_count = response.results.len(),
-                    raw_kb = format_args!("{:.1}", json_bytes.len() as f64 / 1024.0),
+                    result_count,
+                    raw_kb = format_args!("{:.1}", raw_len as f64 / 1024.0),
                     compressed_kb = format_args!("{:.1}", compressed.len() as f64 / 1024.0),
                     "Search cache SET"
                 );
@@ -407,6 +737,78 @@ impl SearchResultCache {
                 warn!("Cache SET error for {}: {}", key, e);
             }
         }
+    }
+
+    /// Store a search response in the cache under the caller's effective scope
+    /// and optional explicit tenant boundary (Carbon-14 P0-1).
+    pub async fn set_for_tenant(
+        &self,
+        request: &SearchRequest,
+        response: &SearchResponse,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+    ) {
+        if let Some(reason) = skip_cache_reason(response) {
+            debug!("Skipping cache: {}", reason);
+            return;
+        }
+
+        let key = Self::cache_key_for_tenant(request, scope, tenant_id);
+        let mut conn = self.conn.clone();
+
+        // Request timing belongs to the current caller. Serialize via borrowing wrapper
+        // (ZERO second `response.clone()`) directly into a byte-capped gzip encoder
+        // (Carbon #480 #4).
+        let borrowed = CachedSearchResponseRef::from(response);
+        let (compressed, raw_len) = match serialize_and_compress_bounded(
+            &borrowed,
+            MAX_CACHE_UNCOMPRESSED_BYTES,
+            MAX_CACHE_SIZE,
+        ) {
+            Ok(pair) => pair,
+            Err(CacheCodecError::RawSizeExceeded) => {
+                debug!(
+                    cache_key = %key,
+                    max_raw_kb = MAX_CACHE_UNCOMPRESSED_BYTES / 1024,
+                    "Skipping cache: uncompressed JSON size exceeds 16 MiB cap"
+                );
+                return;
+            }
+            Err(CacheCodecError::CompressedSizeExceeded) => {
+                debug!(
+                    cache_key = %key,
+                    max_compressed_kb = MAX_CACHE_SIZE / 1024,
+                    "Skipping cache: compressed size exceeds limit"
+                );
+                return;
+            }
+            Err(_) => {
+                debug!("Cache serialization/compression error for {}", key);
+                return;
+            }
+        };
+
+        let ttl = CACHE_TTL_SECS as i64;
+        match bounded(conn.set_ex::<_, _, ()>(&key, &compressed[..], ttl as u64)).await {
+            Ok(()) => {
+                info!(
+                    cache_key = %key,
+                    result_count = response.results.len(),
+                    raw_kb = format_args!("{:.1}", raw_len as f64 / 1024.0),
+                    compressed_kb = format_args!("{:.1}", compressed.len() as f64 / 1024.0),
+                    "Search cache SET"
+                );
+            }
+            Err(e) => {
+                warn!("Cache SET error for {}: {}", key, e);
+            }
+        }
+    }
+
+    /// Store a search response in the cache under the caller's effective
+    /// scope (NAN-1799 — see [`Self::cache_key`]).
+    pub async fn set(&self, request: &SearchRequest, response: &SearchResponse, scope: &ScopeSet) {
+        self.set_for_tenant(request, response, scope, None).await;
     }
 
     // ── Generic companion-endpoint caching (NAN-1593) ──
@@ -490,6 +892,16 @@ impl SearchResultCache {
         if scope.signals_denied() {
             hasher.update(b"\x00nan5612:signals_denied");
         }
+        // Fable rc15 P2-1: `dataset=risk` applies the caller tenant's watchlist
+        // weights, so two tenants must not share a cached risk result. Folded
+        // (lowercased, like the weight lookup) only when set: dedicated keys
+        // are unchanged.
+        if let Some(tenant) = scope.watch_tenant() {
+            let tenant = tenant.trim().to_ascii_lowercase();
+            hasher.update(b"\x00rc15:watch_tenant");
+            hasher.update((tenant.len() as u64).to_le_bytes());
+            hasher.update(tenant.as_bytes());
+        }
         format!("{}:{}", prefix, hex::encode(hasher.finalize()))
     }
 
@@ -497,7 +909,7 @@ impl SearchResultCache {
     /// miss, connection error, or any decode failure (graceful degradation).
     pub async fn get_cached<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         let mut conn = self.conn.clone();
-        let compressed: Vec<u8> = match conn.get::<_, Option<Vec<u8>>>(key).await {
+        let compressed: Vec<u8> = match bounded(conn.get::<_, Option<Vec<u8>>>(key)).await {
             Ok(Some(d)) => d,
             Ok(None) => {
                 info!(cache_key = %key, "Companion cache MISS");
@@ -509,18 +921,32 @@ impl SearchResultCache {
             }
         };
 
-        let mut decoder = GzDecoder::new(&compressed[..]);
-        let mut json_bytes = Vec::new();
-        if let Err(e) = decoder.read_to_end(&mut json_bytes) {
-            warn!("Companion cache decompression error for {}: {}", key, e);
-            return None;
-        }
+        let compressed_len = compressed.len();
+        let json_bytes = match tokio::task::spawn_blocking(move || {
+            decompress_bounded(&compressed, MAX_CACHE_UNCOMPRESSED_BYTES)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(CacheCodecError::DecompressedTooLarge)) => {
+                warn!(
+                    cache_key = %key,
+                    max_bytes = MAX_CACHE_UNCOMPRESSED_BYTES,
+                    "Rejecting oversized compressed companion cache entry (>16 MiB uncompressed)"
+                );
+                return None;
+            }
+            Ok(Err(_)) | Err(_) => {
+                warn!("Companion cache decompression error for {}", key);
+                return None;
+            }
+        };
 
         match serde_json::from_slice::<T>(&json_bytes) {
             Ok(value) => {
                 info!(
                     cache_key = %key,
-                    compressed_kb = format_args!("{:.1}", compressed.len() as f64 / 1024.0),
+                    compressed_kb = format_args!("{:.1}", compressed_len as f64 / 1024.0),
                     "Companion cache HIT"
                 );
                 Some(value)
@@ -532,45 +958,110 @@ impl SearchResultCache {
         }
     }
 
-    /// Compress and store a companion response under `key` with the shared TTL.
-    pub async fn set_cached<T: Serialize>(&self, key: &str, value: &T) {
+    /// Compress and store an owned companion response under `key` with the shared TTL,
+    /// streaming bounded JSON+gzip inside `spawn_blocking` (Carbon #480 #4).
+    pub async fn set_cached_owned<T: Serialize + Send + 'static>(&self, key: String, value: T) {
+        self.set_cached_with_ttl_owned(key, value, CACHE_TTL_SECS)
+            .await;
+    }
+
+    /// Compress and store an owned companion response under `key` with an explicit TTL,
+    /// streaming bounded JSON+gzip inside `spawn_blocking` (Carbon #480 #4).
+    pub async fn set_cached_with_ttl_owned<T: Serialize + Send + 'static>(
+        &self,
+        key: String,
+        value: T,
+        ttl_secs: u64,
+    ) {
         let mut conn = self.conn.clone();
-        let json_bytes = match serde_json::to_vec(value) {
-            Ok(b) => b,
-            Err(e) => {
-                debug!("Companion cache serialization error: {}", e);
+        let encoded = tokio::task::spawn_blocking(move || {
+            serialize_and_compress_bounded(&value, MAX_CACHE_UNCOMPRESSED_BYTES, MAX_CACHE_SIZE)
+        })
+        .await;
+        let (compressed, _raw_len) = match encoded {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(CacheCodecError::RawSizeExceeded)) => {
+                debug!(
+                    cache_key = %key,
+                    max_raw_kb = MAX_CACHE_UNCOMPRESSED_BYTES / 1024,
+                    "Skipping companion cache: uncompressed JSON size exceeds 16 MiB cap"
+                );
+                return;
+            }
+            Ok(Err(CacheCodecError::CompressedSizeExceeded)) => {
+                debug!(
+                    cache_key = %key,
+                    max_compressed_kb = MAX_CACHE_SIZE / 1024,
+                    "Skipping companion cache: compressed size exceeds limit"
+                );
+                return;
+            }
+            Ok(Err(_)) | Err(_) => {
+                debug!("Companion cache serialization/compression error for {}", key);
                 return;
             }
         };
 
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        if encoder.write_all(&json_bytes).is_err() {
-            return;
-        }
-        let compressed = match encoder.finish() {
-            Ok(c) => c,
-            Err(e) => {
-                debug!("Companion cache compression finish error: {}", e);
-                return;
-            }
-        };
-
-        if compressed.len() > MAX_CACHE_SIZE {
-            debug!(
-                "Skipping companion cache: compressed size {}KB exceeds limit of {}KB",
-                compressed.len() / 1024,
-                MAX_CACHE_SIZE / 1024
-            );
-            return;
-        }
-
-        match conn
-            .set_ex::<_, _, ()>(key, &compressed[..], CACHE_TTL_SECS)
-            .await
-        {
+        let effective_ttl = ttl_secs.max(1);
+        match bounded(conn.set_ex::<_, _, ()>(&key, &compressed[..], effective_ttl)).await {
             Ok(()) => {
                 info!(
                     cache_key = %key,
+                    ttl_secs = effective_ttl,
+                    compressed_kb = format_args!("{:.1}", compressed.len() as f64 / 1024.0),
+                    "Companion cache SET"
+                );
+            }
+            Err(e) => {
+                warn!("Companion cache SET error for {}: {}", key, e);
+            }
+        }
+    }
+
+    /// Compress and store a companion response under `key` with the shared TTL.
+    pub async fn set_cached<T: Serialize>(&self, key: &str, value: &T) {
+        self.set_cached_with_ttl(key, value, CACHE_TTL_SECS).await;
+    }
+
+    /// Compress and store a companion response under `key` with an explicit TTL
+    /// in seconds (e.g. `60s` for hot field inventory or `3600s` for settled
+    /// historical windows).
+    pub async fn set_cached_with_ttl<T: Serialize>(&self, key: &str, value: &T, ttl_secs: u64) {
+        let mut conn = self.conn.clone();
+        let (compressed, _raw_len) = match serialize_and_compress_bounded(
+            value,
+            MAX_CACHE_UNCOMPRESSED_BYTES,
+            MAX_CACHE_SIZE,
+        ) {
+            Ok(pair) => pair,
+            Err(CacheCodecError::RawSizeExceeded) => {
+                debug!(
+                    cache_key = %key,
+                    max_raw_kb = MAX_CACHE_UNCOMPRESSED_BYTES / 1024,
+                    "Skipping companion cache: uncompressed JSON size exceeds 16 MiB cap"
+                );
+                return;
+            }
+            Err(CacheCodecError::CompressedSizeExceeded) => {
+                debug!(
+                    cache_key = %key,
+                    max_compressed_kb = MAX_CACHE_SIZE / 1024,
+                    "Skipping companion cache: compressed size exceeds limit"
+                );
+                return;
+            }
+            Err(_) => {
+                debug!("Companion cache serialization/compression error for {}", key);
+                return;
+            }
+        };
+
+        let effective_ttl = ttl_secs.max(1);
+        match bounded(conn.set_ex::<_, _, ()>(key, &compressed[..], effective_ttl)).await {
+            Ok(()) => {
+                info!(
+                    cache_key = %key,
+                    ttl_secs = effective_ttl,
                     compressed_kb = format_args!("{:.1}", compressed.len() as f64 / 1024.0),
                     "Companion cache SET"
                 );
@@ -588,13 +1079,19 @@ impl SearchResultCache {
     /// shared-link follower whose client cache is cold) can show how stale a
     /// served-from-cache result is (NAN-1595).
     pub async fn age_secs(&self, key: &str) -> Option<u64> {
+        self.age_secs_for_ttl(key, CACHE_TTL_SECS).await
+    }
+
+    /// Like [`Self::age_secs`], using an explicit `ttl_secs` window for entries
+    /// written via [`Self::set_cached_with_ttl`].
+    pub async fn age_secs_for_ttl(&self, key: &str, ttl_secs: u64) -> Option<u64> {
         let mut conn = self.conn.clone();
-        let pttl_ms: i64 = conn.pttl(key).await.ok()?;
+        let pttl_ms: i64 = bounded(conn.pttl(key)).await.ok()?;
         if pttl_ms < 0 {
             return None;
         }
         let remaining_secs = (pttl_ms as u64).div_ceil(1000);
-        Some(CACHE_TTL_SECS.saturating_sub(remaining_secs))
+        Some(ttl_secs.saturating_sub(remaining_secs))
     }
 }
 
@@ -670,6 +1167,7 @@ mod tests {
             cost_score: None,
             display_type: None,
             column_order: None,
+            truncated: false,
         }
     }
 
@@ -790,7 +1288,19 @@ mod tests {
     }
 
     #[test]
-    fn companion_key_is_deterministic_and_keyspace_isolated() {
+    fn companion_key_isolates_watch_tenants_and_folds_case() {
+        let base = ScopeSet::unrestricted();
+        let acme = ScopeSet::unrestricted().with_watch_tenant(Some("Acme".into()));
+        let acme_lower = ScopeSet::unrestricted().with_watch_tenant(Some("acme".into()));
+        let other = ScopeSet::unrestricted().with_watch_tenant(Some("other".into()));
+        let key = |s: &ScopeSet| SearchResultCache::companion_key("search", &[b"q"], s);
+        assert_ne!(key(&base), key(&acme), "a tenant never reads the dedicated entry");
+        assert_ne!(key(&acme), key(&other), "two tenants never share an entry");
+        assert_eq!(key(&acme), key(&acme_lower), "tenant:Acme == tenant:acme");
+    }
+
+    #[test]
+        fn companion_key_is_deterministic_and_keyspace_isolated() {
         let scope = ScopeSet::unrestricted();
 
         // NAN-1593: same prefix + same components → identical key.
@@ -954,6 +1464,127 @@ mod tests {
             SearchResultCache::companion_key("fstats", comps, &analyst),
             SearchResultCache::companion_key("fstats", comps, &audit_restricted),
         );
+    }
+
+    #[test]
+    fn carbon_480_decompress_bounded_rejects_gzip_bomb() {
+        // Compress 17 MiB of zeros (compresses ~1000:1 with best compression!) -> must reject at 16 MiB + 1.
+        let bomb_raw = vec![0u8; MAX_CACHE_UNCOMPRESSED_BYTES + 1024 * 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&bomb_raw).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(
+            compressed.len() < 256 * 1024,
+            "sanity: bomb should be tiny compressed ({} bytes)",
+            compressed.len()
+        );
+
+        let err = decompress_bounded(&compressed, MAX_CACHE_UNCOMPRESSED_BYTES).unwrap_err();
+        assert_eq!(err, CacheCodecError::DecompressedTooLarge);
+
+        // Payload right under the cap decompresses cleanly.
+        let ok_raw = b"{\"ok\":true}".to_vec();
+        let mut enc_ok = GzEncoder::new(Vec::new(), Compression::fast());
+        enc_ok.write_all(&ok_raw).unwrap();
+        let comp_ok = enc_ok.finish().unwrap();
+        assert_eq!(
+            decompress_bounded(&comp_ok, MAX_CACHE_UNCOMPRESSED_BYTES).unwrap(),
+            ok_raw
+        );
+    }
+
+    #[test]
+    fn carbon_480_serialize_and_compress_bounded_enforces_raw_and_compressed_caps_without_clone() {
+        // 1. Borrowing CachedSearchResponseRef strips server_wall_ms & queue_wait_ms while
+        //    preserving every other SearchResponse field identically.
+        let mut resp = make_response(3);
+        resp.server_wall_ms = Some(999);
+        resp.queue_wait_ms = Some(42);
+        resp.cost_score = Some(7);
+        resp.column_order = Some(vec!["id".to_string()]);
+
+        let (compressed, raw_len) = serialize_and_compress_bounded(
+            &CachedSearchResponseRef::from(&resp),
+            MAX_CACHE_UNCOMPRESSED_BYTES,
+            MAX_CACHE_SIZE,
+        )
+        .unwrap();
+        assert!(raw_len > 0 && compressed.len() <= MAX_CACHE_SIZE);
+        let decompressed = decompress_bounded(&compressed, MAX_CACHE_UNCOMPRESSED_BYTES).unwrap();
+        let roundtrip: SearchResponse = serde_json::from_slice(&decompressed).unwrap();
+        assert_eq!(roundtrip.results, resp.results);
+        assert_eq!(roundtrip.total_count, 3);
+        assert_eq!(roundtrip.execution_time_ms, 10);
+        assert_eq!(roundtrip.cost_score, Some(7));
+        assert_eq!(roundtrip.column_order, Some(vec!["id".to_string()]));
+        assert_eq!(roundtrip.server_wall_ms, None);
+        assert_eq!(roundtrip.queue_wait_ms, None);
+
+        // 2. Raw JSON size > cap aborts cleanly with RawSizeExceeded.
+        let big_str = "A".repeat(2048);
+        let err_raw = serialize_and_compress_bounded(&big_str, 1024, MAX_CACHE_SIZE).unwrap_err();
+        assert_eq!(err_raw, CacheCodecError::RawSizeExceeded);
+
+        // 3. Compressed size > cap aborts cleanly with CompressedSizeExceeded.
+        let err_comp =
+            serialize_and_compress_bounded(&big_str, MAX_CACHE_UNCOMPRESSED_BYTES, 8).unwrap_err();
+        assert_eq!(err_comp, CacheCodecError::CompressedSizeExceeded);
+    }
+
+    #[test]
+    fn fable_p1_7_uncacheable_warnings_block_degraded_and_partial_cache_writes() {
+        use nanosiem_core::search::QueryWarningOutput;
+
+        let mk_warn = |code: &str| QueryWarningOutput {
+            severity: "warning".to_string(),
+            code: code.to_string(),
+            message: format!("msg for {code}"),
+            suggestion: None,
+            impact: None,
+        };
+
+        assert!(!response_has_uncacheable_warnings(None));
+        assert!(!response_has_uncacheable_warnings(Some(&[])));
+        for benign in [
+            "AUTO_SORT_APPLIED",
+            "STATS_NO_IMPLICIT_SORT",
+            "OCSF_ACTION_COLUMN",
+            "OCSF_EXT_REMAPPED",
+            "PREVALENCE_SKIPPED_SCOPE",
+        ] {
+            let ws = vec![mk_warn(benign)];
+            assert!(
+                !response_has_uncacheable_warnings(Some(&ws)),
+                "benign info warning `{benign}` must remain cacheable"
+            );
+            let mut resp = make_response(2);
+            resp.warnings = Some(ws);
+            assert_eq!(skip_cache_reason(&resp), None);
+        }
+
+        for uncacheable in [
+            "PARTIAL_RESULTS_DEGRADED",
+            "JOIN_SUBSEARCH_TRUNCATED",
+            "PREVALENCE_UNAVAILABLE",
+            "ENRICHMENT_DEGRADED",
+            "LOOKUP_UNAVAILABLE",
+            "RESOLVE_IDENTITY_UNAVAILABLE",
+            "AI_PIPE_ERROR",
+            "CUSTOM_PARTIAL_TIMEOUT",
+            "cold_tier_degraded",
+        ] {
+            let ws = vec![mk_warn(uncacheable)];
+            assert!(
+                response_has_uncacheable_warnings(Some(&ws)),
+                "degraded/partial warning `{uncacheable}` must skip caching"
+            );
+            let mut resp = make_response(2);
+            resp.warnings = Some(ws);
+            assert!(
+                skip_cache_reason(&resp).is_some(),
+                "skip_cache_reason must reject response with `{uncacheable}`"
+            );
+        }
     }
 }
 

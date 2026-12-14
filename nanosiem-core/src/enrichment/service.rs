@@ -158,6 +158,30 @@ impl EnrichmentService {
             return Ok(results);
         }
 
+        // NAN-6080: in nanostore mode, resolve directly against the local MMDB
+        // file instead of hitting dead ClickHouse (`127.0.0.1:1`).
+        if super::nano_feeds::is_nano_ocsf_mode() {
+            if let Some(mmdb_path) = super::nano_feeds::resolve_ipinfo_mmdb_path(None) {
+                if mmdb_path.is_file() {
+                    let ips_owned = unique_ips;
+                    let mmdb_results = tokio::task::spawn_blocking(move || {
+                        let refs: Vec<&str> = ips_owned.iter().map(String::as_str).collect();
+                        super::nano_feeds::lookup_ips_bulk_mmdb(&mmdb_path, &refs)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("MMDB bulk lookup worker failed: {e}")));
+                    match mmdb_results {
+                        Ok(map) => return Ok(map),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Local MMDB bulk IP lookup failed");
+                            return Ok(results);
+                        }
+                    }
+                }
+            }
+            return Ok(results);
+        }
+
         let ch = self.ch()?;
 
         // Build a SELECT over an injected array of IPs. The IP value is bound
@@ -240,6 +264,13 @@ impl EnrichmentService {
     /// a CH count of live (non-tombstoned) IP enrichment rows.
     pub async fn get_stats(&self) -> Result<super::repository::EnrichmentStats, EnrichmentError> {
         let enabled_sources = self.repository.count_enabled_sources().await?;
+
+        if super::nano_feeds::is_nano_ocsf_mode() {
+            return Ok(super::repository::EnrichmentStats {
+                enabled_sources,
+                total_ip_records: 0,
+            });
+        }
 
         let total_ip_records = match self.ch() {
             Ok(ch) => {

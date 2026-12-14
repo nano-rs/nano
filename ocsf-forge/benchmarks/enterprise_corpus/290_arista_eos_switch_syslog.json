@@ -1,0 +1,22 @@
+{
+  "id": "arista_eos_switch_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Arista Eos Switch",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Arista Eos Switch [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 arista-spine-01 Aaa: %AAA-5-AAA_ACCOUNTING_CMD: user=netadmin priv-lvl=15 rem_addr=10.20.1.5 cmd=configure terminal",
+    "<134>Nov 28 14:22:05 arista-spine-01 sshd[8120]: %SSH-5-SSH_LOGIN: Accepted publickey for netadmin from 10.20.1.5 port 53100 ssh2",
+    "<132>Nov 28 14:22:10 arista-spine-01 sshd[8125]: %SSH-4-SSH_LOGIN_FAILED: Failed password for root from 192.0.2.88 port 49120 ssh2",
+    "<134>Nov 28 14:22:15 arista-spine-01 Aaa: %AAA-5-AAA_ACCOUNTING_CMD: user=netadmin priv-lvl=15 rem_addr=10.20.1.5 cmd=interface Ethernet12 description Uplink-Leaf-03",
+    "<132>Nov 28 14:22:20 arista-spine-01 Security: %SECURITY-4-ACL_DENY: list CORP_EDGE denied tcp 203.0.113.77(44100) -> 198.51.100.10(22) on Ethernet1",
+    "<134>Nov 28 14:22:25 arista-spine-01 Ebra: %LINEPROTO-5-UPDOWN: Line protocol on Interface Ethernet12 (Uplink-Leaf-03), changed state to up"
+  ]
+}

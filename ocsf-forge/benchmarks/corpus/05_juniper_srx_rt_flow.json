@@ -1,0 +1,27 @@
+{
+  "id": "juniper_srx_rt_flow",
+  "category": "cat1_syslog_network",
+  "vendor": "Juniper Networks SRX",
+  "description": "Juniper SRX RFC 5424 RT_FLOW logs mixing RT_FLOW_SESSION_CREATE, RT_FLOW_SESSION_DENY, and RT_FLOW_SESSION_CLOSE with [junos@2636.1.1.1.2.26 ...] structured data and NAT fields.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip",
+    "src_endpoint.port",
+    "dst_endpoint.port"
+  ],
+  "samples": [
+    "<14>1 2026-11-27T09:46:12.123Z srx-edge-01 RT_FLOW - RT_FLOW_SESSION_CREATE [junos@2636.1.1.1.2.26 source-address=\"10.10.1.55\" source-port=\"51422\" destination-address=\"198.51.100.34\" destination-port=\"443\" service-name=\"junos-https\" nat-source-address=\"192.0.2.7\" nat-source-port=\"32100\" nat-destination-address=\"198.51.100.34\" nat-destination-port=\"443\" protocol-id=\"6\" policy-name=\"trust-to-untrust\" source-zone-name=\"trust\" destination-zone-name=\"untrust\" session-id-32=\"84732\" username=\"alice\" application=\"HTTPS\"]",
+    "<14>1 2026-11-27T09:47:12.456Z srx-edge-01 RT_FLOW - RT_FLOW_SESSION_CLOSE [junos@2636.1.1.1.2.26 reason=\"TCP FIN\" source-address=\"10.10.1.55\" source-port=\"51422\" destination-address=\"198.51.100.34\" destination-port=\"443\" service-name=\"junos-https\" protocol-id=\"6\" policy-name=\"trust-to-untrust\" source-zone-name=\"trust\" destination-zone-name=\"untrust\" session-id-32=\"84732\" packets-from-client=\"14\" bytes-from-client=\"4210\" packets-from-server=\"10\" bytes-from-server=\"11111\" elapsed-time=\"60\" username=\"alice\" application=\"HTTPS\"]",
+    "<14>1 2026-11-27T09:48:00.001Z srx-edge-01 RT_FLOW - RT_FLOW_SESSION_DENY [junos@2636.1.1.1.2.26 source-address=\"203.0.113.99\" source-port=\"48110\" destination-address=\"10.10.2.20\" destination-port=\"22\" service-name=\"junos-ssh\" protocol-id=\"6\" policy-name=\"deny-all\" source-zone-name=\"untrust\" destination-zone-name=\"dmz\" username=\"N/A\" application=\"UNKNOWN\"]",
+    "<14>1 2026-11-27T09:48:15.200Z srx-edge-01 RT_FLOW - RT_FLOW_SESSION_CREATE [junos@2636.1.1.1.2.26 source-address=\"10.10.1.60\" source-port=\"53112\" destination-address=\"192.0.2.53\" destination-port=\"53\" service-name=\"junos-dns-udp\" protocol-id=\"17\" policy-name=\"allow-dns\" source-zone-name=\"trust\" destination-zone-name=\"untrust\" session-id-32=\"84733\" username=\"bob\" application=\"DNS\"]",
+    "<14>1 2026-11-27T09:48:17.250Z srx-edge-01 RT_FLOW - RT_FLOW_SESSION_CLOSE [junos@2636.1.1.1.2.26 reason=\"idle Timeout\" source-address=\"10.10.1.60\" source-port=\"53112\" destination-address=\"192.0.2.53\" destination-port=\"53\" service-name=\"junos-dns-udp\" protocol-id=\"17\" policy-name=\"allow-dns\" source-zone-name=\"trust\" destination-zone-name=\"untrust\" session-id-32=\"84733\" packets-from-client=\"2\" bytes-from-client=\"168\" packets-from-server=\"2\" bytes-from-server=\"340\" elapsed-time=\"2\" username=\"bob\" application=\"DNS\"]",
+    "<14>1 2026-11-27T09:49:01.900Z srx-edge-02 RT_FLOW - RT_FLOW_SESSION_DENY [junos@2636.1.1.1.2.26 source-address=\"203.0.113.44\" source-port=\"59120\" destination-address=\"10.10.3.8\" destination-port=\"3389\" service-name=\"ms-rdp\" protocol-id=\"6\" policy-name=\"block-rdp\" source-zone-name=\"untrust\" destination-zone-name=\"trust\" username=\"N/A\" application=\"RDP\"]",
+    "<14>1 2026-11-27T09:49:30.111Z srx-edge-02 RT_FLOW - RT_FLOW_SESSION_CREATE [junos@2636.1.1.1.2.26 source-address=\"10.10.4.12\" source-port=\"60201\" destination-address=\"198.51.100.80\" destination-port=\"80\" service-name=\"junos-http\" protocol-id=\"6\" policy-name=\"trust-to-untrust\" source-zone-name=\"trust\" destination-zone-name=\"untrust\" session-id-32=\"84740\" username=\"charlie\" application=\"HTTP\"]",
+    "<14>1 2026-11-27T09:50:00.500Z srx-edge-02 RT_FLOW - RT_FLOW_SESSION_CLOSE [junos@2636.1.1.1.2.26 reason=\"TCP RST\" source-address=\"10.10.4.12\" source-port=\"60201\" destination-address=\"198.51.100.80\" destination-port=\"80\" service-name=\"junos-http\" protocol-id=\"6\" policy-name=\"trust-to-untrust\" source-zone-name=\"trust\" destination-zone-name=\"untrust\" session-id-32=\"84740\" packets-from-client=\"6\" bytes-from-client=\"920\" packets-from-server=\"5\" bytes-from-server=\"3100\" elapsed-time=\"30\" username=\"charlie\" application=\"HTTP\"]"
+  ]
+}

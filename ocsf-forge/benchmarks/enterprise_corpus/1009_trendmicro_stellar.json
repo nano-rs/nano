@@ -1,0 +1,25 @@
+{
+  "id": "trendmicro_stellar",
+  "category": "gsec_w8_edr_xdr_av",
+  "vendor": "TXOne Stellar",
+  "description": "Google SecOps [TRENDMICRO_STELLAR] (SYSLOG , JSON, SYSLOG+KV) — TXOne StellarOne (Trend Micro OT/ICS endpoint protection) syslog key-value lockdown and malware events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 15 18:05:30 stellar-one01.corp.internal StellarOne: timestamp=\"2026-11-15T18:05:30Z\" product=\"TXOne StellarEnforce\" event_type=\"ApplicationLockdown\" severity=\"High\" agent_name=\"HMI-LINE3-01\" agent_ip=\"10.60.3.11\" os=\"Windows 10 IoT Enterprise\" user=\"operator1\" process_name=\"cmd_rogue.exe\" process_path=\"E:\\USB\\cmd_rogue.exe\" sha256=\"6f1c2e9f9a0624477bedc464f3b0ccd7c75a2e0373e50b3ea9d27fb0cfa61442\" action=\"Blocked\" policy=\"OT-Approved-List-Line3\" reason=\"Unapproved executable blocked on OT HMI\"",
+    "<134>Nov 15 18:14:12 stellar-one01.corp.internal StellarOne: timestamp=\"2026-11-15T18:14:12Z\" product=\"TXOne StellarEnforce\" event_type=\"USBDeviceControl\" severity=\"Medium\" agent_name=\"ENG-WS-PLANT1\" agent_ip=\"10.60.1.24\" os=\"Windows 10 LTSC\" user=\"ot_eng2\" process_name=\"mass_storage\" process_path=\"USB\\VID_0951&PID_1666\" sha256=\"5ae969c6ecb09b20ba0cbec5aa8f010315a16a071bb0f8f3e0fecda9b2bc7e0a\" action=\"Blocked\" policy=\"Plant1-USB-Lockdown\" reason=\"Unregistered USB flash drive blocked on engineering workstation\"",
+    "<134>Nov 15 18:22:48 stellar-one01.corp.internal StellarOne: timestamp=\"2026-11-15T18:22:48Z\" product=\"TXOne StellarEnforce\" event_type=\"MalwareDetection\" severity=\"Critical\" agent_name=\"SCADA-HIST-02\" agent_ip=\"10.60.2.15\" os=\"Windows Server 2019\" user=\"SYSTEM\" process_name=\"conficker_drop.dll\" process_path=\"C:\\Temp\\conficker_drop.dll\" sha256=\"146100274c2fa2f11a99c6754316e0891bdaf2813a3e3764d6fde7475c0edbcb\" action=\"Quarantined\" policy=\"OT-AV-Policy\" reason=\"Legacy worm payload quarantined on SCADA historian\"",
+    "<134>Nov 15 18:31:19 stellar-one01.corp.internal StellarOne: timestamp=\"2026-11-15T18:31:19Z\" product=\"TXOne StellarEnforce\" event_type=\"TrustedChangeViolation\" severity=\"High\" agent_name=\"HMI-TURBINE-04\" agent_ip=\"10.60.4.14\" os=\"Windows Embedded Standard 7\" user=\"maint_user\" process_name=\"powershell.exe\" process_path=\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" sha256=\"753cffe57dbf05f1652c624673c3aaa47b077285dd0c75aa3cb233df60a8a3b2\" action=\"Blocked\" policy=\"Maintenance-Mode-Off\" reason=\"Script execution blocked outside approved maintenance window\"",
+    "<134>Nov 15 18:40:05 stellar-one01.corp.internal StellarOne: timestamp=\"2026-11-15T18:40:05Z\" product=\"TXOne StellarEnforce\" event_type=\"OperationBehaviorAnomaly\" severity=\"Critical\" agent_name=\"PLC-GATEWAY-01\" agent_ip=\"10.60.5.10\" os=\"Windows Server 2022\" user=\"svc_opc\" process_name=\"ncat.exe\" process_path=\"C:\\Users\\Public\\ncat.exe\" sha256=\"45be57aa71236816c0f8f60c153eb77acf3abe566a5539ef1733a5bc243f70b8\" action=\"Terminated\" policy=\"OT-Behavior-Shield\" reason=\"Unauthorized network listener terminated on OPC-UA gateway\"",
+    "<134>Nov 15 18:48:41 stellar-one01.corp.internal StellarOne: timestamp=\"2026-11-15T18:48:41Z\" product=\"TXOne StellarEnforce\" event_type=\"FileIntegrityAlert\" severity=\"High\" agent_name=\"SCADA-HMI-07\" agent_ip=\"10.60.7.17\" os=\"Windows 10 IoT Enterprise\" user=\"ot_admin\" process_name=\"notepad.exe\" process_path=\"C:\\SCADA\\Config\\setpoints.cfg\" sha256=\"0568a8c227ed1e3144e1789a6b1c0ece1175ba16054451cf2aa8e6895f1b0b1c\" action=\"Alerted\" policy=\"SCADA-Config-FIM\" reason=\"Critical PLC setpoint configuration file modified\"",
+    "<134>Nov 15 18:57:22 stellar-one01.corp.internal StellarOne: timestamp=\"2026-11-15T18:57:22Z\" product=\"TXOne StellarEnforce\" event_type=\"DLLInjectionBlocked\" severity=\"Critical\" agent_name=\"ENG-WS-PLANT2\" agent_ip=\"10.60.2.28\" os=\"Windows 10 LTSC\" user=\"vendor_tech\" process_name=\"loader.exe\" process_path=\"C:\\Temp\\loader.exe\" sha256=\"438500b23544338c62bcddcaa58928648f1bd66dbb3a2ebfe44572309bc649b3\" action=\"Blocked\" policy=\"OT-Memory-Protection\" reason=\"Process injection into Step7 engineering suite blocked\""
+  ]
+}

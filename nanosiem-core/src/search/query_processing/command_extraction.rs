@@ -254,8 +254,26 @@ pub fn has_aggregation_before_prevalence(query: &Query) -> bool {
 /// today, so it never pushes AND never OOMs — it is classified like "no filter"
 /// (Ok) by both this gate and the router, not rejected.
 pub fn check_prevalence_pushdown_eligible(query: &Query) -> Result<(), String> {
-    let has_filter = extract_prevalence_commands(query).iter().any(|c| {
-        !c.conditions.is_empty() && c.conditions.iter().all(|cond| cond.field.is_count_field())
+    let prevalence_cmds = extract_prevalence_commands(query);
+    for cmd in &prevalence_cmds {
+        if let Some(unsupported) = cmd
+            .conditions
+            .iter()
+            .find(|cond| !cond.field.is_clickhouse_supported())
+        {
+            return Err(format!(
+                "`prevalence {}` is only supported on NanoStore (nano-spool) deployments; \
+                 ClickHouse prevalence filters support hash_prevalence, domain_prevalence, \
+                 hash_first_seen, and domain_first_seen.",
+                unsupported.field.as_str()
+            ));
+        }
+    }
+    let has_filter = prevalence_cmds.iter().any(|c| {
+        !c.conditions.is_empty()
+            && c.conditions
+                .iter()
+                .all(|cond| cond.field.is_count_field() && cond.field.is_clickhouse_supported())
     });
     if !has_filter {
         return Ok(());
@@ -817,12 +835,28 @@ pub(crate) fn prevalence_join_applies(
     if prevalence_commands.is_empty() {
         return false;
     }
+    // Spool-only prevalence entity kinds (`registered_domain`, `ip`, `src_ip`, `web_src_ip`,
+    // `process`, `parent_child`) have no ClickHouse dictGet JOIN pushdown; keep them off the
+    // JOIN path so ClickHouse returns a clear user-facing error instead of referencing missing
+    // `_hp`/`_dp` aliases.
+    if prevalence_commands.iter().any(|cmd| {
+        cmd.conditions
+            .iter()
+            .any(|c| !c.field.is_clickhouse_supported())
+    }) {
+        return false;
+    }
     let has_enrich = prevalence_commands.iter().any(|cmd| cmd.enrich);
     // NAN-1691: the filter form (`| prevalence hash_prevalence <= N`) parses enrich=false.
-    // It IS pushable whenever every condition is a count field — the dict-masked
-    // `_hp/_dp_host_count` aliases the JOIN computes carry the exact windowed semantics.
+    // It IS pushable whenever every condition is a ClickHouse-supported count field — the
+    // dict-masked `_hp/_dp_host_count` aliases the JOIN computes carry the exact windowed
+    // semantics.
     let has_pushable_prevalence_filter = prevalence_commands.iter().any(|cmd| {
-        !cmd.conditions.is_empty() && cmd.conditions.iter().all(|c| c.field.is_count_field())
+        !cmd.conditions.is_empty()
+            && cmd
+                .conditions
+                .iter()
+                .all(|c| c.field.is_count_field() && c.field.is_clickhouse_supported())
     });
     is_clickhouse
         && has_prevalence_svc
@@ -1899,6 +1933,25 @@ mod tests {
         // Deploy-invariant terms gate it off regardless of shape.
         assert!(!applies("error | prevalence hash_prevalence <= 5", false, true), "non-clickhouse must not push down");
         assert!(!applies("error | prevalence hash_prevalence <= 5", true, false), "no prevalence service must not push down");
+        // Spool-only entity kinds must never enter the ClickHouse JOIN path and must return a
+        // clear user-facing error from ClickHouse pushdown eligibility checks.
+        for q in [
+            "error | prevalence process_prevalence < 5",
+            "error | prevalence parent_child_prevalence <= 2",
+            "error | prevalence registered_domain_prevalence < 3",
+            "error | prevalence ip_prevalence < 5",
+            "error | prevalence src_ip_prevalence < 5",
+            "error | prevalence web_src_ip_prevalence < 5",
+            "error | prevalence process_first_seen > now() - 24h",
+        ] {
+            assert!(!applies(q, true, true), "spool-only field must not push to CH JOIN: {q}");
+            let err = check_prevalence_pushdown_eligible(&parse_query(q).unwrap())
+                .expect_err(&format!("expected CH pushdown error for spool-only query: {q}"));
+            assert!(
+                err.contains("NanoStore"),
+                "expected clear NanoStore guidance error, got: {err}"
+            );
+        }
     }
 
     #[test]

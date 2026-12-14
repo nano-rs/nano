@@ -1,0 +1,24 @@
+{
+  "id": "ubika_waf",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Ubika Waf",
+  "description": "Google SecOps [UBIKA_WAF] (JSON + SYSLOG, SYSLOG) — UBIKA WAF (rWeb) syslog+JSON attack and access logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 19:30:01 ubika-waf01.corp.internal ubika_waf: {\"timestamp\": \"2026-11-15T19:30:01Z\", \"tunnel\": \"prod-web-https\", \"src_ip\": \"198.51.100.97\", \"src_port\": 54102, \"dst_ip\": \"203.0.113.85\", \"dst_port\": 443, \"http_method\": \"GET\", \"http_host\": \"portal.corp.example\", \"uri\": \"/admin/config.php\", \"http_status\": 403, \"action\": \"DENY\", \"alert_level\": \"CRITICAL\", \"workflow\": \"WF-OWASP-CRS\", \"reason\": \"Path Traversal Attempt\"}",
+    "<134>Nov 15 19:30:29 ubika-waf01.corp.internal ubika_waf: {\"timestamp\": \"2026-11-15T19:30:29Z\", \"tunnel\": \"prod-web-https\", \"src_ip\": \"198.51.100.98\", \"src_port\": 51804, \"dst_ip\": \"203.0.113.85\", \"dst_port\": 443, \"http_method\": \"POST\", \"http_host\": \"portal.corp.example\", \"uri\": \"/api/search\", \"http_status\": 403, \"action\": \"DENY\", \"alert_level\": \"HIGH\", \"workflow\": \"WF-OWASP-CRS\", \"reason\": \"SQL Injection Detected\"}",
+    "<134>Nov 15 19:31:14 ubika-waf01.corp.internal ubika_waf: {\"timestamp\": \"2026-11-15T19:31:14Z\", \"tunnel\": \"prod-web-https\", \"src_ip\": \"198.51.100.34\", \"src_port\": 59011, \"dst_ip\": \"203.0.113.85\", \"dst_port\": 443, \"http_method\": \"GET\", \"http_host\": \"portal.corp.example\", \"uri\": \"/home\", \"http_status\": 200, \"action\": \"ALLOW\", \"alert_level\": \"INFO\", \"workflow\": \"WF-OWASP-CRS\", \"reason\": \"Policy Passed\"}",
+    "<134>Nov 15 19:31:48 ubika-waf01.corp.internal ubika_waf: {\"timestamp\": \"2026-11-15T19:31:48Z\", \"tunnel\": \"prod-web-https\", \"src_ip\": \"192.0.2.88\", \"src_port\": 52410, \"dst_ip\": \"203.0.113.85\", \"dst_port\": 443, \"http_method\": \"POST\", \"http_host\": \"portal.corp.example\", \"uri\": \"/login\", \"http_status\": 403, \"action\": \"DENY\", \"alert_level\": \"MEDIUM\", \"workflow\": \"WF-OWASP-CRS\", \"reason\": \"Brute Force Threshold Exceeded\"}",
+    "<134>Nov 15 19:32:22 ubika-waf01.corp.internal ubika_waf: {\"timestamp\": \"2026-11-15T19:32:22Z\", \"tunnel\": \"prod-web-https\", \"src_ip\": \"203.0.113.77\", \"src_port\": 60211, \"dst_ip\": \"203.0.113.85\", \"dst_port\": 443, \"http_method\": \"GET\", \"http_host\": \"portal.corp.example\", \"uri\": \"/comment?body=<script>\", \"http_status\": 403, \"action\": \"DENY\", \"alert_level\": \"HIGH\", \"workflow\": \"WF-OWASP-CRS\", \"reason\": \"Cross-Site Scripting Attempt\"}",
+    "<134>Nov 15 19:33:08 ubika-waf01.corp.internal ubika_waf: {\"timestamp\": \"2026-11-15T19:33:08Z\", \"tunnel\": \"prod-web-https\", \"src_ip\": \"198.51.100.41\", \"src_port\": 53810, \"dst_ip\": \"203.0.113.85\", \"dst_port\": 443, \"http_method\": \"GET\", \"http_host\": \"portal.corp.example\", \"uri\": \"/api/status\", \"http_status\": 200, \"action\": \"ALLOW\", \"alert_level\": \"INFO\", \"workflow\": \"WF-OWASP-CRS\", \"reason\": \"Policy Passed\"}",
+    "<134>Nov 15 19:33:45 ubika-waf01.corp.internal ubika_waf: {\"timestamp\": \"2026-11-15T19:33:45Z\", \"tunnel\": \"prod-web-https\", \"src_ip\": \"198.51.100.115\", \"src_port\": 55410, \"dst_ip\": \"203.0.113.85\", \"dst_port\": 443, \"http_method\": \"POST\", \"http_host\": \"portal.corp.example\", \"uri\": \"/upload\", \"http_status\": 403, \"action\": \"DENY\", \"alert_level\": \"CRITICAL\", \"workflow\": \"WF-OWASP-CRS\", \"reason\": \"Malicious Payload Blocked\"}"
+  ]
+}

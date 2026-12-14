@@ -82,6 +82,14 @@ fn activity_unavailable(error: String) -> ApiError {
 
 /// The unassigned inventory: every key arriving, busiest first (capped).
 async fn inventory_activity(state: &AppState, auth: &AuthContext) -> Result<Vec<SourceActivity>, ApiError> {
+    if let Some(ref nano) = state.nano_ocsf {
+        return Ok(nano.for_tenant(auth.explicit_tenant_id()).source_activity(
+            None,
+            ACTIVITY_WINDOW_HOURS,
+            &auth.effective_viewer_scope(),
+            chrono::Utc::now(),
+        ));
+    }
     reader(state)
         .activity(ACTIVITY_WINDOW_HOURS, &auth.effective_viewer_scope())
         .await
@@ -96,6 +104,14 @@ async fn known_activity(
     sources: &[nanosiem_core::log_sources::LogSource],
 ) -> Result<Vec<SourceActivity>, ApiError> {
     let keys: Vec<String> = claimed_route_keys(sources).into_iter().collect();
+    if let Some(ref nano) = state.nano_ocsf {
+        return Ok(nano.for_tenant(auth.explicit_tenant_id()).source_activity(
+            Some(&keys),
+            ACTIVITY_WINDOW_HOURS,
+            &auth.effective_viewer_scope(),
+            chrono::Utc::now(),
+        ));
+    }
     reader(state)
         .activity_for(&keys, ACTIVITY_WINDOW_HOURS, &auth.effective_viewer_scope())
         .await

@@ -82,7 +82,16 @@ ENV_WHITELIST = (
     "NANO_LOG_QUERY_BACKEND", "CLICKHOUSE_MEM_LIMIT", "NANOSIEM_DEV_MODE",
     "RUST_LOG", "NANO_COMPOSE_OVERLAYS", "CLICKHOUSE_DATABASE",
     "NANO_INGEST_ACK_DURABILITY",
+    "NANO_STORAGE_ENGINE", "NANO_STORAGE_INPLACE", "NANO_OCSF_DATA_DIR",
+    "NANO_COLD_TIER_PROVIDER", "NANO_NANOSTORE_TOPOLOGY",
 )
+NANOSTORE_SERVICE_NAMES = frozenset((
+    "nano-spool", "nano-ocsf-poc", "nano-ocsf-ingest-1", "nano-ocsf-ingest-2", "nano-ocsf-ingest",
+    "nano-ocsf-compactor", "nano-ingest", "nanosiem-ingest", "nanostore-ingest",
+    "nano-compactor", "nanosiem-compactor", "nanostore-compactor",
+))
+CLICKHOUSE_SERVICE_NAMES = frozenset(("clickhouse", "nano-clickhouse", "nanosiem-clickhouse"))
+_SEMVER_CORE = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?$")
 # URL-valued keys printed as the host name only.
 ENV_HOST_ONLY = ("NANO_BASE_URL", "BASE_URL", "PUBLIC_URL")
 
@@ -599,6 +608,204 @@ def detect_edition(envmap: dict, layout: str, image_refs) -> str:
     return "unknown"
 
 
+def normalize_storage_engine(raw: str) -> str:
+    val = (raw or "").strip().lower()
+    if val in ("nanostore", "spool", "nano/spool", "nano-spool", "ocsf", "nano-ocsf"):
+        return "nanostore"
+    if val in ("clickhouse", "ch", "legacy"):
+        return "clickhouse"
+    return ""
+
+
+def detect_storage_engine(envmap: dict, containers=None, install_dir=None, exists=os.path.exists) -> str:
+    """Detect whether this install runs nano/spool ('nanostore') or 'clickhouse'."""
+    explicit = normalize_storage_engine((envmap or {}).get("NANO_STORAGE_ENGINE", ""))
+    if explicit:
+        return explicit
+    if (envmap or {}).get("NANO_STORAGE_INPLACE") == "1" or ((envmap or {}).get("NANO_OCSF_DATA_DIR") or "").strip():
+        return "nanostore"
+    has_ns = False
+    has_ch = False
+    for c in containers or ():
+        svc = (c.get("service") or "").strip().lower()
+        name = (c.get("name") or "").strip().lower()
+        if svc in NANOSTORE_SERVICE_NAMES or any(
+            name.startswith(p) for p in ("nano-ocsf", "nano-ingest", "nanostore-ingest", "nano-compactor")
+        ):
+            has_ns = True
+        if svc in CLICKHOUSE_SERVICE_NAMES or name in CLICKHOUSE_SERVICE_NAMES or "clickhouse" in svc:
+            has_ch = True
+    if has_ns and not has_ch:
+        return "nanostore"
+    if install_dir:
+        d = install_dir.rstrip("/")
+        if not exists(os.path.join(d, "docker-compose.opensource.yml")) and (
+            exists(os.path.join(d, "deploy", "compose", "docker-compose.nanostore.yml"))
+            or exists(os.path.join(d, "docker-compose.nanostore.yml"))
+        ):
+            return "nanostore"
+    return "clickhouse"
+
+
+def parse_semver_key(version: str):
+    """Parse X.Y.Z[-rc.N] -> (major, minor, patch, is_stable, rc) or None."""
+    m = _SEMVER_CORE.fullmatch((version or "").strip())
+    if not m:
+        return None
+    major, minor, patch, rc = m.groups()
+    return (int(major), int(minor), int(patch), 0 if rc is not None else 1, int(rc) if rc is not None else 0)
+
+
+def load_upgrade_policy(install_dir=None):
+    """Read deploy/release/upgrade-policy.json from install_dir or the script tree."""
+    cands = []
+    if install_dir:
+        cands.append(os.path.join(install_dir, "deploy", "release", "upgrade-policy.json"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands.append(os.path.join(os.path.dirname(here), "deploy", "release", "upgrade-policy.json"))
+    for path in cands:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if isinstance(doc, dict) and isinstance(doc.get("requires"), dict):
+                return doc
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _ratio_ceil(value: int, ratio) -> int:
+    if not isinstance(ratio, dict):
+        return 0
+    num = int(ratio.get("numerator") or 0)
+    den = int(ratio.get("denominator") or 1)
+    if num <= 0 or den <= 0 or value <= 0:
+        return 0
+    return (value * num + den - 1) // den
+
+
+def evaluate_policy_requirements(policy: dict, storage_engine: str, host: dict, *,
+                                 pg_bytes: int = 0, ch_bytes: int = 0, roles=None) -> dict:
+    """Evaluate upgrade-policy.json hardware/disk requirements with engine awareness.
+
+    On nano/spool (`nanostore`), ClickHouse and Keeper roles are excluded so:
+      - `cpu_features_by_role.clickhouse` / `keeper` (e.g. `avx2`) are NOT required;
+      - `ram.role_min_bytes.clickhouse` / `keeper` are NOT added to the RAM floor;
+      - `disk.backup_clickhouse_ratio` is NOT applied.
+    """
+    req = (policy or {}).get("requires") or {}
+    is_ns = normalize_storage_engine(storage_engine) == "nanostore"
+    if roles is None:
+        active_roles = ["app", "ingest", "postgres"] if is_ns else ["app", "clickhouse", "ingest", "postgres"]
+    else:
+        active_roles = sorted({str(r).strip() for r in roles if str(r).strip()})
+        if is_ns:
+            active_roles = [r for r in active_roles if r not in ("clickhouse", "keeper")]
+
+    # CPU features
+    by_role = req.get("cpu_features_by_role") or {}
+    needed_cpu = sorted({
+        str(f).lower()
+        for r in active_roles
+        for f in (by_role.get(r) or [])
+    })
+    arch = str((host or {}).get("architecture") or "").lower()
+    if arch in ("aarch64", "arm64"):
+        needed_cpu = [f for f in needed_cpu if f != "avx2"]
+    host_flags = (host or {}).get("cpu_flags")
+    missing_cpu = []
+    if host_flags is not None:
+        missing_cpu = [f for f in needed_cpu if not host_flags.get(f)]
+
+    # RAM floor
+    ram_pol = req.get("ram") or {}
+    role_min_map = ram_pol.get("role_min_bytes") or {}
+    role_ram = {r: int(role_min_map[r]) for r in active_roles if r in role_min_map}
+    os_reserve = int(ram_pol.get("os_reserve_bytes") or 0)
+    abs_min = int(ram_pol.get("absolute_min_bytes") or 0)
+    required_ram = max(abs_min, os_reserve + sum(role_ram.values()))
+    host_ram = (host or {}).get("ram_bytes")
+    ram_ok = None if host_ram is None else (int(host_ram) >= required_ram)
+
+    # Disk estimate (policy-based backup + headroom)
+    disk_pol = req.get("disk") or {}
+    pg_backup_bytes = _ratio_ceil(int(pg_bytes or 0), disk_pol.get("backup_postgres_ratio"))
+    ch_backup_bytes = 0 if is_ns else _ratio_ceil(int(ch_bytes or 0), disk_pol.get("backup_clickhouse_ratio"))
+    fixed_backup = int(disk_pol.get("backup_fixed_overhead_bytes") or 0)
+    install_working = int(disk_pol.get("install_working_bytes") or 0)
+    image_overhead = int(disk_pol.get("image_load_overhead_bytes") or 0)
+    safety_min = int(disk_pol.get("safety_min_bytes") or 0)
+    estimated_upgrade_disk = pg_backup_bytes + ch_backup_bytes + fixed_backup + install_working + image_overhead + safety_min
+
+    excluded = []
+    if is_ns:
+        excluded = [
+            "cpu_features_by_role.clickhouse",
+            "cpu_features_by_role.keeper",
+            "ram.role_min_bytes.clickhouse",
+            "ram.role_min_bytes.keeper",
+            "disk.backup_clickhouse_ratio",
+        ]
+    return {
+        "storage_engine": "nanostore" if is_ns else "clickhouse",
+        "roles": active_roles,
+        "required_cpu_features": needed_cpu,
+        "missing_cpu_features": missing_cpu,
+        "cpu_ok": not missing_cpu,
+        "required_ram_bytes": required_ram,
+        "ram_role_min_bytes": role_ram,
+        "ram_ok": ram_ok,
+        "pg_backup_bytes": pg_backup_bytes,
+        "ch_backup_bytes": ch_backup_bytes,
+        "estimated_upgrade_disk_bytes": estimated_upgrade_disk,
+        "excluded_clickhouse_policy_fields": excluded,
+    }
+
+
+def evaluate_upgrade_path(policy: dict, from_version: str, to_version: str) -> dict:
+    """Check whether upgrading `from_version -> to_version` satisfies upgrade-policy.json."""
+    low = parse_semver_key(from_version)
+    high = parse_semver_key(to_version)
+    if low is None or high is None:
+        return {"ok": False, "from_version": from_version, "to_version": to_version,
+                "reason": "unparseable version"}
+    if low > high:
+        return {"ok": False, "from_version": from_version.lstrip("v"), "to_version": to_version.lstrip("v"),
+                "skipped_stops": [], "reason": f"downgrade from {from_version} to {to_version} is not supported"}
+    low_core, high_core = low[:3], high[:3]
+    releases = (policy or {}).get("releases") or {}
+    default = (policy or {}).get("default") or {}
+    entry = releases.get(to_version.lstrip("v")) or default
+    min_from = str(entry.get("min_from_version") or default.get("min_from_version") or "0.0.0")
+    min_key = parse_semver_key(min_from)
+    min_core = min_key[:3] if min_key else (0, 0, 0)
+    if low_core < min_core:
+        return {"ok": False, "from_version": from_version, "to_version": to_version,
+                "min_from_version": min_from, "skipped_stops": [],
+                "reason": f"installed {from_version} is below min_from_version {min_from}"}
+    # Path-union rule (NAN-5354): every stop any release <= target requires in (min_from, target).
+    stops = {}
+    for key, rel in [("default", default)] + list(releases.items()):
+        if key != "default":
+            k = parse_semver_key(key)
+            if k is None or k[:3] > high_core:
+                continue
+        for stop in (rel.get("required_stops") or []):
+            sk = parse_semver_key(stop)
+            if sk is not None and min_core < sk[:3] < high_core:
+                stops.setdefault(sk[:3], stop)
+    skipped = [stops[c] for c in sorted(stops) if low_core < c < high_core]
+    return {
+        "ok": not skipped,
+        "from_version": from_version.lstrip("v"),
+        "to_version": to_version.lstrip("v"),
+        "min_from_version": min_from,
+        "required_stops": [stops[c] for c in sorted(stops)],
+        "skipped_stops": skipped,
+        "reason": (f"would skip required stop(s): {', '.join(skipped)}" if skipped else "direct upgrade allowed"),
+    }
+
+
 def image_repository(ref: str) -> str:
     """`registry:5000/org/nano-api:tag@sha256:..` -> `registry:5000/org/nano-api`."""
     ref = (ref or "").split("@", 1)[0]
@@ -941,6 +1148,7 @@ class Collector:
         self.containers = []
         self.pg = None
         self.ch = None
+        self.storage_engine = "clickhouse"
         self.container_secret_envs = []
 
     # -- generic helpers --
@@ -982,7 +1190,7 @@ class Collector:
             labels = r.get("Labels", "") or ""
             # Named nano-*/nanosiem-*, or a Compose service of a renamed project.
             if re.match(r"^(nano|nanosiem)[-_]", name) or re.search(
-                    r"(^|,)com\.docker\.compose\.service=(nano-)?(postgres|clickhouse|api|search|jobs|web|vector)(,|$)",
+                    r"(^|,)com\.docker\.compose\.service=(nano-|nanosiem-)?(postgres|clickhouse|api|search|jobs|web|vector|ocsf-poc|ocsf-ingest[^,]*|ocsf-compactor|ingest|compactor|agentlane|redis|valkey|rustfs|lb)(,|$)",
                     labels):
                 wanted.append(name)
         if not wanted:
@@ -1089,10 +1297,16 @@ class Collector:
 
     # -- connect --
     def connect_dbs(self):
-        pg_name = self.find_container(self.args.pg_container, ("postgres", "nano-postgres"),
+        explicit_engine = normalize_storage_engine(getattr(self.args, "engine", "") or "")
+        self.storage_engine = explicit_engine or detect_storage_engine(
+            self.env, self.containers, self.install_dir
+        )
+        pg_name = self.find_container(self.args.pg_container, ("postgres", "postgres-ha", "nano-postgres"),
                                       ("nano-postgres", "nanosiem-postgres"))
-        ch_name = self.find_container(self.args.ch_container, ("clickhouse", "nano-clickhouse"),
-                                      ("nano-clickhouse", "nanosiem-clickhouse"))
+        ch_name = None
+        if self.storage_engine != "nanostore":
+            ch_name = self.find_container(self.args.ch_container, ("clickhouse", "nano-clickhouse"),
+                                          ("nano-clickhouse", "nanosiem-clickhouse"))
         if pg_name:
             self.container_secret_envs.append(self.container_env_secrets(pg_name))
             self.pg = Pg(self.r, pg_name, self.env)
@@ -1103,6 +1317,9 @@ class Collector:
                 self.pg = None
         else:
             self.err("postgres", "no running PostgreSQL container found (use --pg-container)")
+        if self.storage_engine == "nanostore":
+            self.ch = None
+            return pg_name, None
         db = self.args.ch_database or self.env.get("CLICKHOUSE_DATABASE") or "nanosiem"
         if not _IDENT.match(db):
             db = "nanosiem"
@@ -1173,6 +1390,17 @@ def collect_host(col: Collector, ch_name, pg_name) -> dict:
 
     statfs("install_dir", col.install_dir)
     statfs("docker_root", h["docker_root_dir"])
+    if col.storage_engine == "nanostore":
+        ns_dir = col.env.get("NANO_OCSF_DATA_DIR")
+        if ns_dir and os.path.isdir(ns_dir):
+            statfs("nanostore_data", ns_dir)
+        else:
+            ns_ctr = col.find_container(None, tuple(NANOSTORE_SERVICE_NAMES), ("nano-spool", "nano-ocsf-poc", "nano-ingest"))
+            if ns_ctr:
+                parsed = _parse_df(col.cmd(["docker", "exec", ns_ctr, "df", "-Pk", "/var/lib/nanostore"]))
+                if parsed:
+                    parsed["path"] = f"{ns_ctr}:/var/lib/nanostore"
+                    disks["nanostore_data"] = parsed
     for label, cname, path in (("clickhouse_data", ch_name, "/var/lib/clickhouse"),
                                ("postgres_data", pg_name, "/var/lib/postgresql/data")):
         if cname:
@@ -1207,7 +1435,8 @@ def collect_install(col: Collector) -> dict:
         "layout": lay["layout"],
         "layout_evidence": lay["evidence"],
         "edition": detect_edition(env, lay["layout"], refs),
-        "schema_profile": env.get("NANO_SCHEMA_PROFILE") or None,
+        "storage_engine": col.storage_engine,
+        "schema_profile": env.get("NANO_SCHEMA_PROFILE") or ("ocsf" if col.storage_engine == "nanostore" else None),
         "compose_project": (projects[0] if len(projects) == 1 else projects) or env.get("COMPOSE_PROJECT_NAME")
         or (os.path.basename(col.install_dir) if col.install_dir else None),
         "compose_files": sorted({f for c in col.containers for f in (c.get("config_files") or "").split(",") if f}),
@@ -1469,12 +1698,22 @@ def evaluate_flags(col, data):
         col.flag("warn", "floating_version", f"{'NANO_VERSION' if 'NANO_VERSION' in env else 'IMAGE_TAG'}="
                  f"{nv}: do not re-run the old local install.sh or `docker compose pull`; it would pull "
                  "whatever is newest. Wait for the guided upgrade.")
+    is_ns = (inst.get("storage_engine") or getattr(col, "storage_engine", "clickhouse")) == "nanostore"
     flags = host.get("cpu_flags")
-    if flags is not None and host.get("architecture") in ("x86_64", "amd64") and not flags.get("avx2"):
+    if not is_ns and flags is not None and host.get("architecture") in ("x86_64", "amd64") and not flags.get("avx2"):
         col.flag("warn", "no_avx2", "CPU has no AVX2; ClickHouse runs, but slower.")
     ram = host.get("ram_bytes")
-    if ram and ram < 8 * 1024 ** 3:
-        col.flag("warn", "low_ram", f"RAM {human_bytes(ram)} is below 8 GiB.")
+    ram_floor = 4 * 1024 ** 3 if is_ns else 8 * 1024 ** 3
+    if ram and ram < ram_floor:
+        col.flag("warn", "low_ram", f"RAM {human_bytes(ram)} is below {'4' if is_ns else '8'} GiB.")
+    pol_req = data.get("policy_requirements") or {}
+    if pol_req.get("ram_ok") is False:
+        col.flag("warn", "policy_ram", f"RAM {human_bytes(ram)} is below policy minimum "
+                 f"{human_bytes(pol_req.get('required_ram_bytes'))} for roles {','.join(pol_req.get('roles') or [])}.")
+    up_path = data.get("upgrade_path") or {}
+    if up_path and not up_path.get("ok"):
+        col.flag("warn", "upgrade_path_stop", f"Upgrade {up_path.get('from_version')} -> "
+                 f"{up_path.get('to_version')}: {up_path.get('reason')}.")
     git = inst.get("git") or {}
     if git.get("local_changes_count"):
         col.flag("warn", "local_changes", f"{git['local_changes_count']} locally changed or untracked "
@@ -1961,6 +2200,29 @@ def public_host_check(col):
 
 
 def collect_ingest(col: Collector) -> dict:
+    if col.storage_engine == "nanostore":
+        ing = col.find_container(None, tuple(NANOSTORE_SERVICE_NAMES), ("nano-spool", "nano-ocsf-poc", "nano-ingest"))
+        return {
+            "storage_engine": "nanostore",
+            "evidence": {
+                "engine": "nano/spool native ingest (Vector not used)",
+                "ingest_container": ing or "not detected via docker",
+            },
+            "paths": [
+                {
+                    "id": "nanostore_native",
+                    "label": "nano/spool native ingest",
+                    "verdict": VERDICT_KEEPS,
+                    "detail": "Direct OCSF/HEC/OTLP/Syslog/Vector-native ingest handled by nano-ingest (:18080); "
+                              "Vector and ClickHouse ingest paths are not used.",
+                    "steps": [],
+                }
+            ],
+            "vector_native_public_host": public_host_check(col),
+            "other_sources": [],
+            "clickhouse_source_types_7d": None,
+            "listening_ports": None,
+        }
     out = {"evidence": {}}
     evd = out["evidence"]
     vec = col.find_container(None, ("vector",), ("nano-vector", "nanosiem-vector"))
@@ -2086,11 +2348,24 @@ def render_text(data) -> str:
     w(f"  nano version      : {v.get('nano_version')}  ({v.get('nano_version_source')})")
     w(f"  .env version      : {v.get('env_version')}")
     w(f"  layout / edition  : {inst.get('layout')} / {inst.get('edition')}")
+    w(f"  storage engine    : {inst.get('storage_engine') or 'clickhouse'}")
     w(f"  schema profile    : {inst.get('schema_profile')}")
     w(f"  install dir       : {inst.get('install_dir')}")
     w(f"  compose project   : {inst.get('compose_project')}")
     w(f"  image prefix      : {inst.get('image_prefix')}")
-    w(f"  PG / CH ledgers   : {v.get('pg_migration_max')} / {v.get('ch_migration_max')}")
+    if (inst.get("storage_engine") or "clickhouse") == "nanostore":
+        w(f"  PG ledger         : {v.get('pg_migration_max')} (ClickHouse skipped: nano/spool engine)")
+    else:
+        w(f"  PG / CH ledgers   : {v.get('pg_migration_max')} / {v.get('ch_migration_max')}")
+    pol = data.get("policy_requirements") or {}
+    if pol:
+        w(f"  policy roles      : {','.join(pol.get('roles') or [])}  "
+          f"min RAM {human_bytes(pol.get('required_ram_bytes'))}  "
+          f"CPU features {','.join(pol.get('required_cpu_features') or ['none'])}")
+    up_path = data.get("upgrade_path") or {}
+    if up_path:
+        w(f"  upgrade path      : {up_path.get('from_version')} -> {up_path.get('to_version')} "
+          f"({'ok' if up_path.get('ok') else 'BLOCKED'}: {up_path.get('reason')})")
     git = inst.get("git")
     if git:
         w(f"  git               : {git.get('describe')} {git.get('branch')} {git.get('commit')} "
@@ -2322,6 +2597,18 @@ def run_report(col: Collector) -> int:
         "license_mode_env": col.env.get("NANO_LICENSE_MODE"),
         "image_prefix": inst.get("image_prefix"),
     }
+    policy = load_upgrade_policy(col.install_dir)
+    if policy:
+        pg_bytes = int(((data.get("postgres") or {}).get("database_size_bytes")) or 0)
+        ch_bytes = int(((data.get("clickhouse") or {}).get("total_bytes_on_disk")) or 0)
+        data["policy_requirements"] = evaluate_policy_requirements(
+            policy, col.storage_engine, data.get("host") or {},
+            pg_bytes=pg_bytes, ch_bytes=ch_bytes,
+        )
+        target_ver = getattr(col.args, "target_version", None)
+        cur_ver = (data.get("version") or {}).get("nano_version")
+        if target_ver and cur_ver:
+            data["upgrade_path"] = evaluate_upgrade_path(policy, str(cur_ver), str(target_ver))
     evaluate_flags(col, data)
     _, weak = col.secrets()
     if weak:
@@ -2521,6 +2808,9 @@ def main(argv=None) -> int:
     ap.add_argument("--pg-container", help="PostgreSQL container name (default: auto-detect)")
     ap.add_argument("--ch-container", help="ClickHouse container name (default: auto-detect)")
     ap.add_argument("--ch-database", help="ClickHouse database (default: CLICKHOUSE_DATABASE or nanosiem)")
+    ap.add_argument("--engine", default="auto", choices=("auto", "clickhouse", "nanostore", "spool"),
+                    help="Storage engine override (default: auto-detect)")
+    ap.add_argument("--target-version", help="Optional target release version (e.g. 2.5.0-rc.1) to check against upgrade-policy.json")
     args = ap.parse_args(argv)
     if sys.version_info < (3, 8):
         print("Python 3.8 or newer is required", file=sys.stderr)

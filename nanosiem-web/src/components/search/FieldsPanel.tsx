@@ -17,6 +17,7 @@ import {
 import { ChevronDown, Plus, Minus, Copy, Search, X, Filter, ChevronLeft, BarChart2, EyeOff, Group as GroupIcon } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
+import { copyText } from '@/lib/clipboard';
 import { schemaFieldCandidates, type SemanticField } from '@/lib/schema-fields';
 import {
   FIELD_BUCKET_LABELS,
@@ -98,6 +99,31 @@ interface FieldsPanelProps {
   onLoadAllFields?: () => void;
 }
 
+// OCSF free-form JSON payload bags (`json_t`) whose nested sub-keys are arbitrary
+// per-call/per-event payloads (e.g., hunt retention config dumps under `api.request.data.*`,
+// CloudTrail request/response blobs, Kubernetes pod labels). Grouping their leaves under a
+// collapsible prefix row keeps the `Available` rail focused on canonical schema fields while
+// keeping every nested leaf one click (or a `Filter…` keystroke) away.
+const FREEFORM_JSON_PREFIXES = [
+  'api.request.data.',
+  'api.response.data.',
+  'enrichment.data.',
+  'enrichments.data.',
+  'metadata.labels.',
+  'metadata.extensions.',
+  'resource.data.',
+  'resources.data.',
+  'http_request.http_headers.',
+  'http_response.http_headers.',
+] as const;
+
+function freeformGroupRoot(field: string): string | null {
+  for (const prefix of FREEFORM_JSON_PREFIXES) {
+    if (field.startsWith(prefix)) return prefix.slice(0, -1);
+  }
+  return null;
+}
+
 const INITIAL_VALUES_SHOWN = 10;
 // Per-field on-demand value fetch cap. MUST match the `limit` the parent passes
 // to `onFetchFieldValues` (Search.tsx) — when a loaded value list hits this many
@@ -138,13 +164,34 @@ const SELECTED_FIELDS_OCSF = new Set([
   'status',
 ]);
 
+const SELECTED_FIELDS_BY_DATASET: Record<string, Set<string>> = {
+  spans: new Set([
+    'service_name', 'span_name', 'trace_id', 'span_id', 'parent_span_id',
+    'status_code', 'span_kind', 'duration_ns', 'timestamp',
+  ]),
+  metrics: new Set([
+    'metric_name', 'service_name', 'metric_type', 'value', 'unit', 'timestamp',
+  ]),
+  risk: new Set([
+    'entity_value', 'entity_type', 'risk_score', 'risk_level',
+    'risk_score_24h', 'risk_score_7d', 'signal_count_24h', 'timestamp',
+  ]),
+  signals: new Set([
+    'rule_name', 'rule_id', 'severity', 'entity_value', 'entity_type',
+    'risk_score', 'class_uid', 'metadata.log_source', 'timestamp',
+  ]),
+};
+
 // NAN-1427: pinned columns always included in the reduced field-stats request
-// so the "Selected" section stays complete. Union of both schemas — the server
-// intersects with the live table inventory, so the other schema's names are
-// dropped harmlessly.
-export const FIELD_STATS_PINNED_COLUMNS: string[] = Array.from(
-  new Set([...SELECTED_FIELDS_UDM, ...SELECTED_FIELDS_OCSF])
-);
+// for logs so the "Selected" section stays complete (OCSF 1.10.0 canonical set).
+export const FIELD_STATS_PINNED_COLUMNS: string[] = Array.from(SELECTED_FIELDS_OCSF);
+
+/** Pinned columns for a given dataset; non-log datasets have compact schemas so
+ *  we let the backend enumerate all fields rather than hardcoding log columns. */
+export function pinnedColumnsForDataset(dataset?: string): string[] | undefined {
+  if (!dataset || dataset === 'logs') return FIELD_STATS_PINNED_COLUMNS;
+  return undefined;
+}
 
 function SectionHdr({
   label,
@@ -225,6 +272,15 @@ export function FieldsPanel({
       return next;
     });
   }, []);
+  const [openFreeformGroups, setOpenFreeformGroups] = useState<Set<string>>(() => new Set());
+  const toggleFreeformGroup = useCallback((root: string) => {
+    setOpenFreeformGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(root)) next.delete(root);
+      else next.add(root);
+      return next;
+    });
+  }, []);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   // Whether the open value-menu's label shows the full (un-clamped) value.
   // Resets whenever a different menu opens — only one menu is open at a time.
@@ -238,7 +294,11 @@ export function FieldsPanel({
     gcTime: Infinity,
   });
   const selectedFieldSet =
-    schemaFields?.schema === 'ocsf' ? SELECTED_FIELDS_OCSF : SELECTED_FIELDS_UDM;
+    dataset && dataset !== 'logs' && SELECTED_FIELDS_BY_DATASET[dataset]
+      ? SELECTED_FIELDS_BY_DATASET[dataset]
+      : schemaFields?.schema === 'udm'
+        ? SELECTED_FIELDS_UDM
+        : SELECTED_FIELDS_OCSF;
   // Per-source RBAC scoping (NAN-1802): mark restricted source_type values in
   // the field-value picker so analysts see which sources are visibility-scoped.
   // Only fetched for admins with `source_scopes:view` — others get an empty set
@@ -289,11 +349,11 @@ export function FieldsPanel({
     }
   }, [expandedFields, query, timeRange, onFetchFieldValues, serverFieldValues]);
 
-  // Clear server values when field stats change (i.e., new search completed)
-  // Don't clear on query keystroke - only when actual results change
+  // Clear server values when field stats or dataset change (i.e., new search completed)
+  // Don't clear on query keystroke - only when actual results or dataset change
   useEffect(() => {
     setServerFieldValues(new Map());
-  }, [fieldStats]);
+  }, [fieldStats, dataset]);
 
   // Helper to get values to display for a field (server values if available, else client-side)
   const getFieldValues = useCallback((stat: FieldStat): { values: FieldValueInfo[]; loading: boolean; isServerData: boolean } => {
@@ -334,7 +394,7 @@ export function FieldsPanel({
     ...(dataset && dataset !== 'logs' ? { dataset } : {}),
   });
   const { data: extInventory, isError: extInventoryFailed } = useQuery({
-    queryKey: ['ext-field-inventory', query, timeRange?.start, timeRange?.end],
+    queryKey: ['ext-field-inventory', dataset ?? 'logs', query, timeRange?.start, timeRange?.end],
     queryFn: ({ signal }) => api.getFieldInventory(inventoryRequest('spill'), signal),
     staleTime: 5 * 60 * 1000,
     enabled: onDemandEnabled,
@@ -344,7 +404,7 @@ export function FieldsPanel({
   // JSON without a promoted column. Discovered on demand like the spill; UDM
   // has no such inventory (its Extended bucket is the `ext` spill above).
   const { data: extendedInventory, isError: extendedInventoryFailed } = useQuery({
-    queryKey: ['extended-field-inventory', query, timeRange?.start, timeRange?.end],
+    queryKey: ['extended-field-inventory', dataset ?? 'logs', query, timeRange?.start, timeRange?.end],
     queryFn: ({ signal }) => api.getFieldInventory(inventoryRequest('extended'), signal),
     staleTime: 5 * 60 * 1000,
     enabled: onDemandEnabled && isOcsf,
@@ -399,7 +459,7 @@ export function FieldsPanel({
   // NAN-1509: key by query+time-range too, not just the term — otherwise the same
   // filter term across a NEW reduced search (component still mounted) is blocked
   // forever and never auto-fetches.
-  const autoFetchKey = `${query ?? ''}|${timeRange?.start ?? ''}|${timeRange?.end ?? ''}|${searchTerm}`;
+  const autoFetchKey = `${dataset ?? 'logs'}|${query ?? ''}|${timeRange?.start ?? ''}|${timeRange?.end ?? ''}|${searchTerm}`;
   const autoFetchedForRef = useRef<string | null>(null);
   useEffect(() => {
     if (
@@ -416,7 +476,7 @@ export function FieldsPanel({
   }, [autoFetchKey, searchTerm, isReducedFieldSet, isLoadingMore, hasRealMatch, onLoadAllFields]);
 
   return (
-    <div className="search-workspace-section flex flex-col min-h-0 border-r border-border pr-2 max-h-[calc(100vh-8rem)] overflow-y-auto">
+    <div className="search-workspace-section flex flex-col min-h-0 pr-1 max-h-[calc(100dvh-var(--search-sticky-top,2.5rem)-5.5rem)] overflow-y-auto">
       <div className={isExpanded ? 'p-1' : 'p-2'}>
         <div className="flex items-center gap-2 font-mono text-[10.5px] tracking-[0.12em] uppercase text-foreground/70 font-semibold pb-2 border-b border-border mb-1 pt-1 px-1">
           <button
@@ -438,7 +498,7 @@ export function FieldsPanel({
                     showBaseFields ? 'bg-primary/15 text-primary' : 'bg-foreground/5 text-muted-foreground hover:text-primary'
                   )}
                 >
-                  <Term id="base-scan" nested>Base scan</Term>
+                  Base scan
                 </button>
               )}
               <button
@@ -506,25 +566,38 @@ export function FieldsPanel({
             )
           ) : (() => {
             const selectedStats = displayStats.filter(s => selectedFieldSet.has(s.field));
-            // On-demand ext/unmapped JSON fields get their own section (below),
-            // matching the inspector's Extended/Unmapped buckets — keep them out
-            // of "Available" (which is promoted/indexed schema columns).
-            const availableStats = displayStats.filter(s => !selectedFieldSet.has(s.field) && !s.onDemand);
-            const onDemandSections: { bucket: OnDemandBucket; label: string; tooltip: string; stats: FieldStat[] }[] = [
-              {
-                bucket: 'extended',
-                label: FIELD_BUCKET_LABELS.extended,
-                tooltip: extendedTooltip(isOcsf),
-                stats: displayStats.filter(s => s.onDemand && (s.bucket ?? 'extended') === 'extended'),
-              },
-              {
-                bucket: 'unmapped',
-                label: FIELD_BUCKET_LABELS.unmapped,
-                tooltip: FIELD_BUCKET_TOOLTIPS.unmapped,
-                stats: displayStats.filter(s => s.onDemand && s.bucket === 'unmapped'),
-              },
-            ];
-            const renderRow = (stat: FieldStat) => {
+            // Under OCSF 1.9+ (`nano-ocsf`), all mapped OCSF fields are first-class native
+            // columns — fold on-demand `extended` OCSF attributes directly into `Available`
+            // so only true `unmapped.*` vendor extras sit in a separate collapsible section.
+            const availableStats = displayStats.filter(
+              s =>
+                !selectedFieldSet.has(s.field) &&
+                (!s.onDemand || (isOcsf && (s.bucket ?? 'extended') === 'extended')),
+            );
+            const onDemandSections: { bucket: OnDemandBucket; label: string; tooltip: string; stats: FieldStat[] }[] = isOcsf
+              ? [
+                  {
+                    bucket: 'unmapped',
+                    label: FIELD_BUCKET_LABELS.unmapped,
+                    tooltip: FIELD_BUCKET_TOOLTIPS.unmapped,
+                    stats: displayStats.filter(s => s.onDemand && s.bucket === 'unmapped'),
+                  },
+                ]
+              : [
+                  {
+                    bucket: 'extended',
+                    label: FIELD_BUCKET_LABELS.extended,
+                    tooltip: extendedTooltip(false),
+                    stats: displayStats.filter(s => s.onDemand && (s.bucket ?? 'extended') === 'extended'),
+                  },
+                  {
+                    bucket: 'unmapped',
+                    label: FIELD_BUCKET_LABELS.unmapped,
+                    tooltip: FIELD_BUCKET_TOOLTIPS.unmapped,
+                    stats: displayStats.filter(s => s.onDemand && s.bucket === 'unmapped'),
+                  },
+                ];
+            const renderRow = (stat: FieldStat, labelOverride?: string) => {
               const isOpen = expandedFields.has(stat.field);
               // Expanding a field fetches its values on-demand over the FULL
               // window (exact, unbounded). Once loaded, derive cardinality/events
@@ -571,7 +644,9 @@ export function FieldsPanel({
                     'text-[14px] leading-none w-3 inline-block text-center transition-transform shrink-0',
                     isOpen ? 'text-primary rotate-90' : 'text-muted-foreground/70'
                   )}>›</span>
-                  <span className="flex-1 whitespace-nowrap overflow-hidden text-ellipsis">{stat.field}</span>
+                  <span className="flex-1 whitespace-nowrap overflow-hidden text-ellipsis" title={stat.field}>
+                    {labelOverride ?? stat.field}
+                  </span>
                   <span
                     className={cn('text-[10.5px]', isOpen ? 'text-primary' : 'text-muted-foreground')}
                     title={
@@ -601,11 +676,13 @@ export function FieldsPanel({
                   <div className="mt-1 mb-2 pl-3 pr-1 py-1 border-l border-primary/25 anim-slide space-y-0.5">
                     <div className="flex items-center gap-2 pb-1 mb-1 font-mono text-[10px] text-muted-foreground">
                       <span className="text-muted-foreground/80">
-                        {loadedEmpty
-                          ? 'No values in this search'
-                          : displayUnique == null
-                            ? 'Values loaded on demand'
-                            : `${displayUnique.toLocaleString()}${plus} unique · ${(displayCount ?? 0).toLocaleString()}${plus} events`}
+                        {serverData?.error
+                          ? `Failed to load values: ${serverData.error}`
+                          : loadedEmpty
+                            ? 'No values in this search'
+                            : displayUnique == null
+                              ? 'Values loaded on demand'
+                              : `${displayUnique.toLocaleString()}${plus} unique · ${(displayCount ?? 0).toLocaleString()}${plus} events`}
                       </span>
                       {/* NAN-2209: field-scoped group-by. The value rows below
                           filter on ONE value; this aggregates the whole field,
@@ -753,7 +830,7 @@ export function FieldsPanel({
                                     <DropdownMenuShortcut className="text-[10.5px]">⇧⏎</DropdownMenuShortcut>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
-                                    onClick={() => navigator.clipboard.writeText(valueInfo.value)}
+                                    onClick={() => { void copyText(valueInfo.value); }}
                                     className="cursor-pointer gap-1.5 px-2 py-1 text-[12px]"
                                   >
                                     <Copy className="w-[13px] h-[13px]" />
@@ -797,15 +874,90 @@ export function FieldsPanel({
                 {selectedStats.length > 0 && (
                   <>
                     <SectionHdr label="Selected" count={selectedStats.length} tooltip={FIELD_BUCKET_TOOLTIPS.core} />
-                    {selectedStats.map(renderRow)}
+                    {selectedStats.map(s => renderRow(s))}
                   </>
                 )}
-                {availableStats.length > 0 && (
-                  <>
-                    <SectionHdr label="Available" count={availableStats.length} tooltip={FIELD_BUCKET_TOOLTIPS.core} />
-                    {availableStats.map(renderRow)}
-                  </>
-                )}
+                {availableStats.length > 0 && (() => {
+                  // Carbon-19 P1-2: when OCSF folds `extended` into `Available`, surface any
+                  // partial/error state of the extended inventory instead of dropping it silently.
+                  const availablePartial = isOcsf
+                    ? partialInventoryNote(sectionInventory.extended, sectionFailed.extended)
+                    : null;
+                  const topLevelAvailable: FieldStat[] = [];
+                  const freeformGroups = new Map<string, FieldStat[]>();
+                  for (const s of availableStats) {
+                    const root = freeformGroupRoot(s.field);
+                    if (root) {
+                      const list = freeformGroups.get(root);
+                      if (list) list.push(s);
+                      else freeformGroups.set(root, [s]);
+                    } else {
+                      topLevelAvailable.push(s);
+                    }
+                  }
+                  const groupedEntries = Array.from(freeformGroups.entries()).sort(([a], [b]) => a.localeCompare(b));
+                  return (
+                    <>
+                      <SectionHdr
+                        label={availablePartial ? 'Available · partial' : 'Available'}
+                        count={availableStats.length}
+                        tooltip={
+                          availablePartial
+                            ? `${FIELD_BUCKET_TOOLTIPS.core} ${availablePartial}`
+                            : FIELD_BUCKET_TOOLTIPS.core
+                        }
+                      />
+                      {topLevelAvailable.map(s => renderRow(s))}
+                      {groupedEntries.map(([root, groupStats]) => {
+                        const forcedOpen = !!searchTerm;
+                        const open = forcedOpen || openFreeformGroups.has(root);
+                        const prefixWithDot = `${root}.`;
+                        return (
+                          <div key={root} data-testid={`field-group-${root}`}>
+                            <button
+                              type="button"
+                              onClick={() => { if (!forcedOpen) toggleFreeformGroup(root); }}
+                              aria-expanded={open}
+                              disabled={forcedOpen}
+                              title={`${groupStats.length} nested dynamic payload fields under ${root}.*`}
+                              className={cn(
+                                'w-full flex items-center py-1.5 px-1 font-mono text-[12px] gap-2 rounded-sm text-muted-foreground transition-colors text-left',
+                                forcedOpen ? 'cursor-default' : 'cursor-pointer hover:text-foreground hover:bg-foreground/[0.03]',
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  'text-[14px] leading-none w-3 inline-block text-center transition-transform shrink-0',
+                                  open ? 'text-primary rotate-90' : 'text-muted-foreground/70',
+                                )}
+                              >
+                                ›
+                              </span>
+                              <span className="flex-1 whitespace-nowrap overflow-hidden text-ellipsis">
+                                {root}.*
+                              </span>
+                              <span className="text-[10.5px] tabular-nums text-muted-foreground">
+                                {groupStats.length}
+                              </span>
+                            </button>
+                            {open && (
+                              <div className="pl-3 ml-2 border-l border-border/60">
+                                {groupStats.map(s =>
+                                  renderRow(
+                                    s,
+                                    s.field.startsWith(prefixWithDot)
+                                      ? s.field.slice(prefixWithDot.length)
+                                      : s.field,
+                                  ),
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
                 {onDemandSections.map(({ bucket, label, tooltip, stats: sectionStats }) => {
                   /* On-demand JSON fields, bucketed like the inspector
                      (NAN-5265): Extended = UDM `ext.*` / valid non-promoted
@@ -826,7 +978,7 @@ export function FieldsPanel({
                         open={open}
                         onToggle={() => toggleOnDemand(bucket)}
                       />
-                      {open && sectionStats.map(renderRow)}
+                      {open && sectionStats.map(s => renderRow(s))}
                     </div>
                   );
                 })}

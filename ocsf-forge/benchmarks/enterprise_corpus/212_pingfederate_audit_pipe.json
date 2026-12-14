@@ -1,0 +1,23 @@
+{
+  "id": "pingfederate_audit_pipe",
+  "category": "identity_pam_email_devops",
+  "vendor": "Pingfederate Audit Pipe",
+  "description": "Enterprise identity pam email devops telemetry (TSV/CSV/Pipe/ELFF) for Pingfederate Audit Pipe [wave2]",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "2026-11-28 14:22:01,123| tid:pf0001| SSO| alice@corp.example.com| 203.0.113.10 | | https://portal.example.com| SAML20| pf-idp-01| IdP| success| HTMLFormAdapter| | 42",
+    "2026-11-28 14:22:05,234| tid:pf0002| AUTH_ATTEMPT| bob@corp.example.com| 192.0.2.88 | | https://portal.example.com| SAML20| pf-idp-01| IdP| failure| HTMLFormAdapter| Invalid credentials| 18",
+    "2026-11-28 14:22:10,345| tid:pf0003| OAuth| charlie@corp.example.com| 203.0.113.44 | | app-mobile-client| OAuth20| pf-idp-01| AS| success| PingIDAdapter| | 65",
+    "2026-11-28 14:22:15,456| tid:pf0004| SSO| dave@corp.example.com| 203.0.113.55 | | https://docs.example.com| OIDC| pf-idp-02| IdP| success| HTMLFormAdapter| | 31",
+    "2026-11-28 14:22:20,567| tid:pf0005| AUTH_ATTEMPT| eve@corp.example.com| 203.0.113.77 | | https://vpn.example.com| SAML20| pf-idp-02| IdP| failure| PingIDAdapter| MFA rejected| 112",
+    "2026-11-28 14:22:25,678| tid:pf0006| SLO| alice@corp.example.com| 203.0.113.10 | | https://portal.example.com| SAML20| pf-idp-01| IdP| success| HTMLFormAdapter| | 19",
+    "2026-11-28 14:22:30,789| tid:pf0007| OAuth| svc_ci@corp.example.com| 10.20.4.12 | | ci-runner-oauth| OAuth20| pf-idp-02| AS| success| ClientCredentials| | 11"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "akamai_datastream2_json",
+  "category": "gsec_enterprise_json",
+  "vendor": "Akamai DataStream 2",
+  "description": "Google SecOps [AKAMAI_DATASTREAM_2] (JSON) — Akamai DataStream 2 CDN edge HTTP delivery JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "{\"version\":1,\"streamId\":44102,\"reqTimeSec\":\"1795875721.114\",\"cliIP\":\"198.51.100.44\",\"reqHost\":\"api.example.com\",\"reqMethod\":\"GET\",\"reqPath\":\"/v2/catalog\",\"queryStr\":\"page=1\",\"statusCode\":\"200\",\"proto\":\"HTTPS\",\"bytes\":\"14820\",\"reqLen\":\"412\",\"turnAroundTimeMSec\":\"18\",\"UA\":\"Mozilla/5.0\",\"country\":\"US\",\"edgeIP\":\"203.0.113.10\"}",
+    "{\"version\":1,\"streamId\":44102,\"reqTimeSec\":\"1795875727.405\",\"cliIP\":\"203.0.113.77\",\"reqHost\":\"api.example.com\",\"reqMethod\":\"POST\",\"reqPath\":\"/v2/login\",\"queryStr\":\"-\",\"statusCode\":\"403\",\"proto\":\"HTTPS\",\"bytes\":\"312\",\"reqLen\":\"580\",\"turnAroundTimeMSec\":\"4\",\"UA\":\"curl/8.7.1\",\"country\":\"DE\",\"edgeIP\":\"203.0.113.10\",\"securityRules\":\"WAF-SQLI-DENY\"}",
+    "{\"version\":1,\"streamId\":44102,\"reqTimeSec\":\"1795875733.819\",\"cliIP\":\"198.51.100.18\",\"reqHost\":\"cdn.example.com\",\"reqMethod\":\"GET\",\"reqPath\":\"/assets/bundle.js\",\"queryStr\":\"v=42\",\"statusCode\":\"200\",\"proto\":\"HTTPS\",\"bytes\":\"92160\",\"reqLen\":\"340\",\"turnAroundTimeMSec\":\"9\",\"UA\":\"Mozilla/5.0\",\"country\":\"GB\",\"edgeIP\":\"203.0.113.11\"}",
+    "{\"version\":1,\"streamId\":44102,\"reqTimeSec\":\"1795875739.224\",\"cliIP\":\"192.0.2.88\",\"reqHost\":\"shop.example.com\",\"reqMethod\":\"POST\",\"reqPath\":\"/checkout\",\"queryStr\":\"-\",\"statusCode\":\"429\",\"proto\":\"HTTPS\",\"bytes\":\"240\",\"reqLen\":\"610\",\"turnAroundTimeMSec\":\"2\",\"UA\":\"python-requests/2.31\",\"country\":\"FR\",\"edgeIP\":\"203.0.113.10\",\"securityRules\":\"RATE-LIMIT-1\"}",
+    "{\"version\":1,\"streamId\":44102,\"reqTimeSec\":\"1795875745.630\",\"cliIP\":\"198.51.100.55\",\"reqHost\":\"api.example.com\",\"reqMethod\":\"PUT\",\"reqPath\":\"/v2/profile/99\",\"queryStr\":\"-\",\"statusCode\":\"204\",\"proto\":\"HTTPS\",\"bytes\":\"0\",\"reqLen\":\"1024\",\"turnAroundTimeMSec\":\"25\",\"UA\":\"MobileApp/4.1\",\"country\":\"US\",\"edgeIP\":\"203.0.113.12\"}",
+    "{\"version\":1,\"streamId\":44102,\"reqTimeSec\":\"1795875751.015\",\"cliIP\":\"203.0.113.199\",\"reqHost\":\"portal.example.com\",\"reqMethod\":\"GET\",\"reqPath\":\"/.env\",\"queryStr\":\"-\",\"statusCode\":\"404\",\"proto\":\"HTTPS\",\"bytes\":\"182\",\"reqLen\":\"290\",\"turnAroundTimeMSec\":\"3\",\"UA\":\"Go-http-client/2.0\",\"country\":\"NL\",\"edgeIP\":\"203.0.113.10\"}",
+    "{\"version\":1,\"streamId\":44102,\"reqTimeSec\":\"1795875758.901\",\"cliIP\":\"198.51.100.62\",\"reqHost\":\"api.example.com\",\"reqMethod\":\"DELETE\",\"reqPath\":\"/v2/sessions/current\",\"queryStr\":\"-\",\"statusCode\":\"200\",\"proto\":\"HTTPS\",\"bytes\":\"128\",\"reqLen\":\"380\",\"turnAroundTimeMSec\":\"14\",\"UA\":\"Mozilla/5.0\",\"country\":\"CA\",\"edgeIP\":\"203.0.113.11\"}"
+  ]
+}

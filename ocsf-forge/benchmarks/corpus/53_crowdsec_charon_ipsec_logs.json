@@ -1,0 +1,29 @@
+{
+  "id": "crowdsec_charon_ipsec_logs",
+  "category": "cat1_syslog_network",
+  "vendor": "Charon Ipsec (CrowdSec Hub)",
+  "description": "Sanitized real-world logs imported from crowdsecurity/hub (darkclip/charon-ipsec-logs): Parse Charon IPsec logs.",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "source_repo": "crowdsecurity/hub",
+  "source_license": "MIT",
+  "source_commit": "b4d67079d79e589603eae9728685750d358fe365",
+  "source_path": "parsers/s01-parse/darkclip/charon-ipsec-logs.yaml",
+  "samples": [
+    "<30>1 2024-02-18T02:31:13+08:00 host-3f8ba8.example.net charon 15894 - [meta sequenceId=\"60\"] 06[CFG] <3fdb463d-f7db-4140-ab65-17398e37efd8|85> selected peer config '3fdb463d-f7db-4140-ab65-17398e37efd8'",
+    "<30>1 2024-02-18T02:31:13+08:00 host-3f8ba8.example.net charon 15894 - [meta sequenceId=\"59\"] 06[CFG] <85> looking for peer configs matching 203.0.113.127[host-3f8ba8.example.net]...198.51.100.170[host-3f8ba8.example.net]",
+    "<30>1 2024-02-18T02:31:13+08:00 host-3f8ba8.example.net charon 15894 - [meta sequenceId=\"45\"] 06[CFG] <84> selected proposal: IKE:AES_CBC_256/HMAC_SHA2_256_128/PRF_HMAC_SHA2_256/MODP_2048",
+    "<30>1 2024-02-18T02:29:58+08:00 host-3f8ba8.example.net charon 15894 - [meta sequenceId=\"33\"] 06[ENC] <3fdb463d-f7db-4140-ab65-17398e37efd8|83> parsed IKE_AUTH request 2 [ EAP/RES/MSCHAPV2 ]",
+    "<30>1 2024-02-18T02:31:13+08:00 host-3f8ba8.example.net charon 15894 - [meta sequenceId=\"48\"] 06[ENC] <84> generating IKE_SA_INIT response 0 [ N(INVAL_KE) ]",
+    "<30>1 2024-02-18T02:31:13+08:00 host-3f8ba8.example.net charon 15894 - [meta sequenceId=\"58\"] 06[ENC] <85> parsed IKE_AUTH request 1 [ IDi IDr SA TSi TSr CPRQ(ADDR ADDR6 DNS DNS6 MASK VER) ]",
+    "<30>1 2024-02-18T02:31:13+08:00 host-3f8ba8.example.net charon 15894 - [meta sequenceId=\"43\"] 06[ENC] <84> parsed IKE_SA_INIT request 0 [ SA KE No N(NATD_S_IP) N(NATD_D_IP) N(FRAG_SUP) N(HASH_ALG) ]",
+    "<30>1 2024-02-19T17:55:20+08:00 host-3f8ba8.example.net charon 80945 - [meta sequenceId=\"87\"] 12[ENC] <con1|62> generating TRANSACTION request 670546201 [ HASHCPRQ(X_USER X_PWD) ]"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "obsidian",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Obsidian",
+  "description": "Google SecOps [OBSIDIAN] (JSON) — Obsidian Security SaaS threat detection and activity JSON events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2001,
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"52f72f3b-1537-47a7-acb5-429413a540f1\",\"event_time\":\"2026-11-15T20:00:05Z\",\"event_type\":\"SAAS_ALERT\",\"saas_service\":\"Salesforce\",\"service_instance\":\"corp-salesforce-prod\",\"alert_name\":\"Bulk API Export Exceeded Threshold\",\"risk_level\":\"HIGH\",\"action\":\"EXPORT\",\"target_resource\":\"Account_Master_List\",\"actor_email\":\"a.morgan@corp.example\",\"actor_name\":\"Alex Morgan\",\"source_ip\":\"192.0.2.219\",\"user_agent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"country\":\"US\",\"outcome\":\"SUCCESS\"}",
+    "{\"event_id\":\"7ab62625-fb42-445d-ab68-60da02b93a3a\",\"event_time\":\"2026-11-16T20:08:18Z\",\"event_type\":\"SAAS_ALERT\",\"saas_service\":\"Okta\",\"service_instance\":\"corp-okta-prod\",\"alert_name\":\"MFA Factor Reset from New Country\",\"risk_level\":\"CRITICAL\",\"action\":\"MFA_RESET\",\"target_resource\":\"Factor_OktaVerify\",\"actor_email\":\"b.patel@corp.example\",\"actor_name\":\"Bina Patel\",\"source_ip\":\"198.51.100.19\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"country\":\"US\",\"outcome\":\"SUCCESS\"}",
+    "{\"event_id\":\"096b7c28-99e9-4951-aead-1434a91d69c4\",\"event_time\":\"2026-11-17T20:16:31Z\",\"event_type\":\"SAAS_ALERT\",\"saas_service\":\"Workday\",\"service_instance\":\"corp-workday-prod\",\"alert_name\":\"Direct Deposit Bank Change\",\"risk_level\":\"HIGH\",\"action\":\"UPDATE\",\"target_resource\":\"Employee_Payment_Election\",\"actor_email\":\"c.rivera@corp.example\",\"actor_name\":\"Carlos Rivera\",\"source_ip\":\"198.51.100.34\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"country\":\"US\",\"outcome\":\"SUCCESS\"}",
+    "{\"event_id\":\"4166adfe-293f-4956-ae98-ee1ac55fb5f3\",\"event_time\":\"2026-11-18T20:24:44Z\",\"event_type\":\"SAAS_ALERT\",\"saas_service\":\"GitHub\",\"service_instance\":\"corp-github-prod\",\"alert_name\":\"Personal Access Token Created\",\"risk_level\":\"MEDIUM\",\"action\":\"TOKEN_CREATE\",\"target_resource\":\"PAT_CI_Integration\",\"actor_email\":\"d.kim@corp.example\",\"actor_name\":\"Dana Kim\",\"source_ip\":\"198.51.100.52\",\"user_agent\":\"curl/8.9.1\",\"country\":\"US\",\"outcome\":\"SUCCESS\"}",
+    "{\"event_id\":\"1e792970-84cd-4bbb-acea-d7eef2a5533c\",\"event_time\":\"2026-11-19T20:32:57Z\",\"event_type\":\"SAAS_ALERT\",\"saas_service\":\"GoogleWorkspace\",\"service_instance\":\"corp-googleworkspace-prod\",\"alert_name\":\"Drive Folder Shared Publicly\",\"risk_level\":\"HIGH\",\"action\":\"SHARE\",\"target_resource\":\"Q4_Strategy_Docs\",\"actor_email\":\"e.vance@corp.example\",\"actor_name\":\"Elena Vance\",\"source_ip\":\"198.51.100.74\",\"user_agent\":\"Python-urllib/3.12\",\"country\":\"US\",\"outcome\":\"SUCCESS\"}",
+    "{\"event_id\":\"e7e02523-edfe-40a0-af6f-c952ebf9c47e\",\"event_time\":\"2026-11-15T20:40:11Z\",\"event_type\":\"SAAS_ALERT\",\"saas_service\":\"Snowflake\",\"service_instance\":\"corp-snowflake-prod\",\"alert_name\":\"Privilege Escalation to ACCOUNTADMIN\",\"risk_level\":\"CRITICAL\",\"action\":\"GRANT_ROLE\",\"target_resource\":\"ACCOUNTADMIN\",\"actor_email\":\"f.okonkwo@corp.example\",\"actor_name\":\"Femi Okonkwo\",\"source_ip\":\"198.51.100.99\",\"user_agent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"country\":\"US\",\"outcome\":\"SUCCESS\"}",
+    "{\"event_id\":\"cde94e3d-b613-4f82-a726-2ef5296ce042\",\"event_time\":\"2026-11-16T20:48:24Z\",\"event_type\":\"SAAS_ALERT\",\"saas_service\":\"ServiceNow\",\"service_instance\":\"corp-servicenow-prod\",\"alert_name\":\"Mid-Server Configuration Modified\",\"risk_level\":\"MEDIUM\",\"action\":\"CONFIG_UPDATE\",\"target_resource\":\"mid_prod_01\",\"actor_email\":\"g.chen@corp.example\",\"actor_name\":\"Grace Chen\",\"source_ip\":\"198.51.100.118\",\"user_agent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"country\":\"US\",\"outcome\":\"SUCCESS\"}"
+  ]
+}

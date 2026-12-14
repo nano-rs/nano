@@ -1,0 +1,23 @@
+{
+  "id": "proofpoint_tap_forensics",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Proofpoint Tap Forensics",
+  "description": "Google SecOps [PROOFPOINT_TAP_FORENSICS] (JSON) — Proofpoint TAP Forensics API JSON threat artifact analysis reports",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    4011
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"generated\":\"2026-11-15T11:00:00Z\",\"reports\":[{\"scope\":\"THREAT\",\"id\":\"threat-f-1001\",\"name\":\"https://verify-account.example/login\",\"threatStatus\":\"active\",\"forensics\":[{\"type\":\"url\",\"display\":\"Credential harvesting landing page\",\"malicious\":true,\"time\":1794740400,\"what\":{\"indicator\":\"https://verify-account.example/login\",\"ip\":\"203.0.113.10\"}}]}]}",
+    "{\"generated\":\"2026-11-15T11:03:00Z\",\"reports\":[{\"scope\":\"THREAT\",\"id\":\"threat-f-1002\",\"name\":\"invoice_2026.zip\",\"threatStatus\":\"active\",\"forensics\":[{\"type\":\"attachment\",\"display\":\"Archive containing script attachment\",\"malicious\":true,\"time\":1794740580,\"what\":{\"indicator\":\"invoice_2026.zip\",\"ip\":\"203.0.113.24\"}}]}]}",
+    "{\"generated\":\"2026-11-15T11:06:00Z\",\"reports\":[{\"scope\":\"THREAT\",\"id\":\"threat-f-1003\",\"name\":\"https://reset-m365.example/auth\",\"threatStatus\":\"active\",\"forensics\":[{\"type\":\"url\",\"display\":\"Brand impersonation form\",\"malicious\":true,\"time\":1794740760,\"what\":{\"indicator\":\"https://reset-m365.example/auth\",\"ip\":\"203.0.113.38\"}}]}]}",
+    "{\"generated\":\"2026-11-15T11:09:00Z\",\"reports\":[{\"scope\":\"THREAT\",\"id\":\"threat-f-1004\",\"name\":\"relay-node.example\",\"threatStatus\":\"active\",\"forensics\":[{\"type\":\"dns\",\"display\":\"Suspicious domain resolution\",\"malicious\":true,\"time\":1794740940,\"what\":{\"indicator\":\"relay-node.example\",\"ip\":\"203.0.113.52\"}}]}]}",
+    "{\"generated\":\"2026-11-15T11:12:00Z\",\"reports\":[{\"scope\":\"THREAT\",\"id\":\"threat-f-1005\",\"name\":\"https://share-docs.example/view\",\"threatStatus\":\"active\",\"forensics\":[{\"type\":\"url\",\"display\":\"Redirect chain to phishing page\",\"malicious\":true,\"time\":1794741120,\"what\":{\"indicator\":\"https://share-docs.example/view\",\"ip\":\"192.0.2.15\"}}]}]}",
+    "{\"generated\":\"2026-11-15T11:15:00Z\",\"reports\":[{\"scope\":\"THREAT\",\"id\":\"threat-f-1006\",\"name\":\"remittance.pdf\",\"threatStatus\":\"active\",\"forensics\":[{\"type\":\"attachment\",\"display\":\"Embedded external link\",\"malicious\":false,\"time\":1794741300,\"what\":{\"indicator\":\"remittance.pdf\",\"ip\":\"192.0.2.44\"}}]}]}",
+    "{\"generated\":\"2026-11-15T11:18:00Z\",\"reports\":[{\"scope\":\"THREAT\",\"id\":\"threat-f-1007\",\"name\":\"https://hr-portal-login.example/sso\",\"threatStatus\":\"active\",\"forensics\":[{\"type\":\"url\",\"display\":\"Lookalike corporate SSO page\",\"malicious\":true,\"time\":1794741480,\"what\":{\"indicator\":\"https://hr-portal-login.example/sso\",\"ip\":\"198.51.100.88\"}}]}]}"
+  ]
+}

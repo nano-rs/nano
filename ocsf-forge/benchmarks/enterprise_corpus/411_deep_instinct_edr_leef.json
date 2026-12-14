@@ -1,0 +1,23 @@
+{
+  "id": "deep_instinct_edr_leef",
+  "category": "gsec_leef_enterprise",
+  "vendor": "Deep Instinct EDR",
+  "description": "Google SecOps [DEEP_INSTINCT_EDR] (LEEF) — Deep Instinct EDR prevention and behavioral detection LEEF 1.0",
+  "expected_format": "leef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "LEEF:1.0|Deep Instinct|Deep Instinct|4.2|STATIC_ANALYSIS|cat=MALWARE\tdevTime=2026-11-28T14:22:01Z\tsev=9\tsrc=10.20.1.25\tidentHostName=WKSTN-DAVE04\tusrName=CORP\\dave\tfileName=update_patch.exe\tfilePath=C:\\Users\\dave\\Downloads\\update_patch.exe\tfileHash=aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889901\tact=PREVENTED\tthreatType=RANSOMWARE\tmsg=Malicious PE binary prevented by D-Brain",
+    "LEEF:1.0|Deep Instinct|Deep Instinct|4.2|SCRIPT_CONTROL|cat=POWERSHELL\tdevTime=2026-11-28T14:22:07Z\tsev=8\tsrc=10.20.8.41\tidentHostName=WKSTN-EVE05\tusrName=CORP\\eve\tfileName=powershell.exe\tfilePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\tact=BLOCKED\tthreatType=MALICIOUS_SCRIPT\tmsg=Obfuscated PowerShell download cradle blocked",
+    "LEEF:1.0|Deep Instinct|Deep Instinct|4.2|BEHAVIORAL_ANALYSIS|cat=CREDENTIAL_THEFT\tdevTime=2026-11-28T14:22:13Z\tsev=10\tsrc=10.20.2.21\tidentHostName=WKSTN-BOB02\tusrName=CORP\\bob\tfileName=procdump64.exe\tfilePath=C:\\Temp\\procdump64.exe\tact=TERMINATED\tthreatType=LSASS_DUMP\tmsg=LSASS memory read attempt terminated",
+    "LEEF:1.0|Deep Instinct|Deep Instinct|4.2|STATIC_ANALYSIS|cat=MALWARE\tdevTime=2026-11-28T14:22:19Z\tsev=7\tsrc=10.20.1.18\tidentHostName=WKSTN-CAROL03\tusrName=CORP\\carol\tfileName=invoice_q4.docm\tfilePath=C:\\Users\\carol\\Downloads\\invoice_q4.docm\tfileHash=aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889904\tact=QUARANTINED\tthreatType=MACRO_DROPPER\tmsg=Malicious Office macro document quarantined",
+    "LEEF:1.0|Deep Instinct|Deep Instinct|4.2|IN_MEMORY_PROTECTION|cat=INJECTION\tdevTime=2026-11-28T14:22:25Z\tsev=9\tsrc=10.20.3.12\tidentHostName=SRV-APP-02\tusrName=CORP\\svc_web\tfileName=w3wp.exe\tfilePath=C:\\Windows\\System32\\inetsrv\\w3wp.exe\tact=PREVENTED\tthreatType=REFLECTIVE_DLL\tmsg=Reflective DLL injection blocked in worker process",
+    "LEEF:1.0|Deep Instinct|Deep Instinct|4.2|STATIC_ANALYSIS|cat=PUP\tdevTime=2026-11-28T14:22:31Z\tsev=5\tsrc=10.20.4.12\tidentHostName=WKSTN-FRANK06\tusrName=CORP\\frank\tfileName=free_pdf_conv.exe\tfilePath=C:\\Users\\frank\\Downloads\\free_pdf_conv.exe\tfileHash=aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889906\tact=DETECTED\tthreatType=ADWARE\tmsg=Potentially unwanted installer flagged",
+    "LEEF:1.0|Deep Instinct|Deep Instinct|4.2|STATIC_ANALYSIS|cat=MALWARE\tdevTime=2026-11-28T14:22:38Z\tsev=8\tsrc=10.20.1.32\tidentHostName=WKSTN-GRACE07\tusrName=CORP\\grace\tfileName=xmrig_linux\tfilePath=/tmp/xmrig_linux\tfileHash=aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889907\tact=QUARANTINED\tthreatType=CRYPTOMINER\tmsg=ELF cryptominer binary quarantined"
+  ]
+}

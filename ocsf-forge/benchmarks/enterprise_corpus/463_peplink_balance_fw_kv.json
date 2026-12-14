@@ -1,0 +1,23 @@
+{
+  "id": "peplink_balance_fw_kv",
+  "category": "gsec_syslog_kv",
+  "vendor": "Peplink Firewall",
+  "description": "Google SecOps [PEPLINK_FW] (SYSLOG + KV) — Peplink Balance multi-WAN router firewall syslog+KV",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 peplink-bal-01 Firewall: time=\"2026-11-28T14:22:01Z\" action=\"ALLOW\" rule=\"Outbound-HTTPS\" proto=\"TCP\" src=\"10.20.1.15\" spt=\"51422\" dst=\"198.51.100.44\" dpt=\"443\" in=\"LAN\" out=\"WAN1\" len=\"60\"",
+    "<132>Nov 28 14:22:07 peplink-bal-01 Firewall: time=\"2026-11-28T14:22:07Z\" action=\"DENY\" rule=\"Default-Inbound-Deny\" proto=\"TCP\" src=\"203.0.113.77\" spt=\"49102\" dst=\"198.51.100.10\" dpt=\"22\" in=\"WAN1\" out=\"LAN\" len=\"52\"",
+    "<134>Nov 28 14:22:13 peplink-bal-01 Firewall: time=\"2026-11-28T14:22:13Z\" action=\"ALLOW\" rule=\"Outbound-DNS\" proto=\"UDP\" src=\"10.20.1.18\" spt=\"53011\" dst=\"192.0.2.53\" dpt=\"53\" in=\"LAN\" out=\"WAN2\" len=\"84\"",
+    "<132>Nov 28 14:22:19 peplink-bal-02 Firewall: time=\"2026-11-28T14:22:19Z\" action=\"DENY\" rule=\"Block-Guest-to-Corp\" proto=\"TCP\" src=\"10.20.80.44\" spt=\"54812\" dst=\"10.20.9.10\" dpt=\"3389\" in=\"VLAN80\" out=\"LAN\" len=\"60\"",
+    "<134>Nov 28 14:22:25 peplink-bal-02 Firewall: time=\"2026-11-28T14:22:25Z\" action=\"ALLOW\" rule=\"PepVPN-Tunnel\" proto=\"UDP\" src=\"10.20.10.25\" spt=\"4500\" dst=\"198.51.100.20\" dpt=\"4500\" in=\"WAN1\" out=\"SpeedFusion\" len=\"1420\"",
+    "<132>Nov 28 14:22:31 peplink-bal-01 Firewall: time=\"2026-11-28T14:22:31Z\" action=\"DENY\" rule=\"Block-Malicious-Egress\" proto=\"TCP\" src=\"10.20.8.41\" spt=\"52110\" dst=\"203.0.113.199\" dpt=\"4444\" in=\"LAN\" out=\"WAN1\" len=\"60\"",
+    "<134>Nov 28 14:22:38 peplink-bal-01 Firewall: time=\"2026-11-28T14:22:38Z\" action=\"ALLOW\" rule=\"ICMP-Health\" proto=\"ICMP\" src=\"10.20.0.40\" spt=\"0\" dst=\"198.51.100.1\" dpt=\"0\" in=\"LAN\" out=\"WAN1\" len=\"84\""
+  ]
+}

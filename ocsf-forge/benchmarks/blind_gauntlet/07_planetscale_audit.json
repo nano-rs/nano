@@ -1,0 +1,31 @@
+{
+  "id": "07_planetscale_audit",
+  "vendor": "PlanetScale",
+  "source_hint": "planetscale_blind",
+  "description": "PlanetScale Audit Log — database branch/password CRUD + org auth with actor_type and dotted audit_action.",
+  "semantic_assertions": {
+    "expected_classes": [6003],
+    "forbidden_values": {
+      "cloud.provider": ["GCP", "Unknown"],
+      "api.operation": ["User", "ServiceToken"]
+    },
+    "expected_activities": [
+      {"raw_contains": "branch.created", "activity_id": 1},
+      {"raw_contains": "branch.deleted", "activity_id": 4},
+      {"raw_contains": "password.created", "activity_id": 1},
+      {"raw_contains": "deploy_request.updated", "activity_id": 3}
+    ],
+    "zero_warnings": ["FAB-001", "SEM004"],
+    "min_coverage_offline": 0.60,
+    "min_coverage_live": 0.70,
+    "max_live_latency_secs": 120
+  },
+  "samples": [
+    "{\"id\":\"ps_01\",\"created_at\":\"2026-11-30T20:50:01Z\",\"audit_action\":\"branch.created\",\"actor_id\":\"usr_ps_1\",\"actor_type\":\"User\",\"actor_display_name\":\"alice@acme.example\",\"organization\":{\"id\":\"org_ps_prod\",\"name\":\"acme\"},\"database\":{\"id\":\"db_core\",\"name\":\"core-prod\"},\"remote_ip\":\"203.0.113.71\",\"user_agent\":\"pscale-cli/0.215\",\"action_description\":\"Created branch add-idx-events\"}",
+    "{\"id\":\"ps_02\",\"created_at\":\"2026-11-30T20:50:02Z\",\"audit_action\":\"password.created\",\"actor_id\":\"st_ps_2\",\"actor_type\":\"ServiceToken\",\"actor_display_name\":\"ci-migrator\",\"organization\":{\"id\":\"org_ps_prod\",\"name\":\"acme\"},\"database\":{\"id\":\"db_core\",\"name\":\"core-prod\"},\"remote_ip\":\"198.51.100.72\",\"user_agent\":\"terraform-provider-planetscale/0.12\",\"action_description\":\"Created read-write branch password\"}",
+    "{\"id\":\"ps_03\",\"created_at\":\"2026-11-30T20:50:03Z\",\"audit_action\":\"deploy_request.updated\",\"actor_id\":\"usr_ps_1\",\"actor_type\":\"User\",\"actor_display_name\":\"alice@acme.example\",\"organization\":{\"id\":\"org_ps_prod\",\"name\":\"acme\"},\"database\":{\"id\":\"db_core\",\"name\":\"core-prod\"},\"remote_ip\":\"203.0.113.71\",\"user_agent\":\"Mozilla/5.0\",\"action_description\":\"Approved deploy request #412\"}",
+    "{\"id\":\"ps_04\",\"created_at\":\"2026-11-30T20:50:04Z\",\"audit_action\":\"branch.deleted\",\"actor_id\":\"usr_ps_3\",\"actor_type\":\"User\",\"actor_display_name\":\"bob@acme.example\",\"organization\":{\"id\":\"org_ps_prod\",\"name\":\"acme\"},\"database\":{\"id\":\"db_core\",\"name\":\"core-prod\"},\"remote_ip\":\"192.0.2.73\",\"user_agent\":\"pscale-cli/0.215\",\"action_description\":\"Deleted merged branch add-idx-events\"}",
+    "{\"id\":\"ps_05\",\"created_at\":\"2026-11-30T20:50:05Z\",\"audit_action\":\"password.revoked\",\"actor_id\":\"usr_ps_3\",\"actor_type\":\"User\",\"actor_display_name\":\"bob@acme.example\",\"organization\":{\"id\":\"org_ps_prod\",\"name\":\"acme\"},\"database\":{\"id\":\"db_core\",\"name\":\"core-prod\"},\"remote_ip\":\"192.0.2.73\",\"user_agent\":\"Mozilla/5.0\",\"action_description\":\"Revoked expired branch password\"}",
+    "{\"id\":\"ps_06\",\"created_at\":\"2026-11-30T20:50:06Z\",\"audit_action\":\"backup.read\",\"actor_id\":\"st_ps_2\",\"actor_type\":\"ServiceToken\",\"actor_display_name\":\"ci-migrator\",\"organization\":{\"id\":\"org_ps_prod\",\"name\":\"acme\"},\"database\":{\"id\":\"db_core\",\"name\":\"core-prod\"},\"remote_ip\":\"198.51.100.72\",\"user_agent\":\"pscale-cli/0.215\",\"action_description\":\"Listed automated nightly backups\"}"
+  ]
+}

@@ -12,7 +12,10 @@ use tracing::error;
 use super::types::{
     BulkPrevalenceRequest, BulkPrevalenceResponse, PrevalenceQuery, PrevalenceResponse,
 };
-use super::{MAX_BULK_ARTIFACTS, effective_artifact_scope, parse_time_window};
+use super::{
+    MAX_BULK_ARTIFACTS, effective_artifact_scope, parse_time_window,
+    redact_prevalence_data_for_tenant, redact_prevalence_data_list_for_tenant,
+};
 use crate::middleware::{AuthContext, check_permission};
 use crate::state::AppState;
 use nanosiem_core::auth::permissions;
@@ -51,6 +54,39 @@ pub async fn get_hash_prevalence(
         )
     })?;
 
+    let time_window = parse_time_window(params.window.as_deref());
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = nanosiem_core::prevalence::PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        if !config.enable_hash_tracking {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Prevalence tracking is disabled for hash".to_string(),
+            ));
+        }
+        let viewer_scope = auth.effective_viewer_scope();
+        return match nano
+            .prevalence_lookup_hash(hash, time_window, config.rarity_threshold, &viewer_scope)
+            .await
+        {
+            Ok((mut data, product_state)) => {
+                redact_prevalence_data_for_tenant(&mut data, caller_tenant.as_deref()).await;
+                Ok(Json(PrevalenceResponse {
+                    data,
+                    product_state: Some(product_state),
+                }))
+            }
+            Err(e) => {
+                error!("Failed to get hash prevalence (nano-ocsf): {}", e);
+                Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            }
+        };
+    }
+
     let dual_pool = state.dual_pool();
 
     // Create service with database config for hot-reload support (Requirement 8.5)
@@ -61,7 +97,6 @@ pub async fn get_hash_prevalence(
     )
     .await;
 
-    let time_window = parse_time_window(params.window.as_deref());
     let scope = effective_artifact_scope(&auth);
 
     match prevalence_service
@@ -75,7 +110,10 @@ pub async fn get_hash_prevalence(
                 .coverage_report(time_window, CoverageSource::Live, &scope)
                 .await;
             report.apply(&mut data);
-            let product_state = report.kind(ArtifactKind::of(data.artifact_type)).clone();
+            let product_state = report
+                .kind(ArtifactKind::try_of(data.artifact_type).unwrap_or(ArtifactKind::Hash))
+                .clone();
+            redact_prevalence_data_for_tenant(&mut data, caller_tenant.as_deref()).await;
             Ok(Json(PrevalenceResponse {
                 data,
                 product_state: Some(product_state),
@@ -121,6 +159,39 @@ pub async fn get_domain_prevalence(
         )
     })?;
 
+    let time_window = parse_time_window(params.window.as_deref());
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = nanosiem_core::prevalence::PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        if !config.enable_domain_tracking {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Prevalence tracking is disabled for domain".to_string(),
+            ));
+        }
+        let viewer_scope = auth.effective_viewer_scope();
+        return match nano
+            .prevalence_lookup_domain(domain, time_window, config.rarity_threshold, &viewer_scope)
+            .await
+        {
+            Ok((mut data, product_state)) => {
+                redact_prevalence_data_for_tenant(&mut data, caller_tenant.as_deref()).await;
+                Ok(Json(PrevalenceResponse {
+                    data,
+                    product_state: Some(product_state),
+                }))
+            }
+            Err(e) => {
+                error!("Failed to get domain prevalence (nano-ocsf): {}", e);
+                Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            }
+        };
+    }
+
     let dual_pool = state.dual_pool();
 
     // Create service with database config for hot-reload support (Requirement 8.5)
@@ -131,7 +202,6 @@ pub async fn get_domain_prevalence(
     )
     .await;
 
-    let time_window = parse_time_window(params.window.as_deref());
     let scope = effective_artifact_scope(&auth);
 
     match prevalence_service
@@ -145,7 +215,10 @@ pub async fn get_domain_prevalence(
                 .coverage_report(time_window, CoverageSource::Live, &scope)
                 .await;
             report.apply(&mut data);
-            let product_state = report.kind(ArtifactKind::of(data.artifact_type)).clone();
+            let product_state = report
+                .kind(ArtifactKind::try_of(data.artifact_type).unwrap_or(ArtifactKind::Domain))
+                .clone();
+            redact_prevalence_data_for_tenant(&mut data, caller_tenant.as_deref()).await;
             Ok(Json(PrevalenceResponse {
                 data,
                 product_state: Some(product_state),
@@ -203,6 +276,56 @@ pub async fn get_bulk_prevalence(
         ));
     }
 
+    let time_window = parse_time_window(request.window.as_deref());
+    let caller_tenant = auth.explicit_tenant_id();
+
+    if let Some(nano) = state.nano_ocsf.as_ref().map(|n| n.for_tenant(caller_tenant.clone())) {
+        let config = nanosiem_core::prevalence::PrevalenceSettings::new(state.pool.clone())
+            .get_config()
+            .await
+            .unwrap_or_default();
+        let enabled_artifacts: Vec<String> = request
+            .artifacts
+            .into_iter()
+            .filter(|a| {
+                let kind = nanosiem_core::prevalence::ArtifactType::detect(a);
+                if kind.is_any_ip() {
+                    config.enable_ip_tracking
+                } else if kind.is_any_domain() {
+                    config.enable_domain_tracking
+                } else if kind.is_process() {
+                    true
+                } else {
+                    config.enable_hash_tracking
+                }
+            })
+            .collect();
+        let viewer_scope = auth.effective_viewer_scope();
+        return match nano
+            .prevalence_lookup_bulk(
+                enabled_artifacts,
+                time_window,
+                config.rarity_threshold,
+                &viewer_scope,
+            )
+            .await
+        {
+            Ok((mut data, product_state)) => {
+                redact_prevalence_data_list_for_tenant(&mut data, caller_tenant.as_deref()).await;
+                let total = data.len();
+                Ok(Json(BulkPrevalenceResponse {
+                    data,
+                    total,
+                    product_state: Some(product_state),
+                }))
+            }
+            Err(e) => {
+                error!("Failed to get bulk prevalence (nano-ocsf): {}", e);
+                Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            }
+        };
+    }
+
     let dual_pool = state.dual_pool();
 
     // Create service with database config for hot-reload support (Requirement 8.5)
@@ -213,7 +336,6 @@ pub async fn get_bulk_prevalence(
     )
     .await;
 
-    let time_window = parse_time_window(request.window.as_deref());
     let scope = effective_artifact_scope(&auth);
 
     match prevalence_service
@@ -225,14 +347,17 @@ pub async fn get_bulk_prevalence(
             let report = prevalence_service
                 .coverage_report(time_window, CoverageSource::Live, &scope)
                 .await;
-            let mut kinds: Vec<ArtifactKind> =
-                data.iter().map(|row| ArtifactKind::of(row.artifact_type)).collect();
+            let mut kinds: Vec<ArtifactKind> = data
+                .iter()
+                .filter_map(|row| ArtifactKind::try_of(row.artifact_type))
+                .collect();
             kinds.sort();
             kinds.dedup();
             for row in &mut data {
                 report.apply(row);
             }
             let product_state = report.combined(&kinds);
+            redact_prevalence_data_list_for_tenant(&mut data, caller_tenant.as_deref()).await;
             let total = data.len();
             Ok(Json(BulkPrevalenceResponse {
                 data,

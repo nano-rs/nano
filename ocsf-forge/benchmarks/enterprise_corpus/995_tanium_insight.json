@@ -1,0 +1,25 @@
+{
+  "id": "tanium_insight",
+  "category": "gsec_w8_tanium_os",
+  "vendor": "Tanium Insight",
+  "description": "Google SecOps [TANIUM_INSIGHT] (SYSLOG + KV) — Tanium Insight syslog key-value sensor alerts for suspicious processes and listeners",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004,
+    1007
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 17 19:05:08 tanium-srv01.corp.internal TaniumInsight: timestamp=\"2026-11-17T19:05:08Z\" event_type=\"SensorAlert\" computer_name=\"WKS-FIN-033.corp.internal\" ip_address=\"10.24.3.33\" user_name=\"CORP\\m.garcia\" sensor_name=\"Suspicious Listening Ports\" severity=\"High\" process_name=\"ncat.exe\" port=\"4444\" protocol=\"TCP\" sha256=\"862f76bdf73a4ce650c0b39deeb2b49b21f2df57914845f676769c698805cb03\" detail=\"Unapproved listener detected on TCP port 4444\"",
+    "<134>Nov 17 19:13:22 tanium-srv01.corp.internal TaniumInsight: timestamp=\"2026-11-17T19:13:22Z\" event_type=\"SensorAlert\" computer_name=\"SRV-IIS-02.corp.internal\" ip_address=\"10.30.2.12\" user_name=\"IIS APPPOOL\\Portal\" sensor_name=\"Webserver Unexpected Child Process\" severity=\"Critical\" process_name=\"powershell.exe\" port=\"0\" protocol=\"LOCAL\" sha256=\"dc454b6d8122c12d3e8370a96f8874100be440ac3be2d8a31544918624727968\" detail=\"w3wp.exe spawned hidden PowerShell interpreter\"",
+    "<134>Nov 17 19:21:49 tanium-srv01.corp.internal TaniumInsight: timestamp=\"2026-11-17T19:21:49Z\" event_type=\"SensorAlert\" computer_name=\"WKS-ENG-061.corp.internal\" ip_address=\"10.20.6.61\" user_name=\"CORP\\l.chen\" sensor_name=\"Unsigned Startup Binary\" severity=\"Medium\" process_name=\"sync_agent.exe\" port=\"0\" protocol=\"LOCAL\" sha256=\"19115594252c6f1f5236a8352a2d84d6da11bd0648b82e9f3f1f1f6e1463d985\" detail=\"Unsigned executable registered in HKCU Run key\"",
+    "<134>Nov 17 19:30:11 tanium-srv01.corp.internal TaniumInsight: timestamp=\"2026-11-17T19:30:11Z\" event_type=\"SensorAlert\" computer_name=\"SRV-FILE-04.corp.internal\" ip_address=\"10.40.4.14\" user_name=\"NT AUTHORITY\\SYSTEM\" sensor_name=\"High Rate File Rename Activity\" severity=\"Critical\" process_name=\"enc_svc.exe\" port=\"0\" protocol=\"LOCAL\" sha256=\"0dc70d4dcee89c75c0ca9e8d2311a5b96bc37817da6b17e7b88bd042a4c0f1d8\" detail=\"Anomalous bulk file modification rate exceeding 500 files/sec\"",
+    "<134>Nov 17 19:38:38 tanium-srv01.corp.internal TaniumInsight: timestamp=\"2026-11-17T19:38:38Z\" event_type=\"SensorAlert\" computer_name=\"WKS-IT-019.corp.internal\" ip_address=\"10.10.1.19\" user_name=\"CORP\\d.brooks\" sensor_name=\"Suspicious Outbound SSH Tunnel\" severity=\"High\" process_name=\"plink.exe\" port=\"22\" protocol=\"TCP\" sha256=\"3a467d6f9649e3373224a8dcdbada41d1938e6172c631a3d3bdc51b2365cd649\" detail=\"PuTTY Link reverse tunnel established to 198.51.100.141\"",
+    "<134>Nov 17 19:47:02 tanium-srv01.corp.internal TaniumInsight: timestamp=\"2026-11-17T19:47:02Z\" event_type=\"SensorAlert\" computer_name=\"prod-api-05.corp.internal\" ip_address=\"10.31.5.15\" user_name=\"www-data\" sensor_name=\"Deleted Binary Running in Memory\" severity=\"High\" process_name=\"/tmp/xmr_worker\" port=\"3333\" protocol=\"TCP\" sha256=\"d9bf13051bcc75c00d1a6726748edb5bc3bf91d98931ec69b8d178f0dc7db5a6\" detail=\"Process executing from unlinked /tmp binary\"",
+    "<134>Nov 17 19:55:29 tanium-srv01.corp.internal TaniumInsight: timestamp=\"2026-11-17T19:55:29Z\" event_type=\"SensorAlert\" computer_name=\"DC01.corp.internal\" ip_address=\"10.10.1.10\" user_name=\"CORP\\adm_temp\" sensor_name=\"Suspicious LSASS Open Handle\" severity=\"Critical\" process_name=\"procdump.exe\" port=\"0\" protocol=\"LOCAL\" sha256=\"bf2f6408d0e286b2028f8e214faa513d9dd3181d7b71197b368f24cae5aa0621\" detail=\"Non-system binary requested PROCESS_VM_READ on lsass.exe\""
+  ]
+}

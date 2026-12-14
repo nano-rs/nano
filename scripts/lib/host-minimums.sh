@@ -67,6 +67,7 @@ NANO_HOST_MIN_SMALL_ROLE_DISK_GB=20
 NANO_HOST_MIN_IMAGE_DISK_GB=20
 # Single-node / all-in-one roles when install.sh runs without --role.
 NANO_HOST_SINGLE_NODE_ROLES=app,ingest,clickhouse,postgres
+NANO_HOST_NANOSTORE_SINGLE_NODE_ROLES=app,nanostore,postgres
 
 # GiB with one decimal ("9.6") from a MiB count.
 nano_host_min_gb_from_mib() {
@@ -206,6 +207,11 @@ nano_host_min_requirements() {
         HM_RAM_GB=$NANO_HOST_MIN_RAM_GB
         HM_DISK_GB=$NANO_HOST_MIN_DISK_GB
         (( others )) && HM_ENRICHMENT=1
+    elif nano_host_min_has_role "$roles" nanostore; then
+        # Single-node nano/spool: no ClickHouse 6 GiB dictionary / Vector 16 GiB reserve.
+        HM_RAM_MIB=$NANO_HOST_MIN_RAM_MIB
+        HM_RAM_GB=$NANO_HOST_MIN_RAM_GB
+        HM_DISK_GB=$NANO_HOST_MIN_SMALL_ROLE_DISK_GB
     elif nano_host_min_has_role "$roles" app \
         && { nano_host_min_has_role "$roles" ingest || nano_host_min_has_role "$roles" tenzir; }; then
         # The app share alone must fund nano-api (1 GiB on enterprise) beside
@@ -224,6 +230,8 @@ nano_host_min_requirements() {
     fi
     if [[ "$roles" == "$NANO_HOST_SINGLE_NODE_ROLES" ]]; then
         HM_HOST="a single-node install"
+    elif [[ "$roles" == "$NANO_HOST_NANOSTORE_SINGLE_NODE_ROLES" ]]; then
+        HM_HOST="a single-node nano/spool install"
     elif [[ "$roles" == "$NANO_HOST_SINGLE_NODE_ROLES,tenzir" ]]; then
         HM_HOST="a single-node install with the bundled Tenzir node"
     else
@@ -313,7 +321,11 @@ nano_host_min_evaluate() {
 
     need_mib=$(( HM_DISK_GB * 1024 ))
     if [[ -z "$docker_root" ]]; then
-        HM_NOTES+=("Could not ask Docker where it keeps its data; skipped the ${HM_DISK_GB} GB free-disk minimum (resource sizing still checks Vector's disk).")
+        if nano_host_min_has_role "$roles" nanostore; then
+            HM_NOTES+=("Could not ask Docker where it keeps its data; skipped the ${HM_DISK_GB} GB free-disk minimum.")
+        else
+            HM_NOTES+=("Could not ask Docker where it keeps its data; skipped the ${HM_DISK_GB} GB free-disk minimum (resource sizing still checks Vector's disk).")
+        fi
     else
         free_kib=$(nano_host_min_free_kib "$docker_root" || true)
         if [[ -z "$free_kib" ]]; then
@@ -353,23 +365,36 @@ nano_host_min_evaluate() {
 # install directory. Refuses an undersized fresh install; warns on an existing
 # install, in prepare-only mode, or with NANO_SKIP_HOST_MINIMUMS=1.
 nano_host_minimums_gate() {
-    local roles="${1:-}" dir="$2" docker_root="" problem note mode=refuse profile
+    local roles="${1:-}" dir="$2" docker_root="" problem note mode=refuse profile engine=""
     if [[ -z "$roles" ]]; then
-        roles=$NANO_HOST_SINGLE_NODE_ROLES
-        # The bundled Tenzir node runs on the ocsf+tenzir single node.
-        profile="${NANO_SCHEMA_PROFILE:-}"
-        if [[ -z "$profile" && -f "$dir/.env" ]]; then
-            profile=$(awk -F= '
+        engine="${STORAGE_ENGINE:-${NANO_STORAGE_ENGINE:-}}"
+        if [[ -z "$engine" && -f "$dir/.env" ]]; then
+            engine=$(awk -F= '
                 { sub(/\r$/, "") }
-                $1 == "NANO_SCHEMA_PROFILE" { value = substr($0, 21) }
-                END { gsub(/["\047 \t]/, "", value); print value }
+                $1 == "NANO_STORAGE_ENGINE" { value = substr($0, 21) }
+                END { gsub(/["\047 \t]/, "", value); print tolower(value) }
             ' "$dir/.env")
         fi
-        [[ "$profile" == ocsf+tenzir ]] && roles="$roles,tenzir"
-        # An installed ocsf+tenzir node records ocsf plus the tenzir profile.
-        if [[ "$roles" != *,tenzir && -f "$dir/.env" ]] \
-            && grep -qE '^COMPOSE_PROFILES=.*tenzir' "$dir/.env"; then
-            roles="$roles,tenzir"
+        engine=$(printf '%s' "$engine" | tr '[:upper:]' '[:lower:]')
+        if [[ "$engine" == "nanostore" || "$engine" == "spool" ]]; then
+            roles=$NANO_HOST_NANOSTORE_SINGLE_NODE_ROLES
+        else
+            roles=$NANO_HOST_SINGLE_NODE_ROLES
+            # The bundled Tenzir node runs on the ocsf+tenzir single node.
+            profile="${NANO_SCHEMA_PROFILE:-}"
+            if [[ -z "$profile" && -f "$dir/.env" ]]; then
+                profile=$(awk -F= '
+                    { sub(/\r$/, "") }
+                    $1 == "NANO_SCHEMA_PROFILE" { value = substr($0, 21) }
+                    END { gsub(/["\047 \t]/, "", value); print value }
+                ' "$dir/.env")
+            fi
+            [[ "$profile" == ocsf+tenzir ]] && roles="$roles,tenzir"
+            # An installed ocsf+tenzir node records ocsf plus the tenzir profile.
+            if [[ "$roles" != *,tenzir && -f "$dir/.env" ]] \
+                && grep -qE '^COMPOSE_PROFILES=.*tenzir' "$dir/.env"; then
+                roles="$roles,tenzir"
+            fi
         fi
     fi
     # shellcheck disable=SC2034 # read by install.sh (the post-prompt Tenzir check)
@@ -451,9 +476,10 @@ nano_host_min_refusal_hints() {
 # Warns when a single-host install is smaller than the docs recommend for its
 # planned volume (GB/day; 0 = not declared). Never refuses.
 nano_host_minimums_recommend() {
-    local gb="${1:-0}" roles="${2:-}" rec cpu mem want_cpu want_gb label
+    local gb="${1:-0}" roles="${2:-}" rec cpu mem want_cpu want_gb label engine_label="ClickHouse"
     [[ "$gb" =~ ^[0-9]+$ ]] || return 0
-    [[ -z "$roles" || "$roles" == "$NANO_HOST_SINGLE_NODE_ROLES" ]] || return 0
+    [[ -z "$roles" || "$roles" == "$NANO_HOST_SINGLE_NODE_ROLES" || "$roles" == "$NANO_HOST_NANOSTORE_SINGLE_NODE_ROLES" ]] || return 0
+    nano_host_min_has_role "$roles" nanostore && engine_label="nano/spool"
     rec=$(nano_host_min_recommended "$gb")
     [[ -n "$rec" ]] || return 0
     read -r want_cpu want_gb label <<<"$rec"
@@ -463,9 +489,9 @@ nano_host_minimums_recommend() {
     # Same slack as the floors: a nominal N GB host reports about 94 % of it.
     if (( cpu < want_cpu || mem < want_gb * 1024 * 15 / 16 )); then
         if (( gb > 100 )); then
-            warn "At ${gb} GB/day plan at least ${want_cpu} vCPU / ${want_gb} GB RAM on one host, and from about 1 TB/day a role-split or Kubernetes install; this host has ${cpu} vCPU / $(nano_host_min_gb_from_mib "$mem") GB. nano will install; watch ClickHouse CPU and memory in SIEM Health."
+            warn "At ${gb} GB/day plan at least ${want_cpu} vCPU / ${want_gb} GB RAM on one host, and from about 1 TB/day a role-split or Kubernetes install; this host has ${cpu} vCPU / $(nano_host_min_gb_from_mib "$mem") GB. nano will install; watch ${engine_label} CPU and memory in SIEM Health."
         else
-            warn "For ${label} the docs recommend ${want_cpu} vCPU / ${want_gb} GB RAM; this host has ${cpu} vCPU / $(nano_host_min_gb_from_mib "$mem") GB (planned ${gb} GB/day). nano will install; watch ClickHouse CPU and memory in SIEM Health and grow the host if it falls behind."
+            warn "For ${label} the docs recommend ${want_cpu} vCPU / ${want_gb} GB RAM; this host has ${cpu} vCPU / $(nano_host_min_gb_from_mib "$mem") GB (planned ${gb} GB/day). nano will install; watch ${engine_label} CPU and memory in SIEM Health and grow the host if it falls behind."
         fi
     fi
 }

@@ -1,0 +1,23 @@
+{
+  "id": "bigswitch_bcf",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Big Switch BigCloudFabric",
+  "description": "Google SecOps [BIGSWITCH_BCF] (SYSLOG) — Big Switch BigCloudFabric switch fabric and controller syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4001,
+    5002
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 11:35:01 bcf-ctrl01.corp.internal bcf-audit[2201]: 2026-11-15T11:35:01Z tenant=prod-web segment=vlan-200 switch=leaf-sw-01 port=ethernet1/12 action=LINK_UP src_ip=10.40.0.5 user=netadmin msg=\"Interface ethernet1/12 changed state to up\"",
+    "<134>Nov 15 11:35:29 bcf-ctrl01.corp.internal bcf-audit[2201]: 2026-11-15T11:35:29Z tenant=prod-db segment=vlan-201 switch=leaf-sw-02 port=ethernet1/18 action=LINK_DOWN src_ip=10.40.0.6 user=system msg=\"Interface ethernet1/18 carrier lost\"",
+    "<134>Nov 15 11:36:14 bcf-ctrl01.corp.internal bcf-audit[2201]: 2026-11-15T11:36:14Z tenant=corp-dmz segment=vlan-300 switch=spine-sw-01 port=ethernet1/1 action=CONFIG_CHANGE src_ip=10.40.0.2 user=netadmin msg=\"Updated ACL policy dmz-ingress-v4\"",
+    "<134>Nov 15 11:36:48 bcf-ctrl01.corp.internal bcf-audit[2201]: 2026-11-15T11:36:48Z tenant=prod-web segment=vlan-200 switch=leaf-sw-01 port=ethernet1/14 action=ENDPOINT_LEARNED src_ip=10.40.2.19 user=system msg=\"Learned MAC 00:50:56:aa:11:14 on segment vlan-200\"",
+    "<134>Nov 15 11:37:22 bcf-ctrl01.corp.internal bcf-audit[2201]: 2026-11-15T11:37:22Z tenant=prod-app segment=vlan-205 switch=leaf-sw-03 port=ethernet1/8 action=BGP_PEER_UP src_ip=10.40.0.7 user=system msg=\"BGP neighbor 10.40.0.254 established\"",
+    "<134>Nov 15 11:38:08 bcf-ctrl01.corp.internal bcf-audit[2201]: 2026-11-15T11:38:08Z tenant=mgmt segment=vlan-10 switch=bcf-ctrl01 port=mgmt0 action=LOGIN_SUCCESS src_ip=10.10.2.30 user=netops msg=\"REST API session authenticated\"",
+    "<134>Nov 15 11:38:45 bcf-ctrl01.corp.internal bcf-audit[2201]: 2026-11-15T11:38:45Z tenant=corp-dmz segment=vlan-300 switch=leaf-sw-04 port=ethernet1/24 action=ACL_DENY src_ip=198.51.100.88 user=system msg=\"Dropped unauthorized TCP/22 flow to 10.40.30.10\""
+  ]
+}

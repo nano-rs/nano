@@ -1,0 +1,25 @@
+{
+  "id": "aws_vpc_flow_v2_v5",
+  "category": "cat4_web_cloud_tabular",
+  "vendor": "AWS VPC Flow Logs",
+  "description": "Space-delimited AWS VPC Flow Logs mixing v2 default (14 cols), v5 extended (21 cols with vpc/subnet/instance/tcp-flags/flow-direction), and NODATA/SKIPDATA sentinel rows.",
+  "expected_format": "unstructured_text",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip",
+    "dst_endpoint.ip"
+  ],
+  "samples": [
+    "2 000011112222 eni-00112233445566778 10.20.1.15 198.51.100.42 54120 443 6 24 14820 1764250000 1764250060 ACCEPT OK",
+    "2 000011112222 eni-00112233445566778 203.0.113.99 10.20.1.15 48912 22 6 3 180 1764250010 1764250070 REJECT OK",
+    "2 000011112222 eni-00112233445566778 10.20.1.22 192.0.2.53 53410 53 17 2 244 1764250020 1764250080 ACCEPT OK",
+    "2 000011112222 eni-00112233445566778 - - - - - - - 1764250030 1764250090 - NODATA",
+    "2 000011112222 eni-00112233445566778 - - - - - - - 1764250040 1764250100 - SKIPDATA",
+    "5 000011112222 eni-00112233445566779 10.20.2.40 198.51.100.80 55100 443 6 18 9600 1764250050 1764250110 ACCEPT OK vpc-00112233 subnet-00112233 i-001122334455 18 IPv4 egress",
+    "5 000011112222 eni-00112233445566779 203.0.113.55 10.20.2.40 44120 3389 6 4 240 1764250060 1764250120 REJECT OK vpc-00112233 subnet-00112233 i-001122334455 2 IPv4 ingress",
+    "5 000011112222 eni-00112233445566779 10.20.2.41 198.51.100.12 56001 8443 6 40 32100 1764250070 1764250130 ACCEPT OK vpc-00112233 subnet-00112233 i-001122334456 26 IPv4 egress"
+  ]
+}

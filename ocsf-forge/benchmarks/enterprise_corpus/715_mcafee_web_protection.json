@@ -1,0 +1,23 @@
+{
+  "id": "mcafee_web_protection",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "McAfee Web Protection",
+  "description": "Google SecOps [MCAFEE_WEB_PROTECTION] (JSON) — McAfee Web Protection cloud web filtering JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_time\": \"2026-11-15T18:15:01Z\", \"user_name\": \"schoi@corp.example\", \"client_ip\": \"10.14.9.14\", \"server_ip\": \"198.51.100.64\", \"url\": \"https://cdn.updates.example/pkg.tar.gz\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"ALLOW\", \"category\": \"Software Downloads\", \"malware_scanned\": true, \"bytes_from_client\": 480, \"bytes_to_client\": 1048576}",
+    "{\"event_time\": \"2026-11-15T18:15:29Z\", \"user_name\": \"rjohnson@corp.example\", \"client_ip\": \"10.14.3.19\", \"server_ip\": \"198.51.100.91\", \"url\": \"https://fake-login.bad.example/auth\", \"http_method\": \"POST\", \"http_status\": 403, \"action\": \"BLOCK\", \"category\": \"Phishing\", \"malware_scanned\": true, \"bytes_from_client\": 620, \"bytes_to_client\": 0}",
+    "{\"event_time\": \"2026-11-15T18:16:14Z\", \"user_name\": \"alvarez@corp.example\", \"client_ip\": \"10.14.2.50\", \"server_ip\": \"198.51.100.40\", \"url\": \"https://portal.erp.example/invoices\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"ALLOW\", \"category\": \"Finance\", \"malware_scanned\": false, \"bytes_from_client\": 1024, \"bytes_to_client\": 48200}",
+    "{\"event_time\": \"2026-11-15T18:16:48Z\", \"user_name\": \"mchen@corp.example\", \"client_ip\": \"10.14.4.18\", \"server_ip\": \"192.0.2.144\", \"url\": \"http://stage.malware.example/shell.sh\", \"http_method\": \"GET\", \"http_status\": 403, \"action\": \"BLOCK\", \"category\": \"Malware\", \"malware_scanned\": true, \"bytes_from_client\": 340, \"bytes_to_client\": 0}",
+    "{\"event_time\": \"2026-11-15T18:17:22Z\", \"user_name\": \"kpatel@corp.example\", \"client_ip\": \"10.14.6.31\", \"server_ip\": \"198.51.100.32\", \"url\": \"https://api.vendor.example/v1/status\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"ALLOW\", \"category\": \"Technology\", \"malware_scanned\": false, \"bytes_from_client\": 512, \"bytes_to_client\": 2410}",
+    "{\"event_time\": \"2026-11-15T18:18:08Z\", \"user_name\": \"lpatel@corp.example\", \"client_ip\": \"10.14.8.22\", \"server_ip\": \"203.0.113.88\", \"url\": \"https://gambling.bad.example/home\", \"http_method\": \"GET\", \"http_status\": 403, \"action\": \"BLOCK\", \"category\": \"Gambling\", \"malware_scanned\": false, \"bytes_from_client\": 480, \"bytes_to_client\": 0}",
+    "{\"event_time\": \"2026-11-15T18:18:45Z\", \"user_name\": \"ekim@corp.example\", \"client_ip\": \"10.14.7.12\", \"server_ip\": \"198.51.100.70\", \"url\": \"https://docs.cloud.example/getting-started\", \"http_method\": \"GET\", \"http_status\": 200, \"action\": \"ALLOW\", \"category\": \"Business\", \"malware_scanned\": false, \"bytes_from_client\": 840, \"bytes_to_client\": 18940}"
+  ]
+}

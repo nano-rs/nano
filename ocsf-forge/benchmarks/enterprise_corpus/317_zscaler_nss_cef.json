@@ -1,0 +1,22 @@
+{
+  "id": "zscaler_nss_cef",
+  "category": "proxies_swg_waf",
+  "vendor": "Zscaler Nss CEF",
+  "description": "Enterprise proxies swg waf telemetry (CEF) for Zscaler Nss CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 zscaler-nss-01 CEF:0|Zscaler|NSSWeblog|5.0|Allowed|Allowed|3|act=Allowed app=HTTPS dhost=api.example.com dst=198.51.100.44 dpt=443 src=10.20.1.15 suser=alice@corp.example.com in=4821 out=512 request=https://api.example.com/v1/users?active=true requestMethod=GET requestClientApplication=Mozilla/5.0 cat=Business reason=Allowed outcome=200 rt=Nov 28 2026 14:22:01",
+    "<132>Nov 28 14:22:05 zscaler-nss-01 CEF:0|Zscaler|NSSWeblog|5.0|Blocked|Blocked|8|act=Blocked app=HTTPS dhost=malware.example.net dst=203.0.113.88 dpt=443 src=10.20.1.16 suser=bob@corp.example.com in=0 out=310 request=https://malware.example.net/dropper.exe requestMethod=GET requestClientApplication=curl/8.7.1 cat=Malware reason=Security Policy outcome=403 rt=Nov 28 2026 14:22:05",
+    "<134>Nov 28 14:22:10 zscaler-nss-01 CEF:0|Zscaler|NSSWeblog|5.0|Allowed|Allowed|2|act=Allowed app=HTTPS dhost=portal.example.com dst=198.51.100.12 dpt=443 src=10.20.1.18 suser=charlie@corp.example.com in=18420 out=1024 request=https://portal.example.com/api/upload requestMethod=POST requestClientApplication=Mozilla/5.0 cat=Information Technology reason=Allowed outcome=201 rt=Nov 28 2026 14:22:10",
+    "<132>Nov 28 14:22:15 zscaler-nss-02 CEF:0|Zscaler|NSSWeblog|5.0|Blocked|Blocked|7|act=Blocked app=HTTP dhost=phish.example.org dst=192.0.2.66 dpt=80 src=10.20.2.25 suser=dave@corp.example.com in=0 out=280 request=http://phish.example.org/signin requestMethod=GET requestClientApplication=Mozilla/5.0 cat=Phishing reason=Phishing Protection outcome=403 rt=Nov 28 2026 14:22:15",
+    "<134>Nov 28 14:22:20 zscaler-nss-02 CEF:0|Zscaler|NSSWeblog|5.0|Allowed|Allowed|2|act=Allowed app=HTTPS dhost=docs.example.com dst=198.51.100.90 dpt=443 src=10.20.1.40 suser=frank@corp.example.com in=88200 out=420 request=https://docs.example.com/handbook.pdf requestMethod=GET requestClientApplication=Mozilla/5.0 cat=Business reason=Allowed outcome=200 rt=Nov 28 2026 14:22:20",
+    "<132>Nov 28 14:22:25 zscaler-nss-01 CEF:0|Zscaler|NSSWeblog|5.0|Blocked|Blocked|9|act=Blocked app=HTTP dhost=c2.example.net dst=203.0.113.199 dpt=8080 src=10.20.8.41 suser=eve@corp.example.com in=0 out=210 request=http://c2.example.net/beacon?id=42 requestMethod=POST requestClientApplication=Python-urllib/3.11 cat=Command and Control reason=ATP Block outcome=403 rt=Nov 28 2026 14:22:25"
+  ]
+}

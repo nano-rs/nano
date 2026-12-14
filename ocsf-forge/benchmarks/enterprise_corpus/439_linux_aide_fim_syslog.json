@@ -1,0 +1,23 @@
+{
+  "id": "linux_aide_fim_syslog",
+  "category": "gsec_syslog_appliances_os",
+  "vendor": "Advanced Intrusion Detection Environment",
+  "description": "Google SecOps [AIDE] (SYSLOG) — Linux AIDE file integrity check changed/added/removed syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "file.name"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 app-prod-01.corp.example.com aide[9412]: AIDE found differences between database and filesystem: changed: /etc/passwd (mtime, sha256)",
+    "<130>Nov 28 14:22:07 app-prod-01.corp.example.com aide[9412]: AIDE found differences between database and filesystem: added: /etc/ld.so.preload (size, sha256)",
+    "<132>Nov 28 14:22:13 app-prod-02.corp.example.com aide[9418]: AIDE found differences between database and filesystem: changed: /etc/ssh/sshd_config (perm, mtime, sha256)",
+    "<132>Nov 28 14:22:19 db-prod-01.corp.example.com aide[9421]: AIDE found differences between database and filesystem: removed: /var/log/audit/audit.log.1 (inode)",
+    "<130>Nov 28 14:22:25 web-prod-01.corp.example.com aide[9425]: AIDE found differences between database and filesystem: added: /var/www/html/cmd.php (size, sha256)",
+    "<132>Nov 28 14:22:31 bastion-01.corp.example.com aide[9430]: AIDE found differences between database and filesystem: changed: /usr/bin/sudo (size, mtime, sha256)",
+    "<132>Nov 28 14:22:38 app-prod-01.corp.example.com aide[9412]: AIDE found differences between database and filesystem: changed: /etc/crontab (mtime, sha256)"
+  ]
+}

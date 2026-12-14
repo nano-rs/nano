@@ -1,0 +1,22 @@
+{
+  "id": "snort_fast_syslog",
+  "category": "ids_ips_ndr",
+  "vendor": "Snort Fast Syslog",
+  "description": "Enterprise ids ips ndr telemetry (Syslog prose) for Snort Fast Syslog [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 ids-snort-01 snort[3310]: [1:402:8] PROTOCOL-ICMP Destination Unreachable Port Unreachable [Classification: Misc activity] [Priority: 3] {ICMP} 198.51.100.10 -> 203.0.113.10",
+    "<132>Nov 28 14:22:05 ids-snort-01 snort[3310]: [1:58722:3] SERVER-WEBAPP Apache Log4j JNDI LDAP injection attempt [Classification: Attempted User Privilege Gain] [Priority: 1] {TCP} 192.0.2.88:48811 -> 198.51.100.12:443",
+    "<132>Nov 28 14:22:10 ids-snort-01 snort[3310]: [1:41978:5] OS-WINDOWS Microsoft Windows SMB remote code execution attempt [Classification: Attempted Administrator Privilege Gain] [Priority: 1] {TCP} 10.20.5.33:49880 -> 10.20.9.5:445",
+    "<132>Nov 28 14:22:15 ids-snort-02 snort[3315]: [1:19559:7] INDICATOR-SCAN SSH brute force login attempt [Classification: Misc Attack] [Priority: 2] {TCP} 203.0.113.77:44100 -> 198.51.100.10:22",
+    "<132>Nov 28 14:22:20 ids-snort-02 snort[3315]: [1:33201:4] MALWARE-CNC CobaltStrike outbound beacon request [Classification: A Network Trojan was detected] [Priority: 1] {TCP} 10.20.8.41:50100 -> 203.0.113.199:8080",
+    "<132>Nov 28 14:22:25 ids-snort-01 snort[3310]: [1:25988:6] SQL-INJECTION UNION SELECT attempt [Classification: Web Application Attack] [Priority: 1] {TCP} 203.0.113.88:52110 -> 198.51.100.10:443"
+  ]
+}

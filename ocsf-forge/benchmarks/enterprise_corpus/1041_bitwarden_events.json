@@ -1,0 +1,25 @@
+{
+  "id": "bitwarden_events",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Bitwarden Events",
+  "description": "Google SecOps [BITWARDEN_EVENTS] (JSON) — Bitwarden Enterprise Public API organization event JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3005,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"object\":\"event\",\"type\":1000,\"itemId\":null,\"collectionId\":null,\"groupId\":null,\"policyId\":null,\"memberId\":null,\"actingUserId\":\"7517b30f-8da9-4749-a1f6-0365c2d167c5\",\"date\":\"2026-11-15T16:00:05.042Z\",\"device\":9,\"ipAddress\":\"192.0.2.91\",\"installationId\":\"7e35b0ff-7e18-401f-a0bc-8b3a170a64d2\",\"description\":\"User logged in via Web Vault\"}",
+    "{\"object\":\"event\",\"type\":1100,\"itemId\":\"1ce11923-97e2-4c2f-afad-3d914c9d879d\",\"collectionId\":null,\"groupId\":null,\"policyId\":null,\"memberId\":null,\"actingUserId\":\"21209b72-9a04-43b1-a421-b2a384a7d22b\",\"date\":\"2026-11-16T16:12:18.179Z\",\"device\":14,\"ipAddress\":\"192.0.2.104\",\"installationId\":\"7e35b0ff-7e18-401f-a0bc-8b3a170a64d2\",\"description\":\"Created vault item\"}",
+    "{\"object\":\"event\",\"type\":1107,\"itemId\":\"e489923e-06a8-481d-aa62-dfaf94d4e321\",\"collectionId\":null,\"groupId\":null,\"policyId\":null,\"memberId\":null,\"actingUserId\":\"bedd3444-4dd5-434a-ae4b-6219d5d45fab\",\"date\":\"2026-11-17T16:24:31.316Z\",\"device\":1,\"ipAddress\":\"192.0.2.118\",\"installationId\":\"7e35b0ff-7e18-401f-a0bc-8b3a170a64d2\",\"description\":\"Viewed password for item\"}",
+    "{\"object\":\"event\",\"type\":1300,\"itemId\":null,\"collectionId\":\"568f3eca-9d35-4581-afcb-b208951bec7a\",\"groupId\":null,\"policyId\":null,\"memberId\":null,\"actingUserId\":\"d2305cfc-ebb0-49f7-aaea-0e739206f8b2\",\"date\":\"2026-11-18T16:36:44.453Z\",\"device\":9,\"ipAddress\":\"192.0.2.131\",\"installationId\":\"7e35b0ff-7e18-401f-a0bc-8b3a170a64d2\",\"description\":\"Created collection Engineering-Prod\"}",
+    "{\"object\":\"event\",\"type\":1500,\"itemId\":null,\"collectionId\":null,\"groupId\":null,\"policyId\":null,\"memberId\":\"941f9566-ec16-49d7-a421-1e7d2882fd2f\",\"actingUserId\":\"04d0a96d-9611-44b9-a4d8-4d965b928dc3\",\"date\":\"2026-11-19T16:48:57.590Z\",\"device\":9,\"ipAddress\":\"192.0.2.149\",\"installationId\":\"7e35b0ff-7e18-401f-a0bc-8b3a170a64d2\",\"description\":\"Invited organization member\"}",
+    "{\"object\":\"event\",\"type\":1600,\"itemId\":null,\"collectionId\":null,\"groupId\":null,\"policyId\":\"f6f32d15-bbcc-468e-a709-90b160668e5e\",\"memberId\":\"661327ba-3493-4dc4-aee1-1fdeaf5fabf1\",\"actingUserId\":\"3b8c3414-1306-45aa-a605-4ba430282d23\",\"date\":\"2026-11-15T16:01:11.727Z\",\"device\":9,\"ipAddress\":\"192.0.2.162\",\"installationId\":\"7e35b0ff-7e18-401f-a0bc-8b3a170a64d2\",\"description\":\"Updated organization policy Require 2FA\"}",
+    "{\"object\":\"event\",\"type\":1005,\"itemId\":null,\"collectionId\":null,\"groupId\":null,\"policyId\":null,\"memberId\":null,\"actingUserId\":\"13fdf60e-5fda-4443-add6-1daccf05e18e\",\"date\":\"2026-11-16T16:13:24.864Z\",\"device\":0,\"ipAddress\":\"192.0.2.188\",\"installationId\":\"7e35b0ff-7e18-401f-a0bc-8b3a170a64d2\",\"description\":\"User failed two-step login\"}"
+  ]
+}

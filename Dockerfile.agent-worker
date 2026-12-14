@@ -1,0 +1,204 @@
+# =============================================================================
+# Nano SIEM - Sandboxed Headless CLI Harness Worker (`nano-agent-worker`)
+# =============================================================================
+# Multi-stage build for the 2-container gVisor (`runsc`) / Azure AKS Kata
+# VM-isolated (`kata-mshv-vm-isolation`) AI CLI enclave worker:
+#   - `supervisor` (UID 999:999): `nano-agent-worker serve` (holds RO secrets,
+#                                 serves OpenAI bridge + hunt runner loop, binds
+#                                 0750 `ctrl/` + 0660 `ctrl/exec.sock` & `ctrl/shim-*.sock`)
+#   - `cli-runner` (UID 1000:999): `nano-agent-worker exec-daemon --connect`
+#                                  (runs as PID 1, ZERO secrets, ZERO `NANO_API_URL`,
+#                                  connects outbound to `ctrl/exec.sock`, executes
+#                                  pinned vendor CLIs in `0700` ephemeral temp dirs
+#                                  and reaps all other PIDs in its PID namespace)
+#
+# Binaries shipped:
+#   - /usr/local/bin/nano-agent-worker
+#   - /usr/local/bin/nano-shim
+#   - /usr/local/bin/node                         (Node.js 22 LTS runtime only; no npm)
+#   - /opt/nano-cli/versions/current/bin/claude   (@anthropic-ai/claude-code pinned)
+#   - /opt/nano-cli/versions/current/bin/codex    (@openai/codex pinned)
+#   - /var/lib/nano-worker/cli-current/{claude,codex,agy} + /usr/local/bin/{claude,codex}
+#   - /opt/nano-cli/versions.json
+#
+# Security posture:
+#   - Dual non-root UIDs sharing GID 999 (`nanosiem` 999:999, `nanocli` 1000:999)
+#   - Read-only root filesystem compatible (writable dirs mounted as emptyDir/tmpfs)
+#   - Supervisor secret mount targets are NOT pre-created in the image rootfs so
+#     `cli-runner` verifies their complete absence in its mount namespace!
+#   - `NANO_AGENT_REQUIRE_SANDBOX=true` fail-closed default
+#   - Zero database/ClickHouse/NanoStore/object-store clients or credentials
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Base: Pinned Rust toolchain with cargo-chef + cargo-auditable (matches Dockerfile)
+# -----------------------------------------------------------------------------
+FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
+
+RUN cargo install cargo-chef --locked \
+    && cargo install cargo-auditable --locked --version 0.7.7 \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config \
+        mold \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+
+WORKDIR /app
+
+# -----------------------------------------------------------------------------
+# Stage 1: Planner - Extract workspace dependency recipe
+# -----------------------------------------------------------------------------
+FROM chef AS planner
+
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# -----------------------------------------------------------------------------
+# Stage 2: Builder - Cook dependencies, then compile nano-agent-worker & nano-shim
+# -----------------------------------------------------------------------------
+FROM chef AS builder
+
+COPY --from=planner /app/recipe.json recipe.json
+COPY vendor ./vendor
+
+RUN cargo chef cook --release --recipe-path recipe.json -p nano-agent-worker \
+    && if [ -f nano-shim/Cargo.toml ]; then \
+        cargo chef cook --release --recipe-path recipe.json -p nano-shim; \
+    fi
+
+COPY . .
+
+RUN cargo update --workspace --offline \
+    && cargo auditable build --release --locked -p nano-agent-worker --bin nano-agent-worker \
+    && if [ -f nano-shim/Cargo.toml ]; then \
+        cargo auditable build --release --locked -p nano-shim --bin nano-shim; \
+    else \
+        cargo auditable build --release --locked -p nano-agent-worker --bin nano-shim; \
+    fi
+
+# -----------------------------------------------------------------------------
+# Stage 3: CLI Installer - Node.js 22 LTS + pinned @anthropic-ai/claude-code & @openai/codex
+# -----------------------------------------------------------------------------
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS cli-installer
+
+# Explicitly pinned vendor CLI semver versions. Override at build time only when
+# rolling canary-tested CLI releases into the enclave image.
+ARG CLAUDE_CODE_VERSION=2.1.332
+ARG CODEX_CLI_VERSION=0.177.4
+
+RUN mkdir -p /opt/nano-cli/versions/current \
+    && npm install -g --prefix /opt/nano-cli/versions/current --no-audit --no-fund \
+        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+        "@openai/codex@${CODEX_CLI_VERSION}" \
+    && npm cache clean --force \
+    && chmod -R a+rX /opt/nano-cli/versions/current \
+    && HOME=/tmp /opt/nano-cli/versions/current/bin/claude --version \
+    && HOME=/tmp /opt/nano-cli/versions/current/bin/codex --version
+
+# -----------------------------------------------------------------------------
+# Stage 4: Minimal Non-Root Enclave Runtime (UID 999 supervisor / UID 1000 cli-runner)
+# -----------------------------------------------------------------------------
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS agent-worker
+
+LABEL org.opencontainers.image.source="https://github.com/nano-rs/nano" \
+      org.opencontainers.image.url="https://nano.rs" \
+      org.opencontainers.image.licenses="LicenseRef-NanoSIEM-Enterprise" \
+      org.opencontainers.image.vendor="nano" \
+      org.opencontainers.image.title="nano-agent-worker" \
+      org.opencontainers.image.description="nano sandboxed 2-container headless CLI harness worker (gVisor / AKS Kata enclave)"
+
+# Explicitly pinned vendor CLI versions recorded in /opt/nano-cli/versions.json.
+ARG CLAUDE_CODE_VERSION=2.1.332
+ARG CLAUDE_CLI_VERSION=${CLAUDE_CODE_VERSION}
+ARG CODEX_CLI_VERSION=0.177.4
+ARG AGY_CLI_VERSION=1.18.0
+
+WORKDIR /var/lib/nano-worker
+
+# Minimal runtime libraries + offline practitioner workbench forensic analysis tools only
+# (ZERO network client tools: curl/wget/nc/netcat/ssh/scp/git; ZERO package managers: pip/npm).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libstdc++6 \
+        libatomic1 \
+        libgcc-s1 \
+        python3 \
+        jq \
+        file \
+        binutils \
+        xxd \
+        unzip \
+        7zip \
+    && rm -rf /var/lib/apt/lists/* \
+    && for tool in python3 jq file strings readelf objdump xxd unzip 7z; do \
+           command -v "$tool" >/dev/null 2>&1 || { echo "MISSING workbench tool: $tool" >&2; exit 1; }; \
+       done \
+    && for forbidden in curl wget nc netcat ssh scp git pip pip3 npm; do \
+           if command -v "$forbidden" >/dev/null 2>&1; then \
+               echo "FORBIDDEN binary found in enclave image: $forbidden" >&2; \
+               exit 1; \
+           fi; \
+       done \
+    && groupadd -r -g 999 nanosiem \
+    && useradd -r -u 999 -g 999 -d /var/lib/nano-worker -s /usr/sbin/nologin nanosiem \
+    && useradd -r -u 1000 -g 999 -d /var/lib/nano-worker -s /usr/sbin/nologin nanocli
+
+# Copy compiled Rust enclave binaries.
+COPY --from=builder /app/target/release/nano-agent-worker /usr/local/bin/nano-agent-worker
+COPY --from=builder /app/target/release/nano-shim /usr/local/bin/nano-shim
+RUN chmod 0755 /usr/local/bin/nano-agent-worker /usr/local/bin/nano-shim
+
+# Copy Node.js 22 LTS runtime binary ONLY (no npm/npx/corepack in the enclave)
+# and the pinned vendor CLI installations.
+COPY --from=cli-installer /usr/local/bin/node /usr/local/bin/node
+COPY --from=cli-installer /opt/nano-cli/versions/current /opt/nano-cli/versions/current
+
+# Provision versioned CLI layout, active symlinks, and JSON manifest:
+#   - /opt/nano-cli/versions/current/bin/{claude,codex} (pinned real CLIs)
+#   - /opt/nano-cli/versions/agy/<ver>/bin/agy (optional staged mount hook)
+#   - /var/lib/nano-worker/cli-current/{claude,codex,agy}
+#   - /usr/local/bin/{claude,codex}
+#   - /opt/nano-cli/versions.json
+#
+# NOTE: Do NOT pre-create `/var/run/nano-worker-secrets`, `/var/run/nano-agent-auth`,
+# or `/var/run/nano-agent-api-keys` in the rootfs image! Kubernetes/Docker mount
+# them onto `supervisor` only, while `cli-runner` verifies their complete absence.
+RUN mkdir -p \
+        "/opt/nano-cli/versions/agy/${AGY_CLI_VERSION}/bin" \
+        /var/lib/nano-worker/cli-current \
+        /var/lib/nano-worker/workbenches \
+        /var/run/nano-worker/ctrl \
+    && ln -sfn /opt/nano-cli/versions/current/bin/claude /var/lib/nano-worker/cli-current/claude \
+    && ln -sfn /opt/nano-cli/versions/current/bin/codex /var/lib/nano-worker/cli-current/codex \
+    && ln -sfn "/opt/nano-cli/versions/agy/${AGY_CLI_VERSION}/bin/agy" /var/lib/nano-worker/cli-current/agy \
+    && ln -sfn /opt/nano-cli/versions/current/bin/claude /usr/local/bin/claude \
+    && ln -sfn /opt/nano-cli/versions/current/bin/codex /usr/local/bin/codex \
+    && printf '{\n  "schema_version": 1,\n  "versions_dir": "/opt/nano-cli/versions",\n  "current_dir": "/var/lib/nano-worker/cli-current",\n  "shim_binary": "/usr/local/bin/nano-shim",\n  "engines": {\n    "claude": {\n      "package": "@anthropic-ai/claude-code",\n      "version": "%s",\n      "path": "/opt/nano-cli/versions/current/bin/claude",\n      "symlink": "/var/lib/nano-worker/cli-current/claude"\n    },\n    "codex": {\n      "package": "@openai/codex",\n      "version": "%s",\n      "path": "/opt/nano-cli/versions/current/bin/codex",\n      "symlink": "/var/lib/nano-worker/cli-current/codex"\n    },\n    "agy": {\n      "version": "%s",\n      "optional": true,\n      "path": "/opt/nano-cli/versions/agy/%s/bin/agy",\n      "symlink": "/var/lib/nano-worker/cli-current/agy"\n    }\n  }\n}\n' \
+        "${CLAUDE_CLI_VERSION}" \
+        "${CODEX_CLI_VERSION}" \
+        "${AGY_CLI_VERSION}" "${AGY_CLI_VERSION}" \
+        > /opt/nano-cli/versions.json \
+    && chmod 0444 /opt/nano-cli/versions.json \
+    && chown -R 999:999 \
+        /var/lib/nano-worker \
+        /var/run/nano-worker \
+    && chmod 2770 /var/lib/nano-worker/workbenches \
+    && chmod 0750 /var/run/nano-worker /var/run/nano-worker/ctrl \
+    && su -s /bin/sh nanocli -c 'HOME=/tmp XDG_CONFIG_HOME=/tmp XDG_CACHE_HOME=/tmp /usr/local/bin/claude --version && HOME=/tmp XDG_CONFIG_HOME=/tmp XDG_CACHE_HOME=/tmp /usr/local/bin/codex --version'
+
+ENV PATH="/var/lib/nano-worker/cli-current:/usr/local/bin:/usr/bin:/bin"
+ENV RUST_LOG=info
+ENV MALLOC_ARENA_MAX=2
+ENV NANO_AGENT_REQUIRE_SANDBOX=true
+ENV NANO_CLI_VERSIONS_MANIFEST=/opt/nano-cli/versions.json
+ENV NANO_CLI_CURRENT_DIR=/var/lib/nano-worker/cli-current
+ENV NANO_WORKER_RUN_DIR=/var/run/nano-worker
+ENV NANO_WORKER_WORKBENCH_DIR=/var/lib/nano-worker/workbenches
+
+EXPOSE 8090
+
+USER 999:999
+
+ENTRYPOINT ["/usr/local/bin/nano-agent-worker"]
+CMD ["serve"]

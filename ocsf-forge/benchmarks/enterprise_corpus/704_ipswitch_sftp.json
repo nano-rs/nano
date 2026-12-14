@@ -1,0 +1,24 @@
+{
+  "id": "ipswitch_sftp",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Ipswitch SFTP",
+  "description": "Google SecOps [IPSWITCH_SFTP] (SYSLOG+KV, JSON) — Progress Ipswitch WS_FTP / SFTP file transfer syslog+KV events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4008,
+    4010
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:55:01 sftp01.corp.internal WS_FTP[3201]: time=\"2026-11-15T17:55:01Z\" protocol=\"SFTP\" action=\"UPLOAD\" user=\"partner_edi\" src_ip=\"198.51.100.21\" dst_ip=\"203.0.113.45\" dst_port=\"22\" file=\"/incoming/orders_20261115.csv\" bytes=\"248120\" status=\"SUCCESS\"",
+    "<134>Nov 15 17:55:29 sftp01.corp.internal WS_FTP[3201]: time=\"2026-11-15T17:55:29Z\" protocol=\"SFTP\" action=\"DOWNLOAD\" user=\"payroll_svc\" src_ip=\"10.20.4.18\" dst_ip=\"203.0.113.45\" dst_port=\"22\" file=\"/outgoing/payroll_batch.pgp\" bytes=\"512400\" status=\"SUCCESS\"",
+    "<134>Nov 15 17:56:14 sftp01.corp.internal WS_FTP[3201]: time=\"2026-11-15T17:56:14Z\" protocol=\"SFTP\" action=\"LOGIN\" user=\"unknown_bot\" src_ip=\"198.51.100.91\" dst_ip=\"203.0.113.45\" dst_port=\"22\" file=\"/\" bytes=\"0\" status=\"AUTH_FAILED\"",
+    "<134>Nov 15 17:56:48 sftp01.corp.internal WS_FTP[3201]: time=\"2026-11-15T17:56:48Z\" protocol=\"FTPS\" action=\"UPLOAD\" user=\"vendor_feed\" src_ip=\"203.0.113.62\" dst_ip=\"203.0.113.45\" dst_port=\"990\" file=\"/incoming/catalog_delta.xml\" bytes=\"98420\" status=\"SUCCESS\"",
+    "<134>Nov 15 17:57:22 sftp01.corp.internal WS_FTP[3201]: time=\"2026-11-15T17:57:22Z\" protocol=\"SFTP\" action=\"DELETE\" user=\"partner_edi\" src_ip=\"198.51.100.21\" dst_ip=\"203.0.113.45\" dst_port=\"22\" file=\"/incoming/old_batch.csv\" bytes=\"0\" status=\"DENIED\"",
+    "<134>Nov 15 17:58:08 sftp01.corp.internal WS_FTP[3201]: time=\"2026-11-15T17:58:08Z\" protocol=\"SFTP\" action=\"MKDIR\" user=\"svc_etl\" src_ip=\"10.20.2.25\" dst_ip=\"203.0.113.45\" dst_port=\"22\" file=\"/archive/2026-11\" bytes=\"0\" status=\"SUCCESS\"",
+    "<134>Nov 15 17:58:45 sftp01.corp.internal WS_FTP[3201]: time=\"2026-11-15T17:58:45Z\" protocol=\"SFTP\" action=\"LOGOUT\" user=\"partner_edi\" src_ip=\"198.51.100.21\" dst_ip=\"203.0.113.45\" dst_port=\"22\" file=\"/\" bytes=\"0\" status=\"SUCCESS\""
+  ]
+}

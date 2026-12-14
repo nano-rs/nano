@@ -1,0 +1,23 @@
+{
+  "id": "fortinet_fortiproxy_kv",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Fortinet Fortiproxy KV",
+  "description": "Enterprise firewalls ngfw network telemetry (KV) for Fortinet Fortiproxy KV [wave2]",
+  "expected_format": "key_value",
+  "expected_class_uids": [
+    4002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "http_request.http_method"
+  ],
+  "samples": [
+    "<189>date=2026-11-28 time=14:22:01 devname=\"FPX-400G-01\" devid=\"FPX400G00012345\" eventtime=1795875721123456789 tz=\"+0000\" logid=\"0000000010\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.1.15 srcport=51422 dstip=198.51.100.44 dstport=443 proto=6 action=\"accept\" policyid=10 policytype=\"explicit-proxy\" user=\"alice\" group=\"Engineering\" service=\"webproxy\" hostname=\"api.example.com\" url=\"https://api.example.com/v1/users\" method=\"GET\" status=200 sentbyte=512 rcvdbyte=4821 catdesc=\"Information Technology\"",
+    "<189>date=2026-11-28 time=14:22:05 devname=\"FPX-400G-01\" devid=\"FPX400G00012345\" eventtime=1795875725234567890 tz=\"+0000\" logid=\"0316013056\" type=\"utm\" subtype=\"webfilter\" level=\"warning\" vd=\"root\" srcip=10.20.1.16 srcport=51499 dstip=203.0.113.88 dstport=443 proto=6 action=\"blocked\" policyid=10 policytype=\"explicit-proxy\" user=\"bob\" group=\"Finance\" service=\"webproxy\" hostname=\"malware.example.net\" url=\"https://malware.example.net/dropper.exe\" method=\"GET\" status=403 sentbyte=310 rcvdbyte=0 catdesc=\"Malicious Websites\"",
+    "<189>date=2026-11-28 time=14:22:10 devname=\"FPX-400G-01\" devid=\"FPX400G00012345\" eventtime=1795875730345678901 tz=\"+0000\" logid=\"0316013056\" type=\"utm\" subtype=\"webfilter\" level=\"warning\" vd=\"root\" srcip=10.20.2.25 srcport=49102 dstip=192.0.2.66 dstport=443 proto=6 action=\"blocked\" policyid=10 policytype=\"explicit-proxy\" user=\"dave\" group=\"Sales\" service=\"webproxy\" hostname=\"phish.example.org\" url=\"https://phish.example.org/signin\" method=\"POST\" status=403 sentbyte=280 rcvdbyte=0 catdesc=\"Phishing\"",
+    "<189>date=2026-11-28 time=14:22:15 devname=\"FPX-400G-01\" devid=\"FPX400G00012345\" eventtime=1795875735456789012 tz=\"+0000\" logid=\"0000000010\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.1.18 srcport=53011 dstip=198.51.100.12 dstport=443 proto=6 action=\"accept\" policyid=10 policytype=\"explicit-proxy\" user=\"charlie\" group=\"Engineering\" service=\"webproxy\" hostname=\"docs.example.com\" url=\"https://docs.example.com/manual.pdf\" method=\"GET\" status=200 sentbyte=420 rcvdbyte=88200 catdesc=\"Business\"",
+    "<189>date=2026-11-28 time=14:22:20 devname=\"FPX-400G-01\" devid=\"FPX400G00012345\" eventtime=1795875740567890123 tz=\"+0000\" logid=\"0316013056\" type=\"utm\" subtype=\"webfilter\" level=\"warning\" vd=\"root\" srcip=10.20.8.41 srcport=50100 dstip=203.0.113.199 dstport=8080 proto=6 action=\"blocked\" policyid=10 policytype=\"explicit-proxy\" user=\"eve\" group=\"Marketing\" service=\"webproxy\" hostname=\"c2.example.net\" url=\"http://c2.example.net/beacon?id=9\" method=\"POST\" status=403 sentbyte=210 rcvdbyte=0 catdesc=\"Command and Control\"",
+    "<189>date=2026-11-28 time=14:22:25 devname=\"FPX-400G-01\" devid=\"FPX400G00012345\" eventtime=1795875745678901234 tz=\"+0000\" logid=\"0000000010\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.1.25 srcport=55210 dstip=198.51.100.88 dstport=443 proto=6 action=\"accept\" policyid=12 policytype=\"transparent-proxy\" user=\"svc_ci\" group=\"Automation\" service=\"webproxy\" hostname=\"registry.example.com\" url=\"https://registry.example.com/v2/app/manifests/latest\" method=\"GET\" status=200 sentbyte=640 rcvdbyte=3120 catdesc=\"Information Technology\"",
+    "<189>date=2026-11-28 time=14:22:30 devname=\"FPX-400G-01\" devid=\"FPX400G00012345\" eventtime=1795875750789012345 tz=\"+0000\" logid=\"0000000010\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"root\" srcip=10.20.1.40 srcport=55321 dstip=198.51.100.90 dstport=443 proto=6 action=\"accept\" policyid=10 policytype=\"explicit-proxy\" user=\"frank\" group=\"Legal\" service=\"webproxy\" hostname=\"storage.example.net\" url=\"https://storage.example.net/upload\" method=\"PUT\" status=201 sentbyte=524288 rcvdbyte=512 catdesc=\"File Sharing\""
+  ]
+}

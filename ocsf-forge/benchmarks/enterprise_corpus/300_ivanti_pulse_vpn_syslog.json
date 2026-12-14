@@ -1,0 +1,22 @@
+{
+  "id": "ivanti_pulse_vpn_syslog",
+  "category": "network_switches_nac_vpn",
+  "vendor": "Ivanti Pulse VPN",
+  "description": "Enterprise network switches nac vpn telemetry (Syslog prose) for Ivanti Pulse VPN [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ics-vpn-01 PulseSecure: 2026-11-28 14:22:01 - ics-vpn-01 - [203.0.113.10] alice(Corp-Users)[VPN-Eng] - Primary authentication successful for alice/Corp-LDAP from 203.0.113.10",
+    "<134>Nov 28 14:22:02 ics-vpn-01 PulseSecure: 2026-11-28 14:22:02 - ics-vpn-01 - [203.0.113.10] alice(Corp-Users)[VPN-Eng] - AUT24803: Login succeeded for alice/Corp-Users from 203.0.113.10 (session: sid001)",
+    "<134>Nov 28 14:22:03 ics-vpn-01 PulseSecure: 2026-11-28 14:22:03 - ics-vpn-01 - [203.0.113.10] alice(Corp-Users)[VPN-Eng] - VPN Tunneling: Session started for user with IPv4 address 10.20.99.14, hostname LAPTOP-ALICE",
+    "<132>Nov 28 14:22:10 ics-vpn-01 PulseSecure: 2026-11-28 14:22:10 - ics-vpn-01 - [192.0.2.88] bob(Corp-Users)[] - AUT22673: Login failed using auth server Corp-LDAP (Invalid username or password). Reason: Failed",
+    "<132>Nov 28 14:22:15 ics-vpn-01 PulseSecure: 2026-11-28 14:22:15 - ics-vpn-01 - [203.0.113.77] admin(Admin-Users)[] - AUT20920: Maximum login attempts exceeded; account temporarily locked",
+    "<134>Nov 28 14:22:25 ics-vpn-01 PulseSecure: 2026-11-28 14:22:25 - ics-vpn-01 - [203.0.113.44] charlie(Corp-Users)[VPN-Ops] - AUT24414: Logout from 203.0.113.44 (session: sid002) duration 3600s"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "asoc_alert",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "AlphaSOC",
+  "description": "Google SecOps [ASOC_ALERT] (JSON) — AlphaSOC Analytics Engine network threat alert JSON payloads",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2004,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventID\":\"5174b176-1d9a-476f-afd5-f5bc7fd99f15\",\"ts\":\"2026-11-15T16:00:05Z\",\"eventType\":\"dns_c2\",\"severity\":5,\"title\":\"Suspected C2 DNS Tunneling\",\"description\":\"High-entropy TXT query to uncategorized domain\",\"threats\":[\"c2\",\"dns_tunnel\"],\"sourceIP\":\"10.12.4.15\",\"destIP\":\"192.0.2.118\",\"destPort\":53,\"query\":\"cdn-sync-update.bad.example\",\"host\":\"wkstn-eng-10.corp.internal\",\"confidence\":85,\"mitreTactics\":[\"TA0011\"]}",
+    "{\"eventID\":\"bb32f9ba-3f73-4d29-abc0-fced8705adc0\",\"ts\":\"2026-11-16T16:10:18Z\",\"eventType\":\"malicious_ip\",\"severity\":4,\"title\":\"Outbound Connection to Known Botnet Controller\",\"description\":\"Host contacted active C2 sinkhole address\",\"threats\":[\"botnet\",\"c2\"],\"sourceIP\":\"10.12.4.28\",\"destIP\":\"192.0.2.131\",\"destPort\":443,\"query\":\"login-verify-sso.bad.example\",\"host\":\"wkstn-eng-11.corp.internal\",\"confidence\":86,\"mitreTactics\":[\"TA0011\"]}",
+    "{\"eventID\":\"af10aa5b-3cf8-412c-a289-651423555a28\",\"ts\":\"2026-11-17T16:20:31Z\",\"eventType\":\"crypto_mining\",\"severity\":3,\"title\":\"Stratum Mining Pool Traffic Detected\",\"description\":\"Workstation established Stratum JSON-RPC stream\",\"threats\":[\"cryptomining\"],\"sourceIP\":\"10.15.8.21\",\"destIP\":\"192.0.2.149\",\"destPort\":3333,\"query\":\"telemetry-beacon.bad.example\",\"host\":\"wkstn-eng-12.corp.internal\",\"confidence\":87,\"mitreTactics\":[\"TA0040\"]}",
+    "{\"eventID\":\"a4e79f99-13ab-4b10-a4ce-bf9c10335c74\",\"ts\":\"2026-11-18T16:30:44Z\",\"eventType\":\"dga_domain\",\"severity\":4,\"title\":\"Domain Generation Algorithm Activity\",\"description\":\"Repeated NXDOMAIN responses for algorithmic labels\",\"threats\":[\"dga\",\"malware\"],\"sourceIP\":\"10.18.2.44\",\"destIP\":\"192.0.2.162\",\"destPort\":53,\"query\":\"invoice-download.bad.example\",\"host\":\"wkstn-eng-13.corp.internal\",\"confidence\":88,\"mitreTactics\":[\"TA0011\"]}",
+    "{\"eventID\":\"b9af611b-e7b0-487b-a3bb-ed0fad9c1422\",\"ts\":\"2026-11-19T16:40:57Z\",\"eventType\":\"phishing_url\",\"severity\":4,\"title\":\"Credential Harvesting Site Access\",\"description\":\"HTTP request to newly registered impersonation domain\",\"threats\":[\"phishing\"],\"sourceIP\":\"10.22.5.14\",\"destIP\":\"192.0.2.188\",\"destPort\":443,\"query\":\"api-dropper.bad.example\",\"host\":\"wkstn-eng-14.corp.internal\",\"confidence\":89,\"mitreTactics\":[\"TA0001\"]}",
+    "{\"eventID\":\"7099b0f9-871c-4283-a1fe-a43410914639\",\"ts\":\"2026-11-15T16:50:11Z\",\"eventType\":\"tor_exit\",\"severity\":2,\"title\":\"Outbound Connection to Tor Guard Node\",\"description\":\"Direct Tor relay handshake from corporate subnet\",\"threats\":[\"anonymizer\"],\"sourceIP\":\"10.28.4.19\",\"destIP\":\"192.0.2.201\",\"destPort\":9001,\"query\":\"mail-relay-node.bad.example\",\"host\":\"wkstn-eng-15.corp.internal\",\"confidence\":90,\"mitreTactics\":[\"TA0011\"]}",
+    "{\"eventID\":\"3342f3b2-04b1-4b97-a1ec-4c741f6c2d71\",\"ts\":\"2026-11-16T16:01:24Z\",\"eventType\":\"data_exfil\",\"severity\":5,\"title\":\"Anomalous Large Outbound DNS Transfer\",\"description\":\"Excessive subdomain label exfiltration detected\",\"threats\":[\"exfiltration\"],\"sourceIP\":\"10.30.1.22\",\"destIP\":\"192.0.2.219\",\"destPort\":53,\"query\":\"patch-mirror-01.bad.example\",\"host\":\"wkstn-eng-16.corp.internal\",\"confidence\":91,\"mitreTactics\":[\"TA0010\"]}"
+  ]
+}

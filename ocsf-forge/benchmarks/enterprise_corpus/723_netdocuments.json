@@ -1,0 +1,23 @@
+{
+  "id": "netdocuments",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "NetDocuments Solutions",
+  "description": "Google SecOps [NETDOCUMENTS] (Cloud-Based Document Management System) — NetDocuments cloud document management REST audit JSON logs",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6001,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "{\"eventId\": \"nd-evt-491020\", \"timestamp\": \"2026-11-15T18:20:01Z\", \"repositoryId\": \"CA-CORP01\", \"cabinetId\": \"NG-LEGAL\", \"userId\": \"u-4190\", \"userEmail\": \"counsel@corp.example\", \"ipAddress\": \"10.14.10.22\", \"action\": \"DOCUMENT_DOWNLOAD\", \"documentId\": \"4821-9012-1122\", \"documentName\": \"NDA_Template_2026.docx\", \"clientApp\": \"ndOffice\", \"status\": \"Success\"}",
+    "{\"eventId\": \"nd-evt-491021\", \"timestamp\": \"2026-11-15T18:20:29Z\", \"repositoryId\": \"CA-CORP01\", \"cabinetId\": \"NG-LEGAL\", \"userId\": \"u-4191\", \"userEmail\": \"paralegal@corp.example\", \"ipAddress\": \"10.14.10.25\", \"action\": \"DOCUMENT_UPLOAD\", \"documentId\": \"4821-9012-1123\", \"documentName\": \"Vendor_MSA_Signed.pdf\", \"clientApp\": \"WebUI\", \"status\": \"Success\"}",
+    "{\"eventId\": \"nd-evt-491022\", \"timestamp\": \"2026-11-15T18:21:14Z\", \"repositoryId\": \"CA-CORP01\", \"cabinetId\": \"NG-LEGAL\", \"userId\": \"u-4190\", \"userEmail\": \"counsel@corp.example\", \"ipAddress\": \"10.14.10.22\", \"action\": \"PERMISSION_CHANGE\", \"documentId\": \"4821-9012-1122\", \"documentName\": \"NDA_Template_2026.docx\", \"clientApp\": \"WebUI\", \"status\": \"Success\"}",
+    "{\"eventId\": \"nd-evt-491023\", \"timestamp\": \"2026-11-15T18:21:48Z\", \"repositoryId\": \"CA-CORP01\", \"cabinetId\": \"NG-MA\", \"userId\": \"u-4195\", \"userEmail\": \"unknown@external.example\", \"ipAddress\": \"198.51.100.91\", \"action\": \"LOGIN_FAILED\", \"documentId\": \"\", \"documentName\": \"\", \"clientApp\": \"WebUI\", \"status\": \"Denied\"}",
+    "{\"eventId\": \"nd-evt-491024\", \"timestamp\": \"2026-11-15T18:22:22Z\", \"repositoryId\": \"CA-CORP01\", \"cabinetId\": \"NG-LEGAL\", \"userId\": \"u-4192\", \"userEmail\": \"attorney@corp.example\", \"ipAddress\": \"10.14.10.31\", \"action\": \"DOCUMENT_SHARE\", \"documentId\": \"4821-9012-1124\", \"documentName\": \"Patent_Filing_Draft.pdf\", \"clientApp\": \"ndMail\", \"status\": \"Success\"}",
+    "{\"eventId\": \"nd-evt-491025\", \"timestamp\": \"2026-11-15T18:23:08Z\", \"repositoryId\": \"CA-CORP01\", \"cabinetId\": \"NG-LEGAL\", \"userId\": \"u-4190\", \"userEmail\": \"counsel@corp.example\", \"ipAddress\": \"10.14.10.22\", \"action\": \"DOCUMENT_DELETE\", \"documentId\": \"4821-9012-1100\", \"documentName\": \"Obsolete_Draft.docx\", \"clientApp\": \"WebUI\", \"status\": \"Success\"}",
+    "{\"eventId\": \"nd-evt-491026\", \"timestamp\": \"2026-11-15T18:23:45Z\", \"repositoryId\": \"CA-CORP01\", \"cabinetId\": \"NG-ADMIN\", \"userId\": \"u-4100\", \"userEmail\": \"nd_admin@corp.example\", \"ipAddress\": \"10.10.2.40\", \"action\": \"POLICY_UPDATE\", \"documentId\": \"cab-policy-01\", \"documentName\": \"DLP_Download_Restriction\", \"clientApp\": \"AdminConsole\", \"status\": \"Success\"}"
+  ]
+}

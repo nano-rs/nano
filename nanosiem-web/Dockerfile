@@ -77,11 +77,16 @@ http { \
         index index.html; \
         add_header Cache-Control "no-cache" always; \
         add_header Cross-Origin-Opener-Policy "same-origin" always; \
+        add_header X-Frame-Options "DENY" always; \
+        add_header X-Content-Type-Options "nosniff" always; \
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always; \
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always; \
         location = /index.html { \
             try_files $uri =404; \
         } \
         location ^~ /assets/ { \
             add_header Cache-Control "public, max-age=31536000, immutable"; \
+            add_header X-Content-Type-Options "nosniff" always; \
             try_files $uri =404; \
         } \
         location / { \

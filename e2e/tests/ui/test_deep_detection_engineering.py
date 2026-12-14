@@ -150,7 +150,7 @@ def test_author_validate_test_lifecycle_mitre_and_matches(
     wait_catalog(nano)
     name = _snake("deep_brute_force", mark)
     technique, tactic = "T1110", "TA0006"
-    query = f'source_type="{ocsf_lane.lane}" actor.user.name="{user}"'
+    query = f'metadata.log_source="{ocsf_lane.lane}" actor.user.name="{user}"'
     if stack.edition == "enterprise":
         query += " | risk score=40 entity=actor.user.name factor=e2e_deep"
     before = _coverage(nano, technique) or {}
@@ -162,7 +162,7 @@ def test_author_validate_test_lifecycle_mitre_and_matches(
         page.wait_for(EDITOR)
 
         # 1. A broken query is Invalid, says why, and cannot be created.
-        page.editor_fill(EDITOR, _yaml(name, f'source_type="{ocsf_lane.lane}" | stats count by', technique=technique, tactic=tactic))
+        page.editor_fill(EDITOR, _yaml(name, f'metadata.log_source="{ocsf_lane.lane}" | stats count by', technique=technique, tactic=tactic))
         page.wait_attr(STATUS, "data-status", "invalid", timeout_ms=30_000)
         page.click(STATUS)
         page.wait_text("Rule has errors", exact=True)
@@ -173,7 +173,7 @@ def test_author_validate_test_lifecycle_mitre_and_matches(
         page.wait_text("Rule has errors", exact=True, gone=True)
         create = {"role": "button", "name": "Create rule", "exact": True}
         assert page.attr(create, "disabled") is not None, "Create rule is enabled on an invalid rule"
-        api_invalid = expect(client.api.post("/api/rules/validate", json={"query": f'source_type="x" | stats count by',
+        api_invalid = expect(client.api.post("/api/rules/validate", json={"query": f'metadata.log_source="x" | stats count by',
                                                                            "detection_mode": "scheduled"}), 200)
         assert api_invalid["valid"] is False and api_invalid.get("errors"), api_invalid
         timeline.step("invalid query refused", errors=api_invalid["errors"][:2])

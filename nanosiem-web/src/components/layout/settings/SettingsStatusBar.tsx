@@ -27,9 +27,11 @@ export function SettingsStatusBar() {
     enabled: edition === 'enterprise',
   });
 
-  // Audit health is wedged into the unified health row; for now treat as healthy
-  // unless the platform health endpoint signals a problem.
-  const healthy = !health || (health as { status?: string })?.status !== 'unhealthy';
+  // Audit health is wedged into the unified health row; read `overall_status`
+  // from SiemHealthResponse instead of a nonexistent `status` field.
+  const overallStatus = health?.overall_status?.toLowerCase();
+  const isHealthy = !overallStatus || overallStatus === 'healthy';
+  const isUnhealthy = overallStatus === 'unhealthy' || overallStatus === 'critical';
   const showHealth = canReadHealth && !!health;
 
   // Right-side trail: `nano · settings`. The previous `{section} · {child}`
@@ -41,18 +43,20 @@ export function SettingsStatusBar() {
 
   return (
     <div
-      className="col-start-2 row-start-3 flex items-center px-3.5 border-t border-border font-mono text-[10.5px] text-muted-foreground gap-[18px] tracking-wide h-[22px]"
+      className="col-start-1 md:col-start-2 row-start-3 flex items-center px-3.5 border-t border-border font-mono text-[10.5px] text-muted-foreground gap-[18px] tracking-wide h-[22px]"
       style={{ background: 'var(--panel)' }}
     >
       {showHealth && (
-        <span className={healthy ? 'text-emerald-500' : 'text-yellow-500'}>
-          ● {healthy ? 'audit log healthy' : 'audit log degraded'}
+        <span className={isHealthy ? 'text-emerald-700 dark:text-emerald-400' : isUnhealthy ? 'text-red-700 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'}>
+          ● {isHealthy ? 'audit log healthy' : isUnhealthy ? 'platform unhealthy' : 'audit log degraded'}
         </span>
       )}
-      <span>changes replicated</span>
+      {showHealth && isHealthy && <span>changes replicated</span>}
       {license?.entitlement?.kind === 'trial' && (
-        <span className={license.state === 'locked' ? 'text-red-500' : license.state === 'grace_period' ? 'text-yellow-500' : 'text-foreground'}>
-          Trial — {license.entitlement.days_remaining} days left
+        <span className={license.state === 'locked' ? 'text-red-700 dark:text-red-400' : license.state === 'grace_period' ? 'text-amber-700 dark:text-amber-400' : 'text-foreground'}>
+          {license.state === 'locked'
+            ? 'Trial expired'
+            : `Trial — ${license.entitlement.days_remaining} day${license.entitlement.days_remaining === 1 ? '' : 's'} left`}
         </span>
       )}
       <span className="flex-1" />

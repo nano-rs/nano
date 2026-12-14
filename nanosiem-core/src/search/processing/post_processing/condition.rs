@@ -117,34 +117,37 @@ fn compile_predicate_regex(pattern: &str) -> Option<regex::Regex> {
 
 /// Reject invalid/unsupported regexes once per stage, including beneath NOT and on empty pages.
 /// A per-row false cannot represent a query error: NOT(false) would admit every row.
-pub(super) fn validate_post_stage_condition(condition: &SearchExpr) -> Result<(), crate::search::SearchError> {
-    match condition {
-        SearchExpr::FieldFilter { value: Value::Regex(pattern), .. } => {
-            if compile_predicate_regex(pattern).is_none() {
-                return Err(post_stage_error("Invalid or unsupported post-processing regex".to_owned()));
-            }
-        }
-        SearchExpr::FunctionFilter { function, value, .. } => {
-            if let Value::Regex(pattern) = value {
+pub fn validate_post_stage_condition(condition: &SearchExpr) -> Result<(), crate::search::SearchError> {
+    // Guarded recursion point: deep condition trees must never overflow worker stacks.
+    crate::query::complexity::ensure_sufficient_stack(|| {
+        match condition {
+            SearchExpr::FieldFilter { value: Value::Regex(pattern), .. } => {
                 if compile_predicate_regex(pattern).is_none() {
                     return Err(post_stage_error("Invalid or unsupported post-processing regex".to_owned()));
                 }
             }
-            validate_post_stage_expression(function)?;
+            SearchExpr::FunctionFilter { function, value, .. } => {
+                if let Value::Regex(pattern) = value {
+                    if compile_predicate_regex(pattern).is_none() {
+                        return Err(post_stage_error("Invalid or unsupported post-processing regex".to_owned()));
+                    }
+                }
+                validate_post_stage_expression(function)?;
+            }
+            SearchExpr::BooleanFunction(expression)
+            | SearchExpr::EvalPredicate(expression)
+            | SearchExpr::FieldFunctionFilter { function: expression, .. } => {
+                validate_post_stage_expression(expression)?;
+            }
+            SearchExpr::And(left, right) | SearchExpr::Or(left, right) => {
+                validate_post_stage_condition(left)?;
+                validate_post_stage_condition(right)?;
+            }
+            SearchExpr::Not(inner) | SearchExpr::Group(inner) => validate_post_stage_condition(inner)?,
+            _ => {}
         }
-        SearchExpr::BooleanFunction(expression)
-        | SearchExpr::EvalPredicate(expression)
-        | SearchExpr::FieldFunctionFilter { function: expression, .. } => {
-            validate_post_stage_expression(expression)?;
-        }
-        SearchExpr::And(left, right) | SearchExpr::Or(left, right) => {
-            validate_post_stage_condition(left)?;
-            validate_post_stage_condition(right)?;
-        }
-        SearchExpr::Not(inner) | SearchExpr::Group(inner) => validate_post_stage_condition(inner)?,
-        _ => {}
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn post_stage_error(message: String) -> crate::search::SearchError {
@@ -156,49 +159,52 @@ fn post_stage_error(message: String) -> crate::search::SearchError {
 /// literal regex / CIDR arguments must compile. Otherwise it is a query error:
 /// evaluating it to null and filtering on that drops every row, and under `NOT`
 /// admits every row, while the same predicate in ClickHouse SQL errors or works.
-pub(super) fn validate_post_stage_expression(expr: &EvalExpression) -> Result<(), crate::search::SearchError> {
-    let (name, args) = match expr {
-        EvalExpression::FunctionCall { name, args } => (name, args),
-        EvalExpression::BinaryOp { left, right, .. } => {
-            validate_post_stage_expression(left)?;
-            return validate_post_stage_expression(right);
+pub fn validate_post_stage_expression(expr: &EvalExpression) -> Result<(), crate::search::SearchError> {
+    // Guarded recursion point: deep expression trees must never overflow worker stacks.
+    crate::query::complexity::ensure_sufficient_stack(|| {
+        let (name, args) = match expr {
+            EvalExpression::FunctionCall { name, args } => (name, args),
+            EvalExpression::BinaryOp { left, right, .. } => {
+                validate_post_stage_expression(left)?;
+                return validate_post_stage_expression(right);
+            }
+            EvalExpression::Field(_) | EvalExpression::Literal(_) => return Ok(()),
+        };
+        let spec = super::eval::lookup_function(name).ok_or_else(|| {
+            post_stage_error(format!(
+                "Function '{name}' is not supported after a post-processing stage (e.g. prevalence, risk)"
+            ))
+        })?;
+        if !spec.accepts(args.len()) {
+            return Err(post_stage_error(spec.arity_message(name)));
         }
-        EvalExpression::Field(_) | EvalExpression::Literal(_) => return Ok(()),
-    };
-    let spec = super::eval::lookup_function(name).ok_or_else(|| {
-        post_stage_error(format!(
-            "Function '{name}' is not supported after a post-processing stage (e.g. prevalence, risk)"
-        ))
-    })?;
-    if !spec.accepts(args.len()) {
-        return Err(post_stage_error(spec.arity_message(name)));
-    }
-    let literal = |arg: &EvalExpression| match arg {
-        EvalExpression::Literal(Value::String(s) | Value::Regex(s)) => Some(s.clone()),
-        _ => None,
-    };
-    match spec.canonical {
-        "match" => {
-            if let Some(pattern) = literal(&args[1]) {
-                if compile_case_sensitive_regex(&pattern).is_none() {
-                    return Err(post_stage_error(format!("Invalid or unsupported regex in {name}()")));
+        let literal = |arg: &EvalExpression| match arg {
+            EvalExpression::Literal(Value::String(s) | Value::Regex(s)) => Some(s.clone()),
+            _ => None,
+        };
+        match spec.canonical {
+            "match" => {
+                if let Some(pattern) = literal(&args[1]) {
+                    if compile_case_sensitive_regex(&pattern).is_none() {
+                        return Err(post_stage_error(format!("Invalid or unsupported regex in {name}()")));
+                    }
                 }
             }
-        }
-        "cidr_match" => {
-            let first_is_cidr = args.len() == 2
-                && literal(&args[0]).is_some_and(|a| a.contains('/'))
-                && !literal(&args[1]).is_some_and(|a| a.contains('/'));
-            let cidr_args: &[EvalExpression] = if first_is_cidr { &args[..1] } else { &args[1..] };
-            for cidr in cidr_args.iter().filter_map(literal) {
-                if !super::eval::is_valid_cidr(&cidr) {
-                    return Err(post_stage_error(format!("Invalid CIDR '{cidr}' in {name}()")));
+            "cidr_match" => {
+                let first_is_cidr = args.len() == 2
+                    && literal(&args[0]).is_some_and(|a| a.contains('/'))
+                    && !literal(&args[1]).is_some_and(|a| a.contains('/'));
+                let cidr_args: &[EvalExpression] = if first_is_cidr { &args[..1] } else { &args[1..] };
+                for cidr in cidr_args.iter().filter_map(literal) {
+                    if !super::eval::is_valid_cidr(&cidr) {
+                        return Err(post_stage_error(format!("Invalid CIDR '{cidr}' in {name}()")));
+                    }
                 }
             }
+            _ => {}
         }
-        _ => {}
-    }
-    args.iter().try_for_each(validate_post_stage_expression)
+        args.iter().try_for_each(validate_post_stage_expression)
+    })
 }
 
 pub(super) fn sql_like(haystack: &str, pattern: &str) -> bool {
@@ -813,6 +819,33 @@ fn evaluate_expression_on_json_unguarded(
         {
             super::eval::evaluate_eval_expression(expr, row.as_object()?)
         }
+        // Short-circuit flat `case(c1, v1, ..., [default])` without eagerly
+        // materializing a scratch map of up to 90k args.
+        EvalExpression::FunctionCall { name, args } if name.eq_ignore_ascii_case("case") => {
+            if args.len() < 2 {
+                return None;
+            }
+            let mut i = 0;
+            while i + 1 < args.len() {
+                let cond =
+                    evaluate_expression_on_json(&args[i], row).unwrap_or(serde_json::Value::Null);
+                let is_true = match cond {
+                    serde_json::Value::Bool(b) => b,
+                    serde_json::Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
+                    serde_json::Value::String(s) => !s.is_empty(),
+                    _ => false,
+                };
+                if is_true {
+                    return evaluate_expression_on_json(&args[i + 1], row);
+                }
+                i += 2;
+            }
+            if i < args.len() {
+                evaluate_expression_on_json(&args[i], row)
+            } else {
+                None
+            }
+        }
         EvalExpression::FunctionCall { name, args } => {
             // NAN-4902: one function engine. Arguments are evaluated here (so
             // they keep dot-notation field access and datetime arithmetic),
@@ -898,7 +931,16 @@ fn evaluate_expression_on_json_unguarded(
                     let shifted_datetime = left_val.as_str().is_some_and(|s| parse_datetime_flexible(s).is_some())
                         && right_val.as_f64().is_some();
                     if !shifted_datetime {
-                        return Some(serde_json::Value::String(format!("{}{}", text(&left_val)?, text(&right_val)?)));
+                        let l = text(&left_val)?;
+                        let r = text(&right_val)?;
+                        let out_len = l.len().saturating_add(r.len());
+                        if out_len > super::eval::MAX_EVAL_VALUE_BYTES {
+                            return None;
+                        }
+                        let mut out = String::with_capacity(out_len);
+                        out.push_str(&l);
+                        out.push_str(&r);
+                        return Some(serde_json::Value::String(out));
                     }
                     let dt = parse_datetime_flexible(left_val.as_str()?)?;
                     Some(
@@ -1224,5 +1266,60 @@ mod nan2361_post_stage_predicate_tests {
         let cond = where_condition(r#"* | where severity = "Informational""#);
         assert!(evaluate_condition_on_json(&cond, &row(serde_json::json!({"severity": "Informational"}))));
         assert!(!evaluate_condition_on_json(&cond, &row(serde_json::json!({"severity": "High"}))));
+    }
+
+    #[test]
+    fn validate_deep_trees_and_flat_45k_case_on_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                // Build a 1,500-deep AND chain and a 1,500-deep BinaryOp chain.
+                let mut deep_cond = SearchExpr::FieldFilter {
+                    field: "x".to_string(),
+                    op: Comparator::Eq,
+                    value: Value::Number(1.0),
+                };
+                for _ in 0..1_500 {
+                    deep_cond = SearchExpr::And(
+                        Box::new(deep_cond),
+                        Box::new(SearchExpr::FieldFilter {
+                            field: "y".to_string(),
+                            op: Comparator::Eq,
+                            value: Value::Number(2.0),
+                        }),
+                    );
+                }
+                validate_post_stage_condition(&deep_cond)
+                    .expect("stacker-guarded condition validation must not overflow");
+
+                let mut deep_expr = EvalExpression::Literal(Value::Number(1.0));
+                for _ in 0..1_500 {
+                    deep_expr = EvalExpression::BinaryOp {
+                        left: Box::new(deep_expr),
+                        op: BinaryOperator::Add,
+                        right: Box::new(EvalExpression::Literal(Value::Number(1.0))),
+                    };
+                }
+                validate_post_stage_expression(&deep_expr)
+                    .expect("stacker-guarded expression validation must not overflow");
+
+                // 45,000-pair flat case(...) with odd default fallback evaluates and validates in O(1) stack.
+                let mut args = Vec::with_capacity(90_001);
+                for _ in 0..45_000 {
+                    args.push(EvalExpression::Literal(Value::Number(0.0)));
+                    args.push(EvalExpression::Literal(Value::String("miss".to_string())));
+                }
+                args.push(EvalExpression::Literal(Value::String("default_hit".to_string())));
+                let case_expr = EvalExpression::FunctionCall {
+                    name: "case".to_string(),
+                    args,
+                };
+                validate_post_stage_expression(&case_expr).expect("flat 45k case validates");
+                let got = evaluate_expression_on_json(&case_expr, &serde_json::json!({}));
+                assert_eq!(got, Some(serde_json::json!("default_hit")));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

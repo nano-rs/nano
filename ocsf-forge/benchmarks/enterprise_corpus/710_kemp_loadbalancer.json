@@ -1,0 +1,24 @@
+{
+  "id": "kemp_loadbalancer",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "Kemp Load Balancer",
+  "description": "Google SecOps [KEMP_LOADBALANCER] (SYSLOG + KV, SYSLOG) — Progress Kemp LoadMaster ADC L7 syslog+KV traffic events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 18:00:01 kemp-lm01.corp.internal l7log: timestamp=\"2026-11-15T18:00:01Z\" vs=\"203.0.113.70:443\" rs=\"10.20.1.12:8443\" src_ip=\"198.51.100.39\" src_port=\"53104\" method=\"GET\" uri=\"/api/v1/health\" status=\"200\" bytes=\"1420\" response_ms=\"12\" action=\"ALLOW\"",
+    "<134>Nov 15 18:00:29 kemp-lm01.corp.internal l7log: timestamp=\"2026-11-15T18:00:29Z\" vs=\"203.0.113.70:443\" rs=\"10.20.1.13:8443\" src_ip=\"198.51.100.44\" src_port=\"54811\" method=\"POST\" uri=\"/api/v1/orders\" status=\"201\" bytes=\"4820\" response_ms=\"24\" action=\"ALLOW\"",
+    "<134>Nov 15 18:01:14 kemp-lm01.corp.internal l7log: timestamp=\"2026-11-15T18:01:14Z\" vs=\"203.0.113.70:443\" rs=\"10.20.1.12:8443\" src_ip=\"198.51.100.91\" src_port=\"49102\" method=\"GET\" uri=\"/admin/login?id=1'--\" status=\"403\" bytes=\"512\" response_ms=\"3\" action=\"BLOCK\"",
+    "<134>Nov 15 18:01:48 kemp-lm01.corp.internal l7log: timestamp=\"2026-11-15T18:01:48Z\" vs=\"203.0.113.71:443\" rs=\"10.20.2.15:8443\" src_ip=\"203.0.113.52\" src_port=\"59011\" method=\"GET\" uri=\"/portal/home\" status=\"200\" bytes=\"28410\" response_ms=\"18\" action=\"ALLOW\"",
+    "<134>Nov 15 18:02:22 kemp-lm01.corp.internal l7log: timestamp=\"2026-11-15T18:02:22Z\" vs=\"203.0.113.70:443\" rs=\"10.20.1.13:8443\" src_ip=\"192.0.2.74\" src_port=\"60211\" method=\"POST\" uri=\"/api/v1/auth\" status=\"429\" bytes=\"256\" response_ms=\"2\" action=\"RATE_LIMIT\"",
+    "<134>Nov 15 18:03:08 kemp-lm01.corp.internal l7log: timestamp=\"2026-11-15T18:03:08Z\" vs=\"203.0.113.71:443\" rs=\"10.20.2.16:8443\" src_ip=\"198.51.100.62\" src_port=\"52410\" method=\"PUT\" uri=\"/portal/profile\" status=\"200\" bytes=\"2410\" response_ms=\"31\" action=\"ALLOW\"",
+    "<134>Nov 15 18:03:45 kemp-lm01.corp.internal l7log: timestamp=\"2026-11-15T18:03:45Z\" vs=\"203.0.113.70:443\" rs=\"10.20.1.12:8443\" src_ip=\"198.51.100.73\" src_port=\"55410\" method=\"GET\" uri=\"/api/v1/missing\" status=\"404\" bytes=\"412\" response_ms=\"5\" action=\"ALLOW\""
+  ]
+}

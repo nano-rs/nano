@@ -14,12 +14,13 @@
 // `/api/alerts/{id}/escalate-to-case` doesn't exist yet. Tracked
 // separately as a follow-up.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Check, CircleCheck, UserPlus } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { api } from '@/lib/api';
-import type { UserDetail } from '@/lib/api/types';
+import { useAlertAssignees } from '@/hooks/use-alert-assignees';
+import { assigneePickerPlaceholder, pickableAssignee } from '@/lib/alert-assignee';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useToast } from '@/hooks/use-toast';
@@ -82,30 +83,15 @@ export function AlertTriageBar({
   const [closeDisposition, setCloseDisposition] = useState<Disposition>('true_positive');
   const [assignOpen, setAssignOpen] = useState(false);
   const [assignTo, setAssignTo] = useState<string>('');
-  const [users, setUsers] = useState<UserDetail[]>([]);
+  // The picker's users come from /api/alerts/assignees (alerts:assign is
+  // enough; /api/users needs users:view and left the picker stuck on
+  // "Loading users…" for analysts without it).
+  const assignees = useAlertAssignees(assignOpen);
+  const users = assignees.users;
+  const picked = pickableAssignee(users, assignTo);
 
   const isOpen = status === 'open' || status === 'new';
   const isClosed = status === 'closed';
-
-  // NAN-1066: lazy-load the active user list when the assign dialog opens.
-  // Avoids hitting /api/users on every alert detail render.
-  useEffect(() => {
-    if (!assignOpen || users.length > 0) return;
-    let cancelled = false;
-    api
-      .listUsers()
-      .then((res) => {
-        if (cancelled) return;
-        setUsers(res.users.filter((u) => u.status === 'active'));
-      })
-      .catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error('Failed to load users for assign picker', err);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [assignOpen, users.length]);
 
   const acknowledge = useCallback(async () => {
     setBusy(true);
@@ -147,16 +133,16 @@ export function AlertTriageBar({
   }, [alertId, closeDisposition, onActionComplete, toast]);
 
   const submitAssign = useCallback(async () => {
-    if (!assignTo) {
+    if (!picked) {
       setAssignOpen(false);
       return;
     }
-    const assignee = users.find((u) => u.id === assignTo);
-    const displayName = assignee?.name ?? assignTo;
+    const assignee = users.find((u) => u.id === picked);
+    const displayName = assignee?.display_name ?? 'the analyst';
     setBusy(true);
     setAssignOpen(false);
     try {
-      await api.assignAlert(alertId, assignTo);
+      await api.assignAlert(alertId, picked);
       toast({ title: `Assigned to ${displayName}` });
       onActionComplete?.();
     } catch (err) {
@@ -170,7 +156,7 @@ export function AlertTriageBar({
     } finally {
       setBusy(false);
     }
-  }, [alertId, assignTo, onActionComplete, toast, users]);
+  }, [alertId, picked, onActionComplete, toast, users]);
 
   // NAN-1066: enterprise tenants have Cases; the single-alert lifecycle
   // (ack/close/assign) is the open-core triage workflow only — EXCEPT for
@@ -299,21 +285,47 @@ export function AlertTriageBar({
             <Label htmlFor="alert-assign-to" className="text-[11.5px]">
               Assignee
             </Label>
-            <Select value={assignTo} onValueChange={setAssignTo}>
+            <Select
+              value={picked}
+              onValueChange={setAssignTo}
+              disabled={assignees.loading || users.length === 0}
+            >
               <SelectTrigger id="alert-assign-to" className="h-8 text-[11.5px]">
-                <SelectValue placeholder={users.length === 0 ? 'Loading users…' : 'Select an analyst'} />
+                <SelectValue
+                  placeholder={assigneePickerPlaceholder({
+                    loading: assignees.loading,
+                    error: assignees.error != null,
+                    count: users.length,
+                  })}
+                />
               </SelectTrigger>
               <SelectContent>
                 {users.map((u) => (
                   <SelectItem key={u.id} value={u.id} className="text-[11.5px]">
-                    {u.name}
+                    {u.display_name}
                     <span className="ml-2 text-muted-foreground font-mono text-[10.5px]">
-                      {u.email}
+                      {u.username}
                     </span>
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {assignees.error && (
+              <div
+                role="alert"
+                data-testid="assign-users-error"
+                className="flex items-center gap-2 text-[11px] text-destructive"
+              >
+                <span>Could not load users: {assignees.error}</span>
+                <button
+                  type="button"
+                  onClick={assignees.retry}
+                  className="font-mono text-[10.5px] underline underline-offset-2 hover:text-foreground"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
           </div>
           <DialogFooter>
             <Button
@@ -328,7 +340,7 @@ export function AlertTriageBar({
               size="sm"
               onClick={submitAssign}
               className="h-8 text-[11.5px]"
-              disabled={busy || !assignTo}
+              disabled={busy || !picked}
             >
               Assign
             </Button>

@@ -1,0 +1,26 @@
+{
+  "id": "nimble_os",
+  "category": "gsec_w9_security_infra",
+  "vendor": "NIMBLE OS",
+  "description": "Google SecOps [NIMBLE_OS] (SYSLOG) — HPE Nimble Storage NimbleOS array administration audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 20:00:05 nimble01.corp.internal nimble-audit: 2026-11-15T20:00:05Z user=a.morgan src_ip=10.34.2.55 action=VOLUME_SNAPSHOT_CREATED object=vol_sql_prod_01 status=SUCCEEDED severity=INFO",
+    "<134>Nov 16 20:11:18 nimble01.corp.internal nimble-audit: 2026-11-16T20:11:18Z user=b.patel src_ip=10.40.8.23 action=ADMIN_LOGIN object=NimbleUI status=SUCCEEDED severity=INFO",
+    "<134>Nov 17 20:22:31 nimble01.corp.internal nimble-audit: 2026-11-17T20:22:31Z user=c.rivera src_ip=10.44.2.18 action=ACCESS_CONTROL_MODIFIED object=igroup_esxi_prod status=SUCCEEDED severity=WARN",
+    "<134>Nov 18 20:33:44 nimble01.corp.internal nimble-audit: 2026-11-18T20:33:44Z user=d.kim src_ip=10.50.2.14 action=VOLUME_CLONED object=vol_erp_prod_02 status=SUCCEEDED severity=INFO",
+    "<134>Nov 19 20:44:57 nimble01.corp.internal nimble-audit: 2026-11-19T20:44:57Z user=e.vance src_ip=10.60.4.12 action=ADMIN_LOGIN_FAILED object=NimbleSSH status=FAILED severity=WARN",
+    "<134>Nov 15 20:55:11 nimble01.corp.internal nimble-audit: 2026-11-15T20:55:11Z user=f.okonkwo src_ip=10.64.9.31 action=REPLICATION_COMPLETED object=partner_dr_array status=SUCCEEDED severity=INFO",
+    "<134>Nov 16 20:07:24 nimble01.corp.internal nimble-audit: 2026-11-16T20:07:24Z user=g.chen src_ip=10.70.4.19 action=SNAPSHOT_DELETED object=vol_staging_old status=SUCCEEDED severity=WARN"
+  ]
+}

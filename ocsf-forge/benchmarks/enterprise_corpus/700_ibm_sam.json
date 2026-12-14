@@ -1,0 +1,24 @@
+{
+  "id": "ibm_sam",
+  "category": "gsec_w6_proxy_waf_lb",
+  "vendor": "IBM Security Access Manager",
+  "description": "Google SecOps [IBM_SAM] (SYSLOG) — IBM Security Access Manager (WebSEAL) reverse proxy request syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    4002,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 17:45:01 isam-webseal01.corp.internal webseald[4120]: 198.51.100.38 - jdoe [15/Nov/2026:17:45:01 +0000] \"GET /portal/account HTTP/1.1\" 200 14820",
+    "<134>Nov 15 17:45:29 isam-webseal01.corp.internal webseald[4120]: 198.51.100.91 - - [15/Nov/2026:17:45:29 +0000] \"POST /pkmslogin.form HTTP/1.1\" 401 1024",
+    "<134>Nov 15 17:46:14 isam-webseal01.corp.internal webseald[4120]: 203.0.113.44 - alvarez [15/Nov/2026:17:46:14 +0000] \"POST /api/v1/transfers HTTP/1.1\" 200 4820",
+    "<134>Nov 15 17:46:48 isam-webseal01.corp.internal webseald[4120]: 192.0.2.84 - - [15/Nov/2026:17:46:48 +0000] \"GET /admin/../../etc/passwd HTTP/1.1\" 403 512",
+    "<134>Nov 15 17:47:22 isam-webseal01.corp.internal webseald[4120]: 198.51.100.55 - mchen [15/Nov/2026:17:47:22 +0000] \"GET /portal/reports/q4 HTTP/1.1\" 200 94200",
+    "<134>Nov 15 17:48:08 isam-webseal01.corp.internal webseald[4120]: 198.51.100.99 - rjohnson [15/Nov/2026:17:48:08 +0000] \"DELETE /api/v1/audit HTTP/1.1\" 403 480",
+    "<134>Nov 15 17:48:45 isam-webseal01.corp.internal webseald[4120]: 198.51.100.38 - jdoe [15/Nov/2026:17:48:45 +0000] \"GET /pkmslogout HTTP/1.1\" 302 320"
+  ]
+}

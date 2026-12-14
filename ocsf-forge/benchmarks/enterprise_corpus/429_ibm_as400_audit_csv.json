@@ -1,0 +1,24 @@
+{
+  "id": "ibm_as400_audit_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "IBM AS/400",
+  "description": "Google SecOps [IBM_AS400] (CSV) — IBM i / AS400 QAUDJRN security audit journal CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "JOENTT,JOTSTP,JOUSER,JOJOB,JONBR,JOPGM,JOOBJ,JOLIB,JOMBR,JORMTADR,JOCODE,JOESD",
+    "PW,2026-11-28-14.22.01.123456,ALICE01,QPADEV0001,441021,QSYCHGPW,ALICE01,QSYS,,10.20.1.15,T,Invalid password attempt",
+    "AF,2026-11-28-14.22.07.412000,EVE05,QPADEV0004,441022,QCMD,PAYROLL,FINLIB,,10.20.8.41,T,Authority failure on file PAYROLL",
+    "CA,2026-11-28-14.22.13.805112,QSECOFR,QZRCSRVS,441023,QSYGRTAUT,LEDGER,FINLIB,,10.20.0.40,T,Authority changed on LEDGER",
+    "CO,2026-11-28-14.22.19.220400,ADM_BOB,QPADEV0002,441024,QCRTPGM,AUDITRPT,CORPLIB,,10.20.0.42,T,Object created in CORPLIB",
+    "DO,2026-11-28-14.22.25.619300,ADM_CAROL,QPADEV0003,441025,QDLTPGM,OLDTEMP,STAGLIB,,10.20.0.45,T,Object deleted from STAGLIB",
+    "CP,2026-11-28-14.22.31.044210,QSECOFR,QPADEV0001,441026,QSYCHGUP,DAVE04,QSYS,,10.20.0.40,T,User profile special authority modified",
+    "AD,2026-11-28-14.22.38.912550,FRANK06,QZDASOINIT,441027,QSQRUN3,CUSTOMERS,FINLIB,,10.20.4.12,T,Auditing change on object CUSTOMERS"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "fortinet_forticlient",
+  "category": "gsec_w6_vpn_ztna_nac",
+  "vendor": "Fortinet FortiClient",
+  "description": "Google SecOps [FORTINET_FORTICLIENT] (KV) — Fortinet FortiClient VPN and ZTNA telemetry bare KV logs",
+  "expected_format": "kv",
+  "expected_class_uids": [
+    4014,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "date=2026-11-15 time=15:15:01 devname=\"WKSTN-ENG-07\" fctver=\"7.2.4\" type=\"traffic\" subtype=\"sslvpn\" level=\"information\" user=\"mchen\" srcip=\"10.240.1.18\" dstip=\"203.0.113.25\" dstport=443 action=\"tunnel-up\" vpn=\"Corp-SSLVPN\" status=\"success\" msg=\"SSL VPN tunnel established\"",
+    "date=2026-11-15 time=15:15:29 devname=\"WKSTN-FIN-03\" fctver=\"7.2.4\" type=\"traffic\" subtype=\"sslvpn\" level=\"information\" user=\"alvarez\" srcip=\"10.240.1.22\" dstip=\"203.0.113.25\" dstport=443 action=\"tunnel-up\" vpn=\"Corp-SSLVPN\" status=\"success\" msg=\"SSL VPN tunnel established\"",
+    "date=2026-11-15 time=15:16:14 devname=\"WKSTN-SLS-09\" fctver=\"7.2.4\" type=\"traffic\" subtype=\"sslvpn\" level=\"information\" user=\"rjohnson\" srcip=\"198.51.100.84\" dstip=\"203.0.113.25\" dstport=443 action=\"auth-fail\" vpn=\"Corp-SSLVPN\" status=\"failed\" msg=\"SSL VPN MFA challenge failed\"",
+    "date=2026-11-15 time=15:16:48 devname=\"WKSTN-HR-04\" fctver=\"7.2.4\" type=\"traffic\" subtype=\"sslvpn\" level=\"information\" user=\"mgarcia\" srcip=\"10.240.1.30\" dstip=\"203.0.113.25\" dstport=443 action=\"ztna-allow\" vpn=\"ZTNA-HR-Portal\" status=\"success\" msg=\"ZTNA tag Compliant verified\"",
+    "date=2026-11-15 time=15:17:22 devname=\"WKSTN-DEV-11\" fctver=\"7.2.4\" type=\"traffic\" subtype=\"sslvpn\" level=\"information\" user=\"ekim\" srcip=\"10.240.1.35\" dstip=\"203.0.113.25\" dstport=443 action=\"ztna-deny\" vpn=\"ZTNA-Prod-DB\" status=\"blocked\" msg=\"ZTNA posture check missing disk encryption\"",
+    "date=2026-11-15 time=15:18:08 devname=\"WKSTN-ENG-07\" fctver=\"7.2.4\" type=\"traffic\" subtype=\"sslvpn\" level=\"information\" user=\"mchen\" srcip=\"10.240.1.18\" dstip=\"203.0.113.25\" dstport=443 action=\"tunnel-down\" vpn=\"Corp-SSLVPN\" status=\"closed\" msg=\"User disconnected SSL VPN\"",
+    "date=2026-11-15 time=15:18:45 devname=\"WKSTN-OPS-02\" fctver=\"7.2.4\" type=\"traffic\" subtype=\"sslvpn\" level=\"information\" user=\"netadmin\" srcip=\"10.240.1.40\" dstip=\"203.0.113.25\" dstport=500 action=\"tunnel-up\" vpn=\"Corp-IPsec\" status=\"success\" msg=\"IPsec IKEv2 tunnel connected\""
+  ]
+}

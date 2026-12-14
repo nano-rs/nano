@@ -1,0 +1,24 @@
+{
+  "id": "dnsfilter_query_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "DNSFilter",
+  "description": "Google SecOps [DNSFILTER] (CSV) — DNSFilter protective DNS query and threat block CSV log",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "query.hostname"
+  ],
+  "samples": [
+    "timestamp,fqdn,record_type,result,category,threat,local_ip,public_ip,agent_id,hostname,policy_name,network_name",
+    "2026-11-28T14:22:01Z,api.example.com,A,allowed,Business,,10.20.1.15,198.51.100.10,ag-001122,wkstn-alice,Corp-Standard,HQ-Boston",
+    "2026-11-28T14:22:07Z,dropper.example.net,A,blocked,Malware,Malware,10.20.8.41,198.51.100.10,ag-001125,wkstn-eve,Corp-Standard,HQ-Boston",
+    "2026-11-28T14:22:13Z,cdn.example.org,AAAA,allowed,Information Technology,,10.20.1.18,198.51.100.12,ag-001123,wkstn-carol,Corp-Standard,Branch-SFO",
+    "2026-11-28T14:22:19Z,login-verify.example.net,A,blocked,Phishing,Phishing,10.20.2.21,198.51.100.10,ag-001124,wkstn-bob,Corp-Standard,HQ-Boston",
+    "2026-11-28T14:22:25Z,_dmarc.example.com,TXT,allowed,Business,,10.20.2.25,198.51.100.15,ag-001126,wkstn-dave,Corp-Standard,Branch-LON",
+    "2026-11-28T14:22:31Z,beacon.c2.example.net,A,blocked,Botnet,Botnet,10.20.4.12,198.51.100.10,ag-001127,wkstn-frank,Corp-Strict,HQ-Boston",
+    "2026-11-28T14:22:38Z,mail.example.com,MX,allowed,Business,,10.20.1.32,198.51.100.12,ag-001128,wkstn-grace,Corp-Standard,Branch-SFO"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "nxlog_manager",
+  "category": "gsec_w9_agents_soar_siem",
+  "vendor": "NXLog Manager",
+  "description": "Google SecOps [NXLOG_MANAGER] (SYSLOG) — NXLog Manager agent lifecycle and configuration audit syslog",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1008,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 22:00:05 nxlog-mgr01.corp.internal nxlog-manager: 2026-11-15T22:00:05Z INFO [Audit] user=a.morgan src_ip=10.28.4.19 agent=win-srv04.corp.internal action=CONFIG_PUSHED status=SUCCESS module=im_msvistalog",
+    "<134>Nov 16 22:10:18 nxlog-mgr01.corp.internal nxlog-manager: 2026-11-16T22:10:18Z INFO [Audit] user=b.patel src_ip=10.30.1.22 agent=linux-web02.corp.internal action=AGENT_CONNECTED status=SUCCESS module=im_file",
+    "<134>Nov 17 22:20:31 nxlog-mgr01.corp.internal nxlog-manager: 2026-11-17T22:20:31Z WARN [Audit] user=c.rivera src_ip=10.34.2.55 agent=dc01.corp.internal action=CERT_EXPIRING status=WARNING module=om_ssl",
+    "<134>Nov 18 22:30:44 nxlog-mgr01.corp.internal nxlog-manager: 2026-11-18T22:30:44Z INFO [Audit] user=d.kim src_ip=10.40.8.23 agent=nxlog-mgr01.corp.internal action=USER_LOGIN status=SUCCESS module=web_console",
+    "<134>Nov 19 22:40:57 nxlog-mgr01.corp.internal nxlog-manager: 2026-11-19T22:40:57Z ERROR [Audit] user=e.vance src_ip=10.44.2.18 agent=db-prod03.corp.internal action=AGENT_DISCONNECTED status=FAILURE module=im_odbc",
+    "<134>Nov 15 22:50:11 nxlog-mgr01.corp.internal nxlog-manager: 2026-11-15T22:50:11Z INFO [Audit] user=f.okonkwo src_ip=10.50.2.14 agent=fw-collector01.corp.internal action=MODULE_RESTARTED status=SUCCESS module=im_udp",
+    "<134>Nov 16 22:01:24 nxlog-mgr01.corp.internal nxlog-manager: 2026-11-16T22:01:24Z WARN [Audit] user=g.chen src_ip=10.60.4.12 agent=nxlog-mgr01.corp.internal action=LOGIN_FAILED status=FAILURE module=web_console"
+  ]
+}

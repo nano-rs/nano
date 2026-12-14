@@ -1,0 +1,23 @@
+{
+  "id": "cisco_prime",
+  "category": "gsec_w6_router_switch_sdwan",
+  "vendor": "Cisco Prime",
+  "description": "Google SecOps [CISCO_PRIME] (SYSLOG) — Cisco Prime Infrastructure network alarm and audit syslog events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    2001,
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "<134>Nov 15 11:55:01 prime-infra01.corp.internal NCS: 2026-11-15 11:55:01 UTC severity=MAJOR category=Security device=wlc-hq-01 ip=10.1.2.10 msg=\"Rogue AP detected on channel 36 mac=de:ad:be:ef:00:01 rssi=-58\"",
+    "<134>Nov 15 11:55:29 prime-infra01.corp.internal NCS: 2026-11-15 11:55:29 UTC severity=CRITICAL category=Availability device=cat9300-fl2 ip=10.1.3.12 msg=\"Switch stack member 2 unreachable via SNMP\"",
+    "<134>Nov 15 11:56:14 prime-infra01.corp.internal NCS: 2026-11-15 11:56:14 UTC severity=MINOR category=Wireless device=ap-hq-fl3-04 ip=10.30.0.34 msg=\"Client count threshold exceeded on 5GHz radio\"",
+    "<134>Nov 15 11:56:48 prime-infra01.corp.internal NCS: 2026-11-15 11:56:48 UTC severity=WARNING category=Compliance device=isr4451-br01 ip=10.1.5.1 msg=\"Running config differs from golden template\"",
+    "<134>Nov 15 11:57:22 prime-infra01.corp.internal NCS: 2026-11-15 11:57:22 UTC severity=CLEARED category=Security device=wlc-hq-01 ip=10.1.2.10 msg=\"Rogue AP contained on channel 36 mac=de:ad:be:ef:00:01\"",
+    "<134>Nov 15 11:58:08 prime-infra01.corp.internal NCS: 2026-11-15 11:58:08 UTC severity=MAJOR category=Performance device=nx9k-core01 ip=10.1.0.4 msg=\"Interface Ethernet1/48 CRC error rate above threshold\"",
+    "<134>Nov 15 11:58:45 prime-infra01.corp.internal NCS: 2026-11-15 11:58:45 UTC severity=INFO category=Audit device=prime-infra01 ip=10.10.2.30 msg=\"User netadmin deployed wireless policy update to HQ-Building-A\""
+  ]
+}

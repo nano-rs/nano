@@ -1,0 +1,22 @@
+{
+  "id": "vmware_vcenter_audit_syslog",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Vmware Vcenter Audit",
+  "description": "Enterprise endpoint os hypervisor telemetry (Syslog prose) for Vmware Vcenter Audit [wave1]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>1 2026-11-28T14:22:01.123Z vcenter-01.corp.example.com vpxd 14201 - - Event [90101] [1-1] [2026-11-28T14:22:01.123Z] [vim.event.UserLoginSessionEvent] [info] [CORP\\vsphere-admin] [Datacenter-HQ] [90101] [User CORP\\vsphere-admin@10.20.1.5 logged in as VMware-vSphere-Client/8.0]",
+    "<132>1 2026-11-28T14:22:05.234Z vcenter-01.corp.example.com vpxd 14201 - - Event [90102] [1-1] [2026-11-28T14:22:05.234Z] [vim.event.BadUsernameSessionEvent] [warning] [CORP\\unknown] [Datacenter-HQ] [90102] [Cannot login CORP\\unknown@192.0.2.88]",
+    "<134>1 2026-11-28T14:22:10.345Z vcenter-01.corp.example.com vpxd 14201 - - Event [90103] [1-1] [2026-11-28T14:22:10.345Z] [vim.event.VmPoweredOffEvent] [info] [CORP\\vsphere-admin] [Datacenter-HQ] [90103] [VM web-prod-02 on esxi-01.corp.example.com in Datacenter-HQ is powered off]",
+    "<134>1 2026-11-28T14:22:15.456Z vcenter-01.corp.example.com vpxd 14201 - - Event [90104] [1-1] [2026-11-28T14:22:15.456Z] [vim.event.PermissionAddedEvent] [info] [CORP\\vsphere-admin] [Datacenter-HQ] [90104] [Permission added on Datacenter-HQ for principal CORP\\bob with role Admin]",
+    "<134>1 2026-11-28T14:22:20.567Z vcenter-01.corp.example.com vpxd 14201 - - Event [90105] [1-1] [2026-11-28T14:22:20.567Z] [vim.event.VmRemovedEvent] [warning] [CORP\\vsphere-admin] [Datacenter-HQ] [90105] [Removed virtual machine dev-temp-09 on esxi-02.corp.example.com]",
+    "<134>1 2026-11-28T14:22:25.678Z vcenter-01.corp.example.com vpxd 14201 - - Event [90106] [1-1] [2026-11-28T14:22:25.678Z] [vim.event.UserLogoutSessionEvent] [info] [CORP\\vsphere-admin] [Datacenter-HQ] [90106] [User CORP\\vsphere-admin@10.20.1.5 logged out]"
+  ]
+}

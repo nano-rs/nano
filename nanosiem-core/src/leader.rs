@@ -475,10 +475,12 @@ impl<H: LeaderHooks> LeaderHooks for FencedHooks<H> {
         self.inner.elected(epoch).await;
     }
     async fn stepped_down(&mut self) {
-        self.inner.stepped_down().await;
+        // Carbon-32 P1-6: clear the fencing epoch BEFORE running teardown hooks so no
+        // background task can stamp a stale epoch while `stepped_down()` is awaiting.
         if let Some((fence, _)) = &self.fence {
             fence.set(0);
         }
+        self.inner.stepped_down().await;
     }
 }
 

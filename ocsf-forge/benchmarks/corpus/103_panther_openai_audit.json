@@ -1,0 +1,28 @@
+{
+  "id": "panther_openai_audit",
+  "category": "cat3_nested_polymorphic_json",
+  "vendor": "OpenAI Audit (Panther Analysis)",
+  "description": "Sanitized authentic OpenAI.Audit JSON telemetry extracted from panther-labs/panther-analysis detection rule unit tests (Apache-2.0).",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "source_repo": "panther-labs/panther-analysis",
+  "source_license": "Apache-2.0",
+  "source_commit": "e9c67b0820fda3031778b116b58bc660bf7f2d03",
+  "source_path": "rules/openai_rules",
+  "samples": [
+    "{\"actor\":{\"session\":{\"ip_address\":\"203.0.113.50\",\"ip_address_details\":{\"city\":\"San Francisco\",\"country\":\"US\"},\"user\":{\"email\":\"user-c28659@corp-e19e.example.com\",\"id\":\"user-developer456\"},\"user_agent\":\"Mozilla/5.0\"},\"type\":\"session\"},\"api_key_created\":{\"data\":{\"name\":\"Production API Key\",\"scopes\":[\"models:read\"]},\"id\":\"key-abc123\"},\"effective_at\":1702857600,\"id\":\"audit_log-test001\",\"object\":\"organization.audit_log\",\"type\":\"api_key.created\"}",
+    "{\"actor\":{\"session\":{\"ip_address\":\"203.0.113.100\",\"user\":{\"email\":\"user-549c55@corp-e19e.example.com\",\"id\":\"user-123\"},\"user_agent\":\"Mozilla/5.0\"},\"type\":\"session\"},\"effective_at\":1702857700,\"id\":\"audit_log-api001\",\"object\":\"organization.audit_log\",\"type\":\"api_key.created\"}",
+    "{\"actor\":{\"session\":{\"ip_address\":\"198.18.0.50\",\"ip_address_details\":{\"city\":\"Beijing\",\"country\":\"CN\"},\"user\":{\"email\":\"user-505fdf@corp-85c5.example.com\",\"id\":\"user-unknown999\"},\"user_agent\":\"python-requests/2.28.0\"},\"type\":\"session\"},\"api_key_deleted\":{\"id\":\"key-production001\"},\"effective_at\":1702857600,\"id\":\"audit_log-test004\",\"object\":\"organization.audit_log\",\"type\":\"api_key.deleted\"}",
+    "{\"actor\":{\"session\":{\"ip_address\":\"203.0.113.75\",\"user\":{\"email\":\"user-98f451@corp-e19e.example.com\",\"id\":\"user-intern001\"},\"user_agent\":\"Mozilla/5.0\"},\"type\":\"session\"},\"api_key_updated\":{\"data\":{\"scopes\":[\"models:write\",\"api_keys:write\",\"admin\"]},\"id\":\"key-existing123\"},\"effective_at\":1702857600,\"id\":\"audit_log-test003\",\"object\":\"organization.audit_log\",\"type\":\"api_key.updated\"}",
+    "{\"actor\":{\"session\":{\"ip_address\":\"203.0.113.100\",\"user\":{\"email\":\"user-70da69@corp-e19e.example.com\",\"id\":\"user-admin123\"},\"user_agent\":\"Mozilla/5.0\"},\"type\":\"session\"},\"effective_at\":1702857600,\"id\":\"audit_log-ip005\",\"ip_allowlist_config_activated\":{\"configs\":[{\"id\":\"ipallow_org-abc123\",\"name\":\"Corporate VPN\"}]},\"object\":\"organization.audit_log\",\"type\":\"ip_allowlist.config.activated\"}",
+    "{\"actor\":{\"session\":{\"ip_address\":\"192.0.2.100\",\"user\":{\"email\":\"user-5c2185@corp-91ad.example.com\",\"id\":\"user-suspicious001\"},\"user_agent\":\"curl/7.68.0\"},\"type\":\"session\"},\"effective_at\":1702857600,\"id\":\"audit_log-ip002\",\"ip_allowlist_config_deactivated\":{\"configs\":[{\"id\":\"ipallow_org-abc123\",\"name\":\"Corporate VPN\"}]},\"object\":\"organization.audit_log\",\"type\":\"ip_allowlist.config.deactivated\"}",
+    "{\"actor\":{\"session\":{\"ip_address\":\"203.0.113.100\",\"user\":{\"email\":\"user-70da69@corp-e19e.example.com\",\"id\":\"user-admin123\"},\"user_agent\":\"Mozilla/5.0\"},\"type\":\"session\"},\"effective_at\":1702857600,\"id\":\"audit_log-ip004\",\"ip_allowlist_created\":{\"allowed_ips\":[\"198.51.100.0/24\"],\"id\":\"ipallow_org-new123\",\"name\":\"New Office Network\"},\"object\":\"organization.audit_log\",\"type\":\"ip_allowlist.created\"}",
+    "{\"actor\":{\"session\":{\"ip_address\":\"203.0.113.100\",\"user\":{\"email\":\"user-70da69@corp-e19e.example.com\",\"id\":\"user-admin123\"},\"user_agent\":\"Mozilla/5.0\"},\"type\":\"session\"},\"effective_at\":1702857600,\"id\":\"audit_log-ip001\",\"ip_allowlist_deleted\":{\"allowed_ips\":[\"203.0.113.0/24\",\"198.51.100.0/24\"],\"id\":\"ipallow_org-abc123\",\"name\":\"Corporate VPN\"},\"object\":\"organization.audit_log\",\"type\":\"ip_allowlist.deleted\"}"
+  ]
+}

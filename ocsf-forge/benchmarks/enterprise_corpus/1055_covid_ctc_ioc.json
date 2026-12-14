@@ -1,0 +1,23 @@
+{
+  "id": "covid_ctc_ioc",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "COVID-19 Cyber Threat Coalition",
+  "description": "Google SecOps [COVID_CTC_IOC] (Value Entry) — COVID-19 Cyber Threat Coalition vetted IOC value-entry CSV feed",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    2001,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time"
+  ],
+  "samples": [
+    "indicator,indicator_type,threat_category,confidence,first_seen,source",
+    "192.0.2.118,ip,phishing,high,2026-11-15T18:00:05Z,ctc-vetted-ip-blocklist",
+    "cdn-sync-update.bad.example,domain,malware_c2,high,2026-11-16T18:05:18Z,ctc-vetted-domain-blocklist",
+    "https://login-verify-sso.bad.example/portal/login,url,credential_harvest,high,2026-11-17T18:10:31Z,ctc-vetted-url-blocklist",
+    "192.0.2.131,ip,botnet_c2,medium,2026-11-18T18:15:44Z,ctc-vetted-ip-blocklist",
+    "telemetry-beacon.bad.example,domain,phishing,high,2026-11-19T18:20:57Z,ctc-vetted-domain-blocklist",
+    "635c661b657eec29ea701e93314b3fb29040be8da20727b40c77033364b6a1c4,sha256,trojan_dropper,high,2026-11-15T18:25:11Z,ctc-vetted-hash-blocklist"
+  ]
+}

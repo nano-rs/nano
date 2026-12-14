@@ -22,7 +22,7 @@ import re
 import io
 import json
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
@@ -60,7 +60,7 @@ def _fragment(url: str) -> dict[str, str]:
 
 def test_events_view_matches_api_and_shows_a_first_page(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.net}"'
+    query = f'metadata.log_source="{soc.net}"'
     total = deep.search(page, soc, query)
     api = deep.api_total(client, soc, query)
     timeline.step("events", shown=total, api=api, truth=soc.by_source[soc.net])
@@ -77,7 +77,7 @@ def test_infinite_scroll_loads_each_event_once(analyst, soc: SocData, timeline) 
     """Scroll like a person: the list keeps loading pages until every event
     is in, and never renders the same event twice."""
     page = analyst.page
-    total = deep.search(page, soc, f'source_type="{soc.net}"')
+    total = deep.search(page, soc, f'metadata.log_source="{soc.net}"')
 
     def scrolled() -> int:
         page.scroll_bottom()
@@ -98,7 +98,7 @@ def test_infinite_scroll_loads_each_event_once(analyst, soc: SocData, timeline) 
 
 def test_table_command_shows_the_selected_columns(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.auth}" status="Failure" | table actor.user.name, device.hostname, src_endpoint.ip'
+    query = f'metadata.log_source="{soc.auth}" status="Failure" | table actor.user.name, device.hostname, src_endpoint.ip'
     total = deep.search(page, soc, query)
     header, rows = deep.table(page)
     timeline.step("table", header=header, rows=len(rows), total=total)
@@ -111,7 +111,7 @@ def test_table_command_shows_the_selected_columns(analyst, soc: SocData, timelin
 
 def test_stats_by_user_with_sort_matches_ground_truth(analyst, soc: SocData, timeline) -> None:
     page = analyst.page
-    query = f'source_type="{soc.auth}" | stats count by actor.user.name | sort -count'
+    query = f'metadata.log_source="{soc.auth}" | stats count by actor.user.name | sort -count'
     deep.search(page, soc, query)
     page.wait_text("Stats", exact=True)
     header, rows = deep.table(page)
@@ -125,7 +125,7 @@ def test_stats_by_user_with_sort_matches_ground_truth(analyst, soc: SocData, tim
 
 def test_multi_aggregate_stats_by_port(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = (f'source_type="{soc.net}" | stats count, dc(device.hostname) AS hosts, '
+    query = (f'metadata.log_source="{soc.net}" | stats count, dc(device.hostname) AS hosts, '
              f'sum(traffic.bytes_out) AS out by dst_endpoint.port | sort dst_endpoint.port')
     deep.search(page, soc, query)
     header, rows = deep.table(page)
@@ -141,7 +141,7 @@ def test_multi_aggregate_stats_by_port(analyst, soc: SocData, timeline) -> None:
 
 def test_timechart_renders_buckets_and_span_chip_rewrites_the_query(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.auth}" | timechart span=1h count'
+    query = f'metadata.log_source="{soc.auth}" | timechart span=1h count'
     deep.search(page, soc, query)
     page.wait_text("Timechart", exact=False)
     page.wait_for({"css": "main .recharts-area"})
@@ -169,7 +169,7 @@ def test_timechart_renders_buckets_and_span_chip_rewrites_the_query(analyst, soc
 def test_timechart_shows_every_bucket(analyst, soc: SocData, timeline) -> None:
     """72 hourly buckets: the table under the chart has all of them."""
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.auth}" | timechart span=1h count'
+    query = f'metadata.log_source="{soc.auth}" | timechart span=1h count'
     deep.search(page, soc, query)
     page.wait_text("Timechart", exact=False)
     if page.count({"role": "button", "name": "Show table", "exact": True}):
@@ -184,7 +184,7 @@ def test_timechart_shows_every_bucket(analyst, soc: SocData, timeline) -> None:
 
 def test_event_stream_chart_types_switch_and_persist(analyst, soc: SocData) -> None:
     page = analyst.page
-    deep.search(page, soc, f'source_type="{soc.dns}"')
+    deep.search(page, soc, f'metadata.log_source="{soc.dns}"')
     chart = {"testid": "timeline-chart"}
     page.wait_for(chart)
     marks = {"Bar chart": ".recharts-bar", "Line chart": ".recharts-line", "Area chart": ".recharts-area"}
@@ -198,7 +198,7 @@ def test_event_stream_chart_types_switch_and_persist(analyst, soc: SocData) -> N
 
 def test_top_command_renders_ranked_bars(analyst, soc: SocData) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.dns}" | top 5 query.hostname'
+    query = f'metadata.log_source="{soc.dns}" | top 5 query.hostname'
     deep.search(page, soc, query)
     api = deep.api_rows(client, soc, query)
     want = sorted(soc.dns_by_domain.items(), key=lambda kv: -kv[1])[:5]
@@ -219,15 +219,15 @@ def test_top_command_renders_ranked_bars(analyst, soc: SocData) -> None:
 # ---------------------------------------------------------------- nPL breadth
 
 NPL_CASES = {
-    "not_equal": ('source_type="{auth}" status!="Success"', lambda s: sum(s.auth_failures_by_user.values())),
-    "regex": ('source_type="{auth}" actor.user.name=/^j.*/',
+    "not_equal": ('metadata.log_source="{auth}" status!="Success"', lambda s: sum(s.auth_failures_by_user.values())),
+    "regex": ('metadata.log_source="{auth}" actor.user.name=/^j.*/',
               lambda s: sum(n for u, n in s.auth_by_user.items() if u.startswith("j"))),
-    "cidr_match": ('source_type="{auth}" | eval internal=cidr_match("10.0.0.0/8", src_endpoint.ip) '
+    "cidr_match": ('metadata.log_source="{auth}" | eval internal=cidr_match("10.0.0.0/8", src_endpoint.ip) '
                    '| where internal=true', lambda s: s.private_src_auth),
-    "is_private_ip": ('source_type="{auth}" | eval priv=is_private_ip(src_endpoint.ip) | where priv=false',
+    "is_private_ip": ('metadata.log_source="{auth}" | eval priv=is_private_ip(src_endpoint.ip) | where priv=false',
                       lambda s: s.by_source[s.auth] - s.private_src_auth),
-    "dedup": ('source_type="{auth}" | dedup actor.user.name', lambda s: len(s.auth_by_user)),
-    "eventstats": ('source_type="{auth}" | eventstats count AS per_user by actor.user.name | where per_user < 2',
+    "dedup": ('metadata.log_source="{auth}" | dedup actor.user.name', lambda s: len(s.auth_by_user)),
+    "eventstats": ('metadata.log_source="{auth}" | eventstats count AS per_user by actor.user.name | where per_user < 2',
                    lambda s: sum(1 for n in s.auth_by_user.values() if n < 2)),
 }
 
@@ -246,7 +246,7 @@ def test_npl_command_matches_api_and_truth(analyst, soc: SocData, case: str, tim
 
 def test_rex_extracts_named_groups(analyst, soc: SocData, timeline) -> None:
     page = analyst.page
-    query = (f'source_type="{soc.net}" | rex field=message ":(?<dport>[0-9]+) out=" '
+    query = (f'metadata.log_source="{soc.net}" | rex field=message ":(?<dport>[0-9]+) out=" '
              f'| stats count by dport')
     deep.search(page, soc, query)
     header, rows = deep.table(page)
@@ -260,7 +260,7 @@ def test_sort_head_returns_exactly_n_rows(analyst, soc: SocData, timeline) -> No
     """The analyst's "top 3 flows by bytes out": the exfil flow first, and
     exactly three rows."""
     page, client = analyst.page, analyst.client
-    query = (f'source_type="{soc.net}" | sort -traffic.bytes_out | head 3 '
+    query = (f'metadata.log_source="{soc.net}" | sort -traffic.bytes_out | head 3 '
              f'| table device.hostname, dst_endpoint.ip, traffic.bytes_out')
     deep.search(page, soc, query)
     header, rows = deep.table(page)
@@ -274,8 +274,8 @@ def test_sort_head_returns_exactly_n_rows(analyst, soc: SocData, timeline) -> No
 
 def test_join_correlates_logons_with_launches_per_host(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = (f'source_type="{soc.proc}" | stats count AS launches by device.hostname '
-             f'| join device.hostname [search source_type="{soc.auth}" | stats count AS logons by device.hostname]')
+    query = (f'metadata.log_source="{soc.proc}" | stats count AS launches by device.hostname '
+             f'| join device.hostname [search metadata.log_source="{soc.auth}" | stats count AS logons by device.hostname]')
     deep.search(page, soc, query)
     header, rows = deep.table(page)
     idx = {h: i for i, h in enumerate(header)}
@@ -306,7 +306,7 @@ def owners_lookup(nano: Nano, soc: SocData):
 def test_lookup_enriches_events_from_a_lookup_table(analyst, soc: SocData, owners_lookup, timeline) -> None:
     page = analyst.page
     name, want = owners_lookup
-    deep.search(page, soc, f'source_type="{soc.auth}" | lookup {name} device.hostname | stats count by owner')
+    deep.search(page, soc, f'metadata.log_source="{soc.auth}" | lookup {name} device.hostname | stats count by owner')
     header, rows = deep.table(page)
     shown = {r[header.index("owner")]: deep.as_int(r[header.index("count")]) for r in rows}
     timeline.step("lookup", shown=shown, want=want)
@@ -317,7 +317,7 @@ def test_lookup_output_clause_enriches_events(analyst, soc: SocData, owners_look
     page = analyst.page
     name, want = owners_lookup
     deep.search(page, soc,
-                f'source_type="{soc.auth}" | lookup {name} device.hostname OUTPUT owner | stats count by owner')
+                f'metadata.log_source="{soc.auth}" | lookup {name} device.hostname OUTPUT owner | stats count by owner')
     header, rows = deep.table(page)
     shown = {r[header.index("owner")]: deep.as_int(r[header.index("count")]) for r in rows}
     timeline.step("lookup OUTPUT", shown=shown, want=want)
@@ -331,9 +331,9 @@ def test_lookup_output_clause_enriches_events(analyst, soc: SocData, owners_look
 @pytest.mark.parametrize(
     "query,code",
     [
-        ('source_type="x" | stats count by', "PARSE_ERROR"),
-        ('source_type="x" | frobnicate everything', "PARSE_ERROR"),
-        ('source_type="x" | eval y=nosuchfn(1)', None),
+        ('metadata.log_source="x" | stats count by', "PARSE_ERROR"),
+        ('metadata.log_source="x" | frobnicate everything', "PARSE_ERROR"),
+        ('metadata.log_source="x" | eval y=nosuchfn(1)', None),
     ],
     ids=["dangling-by", "unknown-command", "unknown-function"],
 )
@@ -348,7 +348,7 @@ def test_bad_queries_show_a_readable_error_and_the_page_recovers(analyst, soc: S
         assert leak not in message, f"internal detail leaks into the error: {message[:300]}"
     assert deep.new_page_errors(analyst) == []
     # Fix the query in the editor: the error clears and results come back.
-    total = deep.run_editor(page, f'source_type="{soc.auth}"')
+    total = deep.run_editor(page, f'metadata.log_source="{soc.auth}"')
     assert total == soc.by_source[soc.auth]
     page.wait_for({"testid": "search-error-drawer"}, gone=True)
 
@@ -358,7 +358,7 @@ def test_bad_queries_show_a_readable_error_and_the_page_recovers(analyst, soc: S
 
 def test_sidebar_top_values_match_truth_and_include_exclude_rewrite_the_query(analyst, soc: SocData, timeline) -> None:
     page = analyst.page
-    total = deep.search(page, soc, f'source_type="{soc.auth}"')
+    total = deep.search(page, soc, f'metadata.log_source="{soc.auth}"')
     want = {u: round(100 * n / total, 1) for u, n in soc.auth_by_user.items()}
     got = eventually(lambda: uilib.sidebar_field(page, "actor.user.name"), timeout=60, interval=2,
                      desc="settled actor.user.name values",
@@ -378,7 +378,7 @@ def test_sidebar_top_values_match_truth_and_include_exclude_rewrite_the_query(an
     assert shown == soc.auth_by_user[target]
 
     # Exclude from the same menu on a fresh run.
-    deep.search(page, soc, f'source_type="{soc.auth}"')
+    deep.search(page, soc, f'metadata.log_source="{soc.auth}"')
     eventually(lambda: uilib.sidebar_field(page, "actor.user.name"), timeout=60, interval=2,
                desc="values", ok=lambda v: target in v.percent)
     page.click(row)
@@ -391,8 +391,9 @@ def test_sidebar_top_values_match_truth_and_include_exclude_rewrite_the_query(an
 
 def test_event_inspector_fields_raw_json_and_copy(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.proc}" process.name="{soc.rare_process}"'
+    query = f'metadata.log_source="{soc.proc}" process.name="{soc.rare_process}"'
     assert deep.search(page, soc, query) == 2
+    page.click({"role": "button", "name": "Panel", "exact": True})
     page.click({"role": "button", "name": "Open event in inspector", "nth": 0})
     page.wait_for({"testid": "event-inspector"})
     page.click({"testid": "inspector-tab-json"})
@@ -417,7 +418,7 @@ def test_event_inspector_fields_raw_json_and_copy(analyst, soc: SocData, timelin
 
 def test_value_menu_pivots_group_by_and_copy(analyst, soc: SocData) -> None:
     page = analyst.page
-    deep.search(page, soc, f'source_type="{soc.auth}" status="Failure"')
+    deep.search(page, soc, f'metadata.log_source="{soc.auth}" status="Failure"')
     value = {"css": '[data-testid="field-value"][data-field="device.hostname"]', "nth": 0}
     page.wait_for(value)
     host = page.texts(value)[0].strip()
@@ -440,7 +441,7 @@ def test_value_menu_pivots_group_by_and_copy(analyst, soc: SocData) -> None:
 
 def test_time_picker_preset_absolute_range_and_drag_zoom(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.auth}"'
+    query = f'metadata.log_source="{soc.auth}"'
     deep.search(page, soc, query)
 
     # Relative preset.
@@ -456,8 +457,8 @@ def test_time_picker_preset_absolute_range_and_drag_zoom(analyst, soc: SocData, 
 
     # Absolute: yesterday 06:00-18:00 UTC.
     day = (soc.end - timedelta(days=1)).date()  # a day that holds seeded events
-    start = datetime(day.year, day.month, day.day, 6, tzinfo=UTC)
-    end = datetime(day.year, day.month, day.day, 18, tzinfo=UTC)
+    start = datetime(day.year, day.month, day.day, 6, tzinfo=timezone.utc)
+    end = datetime(day.year, day.month, day.day, 18, tzinfo=timezone.utc)
     ticks = {"css": '[data-testid="timeline-chart"] .recharts-cartesian-axis-tick'}
     ticks_24h = page.texts(ticks)
     page.click({"testid": "time-range-trigger"})
@@ -526,7 +527,7 @@ def _saved(client: Nano) -> list[dict]:
 
 def test_saved_query_save_and_load(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.auth}" status="Failure" | stats count by actor.user.name'
+    query = f'metadata.log_source="{soc.auth}" status="Failure" | stats count by actor.user.name'
     deep.search(page, soc, query)
     name = f"deep failures {soc.tag}"
     page.click({"role": "button", "name": "Save", "exact": True})
@@ -557,7 +558,7 @@ def test_saved_query_save_and_load(analyst, soc: SocData, timeline) -> None:
 
 def test_saved_query_can_be_edited_and_deleted_in_the_ui(analyst, soc: SocData) -> None:
     page, client = analyst.page, analyst.client
-    query = f'source_type="{soc.dns}"'
+    query = f'metadata.log_source="{soc.dns}"'
     name = f"deep edit {soc.tag}"
     created = expect(client.search_http.post("/api/search/saved", json={
         "name": name, "query": query, "query_mode": "piped", "time_range": soc.window(), "visibility": "private"}),
@@ -579,7 +580,7 @@ def test_saved_query_can_be_edited_and_deleted_in_the_ui(analyst, soc: SocData) 
     page.click({"role": "button", "name": "Edit query", "within": row})
     form = {"testid": "saved-query-edit-form"}
     page.wait_for(form)
-    renamed, requery = f"deep edited {soc.tag}", f'source_type="{soc.dns}" query.hostname="github.com"'
+    renamed, requery = f"deep edited {soc.tag}", f'metadata.log_source="{soc.dns}" query.hostname="github.com"'
     page.fill(uilib.field({"css": f"#sq-edit-name-{sid}"}, renamed),
               uilib.field({"css": f"#sq-edit-query-{sid}"}, requery),
               uilib.field({"css": f"#sq-edit-desc-{sid}"}, "edited in the palette"))
@@ -604,7 +605,7 @@ def test_saved_query_can_be_edited_and_deleted_in_the_ui(analyst, soc: SocData) 
 
 def test_saved_query_keeps_its_description(analyst, soc: SocData) -> None:
     page, client = analyst.page, analyst.client
-    deep.search(page, soc, f'source_type="{soc.proc}"')
+    deep.search(page, soc, f'metadata.log_source="{soc.proc}"')
     name, description = f"deep desc {soc.tag}", "Process launches across the fleet"
     page.click({"role": "button", "name": "Save", "exact": True})
     page.fill(uilib.field({"placeholder": "e.g. Failed console logins"}, name),
@@ -620,7 +621,7 @@ def test_saved_query_keeps_its_description(analyst, soc: SocData) -> None:
 
 def test_csv_export_of_events_and_stats(analyst, soc: SocData, timeline) -> None:
     page = analyst.page
-    query = f'source_type="{soc.auth}" | stats count by actor.user.name'
+    query = f'metadata.log_source="{soc.auth}" | stats count by actor.user.name'
     deep.search(page, soc, query)
     name, text = page.download({"css": 'main button[title="Export"]'})
     rows = list(csv.DictReader(io.StringIO(text)))
@@ -628,7 +629,7 @@ def test_csv_export_of_events_and_stats(analyst, soc: SocData, timeline) -> None
     assert name.endswith(".csv")
     assert {r["actor.user.name"]: int(r["count"]) for r in rows} == soc.auth_by_user
 
-    shown = deep.search(page, soc, f'source_type="{soc.proc}" device.hostname="{soc.rare_process_host}"')
+    shown = deep.search(page, soc, f'metadata.log_source="{soc.proc}" device.hostname="{soc.rare_process_host}"')
     loaded = int(page.attr(deep.RESULTS, "data-shown") or 0)
     _, text = page.download({"testid": "export-csv"})
     rows = list(csv.DictReader(io.StringIO(text)))
@@ -639,7 +640,7 @@ def test_csv_export_of_events_and_stats(analyst, soc: SocData, timeline) -> None
 
 def test_timechart_export_downloads_the_buckets(analyst, soc: SocData) -> None:
     page = analyst.page
-    deep.search(page, soc, f'source_type="{soc.auth}" | timechart span=6h count')
+    deep.search(page, soc, f'metadata.log_source="{soc.auth}" | timechart span=6h count')
     page.wait_text("Timechart", exact=False)
     export = {"css": 'main button[title="Export"]'}
     assert page.count(export) == 1, "the timechart has no Export button"
@@ -656,8 +657,8 @@ def test_timechart_export_downloads_the_buckets(analyst, soc: SocData) -> None:
 
 def test_search_history_records_runs_and_recalls_a_query(analyst, soc: SocData, timeline) -> None:
     page, client = analyst.page, analyst.client
-    first = f'source_type="{soc.dns}" query.hostname="github.com"'
-    second = f'source_type="{soc.net}" dst_endpoint.port=3389'
+    first = f'metadata.log_source="{soc.dns}" query.hostname="github.com"'
+    second = f'metadata.log_source="{soc.net}" dst_endpoint.port=3389'
     deep.search(page, soc, first)
     deep.run_editor(page, second)
     hist = eventually(lambda: expect(client.api.get("/api/search/history"), 200), timeout=15,
@@ -675,16 +676,24 @@ def test_search_history_records_runs_and_recalls_a_query(analyst, soc: SocData, 
 
 
 def test_compiled_sql_has_one_where_and_no_explicit_prewhere(analyst, soc: SocData) -> None:
-    """Inspect SQL shows the generated ClickHouse SQL; it must follow the
-    single-WHERE rule (NAN-1412: no explicit PREWHERE)."""
-    page = analyst.page
-    deep.search(page, soc, f'source_type="{soc.auth}" status="Failure" | stats count by actor.user.name')
-    page.click({"role": "button", "name": "More", "exact": True})
-    page.click({"role": "menuitem", "name": "Inspect SQL"})
-    page.wait_text("Compiled SQL", exact=False, timeout_ms=30_000)
-    sql = eventually(page.main_text, timeout=30, interval=1, desc="compiled SQL text",
-                     ok=lambda t: "SELECT" in t and "WHERE" in t)
-    assert "PREWHERE" not in sql.upper()
+    """/api/search/explain returns the generated ClickHouse SQL; it must follow
+    the single-WHERE rule (NAN-1412: no explicit PREWHERE)."""
+    body = expect(
+        analyst.client.api.post(
+            "/api/search/explain",
+            json={
+                "query": f'metadata.log_source="{soc.auth}" status="Failure" | stats count by actor.user.name',
+                "time_range": {
+                    "start": soc.start.isoformat().replace("+00:00", "Z"),
+                    "end": soc.end.isoformat().replace("+00:00", "Z"),
+                },
+            },
+        ),
+        200,
+    )
+    sql = body.get("sql") or ""
+    assert "SELECT" in sql.upper() and "WHERE" in sql.upper(), body
+    assert "PREWHERE" not in sql.upper(), sql
 
 
 # ---------------------------------------------------------------- prevalence and rarity
@@ -704,7 +713,7 @@ def test_rarity_scatter_marks_the_rare_binary_and_clicks_through(analyst, soc: S
     now = soc.end  # the seeded tail, not wall-clock: kept-stack re-runs reuse the rows
     extra = f"&start={(now - timedelta(hours=1)).isoformat().replace('+00:00', 'Z')}" \
             f"&end={(now + timedelta(minutes=5)).isoformat().replace('+00:00', 'Z')}&view=rarity"
-    uilib.run_search(page, f'source_type="{soc.proc}"', extra=extra)
+    uilib.run_search(page, f'metadata.log_source="{soc.proc}"', extra=extra)
     page.click({"testid": "timeline-tab-rarity"})
     dot = {"css": f'[data-testid="rarity-dot"][data-artifact="{soc.rare_hash}"]'}
     page.wait_for(dot, timeout_ms=90_000)
@@ -734,7 +743,7 @@ def test_rarity_marks_only_the_rare_domain_on_ocsf_dns(analyst, soc: SocData, ti
     now = soc.end  # the seeded tail, not wall-clock: kept-stack re-runs reuse the rows
     extra = f"&start={(now - timedelta(hours=1)).isoformat().replace('+00:00', 'Z')}" \
             f"&end={(now + timedelta(minutes=5)).isoformat().replace('+00:00', 'Z')}&view=rarity"
-    uilib.run_search(page, f'source_type="{soc.dns}"', extra=extra)
+    uilib.run_search(page, f'metadata.log_source="{soc.dns}"', extra=extra)
     page.click({"testid": "timeline-tab-rarity"})
     rare = {"css": f'[data-testid="rarity-dot"][data-artifact="{soc.rare_domain}"]'}
     page.wait_for(rare, timeout_ms=90_000)
@@ -759,6 +768,7 @@ def test_rarity_marks_only_the_rare_domain_on_ocsf_dns(analyst, soc: SocData, ti
 
 
 def _inspector_json(page: uilib.UiPage) -> dict:
+    page.click({"role": "button", "name": "Panel", "exact": True})
     page.click({"role": "button", "name": "Open event in inspector", "nth": 0})
     page.click({"testid": "inspector-tab-json"})
     page.wait_for({"testid": "inspector-json"})
@@ -776,7 +786,7 @@ def test_prevalence_filter_values_match_the_prevalence_api(analyst, soc: SocData
     truth = _bulk_prevalence(client, soc.rare_hash)
     assert truth["host_count"] == 1 and truth["is_rare"] is True and truth["total_occurrences"] == 2, truth
 
-    query = f'source_type="{soc.proc}" process.name="{soc.rare_process}" | prevalence hash_prevalence < 5'
+    query = f'metadata.log_source="{soc.proc}" process.name="{soc.rare_process}" | prevalence hash_prevalence < 5'
     shown = deep.search(page, soc, query)
     api = deep.api_rows(client, soc, query)
     assert shown == len(api) == 2
@@ -793,7 +803,7 @@ def test_prevalence_filter_values_match_the_prevalence_api(analyst, soc: SocData
         assert str(inspected.get(key)) == str(api[0][key]), f"{key}: UI {inspected.get(key)!r} != API {api[0][key]!r}"
 
     # Over the whole process source, `< 2` hosts keeps only the rare binary.
-    deep.search(page, soc, f'source_type="{soc.proc}" | prevalence hash_prevalence < 2 | stats count by process.name')
+    deep.search(page, soc, f'metadata.log_source="{soc.proc}" | prevalence hash_prevalence < 2 | stats count by process.name')
     header, rows = deep.table(page)
     assert {r[0]: deep.as_int(r[1]) for r in rows} == {soc.rare_process: 2}, rows
 
@@ -806,7 +816,7 @@ def test_prevalence_enrich_true_matches_the_prevalence_api(analyst, soc: SocData
     page, client = analyst.page, analyst.client
     truth = _bulk_prevalence(client, soc.rare_hash)
     assert truth["host_count"] == 1 and truth["is_rare"] is True, truth
-    query = f'source_type="{soc.proc}" process.name="{soc.rare_process}" | prevalence enrich=true'
+    query = f'metadata.log_source="{soc.proc}" process.name="{soc.rare_process}" | prevalence enrich=true'
     shown = deep.search(page, soc, query)
     api = deep.api_rows(client, soc, query)
     assert shown == len(api) == 2
@@ -825,9 +835,9 @@ def test_prevalence_enrich_true_matches_the_prevalence_api(analyst, soc: SocData
     # process launches over the whole source. NAN-5722: at 24h too; both count
     # the 30-day baseline (the 72h seed's common binaries have hosts outside
     # 24h, which the API used to drop: 13 hosts vs 14).
-    for q, window in ((f'source_type="{soc.dns}" query.hostname="{soc.rare_domain}" | prevalence enrich=true', "30d"),
-                      (f'source_type="{soc.proc}" | prevalence enrich=true | head 50', "30d"),
-                      (f'source_type="{soc.proc}" | prevalence enrich=true window=24h | head 50', "24h")):
+    for q, window in ((f'metadata.log_source="{soc.dns}" query.hostname="{soc.rare_domain}" | prevalence enrich=true', "30d"),
+                      (f'metadata.log_source="{soc.proc}" | prevalence enrich=true | head 50', "30d"),
+                      (f'metadata.log_source="{soc.proc}" | prevalence enrich=true window=24h | head 50', "24h")):
         rows = deep.api_rows(client, soc, q, limit=50)
         assert rows, q
         decorated = [r for r in rows if r.get("prevalence_artifact")]

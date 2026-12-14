@@ -19,10 +19,10 @@ SUMMARY="$OUT_DIR/openapi-summary.md"
 mkdir -p "$OUT_DIR"
 
 echo "▶ Building export_openapi binary..."
-cargo build --bin export_openapi --quiet
+cargo build --release --locked --bin export_openapi --quiet
 
 echo "▶ Writing $SPEC..."
-cargo run --bin export_openapi --quiet > "$SPEC"
+cargo run --release --locked --bin export_openapi --quiet > "$SPEC"
 echo "  $(wc -c < "$SPEC" | tr -d ' ') bytes"
 
 echo "▶ Writing compact markdown summary $SUMMARY..."

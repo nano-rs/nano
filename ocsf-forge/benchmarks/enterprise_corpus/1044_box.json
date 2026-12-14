@@ -1,0 +1,26 @@
+{
+  "id": "box",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Box",
+  "description": "Google SecOps [BOX] (JSON) — Box Enterprise Events API JSON covering auth, file hosting, and Shield alerts",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6006,
+    3002,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"type\":\"event\",\"event_id\":\"a20667f3-75e6-4cce-a58e-af006c372db6\",\"event_type\":\"LOGIN\",\"created_at\":\"2026-11-15T17:00:05Z\",\"created_by\":{\"type\":\"user\",\"id\":\"200400\",\"name\":\"Alex Morgan\",\"login\":\"a.morgan@corp.example\"},\"ip_address\":\"192.0.2.14\",\"source\":{\"item_type\":\"user\",\"item_id\":\"1001\",\"item_name\":\"Alex Morgan\",\"parent\":{\"type\":\"folder\",\"id\":\"33100\",\"name\":\"Enterprise_Docs\"}},\"additional_details\":{\"summary\":\"Web session authenticated\",\"size\":10240}}",
+    "{\"type\":\"event\",\"event_id\":\"ebb5391c-2e88-4162-a6f1-668b6f1396a9\",\"event_type\":\"DOWNLOAD\",\"created_at\":\"2026-11-16T17:10:18Z\",\"created_by\":{\"type\":\"user\",\"id\":\"200401\",\"name\":\"Bina Patel\",\"login\":\"b.patel@corp.example\"},\"ip_address\":\"192.0.2.27\",\"source\":{\"item_type\":\"file\",\"item_id\":\"88412011\",\"item_name\":\"Q4_Board_Deck.pptx\",\"parent\":{\"type\":\"folder\",\"id\":\"33100\",\"name\":\"Enterprise_Docs\"}},\"additional_details\":{\"summary\":\"Downloaded via Box Web\",\"size\":20480}}",
+    "{\"type\":\"event\",\"event_id\":\"1e3a25ca-446d-48ec-ab93-278b536359f1\",\"event_type\":\"UPLOAD\",\"created_at\":\"2026-11-17T17:20:31Z\",\"created_by\":{\"type\":\"user\",\"id\":\"200402\",\"name\":\"Carlos Rivera\",\"login\":\"c.rivera@corp.example\"},\"ip_address\":\"192.0.2.48\",\"source\":{\"item_type\":\"file\",\"item_id\":\"88412054\",\"item_name\":\"Vendor_Audit_2026.xlsx\",\"parent\":{\"type\":\"folder\",\"id\":\"33100\",\"name\":\"Enterprise_Docs\"}},\"additional_details\":{\"summary\":\"Uploaded to Finance folder\",\"size\":30720}}",
+    "{\"type\":\"event\",\"event_id\":\"d5ea85cd-a9aa-419c-ad5b-394d4a00b5ed\",\"event_type\":\"SHARE\",\"created_at\":\"2026-11-18T17:30:44Z\",\"created_by\":{\"type\":\"user\",\"id\":\"200403\",\"name\":\"Dana Kim\",\"login\":\"d.kim@corp.example\"},\"ip_address\":\"192.0.2.63\",\"source\":{\"item_type\":\"file\",\"item_id\":\"88412099\",\"item_name\":\"Product_Roadmap_2027.pdf\",\"parent\":{\"type\":\"folder\",\"id\":\"33100\",\"name\":\"Enterprise_Docs\"}},\"additional_details\":{\"summary\":\"Created shared link with company access\",\"size\":40960}}",
+    "{\"type\":\"event\",\"event_id\":\"1475c81e-95b6-40c4-ab29-61580a5c94a3\",\"event_type\":\"COLLABORATION_INVITE\",\"created_at\":\"2026-11-19T17:40:57Z\",\"created_by\":{\"type\":\"user\",\"id\":\"200404\",\"name\":\"Elena Vance\",\"login\":\"e.vance@corp.example\"},\"ip_address\":\"192.0.2.77\",\"source\":{\"item_type\":\"folder\",\"item_id\":\"441021\",\"item_name\":\"Partner_Exchange\",\"parent\":{\"type\":\"folder\",\"id\":\"33100\",\"name\":\"Enterprise_Docs\"}},\"additional_details\":{\"summary\":\"Invited external collaborator\",\"size\":51200}}",
+    "{\"type\":\"event\",\"event_id\":\"94135720-95a9-4e0d-ac70-164c764d4482\",\"event_type\":\"SHIELD_ALERT\",\"created_at\":\"2026-11-15T17:50:11Z\",\"created_by\":{\"type\":\"user\",\"id\":\"200405\",\"name\":\"Femi Okonkwo\",\"login\":\"f.okonkwo@corp.example\"},\"ip_address\":\"192.0.2.91\",\"source\":{\"item_type\":\"file\",\"item_id\":\"88412142\",\"item_name\":\"Customer_Export.csv\",\"parent\":{\"type\":\"folder\",\"id\":\"33100\",\"name\":\"Enterprise_Docs\"}},\"additional_details\":{\"summary\":\"Anomalous download volume detected\",\"size\":61440}}",
+    "{\"type\":\"event\",\"event_id\":\"51d1828f-d440-4e96-a1a7-78bce04da667\",\"event_type\":\"DELETE\",\"created_at\":\"2026-11-16T17:01:24Z\",\"created_by\":{\"type\":\"user\",\"id\":\"200406\",\"name\":\"Grace Chen\",\"login\":\"g.chen@corp.example\"},\"ip_address\":\"192.0.2.104\",\"source\":{\"item_type\":\"file\",\"item_id\":\"88412188\",\"item_name\":\"Draft_Contract_v1.docx\",\"parent\":{\"type\":\"folder\",\"id\":\"33100\",\"name\":\"Enterprise_Docs\"}},\"additional_details\":{\"summary\":\"Moved file to trash\",\"size\":71680}}"
+  ]
+}

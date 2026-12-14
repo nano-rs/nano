@@ -100,7 +100,12 @@ import { searchPivotAction } from './alerts/alertsPivt';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { UpstreamMergeModal } from '@/components/repositories/UpstreamMergeModal';
 import { ruleDiffAccess } from '@/components/repositories/repository-action-policy';
-import type { AiTriageHints, CaseVisibility, TestDetectionResult } from '@/lib/api/types';
+import type {
+  AiTriageHints,
+  CaseVisibility,
+  RuleVersionResponse,
+  TestDetectionResult,
+} from '@/lib/api/types';
 import type { PlaybookSelectorMode } from '@/enterprise/components/detection/editor/RulePlaybookSelector';
 
 export function RuleEditorRedesign() {
@@ -125,7 +130,12 @@ export function RuleEditorRedesign() {
   const initialQuery = searchParams.get('query') || '';
   const initialName = searchParams.get('name') || '';
   const initialDescription = searchParams.get('description') || '';
-  const initialSeverity = (searchParams.get('severity') || 'medium') as 'critical' | 'high' | 'medium' | 'low';
+  const initialSeverity = (searchParams.get('severity') || 'medium') as
+    | 'critical'
+    | 'high'
+    | 'medium'
+    | 'low'
+    | 'informational';
   const initialNarrative = searchParams.get('narrative') || '';
   const initialTactics = searchParams.get('mitre_tactics')?.split(',').filter(Boolean) || [];
   const initialTechniques = searchParams.get('mitre_techniques')?.split(',').filter(Boolean) || [];
@@ -144,7 +154,7 @@ export function RuleEditorRedesign() {
 
   // The rail's Archived tab lists deleted (archived) rules (NAN-3816).
   const { data: apiRules, loading: rulesLoading, refetch: refetchRules } = useDetections({ includeArchived: true });
-  const { data: apiRule, loading: ruleLoading, refetch: refetchRule } = useDetection(id);
+  const { data: apiRule, loading: ruleLoading, error: ruleError, refetch: refetchRule } = useDetection(id);
   // NAN-5683: an archived (deleted) rule opened by URL is read-only. It no
   // longer runs and the API refuses every rule action but unarchive (404),
   // so nothing that writes, tests or tunes it is offered.
@@ -242,6 +252,7 @@ export function RuleEditorRedesign() {
   // Inspector drawer + Docs tab in PR 3/4 — for this PR we render summaries
   // and link out to the legacy editor for the revert action.
   const [versions, setVersions] = useState<RuleVersionSummary[]>([]);
+  const [versionsError, setVersionsError] = useState<string | null>(null);
   // NAN-5315: bumped after a successful save so the version panel refetches
   // (the save writes a new version; keying the fetch on `id` alone left the
   // panel stale until a reload).
@@ -256,6 +267,7 @@ export function RuleEditorRedesign() {
   useEffect(() => {
     if (!id) {
       setVersions([]);
+      setVersionsError(null);
       return;
     }
     let cancelled = false;
@@ -263,35 +275,58 @@ export function RuleEditorRedesign() {
       try {
         const base = import.meta.env.VITE_API_URL ?? '';
         const resp = await authenticatedFetch(`/api/rules/${id}/versions`, `${base}/api/rules/${id}/versions`);
-        if (!resp.ok || cancelled) return;
-        type ApiVersion = {
-          id: number;
-          version_number?: number;
-          created_at?: string;
-          modified_by?: string;
-          change_description?: string;
-          // NAN-5315: the API's RuleVersion carries `change_reason`.
-          change_reason?: string;
-        };
+        if (cancelled) return;
+        if (!resp.ok) {
+          setVersions([]);
+          setVersionsError(`HTTP ${resp.status}`);
+          return;
+        }
+        // The API's RuleVersionResponse: the author is `created_by_name`
+        // (display) / `created_by` (id); there is no `modified_by`.
+        type ApiVersion = Pick<
+          RuleVersionResponse,
+          'id' | 'version_number' | 'created_at' | 'created_by' | 'created_by_name' | 'change_reason'
+        >;
         const raw = (await resp.json()) as ApiVersion[];
-        if (cancelled || !Array.isArray(raw)) return;
+        if (cancelled) return;
+        if (!Array.isArray(raw)) {
+          setVersions([]);
+          setVersionsError('unexpected response');
+          return;
+        }
+        setVersionsError(null);
         setVersions(
           raw.map((v) => ({
             id: v.id,
             label: v.version_number != null ? `v${v.version_number}` : `#${v.id}`,
+            versionNumber: v.version_number ?? undefined,
             when: v.created_at ? relativeTime(v.created_at) : undefined,
-            by: v.modified_by,
-            msg: v.change_reason ?? v.change_description,
+            by: v.created_by_name || v.created_by || undefined,
+            msg: v.change_reason,
           })),
         );
-      } catch {
-        if (!cancelled) setVersions([]);
+      } catch (e: unknown) {
+        if (!cancelled) {
+          setVersions([]);
+          setVersionsError(e instanceof Error ? e.message : 'request failed');
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
   }, [id, versionsNonce]);
+
+  // `?version=<id>` (the Matches Rule logic tab links version rows here):
+  // once the rule loads, open the inspector on that version. Once per id.
+  const versionParam = searchParams.get('version');
+  const [consumedVersionParam, setConsumedVersionParam] = useState<string | null>(null);
+  useEffect(() => {
+    if (!apiRule || !versionParam || consumedVersionParam === versionParam) return;
+    setConsumedVersionParam(versionParam);
+    setInspectorCollapsed(false);
+    setPendingVersionFocusId(versionParam);
+  }, [apiRule, versionParam, consumedVersionParam]);
 
   // Populate MITRE autocomplete when the directory loads.
   useEffect(() => {
@@ -533,16 +568,24 @@ export function RuleEditorRedesign() {
   // confirm before navigating away. Browser close / refresh is covered by the
   // beforeunload handler above.
   const shouldBlockNav = hasChanges || (isNewMode && (Boolean(actualQuery.trim()) || Boolean(metadata.title)));
-  const [pendingNavPath, setPendingNavPath] = useState<string | null>(null);
+  // A path, or a history delta (`-1` for the top bar's Back).
+  const [pendingNavPath, setPendingNavPath] = useState<string | number | null>(null);
+  const goTo = useCallback(
+    (target: string | number) => {
+      if (typeof target === 'number') navigate(target);
+      else navigate(target);
+    },
+    [navigate],
+  );
   const requestNav = useCallback(
-    (path: string) => {
+    (path: string | number) => {
       if (shouldBlockNav) {
         setPendingNavPath(path);
       } else {
-        navigate(path);
+        goTo(path);
       }
     },
-    [shouldBlockNav, navigate],
+    [shouldBlockNav, goTo],
   );
 
   const validateSaveReady = useCallback((): string | null => {
@@ -1121,6 +1164,21 @@ export function RuleEditorRedesign() {
       : ['Help me write this detection'],
   });
 
+  // The editor's (possibly unsaved) dataset / schedule / lookback, so an
+  // unsaved test of a risk, spans or metrics rule runs against that dataset
+  // and steps at the rule's own cadence rather than the backend defaults.
+  const unsavedTestTarget = useMemo(() => {
+    const lookback = metadata.lookback ? parseLookbackToMinutes(metadata.lookback) : null;
+    return {
+      dataset: metadata.dataset?.trim() || undefined,
+      scheduleCron:
+        metadata.detection_mode === 'scheduled' && metadata.schedule?.trim()
+          ? metadata.schedule.trim()
+          : undefined,
+      lookbackMinutes: lookback && lookback > 0 ? lookback : undefined,
+    };
+  }, [metadata.dataset, metadata.detection_mode, metadata.schedule, metadata.lookback]);
+
   const handleRunTest = useCallback(async () => {
     try {
       let result: TestDetectionResult;
@@ -1132,7 +1190,7 @@ export function RuleEditorRedesign() {
           toast.error('Query is empty');
           return;
         }
-        result = await testQueryMut({ query: actualQuery, days: 7 });
+        result = await testQueryMut({ query: actualQuery, days: 7, ...unsavedTestTarget });
       }
       setLastTest(result);
       if (result.total_matches === 0) {
@@ -1143,7 +1201,7 @@ export function RuleEditorRedesign() {
     } catch (e: unknown) {
       toast.error('Test failed', { description: e instanceof Error ? e.message : 'Unknown error' });
     }
-  }, [id, isNewMode, actualQuery, editorContent, savedContent, testDetectionMut, testQueryMut]);
+  }, [id, isNewMode, actualQuery, editorContent, savedContent, testDetectionMut, testQueryMut, unsavedTestTarget]);
 
   const lastSavedLabel = useMemo(() => {
     if (!apiRule?.updated_at) return undefined;
@@ -1155,6 +1213,22 @@ export function RuleEditorRedesign() {
     return (
       <div className="h-full flex items-center justify-center">
         <LoadingIcon className="w-8 h-8 text-muted-foreground" />
+      </div>
+    );
+  }
+
+  // A failed load is not "not found": say what failed and offer a retry.
+  if (id && !apiRule && !ruleLoading && !isNewMode && ruleError && ruleError.status !== 404) {
+    return (
+      <div className="h-full flex items-center justify-center">
+        <div className="text-center max-w-md" role="alert">
+          <ShieldPlus className="w-12 h-12 text-muted-foreground mx-auto mb-4" strokeWidth={1.5} />
+          <p className="text-foreground text-[13px] font-medium">Could not load this rule</p>
+          <p className="mt-1 font-mono text-[11px] text-muted-foreground break-all">{ruleError.message}</p>
+          <Button variant="outline" onClick={() => refetchRule()} className="mt-4">
+            Retry
+          </Button>
+        </div>
       </div>
     );
   }
@@ -1250,7 +1324,7 @@ export function RuleEditorRedesign() {
           valid={!validation || validation.valid}
           viewMode={viewMode}
           onViewMode={handleViewMode}
-          onBack={() => navigate(-1)}
+          onBack={() => requestNav(-1)}
           onSave={ruleActions.save ? handleSave : undefined}
           onDiscard={ruleActions.discard ? handleDiscard : undefined}
           onFormat={ruleActions.format ? handleFormat : undefined}
@@ -1303,6 +1377,7 @@ export function RuleEditorRedesign() {
           matchCount={apiRule?.match_count}
           lastSavedLabel={lastSavedLabel}
           versions={versions}
+          versionsError={versionsError}
           // NAN-5842: a rule that never fired has no key in the stats map; once
           // the map has loaded that means zero matches, not "no data".
           dailyStats={id && detectionStats ? (detectionStats[id] ?? []) : undefined}
@@ -1394,6 +1469,9 @@ export function RuleEditorRedesign() {
         ruleId={isNewMode || editorContent !== savedContent ? undefined : id}
         runSavedTest={testDetectionMut}
         runUnsavedTest={testQueryMut}
+        dataset={unsavedTestTarget.dataset}
+        scheduleCron={unsavedTestTarget.scheduleCron}
+        lookbackMinutes={unsavedTestTarget.lookbackMinutes}
         onApplyQuery={
           canWrite
             ? (nextQuery) => {
@@ -1484,7 +1562,7 @@ export function RuleEditorRedesign() {
               onClick={() => {
                 const target = pendingNavPath;
                 setPendingNavPath(null);
-                if (target) navigate(target);
+                if (target !== null) goTo(target);
               }}
             >
               Discard and leave

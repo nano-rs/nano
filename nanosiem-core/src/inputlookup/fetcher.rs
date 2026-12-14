@@ -63,6 +63,9 @@ pub enum FetchError {
 
     #[error("Failed to read response body: {0}")]
     BodyReadError(String),
+
+    #[error("Outbound URL lookups are disabled in air-gapped mode (AIRGAP_MODE=true)")]
+    AirGapDisabled,
 }
 
 /// Cached response entry
@@ -233,6 +236,28 @@ impl UrlFetcher {
         timeout_secs: Option<u32>,
         cache_ttl_secs: u32,
     ) -> Result<FetchResult, FetchError> {
+        self.fetch_with_airgap(
+            crate::ai_provider::airgap_mode_enabled(),
+            url,
+            timeout_secs,
+            cache_ttl_secs,
+        )
+        .await
+    }
+
+    async fn fetch_with_airgap(
+        &self,
+        air_gapped: bool,
+        url: &str,
+        timeout_secs: Option<u32>,
+        cache_ttl_secs: u32,
+    ) -> Result<FetchResult, FetchError> {
+        // Air-gap transport chokepoint: refuse all outbound URL fetches before
+        // cache lookup, DNS resolution, or TCP connect when AIRGAP_MODE=true.
+        if air_gapped {
+            return Err(FetchError::AirGapDisabled);
+        }
+
         // Check cache first (if caching is enabled). NAN-5443: only for a host
         // the allowlist admits NOW, so a host an administrator removes stops
         // being served from cache at once. A refused host skips the cache and
@@ -491,7 +516,8 @@ fn classify_fetch_error(error: &FetchError) -> (FetchOutcome, Option<&str>) {
         FetchError::HttpStatus { .. } => (FetchOutcome::HttpError, None),
         FetchError::HttpError(_)
         | FetchError::ResponseTooLarge { .. }
-        | FetchError::BodyReadError(_) => (FetchOutcome::Failed, None),
+        | FetchError::BodyReadError(_)
+        | FetchError::AirGapDisabled => (FetchOutcome::Failed, None),
     }
 }
 
@@ -698,6 +724,18 @@ mod tests {
         let hit = fetcher.fetch("https://good.example/x", None, 60).await.unwrap();
         assert!(hit.from_cache);
         assert_eq!(hit.body, "fresh");
+    }
+
+    #[tokio::test]
+    async fn airgap_mode_refuses_url_fetch_before_cache_or_network() {
+        let fetcher = UrlFetcher::new(listed(&["good.example"]));
+        // Even a cached entry must be refused when air-gap mode is active.
+        fetcher.set_cached("https://good.example/x", "cached", Duration::from_secs(60));
+        let err = fetcher
+            .fetch_with_airgap(true, "https://good.example/x", None, 60)
+            .await
+            .expect_err("airgap must refuse outbound URL fetches");
+        assert!(matches!(err, FetchError::AirGapDisabled), "got {err:?}");
     }
 }
 

@@ -1,0 +1,25 @@
+{
+  "id": "synology",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Synology",
+  "description": "Google SecOps [SYNOLOGY] (SYSLOG , JSON) — Synology DSM Log Center syslog SMB WinFileService, Connection, and System audit events",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    1001,
+    3002,
+    4006
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "device.hostname"
+  ],
+  "samples": [
+    "<134>Nov 18 21:05:12 syno-nas01.corp.internal WinFileService: Event: read, Path: [/Finance_Archive/2026/budget_v3.xlsx], File/Folder: File, Size: 2.41 MB, User: [j.baker], IP: [10.22.4.77]",
+    "<134>Nov 18 21:13:29 syno-nas01.corp.internal WinFileService: Event: write, Path: [/Engineering_CAD/turbine_v9.step], File/Folder: File, Size: 48.12 MB, User: [m.chen], IP: [10.20.4.41]",
+    "<132>Nov 18 21:22:05 syno-nas01.corp.internal Connection: User [admin_test] from [198.51.100.141] failed to sign in to [DSM] via [password] due to authorization failure.",
+    "<134>Nov 18 21:30:41 syno-nas01.corp.internal Connection: User [nas_admin] from [10.10.3.14] signed in to [DSM] successfully via [password+2FA].",
+    "<132>Nov 18 21:39:18 syno-nas01.corp.internal WinFileService: Event: delete, Path: [/HR_Confidential/2025_reviews.zip], File/Folder: File, Size: 18.40 MB, User: [s.davis], IP: [10.22.1.18]",
+    "<134>Nov 18 21:47:55 syno-nas01.corp.internal System: User [nas_admin] from [10.10.3.14] enabled [Immutable Snapshot] on shared folder [Finance_Archive].",
+    "<134>Nov 18 21:56:32 syno-nas01.corp.internal WinFileService: Event: rename, Path: [/Marketing/Q4_Launch.pptx -> /Marketing/Q4_Launch_FINAL.pptx], File/Folder: File, Size: 12.80 MB, User: [h.clark], IP: [10.25.1.19]"
+  ]
+}

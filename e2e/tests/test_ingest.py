@@ -11,6 +11,12 @@ from nano_e2e.stack import Stack
 from nano_e2e.waits import INGEST_VISIBLE, VECTOR_RELOAD, eventually
 
 
+def _row_source(row: dict) -> str | None:
+    meta = row.get("metadata")
+    nested = meta.get("log_source") if isinstance(meta, dict) else None
+    return row.get("metadata.log_source") or nested or row.get("source_type")
+
+
 def test_token_lifecycle(stack: Stack, nano: Nano, token_source, mark: str, timeline) -> None:
     src = token_source()
     timeline.step("source+token ready", route_key=src.route_key)
@@ -33,14 +39,14 @@ def test_token_lifecycle(stack: Stack, nano: Nano, token_source, mark: str, time
             desc=f"event {m} searchable",
         )
         assert len(rows) == 1, f"expected exactly one row for {m}, got {len(rows)}"
-        assert rows[0].get("source_type") == src.route_key, f"token must decide the source: {rows[0]}"
+        assert _row_source(rows[0]) == src.route_key, f"token must decide the source: {rows[0]}"
     spoofed = nano.rows(f'"{spoof_mark}"', limit=10)[0]
     assert "e2e_spoofed_type" in row_text(spoofed), f"claimed_source_type not kept: {spoofed}"
-    assert spoofed.get("source_type") != "e2e_spoofed_type"
+    assert _row_source(spoofed) != "e2e_spoofed_type"
     timeline.step("all three searchable as the token's source")
 
-    # Scoped search by source_type returns exactly this source's events.
-    scoped = nano.rows(f'source_type="{src.route_key}" "{mark}"', limit=50)
+    # Scoped search by metadata.log_source returns exactly this source's events.
+    scoped = nano.rows(f'metadata.log_source="{src.route_key}" "{mark}"', limit=50)
     assert {m for m in (hec_mark, http_mark, spoof_mark) if any(m in row_text(x) for x in scoped)} == {
         hec_mark,
         http_mark,
@@ -94,7 +100,7 @@ def test_tokens_are_isolated_per_source(stack: Stack, nano: Nano, token_source, 
     assert ingest.hec(stack.hec_url, b.token, {"message": f"{mark}-b"}).status_code == 200
     ra = eventually(lambda: nano.rows(f'"{mark}-a"', limit=5), timeout=INGEST_VISIBLE, desc="source A event")
     rb = eventually(lambda: nano.rows(f'"{mark}-b"', limit=5), timeout=INGEST_VISIBLE, desc="source B event")
-    assert ra[0]["source_type"] == a.route_key and rb[0]["source_type"] == b.route_key
+    assert _row_source(ra[0]) == a.route_key and _row_source(rb[0]) == b.route_key
     # Revoking A leaves B untouched.
     nano.revoke_token(a.credential_id)
     eventually(

@@ -1,0 +1,25 @@
+{
+  "id": "microsoft_defender_mail",
+  "category": "gsec_w7_email_sec",
+  "vendor": "Microsoft Defender for Office 365",
+  "description": "Google SecOps [MICROSOFT_DEFENDER_MAIL] (JSON, JSON+CSV) — Microsoft Defender for Office 365 JSON email delivery and threat telemetry",
+  "expected_format": "json",
+  "expected_class_uids": [
+    4009,
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "email.from",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"Timestamp\":\"2026-11-15T09:25:00Z\",\"NetworkMessageId\":\"nm-881001\",\"InternetMessageId\":\"<m365-100@vendor-co.example>\",\"SenderFromAddress\":\"partner@vendor-co.example\",\"SenderIPv4\":\"203.0.113.10\",\"RecipientEmailAddress\":\"alice@corp.example\",\"Subject\":\"Q4 Financial Review\",\"EmailDirection\":\"Inbound\",\"DeliveryAction\":\"Delivered\",\"DeliveryLocation\":\"Inbox/Folder\",\"ThreatTypes\":\"\",\"AuthenticationDetails\":\"{\\\"SPF\\\":\\\"pass\\\",\\\"DKIM\\\":\\\"pass\\\",\\\"DMARC\\\":\\\"pass\\\"}\"}",
+    "{\"Timestamp\":\"2026-11-15T09:28:00Z\",\"NetworkMessageId\":\"nm-881002\",\"InternetMessageId\":\"<m365-101@vendor-co.example>\",\"SenderFromAddress\":\"ceo-urgent@spoof-mail.example\",\"SenderIPv4\":\"203.0.113.24\",\"RecipientEmailAddress\":\"bob@corp.example\",\"Subject\":\"Urgent Wire Transfer Request\",\"EmailDirection\":\"Inbound\",\"DeliveryAction\":\"Blocked\",\"DeliveryLocation\":\"Quarantine\",\"ThreatTypes\":\"Phish\",\"AuthenticationDetails\":\"{\\\"SPF\\\":\\\"fail\\\",\\\"DKIM\\\":\\\"fail\\\",\\\"DMARC\\\":\\\"fail\\\"}\"}",
+    "{\"Timestamp\":\"2026-11-15T09:31:00Z\",\"NetworkMessageId\":\"nm-881003\",\"InternetMessageId\":\"<m365-102@vendor-co.example>\",\"SenderFromAddress\":\"billing@invoice-portal.example\",\"SenderIPv4\":\"203.0.113.38\",\"RecipientEmailAddress\":\"carol@corp.example\",\"Subject\":\"Invoice #44210 Overdue\",\"EmailDirection\":\"Inbound\",\"DeliveryAction\":\"Junked\",\"DeliveryLocation\":\"JunkFolder\",\"ThreatTypes\":\"Spam\",\"AuthenticationDetails\":\"{\\\"SPF\\\":\\\"softfail\\\",\\\"DKIM\\\":\\\"none\\\",\\\"DMARC\\\":\\\"softfail\\\"}\"}",
+    "{\"Timestamp\":\"2026-11-15T09:34:00Z\",\"NetworkMessageId\":\"nm-881004\",\"InternetMessageId\":\"<m365-103@vendor-co.example>\",\"SenderFromAddress\":\"hr-alerts@benefits-hub.example\",\"SenderIPv4\":\"203.0.113.52\",\"RecipientEmailAddress\":\"dave@corp.example\",\"Subject\":\"Updated Benefits Enrollment\",\"EmailDirection\":\"Outbound\",\"DeliveryAction\":\"Delivered\",\"DeliveryLocation\":\"External\",\"ThreatTypes\":\"\",\"AuthenticationDetails\":\"{\\\"SPF\\\":\\\"pass\\\",\\\"DKIM\\\":\\\"pass\\\",\\\"DMARC\\\":\\\"pass\\\"}\"}",
+    "{\"Timestamp\":\"2026-11-15T09:37:00Z\",\"NetworkMessageId\":\"nm-881005\",\"InternetMessageId\":\"<m365-104@vendor-co.example>\",\"SenderFromAddress\":\"pm@client-org.example\",\"SenderIPv4\":\"192.0.2.15\",\"RecipientEmailAddress\":\"eve@corp.example\",\"Subject\":\"Project Roadmap Sync\",\"EmailDirection\":\"Inbound\",\"DeliveryAction\":\"Blocked\",\"DeliveryLocation\":\"Quarantine\",\"ThreatTypes\":\"Malware\",\"AuthenticationDetails\":\"{\\\"SPF\\\":\\\"fail\\\",\\\"DKIM\\\":\\\"fail\\\",\\\"DMARC\\\":\\\"fail\\\"}\"}",
+    "{\"Timestamp\":\"2026-11-15T09:40:00Z\",\"NetworkMessageId\":\"nm-881006\",\"InternetMessageId\":\"<m365-105@vendor-co.example>\",\"SenderFromAddress\":\"updates@saas-notify.example\",\"SenderIPv4\":\"192.0.2.44\",\"RecipientEmailAddress\":\"frank@corp.example\",\"Subject\":\"Security Patch Notice\",\"EmailDirection\":\"Intra-org\",\"DeliveryAction\":\"Delivered\",\"DeliveryLocation\":\"Inbox/Folder\",\"ThreatTypes\":\"\",\"AuthenticationDetails\":\"{\\\"SPF\\\":\\\"pass\\\",\\\"DKIM\\\":\\\"pass\\\",\\\"DMARC\\\":\\\"pass\\\"}\"}",
+    "{\"Timestamp\":\"2026-11-15T09:43:00Z\",\"NetworkMessageId\":\"nm-881007\",\"InternetMessageId\":\"<m365-106@vendor-co.example>\",\"SenderFromAddress\":\"counsel@law-firm.example\",\"SenderIPv4\":\"198.51.100.88\",\"RecipientEmailAddress\":\"grace@corp.example\",\"Subject\":\"Signed Vendor NDA\",\"EmailDirection\":\"Inbound\",\"DeliveryAction\":\"Replaced\",\"DeliveryLocation\":\"Inbox/Folder\",\"ThreatTypes\":\"Phish\",\"AuthenticationDetails\":\"{\\\"SPF\\\":\\\"pass\\\",\\\"DKIM\\\":\\\"fail\\\",\\\"DMARC\\\":\\\"pass\\\"}\"}"
+  ]
+}

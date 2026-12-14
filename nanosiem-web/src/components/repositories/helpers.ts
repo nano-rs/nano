@@ -266,13 +266,23 @@ export function categoryCounts(rules: RepoRuleView[]): CategoryCount[] {
 }
 
 // ------------------------------------------------------------------
-// NPL source-type synthesis — rewrites `source_type=X` patterns in a
-// proposed query before we ship it as `custom_npl`. Lifted from the old
-// ImportRuleModal so per-rule individual mappings keep working.
+// NPL source-type synthesis — rewrites `metadata.log_source` (OCSF) and
+// legacy `source_type` predicates (`=`, `OR` chains, `IN (...)`) in a
+// proposed query before shipping it as `custom_npl`.
 // ------------------------------------------------------------------
 
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function formatSourceValue(value: string, quote?: string): string {
+  if (quote === '"' || quote === "'") {
+    const escaped = value.replace(/\\/g, '\\\\').replaceAll(quote, `\\${quote}`);
+    return `${quote}${escaped}${quote}`;
+  }
+  if (/^[a-zA-Z0-9_.:-]+$/.test(value)) return value;
+  const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
 }
 
 /** Apply per-source-type mappings (individual mode). Skips empty / `__skip__`. */
@@ -281,32 +291,63 @@ export function applySourceTypeMappings(
   mappings: Record<string, string>,
 ): string {
   let out = query;
-  for (const [original, replacement] of Object.entries(mappings)) {
-    if (!replacement || replacement === '__skip__') continue;
+  const activeMappings = Object.entries(mappings).filter(
+    ([, replacement]) => Boolean(replacement) && replacement !== '__skip__',
+  );
+  if (activeMappings.length === 0) return out;
+
+  // 1. Rewrite values inside `metadata.log_source IN (...)` / `source_type IN (...)`.
+  const inClauseRe = /\b(metadata\.log_source|source_type)\s+IN\s*\(([^)]*)\)/gi;
+  out = out.replace(inClauseRe, (_full, field: string, listBody: string) => {
+    const mappedItems = listBody.split(',').map((rawItem) => {
+      const m = rawItem.match(/^(\s*)(["']?)([^"']+?)\2(\s*)$/);
+      if (!m) return rawItem;
+      const [, lead, quote, val, trail] = m;
+      const entry = activeMappings.find(
+        ([orig]) => orig.toLowerCase() === val.trim().toLowerCase(),
+      );
+      if (!entry) return rawItem;
+      return `${lead}${formatSourceValue(entry[1], quote || undefined)}${trail}`;
+    });
+    return `${field} IN (${mappedItems.join(',')})`;
+  });
+
+  // 2. Rewrite `metadata.log_source=<val>` and legacy `source_type=<val>` predicates.
+  for (const [original, replacement] of activeMappings) {
     const esc = escapeRegExp(original);
-    const patterns = [
-      new RegExp(`source_type\\s*=\\s*"${esc}"`, 'gi'),
-      new RegExp(`source_type\\s*=\\s*'${esc}'`, 'gi'),
-      new RegExp(`source_type\\s*=\\s*${esc}(?![a-zA-Z0-9_-])`, 'gi'),
-    ];
-    for (const p of patterns) out = out.replace(p, `source_type=${replacement}`);
+    const dqRe = new RegExp(`\\b(metadata\\.log_source|source_type)\\s*=\\s*"${esc}"`, 'gi');
+    const sqRe = new RegExp(`\\b(metadata\\.log_source|source_type)\\s*=\\s*'${esc}'`, 'gi');
+    const bareRe = new RegExp(
+      `\\b(metadata\\.log_source|source_type)\\s*=\\s*${esc}(?![a-zA-Z0-9_.-])`,
+      'gi',
+    );
+    out = out
+      .replace(dqRe, (_m, field: string) => `${field}=${formatSourceValue(replacement, '"')}`)
+      .replace(sqRe, (_m, field: string) => `${field}=${formatSourceValue(replacement, "'")}`)
+      .replace(bareRe, (_m, field: string) => `${field}=${formatSourceValue(replacement)}`);
   }
   return out;
 }
 
-/** Collapse the entire `source_type=A OR source_type=B …` chain to a single value. */
+/** Collapse `metadata.log_source` / `source_type` OR-chains or IN-lists to a single value. */
 export function applyMergedSourceType(query: string, merged: string): string {
   if (!merged) return query;
-  const chain = /\(?source_type\s*=\s*["']?[a-zA-Z0-9_-]+["']?(?:\s+OR\s+source_type\s*=\s*["']?[a-zA-Z0-9_-]+["']?)+\)?/gi;
-  let out = query.replace(chain, `source_type=${merged}`);
-  if (out === query) {
-    // Fallback: rule has a single `source_type=X` predicate (no OR-chain).
-    // Replace only the first occurrence so a stray reference later in the
-    // pipeline (`stats by source_type=foo` etc.) isn't rewritten too.
-    const single = /source_type\s*=\s*["']?[a-zA-Z0-9_-]+["']?/i;
-    out = query.replace(single, `source_type=${merged}`);
-  }
-  return out;
+  const formatted = formatSourceValue(merged);
+
+  // 1. `metadata.log_source IN (...)` or `source_type IN (...)`
+  const inChain = /\(?\b(metadata\.log_source|source_type)\s+IN\s*\([^)]*\)\)?/gi;
+  let out = query.replace(inChain, (_m, field: string) => `${field}=${formatted}`);
+  if (out !== query) return out;
+
+  // 2. OR-chain of `metadata.log_source=...` / `source_type=...`
+  const chain =
+    /\(?\b(metadata\.log_source|source_type)\s*=\s*["']?[a-zA-Z0-9_.:-]+["']?(?:\s+OR\s+(?:metadata\.log_source|source_type)\s*=\s*["']?[a-zA-Z0-9_.:-]+["']?)+\)?/gi;
+  out = query.replace(chain, (_m, field: string) => `${field}=${formatted}`);
+  if (out !== query) return out;
+
+  // 3. Fallback: single predicate (replace only the first occurrence so downstream pipes stay intact).
+  const single = /\b(metadata\.log_source|source_type)\s*=\s*["']?[a-zA-Z0-9_.:-]+["']?/i;
+  return query.replace(single, (_m, field: string) => `${field}=${formatted}`);
 }
 
 /** Pick a folder label for a file path: `windows/process_creation/foo.yml` → `windows/process_creation`. */

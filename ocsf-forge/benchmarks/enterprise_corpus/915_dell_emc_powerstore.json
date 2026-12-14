@@ -1,0 +1,26 @@
+{
+  "id": "dell_emc_powerstore",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Dell EMC PowerStore",
+  "description": "Google SecOps [DELL_EMC_POWERSTORE] (SYSLOG + KV) — Dell EMC PowerStore storage appliance syslog key-value management and snapshot audit logs",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6005,
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 18 11:05:11 pstore-01.corp.internal PowerStore: timestamp=\"2026-11-18T11:05:11Z\" event_type=\"AUDIT\" severity=\"INFO\" appliance=\"PS-APPL-01\" user=\"storage_admin\" src_ip=\"10.10.3.14\" resource_type=\"volume\" resource_name=\"vol_prod_ora_01\" action=\"snapshot_create\" status=\"SUCCESS\" message=\"Created protection snapshot snap_ora_20261118\"",
+    "<134>Nov 18 11:13:29 pstore-01.corp.internal PowerStore: timestamp=\"2026-11-18T11:13:29Z\" event_type=\"AUDIT\" severity=\"INFO\" appliance=\"PS-APPL-01\" user=\"storage_admin\" src_ip=\"10.10.3.14\" resource_type=\"host_group\" resource_name=\"ESXi-Cluster-Prod\" action=\"volume_attach\" status=\"SUCCESS\" message=\"Mapped volume vol_prod_vmfs_08 to ESXi-Cluster-Prod\"",
+    "<134>Nov 18 11:22:04 pstore-01.corp.internal PowerStore: timestamp=\"2026-11-18T11:22:04Z\" event_type=\"AUTH\" severity=\"WARNING\" appliance=\"PS-APPL-01\" user=\"unknown_adm\" src_ip=\"10.22.5.77\" resource_type=\"appliance\" resource_name=\"PS-APPL-01\" action=\"login\" status=\"FAILURE\" message=\"Invalid credentials on PowerStore Manager REST API\"",
+    "<134>Nov 18 11:30:41 pstore-01.corp.internal PowerStore: timestamp=\"2026-11-18T11:30:41Z\" event_type=\"AUDIT\" severity=\"WARNING\" appliance=\"PS-APPL-01\" user=\"storage_admin\" src_ip=\"10.10.3.14\" resource_type=\"snapshot\" resource_name=\"snap_fin_daily_01\" action=\"snapshot_delete\" status=\"DENIED\" message=\"Cannot delete secure snapshot before expiration timestamp\"",
+    "<134>Nov 18 11:39:18 pstore-01.corp.internal PowerStore: timestamp=\"2026-11-18T11:39:18Z\" event_type=\"AUDIT\" severity=\"INFO\" appliance=\"PS-APPL-01\" user=\"svc_automation\" src_ip=\"10.31.4.22\" resource_type=\"nas_server\" resource_name=\"nas_corp_01\" action=\"smb_share_modify\" status=\"SUCCESS\" message=\"Enabled SMB3 encryption on share Finance_Docs\"",
+    "<134>Nov 18 11:47:55 pstore-01.corp.internal PowerStore: timestamp=\"2026-11-18T11:47:55Z\" event_type=\"AUDIT\" severity=\"INFO\" appliance=\"PS-APPL-01\" user=\"sec_admin\" src_ip=\"10.10.2.18\" resource_type=\"ldap_domain\" resource_name=\"corp.internal\" action=\"security_config_update\" status=\"SUCCESS\" message=\"Enabled LDAPS certificate verification for PowerStore auth\"",
+    "<134>Nov 18 11:56:32 pstore-01.corp.internal PowerStore: timestamp=\"2026-11-18T11:56:32Z\" event_type=\"AUDIT\" severity=\"INFO\" appliance=\"PS-APPL-01\" user=\"storage_admin\" src_ip=\"10.10.3.14\" resource_type=\"replication_session\" resource_name=\"rep_east_to_dr\" action=\"sync\" status=\"SUCCESS\" message=\"Manual async replication sync completed to DR cluster\""
+  ]
+}

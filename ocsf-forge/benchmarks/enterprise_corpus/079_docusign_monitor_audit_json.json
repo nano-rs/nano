@@ -1,0 +1,22 @@
+{
+  "id": "docusign_monitor_audit_json",
+  "category": "email_collaboration_saas",
+  "vendor": "Docusign Monitor Audit",
+  "description": "Enterprise email collaboration saas telemetry (JSON) for Docusign Monitor Audit [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "api.operation"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"eventId\":\"ds-evt-0001\",\"accountId\":\"acct-0001\",\"userId\":\"u-01\",\"userName\":\"alice@corp.example.com\",\"ipAddress\":\"203.0.113.15\",\"object\":\"Envelope\",\"action\":\"Sent\",\"result\":\"Success\",\"envelopeId\":\"env-9901\",\"source\":\"WebApp\",\"data\":{\"subject\":\"Master Services Agreement 2026\"}}",
+    "{\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"eventId\":\"ds-evt-0002\",\"accountId\":\"acct-0001\",\"userId\":\"u-05\",\"userName\":\"eve@corp.example.com\",\"ipAddress\":\"203.0.113.77\",\"object\":\"Envelope\",\"action\":\"BulkDownload\",\"result\":\"Success\",\"source\":\"API\",\"alertType\":\"HighVolumeEnvelopeDownload\",\"data\":{\"count\":150}}",
+    "{\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"eventId\":\"ds-evt-0003\",\"accountId\":\"acct-0001\",\"userId\":\"u-01\",\"userName\":\"alice@corp.example.com\",\"ipAddress\":\"203.0.113.10\",\"object\":\"PermissionProfile\",\"action\":\"Updated\",\"result\":\"Success\",\"affectedUserId\":\"u-02\",\"source\":\"Admin\",\"data\":{\"profile\":\"DS Admin\"}}",
+    "{\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"eventId\":\"ds-evt-0004\",\"accountId\":\"acct-0001\",\"userId\":\"u-03\",\"userName\":\"charlie@corp.example.com\",\"ipAddress\":\"192.0.2.88\",\"object\":\"Session\",\"action\":\"LoginFailed\",\"result\":\"Failure\",\"source\":\"WebApp\",\"data\":{\"reason\":\"InvalidPassword\"}}",
+    "{\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"eventId\":\"ds-evt-0005\",\"accountId\":\"acct-0001\",\"userId\":\"u-04\",\"userName\":\"dave@corp.example.com\",\"ipAddress\":\"10.20.1.25\",\"object\":\"ConnectConfiguration\",\"action\":\"Created\",\"result\":\"Success\",\"source\":\"Admin\",\"data\":{\"webhookUrl\":\"https://hooks.example.com/docusign\"}}",
+    "{\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"eventId\":\"ds-evt-0006\",\"accountId\":\"acct-0001\",\"userId\":\"u-05\",\"userName\":\"eve@corp.example.com\",\"ipAddress\":\"203.0.113.77\",\"object\":\"Envelope\",\"action\":\"Deleted\",\"result\":\"Success\",\"envelopeId\":\"env-8812\",\"source\":\"WebApp\"}"
+  ]
+}

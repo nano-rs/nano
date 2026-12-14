@@ -12,6 +12,8 @@ import { schemaFieldCandidates, type SemanticField } from '@/lib/schema-fields';
 
 export type EntityType = 'user' | 'service' | 'role' | 'host' | 'ip' | 'other';
 
+export type MatchDispositionValue = 'unclassified' | 'true_positive' | 'false_positive' | 'benign';
+
 export interface MatchEntity {
   id: string;
   label: string;
@@ -37,6 +39,20 @@ export interface MatchView {
    *  why `topActionName` may be a derived label (e.g. "1,582 denied count"). */
   isAggregate: boolean;
   events: Record<string, unknown>[];
+  /** True number of matched events (`event_count`); `events` may hold fewer. */
+  eventCount: number;
+  /** The stored row holds fewer events than matched (NAN-5736). */
+  eventsTruncated: boolean;
+  disposition: MatchDispositionValue;
+  /** The alert this match generated, when the backend joined one. */
+  alertId?: string;
+  /** Found by the late-arrival backcheck, not the scheduled run. */
+  isBackcheck: boolean;
+  /** Geo / ASN context the events carry (aggregate `countries`, OCSF location). */
+  countries: string[];
+  asns: string[];
+  /** One-line summary of an aggregate row (label, or top measures). */
+  aggregateHighlight?: string;
 }
 
 /**
@@ -181,6 +197,10 @@ function declaredEntity(
   };
 }
 
+const OCSF_USER_FALLBACK_KEYS = [
+  'actor.user.email_addr', 'user.email_addr', 'actor.user.uid', 'user.uid',
+] as const;
+
 // Entity extraction — a match fires against a grouping key (user, IP, host).
 // We don't know which one the rule grouped by without parsing the query, so we
 // prefer identity-ish fields first, then fall back to network identifiers.
@@ -241,7 +261,11 @@ export function extractEntity(
   if (envelope) return envelope;
 
   // NAN-1241/NAN-4903: user > host > ip, each across both profiles' columns.
-  const user = conceptField(e, ['user']);
+  // OCSF email / uid identities follow the names — the same order as the
+  // Rust envelope's `pick_entity`, so pre-envelope rows grouped by
+  // `actor.user.email_addr` resolve the same subject.
+  const user = conceptField(e, ['user'])
+    || OCSF_USER_FALLBACK_KEYS.map((k) => ocsfField(e, k)).find(Boolean);
   if (user) return { id: user, label: user, type: 'user', raw: user };
 
   const host = conceptField(e, ['srcHost', 'host', 'destHost'], ['hostname']);
@@ -257,8 +281,11 @@ export function extractEntity(
 // field precedence on a single event so lanes track the rule's grouping entity
 // (host / user / ip) rather than assuming a source IP. Returns undefined when
 // nothing resolves (rendered as a `—` placeholder lane).
-export function eventEntityLabel(e: Record<string, unknown>): string | undefined {
-  const ent = extractEntity([e]);
+export function eventEntityLabel(
+  e: Record<string, unknown>,
+  resolveEntityType?: (fieldName: string) => string | undefined,
+): string | undefined {
+  const ent = extractEntity([e], resolveEntityType);
   return ent.id === 'unknown' && ent.type === 'other' ? undefined : ent.label;
 }
 
@@ -294,15 +321,28 @@ const ISO_TIMESTAMP_SHAPE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
 // `event_envelope` module, not here.
 export function extractEventTime(e: Record<string, unknown>): Date | undefined {
   const canonical = stringField(e, '_match_event_time');
-  if (canonical) return parseUTCTimestamp(canonical);
+  if (canonical) {
+    const parsed = parseStringOrEpochTimestamp(canonical);
+    if (parsed) return parsed;
+  }
 
-  const direct = stringField(e, 'timestamp')
-    || stringField(e, 'eventTime')
-    || stringField(e, 'ingest_time')
-    || stringField(e, '_time')
-    || stringField(e, '_last_seen')
-    || stringField(e, '_first_seen');
-  if (direct) return parseUTCTimestamp(direct);
+  for (const key of DIRECT_TIME_KEYS) {
+    const s = stringField(e, key);
+    if (s) {
+      const parsed = parseStringOrEpochTimestamp(s);
+      if (parsed) return parsed;
+    }
+    const d = epochToDate(e[key]);
+    if (d) return d;
+  }
+
+  // Numeric epochs — `min(time) as first_seen` over OCSF `time` (epoch ms)
+  // yields integers. Matches stored before the envelope learned this carry
+  // no `_match_event_time`, so read them here too.
+  for (const key of EPOCH_TIME_KEYS) {
+    const d = epochToDate(e[key]);
+    if (d) return d;
+  }
 
   let best: Date | undefined;
   for (const [k, v] of Object.entries(e)) {
@@ -312,7 +352,120 @@ export function extractEventTime(e: Record<string, unknown>): Date | undefined {
     if (!d || Number.isNaN(d.getTime())) continue;
     if (!best || d.getTime() > best.getTime()) best = d;
   }
-  return best;
+  if (best) return best;
+
+  // An aggregate row with no time column: the end of its detection window
+  // bounds when the grouped events happened. Never `_nano_detected_at`.
+  if (isAggregateRow(e)) return epochToDate(e._nano_window_end_ms);
+  return undefined;
+}
+
+const DIRECT_TIME_KEYS = [
+  'timestamp', 'time', 'time_dt', 'event_time_ms', 'event_time',
+  'eventTime', 'ingest_time', '_time', '_last_seen', '_first_seen', 'last_seen', 'first_seen',
+] as const;
+
+const EPOCH_TIME_KEYS = [
+  'timestamp', 'time', 'event_time_ms', 'event_time', 'eventTime', 'ingest_time', '_time',
+  '_last_seen', '_first_seen', 'last_seen', 'first_seen',
+] as const;
+
+export function parseStringOrEpochTimestamp(s: string): Date | undefined {
+  const trimmed = s.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return epochToDate(Number(trimmed));
+  }
+  const d = parseUTCTimestamp(trimmed);
+  return d && !Number.isNaN(d.getTime()) ? d : undefined;
+}
+
+// Plausible epochs, 2000-01-01 .. 2100-01-01 — the same bounds as the Rust
+// envelope. Anything outside both (a count like `170`, a zeroed `0`) is not
+// a timestamp.
+const EPOCH_MS_MIN = 946_684_800_000;
+const EPOCH_MS_MAX = 4_102_444_800_000;
+const EPOCH_S_MIN = 946_684_800;
+const EPOCH_S_MAX = 4_102_444_800;
+
+/** A numeric epoch (ms or s) as a Date; `undefined` for anything else. */
+export function epochToDate(v: unknown): Date | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v)) return undefined;
+  if (v >= EPOCH_MS_MIN && v <= EPOCH_MS_MAX) return new Date(v);
+  if (v >= EPOCH_S_MIN && v <= EPOCH_S_MAX) return new Date(v * 1000);
+  return undefined;
+}
+
+// Raw time columns the row's timestamp cell already shows.
+const PREVIEW_SKIP_KEYS = new Set([
+  'first_seen', 'last_seen', 'timestamp', 'time', 'time_dt', 'event_time_ms', 'event_time',
+  'eventTime', 'ingest_time', 'message',
+]);
+const PREVIEW_VALUE_MAX = 200;
+
+function compactPreviewValue(v: unknown): string | undefined {
+  if (v === null || v === undefined) return undefined;
+  if (Array.isArray(v)) {
+    const items = v
+      .filter((x) => x !== null && x !== undefined && x !== '')
+      .map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x)));
+    if (items.length === 0) return undefined;
+    const head = items.slice(0, 2).join(', ');
+    return items.length > 2 ? `${head} (+${items.length - 2})` : head;
+  }
+  if (typeof v === 'object') {
+    if (Object.keys(v as object).length === 0) return undefined;
+    return JSON.stringify(v);
+  }
+  const s = String(v);
+  return s.trim() ? s : undefined;
+}
+
+/**
+ * Preview fill for rows the standard preview walk leaves sparse —
+ * typically `stats … by …` aggregates whose columns are user aliases
+ * (`denied_ops`, `operations`, …). Callers use it when the standard walk
+ * found nothing, or to top up an aggregate row whose group-by key was the
+ * only standard column (`src_endpoint.ip` alone), so raw events keep their
+ * preview unchanged.
+ *
+ * Takes up to `max` non-system (`_`-prefixed), non-empty fields not already
+ * in `exclude`, scalars first (counts and strings), then arrays, then
+ * objects; insertion order within each tier. Raw time columns are skipped:
+ * the timestamp cell shows them.
+ */
+export function aggregatePreviewPairs(
+  e: Record<string, unknown>,
+  max: number,
+  exclude: ReadonlySet<string> = new Set(),
+): Array<[string, string]> {
+  if (max <= 0) return [];
+  const tiers: Array<Array<[string, string]>> = [[], [], []];
+  for (const [k, v] of Object.entries(e)) {
+    if (k.startsWith('_') || PREVIEW_SKIP_KEYS.has(k) || exclude.has(k)) continue;
+    const text = compactPreviewValue(v);
+    if (!text) continue;
+    const tier = Array.isArray(v) ? 1 : typeof v === 'object' ? 2 : 0;
+    const bounded = text.length > PREVIEW_VALUE_MAX ? `${text.slice(0, PREVIEW_VALUE_MAX)}…` : text;
+    tiers[tier].push([k, bounded]);
+  }
+  return tiers.flat().slice(0, max);
+}
+
+/**
+ * Shared preview rule for the Matches EventViewer and the rule-editor
+ * TestDrawer: keep the standard `pairs`, and fill the remaining slots (up to
+ * `max`) from the row's own columns when the walk found nothing, or when the
+ * row is an aggregate whose standard columns left slots empty.
+ */
+export function topUpPreviewPairs(
+  e: Record<string, unknown>,
+  pairs: Array<[string, string]>,
+  max: number,
+): Array<[string, string]> {
+  if (pairs.length >= max) return pairs;
+  if (pairs.length > 0 && !isAggregateRow(e)) return pairs;
+  const have = new Set(pairs.map(([k]) => k));
+  return [...pairs, ...aggregatePreviewPairs(e, max - pairs.length, have)];
 }
 
 // IP accessor — source IP (UDM `src_ip` / OCSF `src_endpoint.ip`) first, then
@@ -342,6 +495,36 @@ function declaredIp(
   return isIp ? value : undefined;
 }
 
+// Aggregate columns that hold a list of addresses (`values(src_endpoint.ip) as source_ips`).
+const IP_LIST_KEYS = ['source_ips', 'src_ips', 'ips'] as const;
+
+/**
+ * Every distinct IP the events name: source and destination (both profiles),
+ * CloudTrail's `sourceIPAddress`, an IP-shaped envelope subject, and aggregate
+ * IP-list columns. Drives the hero's "Unique IPs" and `MatchView.uniqueIps`.
+ */
+export function extractAllIps(events: Record<string, unknown>[]): string[] {
+  const out = new Set<string>();
+  const add = (v: unknown) => {
+    if (typeof v !== 'string') return;
+    const t = v.trim();
+    if (t && isIpValue(t)) out.add(t);
+  };
+  for (const e of events) {
+    add(conceptField(e, ['srcIp']));
+    add(conceptField(e, ['destIp']));
+    add(stringField(e, 'sourceIPAddress'));
+    add(declaredIp(e, 'entity', 'entity_type'));
+    add(declaredIp(e, '_match_entity', '_match_entity_type'));
+    for (const key of IP_LIST_KEYS) {
+      const v = resolveEventPath(e, key);
+      if (Array.isArray(v)) v.forEach(add);
+      else add(v);
+    }
+  }
+  return [...out];
+}
+
 // Aggregate detection — NAN-830 moved this server-side via `_match_kind`.
 // The local heuristic is now belt-and-suspenders for envelope misses.
 export function isAggregateRow(e: Record<string, unknown>): boolean {
@@ -349,6 +532,8 @@ export function isAggregateRow(e: Record<string, unknown>): boolean {
   if (e._match_kind === 'raw' || e._match_kind === 'sequence') return false;
   if (typeof e._first_seen === 'string' || typeof e._last_seen === 'string') return true;
   if (typeof e.first_seen === 'string' && typeof e.last_seen === 'string') return true;
+  if (epochToDate(e._first_seen) || epochToDate(e._last_seen)) return true;
+  if (epochToDate(e.first_seen) && epochToDate(e.last_seen)) return true;
   if (typeof e.actions_attempted === 'string') return true;
   return false;
 }
@@ -379,7 +564,7 @@ function aggregateLabel(e: Record<string, unknown>): string | undefined {
   }
   if (bestKey) return `${bestCount.toLocaleString()} ${bestKey.replace(/_/g, ' ')}`;
 
-  return 'stats aggregate';
+  return undefined;
 }
 
 export function extractAction(e: Record<string, unknown>): string | undefined {
@@ -396,7 +581,15 @@ export function extractAction(e: Record<string, unknown>): string | undefined {
     // `api.operation` (DeleteBucket…) before the aggregate fallback (NAN-1287).
     || stringField(e, 'activity')
     || ocsfField(e, 'api.operation')
-    || aggregateLabel(e);
+    || aggregateLabel(e)
+    // OCSF raw events without an operation: the most specific "what".
+    || ocsfField(e, 'process.name')
+    || ocsfField(e, 'query.hostname')
+    || ocsfField(e, 'http_request.url.path')
+    || ocsfField(e, 'activity_name')
+    || ocsfField(e, 'class_name')
+    || ocsfField(e, 'metadata.log_source')
+    || (isAggregateRow(e) ? 'stats aggregate' : undefined);
 }
 
 export function extractRegion(e: Record<string, unknown>): string | undefined {
@@ -473,6 +666,71 @@ export function meanTimeToDetect(views: MatchView[]): Latency | null {
   return { ms: avg, level: classifyLatency(avg), formatted: formatLatency(avg) };
 }
 
+// Explicit aggregate span bounds — `min(time) as first_seen` / `max(time) as
+// last_seen` (ISO string or numeric epoch). The detection window bounds are
+// the fallback when a row carries neither.
+const SPAN_START_KEYS = ['first_seen', '_first_seen'] as const;
+const SPAN_END_KEYS = ['last_seen', '_last_seen'] as const;
+
+function timeValue(v: unknown): Date | undefined {
+  if (typeof v === 'string' && v.trim()) {
+    const d = parseUTCTimestamp(v);
+    return d && !Number.isNaN(d.getTime()) ? d : undefined;
+  }
+  return epochToDate(v);
+}
+
+/** Every time an event bounds: its event time plus aggregate span bounds. */
+function eventSpanTimes(e: Record<string, unknown>): Date[] {
+  const out: Date[] = [];
+  const t = extractEventTime(e);
+  if (t) out.push(t);
+  if (!isAggregateRow(e)) return out;
+  let explicit = false;
+  for (const key of [...SPAN_START_KEYS, ...SPAN_END_KEYS]) {
+    const d = timeValue(e[key]);
+    if (d) { out.push(d); explicit = true; }
+  }
+  if (!explicit) {
+    for (const key of ['_nano_window_start_ms', '_nano_window_end_ms']) {
+      const d = epochToDate(e[key]);
+      if (d) out.push(d);
+    }
+  }
+  return out;
+}
+
+const COUNTRY_KEYS = ['countries', 'country', 'src_endpoint.location.country'] as const;
+const ASN_KEYS = ['asns', 'asn', 'src_endpoint.autonomous_system.name', 'src_endpoint.autonomous_system.number'] as const;
+
+function collectValues(events: Record<string, unknown>[], keys: readonly string[]): string[] {
+  const out = new Set<string>();
+  const add = (v: unknown) => {
+    if (typeof v === 'number' && Number.isFinite(v)) out.add(String(v));
+    else if (typeof v === 'string' && v.trim() && v.trim() !== '-') out.add(v.trim());
+  };
+  for (const e of events) {
+    for (const key of keys) {
+      const v = resolveEventPath(e, key);
+      if (Array.isArray(v)) v.forEach(add);
+      else add(v);
+    }
+  }
+  return [...out];
+}
+
+function aggregateSummary(e: Record<string, unknown>, entity: MatchEntity): string | undefined {
+  const label = stringField(e, '_match_event_label');
+  if (label) return label;
+  const exclude = new Set<string>();
+  for (const [k, v] of Object.entries(e)) {
+    if (typeof v === 'string' && entity.raw && v === entity.raw) exclude.add(k);
+  }
+  const pairs = aggregatePreviewPairs(e, 3, exclude);
+  if (pairs.length === 0) return undefined;
+  return pairs.map(([k, v]) => `${k} ${v}`).join(' · ');
+}
+
 export function buildMatchView(
   m: DetectionMatch,
   resolveEntityType?: (fieldName: string) => string | undefined,
@@ -480,23 +738,19 @@ export function buildMatchView(
   const detectedAt = parseUTCTimestamp(m.detected_at);
   const events = m.events || [];
 
-  const times: Date[] = [];
-  const ips = new Set<string>();
+  const times: number[] = [];
   const actionCounts = new Map<string, number>();
   let region: string | undefined;
 
   for (const e of events) {
-    const t = extractEventTime(e);
-    if (t) times.push(t);
-    const ip = extractIp(e);
-    if (ip) ips.add(ip);
+    for (const d of eventSpanTimes(e)) times.push(d.getTime());
     const action = extractAction(e);
     if (action) actionCounts.set(action, (actionCounts.get(action) || 0) + 1);
     if (!region) region = extractRegion(e);
   }
 
-  const firstSeen = times.length ? new Date(Math.min(...times.map((d) => d.getTime()))) : detectedAt;
-  const lastSeen = times.length ? new Date(Math.max(...times.map((d) => d.getTime()))) : detectedAt;
+  const firstSeen = times.length ? new Date(Math.min(...times)) : detectedAt;
+  const lastSeen = times.length ? new Date(Math.max(...times)) : detectedAt;
 
   let topActionName: string | undefined;
   let topCount = 0;
@@ -505,6 +759,8 @@ export function buildMatchView(
   }
 
   const isAggregate = events.length > 0 && events.every(isAggregateRow);
+  const entity = extractEntity(events, resolveEntityType);
+  const eventCount = typeof m.event_count === 'number' && m.event_count > 0 ? m.event_count : events.length;
 
   return {
     id: m.id,
@@ -512,16 +768,62 @@ export function buildMatchView(
     detectedAt,
     severity: m.severity,
     status: m.status,
-    entity: extractEntity(events, resolveEntityType),
+    entity,
     firstSeen,
     lastSeen,
-    uniqueIps: ips.size,
+    uniqueIps: extractAllIps(events).length,
     durationMs: Math.max(0, lastSeen.getTime() - firstSeen.getTime()),
     topActionName,
     region,
     isAggregate,
     events,
+    eventCount,
+    eventsTruncated: Boolean(m.events_truncated),
+    disposition: m.disposition ?? 'unclassified',
+    alertId: m.alert_id || undefined,
+    isBackcheck: events.some((e) => e._nano_late_arrival_backcheck === true),
+    countries: collectValues(events, COUNTRY_KEYS),
+    asns: collectValues(events, ASN_KEYS),
+    aggregateHighlight: isAggregate && events[0] ? aggregateSummary(events[0], entity) : undefined,
   };
+}
+
+/** Human label for a disposition value. */
+export const DISPOSITION_LABELS: Record<MatchDispositionValue, string> = {
+  unclassified: 'Unclassified',
+  true_positive: 'True positive',
+  false_positive: 'False positive',
+  benign: 'Benign',
+};
+
+/** `YYYY-MM-DD HH:MM:SS UTC` */
+export function utcStamp(d: Date): string {
+  return `${d.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+}
+
+/** Event window as `YYYY-MM-DD HH:MM:SS → HH:MM:SS UTC` (one stamp when instant). */
+export function eventWindowLabel(first: Date, last: Date): string {
+  const a = first.toISOString().replace('T', ' ').slice(0, 19);
+  if (last.getTime() - first.getTime() < 1000) return `${a} UTC`;
+  const sameDay = first.toISOString().slice(0, 10) === last.toISOString().slice(0, 10);
+  const b = sameDay ? last.toISOString().slice(11, 19) : last.toISOString().replace('T', ' ').slice(0, 19);
+  return `${a} → ${b} UTC`;
+}
+
+/**
+ * Matches per UTC hour today. Prefers the backend's `hourly_today`; without it
+ * buckets the loaded views detected today (UTC) — a lower bound when paged.
+ */
+export function hourlyTodayCounts(views: MatchView[], hourlyToday?: number[], now: Date = new Date()): number[] {
+  if (Array.isArray(hourlyToday) && hourlyToday.length === 24) return hourlyToday.map((n) => (Number.isFinite(n) ? n : 0));
+  const out = Array(24).fill(0) as number[];
+  const day = now.toISOString().slice(0, 10);
+  for (const v of views) {
+    const t = v.detectedAt;
+    if (Number.isNaN(t.getTime()) || t.toISOString().slice(0, 10) !== day) continue;
+    out[t.getUTCHours()] += 1;
+  }
+  return out;
 }
 
 // Action frequency — sorted top N for the detail pane's "Top attempted actions".

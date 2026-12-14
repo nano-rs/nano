@@ -51,9 +51,9 @@ impl ReportRepository {
             INSERT INTO report_definitions (
                 id, name, description, source_type, source_query, saved_query_id,
                 source_dashboard_id, time_range_seconds, cron_expression, owner_id,
-                enabled, retention_runs, next_run_at
+                enabled, retention_runs, next_run_at, tenant_id
             )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
             RETURNING *, NULL::text AS owner_name
             "#,
         )
@@ -70,6 +70,7 @@ impl ReportRepository {
         .bind(new.enabled)
         .bind(new.retention_runs)
         .bind(next_run_at)
+        .bind(&new.tenant_id)
         .fetch_one(&self.pool)
         .await?;
 
@@ -327,13 +328,17 @@ impl ReportRepository {
     ) -> Result<(), ReportRepositoryError> {
         sqlx::query(
             r#"
-            INSERT INTO report_runs (id, definition_id, status, triggered_by, started_at)
-            VALUES ($1, $2, 'running', $3, NOW())
+            INSERT INTO report_runs (id, definition_id, status, triggered_by, started_at, tenant_id)
+            VALUES (
+                $1, $2, 'running', $3, NOW(),
+                (SELECT tenant_id FROM report_definitions WHERE id = $2)
+            )
             ON CONFLICT (id) DO UPDATE
                 SET status = 'running', started_at = NOW(),
                     finished_at = NULL, error = NULL,
                     requires_search_sql = FALSE,
-                    search_sql_requirement_complete = FALSE
+                    search_sql_requirement_complete = FALSE,
+                    tenant_id = COALESCE(report_runs.tenant_id, EXCLUDED.tenant_id)
             "#,
         )
         .bind(run_id)

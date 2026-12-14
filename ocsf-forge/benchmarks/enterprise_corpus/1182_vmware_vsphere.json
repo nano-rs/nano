@@ -1,0 +1,26 @@
+{
+  "id": "vmware_vsphere",
+  "category": "gsec_w9_security_infra",
+  "vendor": "VMWare VSphere",
+  "description": "Google SecOps [VMWARE_VSPHERE] (SYSLOG + CSV) — VMware vSphere / vCenter syslog with structured CSV event payload",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    6003,
+    3002,
+    3004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 15 21:00:05 vcenter01.corp.internal vpxd-audit: 2026-11-15T21:00:05Z,VmPoweredOnEvent,info,vsphere.local\\a.morgan,10.40.8.23,prod-dc01,esxi-node02.corp.internal,vm-web-prod-01,Power on virtual machine completed",
+    "<134>Nov 16 21:10:18 vcenter01.corp.internal vpxd-audit: 2026-11-16T21:10:18Z,UserLoginSessionEvent,info,vsphere.local\\b.patel,10.44.2.18,prod-dc01,vcenter01.corp.internal,vCenterServer,User logged in via SSO",
+    "<134>Nov 17 21:20:31 vcenter01.corp.internal vpxd-audit: 2026-11-17T21:20:31Z,VmCreatedEvent,info,vsphere.local\\c.rivera,10.50.2.14,prod-dc01,esxi-node03.corp.internal,vm-api-prod-04,Created virtual machine from template",
+    "<134>Nov 18 21:30:44 vcenter01.corp.internal vpxd-audit: 2026-11-18T21:30:44Z,PermissionAddedEvent,warning,vsphere.local\\d.kim,10.60.4.12,prod-dc01,vcenter01.corp.internal,prod-dc01,Granted Administrator role on datacenter",
+    "<134>Nov 19 21:40:57 vcenter01.corp.internal vpxd-audit: 2026-11-19T21:40:57Z,BadUsernameSessionEvent,warning,vsphere.local\\e.vance,10.64.9.31,prod-dc01,vcenter01.corp.internal,vCenterServer,Cannot login user with invalid credentials",
+    "<134>Nov 15 21:50:11 vcenter01.corp.internal vpxd-audit: 2026-11-15T21:50:11Z,VmSnapshotCreatedEvent,info,vsphere.local\\f.okonkwo,10.70.4.19,prod-dc01,esxi-node01.corp.internal,vm-db-prod-02,Created pre-patch VM snapshot",
+    "<134>Nov 16 21:01:24 vcenter01.corp.internal vpxd-audit: 2026-11-16T21:01:24Z,HostShutdownEvent,warning,vsphere.local\\g.chen,10.75.6.27,prod-dc01,esxi-node04.corp.internal,esxi-node04.corp.internal,Entered maintenance mode and shut down host"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "ionix",
+  "category": "gsec_w9_threat_intel_ioc",
+  "vendor": "Ionix",
+  "description": "Google SecOps [IONIX] (JSON) — IONIX External Attack Surface Management security finding JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    2002,
+    2001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "{\"finding_id\":\"INX-66010\",\"detected_at\":\"2026-11-15T23:00:05Z\",\"updated_at\":\"2026-11-15T08:00:05Z\",\"title\":\"Exposed Kubernetes API Server\",\"severity\":\"CRITICAL\",\"risk_score\":95,\"category\":\"Cloud Misconfiguration\",\"asset_domain\":\"k8s-edge.corp.example\",\"asset_ip\":\"192.0.2.14\",\"cve_id\":\"CVE-2026-21044\",\"status\":\"OPEN\",\"remediation\":\"Restrict public exposure or patch k8s-edge.corp.example\"}",
+    "{\"finding_id\":\"INX-66011\",\"detected_at\":\"2026-11-16T23:05:18Z\",\"updated_at\":\"2026-11-16T08:05:18Z\",\"title\":\"Outdated OpenSSL Library on Reverse Proxy\",\"severity\":\"HIGH\",\"risk_score\":84,\"category\":\"Vulnerability\",\"asset_domain\":\"proxy01.corp.example\",\"asset_ip\":\"192.0.2.27\",\"cve_id\":\"CVE-2026-19822\",\"status\":\"OPEN\",\"remediation\":\"Restrict public exposure or patch proxy01.corp.example\"}",
+    "{\"finding_id\":\"INX-66012\",\"detected_at\":\"2026-11-17T23:10:31Z\",\"updated_at\":\"2026-11-17T08:10:31Z\",\"title\":\"Dangling CNAME Pointing to Unclaimed Cloud Bucket\",\"severity\":\"HIGH\",\"risk_score\":81,\"category\":\"DNS Hygiene\",\"asset_domain\":\"promo.corp.example\",\"asset_ip\":\"192.0.2.48\",\"cve_id\":\"\",\"status\":\"IN_PROGRESS\",\"remediation\":\"Restrict public exposure or patch promo.corp.example\"}",
+    "{\"finding_id\":\"INX-66013\",\"detected_at\":\"2026-11-18T23:15:44Z\",\"updated_at\":\"2026-11-18T08:15:44Z\",\"title\":\"Expired TLS Certificate on Partner Portal\",\"severity\":\"MEDIUM\",\"risk_score\":62,\"category\":\"Certificate\",\"asset_domain\":\"partners.corp.example\",\"asset_ip\":\"192.0.2.63\",\"cve_id\":\"\",\"status\":\"RESOLVED\",\"remediation\":\"Restrict public exposure or patch partners.corp.example\"}",
+    "{\"finding_id\":\"INX-66014\",\"detected_at\":\"2026-11-19T23:20:57Z\",\"updated_at\":\"2026-11-19T08:20:57Z\",\"title\":\"Unauthenticated Redis Port Exposed Externally\",\"severity\":\"CRITICAL\",\"risk_score\":97,\"category\":\"Exposed Service\",\"asset_domain\":\"cache-dev.corp.example\",\"asset_ip\":\"192.0.2.77\",\"cve_id\":\"\",\"status\":\"OPEN\",\"remediation\":\"Restrict public exposure or patch cache-dev.corp.example\"}",
+    "{\"finding_id\":\"INX-66015\",\"detected_at\":\"2026-11-15T23:25:11Z\",\"updated_at\":\"2026-11-15T08:25:11Z\",\"title\":\"Third-Party JavaScript Supply Chain Dependency Risk\",\"severity\":\"MEDIUM\",\"risk_score\":58,\"category\":\"Web Supply Chain\",\"asset_domain\":\"shop.corp.example\",\"asset_ip\":\"192.0.2.91\",\"cve_id\":\"\",\"status\":\"OPEN\",\"remediation\":\"Restrict public exposure or patch shop.corp.example\"}",
+    "{\"finding_id\":\"INX-66016\",\"detected_at\":\"2026-11-16T23:30:24Z\",\"updated_at\":\"2026-11-16T08:30:24Z\",\"title\":\"Missing DMARC Enforcement Policy\",\"severity\":\"LOW\",\"risk_score\":35,\"category\":\"Email Security\",\"asset_domain\":\"mail.corp.example\",\"asset_ip\":\"192.0.2.104\",\"cve_id\":\"\",\"status\":\"OPEN\",\"remediation\":\"Restrict public exposure or patch mail.corp.example\"}"
+  ]
+}

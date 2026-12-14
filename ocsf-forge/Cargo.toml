@@ -1,0 +1,38 @@
+[package]
+name = "ocsf-forge"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+description = "Autonomous OCSF 1.10.0 (and 1.9.0 / 2.0+ via --schema) VRL 0.38 parser compiler with embedded schema contract oracle, mutual-information sub-splitting, adversarial SIEM semantic linting, and multi-round CEGIS verification"
+repository = "https://github.com/nano-rs/ocsf-forge"
+keywords = ["ocsf", "siem", "vrl", "security", "parser"]
+categories = ["parsing", "command-line-utilities"]
+
+[[bin]]
+name = "ocsf-forge"
+path = "src/bin/ocsf_forge.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.1"
+regex = "1.12"
+regex-syntax = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.19", features = ["v4", "serde"] }
+vrl = { version = "0.38", default-features = false, features = ["compiler", "stdlib", "datadog"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+tempfile = "3.15"

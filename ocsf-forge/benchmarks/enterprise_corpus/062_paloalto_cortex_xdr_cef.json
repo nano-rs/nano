@@ -1,0 +1,23 @@
+{
+  "id": "paloalto_cortex_xdr_cef",
+  "category": "edr_xdr_ndr_endpoint",
+  "vendor": "Palo Alto Cortex XDR",
+  "description": "Enterprise edr xdr ndr endpoint telemetry (CEF) for Palo Alto Cortex XDR [wave2]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 cortex-xdr-01 CEF:0|Palo Alto Networks|Cortex XDR|3.0|XDR-1001|Behavioral Threat Protection - Encoded PowerShell|8|rt=1795875721000 dhost=wkstn-alice.corp.example.com dst=10.20.1.15 suser=CORP\\alice sproc=WINWORD.EXE fname=powershell.exe fileHash=1111111111111111111111111111111111111111111111111111111111110001 cs1Label=AlertCategory cs1=Execution cs2Label=MitreTactic cs2=TA0002 act=Prevented",
+    "<134>Nov 28 14:22:06 cortex-xdr-01 CEF:0|Palo Alto Networks|Cortex XDR|3.0|XDR-1002|Credential Dumping LSASS Memory|10|rt=1795875726000 dhost=wkstn-charlie.corp.example.com dst=10.20.1.18 suser=CORP\\charlie sproc=powershell.exe fname=rundll32.exe fileHash=6666666666666666666666666666666666666666666666666666666666660006 cs1Label=AlertCategory cs1=Credential Access cs2Label=MitreTactic cs2=TA0006 act=Prevented",
+    "<134>Nov 28 14:22:11 cortex-xdr-01 CEF:0|Palo Alto Networks|Cortex XDR|3.0|XDR-1003|Ransomware Encryption Activity|10|rt=1795875731000 dhost=wkstn-dave.corp.example.com dst=10.20.2.25 suser=CORP\\dave sproc=explorer.exe fname=enc.exe fileHash=6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff6666ffff66660006 cs1Label=AlertCategory cs1=Impact cs2Label=MitreTactic cs2=TA0040 act=Prevented",
+    "<134>Nov 28 14:22:16 cortex-xdr-01 CEF:0|Palo Alto Networks|Cortex XDR|3.0|XDR-1004|Suspicious Certutil Ingress Tool Transfer|7|rt=1795875736000 dhost=wkstn-bob.corp.example.com dst=10.20.1.16 suser=CORP\\bob sproc=cmd.exe fname=certutil.exe fileHash=4444444444444444444444444444444444444444444444444444444444440004 cs1Label=AlertCategory cs1=Command and Control cs2Label=MitreTactic cs2=TA0011 act=Detected",
+    "<134>Nov 28 14:22:21 cortex-xdr-01 CEF:0|Palo Alto Networks|Cortex XDR|3.0|XDR-1005|WildFire Local Malware Analysis|9|rt=1795875741000 dhost=srv-app-02.corp.example.com dst=10.20.3.12 suser=root sproc=bash fname=xmrig fileHash=3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc33330003 cs1Label=AlertCategory cs1=Malware cs2Label=MitreTactic cs2=TA0040 act=Quarantined",
+    "<134>Nov 28 14:22:26 cortex-xdr-01 CEF:0|Palo Alto Networks|Cortex XDR|3.0|XDR-1006|Web Shell Execution from W3WP|9|rt=1795875746000 dhost=srv-web-01.corp.example.com dst=10.20.2.10 suser=DefaultAppPool sproc=w3wp.exe fname=cmd.exe fileHash=2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb22220002 cs1Label=AlertCategory cs1=Persistence cs2Label=MitreTactic cs2=TA0003 act=Prevented",
+    "<134>Nov 28 14:22:31 cortex-xdr-01 CEF:0|Palo Alto Networks|Cortex XDR|3.0|XDR-1007|Kerberoasting TGS Request Anomaly|8|rt=1795875751000 dhost=srv-dc-01.corp.example.com dst=10.20.0.10 suser=CORP\\eve sproc=powershell.exe fname=powershell.exe fileHash=1111111111111111111111111111111111111111111111111111111111110001 cs1Label=AlertCategory cs1=Credential Access cs2Label=MitreTactic cs2=TA0006 act=Detected"
+  ]
+}

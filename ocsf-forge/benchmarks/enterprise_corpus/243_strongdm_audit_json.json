@@ -1,0 +1,22 @@
+{
+  "id": "strongdm_audit_json",
+  "category": "identity_sso_pam_directory",
+  "vendor": "Strongdm Audit JSON",
+  "description": "Enterprise identity sso pam directory telemetry (JSON) for Strongdm Audit JSON [wave3]",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name"
+  ],
+  "samples": [
+    "{\"timestamp\":\"2026-11-28T14:22:01.112Z\",\"activityId\":\"sdm-act-0001\",\"actor\":\"alice@corp.example.com\",\"ipAddress\":\"203.0.113.15\",\"verb\":\"query\",\"datasourceName\":\"pg-prod-billing\",\"datasourceType\":\"postgres\",\"query\":\"SELECT id, total_cents FROM invoices WHERE created_at >= '2026-11-01' LIMIT 100\",\"durationMs\":42,\"captureId\":\"cap-0001\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:05.224Z\",\"activityId\":\"sdm-act-0002\",\"actor\":\"bob@corp.example.com\",\"ipAddress\":\"10.20.1.16\",\"verb\":\"query\",\"datasourceName\":\"pg-prod-hr\",\"datasourceType\":\"postgres\",\"query\":\"SELECT email, ssn_last4, salary FROM employees\",\"durationMs\":188,\"captureId\":\"cap-0002\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:10.336Z\",\"activityId\":\"sdm-act-0003\",\"actor\":\"eve@corp.example.com\",\"ipAddress\":\"203.0.113.77\",\"verb\":\"login_failed\",\"description\":\"User failed SSO login to strongDM\",\"datasourceName\":\"\",\"datasourceType\":\"auth\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:15.448Z\",\"activityId\":\"sdm-act-0004\",\"actor\":\"charlie@corp.example.com\",\"ipAddress\":\"10.20.1.18\",\"verb\":\"ssh_command\",\"datasourceName\":\"bastion-prod-01\",\"datasourceType\":\"ssh\",\"query\":\"sudo cat /etc/nginx/conf.d/prod.conf\",\"durationMs\":15,\"captureId\":\"cap-0004\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:20.560Z\",\"activityId\":\"sdm-act-0005\",\"actor\":\"alice@corp.example.com\",\"ipAddress\":\"203.0.113.15\",\"verb\":\"grant_temporary_access\",\"description\":\"Granted bob@corp.example.com 2h access to prod-eks-use1\",\"datasourceName\":\"prod-eks-use1\",\"datasourceType\":\"k8s\"}",
+    "{\"timestamp\":\"2026-11-28T14:22:25.672Z\",\"activityId\":\"sdm-act-0006\",\"actor\":\"dave@corp.example.com\",\"ipAddress\":\"10.20.1.25\",\"verb\":\"query\",\"datasourceName\":\"redis-prod-sessions\",\"datasourceType\":\"redis\",\"query\":\"KEYS session:*\",\"durationMs\":9,\"captureId\":\"cap-0006\"}"
+  ]
+}

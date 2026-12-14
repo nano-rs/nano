@@ -20,6 +20,7 @@ use crate::error::{ErrorDetail, ErrorResponse};
 
 /// Path prefixes that are completely blocked for demo users (any HTTP method).
 const BLOCKED_PREFIXES: &[&str] = &[
+    "/api/admin",
     "/api/settings",
     "/api/users",
     "/api/groups",
@@ -31,19 +32,33 @@ const BLOCKED_PREFIXES: &[&str] = &[
     "/api/gdpr",
     "/api/system",
     "/api/auth/oidc/admin",
+    // nano/spool PKI, ingest tokens, and air-gap bundle control plane
+    "/api/vector-native",
+    "/api/ingest-tokens",
+    "/api/airgap",
 ];
 
 /// Specific paths blocked for demo users (write methods only).
 const BLOCKED_WRITE_PATHS: &[&str] = &[
-    "/api/parsers",        // Can view, not create/edit
-    "/api/feeds",          // Can view, not create/edit
-    "/api/log-sources",    // Can view, not manage
-    "/api/source-configs", // Can view, not manage
-    "/api/enrichments",    // Can view, not configure
-    "/api/upload",         // No file uploads
-    "/api/scheduler",      // No job management
-    "/api/identity",       // No identity provider management
-    "/api/marketplace",    // No marketplace installs
+    "/api/parsers",               // Can view (incl. nano/etch /api/parsers/forge), not create/edit
+    "/api/feeds",                 // Defense-in-depth legacy alias
+    "/api/connector-feeds",       // Mounted connector pull feeds: can view, not create/edit/reset
+    "/api/log-sources",           // Can view (incl. add-feed-sessions), not manage
+    "/api/source-configs",        // Defense-in-depth legacy alias
+    "/api/source-configurations", // Mounted source configurations: can view, not manage/deploy
+    "/api/pipelines",             // Can view pipelines, not create/edit/delete
+    "/api/enrichment",            // Mounted enrichment sources, platform-feeds & agent lookup
+    "/api/enrichments",           // Defense-in-depth legacy alias
+    "/api/content/channels",      // Mounted content channel sync/import/opt-out
+    "/api/custom-enrichments",    // Can view, not author/deploy/run
+    "/api/lookup-tables",         // Mounted lookup tables (POST /api/lookup-tables/query exempt below)
+    "/api/lookups",               // Defense-in-depth legacy alias
+    "/api/onboarding",            // Mounted onboarding wizard mutations
+    "/api/add-feed",              // Defense-in-depth legacy alias
+    "/api/upload",                // No file uploads
+    "/api/scheduler",             // No job management
+    "/api/identity",              // No identity provider management
+    "/api/marketplace",           // No marketplace installs
     // NAN-5676: deployment-wide settings that live outside /api/settings.
     // GETs stay open (the rule editor reads the AI tuning mode to explain a
     // disabled Tune action).
@@ -51,6 +66,13 @@ const BLOCKED_WRITE_PATHS: &[&str] = &[
     "/api/tuning/settings", // Per-rule auto-tuning / auto-apply flags
     "/api/folder-settings", // Shared rule-folder icons
 ];
+
+/// Read-only `POST` query endpoints inside `BLOCKED_WRITE_PATHS` that demo users
+/// are allowed to invoke (exact path match, `POST` only).
+///
+/// `POST /api/lookup-tables/query` executes pure single/batch reads guarded by
+/// `lookup:view` (which `DEMO_PERMISSIONS` grants).
+const ALLOWED_READ_POST_PATHS: &[&str] = &["/api/lookup-tables/query"];
 
 /// Paths that demo users CAN write to (exceptions within blocked prefixes).
 const ALLOWED_SELF_PATHS: &[&str] = &[
@@ -119,8 +141,8 @@ pub async fn demo_guard(
         }
     }
 
-    // Block writes to partially restricted paths (GET is allowed)
-    if !is_safe_method(&method) {
+    // Block writes to partially restricted paths (GET is allowed; exact read-only POST queries exempt)
+    if !is_safe_method(&method) && !is_allowed_read_post_path(&path, &method) {
         for prefix in BLOCKED_WRITE_PATHS {
             if path.starts_with(prefix) {
                 return Err(demo_forbidden(&path));
@@ -138,6 +160,13 @@ fn is_safe_method(method: &Method) -> bool {
 fn is_allowed_safe_path(path: &str, method: &Method) -> bool {
     is_safe_method(method)
         && ALLOWED_SAFE_PATHS
+            .iter()
+            .any(|allowed| path == *allowed)
+}
+
+fn is_allowed_read_post_path(path: &str, method: &Method) -> bool {
+    *method == Method::POST
+        && ALLOWED_READ_POST_PATHS
             .iter()
             .any(|allowed| path == *allowed)
 }
@@ -160,7 +189,13 @@ fn demo_forbidden(path: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Body, http::Request, middleware::from_fn_with_state, routing::get, Router};
+    use axum::{
+        body::Body,
+        http::Request,
+        middleware::from_fn_with_state,
+        routing::{delete, get, post, put},
+        Router,
+    };
     use tower::ServiceExt;
 
     use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
@@ -188,13 +223,53 @@ mod tests {
             .route("/api/settings/search", get(|| async { "ok" }))
             .route("/api/system/deployment", get(|| async { "ok" }).post(|| async { "ok" }))
             .route("/api/system/config", get(|| async { "ok" }))
+            .route("/api/admin/storage-migration/status", get(|| async { "ok" }))
+            .route("/api/admin/storage-migration/start", post(|| async { "ok" }))
+            .route("/api/admin/storage-migration/dismiss", post(|| async { "ok" }))
+            .route("/api/admin/users/{id}/mfa", delete(|| async { "ok" }))
             .route(
                 "/api/melod/settings/ai-tuning",
                 get(|| async { "ok" }).put(|| async { "ok" }),
             )
             .route("/api/tuning/settings/{rule_id}", get(|| async { "ok" }).put(|| async { "ok" }))
-            .route("/api/folder-settings/{name}", axum::routing::put(|| async { "ok" }))
+            .route("/api/folder-settings/{name}", put(|| async { "ok" }))
             .route("/api/folder-settings", get(|| async { "ok" }))
+            .route("/api/vector-native/status", get(|| async { "ok" }))
+            .route("/api/vector-native/certs", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/ingest-tokens", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/airgap/parsers/import", post(|| async { "ok" }))
+            .route("/api/parsers/forge/status", get(|| async { "ok" }))
+            .route("/api/parsers/forge/promote", post(|| async { "ok" }))
+            .route("/api/pipelines", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/custom-enrichments", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/lookup-tables", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route(
+                "/api/lookup-tables/{name}",
+                get(|| async { "ok" }).delete(|| async { "ok" }),
+            )
+            .route(
+                "/api/lookup-tables/{name}/rows",
+                get(|| async { "ok" }).post(|| async { "ok" }),
+            )
+            .route(
+                "/api/lookup-tables/query",
+                post(|| async { "ok" }).delete(|| async { "ok" }),
+            )
+            .route("/api/lookup-tables/query/extra", post(|| async { "ok" }))
+            .route("/api/lookups", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/enrichment/sources", get(|| async { "ok" }))
+            .route("/api/enrichment/sources/{id}/enable", post(|| async { "ok" }))
+            .route("/api/enrichment/platform-feeds/import", post(|| async { "ok" }))
+            .route("/api/enrichment/agent/lookup", post(|| async { "ok" }))
+            .route("/api/content/channels", get(|| async { "ok" }))
+            .route("/api/content/channels/import", post(|| async { "ok" }))
+            .route("/api/source-configurations", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/connector-feeds", get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/log-sources/add-feed-sessions", post(|| async { "ok" }))
+            .route("/api/onboarding/progress", get(|| async { "ok" }).put(|| async { "ok" }))
+            .route("/api/onboarding/complete-step", post(|| async { "ok" }))
+            .route("/api/onboarding/session", post(|| async { "ok" }))
+            .route("/api/add-feed/sessions", post(|| async { "ok" }))
             .layer(from_fn_with_state(DeploymentMode::Demo, demo_guard))
     }
 
@@ -306,5 +381,76 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn demo_user_is_gated_on_nano_spool_control_plane_and_write_paths() {
+        for (method, uri) in [
+            // Completely blocked prefixes (admin, vector-native, ingest-tokens, airgap)
+            (Method::GET, "/api/admin/storage-migration/status"),
+            (Method::POST, "/api/admin/storage-migration/start"),
+            (Method::POST, "/api/admin/storage-migration/dismiss"),
+            (Method::DELETE, "/api/admin/users/123/mfa"),
+            (Method::GET, "/api/vector-native/status"),
+            (Method::GET, "/api/vector-native/certs"),
+            (Method::POST, "/api/vector-native/certs"),
+            (Method::GET, "/api/ingest-tokens"),
+            (Method::POST, "/api/ingest-tokens"),
+            (Method::POST, "/api/airgap/parsers/import"),
+            // Write-blocked mounted routes (lookup-tables, enrichment, content/channels,
+            // source-configurations, connector-feeds, log-sources, onboarding, parsers, etc.)
+            (Method::POST, "/api/lookup-tables"),
+            (Method::DELETE, "/api/lookup-tables/123"),
+            (Method::POST, "/api/lookup-tables/my_table/rows"),
+            (Method::DELETE, "/api/lookup-tables/query"),
+            (Method::POST, "/api/lookup-tables/query/extra"),
+            (Method::POST, "/api/enrichment/platform-feeds/import"),
+            (Method::POST, "/api/enrichment/sources/123/enable"),
+            (Method::POST, "/api/enrichment/agent/lookup"),
+            (Method::POST, "/api/content/channels/import"),
+            (Method::POST, "/api/source-configurations"),
+            (Method::POST, "/api/connector-feeds"),
+            (Method::POST, "/api/log-sources/add-feed-sessions"),
+            (Method::PUT, "/api/onboarding/progress"),
+            (Method::POST, "/api/onboarding/complete-step"),
+            (Method::POST, "/api/onboarding/session"),
+            (Method::POST, "/api/parsers/forge/promote"),
+            (Method::POST, "/api/pipelines"),
+            (Method::POST, "/api/custom-enrichments"),
+            // Defense-in-depth legacy aliases
+            (Method::POST, "/api/lookups"),
+            (Method::POST, "/api/add-feed/sessions"),
+        ] {
+            assert_eq!(
+                demo_status(method.clone(), uri).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must be blocked in demo mode"
+            );
+        }
+        for uri in [
+            "/api/lookup-tables",
+            "/api/lookup-tables/123",
+            "/api/enrichment/sources",
+            "/api/content/channels",
+            "/api/source-configurations",
+            "/api/connector-feeds",
+            "/api/onboarding/progress",
+            "/api/parsers/forge/status",
+            "/api/pipelines",
+            "/api/custom-enrichments",
+            "/api/lookups",
+        ] {
+            assert_eq!(
+                demo_status(Method::GET, uri).await,
+                StatusCode::OK,
+                "GET {uri} should stay readable in demo mode"
+            );
+        }
+        // Read-only lookup query POST (guarded by `lookup:view`) stays open.
+        assert_eq!(
+            demo_status(Method::POST, "/api/lookup-tables/query").await,
+            StatusCode::OK,
+            "POST /api/lookup-tables/query is a read-only query endpoint and should stay allowed"
+        );
     }
 }

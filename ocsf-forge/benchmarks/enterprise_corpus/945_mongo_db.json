@@ -1,0 +1,24 @@
+{
+  "id": "mongo_db",
+  "category": "gsec_w8_db_storage_mainframe",
+  "vendor": "Mongo Database",
+  "description": "Google SecOps [MONGO_DB] (JSON) — MongoDB Enterprise JSON structured audit events for authentication, authCheck, and RBAC",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6005,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"atype\":\"authCheck\",\"ts\":{\"$date\":\"2026-11-19T09:05:22.412Z\"},\"uuid\":\"4f0e84df-0e39-4286-a0c4-0dedc91e118d\",\"local\":{\"ip\":\"10.32.3.11\",\"port\":27017},\"remote\":{\"ip\":\"10.30.4.28\",\"port\":52814},\"users\":[{\"user\":\"svc_orders\",\"db\":\"admin\"}],\"roles\":[{\"role\":\"readWrite\",\"db\":\"orders_prod\"}],\"param\":{\"command\":\"find\",\"ns\":\"orders_prod.customer_orders\",\"args\":{\"find\":\"customer_orders\",\"filter\":{\"status\":\"PENDING\"}}},\"result\":0}",
+    "{\"atype\":\"authenticate\",\"ts\":{\"$date\":\"2026-11-19T09:13:44.105Z\"},\"uuid\":\"f9f9e0f9-aec1-4f0d-a0a8-299ce8709f59\",\"local\":{\"ip\":\"10.32.3.11\",\"port\":27017},\"remote\":{\"ip\":\"198.51.100.144\",\"port\":59102},\"users\":[{\"user\":\"admin_brute\",\"db\":\"admin\"}],\"roles\":[{\"role\":\"none\",\"db\":\"admin\"}],\"param\":{\"user\":\"admin_brute\",\"db\":\"admin\",\"mechanism\":\"SCRAM-SHA-256\"},\"result\":18}",
+    "{\"atype\":\"createUser\",\"ts\":{\"$date\":\"2026-11-19T09:22:09.819Z\"},\"uuid\":\"cc47df43-93ae-4bf2-a4c1-b053d1eb6e51\",\"local\":{\"ip\":\"10.32.3.11\",\"port\":27017},\"remote\":{\"ip\":\"10.10.2.15\",\"port\":48210},\"users\":[{\"user\":\"mongo_dba\",\"db\":\"admin\"}],\"roles\":[{\"role\":\"userAdminAnyDatabase\",\"db\":\"admin\"}],\"param\":{\"user\":\"svc_analytics_ro\",\"db\":\"orders_prod\",\"roles\":[{\"role\":\"read\",\"db\":\"orders_prod\"}]},\"result\":0}",
+    "{\"atype\":\"authCheck\",\"ts\":{\"$date\":\"2026-11-19T09:30:51.221Z\"},\"uuid\":\"7c69be0a-db4f-4e91-ae0f-70642a4e0f1c\",\"local\":{\"ip\":\"10.32.3.11\",\"port\":27017},\"remote\":{\"ip\":\"10.30.4.28\",\"port\":52890},\"users\":[{\"user\":\"svc_orders\",\"db\":\"admin\"}],\"roles\":[{\"role\":\"readWrite\",\"db\":\"orders_prod\"}],\"param\":{\"command\":\"update\",\"ns\":\"orders_prod.payments\",\"args\":{\"update\":\"payments\",\"updates\":[{\"q\":{\"id\":4412}}]}},\"result\":0}",
+    "{\"atype\":\"dropCollection\",\"ts\":{\"$date\":\"2026-11-19T09:39:18.604Z\"},\"uuid\":\"8073b83a-33b7-48b5-a5b7-899fbd182dd3\",\"local\":{\"ip\":\"10.32.3.11\",\"port\":27017},\"remote\":{\"ip\":\"10.20.8.44\",\"port\":54120},\"users\":[{\"user\":\"dev_temp\",\"db\":\"admin\"}],\"roles\":[{\"role\":\"read\",\"db\":\"orders_prod\"}],\"param\":{\"ns\":\"orders_prod.customer_pii\"},\"result\":13}",
+    "{\"atype\":\"grantRolesToUser\",\"ts\":{\"$date\":\"2026-11-19T09:47:44.908Z\"},\"uuid\":\"6ceb42cf-1ae2-4d14-adbc-a750baaa7028\",\"local\":{\"ip\":\"10.32.3.11\",\"port\":27017},\"remote\":{\"ip\":\"10.10.2.15\",\"port\":48244},\"users\":[{\"user\":\"mongo_dba\",\"db\":\"admin\"}],\"roles\":[{\"role\":\"userAdminAnyDatabase\",\"db\":\"admin\"}],\"param\":{\"user\":\"svc_backup\",\"db\":\"admin\",\"roles\":[{\"role\":\"backup\",\"db\":\"admin\"}]},\"result\":0}",
+    "{\"atype\":\"authenticate\",\"ts\":{\"$date\":\"2026-11-19T09:56:22.331Z\"},\"uuid\":\"59b510f1-1673-4d69-a927-da78a4a5643c\",\"local\":{\"ip\":\"10.32.3.11\",\"port\":27017},\"remote\":{\"ip\":\"10.31.4.20\",\"port\":51402},\"users\":[{\"user\":\"svc_reporting\",\"db\":\"admin\"}],\"roles\":[{\"role\":\"read\",\"db\":\"orders_prod\"}],\"param\":{\"user\":\"svc_reporting\",\"db\":\"admin\",\"mechanism\":\"SCRAM-SHA-256\"},\"result\":0}"
+  ]
+}

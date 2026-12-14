@@ -1,0 +1,25 @@
+{
+  "id": "kisi",
+  "category": "gsec_w9_iam_remote_access",
+  "vendor": "Kisi Access Management",
+  "description": "Google SecOps [KISI] (JSON) — Kisi Cloud Physical Access Control Events API JSON",
+  "expected_format": "json",
+  "expected_class_uids": [
+    3002,
+    3003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"id\":9940100,\"created_at\":\"2026-11-15T21:00:05Z\",\"action\":\"lock.unlock\",\"actor_type\":\"User\",\"actor_id\":4410,\"actor_name\":\"Alex Morgan\",\"actor_email\":\"a.morgan@corp.example\",\"object_type\":\"lock\",\"object_id\":7710,\"object_name\":\"HQ - Server Room Door\",\"place_id\":201,\"place_name\":\"HQ Building\",\"success\":true,\"ip_address\":\"192.0.2.91\",\"message\":\"Unlocked via Kisi mobile NFC\"}",
+    "{\"id\":9940101,\"created_at\":\"2026-11-16T21:06:18Z\",\"action\":\"lock.unlock\",\"actor_type\":\"User\",\"actor_id\":4411,\"actor_name\":\"Bina Patel\",\"actor_email\":\"b.patel@corp.example\",\"object_type\":\"lock\",\"object_id\":7711,\"object_name\":\"HQ - Main Entrance\",\"place_id\":201,\"place_name\":\"HQ Building\",\"success\":true,\"ip_address\":\"192.0.2.104\",\"message\":\"Unlocked via badge tap\"}",
+    "{\"id\":9940102,\"created_at\":\"2026-11-17T21:12:31Z\",\"action\":\"lock.unlock_failed\",\"actor_type\":\"User\",\"actor_id\":4412,\"actor_name\":\"Carlos Rivera\",\"actor_email\":\"c.rivera@corp.example\",\"object_type\":\"lock\",\"object_id\":7712,\"object_name\":\"DC - Cage A\",\"place_id\":201,\"place_name\":\"Data Center East\",\"success\":false,\"ip_address\":\"192.0.2.118\",\"message\":\"User lacks schedule permission\"}",
+    "{\"id\":9940103,\"created_at\":\"2026-11-18T21:18:44Z\",\"action\":\"role_assignment.create\",\"actor_type\":\"User\",\"actor_id\":4413,\"actor_name\":\"Dana Kim\",\"actor_email\":\"d.kim@corp.example\",\"object_type\":\"role_assignment\",\"object_id\":7713,\"object_name\":\"Security Admin Group\",\"place_id\":201,\"place_name\":\"HQ Building\",\"success\":true,\"ip_address\":\"192.0.2.131\",\"message\":\"Granted door access group\"}",
+    "{\"id\":9940104,\"created_at\":\"2026-11-19T21:24:57Z\",\"action\":\"lock.held_open\",\"actor_type\":\"User\",\"actor_id\":4414,\"actor_name\":\"Elena Vance\",\"actor_email\":\"e.vance@corp.example\",\"object_type\":\"lock\",\"object_id\":7714,\"object_name\":\"HQ - Emergency Exit East\",\"place_id\":201,\"place_name\":\"HQ Building\",\"success\":false,\"ip_address\":\"192.0.2.149\",\"message\":\"Door sensor held open over 60 seconds\"}",
+    "{\"id\":9940105,\"created_at\":\"2026-11-15T21:30:11Z\",\"action\":\"user.login\",\"actor_type\":\"User\",\"actor_id\":4415,\"actor_name\":\"Femi Okonkwo\",\"actor_email\":\"f.okonkwo@corp.example\",\"object_type\":\"user\",\"object_id\":7715,\"object_name\":\"Kisi Web Dashboard\",\"place_id\":201,\"place_name\":\"HQ Building\",\"success\":true,\"ip_address\":\"192.0.2.162\",\"message\":\"Administrator signed in via SSO\"}",
+    "{\"id\":9940106,\"created_at\":\"2026-11-16T21:36:24Z\",\"action\":\"lock.unlock\",\"actor_type\":\"User\",\"actor_id\":4416,\"actor_name\":\"Grace Chen\",\"actor_email\":\"g.chen@corp.example\",\"object_type\":\"lock\",\"object_id\":7716,\"object_name\":\"Lab - R&D Suite\",\"place_id\":201,\"place_name\":\"HQ Building\",\"success\":true,\"ip_address\":\"192.0.2.188\",\"message\":\"Remote unlock executed by reception\"}"
+  ]
+}

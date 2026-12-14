@@ -92,10 +92,12 @@ function TabButton({
   active,
   onClick,
   label,
+  preserveCase = false,
 }: {
   active: boolean;
   onClick: () => void;
   label: string;
+  preserveCase?: boolean;
 }) {
   return (
     <button
@@ -103,7 +105,8 @@ function TabButton({
       onClick={onClick}
       aria-pressed={active}
       className={cn(
-        'flex-1 h-7 inline-flex items-center justify-center rounded-[4px] text-[10.5px] font-mono font-semibold uppercase tracking-[0.1em] transition-colors',
+        'flex-1 h-7 inline-flex items-center justify-center rounded-[4px] text-[10.5px] font-mono font-semibold tracking-[0.1em] transition-colors',
+        preserveCase ? 'normal-case' : 'uppercase',
         active ? 'bg-foreground/[0.07] text-foreground' : 'text-muted-foreground hover:text-foreground',
       )}
     >
@@ -204,7 +207,7 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
   return (
     <aside className="w-[360px] bg-[var(--panel)] border-l border-border flex flex-col shrink-0 min-h-0">
       <div className="h-10 border-b border-border flex items-center gap-0.5 px-1.5 shrink-0">
-        {showAiTab && <TabButton active={tab === 'ai'} onClick={() => setTab('ai')} label="pivt" />}
+        {showAiTab && <TabButton active={tab === 'ai'} onClick={() => setTab('ai')} label="pivt" preserveCase />}
         {showCasesTab && <TabButton active={tab === 'cases'} onClick={() => setTab('cases')} label="Cases" />}
         <TabButton active={tab === 'versions'} onClick={() => setTab('versions')} label="Versions" />
         <button

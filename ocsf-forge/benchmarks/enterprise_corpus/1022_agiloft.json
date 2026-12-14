@@ -1,0 +1,25 @@
+{
+  "id": "agiloft",
+  "category": "gsec_w9_saas_collab",
+  "vendor": "Agiloft",
+  "description": "Google SecOps [AGILOFT] (JSON, Syslog) — Agiloft CLM SaaS audit JSON with actor, KB, table, record, and action details",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6003,
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"event_id\":\"60e54204-204b-413d-a1f7-07c2f2ce4dad\",\"timestamp\":\"2026-11-15T16:00:05Z\",\"kb_name\":\"CorpCLM_Prod\",\"action\":\"LOGIN\",\"table_name\":\"users\",\"record_id\":\"USR-1042\",\"user_login\":\"a.morgan@corp.example\",\"user_full_name\":\"Alex Morgan\",\"source_ip\":\"192.0.2.14\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36\",\"details\":\"SSO SAML authentication completed\"}",
+    "{\"event_id\":\"425c4814-8392-4406-a2bd-555c549cafa4\",\"timestamp\":\"2026-11-16T16:09:18Z\",\"kb_name\":\"CorpCLM_Prod\",\"action\":\"RECORD_UPDATE\",\"table_name\":\"contracts\",\"record_id\":\"CTR-2026-411\",\"user_login\":\"b.patel@corp.example\",\"user_full_name\":\"Bina Patel\",\"source_ip\":\"192.0.2.27\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15\",\"details\":\"Updated renewal_date and approver fields\"}",
+    "{\"event_id\":\"15b1d792-b62f-472f-a9c0-52b34063fe84\",\"timestamp\":\"2026-11-17T16:18:31Z\",\"kb_name\":\"CorpCLM_Prod\",\"action\":\"ATTACHMENT_DOWNLOAD\",\"table_name\":\"contracts\",\"record_id\":\"CTR-2026-389\",\"user_login\":\"c.rivera@corp.example\",\"user_full_name\":\"Carlos Rivera\",\"source_ip\":\"192.0.2.48\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0\",\"details\":\"Downloaded MSA_VendorX_Signed.pdf\"}",
+    "{\"event_id\":\"ec524d89-41cf-47f1-a7dc-df4cba927d1a\",\"timestamp\":\"2026-11-18T16:27:44Z\",\"kb_name\":\"CorpCLM_Prod\",\"action\":\"PERMISSION_CHANGE\",\"table_name\":\"groups\",\"record_id\":\"GRP-LEGAL-ADMIN\",\"user_login\":\"d.kim@corp.example\",\"user_full_name\":\"Dana Kim\",\"source_ip\":\"192.0.2.63\",\"status\":\"SUCCESS\",\"user_agent\":\"curl/8.9.1\",\"details\":\"Added user to Legal Approvers group\"}",
+    "{\"event_id\":\"db3c2d14-24bd-49bf-a82c-ab3c6192821d\",\"timestamp\":\"2026-11-19T16:36:57Z\",\"kb_name\":\"CorpCLM_Prod\",\"action\":\"LOGIN_FAILED\",\"table_name\":\"users\",\"record_id\":\"USR-1088\",\"user_login\":\"e.vance@corp.example\",\"user_full_name\":\"Elena Vance\",\"source_ip\":\"192.0.2.77\",\"status\":\"FAILURE\",\"user_agent\":\"Python-urllib/3.12\",\"details\":\"Invalid MFA verification code\"}",
+    "{\"event_id\":\"23ede8c9-9011-464c-a213-3328804ffd84\",\"timestamp\":\"2026-11-15T16:45:11Z\",\"kb_name\":\"CorpCLM_Prod\",\"action\":\"REPORT_EXPORT\",\"table_name\":\"reports\",\"record_id\":\"RPT-Q4-OBLIGATIONS\",\"user_login\":\"f.okonkwo@corp.example\",\"user_full_name\":\"Femi Okonkwo\",\"source_ip\":\"192.0.2.91\",\"status\":\"SUCCESS\",\"user_agent\":\"CorpSDK/4.2.1 (Linux; x86_64)\",\"details\":\"Exported 418 contract records to CSV\"}",
+    "{\"event_id\":\"2b0624fb-694a-450a-a360-9d41a845f979\",\"timestamp\":\"2026-11-16T16:54:24Z\",\"kb_name\":\"CorpCLM_Prod\",\"action\":\"RECORD_DELETE\",\"table_name\":\"clauses\",\"record_id\":\"CLS-892\",\"user_login\":\"g.chen@corp.example\",\"user_full_name\":\"Grace Chen\",\"source_ip\":\"192.0.2.104\",\"status\":\"SUCCESS\",\"user_agent\":\"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148\",\"details\":\"Archived deprecated indemnity clause\"}"
+  ]
+}

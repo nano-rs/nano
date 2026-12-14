@@ -1,0 +1,22 @@
+{
+  "id": "trellix_epo_cef",
+  "category": "endpoint_os_hypervisor",
+  "vendor": "Trellix Epo CEF",
+  "description": "Enterprise endpoint os hypervisor telemetry (CEF) for Trellix Epo CEF [wave1]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 epo-srv-01 CEF:0|Trellix|ePO|5.10.0|1027|Trojan Detected and Cleaned|8|rt=Nov 28 2026 14:22:01 dvchost=epo-srv-01.corp.example.com shost=WKSTN-BOB src=10.20.1.16 suser=bob fname=dropper.exe filePath=C:\\Users\\bob\\Downloads\\dropper.exe act=Cleaned cat=Malware cs1Label=ThreatName cs1=GenericRX.Trojan",
+    "<132>Nov 28 14:22:05 epo-srv-01 CEF:0|Trellix|ePO|5.10.0|1092|Access Protection Rule Violation|7|rt=Nov 28 2026 14:22:05 dvchost=epo-srv-01.corp.example.com shost=WKSTN-DIANA src=10.20.5.33 suser=diana fname=powershell.exe filePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe act=Blocked cat=Exploit Prevention cs1Label=RuleName cs1=Prevent LSASS Credential Read",
+    "<132>Nov 28 14:22:10 epo-srv-01 CEF:0|Trellix|ePO|5.10.0|1028|Malware Quarantined|9|rt=Nov 28 2026 14:22:10 dvchost=epo-srv-01.corp.example.com shost=WKSTN-EVE src=10.20.8.41 suser=eve fname=beacon.dll filePath=C:\\Temp\\beacon.dll act=Quarantined cat=Malware cs1Label=ThreatName cs1=Artemis!C2Beacon",
+    "<134>Nov 28 14:22:15 epo-srv-01 CEF:0|Trellix|ePO|5.10.0|1095|Firewall Rule Blocked Outbound|6|rt=Nov 28 2026 14:22:15 dvchost=epo-srv-01.corp.example.com shost=WKSTN-EVE src=10.20.8.41 dst=203.0.113.199 dpt=8080 proto=TCP suser=eve act=Blocked cat=Host Firewall cs1Label=RuleName cs1=Block Unknown C2",
+    "<132>Nov 28 14:22:20 epo-srv-01 CEF:0|Trellix|ePO|5.10.0|1027|Potentially Unwanted Program Removed|5|rt=Nov 28 2026 14:22:20 dvchost=epo-srv-01.corp.example.com shost=WKSTN-ALICE src=10.20.1.15 suser=alice fname=keygen.exe filePath=C:\\Users\\alice\\Downloads\\keygen.exe act=Deleted cat=PUP cs1Label=ThreatName cs1=PUP-KeyGen",
+    "<132>Nov 28 14:22:25 epo-srv-01 CEF:0|Trellix|ePO|5.10.0|35000|Adaptive Threat Protection Execution Blocked|9|rt=Nov 28 2026 14:22:25 dvchost=epo-srv-01.corp.example.com shost=SRV-APP-01 src=10.20.3.12 suser=svc_app fname=crypt.bin filePath=/tmp/crypt.bin act=Blocked cat=ATP cs1Label=ThreatName cs1=RealProtect-LS!Ransom"
+  ]
+}

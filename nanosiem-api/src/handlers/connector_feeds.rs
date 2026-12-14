@@ -433,11 +433,54 @@ pub(crate) fn ensure_identity_permission(auth: &AuthContext, connector: &str) ->
     Ok(())
 }
 
+/// Whether `nano_ocsf` (`nanostore`) mode is active for connector feed operations.
+fn is_nano_ocsf(state: &AppState) -> bool {
+    state.nano_ocsf.is_some() || nanosiem_core::enrichment::nano_feeds::is_nano_ocsf_mode()
+}
+
+/// Pure resolver for the connector feed HEC ingest endpoint.
+fn connector_ingest_endpoint_from(
+    nano_ocsf: bool,
+    nano_base: Option<&str>,
+    hec_url: Option<&str>,
+) -> String {
+    if nano_ocsf {
+        let base = nano_base
+            .map(|v| v.trim().trim_end_matches('/'))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(nanosiem_core::enrichment::nano_feeds::DEFAULT_NANO_OCSF_INGEST_BASE_URL);
+        return format!("{base}/services/collector/event");
+    }
+    hec_url
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .map(|u| {
+            if u.ends_with("/services/collector/event") {
+                u
+            } else {
+                format!("{u}/services/collector/event")
+            }
+        })
+        .unwrap_or_else(|| "http://vector:8088/services/collector/event".to_string())
+}
+
+/// Resolve the active ingest endpoint for connector feeds:
+/// `{NANO_OCSF_URL}/services/collector/event` in `nano_ocsf` mode, else Vector HEC.
+pub fn connector_ingest_endpoint(state: &AppState) -> String {
+    let nano_base = nanosiem_core::enrichment::nano_feeds::resolve_nano_ocsf_base_url();
+    let hec_url = std::env::var("CONNECTOR_HEC_URL").ok();
+    connector_ingest_endpoint_from(is_nano_ocsf(state), nano_base.as_deref(), hec_url.as_deref())
+}
+
 /// G22: tombstone the directory users of an identity feed (none for a
 /// collector, or an identity feed that never ran).
 async fn retire_identity_feed_users(state: &AppState, feed_id: Uuid, connector: &str) -> Result<Option<u64>, ApiError> {
     if !is_identity_connector(connector) {
         return Ok(None);
+    }
+    // NAN-6080: in nanostore mode, ClickHouse `user_registry` is absent.
+    if is_nano_ocsf(state) {
+        return Ok(Some(0));
     }
     let provider_id = nanosiem_core::identity::directory_feed::provider_id_for_feed(feed_id);
     let repo = state.identity_service.repository();
@@ -457,8 +500,12 @@ async fn retire_identity_feed_users(state: &AppState, feed_id: Uuid, connector: 
 }
 
 /// The lanes no enabled, deployed, active HEC parser serves. Events of such
-/// a lane fall into Vector's default drop path.
+/// a lane fall into Vector's default drop path (in `nano_ocsf` mode,
+/// `nanostore` + `ocsf-forge` accepts every lane natively with zero drop path).
 async fn unserved_lanes(state: &AppState, lanes: &BTreeSet<String>) -> Result<Vec<String>, ApiError> {
+    if is_nano_ocsf(state) {
+        return Ok(Vec::new());
+    }
     let sources = state.log_source_service.list(None).await?;
     Ok(lanes
         .iter()
@@ -717,7 +764,7 @@ pub async fn plan_connector_feed(
         required_permissions: Vec::new(),
         missing_permissions: Vec::new(),
     };
-    if lanes.is_empty() {
+    if lanes.is_empty() || is_nano_ocsf(&state) {
         return Ok(Json(empty));
     }
     let parsers = nanosiem_core::parser_repository::ParserRepositoryService::new(state.pool.clone());
@@ -829,20 +876,26 @@ pub async fn create_connector_feed(
 
     // Under the setup lease from here until the feed exists: the lanes are
     // checked (and, with consent, set up) and the feed created with no other
-    // setup in between.
-    let (mut log_sources, lease) =
-        ensure_lanes_served(&state, &auth, &client, spec, &lanes, &name, request.set_up_log_sources).await?;
-    if log_sources.is_empty() && !lanes.is_empty() {
-        // Nothing was set up: report the sources the lanes already use.
-        let parsers = nanosiem_core::parser_repository::ParserRepositoryService::new(state.pool.clone());
-        match FeedLaneSetup::new(&state.pool, &parsers)
-            .plan(super::connector_feed_setup::feed_connector(spec), &lanes)
-            .await
-        {
-            Ok(plan) => log_sources = plan.steps,
-            Err(e) => tracing::warn!(error = %e, "could not list the log sources of a pull feed's lanes"),
+    // setup in between. In `nano_ocsf` mode, `nanostore` + `ocsf-forge` handles
+    // every lane natively without legacy Vector HEC parser deployment.
+    let (log_sources, lease) = if is_nano_ocsf(&state) {
+        (Vec::new(), None)
+    } else {
+        let (mut steps, lease) =
+            ensure_lanes_served(&state, &auth, &client, spec, &lanes, &name, request.set_up_log_sources).await?;
+        if steps.is_empty() && !lanes.is_empty() {
+            // Nothing was set up: report the sources the lanes already use.
+            let parsers = nanosiem_core::parser_repository::ParserRepositoryService::new(state.pool.clone());
+            match FeedLaneSetup::new(&state.pool, &parsers)
+                .plan(super::connector_feed_setup::feed_connector(spec), &lanes)
+                .await
+            {
+                Ok(plan) => steps = plan.steps,
+                Err(e) => tracing::warn!(error = %e, "could not list the log sources of a pull feed's lanes"),
+            }
         }
-    }
+        (steps, lease)
+    };
     let credential_created = inline_payload.is_some();
     let created = match still_held(&lease).await {
         Ok(()) => create_feed_with_credential(&state, &auth, &client, spec, &plan, feed, inline_payload, &name).await,
@@ -1197,3 +1250,28 @@ mod tests;
 #[cfg(test)]
 #[path = "connector_feeds_specs_authz_tests.rs"]
 mod specs_authz_tests;
+
+#[cfg(test)]
+mod nanostore_connector_feeds_tests {
+    use super::connector_ingest_endpoint_from;
+
+    #[test]
+    fn connector_ingest_endpoint_routes_to_nanostore_in_nano_ocsf_mode() {
+        assert_eq!(
+            connector_ingest_endpoint_from(true, Some("http://nanostore:18080/"), Some("http://vector:8088")),
+            "http://nanostore:18080/services/collector/event"
+        );
+        assert_eq!(
+            connector_ingest_endpoint_from(true, None, None),
+            "http://127.0.0.1:18080/services/collector/event"
+        );
+        assert_eq!(
+            connector_ingest_endpoint_from(false, Some("http://nanostore:18080"), Some("http://vector:8088")),
+            "http://vector:8088/services/collector/event"
+        );
+        assert_eq!(
+            connector_ingest_endpoint_from(false, None, None),
+            "http://vector:8088/services/collector/event"
+        );
+    }
+}

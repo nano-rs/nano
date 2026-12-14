@@ -1,0 +1,22 @@
+{
+  "id": "sangfor_ngaf_cef",
+  "category": "network_firewall_sase_routing",
+  "vendor": "Sangfor Ngaf CEF",
+  "description": "Enterprise network firewall sase routing telemetry (CEF) for Sangfor Ngaf CEF [wave3]",
+  "expected_format": "cef",
+  "expected_class_uids": [
+    2004
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "finding_info.title"
+  ],
+  "samples": [
+    "<132>Nov 28 14:22:01 sangfor-ngaf-01 CEF:0|Sangfor|NGAF|8.0.47|IPS-10042|SQL Injection Attempt|8|rt=2026-11-28T14:22:01Z src=203.0.113.77 spt=48210 dst=198.51.100.12 dpt=443 proto=TCP act=block app=HTTPS cs1=WebApp-Policy cs1Label=PolicyName msg=Union Select SQLi blocked",
+    "<132>Nov 28 14:22:05 sangfor-ngaf-01 CEF:0|Sangfor|NGAF|8.0.47|WAF-20018|Path Traversal Exploit|7|rt=2026-11-28T14:22:05Z src=192.0.2.88 spt=59102 dst=198.51.100.12 dpt=443 proto=TCP act=block app=HTTPS request=https://portal.example.com/../../etc/passwd cs1=DMZ-WAF cs1Label=PolicyName msg=Directory traversal blocked",
+    "<130>Nov 28 14:22:10 sangfor-ngaf-01 CEF:0|Sangfor|NGAF|8.0.47|APT-30009|Cobalt Strike Beacon C2|9|rt=2026-11-28T14:22:10Z src=10.20.5.33 spt=50100 dst=203.0.113.199 dpt=443 proto=TCP act=block app=SSL cs1=Egress-APT cs1Label=PolicyName msg=Matched C2 URI profile",
+    "<132>Nov 28 14:22:15 sangfor-ngaf-01 CEF:0|Sangfor|NGAF|8.0.47|IPS-10110|Log4j JNDI Lookup Exploit|10|rt=2026-11-28T14:22:15Z src=203.0.113.91 spt=44912 dst=198.51.100.15 dpt=8443 proto=TCP act=block app=HTTPS cs1=DMZ-IPS cs1Label=PolicyName msg=CVE-2021-44228 payload detected",
+    "<134>Nov 28 14:22:20 sangfor-ngaf-01 CEF:0|Sangfor|NGAF|8.0.47|AV-40012|Malicious Executable Blocked|8|rt=2026-11-28T14:22:20Z src=10.20.1.16 spt=52104 dst=192.0.2.66 dpt=80 proto=TCP act=drop app=HTTP fname=stage2.exe cs1=Gateway-AV cs1Label=PolicyName msg=Trojan.GenericKD blocked",
+    "<132>Nov 28 14:22:25 sangfor-ngaf-01 CEF:0|Sangfor|NGAF|8.0.47|IPS-10088|SMB EternalBlue Probe|9|rt=2026-11-28T14:22:25Z src=10.20.5.33 spt=49880 dst=10.20.9.5 dpt=445 proto=TCP act=block app=SMB cs1=Internal-IPS cs1Label=PolicyName msg=MS17-010 probe detected"
+  ]
+}

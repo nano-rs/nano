@@ -1,0 +1,25 @@
+{
+  "id": "smartsheet",
+  "category": "gsec_w7_casb_dlp_data",
+  "vendor": "Smartsheet",
+  "description": "Google SecOps [SMARTSHEET] (JSON) — Smartsheet Event Reporting API JSON sheet export, share, and audit events",
+  "expected_format": "json",
+  "expected_class_uids": [
+    6006,
+    6003
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "actor.user.name",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "{\"eventId\":\"ss-evt-6001\",\"objectType\":\"SHEET\",\"action\":\"EXPORT\",\"objectId\":8472910420,\"eventTimestamp\":\"2026-11-15T11:50:00Z\",\"userId\":1049200,\"userEmail\":\"alice@corp.example\",\"source\":\"WEB_APP\",\"requestUserId\":1049200,\"additionalDetails\":{\"sheetName\":\"Vendor Contracts 2026\",\"format\":\"XLSX\",\"ipAddress\":\"198.51.100.11\"}}",
+    "{\"eventId\":\"ss-evt-6002\",\"objectType\":\"SHEET\",\"action\":\"ADD_SHARE\",\"objectId\":8472910421,\"eventTimestamp\":\"2026-11-15T11:54:00Z\",\"userId\":1049201,\"userEmail\":\"bob@corp.example\",\"source\":\"WEB_APP\",\"requestUserId\":1049201,\"additionalDetails\":{\"sheetName\":\"Q4 Budget Tracker\",\"format\":\"EXTERNAL\",\"ipAddress\":\"198.51.100.12\"}}",
+    "{\"eventId\":\"ss-evt-6003\",\"objectType\":\"WORKSPACE\",\"action\":\"DOWNLOAD\",\"objectId\":8472910422,\"eventTimestamp\":\"2026-11-15T11:58:00Z\",\"userId\":1049202,\"userEmail\":\"carol@corp.example\",\"source\":\"WEB_APP\",\"requestUserId\":1049202,\"additionalDetails\":{\"sheetName\":\"Executive Roadmap\",\"format\":\"PDF\",\"ipAddress\":\"198.51.100.13\"}}",
+    "{\"eventId\":\"ss-evt-6004\",\"objectType\":\"REPORT\",\"action\":\"EXPORT\",\"objectId\":8472910423,\"eventTimestamp\":\"2026-11-15T12:02:00Z\",\"userId\":1049203,\"userEmail\":\"dave@corp.example\",\"source\":\"WEB_APP\",\"requestUserId\":1049203,\"additionalDetails\":{\"sheetName\":\"Employee Onboarding\",\"format\":\"CSV\",\"ipAddress\":\"198.51.100.14\"}}",
+    "{\"eventId\":\"ss-evt-6005\",\"objectType\":\"SHEET\",\"action\":\"UPDATE_SHARE\",\"objectId\":8472910424,\"eventTimestamp\":\"2026-11-15T12:06:00Z\",\"userId\":1049204,\"userEmail\":\"eve@corp.example\",\"source\":\"WEB_APP\",\"requestUserId\":1049204,\"additionalDetails\":{\"sheetName\":\"Legal Matters\",\"format\":\"INTERNAL\",\"ipAddress\":\"198.51.100.15\"}}",
+    "{\"eventId\":\"ss-evt-6006\",\"objectType\":\"USER\",\"action\":\"LOGIN\",\"objectId\":8472910425,\"eventTimestamp\":\"2026-11-15T12:10:00Z\",\"userId\":1049205,\"userEmail\":\"frank@corp.example\",\"source\":\"WEB_APP\",\"requestUserId\":1049205,\"additionalDetails\":{\"sheetName\":\"Smartsheet Web\",\"format\":\"SSO\",\"ipAddress\":\"198.51.100.16\"}}",
+    "{\"eventId\":\"ss-evt-6007\",\"objectType\":\"SHEET\",\"action\":\"DELETE\",\"objectId\":8472910426,\"eventTimestamp\":\"2026-11-15T12:14:00Z\",\"userId\":1049206,\"userEmail\":\"grace@corp.example\",\"source\":\"WEB_APP\",\"requestUserId\":1049206,\"additionalDetails\":{\"sheetName\":\"Draft Forecast\",\"format\":\"SHEET\",\"ipAddress\":\"198.51.100.17\"}}"
+  ]
+}

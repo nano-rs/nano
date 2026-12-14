@@ -1,0 +1,23 @@
+{
+  "id": "aruba_edgeconnect_sdwan_syslog_csv",
+  "category": "gsec_csv_w3c_tabular",
+  "vendor": "Aruba EdgeConnect SD-WAN",
+  "description": "Google SecOps [ARUBA_EDGECONNECT_SDWAN] (SYSLOG + CSV) — Aruba EdgeConnect SD-WAN zone firewall flow syslog+CSV",
+  "expected_format": "csv",
+  "expected_class_uids": [
+    4001
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "src_endpoint.ip"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 ec-branch-sfo01 flowlog: 2026-11-28T14:22:01Z,ec-branch-sfo01,LAN,WAN-INET,ALLOW,TCP,10.20.10.25,52310,198.51.100.80,443,HTTPS,Business-Critical,10420,2100,15",
+    "<132>Nov 28 14:22:08 ec-branch-sfo01 flowlog: 2026-11-28T14:22:08Z,ec-branch-sfo01,WAN-INET,LAN,DENY,TCP,203.0.113.77,48120,10.20.10.10,445,SMB,Default-Deny,60,0,1",
+    "<134>Nov 28 14:22:14 ec-branch-lon01 flowlog: 2026-11-28T14:22:14Z,ec-branch-lon01,LAN,WAN-MPLS,ALLOW,TCP,10.20.30.15,51902,10.20.9.10,1433,MSSQL,RealTime-App,42800,6410,42",
+    "<134>Nov 28 14:22:20 ec-branch-lon01 flowlog: 2026-11-28T14:22:20Z,ec-branch-lon01,LAN,WAN-INET,ALLOW,UDP,10.20.30.18,53011,192.0.2.53,53,DNS,Infrastructure,128,312,2",
+    "<132>Nov 28 14:22:26 ec-hq-bos01 flowlog: 2026-11-28T14:22:26Z,ec-hq-bos01,GUEST,LAN,DROP,TCP,10.20.80.44,49200,10.20.0.10,389,LDAP,Guest-Isolation,52,0,1",
+    "<134>Nov 28 14:22:32 ec-hq-bos01 flowlog: 2026-11-28T14:22:32Z,ec-hq-bos01,LAN,WAN-INET,ALLOW,UDP,10.20.1.15,55100,198.51.100.44,443,QUIC,SaaS-Collab,92400,12800,88",
+    "<132>Nov 28 14:22:39 ec-branch-sfo01 flowlog: 2026-11-28T14:22:39Z,ec-branch-sfo01,LAN,WAN-INET,DENY,TCP,10.20.10.91,54112,203.0.113.199,4444,UNKNOWN,Block-C2-Ports,60,0,1"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "cisco_wlc_wireless_syslog",
+  "category": "firewalls_ngfw_network",
+  "vendor": "Cisco Wlc Wireless",
+  "description": "Enterprise firewalls ngfw network telemetry (Syslog prose) for Cisco Wlc Wireless [wave2]",
+  "expected_format": "syslog",
+  "expected_class_uids": [
+    3002
+  ],
+  "required_ocsf_fields": [
+    "time",
+    "user.name"
+  ],
+  "samples": [
+    "<134>Nov 28 14:22:01 c9800-wlc-01 : %CLIENT_ORCH_LOG-6-CLIENT_ADDED_TO_RUN_STATE: Chassis 1 R0/0: wncd: Username entry (alice@corp.example.com) joined with ssid (Corp-WiFi) for device with MAC: 0011.2233.4455 IP: 10.20.6.14",
+    "<133>Nov 28 14:22:05 c9800-wlc-01 : %SESSION_MGR-5-SUCCESS: Chassis 1 R0/0: wncd: Authorization succeeded for client (0011.2233.4455) on Interface capwap_90000012 AuditSessionID 0A14001E0000102A Username alice@corp.example.com",
+    "<131>Nov 28 14:22:10 c9800-wlc-01 : %DOT1X-3-INVALID_REPLAY_CTR: Chassis 1 R0/0: wncd: Invalid replay counter from client 0011.2233.4466 on AP ap-fl3-02, got 0000000000000001, expected 0000000000000002",
+    "<133>Nov 28 14:22:15 c9800-wlc-01 : %SESSION_MGR-5-FAIL: Chassis 1 R0/0: wncd: Authorization failed or unapplied for client (0011.2233.4466) on Interface capwap_90000014 AuditSessionID 0A14001E0000102B Username bob@corp.example.com Failure reason: Authc fail",
+    "<134>Nov 28 14:22:20 c9800-wlc-01 : %CLIENT_ORCH_LOG-6-CLIENT_ADDED_TO_RUN_STATE: Chassis 1 R0/0: wncd: Username entry (charlie@corp.example.com) joined with ssid (Corp-WiFi) for device with MAC: 0011.2233.4477 IP: 10.20.6.22",
+    "<133>Nov 28 14:22:25 c9800-wlc-01 : %DOT1X-5-SUCCESS: Chassis 1 R0/0: wncd: Authentication successful for client (0011.2233.4477) on Interface capwap_90000015 AuditSessionID 0A14001E0000102C Username charlie@corp.example.com",
+    "<134>Nov 28 14:22:30 c9800-wlc-01 : %CLIENT_ORCH_LOG-6-CLIENT_DELETED: Chassis 1 R0/0: wncd: Username entry (dave@corp.example.com) deleted with ssid (Corp-WiFi) for device with MAC: 0011.2233.4488 IP: 10.20.6.31 Reason: Deauth from client"
+  ]
+}

@@ -94,7 +94,7 @@ async fn a_reader_denied_the_findings_sources_cannot_read_its_alert_anywhere() {
 
     // stream, opted in
     let since = Utc::now() - Duration::hours(1);
-    let streamed = ids(repo.list_after(since, Uuid::nil(), 1000, &denied_src, true).await.unwrap());
+    let streamed = ids(repo.list_after(since, Uuid::nil(), 1000, &denied_src, true, &[]).await.unwrap());
     assert!(!streamed.contains(&complete) && !streamed.contains(&incomplete));
 
     // counts: the two restricted readers differ by exactly the complete alert
